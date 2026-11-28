@@ -1,5 +1,6 @@
 load("//tools:calibration.bzl", "VARIANTS", "sfu_variant_sources")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test", "rust_binary")
 
@@ -51,6 +52,31 @@ rust_library(
     aliases = aliases(),
     deps = _DEPS + ["//agents/pulsebeam-agent-quic"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+)
+
+filegroup(
+    name = "admission_model_spec",
+    srcs = ["qa/admission/AdmissionReplacement.tla"],
+    testonly = True,
+    visibility = ["//crates/pulsebeam-simulator:__pkg__"],
+)
+
+py_test(
+    name = "admission_model",
+    srcs = ["qa/admission/admission_model_contract.py"],
+    main = "qa/admission/admission_model_contract.py",
+    size = "small",
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/admission/AdmissionReplacement.tla)",
+    ],
+    data = [
+        "qa/admission/AdmissionReplacement.tla",
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+    ],
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 filegroup(

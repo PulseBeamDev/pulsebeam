@@ -120,6 +120,27 @@ py_test(
 )
 
 py_test(
+    name = "admission_refinement",
+    srcs = ["scripts/admission_refinement.py"],
+    main = "scripts/admission_refinement.py",
+    args = [
+        "$(rootpath :sim_binary)",
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath //crates/pulsebeam:admission_model_spec)",
+        "$(rootpath scripts/AdmissionTraceReplay.tla)",
+    ],
+    data = [
+        ":sim_binary",
+        "@admission_model_tools//:bin/tlc",
+        "//crates/pulsebeam:admission_model_spec",
+        "scripts/AdmissionTraceReplay.tla",
+    ],
+    size = "small",
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+py_test(
     name = "production_soak",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
@@ -287,7 +308,7 @@ test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance
 test_suite(
     name = "fast",
     tests = [
-        ":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract",
+        ":admission_refinement", ":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract",
         "//agents/pulsebeam-agent-quic:data_receipt_contract",
     ],
 )

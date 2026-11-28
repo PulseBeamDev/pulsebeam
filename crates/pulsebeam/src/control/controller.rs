@@ -1894,6 +1894,12 @@ impl ControllerActor {
             self.ownership.retire(&ticket, claim_now);
             return Err(error.into());
         }
+        if let Some(slot) = pending.partition_index {
+            tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                event = "reserved", project = %pending.scope.project,
+                candidate = %pending.connection_id(), shard = pending.shard.index(), slot,
+                predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
+        }
         pending.owned = Some(OwnedMaterialization {
             ticket: ticket.clone(),
             image,
@@ -2265,6 +2271,7 @@ impl ControllerActor {
         } = work;
         let incarnation = pending.incarnation();
         let (shard, transport) = (pending.shard, pending.transport);
+        let (scope, slot) = (pending.scope, pending.partition_index);
         let owned = pending.owned.take();
         let wall_now = SystemTime::now();
         let validation = if superseded
@@ -2301,6 +2308,11 @@ impl ControllerActor {
             self.ownership
                 .commit(&ticket, image, now)
                 .map_err(|_| ControllerError::ServiceUnavailable)?;
+            if let Some(slot) = slot {
+                tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                    event = "committed", project = %scope.project,
+                    candidate = %incarnation.connection, shard = shard.index(), slot);
+            }
             let bytes = self.ownership.result(&ticket, now).unwrap_or_else(|_| {
                 pulsebeam_runtime::fatal!("committed ownership image must remain available");
             });
@@ -2799,6 +2811,9 @@ impl ControllerActor {
             let generation = self.lifecycle.next_generation();
             for (index, writer) in self.updates.iter_mut().enumerate() {
                 acks.push(writer.stage_cutoff(generation));
+                tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                    event = "cutoff_requested", predecessor = %incarnation.connection,
+                    shard = index, generation);
                 let Some(touched) = self.update_touched.get_mut(index) else {
                     pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
                 };
@@ -2807,7 +2822,12 @@ impl ControllerActor {
             self.publish_staged();
             let completed = self.deletion_tx.clone();
             pulsebeam_runtime::task::spawn(async move {
-                let success = drain_cutoffs(&mut acks).await;
+                let success = drain_cutoffs_reporting(&mut acks, |shard, accepted| {
+                    tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                        event = "cutoff_observed", predecessor = %incarnation.connection,
+                        shard, generation, accepted);
+                })
+                .await;
                 let _ = completed
                     .send(NativeDeletionCompletion {
                         bytes,
@@ -2836,6 +2856,8 @@ impl ControllerActor {
                 pulsebeam_runtime::time::Instant::now(),
             )
         {
+            tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                event = "retired", predecessor = %result.incarnation.connection);
             self.publisher_handoffs.cutoff_applied(result.incarnation);
         }
         if let Some(result) = completed.publication
@@ -4631,7 +4653,7 @@ impl ControllerActor {
                         .peer_ownership
                         .highest(endpoint, now, |_| true)
                         .is_none()
-                    && self.provisioned_claim_views_ready(trust, now)
+                    && self.check_provisioned_claim_views(trust, now, Some(claim.connection()))
             }
             _ => self
                 .peer_ownership
@@ -4683,9 +4705,25 @@ impl ControllerActor {
         trust: &ownership::receipt::epoch::Trust,
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
+        self.check_provisioned_claim_views(trust, now, None)
+    }
+
+    fn check_provisioned_claim_views(
+        &self,
+        trust: &ownership::receipt::epoch::Trust,
+        now: pulsebeam_runtime::time::Instant,
+        candidate: Option<ConnectionId>,
+    ) -> bool {
         trust.claim_views_ready(now, |node, incarnation, revision| {
-            self.peer_ownership
-                .has_fresh_view(node, incarnation, revision, now)
+            let fresh = self
+                .peer_ownership
+                .has_fresh_view(node, incarnation, revision, now);
+            if let Some(candidate) = candidate {
+                tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                    event = "peer_view", %candidate, peer = %node, incarnation = incarnation.get(),
+                    revision = revision.get(), fresh);
+            }
+            fresh
         })
     }
 
@@ -4915,10 +4953,19 @@ fn describe_controller_metrics() {
 }
 
 async fn drain_cutoffs(acks: &mut Vec<oneshot::Receiver<()>>) -> bool {
+    drain_cutoffs_reporting(acks, |_, _| {}).await
+}
+
+async fn drain_cutoffs_reporting(
+    acks: &mut Vec<oneshot::Receiver<()>>,
+    mut observe: impl FnMut(usize, bool),
+) -> bool {
     let mut success = true;
     while let Some(ack) = acks.last_mut() {
-        success &= ack.await.is_ok();
+        let accepted = ack.await.is_ok();
         acks.pop();
+        observe(acks.len(), accepted);
+        success &= accepted;
     }
     success
 }

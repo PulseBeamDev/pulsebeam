@@ -1,6 +1,7 @@
 use super::*;
 
 use std::{
+    cell::RefCell,
     fs::File,
     io::{Read, Seek, SeekFrom},
     net::SocketAddr,
@@ -27,11 +28,103 @@ enum RoutingFixture<'a> {
     Direct,
     DirectQuic(pulsebeam_agent_quic::transport::ServerConfig),
     DirectQuicPair(pulsebeam_agent_quic::transport::ServerConfig),
-    StaticTransit,
+    StaticTransit {
+        shards: usize,
+    },
     Regional(
         &'a mut regional::Fixture,
         Option<pulsebeam_agent_quic::transport::ServerConfig>,
     ),
+}
+
+#[test]
+#[ignore = "run the live takeover once with the admission refinement replay"]
+fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
+    const SHARDS: usize = 2;
+    let seed = crate::tests::common::sim_seed();
+    let _clocks = crate::sim_clock::SimClocksGuard::init();
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let [issuer, peer, client] = [1, 2, 3].map(|host| subnet_ip(subnet, host));
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(35))
+        .rng_seed(seed)
+        .build();
+    let root = tempfile::tempdir()?;
+    let nodes = install_nodes(
+        &mut sim,
+        root.path(),
+        &[issuer, peer],
+        &[(0, 1)],
+        seed,
+        None,
+        RoutingFixture::StaticTransit { shards: SHARDS },
+    )?;
+    let witness = Rc::new(RefCell::new(None));
+    let capture = witness.clone();
+    sim.client(client, async move {
+        let room = "admission-refinement";
+        let token = pulsebeam_server::sign_participant_token(
+            &pulsebeam_server::insecure_dev_api_key()?,
+            &serde_json::from_value(
+                json!([{"rooms":[room],"allow":["join","publish","discover","subscribe"]}]),
+            )?,
+            "refinement-owner",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+                + 120,
+        )?
+        .token;
+        let config = Config::new(pulsebeam_agent_core::AgentConfig {
+            endpoint: format!("http://{issuer}:7070"),
+            token,
+            retry: Default::default(),
+            log_level: Default::default(),
+        });
+        let takeover = prove_takeover(config, NativeHost::bind(client)?, room).await?;
+        *capture.borrow_mut() = Some(takeover);
+        Ok(())
+    });
+
+    let mut logs = tempfile::tempfile()?;
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .json()
+            .with_current_span(false)
+            .with_span_list(false)
+            .with_writer(logs.try_clone()?)
+            .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                meta.target() == "pulsebeam::admission_refinement"
+            })),
+    );
+    let result = tracing::subscriber::with_default(subscriber, || {
+        run_sim_or_timeout(&mut sim, Duration::from_secs(28))
+    });
+    logs.rewind()?;
+    let mut records = String::new();
+    logs.read_to_string(&mut records)?;
+    result.map_err(|error| anyhow::anyhow!("real takeover failed: {error:#}\n{records}"))?;
+    let (incumbent, candidate) = witness
+        .borrow_mut()
+        .take()
+        .context("missing takeover result")?;
+    let events = records
+        .lines()
+        .map(|line| Ok(serde_json::from_str::<Value>(line)?["fields"].clone()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    println!(
+        "[admission-refinement] {}",
+        json!({
+            "incumbent": incumbent,
+            "candidate": candidate,
+            "peers": [{"node": nodes[1].0.to_string(), "incarnation": nodes[1].1.get()}],
+            "shards": (0..SHARDS).collect::<Vec<_>>(),
+            "events": events,
+        })
+    );
+    Ok(())
 }
 
 #[test]
@@ -1156,7 +1249,7 @@ pub(super) fn install_provisioned_nodes(
         edges,
         seed,
         None,
-        RoutingFixture::StaticTransit,
+        RoutingFixture::StaticTransit { shards: 1 },
     )
 }
 
@@ -1182,7 +1275,11 @@ fn install_nodes(
             anyhow::Ok((ip, data_dir, identity, transport, receipts))
         })
         .collect::<anyhow::Result<_>>()?;
-    let relay_images = matches!(routing, RoutingFixture::StaticTransit);
+    let relay_images = matches!(routing, RoutingFixture::StaticTransit { .. });
+    let shards = match &routing {
+        RoutingFixture::StaticTransit { shards } => *shards,
+        _ => 1,
+    };
     let mut regional_ports = match &mut routing {
         RoutingFixture::Regional(fixture, _) => fixture.ports(nodes.len(), edges),
         _ => (0..nodes.len()).map(|_| Vec::new()).collect(),
@@ -1293,8 +1390,9 @@ fn install_nodes(
                 .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
                 .collect::<Vec<_>>();
             async move {
-                let mut node = sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), 1)
-                    .with_cluster(options);
+                let mut node =
+                    sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+                        .with_cluster(options);
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }

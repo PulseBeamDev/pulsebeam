@@ -2618,7 +2618,8 @@ async fn run_peer(
     );
 
     if reconnect {
-        prove_takeover(successor_config, host, room.as_str()).await?;
+        prove_takeover(successor_config.clone(), host.clone(), room.as_str()).await?;
+        prove_held_creation_takeover(successor_config, host, room.as_str()).await?;
     }
 
     Ok(PeerReport {
@@ -2637,7 +2638,11 @@ async fn run_peer(
     })
 }
 
-async fn prove_takeover(config: Config, host: NativeHost, room: &str) -> anyhow::Result<()> {
+async fn prove_takeover(
+    config: Config,
+    host: NativeHost,
+    room: &str,
+) -> anyhow::Result<(String, String)> {
     let evidence = Arc::new(Mutex::new(CreationEvidence {
         dropped: true,
         ..Default::default()
@@ -2665,6 +2670,10 @@ async fn prove_takeover(config: Config, host: NativeHost, room: &str) -> anyhow:
     wait_publication_admitted(&updates).await?;
     predecessor.reconnect().await?;
     wait_connected(&old, first.generation).await?;
+    let incumbent = predecessor
+        .snapshot()
+        .connection_id
+        .context("missing predecessor connection")?;
     publication.ready().await?;
 
     let (successor, actor) =
@@ -2676,6 +2685,14 @@ async fn prove_takeover(config: Config, host: NativeHost, room: &str) -> anyhow:
     let new = Agent::from_runtime(successor.clone());
     successor.join(room.to_owned())?;
     wait_connected(&new, None).await?;
+    let installed = successor
+        .snapshot()
+        .connection_id
+        .context("missing replacement connection")?;
+    anyhow::ensure!(
+        incumbent != installed,
+        "replacement reused predecessor identity"
+    );
 
     // Actual captured initial and continuation POSTs are replayed directly to
     // the server, independent of delivery of the replacement notification.
@@ -2719,8 +2736,7 @@ async fn prove_takeover(config: Config, host: NativeHost, room: &str) -> anyhow:
     video.close().await?;
     predecessor.abort().await?;
     new.close().await?;
-    prove_held_creation_takeover(config, host, room).await?;
-    Ok(())
+    Ok((incumbent.as_str().to_owned(), installed.as_str().to_owned()))
 }
 
 async fn prove_held_creation_takeover(

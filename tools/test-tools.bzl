@@ -16,6 +16,12 @@ def _test_tools_impl(ctx):
         repository = "@nixpkgs",
         build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/python3", "bin/zstd"])\n',
     )
+    nixpkgs_package(
+        name = "admission_model_tools",
+        attribute_path = "tlaplus",
+        repository = "@nixpkgs",
+        build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/tlc", "share/java/tla2tools.jar"])\n',
+    )
     return ctx.extension_metadata(reproducible = True)
 
 

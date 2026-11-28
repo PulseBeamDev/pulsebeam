@@ -83,6 +83,22 @@ progress deadline. Pending materialization and full shard destinations are
 serviced independently so one blocked connection does not stop unrelated control
 work. These are ownership and progress contracts, not a throughput guarantee.
 
+### Admission replacement model
+
+Run `./bazel test --config=local //crates/pulsebeam:admission_model` to check
+the finite TLC model of admission and replacement at a single endpoint. It
+keeps the logical incumbent separate from physical liveness, retains a
+candidate-specific reservation, and distinguishes fresh views of pinned
+peers from physical cutoff acknowledgements by local shards. A cutoff action
+represents evidence for the current attempt and predecessor, not receipt
+parsing or network delivery.
+
+The model checks reservation and exclusive physical ownership invariants,
+requires a reachable refusal, release and replacement trace, and rejects a
+deliberately weakened commit rule. It does not verify Rust execution,
+cryptography, timing, distributed liveness or media delivery. The controller
+and simulation tests cover those runtime boundaries separately.
+
 ## Experimental cluster membership
 
 Clustering is opt-in. Gossip provides membership observations, not ownership

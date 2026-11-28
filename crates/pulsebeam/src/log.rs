@@ -6,6 +6,7 @@ use pulsebeam_link::{NetworkId, NodeRouteKey};
 use pulsebeam_proto::state::CloseReason;
 
 const INCIDENT: &str = "pulsebeam::incident";
+pub(crate) const ADMISSION_REFINEMENT: &str = "pulsebeam::admission_refinement";
 
 pub(crate) fn credential_event(
     admitted: bool,
