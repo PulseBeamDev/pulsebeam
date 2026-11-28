@@ -1,4 +1,6 @@
 import argparse
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import shutil
@@ -6,8 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from native_build import check_cxx_abi, native_build_lock, reapi_address, repository_sources, runtime_objects, siso_command, stage_file
+from native_build import check_cxx_abi, native_build_lock, reapi_address, repository_sources, run_stage, runtime_objects, siso_command, stage_file
 from source_manifest import prepare
 
 
@@ -80,17 +83,40 @@ class NativeBuildLockTest(unittest.TestCase):
                     os.close(write_fd)
 
 
+class NativeFailureTest(unittest.TestCase):
+    def test_reports_stage_and_only_tail_before_temporary_build_is_removed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "siso.INFO"
+            log.write_text("not part of the tail\n" + "x" * 10_000 + "action result unavailable")
+            for stage, source in [("GN generation", None), ("Siso build", log)]:
+                stderr = io.StringIO()
+                error = subprocess.CalledProcessError(3, ["fixture"])
+                with self.subTest(stage=stage), redirect_stderr(stderr), patch("native_build.run", side_effect=error):
+                    with self.assertRaises(subprocess.CalledProcessError) as raised:
+                        run_stage(["fixture"], stage=stage, executor="reapi", cwd=root, env={}, log=source)
+                self.assertIs(raised.exception, error)
+                self.assertIn(f"{stage} failed (executor=reapi)", stderr.getvalue())
+                self.assertNotIn("not part of the tail", stderr.getvalue())
+                if source is not None:
+                    self.assertIn("action result unavailable", stderr.getvalue())
+                    self.assertLess(len(stderr.getvalue()), 8300)
+
+
 class SisoCommandTest(unittest.TestCase):
     def test_local_has_no_reapi_or_fallback(self):
         command = siso_command("siso", "out/Default", "local", "127.0.0.1:50051")
         self.assertIn("-offline", command)
+        self.assertIn("-local_jobs=8", command)
         self.assertIn("-load=@config//pulsebeam.star", command)
         self.assertNotIn("-config=remote-link", command)
-        self.assertFalse(any(arg.startswith("-reapi_") for arg in command))
+        self.assertFalse(any(arg.startswith(("-reapi_", "-remote_jobs")) for arg in command))
 
     def test_execution_requires_scheduler_no_silent_local_fallback(self):
         command = siso_command("siso", "out/Default", "reapi", "127.0.0.1:50051")
         self.assertIn("-strict_remote", command)
+        self.assertIn("-local_jobs=2", command)
+        self.assertEqual([arg for arg in command if arg.startswith("-remote_jobs")], ["-remote_jobs=32"])
         self.assertIn("-k=8", command)
         self.assertIn("-config=remote-link", command)
         self.assertIn("-reapi_address=127.0.0.1:50051", command)
@@ -101,7 +127,11 @@ class SisoCommandTest(unittest.TestCase):
         command = siso_command("siso", "out/Default", "cache", "127.0.0.1:50051")
         self.assertIn("-re_exec_enable=false", command)
         self.assertIn("-re_cache_enable_write", command)
+        self.assertIn("-reapi_address=127.0.0.1:50051", command)
+        self.assertIn("-local_jobs=8", command)
         self.assertNotIn("-config=remote-link", command)
+        self.assertNotIn("-offline", command)
+        self.assertFalse(any(arg.startswith("-remote_jobs") for arg in command))
 
     def test_endpoint_is_explicitly_loopback_only(self):
         self.assertEqual(reapi_address("grpc://127.0.0.1:50051"), "127.0.0.1:50051")

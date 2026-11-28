@@ -60,6 +60,8 @@ py_test(
     imports = ["."],
 )
 
+test_suite(name = "fast", tests = [":analyze_test", ":autostart_test", ":config_test", ":resources_test"])
+
 py_test(
     name = "config_test",
     srcs = ["test_config.py", "config.py", "server.py", "resources.py"],

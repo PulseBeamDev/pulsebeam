@@ -25,4 +25,4 @@ def client_jobs(cpu):
     # Keep enough requests queued to hide cache and scheduler latency.
     if cpu <= 0:
         raise ValueError("CPU capacity must be positive")
-    return cpu * 2
+    return min(128, cpu * 2)

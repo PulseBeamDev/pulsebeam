@@ -27,16 +27,13 @@ From the repository root:
 ./bazel test //crates/pulsebeam-libwebrtc-sys:runtime_tests --test_output=errors
 ```
 
-Ordinary `./bazel build`, `test` and `run` commands automatically start and
-share a per-user local NativeLink service across worktrees. Eligible Bazel actions
-use its remote cache and execution scheduler, and WebRTC/Siso uses shared REAPI
-by default. Actions explicitly marked local or no-remote remain local. No special
-config or separate startup is needed. First use provisions the pinned service
-and host tools and may require network access. Use this service only on a trusted
-single-user machine: its loopback endpoints are unauthenticated. Pass
-`--config=local` to opt the whole build out of NativeLink remote caching and
-execution. The narrower `--//crates/pulsebeam-libwebrtc-sys:executor=local`
-only runs inner WebRTC/Siso offline; ordinary Bazel remote actions remain enabled.
+Ordinary commands run locally using the disk cache. On a trusted single-user
+Linux x86_64 machine, `--config=nativelink` opts into the shared
+[NativeLink worker](../../tools/nativelink/README.md) for eligible Bazel and
+WebRTC/Siso actions. First use may require network access to provision the
+pinned service and host tools. With that profile, the narrower
+`--//crates/pulsebeam-libwebrtc-sys:executor=local` only runs inner
+WebRTC/Siso offline; ordinary Bazel remote actions remain enabled.
 
 Core is the default and does not open platform audio or capture devices. Select
 native for the entire configured dependency graph to enable the Linux desktop

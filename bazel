@@ -58,11 +58,19 @@ for arg in "$@"; do
   esac
 done
 
-# Informational commands and explicitly local builds do not need the service.
-executor=reapi
+# Start the service only for commands that opt into its endpoint.
+executor=local
 endpoint=grpc://127.0.0.1:50051
-remote_executor=grpc://127.0.0.1:50051
-remote_cache=grpc://127.0.0.1:50051
+remote_executor=
+remote_cache=
+apply_config() {
+  case "$1" in
+    local) executor=local; remote_executor=; remote_cache= ;;
+    nativelink) executor=reapi; remote_executor=grpc://127.0.0.1:50051; remote_cache=$remote_executor ;;
+    webrtc-reapi) executor=reapi ;;
+    webrtc-cache) executor=cache ;;
+  esac
+}
 manual_server=0
 expect=
 index=0
@@ -75,12 +83,7 @@ for arg in "$@"; do
     case "$expect" in
       executor) executor=$arg ;; endpoint) endpoint=$arg ;;
       remote_executor) remote_executor=$arg ;; remote_cache) remote_cache=$arg ;;
-      config)
-        case "$arg" in
-          local) executor=local; remote_executor=; remote_cache= ;;
-          webrtc-reapi) executor=reapi ;;
-          webrtc-cache) executor=cache ;;
-        esac ;;
+      config) apply_config "$arg" ;;
     esac
     expect=
     continue
@@ -94,10 +97,8 @@ for arg in "$@"; do
     --remote_executor) expect=remote_executor ;;
     --remote_cache=*) remote_cache=${arg#*=} ;;
     --remote_cache) expect=remote_cache ;;
-    --config=local) executor=local; remote_executor=; remote_cache= ;;
+    --config=*) apply_config "${arg#*=}" ;;
     --config) expect=config ;;
-    --config=webrtc-reapi) executor=reapi ;;
-    --config=webrtc-cache) executor=cache ;;
     //tools/nativelink:server) manual_server=1 ;;
   esac
 done
@@ -121,7 +122,7 @@ if [[ "$arch" == amd64 && -n "$command_name" && "$needs_service" == 1 && \
   client_jobs=${service_fields[2]}
   [[ "$host_tools" == /nix/store/*/bin ]] || { echo 'NativeLink returned an invalid host-tools identity' >&2; exit 1; }
   [[ "$runtime" == /nix/store/*-pulsebeam-worker-runtime ]] || { echo 'NativeLink returned an invalid runtime identity' >&2; exit 1; }
-  [[ "$client_jobs" =~ ^[0-9]+$ ]] && ((client_jobs > 0 && client_jobs <= 128)) || { echo 'NativeLink returned an invalid client job limit' >&2; exit 1; }
+  [[ "$client_jobs" =~ ^[0-9]+$ ]] && ((client_jobs > 0)) || { echo 'NativeLink returned an invalid client job limit' >&2; exit 1; }
 fi
 if [[ -n "$command_name" && ( -n "$host_tools" || "$arch" != amd64 || ( "$command_name" == run && "$manual_server" == 1 ) ) ]]; then
   arguments=()

@@ -1,27 +1,25 @@
 # Local NativeLink service for Bazel builds
 
-On a trusted single-user Linux x86_64 machine, use ordinary commands from the
-repository root:
+On a trusted single-user Linux x86_64 machine, opt into the shared service
+with `--config=nativelink`:
 
 ```sh
-./bazel build //crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys
-./bazel test //crates/pulsebeam-libwebrtc-sys:fast
+./bazel build --config=nativelink //crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys
+./bazel test --config=nativelink //crates/pulsebeam-libwebrtc-sys:fast
 ```
 
-Ordinary `./bazel build`, `test` and `run` commands automatically start and
-share a per-user local NativeLink service across worktrees. Eligible Bazel
-actions use its remote cache and execution scheduler; the inner WebRTC/Siso
-build also uses shared REAPI by default. Actions explicitly marked local or
-no-remote remain local. No special config or separate service startup is
-required. First use provisions the pinned NativeLink binary and host tools and
-may require network access. Each worktree must keep its own Bazel output base;
+The profile starts a per-user NativeLink service shared across worktrees.
+Eligible Bazel and WebRTC/Siso actions use its cache and execution scheduler.
+Actions explicitly marked local or no-remote remain local. First use
+provisions the pinned NativeLink binary and host tools and may require network
+access. Each worktree must keep its own Bazel output base;
 share the service, not output bases. The launcher includes the ready worker's
 pinned compiler host-tools and OS runtime identities in Bazel action properties,
 so changes to either cannot reuse an incompatible cached result. The inner Siso
 compiler actions use their separate compiler host-tools identity.
 
-Pass `--config=local` to opt the whole build out of NativeLink remote caching
-and execution. The narrower `--//crates/pulsebeam-libwebrtc-sys:executor=local`
+Omit `--config=nativelink` for the service-free default, or pass
+`--config=local` after it to clear remote caching and execution. The narrower `--//crates/pulsebeam-libwebrtc-sys:executor=local`
 only runs inner WebRTC/Siso offline; it does not disable remote caching or
 execution for ordinary Bazel actions. For inner WebRTC local execution with a
 shared cache instead, use `--config=webrtc-cache`. Siso REAPI uses strict remote
@@ -53,8 +51,9 @@ The REAPI endpoint defaults to `127.0.0.1:50051` and the worker endpoint to
 mode `0700`. By default the scheduler advertises all CPUs in the service's
 CPU affinity and 75% of the host's total memory, leaving RAM headroom for local
 Bazel analysis, agents and the coordinator. Linux handles CPU fairness; there
-is no separate CPU percentage cap. Bazel submits twice the CPU capacity to hide
-scheduling and CAS latency; explicit client `--jobs` overrides this. The shared capacity is fixed at
+is no separate CPU percentage cap. Bazel's client window is twice the CPU
+capacity, up to 128 jobs; explicit client `--jobs` overrides this. Use the
+local profile if a worker cannot satisfy a test's CPU reservation. The shared capacity is fixed at
 service startup. The worker shares a pool of 64 input-blob downloads across
 all actions, rather than multiplying download fan-out with each client's
 cold build. This does not limit cached-input hardlinking or action processes.

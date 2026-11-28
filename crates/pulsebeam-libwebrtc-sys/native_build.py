@@ -38,6 +38,23 @@ def run(command, *, cwd, env, lock_fd=None):
     subprocess.run([str(value) for value in command], cwd=cwd, env=env, check=True, pass_fds=descriptors)
 
 
+def run_stage(command, *, stage, executor, cwd, env, lock_fd=None, log=None):
+    try:
+        run(command, cwd=cwd, env=env, lock_fd=lock_fd)
+    except (OSError, subprocess.CalledProcessError):
+        print(f"WebRTC native {stage} failed (executor={executor})", file=sys.stderr, flush=True)
+        if log is not None:
+            try:
+                with log.open("rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, stream.tell() - 8192))
+                    tail = stream.read(8192).decode(errors="replace")
+                print(f"{log.name} tail:\n{tail}", file=sys.stderr, flush=True)
+            except OSError as error:
+                print(f"could not read {log.name}: {error}", file=sys.stderr, flush=True)
+        raise
+
+
 def reapi_address(value):
     endpoint = urlparse(value)
     try:
@@ -53,7 +70,7 @@ def reapi_address(value):
 
 def siso_command(siso, build, executor, endpoint, root_target="pulsebeam:native"):
     local_jobs = 2 if executor == "reapi" else 8
-    command = [siso, "ninja", "-C", build, f"-local_jobs={local_jobs}", "-remote_jobs=32", "-k=8", "-load=@config//pulsebeam.star"]
+    command = [siso, "ninja", "-C", build, f"-local_jobs={local_jobs}", "-k=8", "-load=@config//pulsebeam.star"]
     if executor == "local":
         command += ["-offline"]
     else:
@@ -61,7 +78,7 @@ def siso_command(siso, build, executor, endpoint, root_target="pulsebeam:native"
         if executor == "cache":
             command += ["-re_exec_enable=false", "-re_cache_enable_write"]
         else:
-            command += ["-strict_remote", "-config=remote-link"]
+            command += ["-remote_jobs=32", "-strict_remote", "-config=remote-link"]
     return command + [root_target]
 
 
@@ -317,10 +334,13 @@ def build(args, lock_fd=None):
         config += f"use_remoteexec = {str(args.executor != 'local').lower()}\n"
         gn = root / "buildtools/linux64/gn"
         siso = root / "third_party/siso/cipd/siso"
-        run([gn, "gen", build, f"--root={root}", f"--root-target={target}", "--ide=json", "--args=" + config], cwd=root, env=env, lock_fd=lock_fd)
+        stage_args = {"executor": args.executor, "cwd": root, "env": env, "lock_fd": lock_fd}
+        run_stage([gn, "gen", build, f"--root={root}", f"--root-target={target}", "--ide=json", "--args=" + config],
+                  stage="GN generation", **stage_args)
         if args.capture_output:
             driver_name = Path(args.capture_source).stem
-            run(siso_command(siso, build, args.executor, args.reapi, driver_name), cwd=root, env=env, lock_fd=lock_fd)
+            run_stage(siso_command(siso, build, args.executor, args.reapi, driver_name),
+                      stage="Siso capture", log=build / "siso.INFO", **stage_args)
             shutil.copyfile(build / driver_name, args.capture_output)
             Path(args.capture_output).chmod(0o755)
             return
@@ -328,7 +348,8 @@ def build(args, lock_fd=None):
         objects = runtime_objects(graph["targets"])
         write_notices(gn, root, build, source, env, args.notices, args.license_manifest)
         targets = ["obj/pulsebeam/libpulsebeam.a", "obj/libwebrtc.a", *objects]
-        run(siso_command(siso, build, args.executor, args.reapi) + targets, cwd=root, env=env, lock_fd=lock_fd)
+        run_stage(siso_command(siso, build, args.executor, args.reapi) + targets,
+                  stage="Siso build", log=build / "siso.INFO", **stage_args)
         runtime = Path(args.runtime).absolute()
         runtime.parent.mkdir(parents=True, exist_ok=True)
         runtime.unlink(missing_ok=True)

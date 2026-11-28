@@ -55,6 +55,9 @@ def _native_build_impl(ctx):
     if executor != "local":
         # Only the inner Siso client uses REAPI. Keep the outer action local.
         requirements["requires-network"] = "1"
+    if executor != "reapi":
+        # Bazel queues local compiles in one server; the process lock covers other output bases.
+        requirements["resources:webrtc_gn"] = "1"
     ctx.actions.run(
         executable = ctx.file._python,
         arguments = [ctx.file._runner.path, args],

@@ -83,7 +83,8 @@ class LauncherContractTest(unittest.TestCase):
         arguments = ["--output_base=/tmp/with spaces", "test", "//:example", "--test_arg=quote ' \""]
         result = self.run_launcher(*arguments)
         self.assertEqual(self.forwarded_arguments(result),
-                         ["1", self.output_base, *arguments[:2], *self.service_properties, *arguments[2:]])
+                         ["1", self.output_base, *arguments])
+        self.assertFalse(Path(self.env["AUTOSTART_LOG"]).exists())
 
     def test_startup_values_and_informational_commands_are_forwarded_without_autostart(self):
         for args in (("--bazelrc", "build", "version"),
@@ -96,7 +97,7 @@ class LauncherContractTest(unittest.TestCase):
                 self.assertFalse(Path(self.env["AUTOSTART_LOG"]).exists())
 
     def test_boolean_startup_flags_do_not_consume_command(self):
-        args = ("--host_jvm_debug", "--idle_server_tasks", "build", "//:example")
+        args = ("--host_jvm_debug", "--idle_server_tasks", "build", "--config=nativelink", "//:example")
         self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
                          ["1", self.output_base, *args[:3], *self.service_properties, *args[3:]])
         self.assertTrue(Path(self.env["AUTOSTART_LOG"]).exists())
@@ -140,8 +141,10 @@ class LauncherContractTest(unittest.TestCase):
     def test_build_commands_pin_worker_tools_and_preserve_user_arguments(self):
         for command in ("build", "test", "run", "coverage"):
             with self.subTest(command=command):
-                result = self.run_launcher(command, "//:example")
-                self.assertEqual(self.forwarded_arguments(result), ["1", self.output_base, command, *self.service_properties, "//:example"])
+                result = self.run_launcher(command, "--config=nativelink", "//:example")
+                self.assertEqual(self.forwarded_arguments(result), [
+                    "1", self.output_base, command, *self.service_properties, "--config=nativelink", "//:example",
+                ])
                 self.assertEqual(Path(self.env["AUTOSTART_LOG"]).read_text().splitlines(), [
                     "--workspace", str(self.root), "--bazelisk", str(self.binary),
                     "--output-base", str(self.root / ".bazel/output"), "--print-host-tools",
@@ -163,7 +166,7 @@ class LauncherContractTest(unittest.TestCase):
                 self.assertFalse(Path(self.env["AUTOSTART_LOG"]).exists())
 
     def test_split_config_has_same_service_needs_as_equals_form(self):
-        for config in ("local", "webrtc-cache", "webrtc-reapi"):
+        for config in ("local", "nativelink", "webrtc-cache", "webrtc-reapi"):
             for split in (False, True):
                 with self.subTest(config=config, split=split):
                     args = ["build", "--config=local"]
@@ -176,7 +179,7 @@ class LauncherContractTest(unittest.TestCase):
                     log.unlink(missing_ok=True)
 
     def test_local_webrtc_still_starts_bazel_coordinator(self):
-        self.forwarded_arguments(self.run_launcher("build", "--//crates/pulsebeam-libwebrtc-sys:executor=local"))
+        self.forwarded_arguments(self.run_launcher("build", "--config=nativelink", "--//crates/pulsebeam-libwebrtc-sys:executor=local"))
         self.assertTrue(Path(self.env["AUTOSTART_LOG"]).exists())
 
     def test_manual_service_bootstraps_locally(self):
@@ -186,7 +189,7 @@ class LauncherContractTest(unittest.TestCase):
     def test_autostart_failure_stops_bazel(self):
         helper = self.root / "tools/nativelink/autostart.py"
         helper.write_text("raise SystemExit('service failed')\n")
-        result = self.run_launcher("build", "//:example")
+        result = self.run_launcher("build", "--config=nativelink", "//:example")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"service failed", result.stderr)
         self.assertEqual(result.stdout, b"")
@@ -194,7 +197,7 @@ class LauncherContractTest(unittest.TestCase):
     def test_invalid_worker_identity_stops_bazel(self):
         helper = self.root / "tools/nativelink/autostart.py"
         helper.write_text("print('bad-identity')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\n")
-        result = self.run_launcher("build", "//:example")
+        result = self.run_launcher("build", "--config=nativelink", "//:example")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"invalid host-tools identity", result.stderr)
         self.assertEqual(result.stdout, b"")

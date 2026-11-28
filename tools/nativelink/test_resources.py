@@ -26,9 +26,9 @@ class ResourceTests(unittest.TestCase):
                 resources.cache_budget("/state")
 
     def test_client_dispatch_window_scales_with_scheduler_capacity(self):
-        self.assertEqual(resources.client_jobs(20), 40)
-        self.assertEqual(resources.client_jobs(1), 2)
-        self.assertEqual(resources.client_jobs(100), 200)
+        for cpu, jobs in [(1, 2), (2, 4), (4, 8), (20, 40), (64, 128), (65, 128), (100, 128)]:
+            with self.subTest(cpu=cpu):
+                self.assertEqual(resources.client_jobs(cpu), jobs)
         with self.assertRaises(ValueError):
             resources.client_jobs(0)
 

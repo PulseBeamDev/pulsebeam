@@ -39,7 +39,6 @@ test_suite(
         "//agents/pulsebeam-agent-native:generated_api_contract",
         "//agents/react:format", "//agents/react:fast", "//apps/meet:check", "//tools:workflow_contract", "//tools:simulation_runner_contract", "//tools:calibration_contract", "//tools:scoreboard_contract", "//tools:ide_contract", "//tools:launcher_contract", "//tools:rust_pins_contract", "//tools:runtime_boundary_contract", "//tools:clippy_fix_contract", "//tools:fix_contract",
         "//server/auth:fast", "//server/typescript:fast", "//server/go:fast", "//server/python:fast", "//server/rust:fast",
-        "//tools/nativelink:config_test", "//tools/nativelink:analyze_test", "//tools/nativelink:autostart_test",
         "//release:contract", "//release:elf_contract", "//release:plan_contract", "//release/npm:contract", "//release/npm:agent_synthetic", "//release/pypi:contract_test",
         "//tools/native_licenses:generator_test", "//tools/native_licenses:aspect_test", "//tools/native_addon_licenses:inventory_test", "//agents/pulsebeam-agent-native:node_addon_elf", "//agents/pulsebeam-agent-native:node_bindings_contract", "//crates/pulsebeam-cli:installed_foreign",
     ],
@@ -63,7 +62,7 @@ test_suite(
         "//crates/pulsebeam-testdata:corpus_inventory", "//agents/pulsebeam-agent-quic:codec_matrix",
         "//tools:workflow_contract", "//tools:simulation_runner_contract", "//tools:calibration_contract", "//tools:scoreboard_contract",
         "//tools:ide_contract", "//tools:launcher_contract", "//tools:rust_pins_contract", "//tools:runtime_boundary_contract", "//tools:fix_contract",
-        "//tools/nativelink:config_test", "//tools/nativelink:analyze_test", "//tools/nativelink:autostart_test", "//release:plan_contract",
+        "//tools/nativelink:fast", "//release:plan_contract",
     ],
 )
 

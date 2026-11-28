@@ -112,6 +112,14 @@ py_test(
     ],
 )
 
+test_suite(
+    name = "verification_oss_contract",
+    tests = [
+        ":launcher_contract",
+        "//crates/pulsebeam-libwebrtc-sys:native_build_test",
+    ],
+)
+
 py_test(
     name = "workflow_contract",
     srcs = ["workflow-contract.py"],
