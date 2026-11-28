@@ -31,9 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
+      - name: Qualify the OCI content used for tag publication
+        if: ${{ inputs.validate_only }}
+        run: |
+          ./bazel test --config=local --config=release --nocache_test_results //release:oci_artifact_contract --test_output=errors --build_event_json_file="$RUNNER_TEMP/release-oci.bep.jsonl"
+          mkdir -p "$RUNNER_TEMP/pulsebeam-image"
+          cp bazel-testlogs/release/oci_artifact_contract/test.outputs/oci-artifact-receipt.json "$RUNNER_TEMP/pulsebeam-image/"
       - name: Build and load Bazel-owned linux/amd64 image
         if: ${{ !inputs.reuse_image }}
-        run: ./bazel run --config=release //release:load
+        run: ./bazel run --config=local --config=release //release:load
       - name: Restore validated release image
         if: ${{ inputs.reuse_image }}
         uses: actions/download-artifact@v4
@@ -43,6 +49,11 @@ jobs:
       - name: Load validated release image
         if: ${{ inputs.reuse_image }}
         run: docker load -i "$RUNNER_TEMP/pulsebeam-image/pulsebeam-amd64-image.tar"
+      - name: Verify loaded image is the qualified OCI content
+        if: ${{ inputs.validate_only || inputs.reuse_image }}
+        run: |
+          expected=$(jq -er '.config | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/pulsebeam-image/oci-artifact-receipt.json")
+          test "$(docker image inspect --format '{{.Id}}' pulsebeam:local)" = "$expected"
       - name: Inspect non-root runtime and argument handling
         run: |
           test "$(docker image inspect --format '{{.Config.User}}' pulsebeam:local)" = '65532:65532'
@@ -50,14 +61,21 @@ jobs:
           docker run --rm pulsebeam:local --help
       - name: Save validated release image
         if: ${{ inputs.validate_only }}
-        run: docker save pulsebeam:local -o "$RUNNER_TEMP/pulsebeam-amd64-image.tar"
+        run: docker save pulsebeam:local -o "$RUNNER_TEMP/pulsebeam-image/pulsebeam-amd64-image.tar"
       - name: Retain validated release image
         if: ${{ inputs.validate_only }}
         uses: actions/upload-artifact@v4
         with:
           name: pulsebeam-amd64-image
-          path: ${{ runner.temp }}/pulsebeam-amd64-image.tar
+          path: ${{ runner.temp }}/pulsebeam-image/
           if-no-files-found: error
+      - name: Retain OCI qualification event stream
+        if: ${{ always() && inputs.validate_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-release-oci-events
+          path: ${{ runner.temp }}/release-oci.bep.jsonl
+          if-no-files-found: warn
       - name: Image tags
         id: meta
         uses: docker/metadata-action@c1e51972afc2121e065aed6d45c65596fe445f3f

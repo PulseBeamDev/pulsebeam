@@ -37,18 +37,28 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
-      - name: Build architecture-appropriate release assets
-        run: |
-          ./bazel build --config=release //release:local //release:global
-          ./bazel test --config=release //release:contract //release:elf_contract --test_output=errors
-      - name: Validate hashes and executable target
-        run: |
-          cd bazel-bin/release/artifacts
-          sha256sum --check *.sha256
-          temporary=$(mktemp -d)
-          tar -xJf pulsebeam-${{ matrix.target }}.tar.xz -C "$temporary"
-          "$temporary/pulsebeam-${{ matrix.target }}/pulsebeam" --version
-          rm -rf "$temporary"
+      - name: Qualify the architecture-appropriate release assets
+        run: ./bazel test --config=local --config=release --nocache_test_results //release:install_contract //release:elf_contract //release:plan_contract --test_output=errors --build_event_json_file="$RUNNER_TEMP/release-portable.bep.jsonl"
+      - name: Qualify native regional media
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: ./bazel test --config=local --config=release --nocache_test_results //release:regional_media_contract --test_output=errors --build_event_json_file="$RUNNER_TEMP/release-x86.bep.jsonl"
+      - name: Retain install qualification receipt for assembly
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-install-${{ matrix.target }}
+          path: bazel-testlogs/release/install_contract/test.outputs/install-receipt.json
+          if-no-files-found: error
+      - name: Retain release proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-release-proof-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/release-*.bep.jsonl
+            bazel-testlogs/release/*/test.outputs/*-receipt.json
+          if-no-files-found: warn
+      - name: Materialize the distribution bundle
+        run: ./bazel build --config=local --config=release //release:local
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -60,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
-      - run: ./bazel build //release:global
+      - run: ./bazel build --config=local --config=release //release:global
       - uses: actions/upload-artifact@v4
         with:
           name: release-global
@@ -81,19 +91,31 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
-          pattern: release-*
-          path: artifacts
-          merge-multiple: true
-      - name: Validate complete assembly before publication
-        run: |
-          cd artifacts
-          sha256sum --check *.sha256
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-            test -s "pulsebeam-$target.tar.xz"
-          done
-          test -s pulsebeam-installer.sh
+          name: release-x86_64-unknown-linux-gnu
+          path: inputs/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-aarch64-unknown-linux-gnu
+          path: inputs/aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-global
+          path: inputs/global
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-install-x86_64-unknown-linux-gnu
+          path: proofs/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@v4
+        with:
+          name: qa-install-aarch64-unknown-linux-gnu
+          path: proofs/aarch64-unknown-linux-gnu
+      - name: Stage the exact qualified assets before publication
+        env:
+          RELEASE_PLAN: ${{ needs.plan.outputs.plan }}
+        run: python3 release/stage_publication.py --inputs inputs --proofs proofs --plan "$RELEASE_PLAN" --output artifacts
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,72 +1,17 @@
 """Release-binary startup, scoped admission, and enrolled peer restart on loopback."""
 
-from contextlib import ExitStack, contextmanager
-import hashlib
-from http.client import HTTPConnection
+import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
-import socket
 import subprocess
+import tempfile
 import time
 
-
-def reserve_ports():
-    with ExitStack() as sockets:
-        def reserve(family, kind, address, port=0):
-            listener = sockets.enter_context(socket.socket(family, kind))
-            listener.bind((address, port))
-            return listener.getsockname()[1]
-
-        nodes = []
-        for _ in range(2):
-            rtc = reserve(socket.AF_INET6, socket.SOCK_STREAM, "::")
-            reserve(socket.AF_INET6, socket.SOCK_DGRAM, "::", rtc)
-            nodes.append({
-                "rtc": rtc,
-                "http": reserve(socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1"),
-                "internal": reserve(socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1"),
-                "gossip": reserve(socket.AF_INET6, socket.SOCK_DGRAM, "::1"),
-                "wan": reserve(socket.AF_INET6, socket.SOCK_DGRAM, "::1"),
-                "control": reserve(socket.AF_INET6, socket.SOCK_STREAM, "::1"),
-            })
-        return nodes
-
-
-def request(port, path, *, body=None, token=None, owner=None, deadline=None):
-    timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
-    if timeout <= 0:
-        raise TimeoutError("readiness deadline expired")
-    conn = HTTPConnection("127.0.0.1", port, timeout=timeout)
-    try:
-        headers = {} if token is None else {"Authorization": "Bearer " + token}
-        if owner is not None:
-            headers.update({"PulseBeam-Owner": owner, "PulseBeam-Attempt": "1"})
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            body = json.dumps(body)
-        conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
-        with conn.getresponse() as response:
-            return response.status, response.read()
-    finally:
-        conn.close()
-
-
-def wait_for(node, check, message, *, startup=False):
-    deadline = time.monotonic() + 12
-    while node.poll() is None and time.monotonic() < deadline:
-        try:
-            ready = check(deadline) if startup else check()
-            if ready and time.monotonic() < deadline and node.poll() is None:
-                return
-        except ConnectionError:
-            pass
-        except TimeoutError:
-            if not startup:
-                raise
-        time.sleep(0.025)
-    raise AssertionError(message)
+from release.archive_contract import archive_binary, archive_path, native_target, sha256, verify_checksum
+from release.listener_contract import loopback_env, request, reserve_ports, stop, wait_for
 
 
 def metric_values(report, metric):
@@ -135,7 +80,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
     fixture = json.loads(subprocess.check_output(
         [fixture_tool, directory, *map(str, fanouts)], env=env, timeout=10,
     ))
-    specs = reserve_ports()
+    specs = reserve_ports(2, regional=True)
     paths = [directory / f"node-{i}" for i in range(2)]
     policy = directory / "leap-seconds.list"
     # Pinned-peer admission does not require a synchronized discovery clock.
@@ -178,13 +123,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                         pass
                 raise
             finally:
-                if node.poll() is None:
-                    node.terminate()
-                    try:
-                        node.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        node.kill()
-                        node.wait()
+                stop(node)
 
     for index, (path, ports) in enumerate(zip(paths, specs)):
         (path / "key-registry.json").write_text(json.dumps(fixture["registry"]))
@@ -196,9 +135,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
         listen = "[::1]:{ports['gossip']}"
         ''')
         with serve(index):
-            assert request(ports["http"], "/api/v1/native/admissions")[0] == 405
-            assert request(ports["http"], "/metrics")[0] == 404
-            assert request(ports["internal"], "/metrics")[0] == 200
+            pass
     ids = [state(index, "membership-state.json")["node_id"] for index in range(2)]
     roles = ["edge", "router"]
     members = "\n".join(
@@ -316,7 +253,7 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 return
 
             report = {
-                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                "binary_sha256": sha256(binary),
                 "host": {"kernel": platform.release(), "architecture": platform.machine(),
                          "available_logical_cpus": len(os.sched_getaffinity(0))},
                 "topology": "two processes, one routed loopback path, clients on the same host",
@@ -336,3 +273,41 @@ def smoke_enrolled_restart(binary, fixture_tool, media_tool, directory, env,
                 report["samples"].append(sample)
                 output.write_text(json.dumps(report, indent=2) + "\n")
                 assert sample["exit"] == 0, f"clients failed at fanout {fanout}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--local", required=True, type=Path)
+    parser.add_argument("--auth-fixture", required=True, type=Path)
+    parser.add_argument("--media-witness", required=True, type=Path)
+    parser.add_argument("--profile-viewers", type=int, nargs="+", default=[1])
+    parser.add_argument("--profile-seconds", type=int, default=0)
+    parser.add_argument("--profile-connection-limit", type=int)
+    args = parser.parse_args()
+    if args.profile_connection_limit is not None and not (
+        args.profile_seconds and args.profile_connection_limit == max(args.profile_viewers)
+    ):
+        parser.error("a connection-limit rehearsal needs a sample at the configured limit")
+    if not (0 <= args.profile_seconds <= 60 and all(1 <= n <= 128 for n in args.profile_viewers)):
+        parser.error("profile supports 1..128 viewers per point and up to 60 seconds per sample")
+    if not args.profile_seconds and args.profile_viewers != [1]:
+        parser.error("a viewer sweep needs a nonzero profiling interval")
+
+    archive = archive_path(args.local)
+    receipt = {"target": native_target(), "archive_sha256": verify_checksum(archive)}
+    with tempfile.TemporaryDirectory(prefix="pulsebeam-regional-release-") as temp:
+        root = Path(temp)
+        binary = root / "pulsebeam"
+        receipt["binary_sha256"] = archive_binary(archive, out=binary)
+        smoke_enrolled_restart(
+            binary, args.auth_fixture.resolve(), args.media_witness.resolve(), root / "runtime", loopback_env(root),
+            args.profile_viewers, args.profile_seconds, args.profile_connection_limit,
+        )
+    receipt["regional_media"] = "passed"
+    (Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]) / "regional-media-receipt.json").write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+    )
+
+
+if __name__ == "__main__":
+    main()

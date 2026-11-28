@@ -8,8 +8,7 @@ or require secrets.
 ## Linux GNU binaries and installer
 
 ```sh
-./bazel build --config=release //release:local //release:global
-./bazel test --config=release //release:contract --test_output=errors
+./bazel test --config=local --config=release //release:install_contract //release:elf_contract //release:plan_contract
 ```
 
 Run on the architecture-appropriate Linux runner: x86_64 or aarch64. Aarch64
@@ -52,12 +51,12 @@ it if present and use the selected release's installer instead.
 runtime symbol baseline and absence of Nix-store/build-directory runtime paths.
 This checks artifacts, not merely a successful link in the provisioning runtime.
 
-The release contract exercises archive/layout/hash checks, real installation,
-replacement of an existing installation and checksum-failure atomicity against
-local non-production fixtures. It starts the installed binary with a public key
-registry and checks that signaling and internal health and metrics are separate. Its temporary HOME/CARGO_HOME and loopback services
-are isolated. Installer fixture routing uses `PULSEBEAM_DOWNLOAD_URL`; do not
-point acceptance at a live release.
+The portable install contract checks publication metadata and verifies that the
+built, archived and installed binary bytes agree. It starts the installed
+binary and checks that signaling, internal health and metrics are separate.
+It also exercises PATH setup and opt-out, replacement of an installation, and
+checksum-failure atomicity. Temporary `HOME`, `CARGO_HOME` and loopback services
+are isolated. Do not point the installer fixture at a live release.
 
 ## Runtime image
 
@@ -87,23 +86,35 @@ No independent container Cargo compilation graph remains.
 
 ## Non-publishing assembly acceptance
 
-On Linux x86_64 with an explicitly available Docker-compatible daemon:
+Run the portable commands above on native Linux x86_64 and aarch64 for the
+same candidate. Also run these distinct checks on native x86_64:
 
 ```sh
-./bazel build --config=release //release:all
-./bazel test --config=release //release:contract //release:elf_contract //tools:workflow_contract --test_output=errors
+./bazel test --config=local --config=release //release:regional_media_contract //release:oci_artifact_contract
+```
+
+The media witness starts the exact archived executable and exercises enrolled
+regional recovery and native recipient media. The daemonless OCI contract
+checks the pinned base, content digests, the release server layer, and runtime
+configuration. Retain the contracts’ `test.outputs` receipts with the Bazel
+build-event stream for each runner; neither emulation nor a skipped test
+qualifies a native runner.
+
+If a Docker-compatible daemon is available, check runtime invocation separately:
+
+```sh
 ./bazel run --config=release //release:load
 test "$(docker image inspect --format '{{.Config.User}}' pulsebeam:local)" = '65532:65532'
 test "$(docker image inspect --format '{{.Architecture}}' pulsebeam:local)" = amd64
 docker run --rm pulsebeam:local --help
 ```
 
-Repeat binary/archive contract acceptance on the native aarch64 release runner.
 None of these commands creates a GitHub release or pushes an image. The tag
-workflow validates both architecture bundles, installer and the amd64 runtime
-before publication. Its registry job loads the validated image artifact rather
-than rebuilding after GitHub release creation. Wiring review also checks the
-existing trigger and credential boundaries in the workflow sources.
+workflow stages an explicit set of distribution files and matches the archive
+and installer digests to both native install receipts before publication. It
+keeps qualification logs and receipts as CI artifacts, not release assets.
+The registry job reloads the validated amd64 image and checks the OCI config
+digest again, rather than rebuilding after GitHub release creation.
 
 ## Automation boundaries
 

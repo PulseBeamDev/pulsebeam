@@ -14,14 +14,19 @@ config_setting(name = "aarch64", constraint_values = ["@platforms//cpu:aarch64"]
 py_binary(name = "packager", srcs = ["package.py"], main = "package.py")
 py_binary(name = "global_packager", srcs = ["global.py"], main = "global.py")
 
+RELEASE_SERVER = "//crates/pulsebeam:server"
+SERVER_MANIFEST = "//crates/pulsebeam:Cargo.toml"
+OCI_BASE = "@distroless_linux_amd64//:distroless_linux_amd64"
+NATIVE_MEDIA_HOST = ["@platforms//os:linux", "@platforms//cpu:x86_64"]
+
 TRIPLE = select({":aarch64": ["aarch64-unknown-linux-gnu"], "//conditions:default": ["x86_64-unknown-linux-gnu"]})
 ARCHIVE_PREFIX = select({":aarch64": "pulsebeam-aarch64-unknown-linux-gnu", "//conditions:default": "pulsebeam-x86_64-unknown-linux-gnu"})
 
 pkg_files(
     name = "archive_binary",
-    srcs = ["//crates/pulsebeam:server"],
+    srcs = [RELEASE_SERVER],
     prefix = ARCHIVE_PREFIX,
-    renames = {"//crates/pulsebeam:server": "pulsebeam"},
+    renames = {RELEASE_SERVER: "pulsebeam"},
     attributes = pkg_attributes(mode = "0755"),
 )
 pkg_files(
@@ -42,7 +47,7 @@ pkg_tar(
 run_binary(
     name = "local",
     tool = ":packager",
-    srcs = [":archive", "//crates/pulsebeam:Cargo.toml", "distribution.toml"],
+    srcs = [":archive", SERVER_MANIFEST, "distribution.toml"],
     args = [
         "--archive", "$(location :archive)",
         "--manifest", "$(location //crates/pulsebeam:Cargo.toml)",
@@ -52,7 +57,7 @@ run_binary(
     out_dirs = ["artifacts"],
 )
 
-GLOBAL_INPUTS = ["//crates/pulsebeam:Cargo.toml", "distribution.toml", "installer.sh.in"]
+GLOBAL_INPUTS = [SERVER_MANIFEST, "distribution.toml", "installer.sh.in"]
 GLOBAL_ARGS = [
     "--manifest", "$(location //crates/pulsebeam:Cargo.toml)",
     "--config", "$(location distribution.toml)",
@@ -64,10 +69,10 @@ run_binary(name = "global", tool = ":global_packager", srcs = GLOBAL_INPUTS,
 py_binary(name = "plan", srcs = ["global.py"], main = "global.py", data = GLOBAL_INPUTS,
           args = [arg.replace("$(location", "$(rootpath") for arg in GLOBAL_ARGS])
 
-pkg_files(name = "server_payload", srcs = ["//crates/pulsebeam:server"], prefix = "app",
-          renames = {"//crates/pulsebeam:server": "pulsebeam"}, attributes = pkg_attributes(mode = "0755"))
+pkg_files(name = "server_payload", srcs = [RELEASE_SERVER], prefix = "app",
+          renames = {RELEASE_SERVER: "pulsebeam"}, attributes = pkg_attributes(mode = "0755"))
 pkg_tar(name = "rootfs", srcs = [":server_payload"], owner = "65532.65532", portable_mtime = True)
-oci_image(name = "image", base = "@distroless_linux_amd64//:distroless_linux_amd64", tars = [":rootfs"],
+oci_image(name = "image", base = OCI_BASE, tars = [":rootfs"],
           entrypoint = ["/app/pulsebeam"], workdir = "/app", user = "65532:65532",
           exposed_ports = ["3478/udp", "3478/tcp", "7070/tcp"])
 oci_load(name = "load", image = ":image", repo_tags = ["pulsebeam:local"])
@@ -80,11 +85,21 @@ py_test(
     data = GLOBAL_INPUTS,
 )
 
+test_suite(name = "fast", tests = [":plan_contract", ":publication_contract"])
+
+py_test(
+    name = "publication_contract",
+    srcs = ["archive_contract.py", "stage_publication.py", "stage_publication_test.py"],
+    main = "stage_publication_test.py",
+    imports = ["."],
+    size = "small",
+)
+
 py_test(
     name = "elf_contract",
     srcs = ["elf_contract.py"],
     main = "elf_contract.py",
-    data = ["//crates/pulsebeam:server", "@llvm_toolchain_llvm//:bin/llvm-readelf"],
+    data = [RELEASE_SERVER, "@llvm_toolchain_llvm//:bin/llvm-readelf"],
     args = ["--binary", "$(rootpath //crates/pulsebeam:server)", "--readelf", "$(rootpath @llvm_toolchain_llvm//:bin/llvm-readelf)"],
     size = "small",
 )
@@ -112,9 +127,47 @@ rust_binary(
     ],
 )
 
-py_test(name = "contract", srcs = ["contract.py", "regional_contract.py"], main = "contract.py",
-        args = ["--local", "$(rootpath :local)", "--global", "$(rootpath :global)",
-                "--auth-fixture", "$(rootpath :auth_fixture)", "--media-witness", "$(rootpath :media_witness)"],
-        data = [":local", ":global", ":auth_fixture", ":media_witness"], timeout = "long")
+py_test(
+    name = "install_contract",
+    srcs = ["install_contract.py", "archive_contract.py", "listener_contract.py"],
+    main = "install_contract.py",
+    args = [
+        "--local", "$(rootpath :local)",
+        "--global-assets", "$(rootpath :global)",
+        "--manifest", "$(rootpath %s)" % SERVER_MANIFEST,
+        "--distribution", "$(rootpath distribution.toml)",
+        "--built-binary", "$(rootpath %s)" % RELEASE_SERVER,
+    ],
+    data = [":local", ":global", SERVER_MANIFEST, "distribution.toml", RELEASE_SERVER],
+)
+
+py_test(
+    name = "regional_media_contract",
+    srcs = ["regional_contract.py", "archive_contract.py", "listener_contract.py"],
+    main = "regional_contract.py",
+    args = [
+        "--local", "$(rootpath :local)",
+        "--auth-fixture", "$(rootpath :auth_fixture)",
+        "--media-witness", "$(rootpath :media_witness)",
+    ],
+    data = [":local", ":auth_fixture", ":media_witness"],
+    target_compatible_with = NATIVE_MEDIA_HOST,
+    timeout = "long",
+)
+
+py_test(
+    name = "oci_artifact_contract",
+    srcs = ["oci_artifact_contract.py", "archive_contract.py"],
+    main = "oci_artifact_contract.py",
+    args = [
+        "--image", "$(rootpath :image)",
+        "--base", "$(rootpath %s)" % OCI_BASE,
+        "--binary", "$(rootpath %s)" % RELEASE_SERVER,
+    ],
+    data = [":image", OCI_BASE, RELEASE_SERVER],
+    target_compatible_with = NATIVE_MEDIA_HOST,
+)
+
+test_suite(name = "contract", tests = [":install_contract", ":regional_media_contract"])
 
 filegroup(name = "all", srcs = [":local", ":global", ":image"])
