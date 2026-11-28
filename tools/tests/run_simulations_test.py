@@ -26,10 +26,17 @@ EXCEPTION = "tests::native_runtime::native_agents_prove_media_topics_reconnect_a
 FAST = "tests::smoke"
 SLOW = "tests::slow::pressure"
 IGNORED = "tests::exploration"
+ENCODED_CLAIM = {
+    "predicate": "source_frames_received",
+    "source_endpoint": "native_rtc", "receiver_endpoint": "native_rtc",
+    "source_slot": 1, "receiver_slot": 2, "source_generation": 2, "receiver_generation": 1,
+    "direction": "publish_to_subscribe", "path": "single_node",
+    "grade": "encoded", "fault": "corrupt_h264_payload", "sample_min_frames": 3,
+}
 
 
 class SimulationRunnerContract(unittest.TestCase):
-    def invoke(self, *args, failing=()):
+    def invoke(self, *args, failing=(), claim_input=None):
         executed = []
         self.search_modes = []
         output = StringIO()
@@ -44,6 +51,8 @@ class SimulationRunnerContract(unittest.TestCase):
             executed.append((name, kwargs["env"].get("PULSEBEAM_SIM_SEED"), command))
             trace.write(f"complete trace for {name}\n")
             trace.write("[simulation-generated] budget=20 accepted=28 rejected=0 failed=0\n")
+            if claim_input is not None:
+                Path(kwargs["env"]["PULSEBEAM_SIM_MEDIA_CLAIMS"]).write_text(claim_input)
             return int(name in failing), "exit" if name in failing else None
 
         with tempfile.TemporaryDirectory() as temp, \
@@ -57,6 +66,7 @@ class SimulationRunnerContract(unittest.TestCase):
             except SystemExit as error:
                 status = error.code
             self.traces = [path.read_text() for path in Path(temp).rglob("*.log")]
+            self.child_outputs = list(Path(temp).glob("simulations/run-*/case-*/outputs"))
             manifests = list(Path(temp).rglob("manifest.json"))
             self.manifest = json.loads(manifests[0].read_text()) if manifests else None
             self.replays = [json.loads(path.read_text()) for path in Path(temp).glob("simulations/run-*/case-*/replay.json")]
@@ -90,6 +100,37 @@ class SimulationRunnerContract(unittest.TestCase):
         self.assertTrue(all(item["wall_seconds"] >= 0 for item in self.manifest["discovery"]))
         self.assertGreaterEqual(self.results[0]["evidence_wall_seconds"], 0)
         self.assertIn("[simulation-timing]", output)
+
+    def test_reached_claim_survives_success_cleanup_without_rerun(self):
+        status, executed, output = self.invoke("--filter", FAST, claim_input=json.dumps([ENCODED_CLAIM]))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(self.traces, [])
+        self.assertEqual(self.child_outputs, [])
+        self.assertEqual(self.results[0], self.manifest["cases"][0])
+        self.assertEqual(self.results[0]["media_receipt"], {
+            "version": 1, "claims": [ENCODED_CLAIM], "runtime_sha256": self.manifest["proof"]["sha256"],
+        })
+        self.assertNotIn("media_receipt", self.replays[0])
+
+    def test_failed_child_does_not_earn_claim(self):
+        status, _, output = self.invoke("--filter", FAST, failing=[FAST], claim_input=json.dumps([ENCODED_CLAIM]))
+        self.assertEqual(status, 1, output)
+        self.assertNotIn("media_receipt", self.results[0])
+        self.assertEqual(len(self.traces), 1)
+
+    def test_rejects_untyped_or_unbounded_success_claims(self):
+        for data in (json.dumps([ENCODED_CLAIM | {"sample_min_frames": True}]),
+                     json.dumps([ENCODED_CLAIM | {"grade": "decoded"}]),
+                     json.dumps([ENCODED_CLAIM | {"grade": "displayed"}]),
+                     json.dumps([ENCODED_CLAIM | {"credential": "sensitive"}]),
+                     " " * (16 * 1024 + 1)):
+            with self.subTest(size=len(data)):
+                status, _, output = self.invoke("--filter", FAST, claim_input=data)
+                self.assertEqual(status, 1, output)
+                self.assertIn("invalid media receipt", output)
+                self.assertNotIn("sensitive", output)
+                self.assertNotIn("media_receipt", self.results[0])
 
     def test_exact_exception_does_not_exclude_other_cases(self):
         status, executed, output = self.invoke("--skip", EXCEPTION)
@@ -295,10 +336,17 @@ if os.environ.get("FAIL_CASE") == name:
 
 
 class SimulationProcessesContract(unittest.TestCase):
+    def setUp(self):
+        # A Bazel sandbox can put the pinned interpreter beyond Linux's shebang limit.
+        # Keep one short alias for both the original fixture and its portable replay.
+        interpreter_dir = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        self.interpreter = Path(interpreter_dir) / "py"
+        self.interpreter.symlink_to(sys.executable)
+
     def run_fixture(self, root, *args, env=None, standalone=False):
         binary = root / "libtest"
         if not binary.exists():
-            binary.write_text(f"#!{sys.executable}\n" + LIBTEST)
+            binary.write_text(f"#!{self.interpreter}\n" + LIBTEST)
             binary.chmod(0o755)
         environment = os.environ | {"TEST_TMPDIR": str(root), "TEST_UNDECLARED_OUTPUTS_DIR": str(root)} | (env or {})
         if standalone:

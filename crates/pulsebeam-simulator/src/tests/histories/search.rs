@@ -113,15 +113,7 @@ fn select(pool: &[History], seen: &BTreeSet<String>, guided: bool) -> usize {
 }
 
 fn arm(mode: &str) -> BTreeSet<String> {
-    let mut seed = [0u8; 32];
-    seed[..8].copy_from_slice(&sim_seed().to_le_bytes());
-    let mut runner = TestRunner::new_with_rng(
-        Config {
-            failure_persistence: None,
-            ..Config::default()
-        },
-        TestRng::from_seed(RngAlgorithm::ChaCha, &seed),
-    );
+    let mut rng = seed_rng(sim_seed());
     let mut seen = BTreeSet::new();
     let mut reached = BTreeSet::new();
     let mut previous = None;
@@ -132,11 +124,7 @@ fn arm(mode: &str) -> BTreeSet<String> {
         for proposal in 0..PROPOSALS {
             // Both arms consume the same bounded generation budget. Mutation
             // uses only concrete inputs, never private state or failing rerolls.
-            let generated = strategy()
-                .new_tree(&mut runner)
-                .unwrap()
-                .current()
-                .with_audio_lane();
+            let generated = generated(&mut rng).with_audio_lane();
             let candidate = if proposal == 0 {
                 generated
             } else {

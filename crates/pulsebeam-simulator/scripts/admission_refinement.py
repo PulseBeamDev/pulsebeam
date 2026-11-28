@@ -57,7 +57,8 @@ def owner_trace(witness):
     require(sorted(e["shard"] for e in requests) == sorted(shards), "cutoff requests not complete")
     require(sorted(e["shard"] for e in observed) == sorted(shards), "cutoff observations not complete")
     generation = requests[0]["generation"]
-    require(generation > 0 and all(e["generation"] == generation for e in [*requests, *observed]), "cutoff generation changed")
+    require(type(generation) is int and generation > 0
+            and all(e["generation"] == generation for e in [*requests, *observed]), "cutoff generation changed")
     require(all(e["accepted"] is True for e in observed), "cutoff observation was not acknowledged")
     require(max(scoped.index(e) for e in observed) < scoped.index(retired) < scoped.index(commit), "retirement not between cutoff and commit")
 
@@ -68,23 +69,26 @@ def owner_trace(witness):
         if kind == "peer_view":
             require(event["peer"] in peers, "view outside the pinned domain")
             peer, incarnation = peers[event["peer"]]
-            require(incarnation == event["incarnation"] and event["revision"] > 0, "invalid peer view identity")
+            revision = event["revision"]
+            require(incarnation == event["incarnation"] and type(revision) is int and revision > 0,
+                    "invalid peer view identity")
             fresh[peer] = event["fresh"]
-            actions.append(("peer-view", f"Peer{peer}", "TRUE" if fresh[peer] else "FALSE"))
+            actions.append(("peer-view", f"Peer{peer}", "TRUE" if fresh[peer] else "FALSE", str(revision)))
         elif kind == "reserved":
             require(len(fresh) == len(peers) and all(fresh.values()), "reservation lacks fresh pinned views")
             # Emitted only after the validated offer is bound to the reserved slot.
             actions.extend([("offer", "NewOwner", "TRUE"), ("reserve",)])
         elif kind == "cutoff_requested":
-            actions.append(("request-cutoff", f"Shard{shards.index(event['shard'])}"))
+            # The scoped live witness has one selected attempt and one issued batch.
+            actions.append(("request-cutoff", f"Shard{shards.index(event['shard'])}", "1"))
         elif kind == "cutoff_observed":
-            actions.append(("observe-cutoff", f"Shard{shards.index(event['shard'])}"))
+            actions.append(("observe-cutoff", f"Shard{shards.index(event['shard'])}", "1", "Incumbent", "1"))
+        elif kind == "retired":
+            actions.append(("retire", "Incumbent"))
         elif kind == "committed":
             actions.append(("commit",))
-        elif kind != "retired":
+        else:
             raise TraceError(f"unmapped ownership event: {kind}")
-        # The model folds physical retirement into the final cutoff observation.
-        # The concrete retirement event has its own ordering check above.
     return actions
 
 
@@ -95,6 +99,7 @@ def replay(tlc, model, replay_module, witness, actions, out, name, *, deadlock=F
     assignments = "\n".join(f"    {symbol} = {symbol.lower()}" for symbol in constants)
     domain = lambda symbols: "{" + ", ".join(symbol.lower() for symbol in symbols) + "}"
     sequence = ",\n    ".join("<<" + ", ".join([json.dumps(action), *args]) + ">>" for action, *args in actions)
+    max_revision = max(int(action[3]) for action in actions if action[0] == "peer-view")
     with tempfile.TemporaryDirectory(prefix="pulsebeam-refinement-") as temp:
         root = Path(temp)
         for source in [model, replay_module]:
@@ -114,10 +119,16 @@ CONSTANTS
     Candidates = {{newowner}}
     Incumbent = incumbent
     None = absent
+    MaxAttempts = 1
+    MaxRevision = {max_revision}
+    MaxGeneration = 1
+    TrackWitnesses = FALSE
+    AllowPriorGeneration = FALSE
     AllowPrematureCommit = FALSE
 {assignments}
     Trace <- WitnessTrace
-INVARIANTS TypeOK ReservationMatchesSelected CommittedWithReservation ExclusivePhysicalOwner ReplayIncomplete
+INVARIANTS TypeOK ReservationMatchesSelected CommittedWithReservation ExclusivePhysicalOwner
+           ObservedCutoffMatchesAttempt ReplayIncomplete
 """)
         result = subprocess.run([tlc, "-workers", "1", "-fp", "0", "WitnessCase"], cwd=root,
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
@@ -152,7 +163,8 @@ def main():
     reordered = list(actions)
     left, right = [index for index, action in enumerate(actions) if action[0] == "observe-cutoff"][:2]
     reordered[left], reordered[right] = reordered[right], reordered[left]
-    replay(tlc, model, replay_module, witness, reordered, out, "independent-cutoffs-reordered")
+    reordered.insert(left + 1, reordered[left])
+    replay(tlc, model, replay_module, witness, reordered, out, "independent-cutoffs-reordered-and-duplicated")
 
     missing = list(witness["events"])
     missing.pop(next(index for index, e in enumerate(missing)

@@ -1,8 +1,9 @@
 //! Concrete, bounded programs. Replay never consults the generator.
 use super::common::{harness::*, sim_seed};
-use proptest::prelude::*;
-use proptest::strategy::ValueTree;
-use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+use super::workload::{choose_index, seed_rng};
+use bolero_generator::driver::{Driver, Options, Rng};
+use proptest::test_runner::TestRng;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -351,7 +352,7 @@ impl History {
         }
         Ok(())
     }
-    pub fn encode(&self, seed: u64, witness: &Witness) -> String {
+    fn encode_input(&self, seed: u64) -> String {
         let mut out = format!(
             "{HEADER}\nseed {seed}\ncase {CASE}\nclaim {}\n",
             self.claim.name()
@@ -391,6 +392,11 @@ impl History {
             };
             out.push_str(&format!("op {line}\n"));
         }
+        out
+    }
+
+    pub fn encode(&self, seed: u64, witness: &Witness) -> String {
+        let mut out = self.encode_input(seed);
         out.push_str(&format!(
             "witness phase={} applied={} reached={:?}\n",
             witness.phase, witness.applied, witness.reached
@@ -515,61 +521,67 @@ fn forced() -> Vec<History> {
     ]
 }
 
-fn strategy() -> impl Strategy<Value = History> {
-    (
-        0usize..5,
-        prop::collection::vec((0u8..3, any::<bool>(), 0u8..5), 2..7),
-    )
-        .prop_map(|(family, choices)| {
-            let mut history = if family == 0 {
-                History {
-                    claim: Claim::Exploration,
-                    ops: Vec::new(),
-                }
-            } else {
-                forced().remove(family - 1)
-            };
-            let mut live = [false; 3];
-            let mut admitted = [false; 3];
-            if matches!(history.claim, Claim::Replacement | Claim::Generation) {
-                live[0] = true;
-                admitted[0] = true;
-            }
-            let ops = &mut history.ops;
-            for (i, crash, intent) in choices {
-                let index = usize::from(i);
-                if live[index] {
-                    ops.push(if crash { Op::Crash(i) } else { Op::Leave(i) });
-                    live[index] = false;
-                } else {
-                    ops.push(if admitted[index] {
-                        Op::Readmit(i)
-                    } else {
-                        Op::Join(i)
-                    });
-                    live[index] = true;
-                    admitted[index] = true;
-                }
-                if intent > 1 {
-                    ops.push(Op::Receive(if intent == 2 {
-                        vec![]
-                    } else {
-                        std::iter::once(0)
-                            .chain((0u8..3).filter(|i| live[usize::from(*i)]).map(|i| i + 1))
-                            .collect()
-                    }));
-                }
-                if intent == 4 {
-                    ops.push(Op::Repeat);
-                }
-            }
-            let history = if matches!(history.claim, Claim::Replacement | Claim::Generation) {
-                history.with_initial_source_replacement()
-            } else {
-                history
-            };
-            history.with_data_lane()
+fn generated(rng: &mut TestRng) -> History {
+    let mut driver = Rng::new(rng, &Options::default());
+    let family = choose_index(&mut driver, 5).expect("history family");
+    let length = 2 + choose_index(&mut driver, 5).expect("history length");
+    let choices = (0..length)
+        .map(|_| {
+            (
+                choose_index(&mut driver, 3).expect("history participant") as u8,
+                driver.gen_bool(None).expect("history crash decision"),
+                choose_index(&mut driver, 5).expect("history intent"),
+            )
         })
+        .collect::<Vec<_>>();
+    let mut history = if family == 0 {
+        History {
+            claim: Claim::Exploration,
+            ops: Vec::new(),
+        }
+    } else {
+        forced().remove(family - 1)
+    };
+    let mut live = [false; 3];
+    let mut admitted = [false; 3];
+    if matches!(history.claim, Claim::Replacement | Claim::Generation) {
+        live[0] = true;
+        admitted[0] = true;
+    }
+    let ops = &mut history.ops;
+    for (i, crash, intent) in choices {
+        let index = usize::from(i);
+        if live[index] {
+            ops.push(if crash { Op::Crash(i) } else { Op::Leave(i) });
+            live[index] = false;
+        } else {
+            ops.push(if admitted[index] {
+                Op::Readmit(i)
+            } else {
+                Op::Join(i)
+            });
+            live[index] = true;
+            admitted[index] = true;
+        }
+        if intent > 1 {
+            ops.push(Op::Receive(if intent == 2 {
+                vec![]
+            } else {
+                std::iter::once(0)
+                    .chain((0u8..3).filter(|i| live[usize::from(*i)]).map(|i| i + 1))
+                    .collect()
+            }));
+        }
+        if intent == 4 {
+            ops.push(Op::Repeat);
+        }
+    }
+    let history = if matches!(history.claim, Claim::Replacement | Claim::Generation) {
+        history.with_initial_source_replacement()
+    } else {
+        history
+    };
+    history.with_data_lane()
 }
 
 fn output_dir() -> PathBuf {
@@ -815,10 +827,11 @@ fn required_intent_histories() {
                 panic!("direct history replay failed: {error}; witnesses={witness:?}")
             }
             Ok(witness) => println!(
-                "[history-replay] seed={seed} claim={} applied={} reached={:?}",
+                "[history-replay] seed={seed} claim={} input_sha256={:x} applied={} reached={}",
                 history.claim.name(),
+                Sha256::digest(history.encode_input(seed)),
                 witness.applied,
-                witness.reached
+                serde_json::to_string(&witness.reached).expect("history claim names")
             ),
         }
         return;
@@ -832,49 +845,47 @@ fn required_intent_histories() {
     let mut reductions = 0;
     let mut applied = 0;
     let mut claims = BTreeMap::<String, usize>::new();
-    let mut run = |history, label: &str| {
+    let mut run = |history, label: &str, entry: Option<&super::locked_corpus::Program>| {
         let witness = run_required(history, label, &mut reductions);
+        if let Some(entry) = entry.filter(|_| super::locked_corpus::authored_seed()) {
+            assert_eq!(
+                witness.applied, entry.applied,
+                "{label}: applied operations"
+            );
+            assert_eq!(witness.reached, entry.reached, "{label}: reached claims");
+        }
         applied += witness.applied;
         for claim in witness.reached {
             *claims.entry(claim).or_default() += 1;
         }
     };
-    for (index, history) in forced().into_iter().enumerate() {
-        run(history.with_audio_lane(), &format!("forced-{index}"));
+    let authored = forced();
+    let frozen = super::locked_corpus::histories();
+    for (index, entry) in frozen.iter().enumerate() {
+        let (_, history) = History::decode(&entry.history).expect("locked v3 input");
+        if let Some(forced) = authored.get(index) {
+            assert_eq!(
+                forced.clone().with_audio_lane(),
+                history,
+                "{}: authored history changed",
+                entry.lane
+            );
+        }
+        run(history, &entry.lane, Some(entry));
     }
-    let mut rng_seed = [0u8; 32];
-    rng_seed[..8].copy_from_slice(&sim_seed().to_le_bytes());
-    let config = || Config {
-        failure_persistence: None,
-        ..Config::default()
-    };
-    let mut runner = TestRunner::new_with_rng(
-        config(),
-        TestRng::from_seed(RngAlgorithm::ChaCha, &rng_seed),
+    println!(
+        "[simulation-premise] claim=locked-history-corpus family={CASE} seed={} reached={}",
+        sim_seed(),
+        frozen.len(),
     );
-    // The committed corpus remains useful input diversity. Its comments are not concrete programs.
-    let mut retained = 0;
-    for line in include_str!("properties.regressions")
-        .lines()
-        .filter(|s| s.starts_with("cc "))
-    {
-        let hex = line.split_whitespace().nth(1).unwrap();
-        let bytes = (0..32)
-            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
-            .collect::<Vec<_>>();
-        let mut regression =
-            TestRunner::new_with_rng(config(), TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
-        let history = strategy().new_tree(&mut regression).unwrap().current();
-        run(history, &format!("retained-{retained}"));
-        retained += 1;
-    }
+    let retained = frozen.len() - authored.len();
+    let mut rng = seed_rng(sim_seed());
     for index in 0..search::CASES {
-        let history = strategy()
-            .new_tree(&mut runner)
-            .unwrap()
-            .current()
-            .with_audio_lane();
-        run(history, &format!("novel-{index}"));
+        run(
+            generated(&mut rng).with_audio_lane(),
+            &format!("novel-{index}"),
+            None,
+        );
     }
     println!(
         "[simulation-generated] family=intent-histories seed={} budget=24 novel=24 retained={retained} forced=4 reductions={reductions} applied={applied} claims={claims:?}",
@@ -1064,14 +1075,10 @@ fn concrete_format_and_reduction_preserve_validity() {
         .validate()
         .is_err()
     );
-    let mut runner = TestRunner::deterministic();
+    let mut rng = seed_rng(17);
     let mut deliveries = BTreeSet::new();
     for _ in 0..100 {
-        let history = strategy()
-            .new_tree(&mut runner)
-            .unwrap()
-            .current()
-            .with_audio_lane();
+        let history = generated(&mut rng).with_audio_lane();
         history.validate().unwrap();
         assert_eq!(
             History::decode(&history.encode(17, &Witness::default())).unwrap(),

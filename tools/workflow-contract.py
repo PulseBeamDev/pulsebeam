@@ -1,8 +1,11 @@
-"""Guard the supported workflow against reintroducing retired orchestration."""
+"""Guard the supported workflow and the root formal proof route."""
 
+import argparse
 from pathlib import Path
 import re
+import shlex
 import sys
+from xml.etree import ElementTree
 
 
 COMMANDS = re.compile(
@@ -11,9 +14,84 @@ COMMANDS = re.compile(
 )
 
 
+LINUX = {"platforms//os:linux"}
+LINUX_X86 = LINUX | {"platforms//cpu:x86_64"}
+FORMAL_OWNERS = {
+    "//crates/pulsebeam:admission_model": LINUX,
+    "//crates/pulsebeam:tlc_result_contract": LINUX,
+    "//tools:kani_host_contract": LINUX_X86,
+    "//tools:proof_receipt_contract": set(),
+    "//tools:verus_host_contract": LINUX_X86,
+}
+
+
+def formal_membership(members):
+    if not members:
+        return ["//:formal expands to no tests"]
+    failures = [f"//:formal is missing {label}" for label in sorted(FORMAL_OWNERS.keys() - members.keys())]
+    for label in sorted(FORMAL_OWNERS.keys() & members.keys()):
+        if members[label] != FORMAL_OWNERS[label]:
+            failures.append(f"{label} has incorrect host constraints: {sorted(members[label])}")
+    return failures
+
+
+def check_formal_members(path):
+    rules = ElementTree.parse(path).findall("./rule")
+    members = {
+        rule.attrib["name"]: {
+            node.attrib["value"].lstrip("@")
+            for node in rule.findall("./list[@name='target_compatible_with']/label")
+        }
+        for rule in rules
+    }
+    failures = formal_membership(members)
+    if failures:
+        return failures
+    omitted = "//tools:kani_host_contract"
+    controls = (
+        (members.keys() - {omitted}, f"//:formal is missing {omitted}"),
+        (set(), "//:formal expands to no tests"),
+    )
+    for kept, expected in controls:
+        actual = formal_membership({label: members[label] for label in kept})
+        if actual != [expected]:
+            return [f"formal membership negative control did not reject: {expected}"]
+    return []
+
+
+def check_formal_route(members):
+    if members:
+        return [f"//:test omits formal owners: {', '.join(sorted(members))}"]
+    return []
+
+
+def check_ci(path):
+    text = path.read_text()
+    hosts = re.findall(r"(?m)^\s*runs-on:\s*(\S+)\s*$", text)
+    commands = [shlex.split(command) for command in re.findall(r"(?m)^\s*run: (\./bazel test .+)$", text)]
+    if hosts != ["ubuntu-24.04"] or not any(
+            command[:4] == ["./bazel", "test", "--config=nativelink", "//:test"] for command in commands):
+        return [f"{path}: expected the complete NativeLink gate on the Linux x86_64 runner"]
+    return []
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--formal-members", type=Path)
+    parser.add_argument("--unrouted-formal-members", type=Path)
+    parser.add_argument("--ci-workflow", type=Path)
+    parser.add_argument("workflow_inputs", nargs="*")
+    args = parser.parse_args()
     failures = []
-    for name in " ".join(sys.argv[1:]).split():
+    if args.formal_members:
+        failures.extend(check_formal_members(args.formal_members))
+    if args.unrouted_formal_members:
+        failures.extend(check_formal_route(args.unrouted_formal_members.read_text().split()))
+        if not check_formal_route(FORMAL_OWNERS.keys()):
+            failures.append("complete omission of the formal route was not rejected")
+    if args.ci_workflow:
+        failures.extend(check_ci(args.ci_workflow))
+    for name in " ".join(args.workflow_inputs).split():
         path = Path(name)
         if path.name == "Justfile":
             failures.append(f"retired workflow file: {path}")
@@ -26,7 +104,7 @@ def main():
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print("Supported workflow has no retired build/setup consumers.")
+    print("Workflow contract passed.")
     return 0
 
 

@@ -211,7 +211,13 @@ fn every_quality_layer_has_explicit_decoded_reference_facts_test() {
         QualityVideoLayer::P720,
     ] {
         let (width, height) = layer.dimensions();
-        LocalNodeSim::new()
+        let simulation = LocalNodeSim::new();
+        let simulation = if layer == QualityVideoLayer::P180 {
+            simulation.with_media_receipt()
+        } else {
+            simulation
+        };
+        simulation
             .with_room(
                 Room::new("decoded-quality-layers")
                     .with_participant(Participant::quality_publisher_at(
@@ -404,6 +410,7 @@ fn each_viewer_must_report_decoded_selected_source_independently_test() {
 #[test]
 fn decoded_structurally_complete_corrupt_h264_must_not_count_as_rendered_test() {
     LocalNodeSim::new()
+        .with_media_receipt()
         .with_room(
             Room::new("corrupt-video-oracle")
                 .with_participant(Participant::single_publisher("source"))

@@ -1,4 +1,5 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_deps", "crate_edition")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
@@ -164,5 +165,78 @@ rust_test(
     lint_config = ":lints",
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests"])
+# Only this compilation of the shipped leaf contributes sanitizer coverage.
+rust_library(
+    name = "packet_leaf_native",
+    crate_name = "packet_leaf",
+    crate_root = "src/dtls_srtp/packet.rs",
+    srcs = ["src/dtls_srtp/packet.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    testonly = True,
+    visibility = ["//visibility:private"],
+)
+
+rust_library(
+    name = "packet_leaf_instrumented",
+    crate_name = "packet_leaf",
+    crate_root = "src/dtls_srtp/packet.rs",
+    srcs = ["src/dtls_srtp/packet.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    rustc_flags = [
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=4",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+        "-Cllvm-args=-sanitizer-coverage-trace-compares",
+    ],
+    testonly = True,
+    visibility = ["//visibility:private"],
+)
+
+rust_binary(
+    name = "fuzz_driver_native",
+    crate_root = "tests/fuzz/driver.rs",
+    srcs = ["tests/fuzz/driver.rs"],
+    edition = crate_edition(),
+    rustc_flags = ["--check-cfg=cfg(fuzzing_libfuzzer)"],
+    testonly = True,
+    visibility = ["//visibility:private"],
+    deps = [":packet_leaf_native"] + crate_deps(["bolero"]),
+)
+
+rust_binary(
+    name = "fuzz_driver_libfuzzer",
+    crate_root = "tests/fuzz/driver.rs",
+    srcs = ["tests/fuzz/driver.rs"],
+    edition = crate_edition(),
+    rustc_flags = ["--cfg=fuzzing_libfuzzer", "--check-cfg=cfg(fuzzing_libfuzzer)"],
+    testonly = True,
+    visibility = ["//visibility:private"],
+    deps = [":packet_leaf_instrumented"] + crate_deps(["bolero", "bolero-libfuzzer"]),
+)
+
+py_test(
+    name = "fuzz_driver_contract",
+    srcs = ["tests/fuzz/driver_contract.py"],
+    main = "tests/fuzz/driver_contract.py",
+    args = [
+        "--native", "$(rootpath :fuzz_driver_native)",
+        "--libfuzzer", "$(rootpath :fuzz_driver_libfuzzer)",
+        "--input", "$(rootpath tests/fuzz/corpus/rtp-header-fields)",
+        "--leaf", "$(rootpath src/dtls_srtp/packet.rs)",
+    ],
+    data = [
+        ":fuzz_driver_native",
+        ":fuzz_driver_libfuzzer",
+        "src/dtls_srtp/packet.rs",
+        "tests/fuzz/corpus/rtp-header-fields",
+    ],
+    size = "small",
+    tags = ["block-network"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests"])

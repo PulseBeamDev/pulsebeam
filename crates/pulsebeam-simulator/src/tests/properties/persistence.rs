@@ -1,32 +1,48 @@
+use super::Generation;
 use proptest::test_runner::FileFailurePersistence;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 static ARTIFACT: OnceLock<PathBuf> = OnceLock::new();
+const BOLERO_HEADER: &[u8] = b"# pulsebeam-bolero-v1\n";
 
-pub(super) fn persistence() -> FileFailurePersistence {
-    FileFailurePersistence::Direct(artifact().to_str().expect("UTF-8 regression artifact path"))
+pub(super) fn runtime() -> (Generation, FileFailurePersistence) {
+    let supplied = supplied_corpus();
+    let (source, corpus) = match supplied.as_deref() {
+        Some(data) if !data.starts_with(BOLERO_HEADER) => (Generation::Legacy, data),
+        Some(data) => (Generation::Bolero, data),
+        None => (Generation::Bolero, BOLERO_HEADER),
+    };
+    (source, persistence(corpus))
 }
 
-fn artifact() -> &'static std::path::Path {
-    ARTIFACT.get_or_init(|| {
-        let family = std::thread::current().name().unwrap_or("properties").replace("::", "_");
-        let root = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("pulsebeam-sim-regressions-{}", std::process::id())));
+fn supplied_corpus() -> Option<Vec<u8>> {
+    std::env::var_os("PULSEBEAM_SIM_REGRESSIONS")
+        .map(|path| std::fs::read(path).expect("read requested regression corpus"))
+}
+
+fn persistence(corpus: &[u8]) -> FileFailurePersistence {
+    let artifact = ARTIFACT.get_or_init(|| {
+        let family = std::thread::current()
+            .name()
+            .unwrap_or("properties")
+            .replace("::", "_");
+        let root = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir()
+                    .join(format!("pulsebeam-sim-regressions-{}", std::process::id()))
+            });
         std::fs::create_dir_all(&root).expect("writable regression artifact directory");
         let path = root.join(format!("{family}.regressions"));
-        let corpus = match std::env::var_os("PULSEBEAM_SIM_REGRESSIONS") {
-            Some(input) => std::fs::read(input).expect("read requested regression corpus"),
-            None => include_bytes!("../properties.regressions").to_vec(),
-        };
-        // Persisted seeds are RNG states, not serialized scenarios. Historical shrink comments
-        // describe the former generator; every seed is evaluated by the current family's strategy.
-        let mut contents = format!("# Current strategy family: {family}\n# Imported seed comments are historical, not current scenario fixtures.\n").into_bytes();
-        contents.extend_from_slice(&corpus);
-        std::fs::write(&path, contents).expect("initialize writable regression corpus");
-        eprintln!("[simulation-regressions] family={family} artifact={}", path.display());
+        std::fs::write(&path, corpus).expect("initialize writable regression corpus");
+        eprintln!(
+            "[simulation-regressions] family={family} artifact={}",
+            path.display()
+        );
         path
-    })
+    });
+    FileFailurePersistence::Direct(artifact.to_str().expect("UTF-8 regression artifact path"))
 }
 
 #[test]
@@ -114,7 +130,11 @@ fn regression_probe() {
         Config {
             cases: if replay { 0 } else { 1 },
             max_shrink_iters: 128,
-            failure_persistence: Some(Box::new(persistence())),
+            failure_persistence: Some(Box::new(persistence(
+                supplied_corpus()
+                    .as_deref()
+                    .unwrap_or(include_bytes!("../properties.regressions")),
+            ))),
             ..Config::default()
         },
         TestRng::from_seed(RngAlgorithm::ChaCha, &[if replay { 91 } else { 7 }; 32]),
@@ -123,7 +143,9 @@ fn regression_probe() {
         let visited = std::cell::Cell::new(0);
         runner
             .run(
-                &super::scenarios(super::Demand::any(), super::Budget::Ample, super::ANY_FAULT),
+                &super::scenarios(super::Demand::any, super::Budget::Ample, super::ANY_FAULT)(
+                    Generation::Legacy,
+                ),
                 |scenario| {
                     visited.set(visited.get() + 1);
                     assert!(

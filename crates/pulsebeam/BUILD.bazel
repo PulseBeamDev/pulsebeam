@@ -61,23 +61,30 @@ filegroup(
     visibility = ["//crates/pulsebeam-simulator:__pkg__"],
 )
 
-py_test(
-    name = "admission_model",
-    srcs = ["qa/admission/admission_model_contract.py"],
-    main = "qa/admission/admission_model_contract.py",
-    size = "small",
-    args = [
-        "$(rootpath @admission_model_tools//:bin/tlc)",
-        "$(rootpath qa/admission/AdmissionReplacement.tla)",
-    ],
-    data = [
-        "qa/admission/AdmissionReplacement.tla",
-        "@admission_model_tools//:bin/tlc",
-        "@admission_model_tools//:share/java/tla2tools.jar",
-    ],
-    tags = ["no-remote-exec"],
-    target_compatible_with = ["@platforms//os:linux"],
-)
+[
+    py_test(
+        name = name,
+        srcs = ["qa/admission/admission_model_contract.py"],
+        main = "qa/admission/admission_model_contract.py",
+        size = "small",
+        args = [
+            "$(rootpath @admission_model_tools//:bin/tlc)",
+            "$(rootpath %s)" % model,
+        ] + mode,
+        data = [
+            model,
+            "@admission_model_tools//:bin/tlc",
+            "@admission_model_tools//:share/java/tla2tools.jar",
+        ],
+        tags = ["no-remote-exec"],
+        deps = ["//tools:proof_receipt"],
+        target_compatible_with = ["@platforms//os:linux"],
+    )
+    for name, model, mode in [
+        ("admission_model", "qa/admission/AdmissionReplacement.tla", []),
+        ("tlc_result_contract", "qa/admission/ResultContract.tla", ["--result-contract"]),
+    ]
+]
 
 filegroup(
     name = "calibration_inputs",

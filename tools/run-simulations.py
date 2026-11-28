@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,53 @@ def runtime_proof(owner, binary, incident_cli=None, *, calibrator=None):
     inputs = {role: sha256(path) for role, path in runtime.items()}
     key = hashlib.sha256(json.dumps({"owner": owner, "inputs": inputs}, sort_keys=True).encode()).hexdigest()
     return {"sha256": key, "inputs": inputs}
+
+
+# This wire format retains assertion results, never user, track, or credential strings.
+MEDIA_CLAIMS_FILE = "media-claims.json"
+MEDIA_CLAIM_GRADES = {"source_frames_received": "encoded", "source_frames_decoded": "decoded"}
+MEDIA_CLAIM_ENUMS = {
+    "predicate": MEDIA_CLAIM_GRADES.keys(),
+    "source_endpoint": {"native_rtc"},
+    "receiver_endpoint": {"native_rtc"},
+    "direction": {"publish_to_subscribe"},
+    "path": {"single_node"},
+    "grade": set(MEDIA_CLAIM_GRADES.values()),
+    "fault": {"none", "corrupt_h264_payload"},
+}
+MEDIA_CLAIM_COUNTS = {"source_slot", "receiver_slot", "source_generation", "receiver_generation", "sample_min_frames"}
+
+
+def read_media_receipt(path, runtime_sha256):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError("claim input must be a regular file")
+    limit = 16 * 1024
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("claim input exceeds its byte budget")
+    try:
+        claims = json.loads(data)
+    except (ValueError, RecursionError):
+        raise ValueError("claim input is not valid JSON") from None
+    if not isinstance(claims, list) or not 1 <= len(claims) <= 16:
+        raise ValueError("expected 1 to 16 reached claims")
+    for claim in claims:
+        if type(claim) is not dict or claim.keys() != MEDIA_CLAIM_ENUMS.keys() | MEDIA_CLAIM_COUNTS:
+            raise ValueError("unexpected claim fields")
+        for field, allowed in MEDIA_CLAIM_ENUMS.items():
+            if type(claim[field]) is not str or claim[field] not in allowed:
+                raise ValueError(f"invalid claim {field}")
+        if claim["grade"] != MEDIA_CLAIM_GRADES[claim["predicate"]]:
+            raise ValueError("claim grade does not match its predicate")
+        for field in MEDIA_CLAIM_COUNTS:
+            if type(claim[field]) is not int or not 1 <= claim[field] < 2**64:
+                raise ValueError(f"invalid claim {field}")
+    return {"version": 1, "runtime_sha256": runtime_sha256, "claims": claims}
 
 
 def run_process(command, trace, *, timeout, env=None):
@@ -152,7 +200,7 @@ class Bundle:
         self.replay(self.root, self.manifest["selection"])
         self.env = os.environ.copy()
         for key in (*SETTINGS, "PULSEBEAM_SIM_SEED", "PULSEBEAM_SIM_REGRESSIONS", "PULSEBEAM_SIM_HISTORY",
-                    "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_INCIDENT_CLI"):
+                    "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_INCIDENT_CLI", "PULSEBEAM_SIM_MEDIA_CLAIMS"):
             self.env.pop(key, None)
         self.env.update(settings)
         if incident_cli is not None:
@@ -275,6 +323,9 @@ def execute(args, bundle, assess=None):
         scratch = outputs / "scratch"
         scratch.mkdir()
         env = bundle.env | {"TEST_UNDECLARED_OUTPUTS_DIR": str(outputs), "TEST_TMPDIR": str(scratch)}
+        claims_file = outputs / MEDIA_CLAIMS_FILE
+        if assess is None:
+            env["PULSEBEAM_SIM_MEDIA_CLAIMS"] = str(claims_file)
         if record["seed"] is not None:
             env["PULSEBEAM_SIM_SEED"] = str(record["seed"])
         seed_label = "committed" if record["seed"] is None else str(record["seed"])
@@ -290,6 +341,18 @@ def execute(args, bundle, assess=None):
                       wall_seconds=time.perf_counter() - started)
         evidence_started = time.perf_counter()
         record["artifacts"] = []
+        if category is None and assess is None:
+            try:
+                receipt = read_media_receipt(claims_file, bundle.manifest["proof"]["sha256"])
+                if receipt is not None:
+                    record["media_receipt"] = receipt
+            except (OSError, ValueError) as error:
+                record["evidence_error"] = f"invalid media receipt: {error}"
+                # Malformed receipt payloads are not safe to archive as evidence.
+                if claims_file.is_dir() and not claims_file.is_symlink():
+                    shutil.rmtree(claims_file)
+                else:
+                    claims_file.unlink(missing_ok=True)
         if category or assess is not None:
             # Keep the original semantic input, reductions and supplied nearby
             # variations, not just RNG states or a chosen reduced replay input.

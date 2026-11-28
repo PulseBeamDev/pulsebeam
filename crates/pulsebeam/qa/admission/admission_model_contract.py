@@ -1,17 +1,20 @@
-"""Qualify the finite admission model, its reached witness, and its weak-rule control."""
+"""Qualify finite TLC results against the exact model and requested checks."""
 
 import argparse
+from dataclasses import dataclass, replace
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
+import time
+
+from proof_receipt import proof_identity, write_receipt
 
 
 DOMAIN = """\
-SPECIFICATION Spec
-CHECK_DEADLOCK FALSE
 CONSTANTS
     Peers = {peerA, peerB}
     CutoffShards = {shardA, shardB}
@@ -19,41 +22,250 @@ CONSTANTS
     Incumbent = incumbent
     None = absent
 """
-SAFETY = ["TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner"]
+SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
+          "ObservedCutoffMatchesAttempt")
+
+# TLC 2.19, tlc2.output.EC and MP (revision 5a47802).
+VERSION, BFS, INIT, FINISHED = 2262, 2187, 2189, 2186
+INIT_DONE = (2190, 2191)
+SUCCESS, STATS = 2193, 2199
+TEMPORAL_START, TEMPORAL_END = 2192, 2267
+INVARIANT_VIOLATED, TRACE_HEADER = 2110, 2121
+START = re.compile(r"@!@!@STARTMSG (\d+):(\d+) @!@!@")
+END = re.compile(r"@!@!@ENDMSG (\d+) @!@!@")
+QUEUE = re.compile(r"([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue\.")
+COMPLETE_TEMPORAL = re.compile(r"Checking (?:\d+ )?temporal properties for the complete state space with ([\d,]+) total distinct states at .+")
 
 
-def run(tlc, model, output, name, *, weak=False, additional=(), violation=None):
-    with tempfile.TemporaryDirectory(prefix="pulsebeam-admission-") as temp:
-        root = Path(temp)
-        shutil.copyfile(model, root / model.name)
-        config = root / "Model.cfg"
-        config.write_text(DOMAIN + "    AllowPrematureCommit = " + ("TRUE\n" if weak else "FALSE\n")
-                          + "INVARIANTS " + " ".join([*SAFETY, *additional]) + "\n")
-        result = subprocess.run([tlc, "-workers", "1", "-fp", "0", "-config", config.name, model.stem],
-                                cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=45)
-        (output / f"{name}.log").write_text(result.stdout)
-        if violation is None:
-            matched = result.returncode == 0 and "No error has been found." in result.stdout
+class Rejected(ValueError):
+    """A run that did not establish the requested result."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Rejected(reason)
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    module: str
+    invariants: tuple[str, ...]
+    property: str | None = None
+    constants: str = ""
+    check_deadlock: bool = True
+    violation: str | None = None
+
+    def config(self):
+        lines = ["SPECIFICATION Spec", "CHECK_DEADLOCK " + ("TRUE" if self.check_deadlock else "FALSE")]
+        if self.constants:
+            lines.extend(self.constants.splitlines())
+        if self.invariants:
+            lines.append("INVARIANTS " + " ".join(self.invariants))
+        if self.property:
+            lines.append(f"PROPERTY {self.property}")
+        return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class Run:
+    config: str
+    source: Path
+    model_sha256: str
+    exit_code: int | None
+    log: str
+
+
+@dataclass(frozen=True)
+class Event:
+    code: int
+    severity: int
+    payload: str
+
+
+def parse(log):
+    events, outside = [], []
+    header = None
+    for line in log.splitlines():
+        if start := START.fullmatch(line):
+            require(header is None, "nested TLC message")
+            header = (int(start[1]), int(start[2]))
+            payload = []
+        elif end := END.fullmatch(line):
+            require(header and header[0] == int(end[1]), "unmatched TLC message terminator")
+            events.append(Event(*header, "\n".join(payload)))
+            header = None
+        elif line.startswith("@!@!@"):
+            raise Rejected("malformed TLC message marker")
+        elif header:
+            payload.append(line)
         else:
-            names = re.findall(r"^Error: Invariant (\w+) is violated\.$", result.stdout, flags=re.MULTILINE)
-            matched = result.returncode == 12 and names == [violation]
-        if not matched:
-            raise AssertionError(f"{name}: unexpected TLC exit {result.returncode}\n{result.stdout}")
-        print(f"{name}: " + (f"reached {violation}" if violation else "all invariants hold"))
+            outside.append(line)
+    require(header is None, "truncated TLC message")
+    return events, outside
+
+
+def accept(run, check, model_sha256):
+    require(run.source.name == f"{check.module}.tla" and run.model_sha256 == model_sha256,
+            "wrong model input")
+    require(run.config == check.config(), "configuration does not match the requested specification and checks")
+    require(run.exit_code is not None, "TLC timed out")
+    events, outside = parse(run.log)
+    require(outside.count(f"Parsing file {run.source}") == 1, "TLC did not parse the staged model")
+    require(events and events[0].code == VERSION
+            and re.fullmatch(r"TLC2 Version 2\.19 .+\(rev: 5a47802\)", events[0].payload),
+            "wrong TLC version")
+    codes = [event.code for event in events]
+    require(codes.count(BFS) == codes.count(INIT) == codes.count(FINISHED) == 1
+            and codes[-1] == FINISHED, "incomplete breadth-first run")
+    initial = [i for i, event in enumerate(events) if event.code in INIT_DONE]
+    require(len(initial) == 1 and codes.index(BFS) < codes.index(INIT) < initial[0],
+            "incomplete initial-state generation")
+    errors = [event for event in events if event.severity in (1, 2)]
+    if check.violation:
+        require(check.violation in check.invariants and not check.property, "invalid invariant control")
+        diagnostics = [event for event in errors if event.code != TRACE_HEADER]
+        require(run.exit_code == 12 and SUCCESS not in codes and diagnostics == [
+            Event(INVARIANT_VIOLATED, 1, f"Invariant {check.violation} is violated.")
+        ] and any(event.severity == 4 for event in events[initial[0] + 1:]),
+            f"TLC did not reach the named invariant violation {check.violation}")
+        return {"violated_invariant": check.violation}
+
+    require(run.exit_code == 0 and not errors and codes.count(SUCCESS) == codes.count(STATS) == 1
+            and initial[0] < codes.index(SUCCESS) < codes.index(STATS), "TLC did not complete successfully")
+    counts = QUEUE.fullmatch(events[codes.index(STATS)].payload)
+    require(counts is not None, "missing proof of queue exhaustion")
+    generated, distinct, queued = (int(count.replace(",", "")) for count in counts.groups())
+    require(generated >= distinct > 0 and queued == 0, "TLC did not exhaust a nonempty state queue")
+    temporal = [event for event in events if event.code in (TEMPORAL_START, TEMPORAL_END)]
+    if check.property:
+        require(len(temporal) >= 2 and temporal[-1].code == TEMPORAL_END
+                and temporal[-2].code == TEMPORAL_START, "temporal checking did not finish")
+        complete = COMPLETE_TEMPORAL.fullmatch(temporal[-2].payload)
+        require(complete and int(complete[1].replace(",", "")) == distinct
+                and initial[0] < events.index(temporal[-2]) < events.index(temporal[-1]) < codes.index(SUCCESS),
+                "temporal check did not cover the complete state space")
+    else:
+        require(not temporal, "unexpected temporal check in safety-only run")
+    return {"generated": generated, "distinct": distinct, "queued": queued, "property": check.property}
+
+
+def run(tlc, model, output, check):
+    with tempfile.TemporaryDirectory(prefix="pulsebeam-admission-", dir=os.environ["TEST_TMPDIR"]) as temp:
+        root = Path(temp).resolve()
+        source = root / model.name
+        source.write_bytes(model.read_bytes())
+        config = root / "Model.cfg"
+        config.write_text(check.config())
+        command = [tlc, "-tool", "-workers", "1", "-fp", "0", "-config", config.name, source.stem]
+        start = time.monotonic_ns()
+        try:
+            result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=45)
+            log, exit_code = result.stdout, result.returncode
+        except subprocess.TimeoutExpired as error:
+            log = (error.stdout or b"").decode(errors="replace")
+            exit_code = None
+        elapsed_ms = (time.monotonic_ns() - start) // 1_000_000
+        observed = Run(config.read_text(), source, hashlib.sha256(source.read_bytes()).hexdigest(), exit_code, log)
+        (output / f"{check.name}.log").write_text(log)
+        (output / f"{check.name}.cfg").write_text(observed.config)
+        try:
+            evidence = accept(observed, check, hashlib.sha256(model.read_bytes()).hexdigest())
+        except Rejected as error:
+            raise Rejected(f"{check.name}: {error} (exit {exit_code})\n{log}") from error
+        (output / f"{check.name}.json").write_text(json.dumps({
+            "model": check.module, "model_sha256": observed.model_sha256,
+            "config_sha256": hashlib.sha256(observed.config.encode()).hexdigest(),
+            "invariants": check.invariants, "check_deadlock": check.check_deadlock,
+            "exit_code": exit_code, "result": evidence,
+        }, indent=2) + "\n")
+        print(f"{check.name}: {evidence}")
+        return observed, evidence, elapsed_ms
+
+
+def publish(output, owner, check, result):
+    observed, evidence, elapsed_ms = result
+    identity = proof_identity(
+        owner=f"//crates/pulsebeam:{owner}", engine="tlc",
+        sources={observed.source.name: observed.model_sha256,
+                 "Model.cfg": hashlib.sha256(observed.config.encode()).hexdigest()},
+        features=("bfs", "workers=1", "fp=0", f"check_deadlock={check.check_deadlock}"),
+        tools={"tlc": "2.19 (5a47802)"},
+        properties=check.invariants + ((check.property,) if check.property else ()),
+    )
+    write_receipt(output, identity,
+                  domain=f"{check.module}: finite reachable state space of the recorded Model.cfg",
+                  trust=("TLC fingerprinting", "configured specification and finite constants"),
+                  cost={"generated": evidence["generated"], "distinct": evidence["distinct"],
+                        "elapsed_ms": elapsed_ms})
+
+
+def reject(description, observed, expected, model_sha256, reason):
+    try:
+        accept(observed, expected, model_sha256)
+    except Rejected as error:
+        if str(error) != reason:
+            raise
+        print(f"{description}: rejected ({error})")
+    else:
+        raise AssertionError(f"{description}: accepted a result without the requested proof")
+
+
+def result_contract(tlc, model, output):
+    expected = Check("complete", "ResultContract", ("TypeOK",), property="Settled")
+    model_sha256 = hashlib.sha256(model.read_bytes()).hexdigest()
+    result = run(tlc, model, output, expected)
+    complete = result[0]
+    reject("truncated TLC output", replace(complete, log=complete.log.rsplit("\n", 2)[0]), expected,
+           model_sha256, "truncated TLC message")
+    missing, _, _ = run(tlc, model, output, replace(expected, name="no-invariant", invariants=()))
+    reject("missing invariant", missing, expected, model_sha256,
+           "configuration does not match the requested specification and checks")
+    publish(output, "tlc_result_contract", expected, result)
+
+
+def admission_check(name, *, attempts=2, revisions=1, generations=2, witness=None,
+                    allow_stale=False, allow_early=False):
+    constants = DOMAIN + (
+        f"    MaxAttempts = {attempts}\n"
+        f"    MaxRevision = {revisions}\n"
+        f"    MaxGeneration = {generations}\n"
+        f"    TrackWitnesses = {str(witness is not None).upper()}\n"
+        f"    AllowPriorGeneration = {str(allow_stale).upper()}\n"
+        f"    AllowPrematureCommit = {str(allow_early).upper()}\n"
+    )
+    invariants = (*SAFETY, witness) if witness else SAFETY
+    violation = ("ObservedCutoffMatchesAttempt" if allow_stale else
+                 "ExclusivePhysicalOwner" if allow_early else witness)
+    return Check(name, "AdmissionReplacement", invariants, check_deadlock=False,
+                 constants=constants, violation=violation)
+
+
+def admission_contract(tlc, model, output):
+    safe = admission_check("safe")
+    result = run(tlc, model, output, safe)
+    controls = (
+        admission_check("refusal-release-complete", generations=1, witness="FullWitnessNotReached"),
+        admission_check("abort-after-final-cutoff", attempts=1, generations=1, revisions=0,
+                        witness="AbortAfterRetirementNotReached"),
+        admission_check("stale-attempt", revisions=0, allow_stale=True),
+        admission_check("early-install", attempts=1, generations=1, revisions=0, allow_early=True),
+    )
+    for check in controls:
+        run(tlc, model, output, check)
+    publish(output, "admission_model", safe, result)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tlc", type=Path)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--result-contract", action="store_true")
     args = parser.parse_args()
     output = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
-    tlc, model = args.tlc.resolve(), args.model.resolve()
-    run(tlc, model, output, "safe")
-    run(tlc, model, output, "positive-witness", additional=("FullWitnessNotReached",),
-        violation="FullWitnessNotReached")
-    run(tlc, model, output, "premature-commit", weak=True, violation="ExclusivePhysicalOwner")
+    check = result_contract if args.result_contract else admission_contract
+    check(args.tlc.resolve(), args.model.resolve(), output)
 
 
 if __name__ == "__main__":

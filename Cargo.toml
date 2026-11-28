@@ -28,6 +28,7 @@ members = [
   "agents/pulsebeam-agent-native",
   "agents/pulsebeam-agent-quic",
   "tools/rust/wasm_proof",
+  "tools/verus",
   "server/rust",
   "server/auth",
 ]
@@ -76,6 +77,8 @@ pulsebeam-proto = { package = "pulsebeam-proto", version = "0.3.2", path = "crat
 
 
 [patch.crates-io]
+# The published derive crate pins an indexmap older than the workspace supports.
+bolero-generator-derive = { git = "https://github.com/camshaft/bolero.git", rev = "968b6b3510acbc22123e035278b1665e671a4c21" }
 # dimpl = { git = "https://github.com/PulseBeamDev/dimpl.git", branch = "patch/0.2.1" }
 # str0m = { path = "../str0m" }
 # [patch."https://github.com/algesten/str0m.git"]

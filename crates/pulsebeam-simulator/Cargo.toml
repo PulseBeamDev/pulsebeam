@@ -37,6 +37,7 @@ opusic-sys.workspace = true
 pin-project-lite = "0.2.17"
 rand.workspace = true
 str0m.workspace = true
+bolero-generator = "=0.13.6"
 proptest = "1.11.0"
 pulsebeam = { path = "../pulsebeam", features = ["sim"] }
 pulsebeam-agent-native = { path = "../../agents/pulsebeam-agent-native", features = ["sim"] }
@@ -50,7 +51,9 @@ pulsebeam-runtime = { path = "../pulsebeam-runtime", features = ["sim"] }
 pulsebeam-testdata = { path = "../pulsebeam-testdata" }
 pulsebeam-udp = { path = "../pulsebeam-udp", features = ["sim"] }
 reqwest = "0.13.4"
+serde.workspace = true
 serde_json = "1.0.150"
+sha2.workspace = true
 tempfile = "3.24"
 tokio.workspace = true
 tokio-util.workspace = true

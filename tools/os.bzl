@@ -23,7 +23,17 @@ filegroup(
 )
 
 filegroup(name = "linker", srcs = ["bin/mold", "mold-path"])
-exports_files(["mold-path"])
+exports_files(["mold-path", "lib/ld-linux-x86-64.so.2"])
+filegroup(
+    name = "proof_runtime",
+    srcs = [
+        "lib/libc.so.6", "lib/libdl.so.2",
+        "lib/libgcc_s.so.1", "lib/libm.so.6", "lib/libpthread.so.0",
+        "lib/librt.so.1", "lib/libstdc++.so.6", "lib/libz.so.1",
+    ],
+)
+
+filegroup(name = "proof_headers", srcs = glob(["include/**"]))
 """,
     )
     nixpkgs_package(

@@ -220,6 +220,57 @@ fn positive_target_enforces_one_aggregate_minimum_but_zero_still_suspends() {
 }
 
 #[test]
+fn unhealthy_video_ladder_preserves_seeded_demand_and_budget() {
+    // Proptest 1.11.0 replay from 2ef81490, then the recorded minimal case.
+    for (rates, slot_count, budget, desired, used, forwarded) in [
+        (
+            [1_959_303, 1_669_180, 1_044_473],
+            2,
+            5_292_658,
+            2_321_051,
+            2_088_946,
+            Some(LayerQuality::Low),
+        ),
+        ([1, 1, 1], 1, 0, 1, 0, None),
+    ] {
+        let (track, mut states) = camera();
+        for (quality, rate) in [LayerQuality::High, LayerQuality::Medium, LayerQuality::Low]
+            .into_iter()
+            .zip(rates)
+        {
+            state_of_mut(&mut states, track.by_quality(quality).unwrap())
+                .update_for_test()
+                .bitrate(rate)
+                .set_inactive(true);
+        }
+        let mut keys = SlotMap::<DownstreamSlotKey, ()>::with_key();
+        let views: Vec<_> = ["a", "b"]
+            .into_iter()
+            .take(slot_count)
+            .map(|mid| SlotView {
+                max_height: 180,
+                min_height: 0,
+                current_stream: track
+                    .by_quality(LayerQuality::Low)
+                    .map(TrackLayer::stream_id),
+                current_quality: LayerQuality::Low,
+                ..view(&track, keys.insert(()), mid, 0)
+            })
+            .collect();
+        let engine = AllocationEngine::new(&views, &states);
+        let decisions = engine.run_compute(Bitrate::from(budget), &views);
+        assert_eq!(engine.run_desired(&views), Bitrate::from(desired));
+        assert_eq!(
+            AllocationEngine::used_bitrate(&decisions),
+            Bitrate::from(used)
+        );
+        for slot in &views {
+            assert_eq!(forwarded_quality(decisions[slot.key]), forwarded);
+        }
+    }
+}
+
+#[test]
 fn lower_priority_minimum_outranks_higher_priority_upgrade() {
     let (track, states) = camera();
     let mut keys = SlotMap::<DownstreamSlotKey, ()>::with_key();

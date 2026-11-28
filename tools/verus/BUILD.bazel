@@ -1,0 +1,21 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+exports_files(["host_contract.py", "host_proof.rs"], visibility = ["//tools:__pkg__"])
+
+filegroup(
+    name = "cargo_metadata_inputs",
+    srcs = ["Cargo.toml", "host_erasure.rs", "host_proof.rs"],
+    visibility = ["//:__pkg__"],
+)
+
+rust_binary(
+    name = "host_erasure",
+    testonly = True,
+    srcs = ["host_erasure.rs", "host_proof.rs"],
+    crate_root = "host_erasure.rs",
+    edition = crate_edition(),
+    aliases = aliases(),
+    deps = all_crate_deps(normal = True),
+    visibility = ["//tools:__pkg__"],
+)

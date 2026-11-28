@@ -39,6 +39,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = [
         "src/tests/histories/admission-replacement.history",
+        "src/tests/locked-corpus.json",
         "src/tests/properties.regressions",
         "//crates/pulsebeam-testdata:live_video_replay_inputs",
     ],
@@ -117,6 +118,29 @@ py_test(
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
     exec_properties = {"cpu_count": str(SIMULATION_JOBS), "memory_kb": str(SIMULATION_JOBS * 1024 * 1024)},
+)
+
+test_suite(name = "property_corpus_contract", tests = [":media_fast"])
+
+py_test(
+    name = "scenario_driver_contract",
+    srcs = ["scripts/scenario_driver_contract.py"],
+    main = "scripts/scenario_driver_contract.py",
+    args = ["$(rootpath :sim_binary)", "$(rootpath src/tests/locked-corpus.json)"],
+    data = [":sim_binary", "src/tests/locked-corpus.json"],
+    size = "small",
+    tags = ["manual"],
+)
+
+# Focused receipt qualification only. media_fast already runs both scenarios.
+py_test(
+    name = "media_receipt_contract",
+    srcs = ["scripts/media_receipt_contract.py"],
+    main = "scripts/media_receipt_contract.py",
+    args = ["$(rootpath //tools:run-simulations.py)", "$(rootpath :sim_binary)"],
+    data = ["//tools:run-simulations.py", ":sim_binary"],
+    size = "small",
+    tags = ["manual"],
 )
 
 py_test(

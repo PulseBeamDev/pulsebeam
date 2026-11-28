@@ -1,0 +1,12 @@
+[package]
+name = "pulsebeam-verus-host"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "host-erasure"
+path = "host_erasure.rs"
+
+[dependencies]
+vstd = "=0.0.0-2026-11-22-0344"

@@ -1,0 +1,1187 @@
+{
+  "legacy_proptest": "1.11.0",
+  "property_families": {
+    "tests::properties::slow::a_cheap_co_tenant_is_not_starved": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 4000000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "b8031616d9144372586ab9d6dd0d3b8eb86d775ab843f459f4e3b9a8b8e30a2d"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 1400000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "daa26449d19139eb42619d9b25c28b243e69395bd396d5b6ea7d02171c2707b2"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 4000000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "d49e16bf8eb5501c080432bc1f92d8583a0998bb9e6b20bf05c46713b55fe3fd"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": true,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "PeerRejoin",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "e9d0b9b4f4ffa67e10c18343e4ef1b8a66c563a516bf38276cd50f9e2ad89049"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "PeerCrash",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "cadb92c2ab550179194fdcea0eee10bb6bd8df5e8cad8e6905383a4c356b4643"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 4000000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Fiber",
+          "placement": "MultiShard"
+        },
+        "sha256": "df2d4f3550895712de43b87b01674f3e9f78e5af6a5bace533e9bd8804f9f59a"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 4000000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "5e5a8628af1baca5ec7064c0a50c8c11a0d4b762f0a5e60e6215bef9cfa703fb"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "cheap_cotenant",
+        "premise": {
+          "accepted": true,
+          "cotenant_reached": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": true,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Fiber",
+          "placement": "MultiShard"
+        },
+        "sha256": "4b03410d71f935341689f49a0d367aafc4b0cf5efb8fcc1373c0847ca0b97c03"
+      }
+    ],
+    "tests::properties::slow::a_link_that_can_carry_the_floor_renders_something": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 400000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerCrash",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "69453ff8ba3a0db7fef0f3cac271a3433d9edd7191d3cd099bfd715835e1cdbc"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Fiber",
+          "placement": "SingleShard"
+        },
+        "sha256": "5cbd5ab9dbe5810b85e05c7ff17fd4b9bd091926add4b85af6d30588d77c8fa0"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "c78775dfefee0444ace55765cc43ed4e148bcfa41ad16e8dfd3697a120a94288"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2500000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "37d3646e350626755fbd93aad88eb63bdc551d91bc45e26c10270f267be858fb"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 1250000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "b44ee42bf5d0a93375cd31da15e6568998d49a7129da1f603f9dd7d2b8f58c7c"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 1250000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "136b50e12055cd54a4d4c5a8bd3e7573b44f86435733555ee9d9d6a00e908a9a"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 150000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "PeerStorm",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "601ba81d6e98297ff5fb40cdf570aeb09959345b14622dbe022d781037d21b92"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "renders_floor",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2650000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "PeerCrash",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "1c08ca6010a076421890ce7f22e3a276949bcec4a1b27fad43eae808ffd6708a"
+      }
+    ],
+    "tests::properties::slow::a_temporal_stream_is_not_blank_on_a_tight_link": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "e0fdf01e4ddac3650f28612479b1a3e08aac5313e484077cc99864d387ad7d7b"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 150000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "aa03344d0c8f115e4876bb2d2c7cc6eeac0ed49ea8f7b0b412183bb1eaaad20b"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "e0fdf01e4ddac3650f28612479b1a3e08aac5313e484077cc99864d387ad7d7b"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 400000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "ceef3badabb4e44364c89b0e7ed644ae41fca70e8c68e9f4e7ae66c165294fee"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "5adcf514a445cfe429636b6f1a3614976ca6bdd35c722808cee95dd979325808"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 165000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "5adcf514a445cfe429636b6f1a3614976ca6bdd35c722808cee95dd979325808"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 150000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "f72b7a3156b648c01a556aab8bab05bfe2a8a10c06741e686f0ce9dca35ab9c8"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "temporal_shedding",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 400000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": true
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "ceef3badabb4e44364c89b0e7ed644ae41fca70e8c68e9f4e7ae66c165294fee"
+      }
+    ],
+    "tests::properties::slow::ample_links_preserve_delivery_allocation_and_peer_churn": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 1400000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "83cc5ec0f40a8975d30b2a227a5df02cceee251f4b5ab37da1135b56ddce10af"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2500000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Fiber",
+          "placement": "SingleShard"
+        },
+        "sha256": "eb7c658163ab2abfb22eeb50d0903ada5f571a99189f18aa677bb00755a3af77"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2500000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "e6e35bb7fa2e603cc100f1a2c54342f83be209b72afd637cd94f8c4f07569598"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "87e92ea9456dd18133284a59e72b30e2ae9f9c1ec5db4c23f67097ca74b1583b"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": false,
+          "reason": "utilisation.is_some_and(|utilisation| utilisation < 50.0)"
+        },
+        "scenario": {
+          "capacity_bps": 2650000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "cade5617923e164ae1a02e21f6799d44ab8d1a02828c3c22f6b7b7001f4f986a"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": false,
+          "reason": "utilisation.is_some_and(|utilisation| utilisation < 50.0)"
+        },
+        "scenario": {
+          "capacity_bps": 2650000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "9458607b7ac925dfcfb889ad7982ba0633973ec65fb3e6192e8bdbecd39863a5"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": false,
+          "reason": "utilisation.is_some_and(|utilisation| utilisation < 50.0)"
+        },
+        "scenario": {
+          "capacity_bps": 400000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "PeerStorm",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "a6bad30b31876d00806605e2bc9894f962827b84dabda277ce20626d90219f5d"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "subscribed_stream",
+        "premise": {
+          "accepted": false,
+          "reason": "scenario.fault != Fault::Outage"
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "Outage",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "be144427e7bf1e2bd4a027c55442e4b77d61a96ca625d4e3a0707d447d602777"
+      }
+    ],
+    "tests::properties::slow::contended_cameras_decode_at_their_requested_sizes": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerRejoin",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "1d8532e0f6eb658d80194223c46fbfdf497841650ccdcc9862682ee7fbed4b29"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerCrash",
+          "path": "Fiber",
+          "placement": "SingleShard"
+        },
+        "sha256": "ac3043f3152412db396051da63ea1c26f097639931b6958a7b0114564e2022f1"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "Outage",
+          "path": "Fiber",
+          "placement": "MultiShard"
+        },
+        "sha256": "bca95c1b775d5d98aaa5e1fd16c758b02f6fd1b7e57c4f9758de32be5d88cc64"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerStorm",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "58d93b2f886536ae40989b2e7c9ee811a007aa29b2a7b21f3793ab4a0ccc7091"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "Outage",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "728845fafe49951312ea8c4ce12b7323bcf6115ce50a988766ed5d1d14ce9876"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerStorm",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "1278277e5639e588c95778db0de7a3eeb6fbb1eb8cb17c6a25589b394991f833"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerCrash",
+          "path": "Fiber",
+          "placement": "MultiShard"
+        },
+        "sha256": "e1ccb5a8a87e774e6c0559caf771de48aa35d4a705a8851e8d60fab539da5b6e"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "contended_sizes",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 550000,
+          "demand": {
+            "contended": true,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "PeerRejoin",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "f9122e243737df3e1a5e74618dd5876b1a8ab7bc6e8c2a538607f1c25178e4a8"
+      }
+    ],
+    "tests::properties::slow::sharding_does_not_change_who_is_served": [
+      {
+        "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 1400000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 360,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "83cc5ec0f40a8975d30b2a227a5df02cceee251f4b5ab37da1135b56ddce10af"
+      },
+      {
+        "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2500000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Fiber",
+          "placement": "SingleShard"
+        },
+        "sha256": "eb7c658163ab2abfb22eeb50d0903ada5f571a99189f18aa677bb00755a3af77"
+      },
+      {
+        "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2500000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "SingleShard"
+        },
+        "sha256": "e6e35bb7fa2e603cc100f1a2c54342f83be209b72afd637cd94f8c4f07569598"
+      },
+      {
+        "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "87e92ea9456dd18133284a59e72b30e2ae9f9c1ec5db4c23f67097ca74b1583b"
+      },
+      {
+        "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2650000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "MultiShard"
+        },
+        "sha256": "cade5617923e164ae1a02e21f6799d44ab8d1a02828c3c22f6b7b7001f4f986a"
+      },
+      {
+        "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 2650000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 720,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Cellular",
+          "placement": "SingleShard"
+        },
+        "sha256": "9458607b7ac925dfcfb889ad7982ba0633973ec65fb3e6192e8bdbecd39863a5"
+      },
+      {
+        "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 400000,
+          "demand": {
+            "contended": false,
+            "screenshare": false,
+            "target_height": 180,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "238877fcbda15057f7d87b48625398a23d3c6408d5f26e6fdc65bfd5efe0cfc2"
+      },
+      {
+        "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+        "namespace": "shard_equiv",
+        "premise": {
+          "accepted": true
+        },
+        "scenario": {
+          "capacity_bps": 8000000,
+          "demand": {
+            "contended": false,
+            "screenshare": true,
+            "target_height": 1080,
+            "temporal": false
+          },
+          "fault": "None",
+          "path": "Wifi",
+          "placement": "MultiShard"
+        },
+        "sha256": "87e92ea9456dd18133284a59e72b30e2ae9f9c1ec5db4c23f67097ca74b1583b"
+      }
+    ]
+  },
+  "required_histories": [
+    {
+      "applied": 13,
+      "cc": null,
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim replacement\nop join 0\nop audio manual adaptive 0\nop audio-progress\nop hold 0\nop pressure\nop receive 1\nop receive 0\nop receive\nop repeat\nop release 0\nop receive 1\nop audio auto adaptive 0\nop audio-progress\n",
+      "lane": "forced-0",
+      "reached": [
+        "audio-automatic-fresh-decode",
+        "audio-manual-fresh-decode",
+        "bounded-public-producer-settlement",
+        "bounded-signaling-input-burst-issued",
+        "converged-fresh-all-receivers-and-bystander",
+        "cross-lane-pressure-before-repair",
+        "outstanding-replacement",
+        "outstanding-withdrawal"
+      ],
+      "sha256": "6a90c1423cb4860235be1fc88b939998c2bafb9574a61aeb7140226a924e179e"
+    },
+    {
+      "applied": 13,
+      "cc": null,
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim generation\nop join 0\nop audio manual adaptive 0\nop audio-progress\nop receive 1\nop hold 1\nop pressure\nop pause 100\nop crash 0\nop readmit 0\nop release 1\nop receive 1\nop audio auto adaptive 0\nop audio-progress\n",
+      "lane": "forced-1",
+      "reached": [
+        "audio-automatic-fresh-decode",
+        "audio-manual-fresh-decode",
+        "bounded-public-producer-settlement",
+        "bounded-signaling-input-burst-issued",
+        "converged-fresh-all-receivers-and-bystander",
+        "cross-lane-pressure-before-repair",
+        "explicit-readmission",
+        "previous-generation-in-flight"
+      ],
+      "sha256": "4d751853ee05dbf610912424c48cdf122c743b43a0c97709947f289fb83360fb"
+    },
+    {
+      "applied": 9,
+      "cc": null,
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim stall\nop audio manual adaptive 0\nop audio-progress\nop stall\nop pressure\nop receive\nop pause 500\nop receive 0\nop audio auto adaptive 0\nop audio-progress\n",
+      "lane": "forced-2",
+      "reached": [
+        "audio-automatic-fresh-decode",
+        "audio-manual-fresh-decode",
+        "bounded-public-producer-settlement",
+        "bounded-signaling-input-burst-issued",
+        "controller-stall-consumed-once",
+        "converged-fresh-all-receivers-and-bystander",
+        "cross-lane-pressure-before-repair",
+        "issued-during-consumed-stall",
+        "unrelated-fresh-during-stall"
+      ],
+      "sha256": "8395f392654a9df52cf3168ea7ef9da3ba2dbb46f3cca79a68a36e3a4b9e7fbc"
+    },
+    {
+      "applied": 7,
+      "cc": null,
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim materialization\nop audio manual adaptive 0\nop audio-progress\nop fail-admission\nop pressure\nop retry\nop audio auto adaptive 0\nop audio-progress\n",
+      "lane": "forced-3",
+      "reached": [
+        "application-admission-failed-once",
+        "audio-automatic-fresh-decode",
+        "audio-manual-fresh-decode",
+        "bounded-public-producer-settlement",
+        "bounded-signaling-input-burst-issued",
+        "converged-fresh-all-receivers-and-bystander",
+        "cross-lane-pressure-before-repair",
+        "failed-admission-has-no-identity",
+        "planned-admission-retry"
+      ],
+      "sha256": "1f6b9ba15468f8c09985bd13081c4b7bbaca71c15fc0da38c3676e68e1434af6"
+    },
+    {
+      "applied": 25,
+      "cc": "c427bf6d995e252348c7c4d225d9e22e22f7a4fed0612c96540d9ddb11da1642",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim replacement\nop declare-data latest\nop send-data latest 0\nop join 0\nop receive 1\nop replace-source 0\nop release-source 0\nop receive 0\nop hold 0\nop receive 1\nop receive 0\nop receive\nop repeat\nop replace-data latest\nop send-data latest 1\nop release 0\nop receive 1\nop join 2\nop join 1\nop receive 0 1 2 3\nop leave 1\nop receive 0 1 3\nop repeat\nop crash 2\nop receive\nop crash 0\n",
+      "lane": "retained-0",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "fresh-replacement-source-after-retired-close",
+        "outstanding-replacement",
+        "outstanding-withdrawal",
+        "source-input-replaced-same-admission",
+        "source-service-established-before-owner-operation",
+        "topic-latest-established-payload-service",
+        "topic-latest-fresh-replacement-owner-delivery",
+        "topic-latest-fresh-replacement-owner-delivery-during-pending",
+        "topic-latest-mode-delivery",
+        "topic-latest-old-owner-released"
+      ],
+      "sha256": "5fb94c94f9a9e16ebc8b9c6b1db3fa99dd24639411d5bccc3522ee08313500c2"
+    },
+    {
+      "applied": 18,
+      "cc": "351e24eaff446ab500e264f396272c99aad7333b7d2aeda84d11ffca499a286f",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 0\nop receive 0 1\nop repeat\nop join 2\nop receive 0 1 3\nop crash 2\nop receive 0 1\nop replace-data lossy\nop send-data lossy 1\nop repeat\nop readmit 2\nop leave 2\nop receive\nop readmit 2\nop receive 0 1 3\nop repeat\n",
+      "lane": "retained-1",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "209af05d145b437e10a24a7023fe34cefa40f7bfd64a85ee60fe6dbe7cca9ebf"
+    },
+    {
+      "applied": 16,
+      "cc": "e8b1ec1ed6a54b08f2836f0d35bec691475950057e6543b386de63b05763b346",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 2\nop receive 0 3\nop join 1\nop leave 2\nop receive 0 2\nop crash 1\nop replace-data lossy\nop send-data lossy 1\nop receive\nop join 0\nop receive 0 1\nop repeat\nop readmit 1\nop receive 0 1 2\n",
+      "lane": "retained-2",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "b24f2edaf175df0151de5ecd1133ab4bc82d0a4d3fd0465dc9d4254c045ee0eb"
+    },
+    {
+      "applied": 16,
+      "cc": "1cf9f1d382008b76b70d3841221da5a8c7733a3de33822762c33f52dcf6c3700",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 2\nop receive\nop join 1\nop receive 0 2 3\nop repeat\nop crash 1\nop replace-data lossy\nop send-data lossy 1\nop receive\nop leave 2\nop readmit 1\nop receive 0 2\nop readmit 2\nop receive 0 2 3\n",
+      "lane": "retained-3",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "a22a4986de5f004b7f5aedf1fdf992c2e0ecbeb5007bab7ce0bdc7d5318415cd"
+    },
+    {
+      "applied": 14,
+      "cc": "88515d0953da2dc29651d4332526ac0f1c231090d4947be45e0d328aeea9d457",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 1\nop receive\nop leave 1\nop receive 0\nop repeat\nop replace-data lossy\nop send-data lossy 1\nop join 0\nop receive 0 1\nop join 2\nop receive 0 1 3\nop readmit 1\n",
+      "lane": "retained-4",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "c520982fba223240d4e6673e1c448bfd76c330e95941d3332f5495d3154e16c8"
+    },
+    {
+      "applied": 16,
+      "cc": "be6cb751c1d50a3e6eeaa8062fe81854dde804f3acc01df8c4b4367f45b15a73",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 0\nop receive 0 1\nop join 2\nop receive 0 1 3\nop repeat\nop join 1\nop replace-data lossy\nop send-data lossy 1\nop crash 0\nop receive 0 2 3\nop readmit 0\nop receive\nop crash 1\nop receive 0 1 3\n",
+      "lane": "retained-5",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "835d05585d03f57967f15bbea292accd15b6ee9ee13ac7c606fb0d38c6e83da8"
+    },
+    {
+      "applied": 12,
+      "cc": "dbb2bd535077c71a6b67ca1256a0a3eea4a08d6fdc12f59ff1c40ab72e73af78",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim exploration\nop declare-data lossy\nop send-data lossy 0\nop join 0\nop crash 0\nop readmit 0\nop join 1\nop replace-data lossy\nop send-data lossy 1\nop receive\nop leave 1\nop receive 0 1\nop repeat\n",
+      "lane": "retained-6",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "topic-lossy-established-payload-service",
+        "topic-lossy-fresh-replacement-owner-delivery",
+        "topic-lossy-mode-delivery",
+        "topic-lossy-old-owner-released"
+      ],
+      "sha256": "4367a445030071b7746e74275f275f63ad0168470e3aa0910731d122297ea024"
+    },
+    {
+      "applied": 28,
+      "cc": "d992ffe1849730d6d8e5ac77f6d96e75b2cfed67f9217222d432915d7d81d8af",
+      "history": "pulsebeam-history-v3\nseed 3735928559\ncase tests::histories::required_intent_histories\nclaim replacement\nop declare-data latest\nop send-data latest 0\nop join 0\nop receive 1\nop replace-source 0\nop release-source 0\nop receive 0\nop hold 0\nop receive 1\nop receive 0\nop receive\nop repeat\nop replace-data latest\nop send-data latest 1\nop release 0\nop receive 1\nop join 1\nop crash 0\nop readmit 0\nop receive 0 1 2\nop repeat\nop crash 0\nop receive\nop join 2\nop receive 0 2 3\nop repeat\nop readmit 0\nop receive\n",
+      "lane": "retained-7",
+      "reached": [
+        "converged-fresh-all-receivers-and-bystander",
+        "fresh-replacement-source-after-retired-close",
+        "outstanding-replacement",
+        "outstanding-withdrawal",
+        "source-input-replaced-same-admission",
+        "source-service-established-before-owner-operation",
+        "topic-latest-established-payload-service",
+        "topic-latest-fresh-replacement-owner-delivery",
+        "topic-latest-fresh-replacement-owner-delivery-during-pending",
+        "topic-latest-mode-delivery",
+        "topic-latest-old-owner-released"
+      ],
+      "sha256": "e604addf5ec0ab765b9121e2c31094727903af16ef379fa13ebad9b616db513a"
+    }
+  ],
+  "sim_seed": 3735928559,
+  "version": 1
+}

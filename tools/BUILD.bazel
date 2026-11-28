@@ -122,15 +122,29 @@ test_suite(
     tests = [
         ":launcher_contract",
         "//crates/pulsebeam-libwebrtc-sys:native_build_test",
+        "//crates/pulsebeam-transport:fuzz_driver_contract",
     ],
+)
+
+py_test(
+    name = "formal_toolchain_contract",
+    srcs = ["workflow-contract.py"],
+    main = "workflow-contract.py",
+    args = ["--formal-members", "$(rootpath //:formal_members)"],
+    data = ["//:formal_members"],
+    size = "small",
 )
 
 py_test(
     name = "workflow_contract",
     srcs = ["workflow-contract.py"],
     main = "workflow-contract.py",
-    args = ["$(rootpaths //:workflow_inputs)"],
-    data = ["//:workflow_inputs"],
+    args = [
+        "--unrouted-formal-members", "$(rootpath //:unrouted_formal_members)",
+        "--ci-workflow", "$(rootpath //:.github/workflows/ci.yml)",
+        "$(rootpaths //:workflow_inputs)",
+    ],
+    data = ["//:unrouted_formal_members", "//:.github/workflows/ci.yml", "//:workflow_inputs"],
 )
 
 py_binary(name = "scoreboard_parser", srcs = ["//:scripts/bwe-scoreboard.py"], main = "//:scripts/bwe-scoreboard.py")
@@ -182,6 +196,102 @@ py_test(
     main = "tests/rust_pins_test.py",
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
+
+py_library(
+    name = "proof_receipt",
+    srcs = ["proof_receipt.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "proof_receipt_contract",
+    srcs = ["tests/proof_receipt_test.py"],
+    main = "tests/proof_receipt_test.py",
+    deps = [":proof_receipt"],
+)
+
+test_suite(
+    name = "formal_result_contract",
+    tests = [
+        ":kani_host_contract",
+        ":proof_receipt_contract",
+        ":verus_host_contract",
+        "//crates/pulsebeam:admission_model",
+        "//crates/pulsebeam:tlc_result_contract",
+    ],
+)
+
+py_test(
+    name = "verus_host_contract",
+    srcs = ["//tools/verus:host_contract.py"],
+    main = "//tools/verus:host_contract.py",
+    args = [
+        "--driver", "$(rootpath @verus_linux//:rust_verify)",
+        "--version", "$(rootpath @verus_linux//:version.json)",
+        "--z3", "$(rootpath @verus_linux//:z3)",
+        "--rustc", "$(rootpath @verus_sysroot//:bin/rustc)",
+        "--loader", "$(rootpath @nix_sdk//:lib/ld-linux-x86-64.so.2)",
+        "--patchelf", "$(rootpath @native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf)",
+        "--source", "$(rootpath //tools/verus:host_proof.rs)",
+        "--erased", "$(rootpath //tools/verus:host_erasure)",
+    ],
+    data = [
+        "//tools/verus:host_erasure",
+        "//tools/verus:host_proof.rs",
+        "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
+        "@nix_sdk//:lib/ld-linux-x86-64.so.2",
+        "@nix_sdk//:proof_runtime",
+        "@verus_linux//:proof_libraries",
+        "@verus_linux//:rust_verify",
+        "@verus_linux//:version.json",
+        "@verus_linux//:z3",
+        "@verus_sysroot//:bin/rustc",
+        "@verus_sysroot//:sysroot",
+    ],
+    deps = [":proof_receipt"],
+    size = "small",
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+# Reuse the root formal owner; do not execute a second copy of its proof.
+test_suite(name = "verus_result_contract", tests = [":verus_host_contract"])
+
+py_test(
+    name = "kani_host_contract",
+    srcs = ["kani/host_contract.py"],
+    main = "kani/host_contract.py",
+    args = [
+        "--driver", "$(rootpath @kani_linux//:bin/kani-driver)",
+        "--rustc", "$(rootpath @kani_sysroot//:bin/rustc)",
+        "--clang", "$(rootpath @llvm_toolchain_llvm//:bin/clang-20)",
+        "--loader", "$(rootpath @nix_sdk//:lib/ld-linux-x86-64.so.2)",
+        "--patchelf", "$(rootpath @native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf)",
+        "--harness", "$(rootpath kani/host_proof.rs)",
+        "--leaf", "$(rootpath //crates/pulsebeam-core:src/rtp_serial.rs)",
+    ],
+    data = [
+        "kani/host_proof.rs",
+        "//crates/pulsebeam-core:src/rtp_serial.rs",
+        "@kani_linux//:bin/kani-driver",
+        "@kani_linux//:executables",
+        "@kani_linux//:runtime",
+        "@kani_sysroot//:bin/rustc",
+        "@kani_sysroot//:sysroot",
+        "@llvm_toolchain_llvm//:bin/clang-20",
+        "@llvm_toolchain_llvm//:include",
+        "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
+        "@nix_sdk//:lib/ld-linux-x86-64.so.2",
+        "@nix_sdk//:proof_headers",
+        "@nix_sdk//:proof_runtime",
+    ],
+    size = "small",
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    tags = ["block-network"],
+    deps = [":proof_receipt"],
+)
+
+# The protocol checks execute with the same proof already selected by //:formal.
+test_suite(name = "kani_result_contract", tests = [":kani_host_contract"])
 
 py_binary(
     name = "update-rust-pins",

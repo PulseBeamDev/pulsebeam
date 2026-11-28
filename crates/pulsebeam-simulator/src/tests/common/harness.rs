@@ -1403,6 +1403,7 @@ struct ParticipantHandle {
     publishes_video: bool,
     publishes_audio: bool,
     quality_video: Option<(QualityVideoSource, QualityVideoLayer)>,
+    corrupt_video_payload: bool,
     observes_video: bool,
     auto_subscribe: bool,
     video_capacity: usize,
@@ -2191,6 +2192,76 @@ struct RelabelBaseline {
     receivers: BTreeSet<(u64, u64)>,
 }
 
+#[derive(serde::Serialize)]
+struct MediaClaim {
+    predicate: &'static str,
+    source_endpoint: &'static str,
+    receiver_endpoint: &'static str,
+    source_slot: usize,
+    receiver_slot: usize,
+    source_generation: u64,
+    receiver_generation: u64,
+    direction: &'static str,
+    path: &'static str,
+    grade: &'static str,
+    fault: &'static str,
+    sample_min_frames: u64,
+}
+
+impl MediaClaim {
+    fn observe(
+        handles: &PlanHandles,
+        publisher: &str,
+        viewer: &str,
+        decoded: bool,
+        sample_min_frames: u64,
+    ) -> anyhow::Result<Self> {
+        let endpoint = |name: &str| -> anyhow::Result<_> {
+            // Slots are name-sorted fixture participant ordinals, not runtime IDs or addresses.
+            let (index, (_, handle)) = handles
+                .iter()
+                .enumerate()
+                .find(|(_, (key, _))| **key == name)
+                .context("unknown media claim endpoint")?;
+            let generation = handle
+                .shared
+                .observation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|observation| observation.snapshot.generation)
+                .context("media claim requires a live endpoint generation")?
+                .get();
+            Ok((index + 1, generation, handle.corrupt_video_payload))
+        };
+        let (source_slot, source_generation, source_corrupt) = endpoint(publisher)?;
+        let (receiver_slot, receiver_generation, receiver_corrupt) = endpoint(viewer)?;
+        let (predicate, grade) = if decoded {
+            ("source_frames_decoded", "decoded")
+        } else {
+            ("source_frames_received", "encoded")
+        };
+        Ok(Self {
+            predicate,
+            source_endpoint: "native_rtc",
+            receiver_endpoint: "native_rtc",
+            source_slot,
+            receiver_slot,
+            source_generation,
+            receiver_generation,
+            direction: "publish_to_subscribe",
+            path: "single_node",
+            grade,
+            fault: if source_corrupt || receiver_corrupt {
+                "corrupt_h264_payload"
+            } else {
+                "none"
+            },
+            sample_min_frames,
+        })
+    }
+}
+
 async fn execute_plan(
     plan: Vec<Step>,
     handles: &mut PlanHandles,
@@ -2198,6 +2269,7 @@ async fn execute_plan(
     reports: &Mutex<HashMap<&'static str, LinkReport>>,
     server: &mut ServerControl,
     link: LinkProfile,
+    mut media_claims: Option<&mut Vec<MediaClaim>>,
 ) -> anyhow::Result<()> {
     let total = plan.len();
     // Duration of the most recent Run, so interval properties know what window they describe.
@@ -3925,6 +3997,11 @@ async fn execute_plan(
                     actual >= *min_frames,
                     "step {n}/{total} {kind}: {description} ({participant} <- {publisher}): expected at least {min_frames} frames from participant_id {publisher_id}, got {actual}"
                 );
+                if let Some(claims) = media_claims.as_deref_mut() {
+                    claims.push(MediaClaim::observe(
+                        handles, publisher, participant, false, *min_frames,
+                    )?);
+                }
             }
 
             Step::CheckVideoDecodedPublication {
@@ -4139,6 +4216,11 @@ async fn execute_plan(
                         decoded.source.is_some() && decoded.layer.is_some(),
                         "step {n}/{total} {kind}: {description} ({participant} <- {publisher_id}) has pixels but no explicit corpus source/layer identity"
                     );
+                }
+                if let Some(claims) = media_claims.as_deref_mut() {
+                    claims.push(MediaClaim::observe(
+                        handles, publisher, participant, true, *min_frames,
+                    )?);
                 }
             }
 
@@ -6200,6 +6282,7 @@ pub struct LocalNodeSim {
     link: LinkProfile,
     ip_version: turmoil::IpVersion,
     predeclare_topics: bool,
+    media_receipt: bool,
 }
 
 impl Default for LocalNodeSim {
@@ -6223,7 +6306,13 @@ impl LocalNodeSim {
             link: LinkProfile::default(),
             ip_version: turmoil::IpVersion::V4,
             predeclare_topics: true,
+            media_receipt: false,
         }
+    }
+
+    pub fn with_media_receipt(mut self) -> Self {
+        self.media_receipt = true;
+        self
     }
 
     /// Submit topic declarations during the plan instead of the initial offer.
@@ -6342,6 +6431,21 @@ impl LocalNodeSim {
             self.rng_seed
         );
 
+        if self.media_receipt {
+            // These cumulative frame oracles identify a generation only in a fixed topology.
+            assert!(self.rooms.len() == 1 && self.rooms[0].participants.len() == 2);
+            assert!(plan.iter().all(|step| matches!(
+                step,
+                Step::Run { .. }
+                    | Step::CheckVideoReceivedFrom { .. }
+                    | Step::CheckVideoDecodedFrom { .. }
+                    | Step::CheckVideoNotRenderedFrom { .. }
+            )));
+        }
+        let media_receipt = self
+            .media_receipt
+            .then(|| std::env::var_os("PULSEBEAM_SIM_MEDIA_CLAIMS"))
+            .flatten();
         let sim_duration =
             plan.iter()
                 .filter_map(|s| match s {
@@ -6523,6 +6627,7 @@ impl LocalNodeSim {
                             || participant.subscribes && !participant.rids.is_empty(),
                         publishes_audio: participant.audio_level_dbov.is_some(),
                         quality_video: participant.quality_video,
+                        corrupt_video_payload: participant.corrupt_video_payload,
                         observes_video: participant.slots > 0 || participant.subscribes,
                         auto_subscribe: participant.auto_subscribe,
                         video_capacity: participant.slots,
@@ -6563,6 +6668,7 @@ impl LocalNodeSim {
                 commands: server_tx,
                 startup_notifications: startup_rx,
             };
+            let mut media_claims = media_receipt.as_ref().map(|_| Vec::new());
             execute_plan(
                 plan,
                 &mut handles,
@@ -6570,9 +6676,16 @@ impl LocalNodeSim {
                 &reports_inner,
                 &mut server,
                 self.link,
+                media_claims.as_mut(),
             )
-            .await
-            .map_err(Into::into)
+            .await?;
+            if let Some((path, claims)) = media_receipt.zip(media_claims) {
+                if claims.is_empty() {
+                    return Err("media receipt reached no positive assertion".into());
+                }
+                serde_json::to_writer(std::fs::File::create_new(path)?, &claims)?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
         });
 
         let wall_budget = sim_duration * 3 + Duration::from_secs(120);

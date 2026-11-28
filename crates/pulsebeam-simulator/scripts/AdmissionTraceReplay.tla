@@ -1,5 +1,5 @@
 ----------------------- MODULE AdmissionTraceReplay -----------------------
-EXTENDS AdmissionReplacement, Naturals, Sequences
+EXTENDS AdmissionReplacement, Sequences
 
 CONSTANT Trace
 VARIABLE cursor
@@ -7,12 +7,15 @@ VARIABLE cursor
 ReplayInit == Init /\ cursor = 1
 
 Apply(event) ==
-    CASE event[1] = "peer-view" -> PeerView(event[2], event[3])
+    CASE event[1] = "peer-view" -> PeerView(event[2], event[3], event[4])
       [] event[1] = "offer" -> Offer(event[2], event[3])
       [] event[1] = "reserve" -> Reserve
       [] event[1] = "revoke-proof" -> RevokeProof
-      [] event[1] = "request-cutoff" -> RequestPhysicalCutoff(event[2])
-      [] event[1] = "observe-cutoff" -> ObservePhysicalCutoff(event[2])
+      [] event[1] = "request-cutoff" -> RequestPhysicalCutoff(event[2], event[3])
+      [] event[1] = "observe-cutoff" ->
+           ObservePhysicalCutoff(event[2], CutoffStamp(event[3], event[4], event[5]), TRUE)
+      [] event[1] = "retire" -> /\ pending # None /\ pending.predecessor = event[2]
+                                /\ RetirePredecessor
       [] event[1] = "abort" -> Abort
       [] event[1] = "commit" -> Commit
       [] OTHER -> FALSE
