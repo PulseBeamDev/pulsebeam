@@ -15,8 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-ci
-      - name: Build and validate deployable static export
+      - name: Validate the static export
         run: ./bazel test //apps/meet:check
+      - name: Materialize the validated export for Pages
+        run: ./bazel build //apps/meet:static_export
       - uses: actions/upload-pages-artifact@v4
         with:
           path: bazel-bin/apps/meet/out

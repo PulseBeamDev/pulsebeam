@@ -2,7 +2,7 @@ load("//tools:npm-links.bzl", "link_web_binding_runtime", "link_web_for_react_co
 load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_run_binary", "js_test")
 load("@bazel_lib//lib:output_files.bzl", "output_files")
 load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@meet_npm//:defs.bzl", "npm_link_all_packages")
 load("@meet_npm//apps/meet:next/package_json.bzl", next = "bin")
 load("@meet_npm//apps/meet:typescript/package_json.bzl", typescript = "bin")
@@ -73,7 +73,7 @@ py_test(
     name = "format",
     srcs = ["//tools:check-js-format.py"],
     main = "//tools:check-js-format.py",
-    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "app/**/*.{css,ts,tsx}", "components/**/*.{ts,tsx}", "hooks/**/*.ts", "lib/**/*.ts", "scripts/**/*.mjs", "tests/**/*.tsx", "*.{json,mjs,ts}"],
+    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "app/**/*.{css,ts,tsx}", "components/**/*.{ts,tsx}", "hooks/**/*.ts", "lib/**/*.ts", "scripts/**/*.mjs", "tests/**/*.{mjs,tsx}", "*.{json,mjs,ts}"],
     data = [":prettier", ":format_sources"],
 )
 
@@ -93,6 +93,43 @@ js_test(
 
 output_files(name = "framework_types", target = ":export", paths = [package_name() + "/.next"])
 output_files(name = "static_export", target = ":export", paths = [package_name() + "/out"])
+
+exports_files(["tests/browser-publishers.mjs", "tests/browser-spotlight.mjs"], visibility = ["//agents/pulsebeam-agent-web:__pkg__"])
+test_suite(name = "browser_contract", tests = ["//agents/pulsebeam-agent-web:meet_product_browser", ":bombadil_contract"])
+
+BOMBADIL_INPUTS = [
+    ":static_export",
+    "@bombadil_linux_x86_64//file",
+    "@browser_chromium//:executable",
+    "tests/bombadil-lobby.mjs",
+]
+
+BOMBADIL_ARGS = ["$(rootpath %s)" % path for path in BOMBADIL_INPUTS]
+
+BOMBADIL_PLATFORM = ["@platforms//cpu:x86_64", "@platforms//os:linux"]
+
+py_test(
+    name = "bombadil_contract",
+    srcs = ["tests/bombadil.py"],
+    main = "tests/bombadil.py",
+    args = BOMBADIL_ARGS,
+    data = BOMBADIL_INPUTS,
+    size = "medium",
+    tags = ["block-network", "no-remote-exec"],
+    target_compatible_with = BOMBADIL_PLATFORM,
+)
+
+py_binary(
+    name = "bombadil_explore",
+    srcs = ["tests/bombadil.py"],
+    main = "tests/bombadil.py",
+    args = BOMBADIL_ARGS + ["--explore"],
+    data = BOMBADIL_INPUTS,
+    tags = ["manual"],
+    target_compatible_with = BOMBADIL_PLATFORM,
+    testonly = True,
+)
+
 serve.serve_binary(name = "preview", args = ["$(rootpath :static_export)"], data = [":static_export"])
 
 test_suite(name = "check", tests = [":types", ":eslint", ":format", ":boundary", ":export_contract", ":component_tests"])

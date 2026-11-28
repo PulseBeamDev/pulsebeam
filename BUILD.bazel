@@ -72,6 +72,7 @@ test_suite(
     tests = [
         "//crates/pulsebeam-rtc/simulation:interop",
         "//agents/pulsebeam-agent-web:browser",
+        "//apps/meet:browser_contract",
     ],
     tags = ["slow"],
 )

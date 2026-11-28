@@ -104,6 +104,14 @@ http_file(
     downloaded_file_path = "swagger-ui.zip",
 )
 
+http_file(
+    name = "bombadil_linux_x86_64",
+    urls = ["https://github.com/antithesishq/bombadil/releases/download/v0.8.0/bombadil-x86_64-linux"],
+    sha256 = "d9d1d2832cb23c874744a4f20526d2064ce8571c31f8ecd01ddf8e1c44da4814",
+    downloaded_file_path = "bombadil",
+    executable = True,
+)
+
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_archive(

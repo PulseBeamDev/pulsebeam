@@ -288,6 +288,26 @@ test_suite(
     tests = [":web_runtime_browser"],
 )
 
+browser_test(
+    name = "meet_product_browser",
+    source = "tests/meet_product.rs",
+    assets = [
+        ":browser_assets",
+        ":test_utc_policy",
+        "//apps/meet:static_export",
+        "//apps/meet:tests/browser-publishers.mjs",
+        "//apps/meet:tests/browser-spotlight.mjs",
+    ],
+    env = {
+        "PULSEBEAM_MEET_EXPORT_ROOT": "$(rootpath //apps/meet:static_export)",
+        "PULSEBEAM_MEET_PUBLISHERS": "$(rootpath //apps/meet:tests/browser-publishers.mjs)",
+        "PULSEBEAM_MEET_SPOTLIGHT": "$(rootpath //apps/meet:tests/browser-spotlight.mjs)",
+        "PULSEBEAM_WEB_FIXTURE_ROOT": "$(rootpath :browser_assets)",
+        "PULSEBEAM_TEST_UTC_POLICY": "$(rootpath :test_utc_policy)",
+    },
+    live = True,
+)
+
 copy_to_directory(
     name = "dev_assets",
     srcs = [":browser_assets", "index.html"],
