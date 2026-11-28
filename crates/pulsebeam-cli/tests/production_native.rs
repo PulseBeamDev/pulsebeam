@@ -425,7 +425,8 @@ async fn production_native_i420(receiver_room: &str) -> Result<()> {
             "foreign",
             b"python-bytes-\0\xff",
             &mut command,
-            Duration::from_secs(35),
+            // The Python witness has separate behavior and cleanup deadlines.
+            Duration::from_secs(50),
         )
         .await?;
         std::io::stdout().write_all(output.as_bytes())?;

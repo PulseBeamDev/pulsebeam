@@ -11,6 +11,10 @@ import sys
 import tempfile
 
 
+WITNESS_TIMEOUT = 25
+CLEANUP_TIMEOUT = 10
+
+
 async def witness(endpoint, token, reader_token, catalog_token, room, package):
     core = importlib.import_module(f"{package}.pulsebeam_agent_core")
     native = importlib.import_module(f"{package}.pulsebeam_agent_native")
@@ -53,11 +57,12 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
 
     watch = catalog_agent.room(room).watch()
     watch_updates = watch.updates()
-    assert agent.state().status == core.AgentStatus.IDLE
-    assert agent.state().room is None and agent.state().desired_room is None
-    assert reader.state().status == core.AgentStatus.IDLE
-    assert reader.state().room is None and reader.state().desired_room is None
-    try:
+
+    async def exercise():
+        assert agent.state().status == core.AgentStatus.IDLE
+        assert agent.state().room is None and agent.state().desired_room is None
+        assert reader.state().status == core.AgentStatus.IDLE
+        assert reader.state().room is None and reader.state().desired_room is None
         initial = await watch_updates.next()
         assert initial.status == core.WatchStatus.LOADING and initial.participants is None
 
@@ -395,11 +400,35 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         await agent.close()
         assert agent.state().status == core.AgentStatus.CLOSED
         assert agent.statistics() is None, "foreign native graph not retired"
-        print("installed Python synchronous Agent/dynamic RTC/real SFU/live catalog/owned binary data/independent source/named media close PASS")
+
+    async def close_catalog():
+        try:
+            await watch.close()
+        finally:
+            watch_updates.close()
+            await catalog_agent.close()
+
+    try:
+        async with asyncio.timeout(WITNESS_TIMEOUT):
+            await exercise()
     finally:
-        await watch.close()
-        watch_updates.close()
-        await asyncio.gather(agent.close(), reader.close(), catalog_agent.close())
+        closes = {
+            "publisher": asyncio.create_task(agent.close()),
+            "reader": asyncio.create_task(reader.close()),
+            "catalog watch and agent": asyncio.create_task(close_catalog()),
+        }
+        _, pending = await asyncio.wait(closes.values(), timeout=CLEANUP_TIMEOUT)
+        for task in pending:
+            task.cancel()
+        results = await asyncio.gather(*closes.values(), return_exceptions=True)
+        if pending:
+            names = ", ".join(name for name, task in closes.items() if task in pending)
+            raise TimeoutError(f"installed Python consumer cleanup timed out: {names}")
+        for name, result in zip(closes, results, strict=True):
+            if isinstance(result, BaseException):
+                raise RuntimeError(f"installed Python consumer cleanup failed: {name}") from result
+
+    print("installed Python synchronous Agent/dynamic RTC/real SFU/live catalog/owned binary data/independent source/named media close PASS")
 
 
 async def admitted_publication(core, publication):
@@ -587,7 +616,7 @@ def main():
     if len(sys.argv) == 7 and sys.argv[1] == "--witness":
         package = importlib.import_module("pulsebeam_agent")
         assert Path(package.__file__).is_relative_to("/opt/lib/python3.12/site-packages")
-        asyncio.run(asyncio.wait_for(witness(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], package.__name__), timeout=25))
+        asyncio.run(witness(*sys.argv[2:7], package.__name__))
         return
 
     from installer import install
@@ -618,7 +647,7 @@ def main():
                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                 "--setenv", "SSL_CERT_FILE", "/home/ca.pem", "--",
                 "/opt/bin/python3.12", "/home/witness.py", "--witness", *sys.argv[1:],
-            ], check=True, timeout=30)
+            ], check=True, timeout=WITNESS_TIMEOUT + CLEANUP_TIMEOUT + 5)
         else:
             sys.path.insert(0, str(site))
             package = importlib.import_module("pulsebeam_agent")
@@ -628,7 +657,7 @@ def main():
             elif len(sys.argv) == 5 and sys.argv[1] == "--record-recovery":
                 asyncio.run(record_recovery(sys.argv[2], sys.argv[3], sys.argv[4], package.__name__))
             else:
-                asyncio.run(asyncio.wait_for(witness(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], package.__name__), timeout=25))
+                asyncio.run(witness(*sys.argv[1:6], package.__name__))
 
 
 if __name__ == "__main__":
