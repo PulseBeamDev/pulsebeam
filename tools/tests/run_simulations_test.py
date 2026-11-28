@@ -1,13 +1,13 @@
 """Contract for isolated simulation selection, exceptions and seed replay."""
 
 from contextlib import redirect_stderr, redirect_stdout
-import argparse
 import importlib.util
 import hashlib
 import json
 from io import StringIO
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,7 +26,6 @@ EXCEPTION = "tests::native_runtime::native_agents_prove_media_topics_reconnect_a
 FAST = "tests::smoke"
 SLOW = "tests::slow::pressure"
 IGNORED = "tests::exploration"
-PROVENANCE = "STABLE_SIM_REVISION " + "a" * 40 + "\nSTABLE_SIM_DIRTY true\nSTABLE_SIM_FINGERPRINT " + "b" * 64 + "\n"
 
 
 class SimulationRunnerContract(unittest.TestCase):
@@ -49,10 +48,10 @@ class SimulationRunnerContract(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, \
              patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": temp, "TEST_TMPDIR": temp}), \
-             patch.object(RUNNER.sys, "argv", ["runner", "fake-libtest", "--candidate", str(Path(temp) / "candidate"), "--jobs", "1", *args]), \
+             patch.object(RUNNER.sys, "argv", ["runner", str(Path(temp) / "fake-libtest"), "--jobs", "1", *args]), \
              patch.object(RUNNER, "run_process", side_effect=run), \
              redirect_stdout(output), redirect_stderr(output):
-            (Path(temp) / "candidate").write_text(PROVENANCE)
+            (Path(temp) / "fake-libtest").write_text("fixture executable")
             try:
                 status = RUNNER.main()
             except SystemExit as error:
@@ -99,6 +98,16 @@ class SimulationRunnerContract(unittest.TestCase):
         self.assertIn(f"SKIP {EXCEPTION}", output)
         self.assertIn("explicit --skip selection", output)
         self.assertEqual(executed[0][2][1:], ["--exact", FAST, "--nocapture", "--test-threads=1"])
+
+    def test_partition_exclusion_retains_other_cases_and_rejects_stale_prefix(self):
+        status, executed, output = self.invoke("--exclude-prefix", "tests::native_runtime::")
+        self.assertEqual(status, 0, output)
+        self.assertEqual([item[0] for item in executed], [FAST, SLOW])
+        self.assertEqual(self.manifest["selection"]["exclude_prefix"], ["tests::native_runtime::"])
+        status, executed, output = self.invoke("--exclude-prefix", "tests::nonexistent::")
+        self.assertEqual(status, 1, output)
+        self.assertEqual(executed, [])
+        self.assertIn("no non-ignored cases belong to partition", output)
 
     def test_membership_bundles_keep_their_replay_owner(self):
         owner = "//crates/pulsebeam-simulator:membership_replay"
@@ -244,6 +253,8 @@ if "--list" in sys.argv:
     sys.exit(0)
 assert sys.argv[1:] in [["--exact", name, "--nocapture", "--test-threads=1"] for name in names]
 name = sys.argv[2]
+if os.environ.get("EXPECT_INCIDENT_CLI"):
+    assert os.environ["PULSEBEAM_INCIDENT_CLI"] == os.environ["EXPECT_INCIDENT_CLI"]
 if os.environ.get("RENDEZVOUS"):
     if name == names[0]:
         with open(os.environ["RENDEZVOUS"], "w") as pipe:
@@ -289,14 +300,12 @@ class SimulationProcessesContract(unittest.TestCase):
         if not binary.exists():
             binary.write_text(f"#!{sys.executable}\n" + LIBTEST)
             binary.chmod(0o755)
-        provenance = root / "candidate"
-        provenance.write_text(PROVENANCE)
         environment = os.environ | {"TEST_TMPDIR": str(root), "TEST_UNDECLARED_OUTPUTS_DIR": str(root)} | (env or {})
         if standalone:
             environment.pop("TEST_UNDECLARED_OUTPUTS_DIR", None)
             environment.pop("TEST_TMPDIR", None)
         return subprocess.run(
-            [sys.executable, str(Path(RUNNER.__file__)), str(binary), "--candidate", str(provenance), *args],
+            [sys.executable, str(Path(RUNNER.__file__)), str(binary), *args],
             env=environment,
             capture_output=True, text=True, timeout=20,
         )
@@ -395,7 +404,7 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 bundle = next(root.glob("simulations/run-*"))
                 manifest = json.loads((bundle / "manifest.json").read_text())
-                self.assertEqual(manifest["candidate"]["dirty"], True)
+                self.assertEqual(manifest["proof"]["inputs"]["simulator"], RUNNER.sha256(root / "libtest"))
                 self.assertEqual(manifest["selection"]["from_seed"], 73)
                 self.assertEqual(manifest["selection"]["history_search"], "guided")
                 self.assertEqual(manifest["settings"], {"RUST_LOG": "off", "PROPTEST_CASES": "3"})
@@ -405,10 +414,18 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertIn("outputs/scenario.json", manifest["cases"][0]["artifacts"])
                 self.assertIn("outputs/scratch/nested.regressions", manifest["cases"][0]["artifacts"])
                 self.assertNotIn("never retain this", (bundle / "manifest.json").read_text())
+                replay_command = manifest["cases"][0]["replay"]
+                self.assertNotIn(str(bundle), replay_command)
+                self.assertIn(f"After extraction: {replay_command}", result.stdout)
                 shutil.move(str(bundle), fresh / "portable")
-            # The original temporary tree, supplied corpus and executable no
-            # longer exist. A fresh process receives only the transported bundle.
-            replay = self.run_fixture(fresh, "--replay-bundle", str(fresh / "portable/case-0000"),
+            # Resolve the command from the extracted bundle, not the original worker.
+            command = replay_command.replace(
+                '"${SIMULATION_BUNDLE_ROOT:?set to the extracted run directory}"',
+                shlex.quote(str(fresh / "portable")),
+            )
+            args = shlex.split(command)
+            self.assertEqual(args[:4], ["./bazel", "run", "//:replay", "--"])
+            replay = self.run_fixture(fresh, *args[4:],
                                       env={"EXPECT_CORPUS": "retained RNG input\n", "RUST_LOG": "wrong",
                                            "PROPTEST_CASES": "999", "FAIL_CASE": "tests::first"})
             self.assertEqual(replay.returncode, 1, replay.stderr)
@@ -418,15 +435,35 @@ class SimulationProcessesContract(unittest.TestCase):
             self.assertEqual(json.loads((new / "manifest.json").read_text())["selection"]["history_search"], "guided")
             self.assertEqual(record["exit_status"], 7)
             self.assertIn("captured corpus=retained RNG input", (new / "case-0000/trace.log").read_text())
-            wrong = fresh / "other-candidate"
-            wrong.write_text(PROVENANCE.replace("b" * 64, "c" * 64))
-            mismatch = self.run_fixture(fresh, "--replay-bundle", str(fresh / "portable"), "--candidate", str(wrong))
+            binary = fresh / "libtest"
+            original_bytes = binary.read_bytes()
+            binary.write_bytes(original_bytes + b"\n# changed program\n")
+            mismatch = self.run_fixture(fresh, "--replay-bundle", str(fresh / "portable"))
             self.assertEqual(mismatch.returncode, 1)
-            self.assertIn("recorded actual source candidate", mismatch.stderr)
+            self.assertIn("recorded runtime proof", mismatch.stderr)
+            binary.write_bytes(original_bytes)
             (fresh / "portable/inputs/supplied.regressions").write_text("tampered")
             mismatch = self.run_fixture(fresh, "--replay-bundle", str(fresh / "portable"))
             self.assertEqual(mismatch.returncode, 1)
             self.assertIn("checksum mismatch", mismatch.stderr)
+
+    def test_declared_helper_is_exercised_and_a_changed_helper_blocks_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            helper = root / "incident-cli"
+            helper.write_text("declared helper")
+            result = self.run_fixture(root, "--incident-cli", str(helper),
+                env={"PULSEBEAM_INCIDENT_CLI": "/ambient-helper", "EXPECT_INCIDENT_CLI": str(helper)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = next(root.glob("simulations/run-*"))
+            proof = json.loads((bundle / "replay.json").read_text())["proof"]
+            self.assertEqual(proof["inputs"]["incident_cli"], RUNNER.sha256(helper))
+            helper.write_text("different helper")
+            result = self.run_fixture(root, "--incident-cli", str(helper), "--replay-bundle", str(bundle))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("recorded runtime proof", result.stderr)
+            rejected = next(path for path in root.glob("simulations/run-*") if path != bundle)
+            self.assertEqual(json.loads((rejected / "manifest.json").read_text())["discovery"], [])
 
     def test_concrete_history_capture_and_emitted_reduction_replay_portably(self):
         import shutil
@@ -496,7 +533,7 @@ class SimulationProcessesContract(unittest.TestCase):
             result = self.run_fixture(root, "--exact", "--filter", "tests::first")
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = next(root.glob("simulations/run-*"))
-            for version in [1, 2, 4, True]:
+            for version in [1, 2, 3, 4, 6, True]:
                 replay = json.loads((bundle / "replay.json").read_text())
                 replay["version"] = version
                 (bundle / "replay.json").write_text(json.dumps(replay))
@@ -532,16 +569,12 @@ class SimulationProcessesContract(unittest.TestCase):
     def test_provenance_input_and_evidence_errors_are_infrastructure_failures(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            bad_candidate = root / "bad-candidate"
-            for contents in [None, "STABLE_SIM_REVISION " + "a" * 40 + "\n"]:
-                if contents is not None:
-                    bad_candidate.write_text(contents)
-                result = self.run_fixture(root, "--candidate", str(bad_candidate))
-                self.assertEqual(result.returncode, 1)
-                manifest = json.loads(max(root.glob("simulations/run-*/manifest.json"), key=lambda path: path.stat().st_mtime_ns).read_text())
-                self.assertEqual(manifest["status"], "infrastructure")
-                self.assertEqual(manifest["candidate"], None)
-                self.assertEqual(manifest["discovery"], [])
+            result = self.run_fixture(root, "--incident-cli", str(root / "absent-helper"))
+            self.assertEqual(result.returncode, 1)
+            manifest = json.loads(next(root.glob("simulations/run-*/manifest.json")).read_text())
+            self.assertEqual(manifest["status"], "infrastructure")
+            self.assertIsNone(manifest["proof"])
+            self.assertEqual(manifest["discovery"], [])
             result = self.run_fixture(root, env={"PULSEBEAM_SIM_REGRESSIONS": str(root / "absent")})
             self.assertEqual(result.returncode, 1)
             self.assertIn("simulation-infrastructure", result.stderr)
@@ -601,75 +634,5 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertEqual(trace.read_text().count("full failure context"), 100)
 
 
-class SimulationProvenanceContract(unittest.TestCase):
-    def test_declared_status_is_available_without_repository_access(self):
-        identity = RUNNER.candidate(OPTIONS.candidate)
-        self.assertEqual(len(identity["fingerprint"]), 64)
-        self.assertIsInstance(identity["dirty"], bool)
-
-    def test_workspace_status_attributes_clean_dirty_staged_and_untracked_sources(self):
-        script = Path(RUNNER.__file__).with_name("simulation-status.sh")
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            tools = Path(OPTIONS.git).absolute().parent
-            home = root / ".home"
-            home.mkdir()
-            env = {
-                "PATH": str(tools),
-                "HOME": str(home),
-                "LC_ALL": "C.UTF-8",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TEMPLATE_DIR": "",
-            }
-
-            def git(*args):
-                return subprocess.run([str(tools / "git"), *args], cwd=root, env=env,
-                                      capture_output=True, text=True, check=True)
-
-            def status():
-                result = subprocess.run([str(tools / "bash"), str(script)], cwd=root, env=env,
-                                        capture_output=True, text=True, check=True)
-                path = root / "metadata"
-                path.write_text(result.stdout)
-                return RUNNER.candidate(path)
-
-            git("init", "-q")
-            git("config", "user.email", "fixture@example.invalid")
-            git("config", "user.name", "Fixture")
-            (root / ".gitignore").write_text("metadata\nignored\n")
-            source = root / "source"
-            source.write_text("original")
-            git("add", ".")
-            git("commit", "-qm", "fixture")
-            clean = status()
-            self.assertFalse(clean["dirty"])
-            self.assertEqual(status(), clean)
-            (root / "ignored").write_text("ignored secrets")
-            self.assertEqual(status(), clean)
-            source.write_text("modified")
-            dirty = status()
-            self.assertTrue(dirty["dirty"])
-            self.assertNotEqual(dirty["fingerprint"], clean["fingerprint"])
-            git("add", "source")
-            self.assertEqual(status(), dirty)
-            source.write_text("modified again")
-            self.assertNotEqual(status()["fingerprint"], dirty["fingerprint"])
-            git("reset", "--hard", "HEAD")
-            untracked = root / "untracked with spaces"
-            untracked.write_text("first")
-            first = status()
-            untracked.write_text("second")
-            self.assertNotEqual(status()["fingerprint"], first["fingerprint"])
-            untracked.unlink()
-            self.assertEqual(status(), clean)
-            source.unlink()
-            self.assertNotEqual(status()["fingerprint"], clean["fingerprint"])
-
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--candidate", required=True)
-    parser.add_argument("--git", required=True)
-    OPTIONS, arguments = parser.parse_known_args()
-    unittest.main(argv=[__file__, *arguments])
+    unittest.main()

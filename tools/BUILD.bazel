@@ -3,7 +3,7 @@ load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen_toolchain")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["browser-matrix.json", "rust-pins.MODULE.bazel", "rust-metadata.bzl", "wasm-deps.bzl", "generators.toml", "run-simulations.py", "calibrate.py", "check-js-format.py", "scoreboard.py", "static-server.py", "cmake.sh"] + glob(["rust/**", "patches/**"]))
+exports_files(["browser-matrix.json", "rust-pins.MODULE.bazel", "rust-metadata.bzl", "wasm-deps.bzl", "generators.toml", "run-simulations.py", "simulation-status.sh", "calibrate.py", "check-js-format.py", "scoreboard.py", "static-server.py", "cmake.sh"] + glob(["rust/**", "patches/**"]))
 
 rust_wasm_bindgen_toolchain(
     name = "wasm_bindgen_toolchain_impl",
@@ -40,15 +40,20 @@ py_test(
     name = "simulation_runner_contract",
     srcs = ["tests/run_simulations_test.py"],
     main = "tests/run_simulations_test.py",
+    env = {"PYTHONDONTWRITEBYTECODE": "1"},
+    deps = [":simulation_runner_lib"],
+)
+
+py_test(
+    name = "simulation_provenance_contract",
+    srcs = ["tests/simulation_provenance_test.py"],
+    main = "tests/simulation_provenance_test.py",
     data = [
-        "simulation-status.sh", "//crates/pulsebeam-simulator:candidate",
+        "simulation-status.sh",
         "@contract_test_tools//:bin/git", "@contract_test_tools//:bin/bash",
         "@contract_test_tools//:bin/readlink", "@contract_test_tools//:bin/stat", "@contract_test_tools//:bin/sha256sum",
     ],
-    args = [
-        "--candidate", "$(rootpath //crates/pulsebeam-simulator:candidate)",
-        "--git", "$(rootpath @contract_test_tools//:bin/git)",
-    ],
+    args = ["--git", "$(rootpath @contract_test_tools//:bin/git)"],
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
     deps = [":simulation_runner_lib"],
 )

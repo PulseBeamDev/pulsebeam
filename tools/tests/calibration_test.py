@@ -116,11 +116,9 @@ class CalibrationContract(unittest.TestCase):
         # A bounded process fixture exercises orchestration without system matrices.
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": temp}), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             root = Path(temp)
-            candidate = root / "candidate"
-            candidate.write_text("STABLE_SIM_REVISION " + "a" * 40 + "\nSTABLE_SIM_DIRTY false\nSTABLE_SIM_FINGERPRINT " + "b" * 64 + "\n")
             control = root / "control"
             control.write_text("ordinary executable")
-            argv = ["calibrate", "--candidate", str(candidate), "--control", str(control)]
+            argv = ["calibrate", "--control", str(control)]
             binaries = {}
             for variant in CALIBRATE.CASES:
                 binary, provenance = root / variant, root / (variant + ".json")
@@ -153,9 +151,11 @@ class CalibrationContract(unittest.TestCase):
             mutant_root, mutant = next((directory, manifest) for directory, manifest in manifests.items()
                                        if manifest["variant"]["id"] == "local-fanout")
             self.assertEqual(mutant["cases"][0]["classification"], "survived-defect")
-            self.assertEqual(mutant["variant"]["binary_sha256"], CALIBRATE.sha256(binaries["local-fanout"]))
+            self.assertEqual(mutant["variant"]["binary_sha256"], CALIBRATE.runner.sha256(binaries["local-fanout"]))
+            self.assertEqual(mutant["proof"]["inputs"]["simulator"], mutant["variant"]["binary_sha256"])
+            self.assertIn("calibrator", mutant["proof"]["inputs"])
             self.assertEqual(mutant["cases"][0]["artifact_checksums"]["outputs/calibration.jsonl"],
-                             CALIBRATE.sha256(mutant_root / "case-0000/outputs/calibration.jsonl"))
+                             CALIBRATE.runner.sha256(mutant_root / "case-0000/outputs/calibration.jsonl"))
             self.assertEqual(len(list(root.glob("simulations/run-*/case-*/trace.log"))), 6)
             self.assertEqual(len(list(root.glob("simulations/run-*/case-*/outputs/calibration.jsonl"))), 2)
 
@@ -163,13 +163,13 @@ class CalibrationContract(unittest.TestCase):
         runner = CALIBRATE.runner
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": temp}), redirect_stdout(StringIO()):
             root = Path(temp)
-            candidate = root / "candidate"
-            candidate.write_text("STABLE_SIM_REVISION " + "a" * 40 + "\nSTABLE_SIM_DIRTY false\nSTABLE_SIM_FINGERPRINT " + "b" * 64 + "\n")
+            binary = root / "fake-libtest"
+            binary.write_text("fixture executable")
             external = root / "external"
             external.write_text("not an owned artifact")
-            args = argparse.Namespace(binary="fake-libtest", candidate=str(candidate), artifacts_dir=None, show_output=False,
+            args = argparse.Namespace(binary=str(binary), incident_cli=None, artifacts_dir=None, show_output=False,
                 replay_bundle=None, filter="tests::calibration::local_fanout", exact=True,
-                skip=[], run_skipped=False, seeds=1, from_seed=1, jobs=1, discovery_timeout=30, case_timeout=120, history_search="off")
+                exclude_prefix=[], skip=[], run_skipped=False, seeds=1, from_seed=1, jobs=1, discovery_timeout=30, case_timeout=120, history_search="off")
             bundle = runner.Bundle(args)
             bundle.prepare(args)
 
@@ -199,10 +199,10 @@ class CalibrationContract(unittest.TestCase):
         runner = CALIBRATE.runner
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": temp}), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             root = Path(temp)
-            candidate = root / "candidate"
-            candidate.write_text("STABLE_SIM_REVISION " + "a" * 40 + "\nSTABLE_SIM_DIRTY false\nSTABLE_SIM_FINGERPRINT " + "b" * 64 + "\n")
-            args = argparse.Namespace(candidate=str(candidate), artifacts_dir=None, replay_bundle=None, filter="tests::calibration::local_fanout", exact=True, skip=[], run_skipped=False, seeds=1, from_seed=1, jobs=1, discovery_timeout=30, case_timeout=120, history_search="off")
-            identity = {"id": "local-fanout", "binary_sha256": "exact-binary", "transform": "exact-transform"}
+            binary = root / "fake-libtest"
+            binary.write_text("fixture executable")
+            args = argparse.Namespace(binary=str(binary), incident_cli=None, artifacts_dir=None, replay_bundle=None, filter="tests::calibration::local_fanout", exact=True, exclude_prefix=[], skip=[], run_skipped=False, seeds=1, from_seed=1, jobs=1, discovery_timeout=30, case_timeout=120, history_search="off")
+            identity = {"id": "local-fanout", "transform": "exact-transform"}
             bundle = CALIBRATE.CalibrationBundle(args, identity)
             bundle.prepare(args)
             args.replay_bundle = str(bundle.root)
@@ -211,22 +211,26 @@ class CalibrationContract(unittest.TestCase):
                 ordinary.prepare(args)
             replay = CALIBRATE.CalibrationBundle(args, identity)
             replay.prepare(args)
-            self.assertEqual(replay.manifest["version"], 4)
+            self.assertEqual(replay.manifest["version"], 8)
             retained = json.loads((bundle.root / "replay.json").read_text())
-            runner.write_json(bundle.root / "replay.json", retained | {"version": 2})
-            with self.assertRaisesRegex(ValueError, "unsupported calibration replay bundle version"):
-                CALIBRATE.CalibrationBundle(args, identity).prepare(args)
+            for old_version in [2, 4]:
+                runner.write_json(bundle.root / "replay.json", retained | {"version": old_version})
+                with self.assertRaisesRegex(ValueError, "unsupported calibration replay bundle version"):
+                    CALIBRATE.CalibrationBundle(args, identity).prepare(args)
             runner.write_json(bundle.root / "replay.json", retained)
-            changed = CALIBRATE.CalibrationBundle(args, identity | {"binary_sha256": "different"})
+            changed = CALIBRATE.CalibrationBundle(args, identity | {"transform": "different"})
             with self.assertRaisesRegex(ValueError, "same finite target"):
                 changed.prepare(args)
+            binary.write_text("different executable")
+            with self.assertRaisesRegex(ValueError, "same finite target"):
+                CALIBRATE.CalibrationBundle(args, identity).prepare(args)
             command = replay.replay(replay.root, replay.manifest["selection"])
             self.assertIn(CALIBRATE.OWNER, command)
             args.replay_bundle = None
             ordinary = runner.Bundle(args)
             ordinary.prepare(args)
             ordinary_replay = json.loads((ordinary.root / "replay.json").read_text())
-            self.assertEqual(ordinary_replay["version"], 3)
+            self.assertEqual(ordinary_replay["version"], 7)
             self.assertNotIn("mode", ordinary_replay["selection"])
             self.assertEqual(ordinary_replay["selection"]["history_search"], "off")
 

@@ -1,5 +1,4 @@
 load("//tools:calibration.bzl", "VARIANTS")
-load("//tools:simulation-provenance.bzl", "simulation_provenance")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
@@ -98,20 +97,18 @@ platform(
 # Reserve one CPU per isolated child, from the same budget used by the runner.
 SIMULATION_JOBS = 4
 
-simulation_provenance(
-    name = "candidate",
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__", "//tools:__pkg__"],
-)
-
-CANDIDATE_ARGS = ["--candidate", "$(rootpath :candidate)"]
-INCIDENT_DATA = ["//crates/pulsebeam-cli:pulsebeam-cli"]
+INCIDENT_CLI = "//crates/pulsebeam-cli:pulsebeam-cli"
+INCIDENT_ARGS = ["--incident-cli", "$(rootpath %s)" % INCIDENT_CLI]
+INCIDENT_DATA = [INCIDENT_CLI]
+WORKSPACE_STATUS = "//tools:simulation-status.sh"
+WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
 py_test(
     name = "media_fast",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS)] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate"] + INCIDENT_DATA,
+    args = ["$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS)] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
     exec_properties = {"cpu_count": str(SIMULATION_JOBS), "memory_kb": str(SIMULATION_JOBS * 1024 * 1024)},
@@ -121,12 +118,12 @@ py_test(
     name = "production_soak",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--filter", "regional_h264_protected_"] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate"],
+    args = ["$(rootpath :sim_binary)", "--filter", "regional_h264_protected_"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
     size = "medium",
 )
 
-REPLAY_ARGS = ["$(rootpath :sim_binary)"] + CANDIDATE_ARGS
+REPLAY_ARGS = ["$(rootpath :sim_binary)"] + INCIDENT_ARGS
 
 py_binary(
     name = "replay",
@@ -134,7 +131,7 @@ py_binary(
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
     args = REPLAY_ARGS,
-    data = [":sim_binary", ":candidate"] + INCIDENT_DATA,
+    data = [":sim_binary"] + INCIDENT_DATA,
 )
 
 py_binary(
@@ -145,8 +142,8 @@ py_binary(
     args = [
         "--runner", "$(rootpath //tools:run-simulations.py)",
         "--sim-binary", "$(rootpath :sim_binary)",
-    ] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate", "//tools:run-simulations.py"] + INCIDENT_DATA,
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary", "//tools:run-simulations.py"] + INCIDENT_DATA,
     tags = ["manual"],
     visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
 )
@@ -156,8 +153,8 @@ py_binary(
     testonly = True,
     srcs = ["scripts/application_subscription_profile.py"],
     main = "scripts/application_subscription_profile.py",
-    args = ["--sim-binary", "$(rootpath :sim_binary)"] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate"],
+    args = ["--sim-binary", "$(rootpath :sim_binary)"] + WORKSPACE_STATUS_ARGS,
+    data = [":sim_binary", WORKSPACE_STATUS],
     tags = ["manual"],
 )
 
@@ -170,8 +167,8 @@ py_binary(
         "--runner", "$(rootpath //tools:run-simulations.py)",
         "--sim-binary", "$(rootpath :sim_binary)",
         "--kernel", "$(rootpath //crates/pulsebeam:transport_conformance)",
-    ] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate", "//tools:run-simulations.py", "//crates/pulsebeam:transport_conformance"] + INCIDENT_DATA,
+    ] + INCIDENT_ARGS + WORKSPACE_STATUS_ARGS,
+    data = [":sim_binary", WORKSPACE_STATUS, "//tools:run-simulations.py", "//crates/pulsebeam:transport_conformance"] + INCIDENT_DATA,
     tags = ["manual"],
 )
 
@@ -180,8 +177,8 @@ py_binary(
     testonly = True,
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--seeds", "20", "--from-seed", "1"] + CANDIDATE_ARGS,
-    data = [":sim_binary", ":candidate"] + INCIDENT_DATA,
+    args = ["$(rootpath :sim_binary)", "--seeds", "20", "--from-seed", "1"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
 )
 
 py_binary(
@@ -193,14 +190,14 @@ py_binary(
     args = ["--runner", "$(rootpath :replay)", "--parser", "$(rootpath //tools:scoreboard_parser)"] + [
         "--runner-arg=" + arg for arg in REPLAY_ARGS + ["--jobs", "1", "--show-output"]
     ],
-    data = [":replay", ":sim_binary", ":candidate", "//tools:scoreboard_parser"],
+    data = [":replay", ":sim_binary", "//tools:scoreboard_parser"] + INCIDENT_DATA,
 )
 
-CALIBRATION_DATA = [":candidate", ":sim_binary"] + INCIDENT_DATA + [":sim_binary_" + variant for variant in VARIANTS] + [
+CALIBRATION_DATA = [":sim_binary"] + INCIDENT_DATA + [":sim_binary_" + variant for variant in VARIANTS] + [
     "//crates/pulsebeam:calibration-" + variant + "-provenance" for variant in VARIANTS
 ]
 
-CALIBRATION_ARGS = CANDIDATE_ARGS + ["--control", "$(rootpath :sim_binary)"] + [
+CALIBRATION_ARGS = INCIDENT_ARGS + ["--control", "$(rootpath :sim_binary)"] + [
     arg
     for variant in VARIANTS
     for arg in ["--variant", variant, "$(rootpath :sim_binary_" + variant + ")", "$(rootpath //crates/pulsebeam:calibration-" + variant + "-provenance)"]
@@ -255,8 +252,8 @@ py_test(
     name = "membership_fast",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :membership_sim_binary)", "--jobs", "1", "--replay-target", "//crates/pulsebeam-simulator:membership_replay"] + CANDIDATE_ARGS,
-    data = [":membership_sim_binary", ":candidate"],
+    args = ["$(rootpath :membership_sim_binary)", "--jobs", "1", "--replay-target", "//crates/pulsebeam-simulator:membership_replay"],
+    data = [":membership_sim_binary"],
 )
 
 py_binary(
@@ -264,8 +261,8 @@ py_binary(
     testonly = True,
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :membership_sim_binary)", "--replay-target", "//crates/pulsebeam-simulator:membership_replay"] + CANDIDATE_ARGS,
-    data = [":membership_sim_binary", ":candidate"],
+    args = ["$(rootpath :membership_sim_binary)", "--replay-target", "//crates/pulsebeam-simulator:membership_replay"],
+    data = [":membership_sim_binary"],
 )
 
 QUALIFICATION_INPUTS = [
@@ -281,7 +278,8 @@ py_test(
     size = "small",
 )
 
-test_suite(name = "fast", tests = [":media_fast", ":media_qualification", ":membership_fast"])
+test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance_contract"])
+test_suite(name = "fast", tests = [":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract"])
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])
 rust_clippy_test(name = "media_clippy", targets = [":test_binary"])
 rust_clippy_test(name = "membership_clippy", targets = [":membership_binary"])

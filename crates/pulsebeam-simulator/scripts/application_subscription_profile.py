@@ -41,13 +41,16 @@ def sample(args, root, mode, offered, run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sim-binary", required=True)
-    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--workspace-status", required=True, type=Path)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--offered", type=int, choices=(1, 16, 100, 101))
     parser.add_argument("--mode", choices=("exact", "set"))
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    attribution = subprocess.check_output(
+        [str(args.workspace_status.absolute())], cwd=os.environ.get("BUILD_WORKSPACE_DIRECTORY"), text=True,
+    ).strip()
     root = Path(tempfile.mkdtemp(prefix="application-subscription-profile-"))
     print(f"Profile artifacts: {root}", flush=True)
     groups = defaultdict(list)
@@ -71,7 +74,7 @@ def main():
         for metric in ("cpu_seconds", "rss_kib", "wall_seconds",
                        "initial_admission_us", "churn_us")
     }} for (offered, mode), samples in sorted(groups.items())]
-    report = {"provenance": args.candidate.read_text().strip(), "runs": args.runs,
+    report = {"provenance": attribution, "runs": args.runs,
               "summary": summary, "samples": [r for rows in groups.values() for r in rows]}
     (root / "profile.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

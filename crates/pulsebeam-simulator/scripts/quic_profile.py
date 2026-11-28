@@ -35,6 +35,9 @@ def quantiles(values):
 
 
 def profile(args, root):
+    attribution = subprocess.check_output(
+        [str(args.workspace_status.absolute())], cwd=os.environ.get("BUILD_WORKSPACE_DIRECTORY"), text=True,
+    ).strip()
     # Run first so the children's high-water RSS belongs to this process alone.
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     kernel_seconds = run([args.kernel, "--exact", "node::transport_conformance::quic::"
@@ -48,7 +51,7 @@ def profile(args, root):
     env = os.environ | {"PULSEBEAM_QUIC_PROFILE": "1"}
     for name, selected in FILTERS.items():
         log = root / f"{name}.log"
-        run([sys.executable, args.runner, args.sim_binary, "--candidate", args.candidate,
+        run([sys.executable, args.runner, args.sim_binary, "--incident-cli", args.incident_cli,
              "--filter", selected, "--jobs", "1", "--seeds", str(SAMPLES), "--from-seed", "1",
              "--discovery-timeout", "20", "--case-timeout", "15", "--artifacts-dir", str(root)],
             log, 110, env)
@@ -59,7 +62,7 @@ def profile(args, root):
         samples[name] = read
 
     return {
-        "provenance": Path(args.candidate).read_text().strip(),
+        "provenance": attribution,
         "sample_count_per_case": SAMPLES,
         "virtual_time_microseconds": {
             name: {field: quantiles([sample[field] for sample in rows])
@@ -83,7 +86,8 @@ def main():
     parser.add_argument("--kernel", required=True)
     parser.add_argument("--runner", required=True)
     parser.add_argument("--sim-binary", required=True)
-    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--incident-cli", required=True)
+    parser.add_argument("--workspace-status", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     if args.output_dir:

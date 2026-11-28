@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import shlex
 import shutil
@@ -24,11 +23,12 @@ SETTINGS = ("RUST_LOG", "PROPTEST_CASES", "PROPTEST_MAX_LOCAL_REJECTS",
             "PROPTEST_MAX_SHRINK_TIME", "PROPTEST_MAX_SHRINK_ITERS",
             "PROPTEST_MAX_DEFAULT_SIZE_RANGE", "PROPTEST_RNG_ALGORITHM",
             "PROPTEST_RNG_SEED", "PROPTEST_VERBOSE", "PROPTEST_FORK",
-            "PROPTEST_TIMEOUT", "PROPTEST_DISABLE_FAILURE_PERSISTENCE")
-SELECTION = ("filter", "exact", "skip", "run_skipped", "seeds", "from_seed",
+            "PROPTEST_TIMEOUT", "PROPTEST_DISABLE_FAILURE_PERSISTENCE",
+            "PULSEBEAM_AUTHOR_DATA_V1", "PULSEBEAM_QUIC_PROFILE")
+SELECTION = ("filter", "exact", "exclude_prefix", "skip", "run_skipped", "seeds", "from_seed",
              "jobs", "discovery_timeout", "case_timeout", "history_search")
-REPLAY_LIMITS = ("Requires the same actual source candidate and supported toolchain. "
-                 "Dirty fingerprints attribute sources but do not package them. "
+REPLAY_LIMITS = ("Requires the same owner and replay runtime contents. "
+                 "Checkout attribution belongs to the invoking build event, not the replay bundle. "
                  "Regression RNG states use the current strategy, not historical scenarios.")
 
 
@@ -38,16 +38,20 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def candidate(path):
-    if not path:
-        raise ValueError("required candidate provenance is missing; use the supported Bazel target or --candidate")
-    values = dict(line.split(" ", 1) for line in Path(path).read_text().splitlines() if " " in line)
-    revision = values.get("STABLE_SIM_REVISION", "")
-    fingerprint = values.get("STABLE_SIM_FINGERPRINT", "")
-    dirty = values.get("STABLE_SIM_DIRTY")
-    if not re.fullmatch(r"[0-9a-f]{40,64}", revision) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or dirty not in ("true", "false"):
-        raise ValueError("invalid or incomplete candidate provenance")
-    return {"revision": revision, "dirty": dirty == "true", "fingerprint": fingerprint}
+def sha256(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def runtime_proof(owner, binary, incident_cli=None, *, calibrator=None):
+    runtime = {"simulator": binary, "runner": __file__, "python": sys.executable}
+    if incident_cli is not None:
+        runtime["incident_cli"] = incident_cli
+    if calibrator is not None:
+        runtime["calibrator"] = calibrator
+    inputs = {role: sha256(path) for role, path in runtime.items()}
+    key = hashlib.sha256(json.dumps({"owner": owner, "inputs": inputs}, sort_keys=True).encode()).hexdigest()
+    return {"sha256": key, "inputs": inputs}
 
 
 def run_process(command, trace, *, timeout, env=None):
@@ -74,7 +78,7 @@ def run_process(command, trace, *, timeout, env=None):
 
 
 class Bundle:
-    replay_version = 3
+    replay_version = 7
     replay_target = "//:replay"
 
     def __init__(self, args):
@@ -84,7 +88,7 @@ class Bundle:
         base = Path(base) / "simulations" if base else Path(args.artifacts_dir or tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="run-", dir=base)).resolve()
-        self.manifest = {"version": self.replay_version, "status": "running", "candidate": None,
+        self.manifest = {"version": self.replay_version, "status": "running", "proof": None,
                          "replay_limits": REPLAY_LIMITS, "replay_target": self.replay_target,
                          "cases": [], "discovery": []}
         self.save()
@@ -93,8 +97,9 @@ class Bundle:
     def save(self):
         write_json(self.root / "manifest.json", self.manifest)
 
-    def prepare(self, args):
-        self.manifest["candidate"] = candidate(args.candidate)
+    def prepare(self, args, *, proof=None):
+        incident_cli = args.incident_cli
+        self.manifest["proof"] = proof if proof is not None else runtime_proof(self.replay_target, args.binary, incident_cli)
         settings = {key: os.environ[key] for key in SETTINGS if key in os.environ}
         corpus = os.environ.get("PULSEBEAM_SIM_REGRESSIONS")
         history = os.environ.get("PULSEBEAM_SIM_HISTORY")
@@ -111,8 +116,8 @@ class Bundle:
                 raise ValueError("replay requires the recorded simulator owner target")
             if set(replay["selection"]) != set(SELECTION):
                 raise ValueError("unsupported replay selection fields; workload modes are retired")
-            if replay["candidate"] != self.manifest["candidate"]:
-                raise ValueError("replay requires the recorded actual source candidate (revision, dirty state and fingerprint)")
+            if replay.get("proof") != self.manifest["proof"]:
+                raise ValueError("replay requires the recorded runtime proof (simulator, runner, interpreter and declared helpers)")
             for key in SELECTION:
                 setattr(args, key, replay["selection"][key])
             settings = replay["settings"]
@@ -146,9 +151,12 @@ class Bundle:
         self.save()
         self.replay(self.root, self.manifest["selection"])
         self.env = os.environ.copy()
-        for key in (*SETTINGS, "PULSEBEAM_SIM_SEED", "PULSEBEAM_SIM_REGRESSIONS", "PULSEBEAM_SIM_HISTORY", "PULSEBEAM_HISTORY_SEARCH"):
+        for key in (*SETTINGS, "PULSEBEAM_SIM_SEED", "PULSEBEAM_SIM_REGRESSIONS", "PULSEBEAM_SIM_HISTORY",
+                    "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_INCIDENT_CLI"):
             self.env.pop(key, None)
         self.env.update(settings)
+        if incident_cli is not None:
+            self.env["PULSEBEAM_INCIDENT_CLI"] = str(Path(incident_cli).resolve())
         if args.history_search != "off":
             self.env["PULSEBEAM_HISTORY_SEARCH"] = args.history_search
         if captured:
@@ -165,10 +173,19 @@ class Bundle:
         history = self.manifest["history"] if history is None else history
         if history:
             history = history | {"path": os.path.relpath(self.root / history["path"], directory)}
-        write_json(directory / "replay.json", {"version": self.replay_version, "candidate": self.manifest["candidate"],
+        write_json(directory / "replay.json", {"version": self.replay_version, "proof": self.manifest["proof"],
                    "replay_target": self.replay_target, "selection": selection,
                    "settings": self.manifest["settings"], "input": captured, "history": history})
-        return shlex.join(["./bazel", "run", self.replay_target, "--", "--replay-bundle", str(directory)])
+        return self.replay_command(directory, portable=True)
+
+    def replay_command(self, directory, *, portable=False):
+        command = shlex.join(["./bazel", "run", self.replay_target, "--", "--replay-bundle"])
+        path = shlex.quote(str(directory))
+        if portable:
+            path = '"${SIMULATION_BUNDLE_ROOT:?set to the extracted run directory}"'
+            if directory != self.root:
+                path += "/" + shlex.quote(str(directory.relative_to(self.root)))
+        return f"{command} {path}"
 
     def infrastructure_error(self, error):
         self.manifest.update(status="infrastructure", error=str(error))
@@ -200,7 +217,8 @@ def names(binary, bundle, seed_label, timeout, *flags):
         bundle.save()
         print(f"[simulation-discovery] FAIL seed={seed_label} category={category}; "
               f"command={shlex.join(command)}\nFailure trace: {log}", file=sys.stderr, flush=True)
-        print(f"Replay: ./bazel run {bundle.replay_target} -- --replay-bundle {shlex.quote(str(bundle.root))}", flush=True)
+        print(f"Replay: {bundle.replay_command(bundle.root)}", flush=True)
+        print(f"After extraction: {bundle.replay_command(bundle.root, portable=True)}", flush=True)
         return None
     selected = [line.removesuffix(": test") for line in log.read_text().splitlines()
                 if line.endswith(": test")]
@@ -220,6 +238,11 @@ def execute(args, bundle, assess=None):
         return 1
     selected = [name for name in listed if name not in ignored
                 and (name == args.filter if args.exact else args.filter in name)]
+    for prefix in args.exclude_prefix:
+        partition = [name for name in listed if name not in ignored and name.startswith(prefix)]
+        if not partition:
+            raise ValueError(f"no non-ignored cases belong to partition {prefix!r}")
+        selected = [name for name in selected if name not in partition]
     if not args.run_skipped:
         for name in args.skip:
             if name in selected:
@@ -317,9 +340,10 @@ def execute(args, bundle, assess=None):
             seed_label = "committed" if record["seed"] is None else str(record["seed"])
             outcome = "FAIL" if record["failure"] or record.get("evidence_error") else "PASS"
             print(f"[simulation-result] {outcome} {record['case']} seed={seed_label} wall_seconds={record['wall_seconds']:.3f}", flush=True)
-            print(f"Replay: {record['replay']}", flush=True)
+            print(f"Replay: {bundle.replay_command(log.parent)}", flush=True)
             if record["failure"] or record.get("evidence_error"):
                 failed = True
+                print(f"After extraction: {record['replay']}", flush=True)
                 if record["failure"] == "timeout":
                     print(f"Host timeout: {args.case_timeout:g}s; child process group terminated", flush=True)
                 if record.get("evidence_error"):
@@ -345,13 +369,14 @@ def main():
     parser.add_argument("binary")
     parser.add_argument("--replay-target", choices=["//:replay", "//crates/pulsebeam-simulator:membership_replay"],
                         default="//:replay", help="Bazel owner for retained replay commands")
-    parser.add_argument("--candidate", help="declared Bazel workspace-status metadata (required)")
+    parser.add_argument("--incident-cli", help="declared incident-report helper for media simulation")
     parser.add_argument("--artifacts-dir", help="persistent parent for a unique owned run; Bazel test outputs take precedence")
     parser.add_argument("--replay-bundle", help="retained run or case directory containing replay.json")
     parser.add_argument("--filter", default="")
     parser.add_argument("--exact", action="store_true", help="match the complete filtered case name")
     parser.add_argument("--history-search", choices=["off", "guided", "unguided", "compare"], default="off",
                         help="opt-in bounded advisory history search; compare uses equal per-arm budgets")
+    parser.add_argument("--exclude-prefix", action="append", default=[], help="case partition covered by another action")
     parser.add_argument("--skip", action="append", default=[], help="exact documented gate exception")
     parser.add_argument("--run-skipped", action="store_true", help="explicitly execute documented gate exceptions")
     parser.add_argument("--seeds", type=int, default=1)

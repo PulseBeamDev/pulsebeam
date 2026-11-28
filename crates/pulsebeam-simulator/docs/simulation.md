@@ -123,15 +123,15 @@ evidence does not itself change the recorded source candidate.
 
 The runner selects every non-ignored case by default. `--filter`, `--exact` and
 seed replay remain supported; `--mode` and the separate simulator `:slow` target
-are retired. Ordinary version 3 and calibration version 4 bundles omit workload
+are retired. Ordinary version 5 and calibration version 6 bundles omit workload
 modes and retain the owning replay target. Membership bundles point to
-`:membership_replay`, not the media executable; a wrong-owner replay fails before
-discovery. Earlier versions are rejected before discovery, not widened to all cases.
+`:membership_replay`, not the media executable. An earlier version or wrong owner
+fails before discovery; use the original source candidate and owner for old bundles.
 
 The run retains:
 
-- `manifest.json`: source revision, dirty status and fingerprint, selection,
-  explicit replay settings, supplied-input checksum, discovery results and
+- `manifest.json`: replay-runtime key and digests by role, selection, explicit
+  replay settings, supplied-input checksum, discovery results and
   per-case outcomes. A null case seed means authored defaults, not seed zero.
 - `replay.json`: the run selection and replay inputs. Each `case-NNNN/` has its
   own exact-case `replay.json` and `result.json`; per-case results also remain
@@ -158,12 +158,12 @@ Success traces and emitted outputs are discarded after concise reporting.
 `--show-output` prints complete grouped traces, including successes. The runner
 retains only this invocation's metadata, replay inputs and failure diagnostics;
 it does not discover or collect arbitrary temporary files. Remove retained run
-directories when no longer needed. Unavailable required evidence or candidate
-metadata is an infrastructure failure, never passing product proof.
+directories when no longer needed. Unavailable required evidence or runtime
+inputs are infrastructure failures, never passing product proof.
 
 To replay a transported failure, copy the **whole run directory**, including
-`inputs/`, to the replay host. Use the recorded actual source candidate and the
-supported toolchain, then point at the run or one case:
+`inputs/`, to the replay host. Use the same owner and supported toolchain, then
+point at the run or one case:
 
 ```sh
 ./bazel run //:replay -- --replay-bundle /absolute/path/to/run/case-0000
@@ -171,11 +171,13 @@ supported toolchain, then point at the run or one case:
 
 Replay restores the recorded selection, explicit `RUST_LOG` and proptest
 settings, including their absence, and verifies the captured corpus checksum.
-The supported Bazel build boundary supplies source provenance as declared data;
-the hermetic runner does not read `.git`. Replay rejects a different revision,
-dirty state or fingerprint. A clean revision identifies source; a dirty
-fingerprint only attributes local sources and cannot reconstruct them from the
-base commit. Bundles do not package sources, binaries or toolchains. RNG states
+Replay requires matching simulator, interpreter, runner and declared helper
+contents. The media owner includes its incident-report CLI; membership has no
+such input. Calibration also pins its classifier and selected transform. The
+runner does not read `.git`, and equivalent runtime contents may be used in a
+different checkout. Keep the invoking Bazel build-event stream with the test
+outputs for checkout attribution and cache status. It is separate from the
+bundle, which does not package sources, binaries or toolchains. RNG states
 remain subject to the current strategy; bundles do not preserve historical
 semantic scenarios that the case did not serialize.
 
@@ -217,7 +219,7 @@ bundle format; incompatible evidence is rejected before discovery.
 These are concrete programs, not RNG states. They contain the
 whole-run seed, replay selection, symbolic operations and actual phase/fault
 witnesses. The failed case's portable replay bundle selects the reduced concrete
-input and checks its checksum and candidate identity. A supplied
+input and checks its checksum and runtime identity. A supplied
 `PULSEBEAM_SIM_HISTORY` input is also captured before discovery. To replay a
 concrete artifact directly without invoking the generator:
 

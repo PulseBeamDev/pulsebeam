@@ -1,12 +1,10 @@
 """Bounded detector calibration, using the ordinary isolated simulator runner."""
 import argparse
-import hashlib
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import shlex
 import sys
 
 spec = importlib.util.spec_from_file_location("simulation_runner", Path(__file__).with_name("run-simulations.py"))
@@ -15,10 +13,6 @@ spec.loader.exec_module(runner)
 
 CASES = {"local-fanout": "local_fanout", "remote-fanout": "remote_fanout", "materialization": "materialization"}
 OWNER = "//crates/pulsebeam-simulator:calibration_replay"
-
-
-def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def classify(claim, variant, record, events):
@@ -133,34 +127,36 @@ def classify(claim, variant, record, events):
 
 
 class CalibrationBundle(runner.Bundle):
-    replay_version = 4
+    replay_version = 8
     replay_target = OWNER
 
     def __init__(self, args, identity):
-        self.identity = identity
+        self.identity = dict(identity)
         super().__init__(args)
-        self.manifest.update(variant=identity)
+        self.manifest.update(variant=self.identity)
 
     def prepare(self, args):
+        proof = runner.runtime_proof(self.replay_target, args.binary, args.incident_cli, calibrator=__file__)
+        self.identity["binary_sha256"] = proof["inputs"]["simulator"]
         if args.replay_bundle:
             replay = json.loads((Path(args.replay_bundle) / "replay.json").read_text())
             if replay.get("version") != self.replay_version:
                 raise ValueError("unsupported calibration replay bundle version; use its original source candidate")
             if replay.get("variant") != self.identity:
                 raise ValueError("calibration replay requires the same finite target, transform and executable checksum")
-        super().prepare(args)
+        super().prepare(args, proof=proof)
 
     def replay(self, directory, selection, history=None):
-        super().replay(directory, selection, history)
+        command = super().replay(directory, selection, history)
         path = directory / "replay.json"
         replay = json.loads(path.read_text())
         runner.write_json(path, replay | {"variant": self.identity})
-        return shlex.join(["./bazel", "run", OWNER, "--", "--replay-bundle", str(directory)])
+        return command
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--incident-cli")
     parser.add_argument("--control", required=True)
     parser.add_argument("--variant", action="append", nargs=3, metavar=("ID", "BINARY", "PROVENANCE"), required=True)
     parser.add_argument("--replay-bundle")
@@ -195,10 +191,10 @@ def main():
                 raise ValueError("wrong variant provenance")
             identity = {"id": variant, "claim": claim,
                         "target": "//crates/pulsebeam-simulator:sim_binary" + ("" if variant == "control" else "_" + variant),
-                        "binary_sha256": sha256(binary), "transform": provenance}
-            args = argparse.Namespace(binary=binary, candidate=options.candidate, artifacts_dir=options.artifacts_dir,
+                        "transform": provenance}
+            args = argparse.Namespace(binary=binary, incident_cli=options.incident_cli, artifacts_dir=options.artifacts_dir,
                                       replay_bundle=options.replay_bundle, filter="tests::calibration::" + CASES[claim],
-                                      exact=True, skip=[], run_skipped=False, seeds=1, from_seed=options.seed, jobs=1,
+                                      exact=True, exclude_prefix=[], skip=[], run_skipped=False, seeds=1, from_seed=options.seed, jobs=1,
                                       discovery_timeout=30, case_timeout=options.case_timeout, show_output=False,
                                       history_search="off")
             bundle = CalibrationBundle(args, identity)

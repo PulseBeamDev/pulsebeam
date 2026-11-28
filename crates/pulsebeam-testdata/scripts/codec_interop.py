@@ -159,7 +159,7 @@ def inspect_opus(work, fixtures, sources):
 def check_data_v1(args, work, reference):
     actual = work / "data-receipts.json"
     subprocess.run([args.data_export, "--runner", args.sim_runner, "--sim-binary", args.sim_binary,
-                    "--candidate", args.sim_candidate, "--out", actual], check=True)
+                    "--incident-cli", args.incident_cli, "--out", actual], check=True)
     inspect_data_receipts(actual)
     check(json.loads(actual.read_text()) == json.loads(reference.read_text()),
           "live mixed-carrier DATA_V1 receipts differ from the reference")
@@ -173,7 +173,7 @@ def main():
     parser.add_argument("data_export", type=Path)
     parser.add_argument("sim_runner", type=Path)
     parser.add_argument("sim_binary", type=Path)
-    parser.add_argument("sim_candidate", type=Path)
+    parser.add_argument("incident_cli", type=Path)
     parser.add_argument("codec", nargs="?")
     parser.add_argument("mode", nargs="?")
     args = parser.parse_args()

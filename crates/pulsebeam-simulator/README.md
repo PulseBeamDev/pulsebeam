@@ -173,8 +173,9 @@ cases too. Native media/topics/reconnect/close runs in this gate and replay. The
 focused controlled proof does not replace shared browser or production evidence.
 
 - `./bazel test //crates/pulsebeam-simulator:fast` runs the complete simulator gate.
-  For a media-only filter, use `:media_fast`; membership has its own `:membership_fast`
-  and `:membership_replay` targets without native-media dependencies.
+  For media without the separate mixed SCTP/QUIC receipt action on Linux x86_64,
+  use `:media_fast`. Membership has its own `:membership_fast` and
+  `:membership_replay` targets without native-media dependencies.
 - `./bazel run //:replay -- --seed <seed> --exact --filter <name>` reproduces one media case.
   Add `--jobs <count>` to select workers or `--show-output` for grouped full traces;
   `RUST_LOG` controls diagnostic detail. Each invocation prints an owned bundle
@@ -183,14 +184,16 @@ focused controlled proof does not replace shared browser or production evidence.
 - `./bazel run //:sweep -- --seeds <count> --from-seed <first> --filter <name>`
   searches replayable seeds outside merge gates.
 - `./bazel run //:replay -- --replay-bundle /absolute/path/to/run-or-case`
-  replays retained selection, settings and captured inputs on the recorded source
-  candidate. Move the whole run directory when transporting a case bundle.
+  replays retained selection, settings and captured inputs with matching runtime
+  contents. Move the whole run directory when transporting a case bundle.
+  Set `SIMULATION_BUNDLE_ROOT` to that extracted run directory to use the
+  portable command printed after a failure.
 - `./bazel run //:replay -- --seed <seed> --exact --filter tests::histories::required_intent_histories --history-search compare --show-output`
   runs opt-in guided/unguided discovery at equal per-arm budgets, not a merge gate.
 - `./bazel run //:scoreboard` explicitly regenerates the diffable BWE scoreboard.
 
 See [failure retention and replay](docs/simulation.md#retain-and-replay-generated-failures)
-for bundle contents, source identity requirements and retention limits.
+for bundle contents, runtime identity requirements and retention limits.
 
 ## Calibrate public-contract detectors
 
@@ -229,15 +232,13 @@ its new context and intended semantic defect together, then run the cheap
 `//tools:calibration_contract` and the explicit calibration owner. Do not add
 arbitrary operators, edit worktrees or patch generated output.
 
-Calibration retains candidate identity, executable target/checksum, transform
-checksum and per-file hashes, case/seed, reached premise, requests, receipts,
-first public violation and full trace for controls as well as variants. Version
-4 replay bundles belong to `calibration_replay`; ordinary version 3 replay rejects
-them. Versions 1 and 2 retain their old mode-dependent meaning only on their
-original source candidate and owner. Current runners reject them rather than
-silently changing their workload. Replay requires the recorded actual candidate,
-finite transform and executable.
-Moving a bundle does not package dirty source or the toolchain.
+Calibration retains its runtime proof key, executable target/checksum,
+transform checksum and per-file hashes, case/seed, reached premise, requests,
+receipts, first public violation and full trace for controls and variants.
+Version 8 bundles use `calibration_replay`; ordinary version 7 bundles use the
+owning media or membership replay target. Replay requires the recorded finite
+transform and runtime contents. Use the original source candidate and owner for
+older formats. Moving a bundle does not package its source or toolchain.
 
 Classification distinguishes `control-pass`, `control-failure`,
 `detected-public-defect`, `survived-defect` and `infrastructure-failure`. Only a

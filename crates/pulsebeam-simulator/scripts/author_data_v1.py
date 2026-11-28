@@ -17,14 +17,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", required=True)
     parser.add_argument("--sim-binary", required=True)
-    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--incident-cli", required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as root:
         result = subprocess.run(
-            [sys.executable, args.runner, args.sim_binary, "--candidate", args.candidate,
-             "--filter", "sctp_and_quic_exchange", "--jobs", "1", "--artifacts-dir", root],
+            [sys.executable, args.runner, args.sim_binary, "--incident-cli", args.incident_cli,
+             "--filter", "tests::quic_data::sctp_and_quic_exchange_", "--jobs", "1", "--artifacts-dir", root],
             env=os.environ | {"PULSEBEAM_AUTHOR_DATA_V1": "1"},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120,
         )
