@@ -1,13 +1,20 @@
-"""Provision the consumer browser acceptance matrix with a pinned OS closure.
-
-Nixpkgs' autoPatchelfHook supplies interpreter/RPATHs for all browser helpers,
-without changing host-process libraries or entering an FHS namespace.
-"""
+"""Provision matched Chromium tooling and pinned Firefox archives with Nixpkgs."""
 
 load("@rules_nixpkgs_core//:nixpkgs.bzl", "nixpkgs_package")
 
 
 def _browsers_impl(ctx):
+    for package in ["chromium", "chromedriver"]:
+        nixpkgs_package(
+            name = "browser_" + package,
+            attribute_path = package,
+            repository = Label("@nixpkgs//:nixpkgs"),
+            # The Nix launchers address their helpers and libraries in the store.
+            build_file_content = '''package(default_visibility = ["//visibility:public"])
+filegroup(name = "executable", srcs = [%s])
+''' % repr("bin/" + package),
+        )
+
     matrix = json.decode(ctx.read(Label("//tools:browser-matrix.json")))
     for artifact in matrix["platforms"]["linux-x86_64"]["artifacts"]:
         nixpkgs_package(

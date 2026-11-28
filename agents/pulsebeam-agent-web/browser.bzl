@@ -27,20 +27,18 @@ def browser_test(name, source, assets, env, contracts = [], live = False, featur
         ] if live else []),
         data = assets + [
             ":logged_chromedriver",
-            "@browser_chrome//:files",
-            "@browser_chrome//:executable",
-            "@browser_chromedriver//:files",
+            "@browser_chromium//:executable",
             "@browser_chromedriver//:executable",
         ],
         env = dict(env, **{
-            "PULSEBEAM_BROWSER_BINARY": "$(rootpath @browser_chrome//:executable)",
+            "PULSEBEAM_BROWSER_BINARY": "$(rootpath @browser_chromium//:executable)",
             "PULSEBEAM_DRIVER_BINARY": "$(rootpath :logged_chromedriver)",
             "PULSEBEAM_CHROMEDRIVER_BINARY": "$(rootpath @browser_chromedriver//:executable)",
             # Chromium creates a Unix socket under TMPDIR, whose path is limited
             # to 108 bytes. Remote action temp paths can exceed that limit.
             "TMPDIR": "/tmp",
         }),
-        # At most two Chrome sessions and one Tokio worker per case. The live
+        # At most two Chromium sessions and one Tokio worker per case. The live
         # destination uses one dedicated current-thread runtime per session.
         args = ["--test-threads=2"],
         tags = ["slow", "cpu:4"],

@@ -77,7 +77,7 @@ npm.npm_translate_lock(name = "server_npm", pnpm_lock = "//server/typescript:pnp
 use_repo(npm, "web_npm", "native_agent_npm", "react_npm", "consumer_npm", "meet_npm", "docs_npm", "server_npm", ubrn_core = "web_npm__at_ubjs_core__0.31.0-5")
 
 browsers = use_extension("//tools:browsers.bzl", "browsers")
-use_repo(browsers, "browser_chrome", "browser_chromedriver", "browser_firefox", "browser_geckodriver")
+use_repo(browsers, "browser_chromedriver", "browser_chromium", "browser_firefox", "browser_geckodriver")
 
 os_inputs = use_extension("//tools:os.bzl", "os_inputs")
 use_repo(os_inputs, "nixpkgs", "nix_sdk", "host_runtime")
