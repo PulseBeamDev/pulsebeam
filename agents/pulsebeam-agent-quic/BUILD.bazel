@@ -114,44 +114,31 @@ rust_binary(
     name = "codec_rtp_export",
     srcs = CODEC_REPLAY_SRCS + ["qa/codec_matrix/export.rs"],
     crate_root = "qa/codec_matrix.rs",
-    compile_data = CODEC_REPLAY_INPUTS + ["//crates/pulsebeam-testdata:codec_interop_audio_record_inputs"],
     edition = crate_edition(),
-    rustc_env = CODEC_REPLAY_ENV,
     deps = CODEC_REPLAY_DEPS + ["//crates/pulsebeam-rtc"],
     testonly = True,
     target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//crates/pulsebeam-testdata:__pkg__"],
 )
 
+test_suite(name = "codec_interop", tests = ["//crates/pulsebeam-testdata:codec_interop"])
+
+DATA_RECEIPT_INPUTS = [
+    ("author", "//crates/pulsebeam-simulator:author_data_v1"),
+    ("runner", "//tools:run-simulations.py"),
+    ("sim-binary", "//crates/pulsebeam-simulator:sim_binary"),
+    ("incident-cli", "//crates/pulsebeam-cli:pulsebeam-cli"),
+    ("reference", "//crates/pulsebeam-testdata:fixtures/data-v1/receipts.json"),
+]
+
 py_test(
-    name = "codec_interop",
+    name = "data_receipt_contract",
     size = "medium",
-    srcs = ["//crates/pulsebeam-testdata:scripts/codec_interop.py"],
-    main = "//crates/pulsebeam-testdata:scripts/codec_interop.py",
-    args = [
-        "--python",
-        "$(rootpath @codec_authoring_tools//:bin/python3)",
-        "$(rootpath :codec_rtp_export)",
-        "$(rootpath //crates/pulsebeam-libwebrtc-sys:codec_receive)",
-        "$(rootpath //crates/pulsebeam-testdata:fixtures/codec-inventory-v1.tsv)",
-        "$(rootpath //crates/pulsebeam-simulator:author_data_v1)",
-        "$(rootpath //tools:run-simulations.py)",
-        "$(rootpath //crates/pulsebeam-simulator:sim_binary)",
-        "$(rootpath //crates/pulsebeam-cli:pulsebeam-cli)",
-    ],
-    data = [
-        ":codec_rtp_export",
-        "//crates/pulsebeam-libwebrtc-sys:codec_receive",
-        "//crates/pulsebeam-simulator:author_data_v1",
-        "//crates/pulsebeam-cli:pulsebeam-cli",
-        "//crates/pulsebeam-simulator:sim_binary",
-        "//crates/pulsebeam-testdata:codec_interop_audio_record_inputs",
-        "//crates/pulsebeam-testdata:codec_interop_scripts",
-        "//crates/pulsebeam-testdata:fixtures/codec-inventory-v1.tsv",
-        "//crates/pulsebeam-testdata:layered_pilot_inputs",
-        "//crates/pulsebeam-testdata:video_matrix_inputs",
-        "//tools:run-simulations.py",
-        "@codec_authoring_tools//:bin/python3",
-    ],
+    srcs = ["//crates/pulsebeam-testdata:scripts/data_receipt_contract.py"],
+    main = "//crates/pulsebeam-testdata:scripts/data_receipt_contract.py",
+    args = [arg for name, label in DATA_RECEIPT_INPUTS for arg in ["--" + name, "$(rootpath %s)" % label]],
+    data = [label for _, label in DATA_RECEIPT_INPUTS],
+    deps = ["//crates/pulsebeam-testdata:data_receipts"],
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
 )

@@ -36,7 +36,7 @@ native_build(
     bridge = "src/bridge.rs",
     capture = "gn/capture/codec_receive.cc",
     testonly = True,
-    visibility = ["//agents/pulsebeam-agent-quic:__pkg__"],
+    visibility = ["//crates/pulsebeam-testdata:__pkg__"],
 )
 
 py_test(

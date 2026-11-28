@@ -16,7 +16,9 @@ use pulsebeam_core::dd::{
 use serde_json::Value;
 use wire_capture::{Cursor, PacketKind};
 
-use super::{CASES, Case, captured_payload, pilots, transitive_ancestors};
+#[cfg(test)]
+use super::{CASES, pilots};
+use super::{Case, captured_payload, transitive_ancestors};
 
 #[derive(Clone, Copy)]
 pub(super) enum Fault<'a> {
@@ -26,7 +28,7 @@ pub(super) enum Fault<'a> {
 }
 
 fn replay(
-    case: &Case,
+    case: &Case<'_>,
     observed: &Value,
     initial_target: u8,
     switch: Option<(usize, u8)>,
@@ -43,7 +45,7 @@ fn replay(
 }
 
 pub(super) fn replay_output(
-    case: &Case,
+    case: &Case<'_>,
     observed: &Value,
     initial_target: u8,
     switch: Option<(usize, u8)>,
@@ -202,7 +204,7 @@ pub(super) fn replay_output(
     selected
 }
 
-pub(super) fn target_for(case: &Case, spatial: u8, temporal: u8) -> u8 {
+pub(super) fn target_for(case: &Case<'_>, spatial: u8, temporal: u8) -> u8 {
     let mut cursor = Cursor::new(case.wire, case.index).unwrap();
     let packet = std::iter::from_fn(|| cursor.next_due(Duration::from_secs(2)))
         .find(|packet| packet.kind == PacketKind::Rtp)
@@ -306,7 +308,7 @@ pub(super) struct FamilyTrace {
     pub first: usize,
 }
 
-pub(super) fn family_trace(case: &Case, observed: &Value) -> FamilyTrace {
+pub(super) fn family_trace(case: &Case<'_>, observed: &Value) -> FamilyTrace {
     let reference: Value = serde_json::from_str(case.faults).unwrap();
     let spatial = reference["target"][0].as_u64().unwrap() as u8;
     let temporal = reference["target"][1].as_u64().unwrap() as u8;

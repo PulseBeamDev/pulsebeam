@@ -13,6 +13,26 @@ Consumers use committed assets, declared as Bazel compilation inputs.
 hashes, and frame metadata. Corpus authoring scripts are not required for
 normal development or acceptance; never regenerate fixtures as package preparation.
 
+## Offline decoder and live DATA checks
+
+On Linux x86_64, run the two checks separately:
+
+```sh
+./bazel test //agents/pulsebeam-agent-quic:codec_interop
+./bazel test //agents/pulsebeam-agent-quic:data_receipt_contract
+```
+
+The offline suite gives each retained video capture its own test, with a
+separate Opus test. It checks projected RTP using the pinned independent receiver
+and decoders, including directed switching and loss recovery. To rerun just one
+video capture, select its target in this package, for example
+`//crates/pulsebeam-testdata:codec_interop_av1_l2t1`.
+
+The DATA check runs the mixed SCTP/QUIC simulator and compares actual payload
+and loss receipts for all three delivery modes against the reviewed reference.
+It does not run the offline decoder suite. Look for `data-receipts.json` in its
+Bazel test outputs.
+
 ## VP9 layered captures
 
 Run `./bazel test //crates/pulsebeam-testdata:layered_pilot` to check the

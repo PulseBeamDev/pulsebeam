@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from data_receipts import inspect_data_receipts
+
 
 EVIDENCE = ("sender", "wire", "fixed_target", "switch", "loss")
 TEMPORAL = {f"L1T{t}" for t in (1, 2, 3)}
@@ -44,23 +46,6 @@ def case_directory(codec, mode):
         return Path("vp9-pilot", mode)
     root = Path("data-v1" if codec == "DATA_V1" else f"{codec.lower()}-v1")
     return root / mode if codec in VIDEO else root
-
-
-def inspect_data_receipts(path):
-    evidence = json.loads(path.read_text())
-    require(evidence["version"] == 1, "unexpected DATA_V1 receipt format")
-    cases = {case["delivery"]: case for case in evidence["cases"]}
-    require(len(evidence["cases"]) == 3 and set(cases) == {"Latest", "Reliable", "Unreliable"},
-            "DATA_V1 needs one mixed-carrier receipt per delivery mode")
-    for case in cases.values():
-        require(bytes(case["quic_to_sctp"]) == b"QUIC to SCTP"
-                and bytes(case["sctp_to_quic"]) == b"SCTP to QUIC", "DATA_V1 peer payload differs")
-    repaired = {"unit_seq": 0, "repaired": True}
-    unrepaired = {"unit_seq": 0, "repaired": False}
-    require((cases["Reliable"]["publisher_loss"], cases["Reliable"]["subscriber_loss"]) == (repaired, repaired)
-            and (cases["Unreliable"]["publisher_loss"], cases["Unreliable"]["subscriber_loss"]) == (unrepaired, None)
-            and (cases["Latest"]["publisher_loss"], cases["Latest"]["subscriber_loss"]) == (None, None),
-            "DATA_V1 loss observations differ from the mixed-carrier fault cases")
 
 
 def inspect(inventory, source_dir):
@@ -128,7 +113,7 @@ def inspect(inventory, source_dir):
     if data["wire"] != "missing":
         require(data["sender"] == data["wire"] == data["loss"] == "data-v1/receipts.json",
                 "DATA_V1 observations must point to the reviewed mixed-carrier receipts")
-        inspect_data_receipts(inventory.parent / data["wire"])
+        inspect_data_receipts(json.loads((inventory.parent / data["wire"]).read_text()))
     return deferred, gaps, len(wire_digests)
 
 

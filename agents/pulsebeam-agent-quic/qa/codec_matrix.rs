@@ -29,20 +29,21 @@ fn main() {
     export::run();
 }
 
+#[cfg(test)]
 const SUMS: &str = include_str!(concat!(env!("CODEC_FIXTURES"), "/vp9-pilot/SHA256SUMS"));
 
-struct Case {
-    codec: &'static str,
-    mode: &'static str,
-    wire: &'static [u8],
-    index: &'static str,
-    observations: &'static str,
-    faults: &'static str,
-    encoded: &'static [u8],
-    encoded_index: &'static str,
+struct Case<'a> {
+    codec: &'a str,
+    mode: &'a str,
+    wire: &'a [u8],
+    index: &'a str,
+    observations: &'a str,
+    faults: &'a str,
+    encoded: &'a [u8],
+    encoded_index: &'a str,
 }
 
-impl Case {
+impl Case<'_> {
     fn codec(&self) -> Codec {
         match self.codec {
             "AV1" => Codec::Av1,
@@ -85,9 +86,11 @@ impl Case {
     }
 }
 
-const CASES: &[Case] = include!(env!("CODEC_CASES"));
+#[cfg(test)]
+const CASES: &[Case<'static>] = include!(env!("CODEC_CASES"));
 
-fn pilots() -> impl Iterator<Item = &'static Case> {
+#[cfg(test)]
+fn pilots() -> impl Iterator<Item = &'static Case<'static>> {
     CASES.iter().filter(|case| !case.encoded.is_empty())
 }
 
@@ -593,6 +596,7 @@ fn replay(
     (delivered, observed_loss)
 }
 
+#[cfg(test)]
 fn assert_digest(mode: &str, name: &str, data: &[u8]) {
     let expected_name = format!("{mode}/{name}");
     let expected = SUMS.lines().find_map(|line| {

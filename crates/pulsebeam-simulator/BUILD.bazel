@@ -103,11 +103,16 @@ INCIDENT_DATA = [INCIDENT_CLI]
 WORKSPACE_STATUS = "//tools:simulation-status.sh"
 WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
+config_setting(name = "native_data_host", constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"])
+
 py_test(
     name = "media_fast",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS)] + INCIDENT_ARGS,
+    args = ["$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS)] + INCIDENT_ARGS + select({
+        ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
+        "//conditions:default": [],
+    }),
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
@@ -279,7 +284,13 @@ py_test(
 )
 
 test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance_contract"])
-test_suite(name = "fast", tests = [":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract"])
+test_suite(
+    name = "fast",
+    tests = [
+        ":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract",
+        "//agents/pulsebeam-agent-quic:data_receipt_contract",
+    ],
+)
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])
 rust_clippy_test(name = "media_clippy", targets = [":test_binary"])
 rust_clippy_test(name = "membership_clippy", targets = [":membership_binary"])

@@ -20,7 +20,6 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--python"]:
 import av
 
 sys.path.insert(0, str(Path(__file__).parent))
-from corpus_inventory_test import inspect_data_receipts
 from observe_opus_rtp import decode as decode_opus
 from observe_single_video import decode_units
 from observe_vp9_pilot import decode, indexed_bytes, superframe, target_units, vp9_ivf, write_ivf
@@ -123,9 +122,10 @@ def fixed_targets(rows, observed, folder):
 FAMILY_TRACES = {"AV1": "L2T1", "H264": "L1T2", "VP8": "L1T2", "VP9": "L2T2"}
 
 
-def inspect_opus(work, fixtures, sources):
-    reference = json.loads((fixtures / "opus-v1/rtp.json").read_text())
-    original = json.loads((fixtures / "opus-v1/observations.json").read_text())
+def inspect_opus(work, folder):
+    reference = json.loads((folder / "rtp.json").read_text())
+    original = json.loads((folder / "observations.json").read_text())
+    sources = folder.parent.parent / "src"
     packet_facts = {source["file"]: source["packets"] for source in original["sources"]}
     files = set()
     for source in reference["sources"]:
@@ -156,77 +156,61 @@ def inspect_opus(work, fixtures, sources):
     return files
 
 
-def check_data_v1(args, work, reference):
-    actual = work / "data-receipts.json"
-    subprocess.run([args.data_export, "--runner", args.sim_runner, "--sim-binary", args.sim_binary,
-                    "--incident-cli", args.incident_cli, "--out", actual], check=True)
-    inspect_data_receipts(actual)
-    check(json.loads(actual.read_text()) == json.loads(reference.read_text()),
-          "live mixed-carrier DATA_V1 receipts differ from the reference")
+def inspect_video(work, receive, codec, folder):
+    mode = folder.name
+    observed = json.loads((folder / "observations.json").read_text())
+    with (folder / "encoded.tsv").open() as source:
+        rows = list(csv.DictReader(source, delimiter="\t"))
+    expected_files = set()
+    if FAMILY_TRACES[codec] == mode:
+        recipe = json.loads((folder / "faults.json").read_text())
+        spatial, temporal = recipe["target"]
+        for scenario in ("switch", "loss"):
+            name = f"{codec}-{mode}-{scenario}.rtp"
+            expected_files.add(name)
+            witness = recipe[scenario]
+            selected = witness["units"] if scenario == "switch" else target_units(
+                rows, observed["encoder_dependencies"], (spatial, temporal))
+            try:
+                for_target(receive, work / "assembled.bin", work / name, codec, rows,
+                           observed, selected, witness["pictures"], restart=recipe["restart_rtp"],
+                           loss=witness if scenario == "loss" else None)
+            except Exception as error:
+                raise ValueError(f"{codec} {mode} {scenario} {spatial}/{temporal}: {error}") from error
+    for target in fixed_targets(rows, observed, folder):
+        spatial, temporal = target.get("spatial", 0), target["temporal"]
+        name = f"{codec}-{mode}-fixed-{spatial}-{temporal}.rtp"
+        expected_files.add(name)
+        selected = target_units(rows, observed["encoder_dependencies"], (spatial, temporal))
+        try:
+            for_target(receive, work / "assembled.bin", work / name, codec, rows,
+                       observed, selected, target["pictures"])
+        except Exception as error:
+            raise ValueError(f"{codec} {mode} fixed target {spatial}/{temporal}: {error}") from error
+    return expected_files
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("export", type=Path)
-    parser.add_argument("receive", type=Path)
-    parser.add_argument("inventory", type=Path)
-    parser.add_argument("data_export", type=Path)
-    parser.add_argument("sim_runner", type=Path)
-    parser.add_argument("sim_binary", type=Path)
-    parser.add_argument("incident_cli", type=Path)
-    parser.add_argument("codec", nargs="?")
-    parser.add_argument("mode", nargs="?")
+    parser.add_argument("codec", choices=[*FAMILY_TRACES, "OPUS"])
+    parser.add_argument("fixture", type=Path, help="a declared file in the fixture directory")
+    parser.add_argument("--receive", type=Path)
     args = parser.parse_args()
-    with args.inventory.open() as source:
-        cases = [r for r in csv.DictReader(source, delimiter="\t")
-                 if r["mode"] != "-" and r["wire"] != "missing"]
-    check(len(cases) == 66, "unexpected independent qualification inventory")
-    export = [args.export.resolve()]
+    if (args.codec == "OPUS") != (args.receive is None):
+        parser.error("an independent RTP receiver is required only for video")
+    folder = args.fixture.parent
     av.logging.set_level(av.logging.ERROR)
     with TemporaryDirectory(prefix="codec-interop-") as temp:
         work = Path(temp)
-        selectors = [value for value in (args.codec, args.mode) if value is not None]
-        subprocess.run([*export, work, *selectors], check=True)
-        expected_files = set()
-        if args.codec is None:
-            expected_files.update(inspect_opus(work, args.inventory.parent, args.inventory.parent.parent / "src"))
-            check_data_v1(args, work, args.inventory.parent / "data-v1/receipts.json")
-        for case in cases:
-            codec, mode = case["codec"], case["mode"]
-            if (args.codec and codec != args.codec) or (args.mode and mode != args.mode):
-                continue
-            observed = json.loads((args.inventory.parent / case["fixed_target"]).read_text())
-            folder = (args.inventory.parent / case["wire"]).parent
-            with (args.inventory.parent / case["sender"]).open() as source:
-                rows = list(csv.DictReader(source, delimiter="\t"))
-            if FAMILY_TRACES[codec] == mode:
-                recipe = json.loads((args.inventory.parent / case["loss"]).read_text())
-                spatial, temporal = recipe["target"]
-                for scenario in ("switch", "loss"):
-                    name = f"{codec}-{mode}-{scenario}.rtp"
-                    expected_files.add(name)
-                    witness = recipe[scenario]
-                    selected = witness["units"] if scenario == "switch" else target_units(
-                        rows, observed["encoder_dependencies"], (spatial, temporal))
-                    try:
-                        for_target(args.receive.resolve(), work / "assembled.bin", work / name, codec, rows,
-                                   observed, selected, witness["pictures"], restart=recipe["restart_rtp"],
-                                   loss=witness if scenario == "loss" else None)
-                    except Exception as error:
-                        raise ValueError(f"{codec} {mode} {scenario} {spatial}/{temporal}: {error}") from error
-            for target in fixed_targets(rows, observed, folder):
-                spatial, temporal = target.get("spatial", 0), target["temporal"]
-                name = f"{codec}-{mode}-fixed-{spatial}-{temporal}.rtp"
-                expected_files.add(name)
-                selected = target_units(rows, observed["encoder_dependencies"], (spatial, temporal))
-                try:
-                    for_target(args.receive.resolve(), work / "assembled.bin", work / name, codec, rows,
-                               observed, selected, target["pictures"])
-                except Exception as error:
-                    raise ValueError(f"{codec} {mode} fixed target {spatial}/{temporal}: {error}") from error
+        subprocess.run([args.export.resolve(), work, args.codec, folder], check=True)
+        if args.codec == "OPUS":
+            expected_files = inspect_opus(work, folder)
+        else:
+            expected_files = inspect_video(work, args.receive.resolve(), args.codec, folder)
         check(expected_files and expected_files == {p.name for p in work.glob("*.rtp")},
               "missing or unexpected projected qualification streams")
-        print(f"Verified {len(expected_files)} RTP outputs with pinned receivers and decoders")
+        print(f"{args.codec} {folder.name}: verified {len(expected_files)} RTP outputs with pinned decoders")
 
 
 if __name__ == "__main__":

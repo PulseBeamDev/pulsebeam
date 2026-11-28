@@ -1,6 +1,6 @@
 use std::{
     env,
-    fs::File,
+    fs::{File, read, read_to_string},
     io::{BufWriter, Write},
     path::Path,
 };
@@ -12,14 +12,14 @@ use std::time::Duration;
 use wire_capture::{Cursor, PacketKind};
 
 use super::{
-    CASES, Case,
+    Case,
     filtered::{FAMILY_CASES, Fault, family_trace, replay_output, target_for},
 };
 
 fn emit(
     dir: &Path,
     name: &str,
-    case: &Case,
+    case: &Case<'_>,
     observed: &Value,
     target: u8,
     switch: Option<(usize, u8)>,
@@ -104,89 +104,95 @@ fn emit_opus(dir: &Path, name: &str, wire: &[u8], index: &str) {
 }
 
 pub(super) fn run() {
-    let args: Vec<_> = env::args_os().collect();
-    let dir = Path::new(&args[1]);
-    let only_codec = args.get(2).and_then(|s| s.to_str());
-    let only_mode = args.get(3).and_then(|s| s.to_str());
-    if only_codec.is_none() {
-        macro_rules! opus_capture {
-            ($stem:literal) => {
-                emit_opus(
-                    dir,
-                    $stem,
-                    include_bytes!(concat!(
-                        env!("CODEC_FIXTURES"),
-                        "/opus-v1/",
-                        $stem,
-                        "/wire.bin"
-                    )),
-                    include_str!(concat!(
-                        env!("CODEC_FIXTURES"),
-                        "/opus-v1/",
-                        $stem,
-                        "/wire.tsv"
-                    )),
-                );
-            };
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [dir, codec, fixture] = args.as_slice() else {
+        panic!("usage: codec_rtp_export OUT CODEC FIXTURE_DIRECTORY");
+    };
+    let (dir, fixture) = (Path::new(dir), Path::new(fixture));
+    let codec = codec.to_str().unwrap();
+    if codec == "OPUS" {
+        for stem in ["quality_a0_48k_mono", "quality_a1_48k_mono"] {
+            let source = fixture.join(stem);
+            emit_opus(
+                dir,
+                stem,
+                &read(source.join("wire.bin")).unwrap(),
+                &read_to_string(source.join("wire.tsv")).unwrap(),
+            );
         }
-        opus_capture!("quality_a0_48k_mono");
-        opus_capture!("quality_a1_48k_mono");
+        return;
     }
-    for case in CASES {
-        if only_codec.is_some_and(|codec| codec != case.codec)
-            || only_mode.is_some_and(|mode| mode != case.mode)
-        {
-            continue;
-        }
-        let observed: Value = serde_json::from_str(case.observations).unwrap();
-        if FAMILY_CASES.contains(&(case.codec, case.mode)) {
-            let trace = family_trace(case, &observed);
+
+    let pilot = fixture.parent().and_then(Path::file_name).unwrap() == "vp9-pilot";
+    let observations = read_to_string(fixture.join("observations.json")).unwrap();
+    let faults = if pilot {
+        None
+    } else {
+        Some(read_to_string(fixture.join("faults.json")).unwrap())
+    };
+    let encoded = if pilot {
+        read(fixture.join("encoded.bin")).unwrap()
+    } else {
+        Vec::new()
+    };
+    let case = Case {
+        codec,
+        mode: fixture.file_name().unwrap().to_str().unwrap(),
+        wire: &read(fixture.join("wire.bin")).unwrap(),
+        index: &read_to_string(fixture.join("wire.tsv")).unwrap(),
+        observations: &observations,
+        faults: faults.as_deref().unwrap_or(&observations),
+        encoded_index: &read_to_string(fixture.join("encoded.tsv")).unwrap(),
+        encoded: &encoded,
+    };
+    let observed: Value = serde_json::from_str(case.observations).unwrap();
+    if FAMILY_CASES.contains(&(case.codec, case.mode)) {
+        let trace = family_trace(&case, &observed);
+        emit(
+            dir,
+            "switch",
+            &case,
+            &observed,
+            trace.base,
+            Some((trace.restart_packet, trace.target)),
+            Fault::None,
+        );
+        emit(
+            dir,
+            "loss",
+            &case,
+            &observed,
+            trace.target,
+            None,
+            Fault::Lost(trace.lost_packet),
+        );
+    }
+    if let Some(targets) = observed["fixed_targets"].as_array() {
+        for witness in targets {
+            let spatial = witness["spatial"].as_u64().unwrap_or(0) as u8;
+            let temporal = witness["temporal"].as_u64().unwrap() as u8;
             emit(
                 dir,
-                "switch",
-                case,
+                &format!("fixed-{spatial}-{temporal}"),
+                &case,
                 &observed,
-                trace.base,
-                Some((trace.restart_packet, trace.target)),
+                target_for(&case, spatial, temporal),
+                None,
                 Fault::None,
             );
+        }
+    } else {
+        assert_eq!(case.codec, "VP9");
+        for spatial in [0, 1] {
             emit(
                 dir,
-                "loss",
-                case,
+                &format!("fixed-{spatial}-0"),
+                &case,
                 &observed,
-                trace.target,
+                target_for(&case, spatial, 0),
                 None,
-                Fault::Lost(trace.lost_packet),
+                Fault::None,
             );
-        }
-        if let Some(targets) = observed["fixed_targets"].as_array() {
-            for witness in targets {
-                let spatial = witness["spatial"].as_u64().unwrap_or(0) as u8;
-                let temporal = witness["temporal"].as_u64().unwrap() as u8;
-                emit(
-                    dir,
-                    &format!("fixed-{spatial}-{temporal}"),
-                    case,
-                    &observed,
-                    target_for(case, spatial, temporal),
-                    None,
-                    Fault::None,
-                );
-            }
-        } else {
-            assert_eq!(case.codec, "VP9");
-            for spatial in [0, 1] {
-                emit(
-                    dir,
-                    &format!("fixed-{spatial}-0"),
-                    case,
-                    &observed,
-                    target_for(case, spatial, 0),
-                    None,
-                    Fault::None,
-                );
-            }
         }
     }
 }
