@@ -9,6 +9,7 @@ import {
   type WatchConfig,
 } from "../../src/index.js";
 import { flush } from "./platform.js";
+import { watchCancellation } from "./watch-cancellation.js";
 
 export async function watchLifecycle() {
   const agent = new Agent({
@@ -75,31 +76,8 @@ export async function watchLifecycle() {
     0,
     "owned scope does not alias caller bytes",
   );
-  await render(room, { limit: 7, cursor: new Uint8Array(32) });
-  assert.equal(current, second);
-  await render(room, { limit: 7, cursor: bytes });
-  const third = current!;
-  assert.notEqual(
-    third,
-    second,
-    "changed cursor bytes replace the immutable scope",
-  );
-  assert.equal(second.state().status, WatchStatus.Closed);
-  await render(room, { limit: 8, cursor: bytes });
-  const fourth = current!;
-  assert.notEqual(fourth, third, "changed limit replaces ownership");
-  assert.equal(third.state().status, WatchStatus.Closed);
-  await render(agent.room("other-room"));
-  const other = current!;
-  assert.equal(fourth.state().status, WatchStatus.Closed);
-  assert.equal(other.state().room, "other-room");
-  await render(null);
-  assert.equal(current, null);
-  assert.equal(other.state().status, WatchStatus.Closed);
-  await render(room);
-  const last = current!;
   await flush(() => root.unmount());
-  assert.equal(last.state().status, WatchStatus.Closed);
+  assert.equal(second.state().status, WatchStatus.Closed);
   assert.equal(
     independent.state().closed,
     false,
@@ -108,4 +86,5 @@ export async function watchLifecycle() {
   await independent.close();
   await agent.close();
   host.remove();
+  await watchCancellation();
 }

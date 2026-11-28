@@ -24,6 +24,9 @@ importers:
       esbuild:
         specifier: ^0.25.0
         version: 0.25.12
+      fast-check:
+        specifier: 4.3.0
+        version: 4.3.0
       happy-dom:
         specifier: 20.0.11
         version: 20.0.11
@@ -223,6 +226,10 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
+  fast-check@4.3.0:
+    resolution: {integrity: sha512-JVw/DJSxVKl8uhCb7GrwanT9VWsCIdBkK3WpP37B/Au4pyaspriSjtrY2ApbSFwTg3ViPfniT13n75PhzE7VEQ==}
+    engines: {node: '>=12.17.0'}
+
   happy-dom@20.0.11:
     resolution: {integrity: sha512-QsCdAUHAmiDeKeaNojb1OHOPF7NjcWPBR7obdu3NwH2a/oyQaLg5d0aaCy/9My6CdPChYF07dvz5chaXBGaD4g==}
     engines: {node: '>=20.0.0'}
@@ -238,6 +245,9 @@ packages:
     resolution: {integrity: sha512-I7AIg5boAr5R0FFtJ6rCfD+LFsWHp81dolrFD8S79U9tb8Az2nGrJncnMSnys+bpQJfRUzqs9hnA81OAA3hCuQ==}
     engines: {node: '>=14'}
     hasBin: true
+
+  pure-rand@7.0.1:
+    resolution: {integrity: sha512-oTUZM/NAZS8p7ANR3SHh30kXB+zK2r2BPcEn/awJIbOvq82WoMN4p62AWWp3Hhw50G0xMsw1mhIBLqHw64EcNQ==}
 
   react-dom@18.3.1:
     resolution: {integrity: sha512-5m4nQKp+rZRb09LNH59GM4BxTh9251/ylbKIbpe7TpGxfJ+9kv6BLkLBXIjjspbgbnIBNqlI23tRnTWT0snUIw==}
@@ -391,6 +401,10 @@ snapshots:
       '@esbuild/win32-ia32': 0.25.12
       '@esbuild/win32-x64': 0.25.12
 
+  fast-check@4.3.0:
+    dependencies:
+      pure-rand: 7.0.1
+
   happy-dom@20.0.11:
     dependencies:
       '@types/node': 20.19.43
@@ -404,6 +418,8 @@ snapshots:
       js-tokens: 4.0.0
 
   prettier@3.6.2: {}
+
+  pure-rand@7.0.1: {}
 
   react-dom@18.3.1(react@18.3.1):
     dependencies:
