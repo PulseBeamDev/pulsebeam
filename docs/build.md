@@ -28,15 +28,14 @@ mold is a declared linker input selected by its immutable store path. The bounde
 `native.bzl` bridge exists because toolchains_llvm 1.10.0 accepts a linker path,
 not an artifact label. There is no ambient compiler or linker fallback.
 
-Browser archives and drivers retain their URLs, versions and checksums from
-`tools/browser-matrix.json`. Their separate `tools/host/browser.nix` package uses maintained
-Nixpkgs `autoPatchelfHook` to supply each ELF executable/helper's interpreter
-and shared-library RPATHs. Test targets consume the patched trees as declared
-runfiles. Nix libraries are not injected into the host process via
-`LD_LIBRARY_PATH`, and no outer FHS/container environment is required.
-Nix store outputs remain rooted by the upstream repository integration while
-Bazel uses them. Missing Nix, download failures, and unresolved libraries fail
-provisioning rather than selecting host substitutes or skipping acceptance.
+The SDK browser tests use Chromium and its matching ChromeDriver from
+`tools/host/flake.lock`. Bazel declares both as runfiles; Nixpkgs supplies their
+runtime libraries and browser helpers. The separate Firefox and GeckoDriver
+archives are pinned in `tools/browser-matrix.json` and patched by
+`tools/host/browser.nix` to use libraries from the same Nixpkgs lock.
+Neither path requires an outer FHS or container environment. The Bazel
+repository integration roots the Nix store outputs while in use. Provisioning
+failures do not select host substitutes or skip acceptance.
 
 Bazel provisions versioned compilers, Rust libraries, Node/pnpm, Python, Go,
 protobuf, native build tools, generators, browsers and drivers. Nix does not
@@ -114,9 +113,14 @@ that no build needs it, then run from a surviving checkout:
 This also works for output bases whose worktrees were already deleted. Clean
 only individually identified output bases, not the whole user cache directory.
 
+Local builds and tests use the disk cache without starting a service.
+On a trusted Linux x86_64 machine, `--config=nativelink` opts into the
+shared per-user NativeLink worker. Pull request CI selects that profile
+explicitly.
+
 Declared SDK/browser files, toolchains and action arguments remain part of the
 action keys. The cache does not weaken checks or make results from a different
-runtime reusable. Bazel garbage-collects the shared action cache toward 200 GiB
+runtime reusable. Bazel garbage-collects the shared action cache toward 400 GB
 after 30 seconds of server inactivity. This is a background target, not a hard
 quota; builds can temporarily exceed it. Repository contents use Bazel's default
 14-day unused-entry policy, with the same 30-second idle delay. That policy does
@@ -152,10 +156,28 @@ execution from disk-cache hits and internal materialization.
 
 | Gate | Purpose |
 | --- | --- |
-| `//:fast` | Focused Rust unit/integration and complete ordinary isolated simulation behavior, source auth/Go conformance, source formatting and inexpensive tool contracts. No distribution assembly, browser fixtures, Meet export or docs site. |
-| `//:check` | Broad compiler, architectural, generated-interface, package-consumer and artifact contracts. This is not the cheap feedback loop. |
-| `//:slow` | Controlled native RTC interoperability and required Web browser acceptance. Ordinary simulator coverage is entirely in `//:fast`. |
-| `//:test` | Complete non-privileged acceptance: the union of all three gates, including Rust-pin validation. |
+| `//:fast` | Unit/integration tests, ordinary isolated simulation, admission model and trace replay, live DATA receipts, source conformance, formatting and inexpensive tool contracts. No distribution assembly, browser fixtures, Meet export or docs site. |
+| `//:check` | Compiler, architectural, generated-interface, package-consumer and artifact contracts, including offline decoder interop. This is not the cheap feedback loop. |
+| `//:slow` | Controlled native RTC interoperability and required Web and Meet browser acceptance. Ordinary simulator coverage is entirely in `//:fast`. |
+| `//:test` | Integrated non-release acceptance: the union of all three gates, including Rust-pin validation. |
+
+Test installed production binaries and image artifacts separately from
+`//:test`, with the actual [release configuration](./releasing.md). The root
+fast gate checks release planning without assembling release archives.
+
+On Linux x86_64, the Meet browser gate also runs a fixed, offline Bombadil
+lobby contract. To run it alone or start separate discovery after provisioning:
+
+```sh
+./bazel test --config=local //apps/meet:bombadil_contract
+./bazel run --config=local //apps/meet:bombadil_explore
+```
+
+The contract checks observable invalid-endpoint feedback and recovery in the
+shipped export. Its negative controls require a property violation and reject
+a run that never exercises the edit. The separate exploration command runs
+fresh each time and is advisory, not a substitute for the fixed contract or
+the live Meet browser proof.
 
 Owner targets are authoritative for selection and dependencies. An owner's
 `:fast` may include package contracts and need not have the root cheap gate's
@@ -185,7 +207,7 @@ Run the release contract with a viewer sweep to compare revisions on the same
 Linux runner. Disable the test-result cache to take a new sample:
 
 ```sh
-./bazel test //release:contract --nocache_test_results --test_output=all \
+./bazel test //release:regional_media_contract --nocache_test_results --test_output=all \
   --test_arg=--profile-viewers --test_arg=1 --test_arg=4 \
   --test_arg=--profile-seconds --test_arg=4
 ```
@@ -244,7 +266,7 @@ explicit migration removes their obsolete proof.
 | System policy: loss, recovery, ordering, history and cross-shard behavior | Deterministic native/SFU simulation | Component models do not replace the integrated system oracles. |
 | Supported emitted JS/WASM ABI and lifecycle paths | Web owner's pinned-Node artifact tests | Instantiate real emitted WASM and call generated exports. Controlled sender completions exercise ownership and cancellation, not negotiated RTC, codecs or browser compatibility. Node is a QA host, not a supported browser substitute for applications. |
 | React lifecycle, capture and playback policy; Meet join, identity, topics, credentials and Leave | Owner component tests in pinned Node with real React and Happy DOM | Render production hooks and component trees with effects, subscriptions, events and unmounts. Only external runtime snapshots, capture, geometry and playback outcomes are modeled. No real layout, decoding, autoplay security or connected-media claim. Credential observation covers exercised flows, including transient effects, not every possible application path. |
-| Irreducible Web-platform glue | Required Web browser owner | Shipped SDK with a local SFU, fresh decoded media, restart fencing, real-track handoff and playback before or after a real user gesture. |
+| Irreducible Web-platform glue and displayed Meet media | Required Web and Meet browser owners | Shipped SDK and Meet export with a local SFU. The SDK checks decoding, restart fencing and gesture-sensitive recovery; Meet checks advancing selected sources and old-track retirement. Neither proves public hosting. |
 
 Put a new behavioral test in the narrowest faithful owner above. Admit a browser
 assertion only when it names a unique **PulseBeam platform regression** that
@@ -316,14 +338,22 @@ worlds and browser ports/sessions retain their owner-local serialization.
 
 Normal simulator output identifies case, seed selection (`committed` means the
 case's authored defaults), outcome, elapsed host time and exact replay command.
-Each invocation prints an owned evidence directory with candidate provenance,
-captured replay inputs and full failed-case stdout/stderr. Bazel tests use
+Each invocation prints an owned evidence directory with its replay-runtime
+key, captured inputs and full failed-case stdout/stderr. Bazel tests use
 undeclared outputs; standalone replay accepts `--artifacts-dir` for a persistent
 parent outside the checkout. Use `--replay-bundle` to restore retained settings
-and inputs on the recorded actual source candidate. Dirty fingerprints attribute
-sources but do not package them. Use `--show-output` for grouped diagnostic
-traces; `RUST_LOG` still selects tracing detail. Scoreboard regeneration
-explicitly consumes grouped metrics.
+and inputs with the same owner and runtime contents. Use `--show-output` for
+grouped diagnostic traces; `RUST_LOG` still selects tracing detail. Scoreboard
+regeneration explicitly consumes grouped metrics.
+
+To attribute a test result to the current checkout, retain a fresh
+`--build_event_json_file` outside the source tree along with the indicated test
+outputs. The invocation’s `workspaceStatus` contains its source revision, dirty
+flag and fingerprint. Join it to the `testResult` for the configured target,
+run, shard and attempt. `cachedLocally` or `executionInfo.cachedRemotely` means
+the current invocation reused evidence; original logs and timing do not become
+fresh. Use `--nocache_test_results` when measuring new execution. A dirty
+fingerprint attributes sources but does not package them.
 See the [simulator guide](https://github.com/PulseBeamDev/pulsebeam/blob/main/crates/pulsebeam-simulator/README.md)
 for seed, fidelity and exception details.
 
