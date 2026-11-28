@@ -6,7 +6,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_tes
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 exports_files(["Cargo.toml"])
-filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
+filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs", "tests/**/*.rs"], allow_empty = True))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -58,20 +58,20 @@ rust_test(
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    
 )
 
 rust_test(
-    name = "json_unit_tests",
-    crate = ":pulsebeam-proto-json",
-    args = ["--exact", "state::codec::tests::capability_identity_uses_typed_defaults_without_guessing_unsupported_formats"],
+    name = "wire_contract",
+    srcs = ["tests/wire_contract.rs"],
+    crate_root = "tests/wire_contract.rs",
+    size = "small",
+    edition = crate_edition(),
     lint_config = ":lints",
-    aliases = aliases(normal_dev = True, proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True),
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    aliases = aliases(normal_dev = True),
+    deps = [":pulsebeam-proto-json"] + all_crate_deps(normal_dev = True),
 )
 
-test_suite(name = "unit_tests", tests = [":default_unit_tests", ":json_unit_tests"])
+test_suite(name = "unit_tests", tests = [":default_unit_tests", ":wire_contract"])
 
-rustfmt_test(name = "format", targets = [":pulsebeam-proto"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-proto", ":default_unit_tests", ":pulsebeam-proto-json", ":json_unit_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam-proto", ":wire_contract"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-proto", ":default_unit_tests", ":pulsebeam-proto-json", ":wire_contract"])

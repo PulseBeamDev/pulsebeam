@@ -697,18 +697,7 @@ fn raw_protobuf_preserves_exact_revision_and_explicit_false() {
 }
 
 #[test]
-fn server_marker_and_records_cannot_be_client_proposals() {
-    let marker = ServerStateBatch {
-        initial_complete: true,
-        records: vec![],
-        ..Default::default()
-    };
-    assert_eq!(encode_server(&marker), Ok(vec![0x10, 1]));
-    assert_eq!(decode_server(&[0x10, 1]), Ok(marker));
-    assert_eq!(
-        decode_client(&[0x10, 1]),
-        Err(DecodeError::Validation(ValidationError::Batch))
-    );
+fn server_records_cannot_be_client_proposals() {
     assert_eq!(
         encode_server(&ServerStateBatch::default()),
         Err(EncodeError::Validation(ValidationError::Batch))
@@ -1410,75 +1399,6 @@ fn capability_identity_uses_typed_defaults_without_guessing_unsupported_formats(
         rtcp_modes: vec![RtcpMode::Compound.into()],
     };
     assert_eq!(validation::validate_capabilities(&caps), Ok(()));
-    #[cfg(feature = "json")]
-    {
-        use serde_json::{from_str, from_value, json, to_value};
-        let encoded = to_value(&caps).unwrap();
-        assert_eq!(
-            encoded["codecs"][0]["format"],
-            json!({"mime_type":"video/vp9","clock_rate":90000})
-        );
-        assert_eq!(encoded["codecs"][0]["feedback"], json!(["transport-cc"]));
-        assert_eq!(encoded["rtcp_modes"], json!(["compound"]));
-        assert_eq!(
-            from_value::<RtpCapabilities>(encoded.clone()).unwrap(),
-            caps
-        );
-        let explicit_json = to_value(&explicit).unwrap();
-        assert_eq!(
-            explicit_json["parameters"],
-            json!([{"name":"profile-id","value":"0"}])
-        );
-        assert_eq!(from_value::<CodecFormat>(explicit_json).unwrap(), explicit);
-        let opus = CodecFormat::from(codec_format::Codec::Opus(OpusParameters {
-            stereo: Some(false),
-            source_stereo: Some(false),
-            in_band_fec: Some(false),
-            dtx: Some(false),
-            constant_bitrate: Some(false),
-            ..Default::default()
-        }));
-        let opus_json = to_value(&opus).unwrap();
-        assert_eq!(opus_json["parameters"].as_array().unwrap().len(), 5);
-        assert!(
-            opus_json["parameters"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|parameter| parameter["value"] == "0")
-        );
-        assert_eq!(from_value::<CodecFormat>(opus_json).unwrap(), opus);
-        assert_eq!(to_value(RtpCapabilities::default()).unwrap(), json!({}));
-        let deliveries = [
-            DataDelivery::Latest,
-            DataDelivery::Lossy,
-            DataDelivery::Ordered,
-        ];
-        assert_eq!(
-            to_value(deliveries).unwrap(),
-            json!(["LATEST", "LOSSY", "ORDERED"])
-        );
-        assert_eq!(
-            from_value::<[DataDelivery; 3]>(json!(["LATEST", "LOSSY", "ORDERED"])).unwrap(),
-            deliveries
-        );
-        assert!(
-            from_str::<RtpCapabilities>(
-                r#"{"rtcp_modes":["compound"],"rtcp_modes":["reduced-size"]}"#
-            )
-            .is_err()
-        );
-        let mut future = encoded.clone();
-        future["future_optional"] = json!({"enabled":true});
-        assert_eq!(from_value::<RtpCapabilities>(future).unwrap(), caps);
-        assert!(from_str::<RtpCapabilities>("{} {}").is_err());
-        let mut invalid = encoded;
-        invalid["header_extensions"][0] = json!("");
-        assert_eq!(
-            validation::validate_capabilities(&from_value::<RtpCapabilities>(invalid).unwrap()),
-            Err(ValidationError::Capability)
-        );
-    }
     caps.codecs.push(capability(explicit));
     assert_eq!(
         validation::validate_capabilities(&caps),

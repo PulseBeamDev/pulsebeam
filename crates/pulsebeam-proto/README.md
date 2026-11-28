@@ -43,8 +43,10 @@ values retain presence. Unknown optional JSON fields are skipped; malformed know
 fields and duplicate known fields are still rejected. This feature requires `std`;
 default builds retain the
 `no_std` surface. The Bazel `pulsebeam-proto-json` target selects this feature.
-The owner unit suite checks both configurations using the existing capability
-fixture. JSON parsing does not replace capability validation or the HTTP owner's
+The owner unit suite runs the default codec tests and the dedicated
+`:wire_contract` test. The latter checks literal State marker direction and the
+JSON bootstrap surface without rerunning the default suite with the JSON feature.
+JSON parsing does not replace capability validation or the HTTP owner's
 body limits and whole-document duplicate-key enforcement. There is no JSON
 state-batch codec.
 
