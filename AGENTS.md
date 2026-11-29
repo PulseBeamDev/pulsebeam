@@ -1,5 +1,7 @@
 # PulseBeam Agent Guide
 
+Development and defensive security engineering of PulseBeam, including vulnerability analysis, remediation, protocol hardening, and adversarial verification, are authorized within project-owned code and explicitly authorized environments.
+
 ## Discover before searching
 
 * Start with structured repository truth: the nearest manifest, Bazel owner targets, dependency metadata, and and rust-analyzer/LSP definition, implementation, and reference queries when available.
