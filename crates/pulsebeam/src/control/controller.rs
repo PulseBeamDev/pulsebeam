@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod capacity;
 mod catalog;
 mod cutoff;
 mod native_service;
@@ -698,6 +699,7 @@ struct MaterializationWork {
     pending: PendingMaterialization,
     reply: MaterializationReply,
     ack: oneshot::Receiver<bool>,
+    rtc_install: Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>>,
     ready: Option<bool>,
     awaiting_predecessor_cutoff: bool,
     superseded: bool,
@@ -816,6 +818,7 @@ pub struct ControllerActor {
     max_connections: Option<std::num::NonZeroUsize>,
     materializations: VecDeque<MaterializationWork>,
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
+    // Removed from the live registry but still retaining a terminal transport.
     retiring_native: std::collections::HashMap<ConnectionId, native_service::RetiringNative>,
     source_lookup_index: native_service::SourceLookupIndex,
     data_branches: super::native::DataBranchIds,
@@ -929,17 +932,19 @@ impl ControllerActor {
     }
 
     fn check_connection_capacity(&self) -> Result<(), ControllerError> {
-        let in_use = self
-            .core
-            .registry
-            .connection_count()
-            .saturating_add(self.materializations.len());
-        if let Some(limit) = self.max_connections
-            && in_use >= limit.get()
-        {
-            return Err(ControllerError::ConnectionCapacity);
+        // The actor owns all three stores. Prepared work is enqueued or rolled
+        // back before handling another admission; a successful commit moves its
+        // unit to the registry without charging it twice.
+        if capacity::allows_connection(
+            self.max_connections.map(std::num::NonZeroUsize::get),
+            self.core.registry.connection_count(),
+            self.materializations.len(),
+            self.retiring_native.len(),
+        ) {
+            Ok(())
+        } else {
+            Err(ControllerError::ConnectionCapacity)
         }
-        Ok(())
     }
 
     pub(crate) fn set_quic_authority(&mut self, authority: Option<(String, u16)>) {
@@ -1892,6 +1897,7 @@ impl ControllerActor {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
                 event = "reserved", project = %pending.scope.project,
                 candidate = %pending.connection_id(), shard = pending.shard.index(), slot,
+                transport = %pending.transport, sequence = ticket.sequence().get(),
                 predecessor = live.as_ref().map(|prior| tracing::field::display(prior.connection)));
         }
         pending.owned = Some(OwnedMaterialization {
@@ -2062,7 +2068,34 @@ impl ControllerActor {
         &mut self,
         pending: &PendingMaterialization,
     ) -> Result<bool, ControllerError> {
-        if self.ownership.has_incarnation(pending.incarnation())
+        let matches_identity = match pending.command.as_ref() {
+            Some(ShardCommand::MaterializeParticipant {
+                transport, config, ..
+            }) => {
+                *transport == pending.transport
+                    && config.connection_id == pending.connection_id()
+                    && config.participant_id == pending.participant
+                    && config.scope == pending.scope
+                    && config.profile == pending.profile
+            }
+            Some(ShardCommand::MaterializeQuic {
+                connection,
+                participant,
+                transport,
+                scope,
+                ..
+            }) => {
+                *transport == pending.transport
+                    && *connection == pending.connection_id()
+                    && *participant == pending.participant
+                    && *scope == pending.scope
+            }
+            _ => false,
+        };
+        if !matches_identity || pending.shard != pending.transport.shard() {
+            return Err(ControllerError::ServiceUnavailable);
+        }
+        if pending.owned.is_some()
             && pending
                 .authorization
                 .as_ref()
@@ -2076,7 +2109,13 @@ impl ControllerActor {
         {
             return Err(ControllerError::Superseded);
         }
-        match self.ownership.submit(pending.incarnation()) {
+        let Some(owned) = &pending.owned else {
+            return Ok(true);
+        };
+        match self
+            .ownership
+            .submit_bound(&owned.ticket, pending.incarnation())
+        {
             Ok(()) => Ok(true),
             Err(ownership::Error::QuiescencePending) => Ok(false),
             Err(ownership::Error::Replaced) => Err(ControllerError::Superseded),
@@ -2093,11 +2132,13 @@ impl ControllerActor {
             pulsebeam_runtime::fatal!("cannot locally discard an issued materialization");
         };
         drop(command);
-        drop(pending.owned.take());
-        self.ownership.cancel_unsubmitted(
-            pending.incarnation(),
-            pulsebeam_runtime::time::Instant::now(),
-        );
+        if let Some(owned) = pending.owned.take() {
+            self.ownership.cancel_bound(
+                &owned.ticket,
+                pending.incarnation(),
+                pulsebeam_runtime::time::Instant::now(),
+            );
+        }
         pending.release_partition(&mut self.core.registry);
         self.core
             .release_transport(pending.transport, pulsebeam_runtime::time::Instant::now());
@@ -2106,15 +2147,47 @@ impl ControllerActor {
         }
     }
 
-    fn issue_materialization(&mut self, pending: &mut PendingMaterialization) {
-        let Some(command) = pending.command.take() else {
+    fn issue_materialization(
+        &mut self,
+        pending: &mut PendingMaterialization,
+    ) -> Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>> {
+        let Some(mut command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its shard command");
         };
+        let association = match &command {
+            ShardCommand::MaterializeQuic { association, .. } => Some(association.get()),
+            _ => None,
+        };
+        tracing::trace!(target: log::ADMISSION_REFINEMENT,
+            event = "submitted", candidate = %pending.connection_id(), association,
+            shard = pending.shard.index(), transport = %pending.transport,
+            sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
+        let rtc_install = if pending.owned.is_some() {
+            if let ShardCommand::MaterializeParticipant { installed, .. } = &mut command {
+                let (applied, received) = oneshot::channel();
+                *installed = Some(applied);
+                Some(received)
+            } else {
+                // The QUIC acknowledgement is sent only after the association is installed.
+                None
+            }
+        } else {
+            None
+        };
         self.command_backlog.push_back((pending.shard, command));
+        rtc_install
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
         let RequiredAction::Materialize { mut pending, reply } = action;
+        if pending.owned.is_none()
+            && let Some(slot) = pending.partition_index
+        {
+            tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                event = "reserved", project = %pending.scope.project,
+                candidate = %pending.connection_id(), shard = pending.shard.index(), slot,
+                transport = %pending.transport);
+        }
         let submitted = match self.submit_materialization(&pending) {
             Ok(submitted) => submitted,
             Err(error) => {
@@ -2126,13 +2199,14 @@ impl ControllerActor {
         let Some(ack) = pending.ack.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its acknowledgement receiver");
         };
-        if submitted {
-            self.issue_materialization(&mut pending);
-        }
+        let rtc_install = submitted
+            .then(|| self.issue_materialization(&mut pending))
+            .flatten();
         self.materializations.push_back(MaterializationWork {
             pending,
             reply,
             ack,
+            rtc_install,
             ready: None,
             awaiting_predecessor_cutoff: false,
             superseded: false,
@@ -2196,7 +2270,7 @@ impl ControllerActor {
                         Self::reply_materialization(work.reply, Err(error));
                         continue;
                     }
-                    Ok(true) => self.issue_materialization(&mut work.pending),
+                    Ok(true) => work.rtc_install = self.issue_materialization(&mut work.pending),
                 }
             }
             let ready = work.ready.or_else(|| match work.ack.try_recv() {
@@ -2254,15 +2328,27 @@ impl ControllerActor {
         true
     }
 
-    fn finish_materialization(&mut self, work: MaterializationWork, materialized: bool) {
+    fn finish_materialization(&mut self, work: MaterializationWork, prepared: bool) {
         let MaterializationWork {
             mut pending,
             reply,
+            rtc_install,
             started,
             superseded,
             cutoffs,
             ..
         } = work;
+        // Immediate insertion precedes the preparation ack. Deferred insertion occurs in
+        // the predecessor removal operation, before that shard acknowledges its cutoff.
+        use ownership::install::InstallObservation;
+        let observation = match rtc_install {
+            Some(mut receipt) => InstallObservation::Rtc {
+                prepared,
+                applied: receipt.try_recv().ok(),
+            },
+            None => InstallObservation::Command(prepared),
+        };
+        let materialized = observation.installed((pending.connection_id(), pending.transport));
         let incarnation = pending.incarnation();
         let (shard, transport) = (pending.shard, pending.transport);
         let (scope, slot) = (pending.scope, pending.partition_index);
@@ -2271,6 +2357,12 @@ impl ControllerActor {
         let validation = if superseded
             || matches!(&reply, MaterializationReply::Quic(waiter, _) if waiter.is_closed())
             || !cutoffs.is_empty()
+            || (materialized
+                && owned.as_ref().is_some_and(|owned| {
+                    !self
+                        .ownership
+                        .can_commit_install(&owned.ticket, incarnation)
+                }))
             || pending
                 .endpoint()
                 .is_some_and(|endpoint| !self.candidate_is_newer(endpoint, pending.claim))
@@ -2295,22 +2387,30 @@ impl ControllerActor {
         };
         let committed = result.is_ok();
         let result = result.and_then(|answer| {
-            let Some(OwnedMaterialization { ticket, image, .. }) = owned else {
-                return Ok(MaterializationSuccess::Answer(answer));
+            let (success, sequence) = if let Some(OwnedMaterialization { ticket, image, .. }) =
+                owned
+            {
+                let now = pulsebeam_runtime::time::Instant::now();
+                self.ownership
+                    .commit_install(&ticket, incarnation, image, now)
+                    .map_err(|_| ControllerError::ServiceUnavailable)?;
+                let bytes = self.ownership.result(&ticket, now).unwrap_or_else(|_| {
+                    pulsebeam_runtime::fatal!("committed ownership image must remain available");
+                });
+                (
+                    MaterializationSuccess::Owned(bytes),
+                    Some(ticket.sequence().get()),
+                )
+            } else {
+                (MaterializationSuccess::Answer(answer), None)
             };
-            let now = pulsebeam_runtime::time::Instant::now();
-            self.ownership
-                .commit(&ticket, image, now)
-                .map_err(|_| ControllerError::ServiceUnavailable)?;
             if let Some(slot) = slot {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "committed", project = %scope.project,
-                    candidate = %incarnation.connection, shard = shard.index(), slot);
+                    candidate = %incarnation.connection, shard = shard.index(), slot,
+                    transport = %transport, sequence);
             }
-            let bytes = self.ownership.result(&ticket, now).unwrap_or_else(|_| {
-                pulsebeam_runtime::fatal!("committed ownership image must remain available");
-            });
-            Ok(MaterializationSuccess::Owned(bytes))
+            Ok(success)
         });
         if result.is_err() {
             if committed {
@@ -2328,9 +2428,7 @@ impl ControllerActor {
                     true,
                     ConnectionEnd::Closed,
                 );
-            } else if materialized
-                || !cutoffs.is_empty()
-                || self.ownership.has_incarnation(incarnation)
+            } else if prepared || !cutoffs.is_empty() || self.ownership.has_incarnation(incarnation)
             {
                 self.cleanup_materialization(incarnation, shard, cutoffs);
             } else {
@@ -4328,6 +4426,7 @@ impl ControllerActor {
                 transport: address,
                 config: Box::new(config),
                 ack: ack_tx,
+                installed: None,
             }),
             ack: Some(ack_rx),
             participant: participant_id,
@@ -4992,6 +5091,7 @@ mod replacement_tests {
     #[test]
     fn quic_issuance_pins_placement_without_committing_presence() {
         let (mut actor, mut shards) = actor_with_receivers(1);
+        actor.set_max_connections(std::num::NonZeroUsize::new(1));
         let shard_rx = shards.first_mut().unwrap();
         let now = pulsebeam_runtime::time::Instant::now();
         let wall = SystemTime::now();
@@ -5006,15 +5106,21 @@ mod replacement_tests {
             }],
         )
         .unwrap();
-        let signed = pulsebeam_server::sign_participant_token(
-            &pulsebeam_server::insecure_dev_api_key().unwrap(),
-            &full_grants("stage"),
-            "alice",
-            issued_at.saturating_add(3_600),
-        )
-        .unwrap();
-        let principal =
-            authenticate_participant_token(&registry, &signed.token, issued_at).unwrap();
+        let sign = |name| {
+            pulsebeam_server::sign_participant_token(
+                &pulsebeam_server::insecure_dev_api_key().unwrap(),
+                &full_grants("stage"),
+                name,
+                issued_at.saturating_add(3_600),
+            )
+            .unwrap()
+            .token
+        };
+        let token = sign("alice");
+        let spare_token = sign("bob");
+        let principal = authenticate_participant_token(&registry, &token, issued_at).unwrap();
+        let spare_principal =
+            authenticate_participant_token(&registry, &spare_token, issued_at).unwrap();
         assert!(matches!(
             actor.issue_quic_placement(principal.clone(), Some(room), None, wall),
             Err(ControllerError::ServiceUnavailable)
@@ -5037,6 +5143,10 @@ mod replacement_tests {
             Some(shard)
         );
         assert_eq!(actor.core.registry.connections().count(), 0);
+        assert!(
+            actor.check_connection_capacity().is_ok(),
+            "a placement is not a connection"
+        );
         let expiry = actor.quic_placements.deadline().unwrap();
         assert!(expiry > now);
         let check = |shard, at| {
@@ -5064,7 +5174,7 @@ mod replacement_tests {
             attempt: std::num::NonZeroU64::MIN,
             room: Some("stage"),
             owner: &proof_text,
-            token: &signed.token,
+            token: &token,
             successor: None,
         };
         use pulsebeam_agent_quic::records::Denial;
@@ -5077,6 +5187,7 @@ mod replacement_tests {
         assert_eq!(admitted.proof, result.proof);
         assert_eq!(admitted.sequence, request.attempt);
         assert_eq!(admitted.partition, Some(0));
+        let connection = admitted.connection;
         assert!(actor.core.registry.partition_reserved(
             scope,
             participant,
@@ -5090,6 +5201,35 @@ mod replacement_tests {
             ownership::RequestBinding::for_quic(&body).unwrap()
         );
         assert!(admitted.successor_receipt.is_none());
+
+        // A continuation with the same connection identity refreshes rather
+        // than drops its pin, and a different proof cannot take that pin.
+        let pin = || quic_placement::Lease {
+            target: quic_placement::Target {
+                scope: scope.into(),
+                participant,
+                shard,
+            },
+            connection,
+            partition: Some(0),
+            successor: None,
+        };
+        actor
+            .quic_placements
+            .insert(result.proof, pin(), &mut actor.core.registry, now)
+            .unwrap();
+        let spare = actor
+            .issue_quic_placement(spare_principal, Some(room), None, wall)
+            .unwrap();
+        assert!(
+            actor
+                .quic_placements
+                .insert(spare.proof, pin(), &mut actor.core.registry, now)
+                .is_err()
+        );
+        assert!(actor.preflight_quic_redeem(shard, &body, wall, now).is_ok());
+        let spare_expiry = actor.quic_placements.deadline().unwrap().max(expiry);
+
         assert_eq!(
             actor
                 .preflight_quic_redeem(ShardId::new(1), &body, wall, now)
@@ -5130,6 +5270,36 @@ mod replacement_tests {
         ));
         assert_eq!(actor.materializations.len(), 1);
         assert_eq!(actor.core.registry.connections().count(), 0);
+        assert!(matches!(
+            actor.check_connection_capacity(),
+            Err(ControllerError::ConnectionCapacity)
+        ));
+        let spare_body = pulsebeam_agent_quic::records::Admit {
+            owner: &spare.proof.encode(),
+            token: &spare_token,
+            ..request
+        }
+        .encode()
+        .unwrap();
+        let (reply, mut at_limit) = oneshot::channel();
+        actor.process_admission(
+            AdmissionCommand::redeem_quic(quic_redeem::Command {
+                shard,
+                association: std::num::NonZeroU64::new(3).unwrap(),
+                body: spare_body.clone(),
+                reply,
+            }),
+            wall,
+        );
+        assert!(matches!(
+            at_limit.try_recv().unwrap(),
+            Err(Denial::Capacity)
+        ));
+        assert!(
+            actor
+                .preflight_quic_redeem(shard, &spare_body, wall, now)
+                .is_ok()
+        );
         let (reply, mut retry) = oneshot::channel();
         actor.process_admission(
             AdmissionCommand::redeem_quic(quic_redeem::Command {
@@ -5147,9 +5317,15 @@ mod replacement_tests {
             result_rx.try_recv().unwrap(),
             Err(Denial::Capacity)
         ));
+        assert!(actor.check_connection_capacity().is_ok());
+        assert!(
+            actor.core.registry.get_room_shard(&scope).is_some(),
+            "the independent placement still holds"
+        );
+        let spare_expiry = actor.quic_placements.deadline().unwrap().max(spare_expiry);
         actor
             .quic_placements
-            .expire(&mut actor.core.registry, expiry, 1);
+            .expire(&mut actor.core.registry, spare_expiry, 1);
         assert!(actor.core.registry.get_room_shard(&scope).is_none());
 
         let (failed_ticket, failed_incarnation) = actor.ownership.next_retirement().unwrap();
@@ -5877,6 +6053,10 @@ mod replacement_tests {
                     .count(),
                 1
             );
+            // A replacement requires a second unit, but revocation leaves only
+            // the bounded terminal transport.
+            actor.set_max_connections(std::num::NonZeroUsize::new(if revoke_join { 1 } else { 2 }));
+            assert_eq!(actor.check_connection_capacity().is_ok(), !revoke_join);
             let reason = if revoke_join {
                 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
                 let mut joined = lease
@@ -5978,6 +6158,14 @@ mod replacement_tests {
             );
             assert!(!actor.native_connections.contains_key(&old));
             assert!(actor.retiring_native.contains_key(&old));
+            assert_eq!(
+                actor.core.registry.connection_count(),
+                usize::from(!revoke_join)
+            );
+            assert!(matches!(
+                actor.check_connection_capacity(),
+                Err(ControllerError::ConnectionCapacity)
+            ));
             let cleanup_context = actor.native_resource_lease(old).unwrap();
             assert_eq!(cleanup_context.authority.room_id, Some(room));
             assert_eq!(cleanup_context.authority.participant_id, participant);
@@ -6019,6 +6207,7 @@ mod replacement_tests {
             pulsebeam_runtime::time::advance(Duration::from_millis(100)).await;
             actor.service_native_connections();
             assert!(actor.retiring_native.is_empty());
+            assert!(actor.check_connection_capacity().is_ok());
             assert!(actor.native_resource_lease(old).is_none());
             assert!(actor.native_deadlines.is_empty());
             assert!(endpoint.failed());
@@ -6148,6 +6337,7 @@ mod replacement_tests {
                 },
                 reply: MaterializationReply::Create(reply),
                 ack: receiver,
+                rtc_install: None,
                 ready: None,
                 awaiting_predecessor_cutoff: false,
                 superseded: false,
@@ -6610,8 +6800,13 @@ mod replacement_tests {
             actor.ownership.commit(&old_ticket, Vec::new(), now),
             Err(ownership::Error::InvalidTransition)
         );
-        let (old_config, _old_handoff, native_offer) =
+        let (mut old_config, _old_handoff, native_offer) =
             config(participant, connection, room, "alice");
+        old_config.scope = ProjectRoomKey {
+            project: authorization.project_id,
+            room,
+        }
+        .into();
         let offer = permissions::publishing_offer();
         let (ack, received) = oneshot::channel();
         let (reply, mut old_response) = oneshot::channel();
@@ -6624,6 +6819,7 @@ mod replacement_tests {
                     transport,
                     config: old_config,
                     ack,
+                    installed: None,
                 }),
                 ack: Some(received),
                 participant,
@@ -6639,7 +6835,11 @@ mod replacement_tests {
                 .into(),
                 answer: "late answer".to_owned(),
                 whep_bindings: Default::default(),
-                owned: None,
+                owned: Some(OwnedMaterialization {
+                    ticket: old_ticket.clone(),
+                    image: Vec::new(),
+                    successor_receipt: None,
+                }),
             },
             reply: MaterializationReply::Create(reply),
         });
@@ -6656,6 +6856,7 @@ mod replacement_tests {
                 transport: other_transport,
                 config: other_config,
                 ack,
+                installed: None,
             },
             &NoFrames,
         );
@@ -7515,8 +7716,10 @@ mod replacement_tests {
             assert_eq!(stale.headers()["etag"], "\"auth-2\"");
 
             let catalog_version = actor.core.registry.catalog_version();
+            let installed = actor.core.registry.connection_count();
+            actor.set_max_connections(std::num::NonZeroUsize::new(installed + 2));
             let mut unjoined = Vec::new();
-            for _ in 0..2 {
+            for index in 0..3 {
                 let mut issuing = Box::pin(app.clone().oneshot(request(
                     "native/admissions",
                     &issue_token,
@@ -7560,10 +7763,20 @@ mod replacement_tests {
                     panic!("expected admission")
                 };
                 actor.process_admission(command, SystemTime::now());
+                if index == 2 {
+                    let denied = creating.await.unwrap();
+                    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(actor.materializations.is_empty());
+                    assert_eq!(actor.core.registry.connection_count(), installed + 2);
+                    break;
+                }
+                assert_eq!(actor.materializations.len(), 1);
+                assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 actor.advance_materializations();
                 let (destination, command) = actor.command_backlog.pop_front().unwrap();
                 shards[destination.index()].on_command(command, &NoFrames);
                 actor.advance_materializations();
+                assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 let created = creating.await.unwrap();
                 assert_eq!(created.status(), StatusCode::CREATED);
                 let body = to_bytes(created.into_body(), ownership::MAX_RESULT_BYTES)
@@ -8762,6 +8975,7 @@ mod replacement_tests {
                     resources,
                 }),
                 ack,
+                installed: None,
             },
             &NoFrames,
         );
@@ -9216,6 +9430,7 @@ mod replacement_tests {
             pending: prepared(connection_id(2), pending_transport),
             reply: MaterializationReply::Create(reply),
             ack: receiver,
+            rtc_install: None,
             ready: None,
             awaiting_predecessor_cutoff: false,
             superseded: false,

@@ -173,6 +173,9 @@ pub(crate) enum ShardCommand {
         transport: crate::route::NodeTransportAddress,
         config: Box<ConnectionConfig>,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
+        installed: Option<
+            pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+        >,
     },
     AuthenticateTransport {
         source: std::net::SocketAddr,
@@ -797,9 +800,13 @@ impl ShardWorker {
                         handoff,
                     );
                     let accepted = self.quic.as_mut().is_some_and(|quic| {
-                        if !self
-                            .core
-                            .register_quic_owner(connection, transport, association, grant)
+                        if transport.shard() != self.router.shard_id
+                            || !self.core.register_quic_owner(
+                                connection,
+                                transport,
+                                association,
+                                grant,
+                            )
                         {
                             return false;
                         }
@@ -811,6 +818,10 @@ impl ShardWorker {
                             false
                         }
                     });
+                    tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
+                        event = "shard_install", candidate = %connection,
+                        shard = self.router.shard_id.index(), %transport, carrier = "quic",
+                        association = association.get(), accepted);
                     let _ = ack.send(accepted);
                 }
                 ShardCommand::PublicationCutoffResult {

@@ -13,6 +13,7 @@ cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Carg
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
 REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
+REGIONAL_DISCOVERY_CASE = "tests::native_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
 
 # Compile the same external services module independently while migrating the
 # fixture consumers. This does not qualify the integrated SFU scenario.
@@ -115,6 +116,7 @@ py_test(
     args = [
         "$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS),
         "--exclude-prefix", "tests::native_runtime::provisioned::regional::replay::",
+        "--exclude-prefix", REGIONAL_DISCOVERY_CASE,
     ] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
@@ -149,6 +151,15 @@ py_test(
 )
 
 py_test(
+    name = "node_capacity_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--filter", "application_profile::capacity::node_capacity_", "--seed", "1"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+py_test(
     name = "regional_replay_contract",
     srcs = ["scripts/regional_replay_contract.py"],
     main = "scripts/regional_replay_contract.py",
@@ -159,6 +170,20 @@ py_test(
     ] + INCIDENT_ARGS,
     data = ["//tools:run-simulations.py", ":sim_binary", REGIONAL_PROGRAM] + INCIDENT_DATA,
     size = "small",
+)
+
+py_test(
+    name = "regional_discovery_reconnect",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--filter", REGIONAL_DISCOVERY_CASE, "--exact"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+test_suite(
+    name = "regional_discovery_histories",
+    tests = [":regional_discovery_reconnect", "//crates/pulsebeam:catalog_watch_contract"],
 )
 
 py_test(
@@ -350,8 +375,8 @@ test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance
 test_suite(
     name = "fast",
     tests = [
-        ":admission_refinement", ":media_fast", ":media_qualification", ":membership_fast", ":provenance_contract",
-        "//agents/pulsebeam-agent-quic:data_receipt_contract",
+        ":admission_refinement", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
+        ":regional_discovery_reconnect", "//agents/pulsebeam-agent-quic:data_receipt_contract",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

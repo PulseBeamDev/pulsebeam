@@ -16,6 +16,8 @@ pub(super) const VALID_FOR_MS: u32 = 10_000;
 pub(super) struct Placements {
     leases: BTreeMap<ownership::Proof, Entry>,
     expires: BTreeSet<(Instant, ownership::Proof)>,
+    // Outstanding placement leases, not connections. Redemption takes a
+    // lease and transfers its pin to charged materialization work.
     counts: BTreeMap<ShardId, usize>,
 }
 
@@ -70,14 +72,32 @@ impl Placements {
         let expiry = now
             .checked_add(LIFETIME)
             .ok_or(ControllerError::ServiceUnavailable)?;
-        // Reserve the replacement before releasing the prior pin, so there is
-        // no instant where an occupied partition is free to move.
-        if let (Some(room), Some(index)) = (scope.joined_room(), lease.partition) {
-            registry.reserve_partition(room, participant, lease.connection, shard, index);
+        let same_pin = self.leases.get(&proof).is_some_and(|entry| {
+            entry.lease.target == lease.target
+                && entry.lease.connection == lease.connection
+                && entry.lease.partition == lease.partition
+        });
+        if same_pin {
+            // Refresh the lease without removing its existing room pin.
+            self.take(proof);
+        } else {
+            // Reserve the replacement before releasing the prior pin, so there
+            // is no instant where an occupied partition is free to move.
+            if let (Some(room), Some(index)) = (scope.joined_room(), lease.partition) {
+                if registry.partition_reserved(room, participant, lease.connection, shard, index) {
+                    // Two owners must not be able to release the same pin (a
+                    // durable handoff can supply a fixed connection ID).
+                    return Err(ControllerError::ServiceUnavailable);
+                }
+                registry.reserve_partition(room, participant, lease.connection, shard, index);
+            }
+            self.remove(proof, registry);
         }
-        self.remove(proof, registry);
         let count = self.counts.entry(shard).or_default();
-        *count = count.saturating_add(1);
+        let Some(charged) = count.checked_add(1) else {
+            pulsebeam_runtime::fatal!("bounded placement lease count overflowed");
+        };
+        *count = charged;
         self.expires.insert((expiry, proof));
         self.leases.insert(proof, Entry { lease, expiry });
         Ok(())
@@ -121,11 +141,16 @@ impl Placements {
         let Entry { lease, expiry } = self.leases.remove(&proof)?;
         self.expires.remove(&(expiry, proof));
         let shard = lease.target.shard;
-        if let Some(count) = self.counts.get_mut(&shard) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.counts.remove(&shard);
-            }
+        let Some(count) = self.counts.get_mut(&shard) else {
+            pulsebeam_runtime::fatal!("placement lease must have a shard charge");
+        };
+        let Some(remaining) = count.checked_sub(1) else {
+            pulsebeam_runtime::fatal!("placement lease must have a positive shard charge");
+        };
+        if remaining == 0 {
+            self.counts.remove(&shard);
+        } else {
+            *count = remaining;
         }
         Some(lease)
     }

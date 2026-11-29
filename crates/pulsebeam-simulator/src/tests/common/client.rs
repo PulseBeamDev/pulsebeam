@@ -21,7 +21,7 @@ use pulsebeam_agent_native::{
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use pulsebeam_core::net::{HttpError, HttpRequest, HttpResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
@@ -407,6 +407,14 @@ impl SimClientBuilder {
 
     pub fn receive_video(mut self, capacity: usize) -> Self {
         self.video_slots = capacity;
+        self
+    }
+
+    pub(super) fn expect_passive_tcp_route(self, listener: SocketAddr) -> Self {
+        self.admission.lock().unwrap().passive_tcp = Some(PassiveTcpRoute {
+            listener,
+            answer: None,
+        });
         self
     }
 
@@ -3801,8 +3809,9 @@ impl ClientContext {
         else {
             return Ok(());
         };
-        let connection = self.admission.lock().unwrap().active(&report.report_json)?;
-        self.current_admission = Some((generation, connection));
+        if let Some(connection) = self.admission.lock().unwrap().active(&report.report_json)? {
+            self.current_admission = Some((generation, connection));
+        }
         Ok(())
     }
 
@@ -5529,6 +5538,96 @@ impl BootstrapHold {
 struct AdmissionRecords {
     create_requests: u64,
     by_offer: BTreeMap<String, pulsebeam::entity::ConnectionId>,
+    passive_tcp: Option<PassiveTcpRoute>,
+}
+
+struct PassiveTcpRoute {
+    listener: SocketAddr,
+    answer: Option<(
+        pulsebeam::entity::ConnectionId,
+        pulsebeam::control::ufrag::IceUfrag,
+    )>,
+}
+
+impl PassiveTcpRoute {
+    fn record_answer(
+        &mut self,
+        body: &[u8],
+        connection: pulsebeam::entity::ConnectionId,
+    ) -> anyhow::Result<()> {
+        use pulsebeam::control::ufrag::IceUfrag;
+        let body: serde_json::Value = serde_json::from_slice(body)?;
+        let answer = body["answer"]
+            .as_str()
+            .context("missing native SDP answer")?;
+        let mut routes = answer
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("a=ice-ufrag:"))
+            .map(|fragment| IceUfrag::decode(fragment).context("invalid ICE answer route"));
+        let route = routes.next().context("answer has no ICE route")??;
+        for other in routes {
+            anyhow::ensure!(other? == route, "ambiguous ICE answer route");
+        }
+        anyhow::ensure!(self.answer.is_none(), "fresh ICE-TCP admission rerolled");
+        self.answer = Some((connection, route));
+        Ok(())
+    }
+
+    fn check_selected(
+        &self,
+        entries: &[&serde_json::Value],
+        connection: pulsebeam::entity::ConnectionId,
+    ) -> anyhow::Result<bool> {
+        use pulsebeam::control::ufrag::IceUfrag;
+        let (admission, route) = self.answer.context("missing ICE-TCP answer evidence")?;
+        anyhow::ensure!(
+            admission == connection,
+            "ICE-TCP answer is not the active admission"
+        );
+        let mut selected = entries
+            .iter()
+            .filter(|entry| entry["type"] == "transport")
+            .filter_map(|entry| entry["selectedCandidatePairId"].as_str());
+        let Some(pair_id) = selected.next() else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            selected.all(|id| id == pair_id),
+            "ambiguous selected ICE pair"
+        );
+        let find = |id: &str| entries.iter().copied().find(|entry| entry["id"] == id);
+        let pair = find(pair_id).context("selected ICE pair record missing")?;
+        anyhow::ensure!(pair["type"] == "candidate-pair", "invalid ICE pair record");
+        // The SDK can report Connected before the selected pair's statistics settle.
+        if pair["state"] != "succeeded" {
+            return Ok(false);
+        }
+        let remote_id = pair["remoteCandidateId"]
+            .as_str()
+            .context("no remote candidate ID")?;
+        let remote = find(remote_id).context("selected remote ICE candidate record missing")?;
+        anyhow::ensure!(
+            remote["type"] == "remote-candidate"
+                && remote["protocol"] == "tcp"
+                && remote["tcpType"] == "passive"
+                && remote["address"]
+                    .as_str()
+                    .and_then(|ip| ip.parse::<IpAddr>().ok())
+                    == Some(self.listener.ip())
+                && remote["port"].as_u64() == Some(u64::from(self.listener.port())),
+            "SDK did not select the expected passive ICE-TCP listener {}",
+            self.listener
+        );
+        let selected_route = remote["usernameFragment"]
+            .as_str()
+            .and_then(IceUfrag::decode);
+        anyhow::ensure!(
+            selected_route == Some(route),
+            "selected ICE-TCP route does not match the current answer"
+        );
+        tracing::info!(%connection, listener = %self.listener, route = ?route.node_address(), "fresh SDK selected its advertised passive ICE-TCP route");
+        Ok(true)
+    }
 }
 
 impl AdmissionRecords {
@@ -5573,7 +5672,7 @@ impl AdmissionRecords {
         Ok(())
     }
 
-    fn active(&self, report: &[u8]) -> anyhow::Result<pulsebeam::entity::ConnectionId> {
+    fn active(&self, report: &[u8]) -> anyhow::Result<Option<pulsebeam::entity::ConnectionId>> {
         let report: serde_json::Value = serde_json::from_slice(report)?;
         let entries = match &report {
             serde_json::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
@@ -5581,7 +5680,7 @@ impl AdmissionRecords {
             _ => anyhow::bail!("native SDK transport report has no records"),
         };
         let fragments = entries
-            .into_iter()
+            .iter()
             .filter(|entry| entry["type"] == "transport")
             .filter_map(|entry| entry["iceLocalUsernameFragment"].as_str())
             .filter(|fragment| !fragment.is_empty())
@@ -5600,7 +5699,17 @@ impl AdmissionRecords {
             admissions.len() == 1,
             "native SDK report has ambiguous active admission"
         );
-        Ok(*admissions.first().expect("one active admission"))
+        let connection = *admissions.first().expect("one active admission");
+        if let Some(proof) = &self.passive_tcp {
+            anyhow::ensure!(
+                self.create_requests == 1,
+                "fresh ICE-TCP SDK session retried admission"
+            );
+            if !proof.check_selected(&entries, connection)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(connection))
     }
 }
 
@@ -5646,15 +5755,18 @@ mod admission_tests {
             ]))
             .unwrap()
         };
-        assert_eq!(records.active(&report("old")).unwrap(), incumbent);
-        assert_eq!(records.active(&report("old-audio")).unwrap(), incumbent);
-        assert_eq!(records.active(&report("new")).unwrap(), candidate);
+        assert_eq!(records.active(&report("old")).unwrap(), Some(incumbent));
+        assert_eq!(
+            records.active(&report("old-audio")).unwrap(),
+            Some(incumbent)
+        );
+        assert_eq!(records.active(&report("new")).unwrap(), Some(candidate));
         assert!(records.active(&report("unknown")).is_err());
         assert!(records.active(br#"[{"type":"transport"}]"#).is_err());
         assert!(records.active(br#"[{"type":"transport","iceLocalUsernameFragment":"old"},{"type":"transport","iceLocalUsernameFragment":"new"}]"#).is_err());
         assert!(records.record("a=ice-ufrag:old", candidate).is_err());
         assert!(records.record("v=0", candidate).is_err());
-        assert_eq!(records.active(&report("old")).unwrap(), incumbent);
+        assert_eq!(records.active(&report("old")).unwrap(), Some(incumbent));
     }
 }
 
@@ -5697,9 +5809,8 @@ impl AsyncHttpClient for AdmissionClient {
                     .expect("connection resource")
                     .parse()
                     .expect("admission names a canonical connection");
-                self.admission
-                    .lock()
-                    .unwrap()
+                let mut admission = self.admission.lock().unwrap();
+                admission
                     .record(
                         offer
                             .as_deref()
@@ -5707,6 +5818,9 @@ impl AsyncHttpClient for AdmissionClient {
                         connection,
                     )
                     .expect("record native HTTP admission input identity");
+                if let Some(proof) = &mut admission.passive_tcp {
+                    proof.record_answer(response.body(), connection)?;
+                }
             }
             Ok(response)
         })

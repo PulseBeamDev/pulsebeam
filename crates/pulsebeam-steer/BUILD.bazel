@@ -5,6 +5,7 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_tes
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 exports_files(["Cargo.toml"])
+exports_files(["src/ownership.rs"], visibility = ["//crates/pulsebeam-transport:__pkg__"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 
 extract_cargo_lints(

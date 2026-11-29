@@ -1610,12 +1610,68 @@ fn selector_slices_bound_geometry_and_validate_membership() {
         ))
         .is_ok()
     );
-    let Some(resource_spec::Declaration::SubscriptionSelector(selector)) =
-        spec.declaration.as_mut()
-    else {
-        panic!("expected subscription selector declaration");
+    let set_selector = |spec: &mut ResourceSpec, selector| {
+        spec.declaration = Some(resource_spec::Declaration::SubscriptionSelector(selector));
     };
-    selector.room = Some("room*".into());
+    let source = LogicalSourceAddress {
+        room: "stage".into(),
+        participant_id: "alice".into(),
+        kind: TrackKind::Video as i32,
+        track_id: "camera".into(),
+    };
+    let exact = SubscriptionSelectorSpec {
+        project_id: None,
+        room: Some(source.room.clone()),
+        participant_id: Some(source.participant_id.clone()),
+        kind: Some(source.kind),
+        track_id: Some(source.track_id.clone()),
+    };
+    let round_trip = |spec: &ResourceSpec, source| {
+        let observation = batch(spec, complete, 0, 1, vec![source]);
+        encode_server(&observation).map(|frame| {
+            assert_eq!(decode_server(&frame), Ok(observation));
+        })
+    };
+    set_selector(&mut spec, exact.clone());
+    assert!(round_trip(&spec, source.clone()).is_ok());
+    let other_publisher = LogicalSourceAddress {
+        participant_id: "bob".into(),
+        ..source.clone()
+    };
+    assert!(round_trip(&spec, other_publisher.clone()).is_err());
+
+    set_selector(
+        &mut spec,
+        SubscriptionSelectorSpec {
+            participant_id: None,
+            ..exact.clone()
+        },
+    );
+    assert!(round_trip(&spec, source.clone()).is_ok());
+    assert!(round_trip(&spec, other_publisher).is_ok());
+    for not_matched in [
+        LogicalSourceAddress {
+            room: "backstage".into(),
+            ..source.clone()
+        },
+        LogicalSourceAddress {
+            kind: TrackKind::Audio as i32,
+            ..source.clone()
+        },
+        LogicalSourceAddress {
+            track_id: "camera-2".into(),
+            ..source
+        },
+    ] {
+        assert!(round_trip(&spec, not_matched).is_err());
+    }
+    set_selector(
+        &mut spec,
+        SubscriptionSelectorSpec {
+            room: Some("room*".into()),
+            ..exact
+        },
+    );
     assert_eq!(
         validation::validate_spec(&spec),
         Err(ValidationError::Identity)

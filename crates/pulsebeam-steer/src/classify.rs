@@ -189,13 +189,41 @@ mod tests {
             }
             let _ = classify_bootstrap(&bytes[..len], SCOPE);
         }
-        // Sweep every possible declared length against a fixed truncated packet.
         let mut buf = packet(b"1AY14D00E0R3J01A");
+        let route = Bootstrap::Route {
+            shard: 7,
+            slot: 12345,
+            epoch: 42,
+        };
+        let no_username = Bootstrap::Reject(DropReason::NoUsername);
+        // The fixed USERNAME uses 4 header bytes, 23 value bytes and 1 padding byte.
         for length in 0..=u16::MAX {
             buf[2..4].copy_from_slice(&length.to_be_bytes());
-            let _ = classify_bootstrap(&buf, SCOPE);
+            let expected = if (27..=28).contains(&length) {
+                route
+            } else {
+                no_username
+            };
+            assert_eq!(
+                classify_bootstrap(&buf, SCOPE),
+                expected,
+                "message length {length}"
+            );
+        }
+        buf[2..4].copy_from_slice(&28u16.to_be_bytes());
+        // The value must contain the ':' at index 16 and stay within the message.
+        for length in 0..=u16::MAX {
             buf[22..24].copy_from_slice(&length.to_be_bytes());
-            let _ = classify_bootstrap(&buf, SCOPE);
+            let expected = if (17..=24).contains(&length) {
+                route
+            } else {
+                no_username
+            };
+            assert_eq!(
+                classify_bootstrap(&buf, SCOPE),
+                expected,
+                "attribute length {length}"
+            );
         }
         // Maximum-sized traversal with no USERNAME, including a trailing partial header.
         let mut maximum = std::vec![0; 20 + usize::from(u16::MAX)];

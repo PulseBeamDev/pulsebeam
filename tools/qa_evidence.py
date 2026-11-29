@@ -32,6 +32,7 @@ class Proof:
     tools: dict[str, str]
     properties: tuple[str, ...]
     tlc_config: str = ""
+    archived_sources: tuple[str, ...] = ()
 
 
 TRIPLE = "x86_64-unknown-linux-gnu"
@@ -48,9 +49,9 @@ def verus(source, property_name):
     return Proof("verus", (source,), VERUS_FLAGS, VERUS_TOOLS, (property_name,))
 
 
-def tlc(sources, config, properties, *, check_deadlock=True):
+def tlc(sources, config, properties, *, check_deadlock=True, archived_sources=()):
     return Proof("tlc", sources, ("bfs", "workers=1", "fp=0", f"check_deadlock={check_deadlock}"),
-                 {"tlc": "2.19 (5a47802)"}, properties, config)
+                 {"tlc": "2.19 (5a47802)"}, properties, config, archived_sources)
 
 
 def rtp_packet(harness, unwind, claims):
@@ -93,6 +94,14 @@ PROOFS = {
         tuple(f"exact_{width}: {claim}" for width in ("u16", "u32") for claim in (
             "nearest congruent RTP coordinate", "extension accepted", "half-cycle ambiguous", "before origin",
             "position overflow"))),
+    "//crates/pulsebeam-transport:ice_demux_proof": tlc(
+        ("crates/pulsebeam-transport/qa/IceOwnership.tla",
+         "crates/pulsebeam-steer/src/ownership.rs",
+         "crates/pulsebeam-transport/qa/ice_ownership_table.rs",
+         "crates/pulsebeam-transport/qa/ice_ownership_contract.py"),
+        "ice_ownership.cfg", ("TypeOK", "LiveOwnerWasIssued", "ExactLookup", "TransitionAgreement",
+                              "overlap_reachable"), check_deadlock=False,
+        archived_sources=("IceOwnershipRust.tla", "ice_ownership_overlap.cfg")),
     "//crates/pulsebeam-transport:packet_sequence_proof": Proof("kani", (
         "crates/pulsebeam-transport/tests/fuzz/sequence_proof.rs",
         "crates/pulsebeam-transport/src/dtls_srtp/packet.rs",
@@ -158,6 +167,12 @@ PROOFS = {
         "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
+    "//crates/pulsebeam:node_connection_capacity": verus(
+        "crates/pulsebeam/src/control/controller/capacity.rs",
+        "allows_connection: one more physical connection fits iff the current sum is below the cap"),
+    "//crates/pulsebeam:partition_hold_capacity": verus(
+        "crates/pulsebeam/src/control/room/holds.rs",
+        "replace_hold: exact disjoint live/reserved-only deltas and strict partition capacity"),
     "//crates/pulsebeam:ownership_physical_index_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),
@@ -170,6 +185,13 @@ PROOFS = {
         "edge_next: exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings"),
     "//crates/pulsebeam:replacement_invariant_proof": verus(ADMISSION + "replacement_relation.rs",
         "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
+    "//crates/pulsebeam:replacement_step_proof": Proof("verus", (
+        "crates/pulsebeam/src/control/controller/ownership/install.rs",
+        "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
+        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_step_refinement.rs",
+    ), VERUS_FLAGS, VERUS_TOOLS, (
+        "replacement_install_refines_step: exact bound and submitted slot, applied installation, and rechecked retirement refine replacement Commit",
+    )),
     "//crates/pulsebeam:media_permit_admission_proof": verus(
         "crates/pulsebeam/src/control/controller/regional_routing/media_permit/permit_check.rs",
         "permit_check: exact admission and remaining lease time after the checked path and signed window"),
@@ -193,6 +215,10 @@ PROOFS = {
                                                  ("TypeOK", "Settled")),
     "//crates/pulsebeam:regional_boot_model": tlc((ADMISSION + "RegionalBoot.tla",), "conditional-direct-progress.cfg",
         ("TypeOK", "OwnerAgreement", "DurablePublication", "MonotoneAuthority", "ConditionalProgress")),
+    "//crates/pulsebeam:catalog_watch_recovery_model": tlc(
+        ("crates/pulsebeam/qa/catalog/CatalogWatchRecovery.tla",), "watch-fair.cfg",
+        ("TypeOK", "CoherentCompleteLive", "LiveHasCurrentPermission", "StaleRevisionCannotReplace",
+         "EventualVisibility"), check_deadlock=False),
     "//crates/pulsebeam:declaration_cut_model": tlc(
         ("crates/pulsebeam/qa/declarations/DeclarationCut.tla",), "cut.cfg",
         ("TypeOK", "ScopedBound", "FinalProvenance", "CutStep", "OwnerAgreement"), check_deadlock=False),
@@ -232,13 +258,20 @@ REQUIRED_CHECKS = {
 SIM_REPLAY_TARGETS = {
     "//crates/pulsebeam-simulator:media_fast": "//:replay",
     "//crates/pulsebeam-simulator:membership_fast": "//crates/pulsebeam-simulator:membership_replay",
+    "//crates/pulsebeam-simulator:node_capacity_replay": "//:replay",
     "//crates/pulsebeam-simulator:regional_replay_contract": "//:replay",
+    "//crates/pulsebeam-simulator:regional_discovery_reconnect": "//:replay",
 }
 WITNESSES = {
+    "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
     "//crates/pulsebeam-simulator:media_fast": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:membership_fast": ("simulation", (SIM_MANIFEST,)),
+    "//crates/pulsebeam-simulator:node_capacity_replay": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:regional_replay_contract": ("simulation", (REGIONAL_MANIFEST,)),
-    "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (r"owner-witness\.json", r"model-trace\.json")),
+    "//crates/pulsebeam-simulator:regional_discovery_reconnect": ("simulation", (SIM_MANIFEST,)),
+    "//crates/pulsebeam-simulator:admission_refinement": ("simulation/tlc", (
+        r"owner-witness\.json", r"model-trace\.json", r"rtc-install-witness\.json", r"quic-install-witness\.json",
+    )),
     "//agents/pulsebeam-agent-quic:data_receipt_contract": ("simulation", (r"data-receipts\.json",)),
     "//apps/meet:bombadil_contract": ("bombadil", (r"lobby\.json", r"inverted\.json", r"missing-premise\.json")),
     "//agents/pulsebeam-agent-web:web_runtime_browser": ("browser", ()),
@@ -411,6 +444,10 @@ def read_proof(archive, label, proof, workspace):
     if proof.tlc_config:
         _, config = read_member(archive, re.escape(proof.tlc_config))
         sources["Model.cfg"] = hashlib.sha256(config).hexdigest()
+    for archived in proof.archived_sources:
+        require(archived not in sources, f"{label}: duplicate proof source: {archived}")
+        _, contents = read_member(archive, re.escape(archived))
+        sources[archived] = hashlib.sha256(contents).hexdigest()
     expected = proof_identity(owner=label, engine=proof.engine, sources=sources, features=proof.features,
                               tools=proof.tools, properties=proof.properties)
     check_receipt(receipt, expected)

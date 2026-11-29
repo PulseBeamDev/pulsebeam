@@ -241,14 +241,20 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     assert_eq!(before.admission, Admission::Admitted);
     assert_eq!(before.execution, Execution::Installed);
     let topics = agent.snapshot().topics.clone();
+    let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(std::path::PathBuf::from);
+    let room = if replay.is_some() {
+        "catalog-source"
+    } else {
+        "room"
+    };
     let watch = agent
-        .catalog_watch("room".into(), Default::default())
+        .catalog_watch(room.into(), Default::default())
         .unwrap();
     let opened = native_connection::drain_batches(&mut agent, generation, channel);
     assert!(opened.iter().all(|batch| batch.records.is_empty()));
     let commands: Vec<_> = opened
-        .into_iter()
-        .flat_map(|batch| batch.catalog_records)
+        .iter()
+        .flat_map(|batch| batch.catalog_records.iter().cloned())
         .collect();
     let [
         state::CatalogClientRecord {
@@ -258,17 +264,40 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
     else {
         panic!("one catalog open, got {commands:?}");
     };
-    assert_eq!(request.room, "room");
-    native_connection::catalog_page(&mut agent, generation, channel, request.watch_id, "room");
+    assert_eq!(request.room, room);
+    let late = if let Some(dir) = &replay {
+        let [open] = opened.as_slice() else {
+            panic!("expected one open frame")
+        };
+        let open = codec::encode_client(open).unwrap();
+        let path = dir.join("open.frame");
+        if !path.exists() {
+            std::fs::write(path, open).unwrap();
+            return;
+        }
+        assert_eq!(std::fs::read(path).unwrap(), open);
+        Some(replay_catalog_watch(
+            &mut agent, generation, channel, watch, dir,
+        ))
+    } else {
+        native_connection::catalog_page(&mut agent, generation, channel, request.watch_id, room);
+        None
+    };
     assert_eq!(
         agent.catalog_watch_state(watch).unwrap().status,
         crate::ffi::WatchStatus::Live
     );
     assert_eq!(agent.data_subscription_state(owner).unwrap(), before);
-    assert_eq!(
-        agent.close_catalog_watch(watch).unwrap().status,
-        crate::ffi::WatchStatus::Closed
-    );
+    let final_state = agent.close_catalog_watch(watch).unwrap();
+    assert_eq!(final_state.status, crate::ffi::WatchStatus::Closed);
+    assert!(final_state.page.is_none());
+    if let Some(payload) = late {
+        observe_catalog_frame(&mut agent, generation, channel, payload);
+        assert!(
+            agent.catalog_watch_state(watch).is_none(),
+            "late page reopened a released watch"
+        );
+    }
     let closed = native_connection::drain_batches(&mut agent, generation, channel);
     assert!(closed.iter().all(|batch| batch.records.is_empty()));
     let commands: Vec<_> = closed
@@ -285,6 +314,104 @@ fn closing_live_catalog_preserves_independently_owned_subscription() {
         agent.snapshot().connection,
         crate::ConnectionState::Connected
     );
+}
+
+fn observe_catalog_frame(
+    agent: &mut Agent,
+    generation: Generation,
+    channel: ChannelId,
+    payload: Vec<u8>,
+) {
+    agent
+        .handle(HostEvent::DataChannel(DataChannelEvent::Message {
+            generation,
+            channel,
+            binary: true,
+            payload,
+        }))
+        .unwrap();
+}
+
+fn replay_catalog_watch(
+    agent: &mut Agent,
+    generation: Generation,
+    channel: ChannelId,
+    watch: TrackOwner,
+    dir: &std::path::Path,
+) -> Vec<u8> {
+    use crate::ffi::{CatalogPublicationKind, WatchStatus};
+    use std::fs;
+
+    let read = |name: &str| fs::read(dir.join(name)).unwrap();
+    let expected = fs::read_to_string(dir.join("server-cut.txt")).unwrap();
+    let values: Vec<_> = expected.lines().collect();
+    let [initial, current, publication] = values.as_slice() else {
+        panic!("expected server cut")
+    };
+    let initial: u64 = initial.parse().unwrap();
+    let current: u64 = current.parse().unwrap();
+    assert!(current > initial);
+
+    let loading = agent.catalog_watch_state(watch).unwrap();
+    assert_eq!(loading.status, WatchStatus::Loading);
+    assert!(loading.page.is_none());
+    let mut visible = loading;
+    let mut recovered = None;
+    for action in fs::read_to_string(dir.join("schedule.txt"))
+        .unwrap()
+        .lines()
+    {
+        match action {
+            "init" | "initial_page_1" | "publish_first" | "lose_wake" | "coalesce_wake"
+            | "periodic_requery" | "query_page_1" => {}
+            "initial_page_2" | "query_page_2" => {
+                let payload = read(&format!("{action}.frame"));
+                if action == "query_page_2" {
+                    let wrong_generation = agent.ids.generation();
+                    assert_ne!(wrong_generation, generation);
+                    observe_catalog_frame(agent, wrong_generation, channel, payload.clone());
+                    assert_eq!(agent.catalog_watch_state(watch).unwrap(), visible);
+                    recovered = Some(payload.clone());
+                }
+                observe_catalog_frame(agent, generation, channel, payload);
+                let state = agent.catalog_watch_state(watch).unwrap();
+                assert_eq!(state.status, WatchStatus::Live);
+                assert_eq!(state.room, "catalog-source");
+                assert!(state.observation_revision > visible.observation_revision);
+                let page = state.page.as_ref().unwrap();
+                assert!(!page.has_more() && page.next_cursor().is_empty());
+                let participants = page.participants();
+                if action == "initial_page_2" {
+                    assert_eq!(page.revision(), initial);
+                    assert!(participants.is_empty());
+                } else {
+                    assert_eq!(page.revision(), current);
+                    let [publisher] = participants.as_slice() else {
+                        panic!("expected one current publisher")
+                    };
+                    let [source] = publisher.publications.as_slice() else {
+                        panic!("expected one current publication")
+                    };
+                    assert_eq!(publisher.id, "publisher");
+                    assert_eq!(source.id, *publication);
+                    assert_eq!(source.track_id, "events");
+                    assert_eq!(source.kind, CatalogPublicationKind::Audio);
+                    // A delayed old snapshot in this scope must not replace the current cut.
+                    observe_catalog_frame(agent, generation, channel, read("initial_page_2.frame"));
+                    assert_eq!(agent.catalog_watch_state(watch).unwrap(), state);
+                    fs::write(
+                        dir.join("client-cut.txt"),
+                        format!("{initial}\n{}\n{}\n", page.revision(), source.id),
+                    )
+                    .unwrap();
+                }
+                visible = state;
+            }
+            _ => panic!("unmapped catalog action {action}"),
+        }
+        assert_eq!(agent.catalog_watch_state(watch).unwrap(), visible);
+    }
+    recovered.expect("no recovered page committed")
 }
 
 #[test]

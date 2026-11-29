@@ -392,7 +392,7 @@ impl Demuxer {
 
     pub fn authenticate(&mut self, src: SocketAddr, address: NodeTransportAddress) {
         match self.addr_map.get(&src).copied() {
-            Some(entry) if entry.address == address => {
+            Some(entry) if pulsebeam_steer::ownership::owns(Some(&entry.address), &address) => {
                 if !entry.authenticated {
                     self.unlink_global(src);
                     self.unlink_route(src, address.route);
@@ -572,69 +572,74 @@ mod tests {
     }
 
     #[test]
-    fn a_rebound_source_clears_authentication() {
+    fn rebind_only_authenticates_the_current_incarnation() {
         let mut demux = Demuxer::new();
-        let (first_ufrag, first) = address(1);
-        let (_, second) = address(2);
+        let (_, first) = address(1);
+        let next_epoch = NodeTransportAddress::new(first.route, first.epoch + 1);
+        let (_, next_route) = address(2);
         let client = src(1234);
-        assert_eq!(
-            demux.demux(&batch(client, stun_with_ufrag(&first_ufrag.encode()))),
-            Some(first)
-        );
-        demux.authenticate(client, first);
-        demux.learn(client, second);
-        assert_eq!(
-            demux.addr_map.get(&client).map(|entry| entry.address),
-            Some(second)
-        );
-        assert!(!demux.addr_map.get(&client).unwrap().authenticated);
-    }
+        for (previous, current) in [(first, next_epoch), (next_epoch, next_route)] {
+            demux.learn(client, previous);
+            demux.authenticate(client, previous);
+            assert!(demux.addr_map[&client].authenticated);
 
-    #[test]
-    fn stale_authentication_does_not_create_an_authenticated_cache_entry() {
-        let mut demux = Demuxer::new();
-        let (first_ufrag, first) = address(1);
-        let (_, second) = address(2);
-        let client = src(1234);
-        let _ = demux.demux(&batch(client, stun_with_ufrag(&first_ufrag.encode())));
-        demux.authenticate(client, second);
-        assert_eq!(
-            demux.addr_map.get(&client).map(|entry| entry.address),
-            Some(first)
-        );
-        assert!(!demux.addr_map.get(&client).unwrap().authenticated);
-    }
-
-    #[test]
-    fn cache_eviction_does_not_scan_the_cache() {
-        let mut demux = Demuxer::new();
-        for slot in 0..MAX_ADDR_ENTRIES / MAX_ADDRS_PER_ROUTE {
-            let (ufrag, _) = address(u32::try_from(slot).unwrap());
-            for offset in 0..MAX_ADDRS_PER_ROUTE {
-                let address = SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::from(
-                        0x0a00_0000 + u32::try_from(slot * 16 + offset).unwrap(),
-                    )),
-                    4000,
-                );
-                let _ = demux.demux(&batch(address, stun_with_ufrag(&ufrag.encode())));
-            }
+            demux.learn(client, current);
+            assert_eq!(demux.addr_map[&client].address, current);
+            assert!(!demux.addr_map[&client].authenticated);
+            demux.authenticate(client, previous);
+            assert_eq!(demux.addr_map[&client].address, current);
+            assert!(!demux.addr_map[&client].authenticated);
+            demux.authenticate(client, current);
+            assert!(demux.addr_map[&client].authenticated);
         }
+    }
+
+    #[test]
+    fn global_cache_bound_evicts_one_provisional_entry_without_a_scan() {
+        let mut demux = Demuxer::new();
+        let client = |index| {
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + u32::try_from(index).unwrap())),
+                4000,
+            )
+        };
+        for index in 0..MAX_ADDR_ENTRIES {
+            let (_, owner) = address(u32::try_from(index / MAX_ADDRS_PER_ROUTE).unwrap());
+            demux.learn(client(index), owner);
+        }
+        let (_, first) = address(0);
+        demux.authenticate(client(0), first);
+        assert_eq!(demux.addr_map.len(), MAX_ADDR_ENTRIES);
         let before = demux.work.cache_entries_examined;
-        let (ufrag, _) = address(9000);
-        let _ = demux.demux(&batch(src(65000), stun_with_ufrag(&ufrag.encode())));
+        let (_, next) = address(u32::try_from(MAX_ADDR_ENTRIES / MAX_ADDRS_PER_ROUTE).unwrap());
+        demux.learn(client(MAX_ADDR_ENTRIES), next);
+        assert_eq!(demux.addr_map.len(), MAX_ADDR_ENTRIES);
+        assert_eq!(demux.cached(client(MAX_ADDR_ENTRIES)), Some(next));
+        assert_eq!(demux.cached(client(0)), Some(first));
+        assert_eq!(demux.cached(client(1)), None);
         assert_eq!(demux.work.cache_entries_examined, before + 1);
     }
 
     #[test]
-    fn unregister_removes_all_route_entries() {
+    fn route_cache_bound_evicts_one_provisional_entry_and_unregister_clears_the_route() {
         let mut demux = Demuxer::new();
-        let (ufrag, expected) = address(1);
-        for port in 1000..1004 {
-            let _ = demux.demux(&batch(src(port), stun_with_ufrag(&ufrag.encode())));
+        let (_, owner) = address(1);
+        let (_, other) = address(2);
+        let first = 1000;
+        let next = first + u16::try_from(MAX_ADDRS_PER_ROUTE).unwrap();
+        for port in first..next {
+            demux.learn(src(port), owner);
         }
-        assert_eq!(demux.unregister(expected.route).len(), 4);
-        assert!(demux.addr_map.is_empty());
-        assert!(demux.route_addrs.is_empty());
+        demux.learn(src(next + 1), other);
+        demux.authenticate(src(first), owner);
+        demux.learn(src(next), owner);
+        assert_eq!(demux.cached(src(first)), Some(owner));
+        assert_eq!(demux.cached(src(first + 1)), None);
+        assert_eq!(demux.cached(src(next)), Some(owner));
+        assert_eq!(demux.addr_map.len(), MAX_ADDRS_PER_ROUTE + 1);
+        assert_eq!(demux.unregister(owner.route).len(), MAX_ADDRS_PER_ROUTE);
+        assert_eq!(demux.addr_map.len(), 1);
+        assert_eq!(demux.route_addrs.len(), 1);
+        assert_eq!(demux.cached(src(next + 1)), Some(other));
     }
 }

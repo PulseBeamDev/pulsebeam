@@ -1,7 +1,8 @@
 load("//tools:calibration.bzl", "VARIANTS", "sfu_variant_sources")
 load("//tools/verus:defs.bzl", "verus_proof_test")
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test", "rust_binary")
 
@@ -53,6 +54,15 @@ rust_library(
     aliases = aliases(),
     deps = _DEPS + ["//agents/pulsebeam-agent-quic"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+)
+
+py_library(
+    name = "tlc_model_contract",
+    srcs = ["qa/admission/admission_model_contract.py"],
+    imports = ["qa/admission"],
+    testonly = True,
+    visibility = ["//crates/pulsebeam-transport:__pkg__"],
+    deps = ["//tools:proof_receipt"],
 )
 
 filegroup(
@@ -162,6 +172,134 @@ test_suite(
     tests = [":declaration_cut_model", ":declaration_association_model"],
 )
 
+[
+    py_test(
+        name = "catalog_%s_proof" % suite,
+        srcs = ["qa/catalog/catalog_owner_contract.py"],
+        main = "qa/catalog/catalog_owner_contract.py",
+        size = "small",
+        args = [suite, "$(rootpath :unit_tests)"],
+        data = [":unit_tests"],
+        target_compatible_with = ["@platforms//os:linux"],
+    )
+    for suite in ["cut", "cursor"]
+]
+
+_WATCH_MODEL_SRCS = [
+    "qa/admission/admission_model_contract.py",
+    "qa/catalog/catalog_watch_recovery_contract.py",
+]
+
+_WATCH_MODEL_ARGS = [
+    "$(rootpath @admission_model_tools//:bin/tlc)",
+    "$(rootpath qa/catalog/CatalogWatchRecovery.tla)",
+]
+
+_WATCH_MODEL_DATA = [
+    "qa/catalog/CatalogWatchRecovery.tla",
+    "@admission_model_tools//:bin/tlc",
+    "@admission_model_tools//:share/java/tla2tools.jar",
+]
+
+py_test(
+    name = "catalog_watch_recovery_model",
+    srcs = _WATCH_MODEL_SRCS,
+    main = "qa/catalog/catalog_watch_recovery_contract.py",
+    imports = ["qa/admission"],
+    size = "small",
+    args = _WATCH_MODEL_ARGS,
+    data = _WATCH_MODEL_DATA,
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//tools:proof_receipt"],
+)
+
+py_test(
+    name = "catalog_watch_contract",
+    srcs = _WATCH_MODEL_SRCS + [
+        "qa/catalog/catalog_owner_contract.py",
+        "qa/catalog/catalog_watch_contract.py",
+    ],
+    main = "qa/catalog/catalog_watch_contract.py",
+    imports = ["qa/admission", "qa/catalog"],
+    size = "small",
+    args = _WATCH_MODEL_ARGS + [
+        "$(rootpath :unit_tests)",
+        "$(rootpath //agents/pulsebeam-agent-core:unit_tests)",
+    ],
+    data = _WATCH_MODEL_DATA + [
+        ":unit_tests",
+        "//agents/pulsebeam-agent-core:unit_tests",
+    ],
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//tools:proof_receipt"],
+)
+
+py_test(
+    name = "selector_scan_model",
+    srcs = ["qa/selectors/selector_scan_model.py"],
+    main = "qa/selectors/selector_scan_model.py",
+    size = "small",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+_SELECTOR_OWNER_TESTS = [
+    ":unit_tests",
+    "//crates/pulsebeam-core:unit_tests",
+    "//crates/pulsebeam-proto:default_unit_tests",
+    "//agents/pulsebeam-agent-core:unit_tests",
+]
+
+py_test(
+    name = "selector_membership_witnesses",
+    srcs = [
+        "qa/selectors/selector_owner_contract.py",
+        "qa/selectors/selector_scan_model.py",
+    ],
+    main = "qa/selectors/selector_owner_contract.py",
+    imports = ["qa/selectors"],
+    size = "small",
+    args = ["$(rootpath %s)" % owner for owner in _SELECTOR_OWNER_TESTS],
+    data = _SELECTOR_OWNER_TESTS,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+platform_transition_filegroup(
+    name = "selector_sim_binary",
+    testonly = True,
+    srcs = ["//crates/pulsebeam-simulator:test_binary"],
+    target_platform = "//crates/pulsebeam-simulator:sim_platform",
+    visibility = ["//visibility:private"],
+)
+
+# The main simulation gate already runs this case; isolate it for this proof.
+py_test(
+    name = "selector_subscribe_before_publish",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    size = "small",
+    args = [
+        "$(rootpath :selector_sim_binary)",
+        "--filter",
+        "tests::data_channel::lossy_topic_subscribers_can_precede_publisher",
+        "--exact",
+        "--jobs",
+        "1",
+        "--incident-cli",
+        "$(rootpath //crates/pulsebeam-cli:pulsebeam-cli)",
+    ],
+    data = [":selector_sim_binary", "//crates/pulsebeam-cli:pulsebeam-cli"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+test_suite(
+    name = "selector_membership_proof",
+    tests = [":selector_membership_witnesses", ":selector_subscribe_before_publish"],
+    tags = ["manual"],
+)
+
 verus_proof_test(
     name = "replacement_invariant_proof",
     main = "qa/admission/replacement_invariant_contract.py",
@@ -216,6 +354,17 @@ verus_proof_test(
 )
 
 verus_proof_test(
+    name = "replacement_step_proof",
+    main = "qa/admission/replacement_step_contract.py",
+    source = "src/control/controller/ownership/install.rs",
+    fragments = [
+        "src/control/controller/ownership/physical_index.rs",
+        "qa/admission/replacement_relation.rs",
+        "qa/admission/replacement_step_refinement.rs",
+    ],
+)
+
+verus_proof_test(
     name = "replacement_ack_refinement",
     main = "qa/admission/replacement_effect_contract.py",
     source = "src/control/controller/cutoff/ack.rs",
@@ -261,6 +410,28 @@ verus_proof_test(
     name = "result_credit_numeric_proof",
     main = "qa/admission/result_credit_contract.py",
     source = "src/control/controller/ownership/result/credit.rs",
+)
+
+verus_proof_test(
+    name = "node_connection_capacity",
+    main = "qa/admission/node_capacity_contract.py",
+    source = "src/control/controller/capacity.rs",
+)
+
+verus_proof_test(
+    name = "partition_hold_capacity",
+    main = "qa/admission/partition_hold_contract.py",
+    source = "src/control/room/holds.rs",
+)
+
+test_suite(
+    name = "node_capacity_proof",
+    tests = [
+        ":node_connection_capacity",
+        ":partition_hold_capacity",
+        ":unit_tests",
+        "//crates/pulsebeam-simulator:node_capacity_replay",
+    ],
 )
 
 test_suite(

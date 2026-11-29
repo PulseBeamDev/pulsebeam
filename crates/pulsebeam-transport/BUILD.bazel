@@ -12,6 +12,41 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.r
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+rust_binary(
+    name = "ice_ownership_table",
+    srcs = ["qa/ice_ownership_table.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    testonly = True,
+    visibility = ["//visibility:private"],
+    deps = ["//crates/pulsebeam-steer"],
+)
+
+py_test(
+    name = "ice_demux_proof",
+    srcs = ["qa/ice_ownership_contract.py"],
+    main = "qa/ice_ownership_contract.py",
+    size = "small",
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/IceOwnership.tla)",
+        "$(rootpath :ice_ownership_table)",
+        "$(rootpath //crates/pulsebeam-steer:src/ownership.rs)",
+        "$(rootpath qa/ice_ownership_table.rs)",
+    ],
+    data = [
+        ":ice_ownership_table",
+        "qa/IceOwnership.tla",
+        "qa/ice_ownership_table.rs",
+        "//crates/pulsebeam-steer:src/ownership.rs",
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+    ],
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//crates/pulsebeam:tlc_model_contract", "//tools:proof_receipt"],
+)
+
 _PACKET_FILES = ["src/dtls_srtp/packet.rs"]
 
 filegroup(name = "packet_source", srcs = _PACKET_FILES)
@@ -304,5 +339,5 @@ test_suite(
     tests = [":fuzz_driver_contract", ":packet_sequence_proof"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":ice_ownership_table"])

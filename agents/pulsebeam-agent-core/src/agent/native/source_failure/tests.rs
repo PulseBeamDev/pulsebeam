@@ -1,7 +1,7 @@
 use super::*;
 use crate::tests::{
     RunReconciliation,
-    native_connection::{connected, observe},
+    native_connection::{connected, drain_batches, observe},
 };
 use crate::{ResourceCommand, ResourceResult, TopicMode, TrackSpec};
 use state::codec;
@@ -185,58 +185,65 @@ fn rejected_exact_source_fails_only_its_cohort_with_a_durable_typed_cause() {
 #[test]
 fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
-    let ResourceResult::Owned { owner } = agent
-        .resource(ResourceCommand::OpenDataSet {
-            room: "room".into(),
-            filter: crate::TrackFilter {
-                track_id: Some("events".into()),
-                ..Default::default()
-            },
-        })
-        .unwrap()
-    else {
-        panic!("data set owner")
+    let mut open = |participant_id: Option<&str>| {
+        let ResourceResult::Owned { owner } = agent
+            .resource(ResourceCommand::OpenDataSet {
+                room: "room".into(),
+                filter: crate::TrackFilter {
+                    participant_id: participant_id.map(str::to_owned),
+                    track_id: Some("events".into()),
+                },
+            })
+            .unwrap()
+        else {
+            panic!("data set owner")
+        };
+        let (reference, revision, spec) = drain_batches(&mut agent, generation, channel)
+            .into_iter()
+            .flat_map(|batch| batch.records)
+            .find_map(|record| {
+                let desired = record.desired?;
+                let state::desired_state::Value::Present(spec) = desired.value? else {
+                    return None;
+                };
+                let Some(state::resource_spec::Declaration::SubscriptionSelector(selector)) =
+                    &spec.declaration
+                else {
+                    return None;
+                };
+                assert_eq!(selector.participant_id.as_deref(), participant_id);
+                Some((record.owned, desired.revision, spec))
+            })
+            .expect("selector declaration");
+        (owner, reference, revision, spec)
     };
-    let Effect::DataChannel(DataChannelEffect::Send {
-        operation, payload, ..
-    }) = agent.next_effect_after_turn().expect("selector request")
-    else {
-        panic!("selector request")
-    };
-    agent
-        .handle(HostEvent::DataChannel(DataChannelEvent::Sent {
-            operation,
-            generation,
-            channel,
-        }))
-        .unwrap();
-    let mut batch = codec::decode_client(&payload).unwrap();
-    let record = batch.records.pop().unwrap();
-    let desired = record.desired.unwrap();
-    let Some(state::desired_state::Value::Present(spec)) = desired.value else {
-        panic!("selector declaration")
-    };
+    let (broad, broad_ref, broad_rev, broad_spec) = open(None);
+    let (exact, exact_ref, exact_rev, exact_spec) = open(Some("alice"));
+    assert_ne!(broad, exact);
+    assert_ne!(broad_ref, exact_ref);
     let address = state::LogicalSourceAddress {
         room: "room".into(),
         participant_id: "alice".into(),
         kind: state::TrackKind::Data as i32,
         track_id: "events".into(),
     };
-    let report = |revision, matches: Vec<state::LogicalSourceAddress>| state::ConfirmedState {
-        evaluated_revision: desired.revision,
-        rejection: None,
-        value: Some(state::confirmed_state::Value::SubscriptionSelector(
-            Box::new(state::SubscriptionSelectorState {
-                spec: Some((*spec).clone()),
-                status: state::SelectorMatchStatus::Complete as i32,
-                membership: Some(state::SelectorMembershipSpan {
-                    revision,
-                    offset: 0,
-                    total: u32::try_from(matches.len()).unwrap(),
+    let report = |spec: &state::ResourceSpec, evaluated_revision, revision, member: bool| {
+        state::ConfirmedState {
+            evaluated_revision,
+            rejection: None,
+            value: Some(state::confirmed_state::Value::SubscriptionSelector(
+                Box::new(state::SubscriptionSelectorState {
+                    spec: Some(spec.clone()),
+                    status: state::SelectorMatchStatus::Complete as i32,
+                    membership: Some(state::SelectorMembershipSpan {
+                        revision,
+                        offset: 0,
+                        total: u32::from(member),
+                    }),
+                    matches: member.then(|| address.clone()).into_iter().collect(),
                 }),
-                matches,
-            }),
-        )),
+            )),
+        }
     };
     let deliver = |agent: &mut Agent, participant: &str, sequence| {
         Agent::deliver_completed_data(
@@ -259,37 +266,52 @@ fn data_set_dispatch_checks_each_owner_and_stops_at_withdrawn_membership() {
             },
         );
     };
+    let read =
+        |agent: &mut Agent, owner| agent.resource(ResourceCommand::ReadData { owner }).unwrap();
+    let message = |agent: &mut Agent, owner, sequence| {
+        assert!(matches!(read(agent, owner), ResourceResult::Event {
+            event: Some(crate::DataEvent::Message { sequence: actual, .. }),
+        } if actual == sequence));
+    };
     deliver(&mut agent, "alice", 0);
-    assert_waiting(&mut agent, owner);
+    assert_waiting(&mut agent, broad);
+    assert_waiting(&mut agent, exact);
     reply(
         &mut agent,
         generation,
         channel,
-        record.owned,
-        report(1, vec![address]),
+        broad_ref,
+        report(&broad_spec, broad_rev, 1, true),
     );
     deliver(&mut agent, "bob", 1);
-    assert_waiting(&mut agent, owner);
+    assert_waiting(&mut agent, broad);
     deliver(&mut agent, "alice", 2);
+    message(&mut agent, broad, 2);
+    assert_waiting(&mut agent, exact);
+
     reply(
         &mut agent,
         generation,
         channel,
-        record.owned,
-        report(2, vec![]),
+        exact_ref,
+        report(&exact_spec, exact_rev, 1, true),
     );
     deliver(&mut agent, "alice", 3);
-    let mut read = || agent.resource(ResourceCommand::ReadData { owner }).unwrap();
-    assert!(matches!(
-        read(),
-        ResourceResult::Event {
-            event: Some(crate::DataEvent::Message { sequence: 2, .. }),
-        }
-    ));
-    assert!(matches!(read(), ResourceResult::Event {
+    message(&mut agent, broad, 3);
+    message(&mut agent, exact, 3);
+    reply(
+        &mut agent,
+        generation,
+        channel,
+        broad_ref,
+        report(&broad_spec, broad_rev, 2, false),
+    );
+    deliver(&mut agent, "alice", 4);
+    message(&mut agent, exact, 4);
+    assert!(matches!(read(&mut agent, broad), ResourceResult::Event {
         event: Some(crate::DataEvent::SourceFailed { publication_id, .. }),
     } if publication_id == "publication"));
-    assert_eq!(read(), ResourceResult::Event { event: None });
+    assert_waiting(&mut agent, broad);
 }
 
 #[test]

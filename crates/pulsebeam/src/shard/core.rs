@@ -103,11 +103,17 @@ struct ActivePublisherInterest {
 
 const MAX_PUBLISHER_INTERESTS: usize = 128;
 
+struct PendingRtcInstall {
+    transport: crate::route::NodeTransportAddress,
+    config: ConnectionConfig,
+    installed:
+        Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
+}
+
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
-    pending_replacements:
-        std::collections::VecDeque<(crate::route::NodeTransportAddress, ConnectionConfig)>,
+    pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
@@ -2058,8 +2064,8 @@ impl ShardExecution {
                 connection,
                 address,
             } => {
-                self.pending_replacements.retain(|(transport, config)| {
-                    *transport != *address || config.connection_id != *connection
+                self.pending_replacements.retain(|pending| {
+                    pending.transport != *address || pending.config.connection_id != *connection
                 });
                 if let Some(handle) = self.registry.resolve_connection(*connection)
                     && self
@@ -2072,16 +2078,16 @@ impl ShardExecution {
                 }
                 let removed = self.registry.remove(*connection, *address);
                 if let Some(removed) = removed
-                    && let Some(index) = self.pending_replacements.iter().position(|(_, config)| {
+                    && let Some(index) = self.pending_replacements.iter().position(|pending| {
                         removed.scope.room.is_some()
-                            && config.scope == removed.scope
-                            && config.participant_id == removed.participant_id
+                            && pending.config.scope == removed.scope
+                            && pending.config.participant_id == removed.participant_id
                     })
-                    && let Some((transport, config)) = self.pending_replacements.remove(index)
+                    && let Some(pending) = self.pending_replacements.remove(index)
                 {
                     // The retiring generation has already replaced its plans. Only
                     // now may a new incarnation occupy the participant identity.
-                    let _ = self.add_participant(transport, config);
+                    let _ = self.install_rtc(pending, true);
                 }
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
@@ -4111,7 +4117,12 @@ impl ShardExecution {
                 transport,
                 config,
                 ack,
+                installed,
             } => {
+                if transport.shard() != self.shard_id {
+                    let _ = ack.send(false);
+                    return Some(());
+                }
                 #[cfg(feature = "sim")]
                 if crate::sim_metrics::take_materialization_failure() {
                     crate::sim_metrics::record_routing_counter("materialization_failed");
@@ -4119,7 +4130,12 @@ impl ShardExecution {
                     return Some(());
                 }
                 let endpoint = config.scope.endpoint(config.participant_id);
-                let materialized = if endpoint
+                let pending = PendingRtcInstall {
+                    transport,
+                    config: *config,
+                    installed,
+                };
+                let prepared = if endpoint
                     .and_then(|endpoint| self.registry.resolve_endpoint(endpoint))
                     .is_some()
                 {
@@ -4131,13 +4147,13 @@ impl ShardExecution {
                         tracing::warn!("pending participant replacement capacity exhausted");
                         false
                     } else {
-                        self.pending_replacements.push_back((transport, *config));
+                        self.pending_replacements.push_back(pending);
                         true
                     }
                 } else {
-                    self.add_participant(transport, *config)
+                    self.install_rtc(pending, false)
                 };
-                let _ = ack.send(materialized);
+                let _ = ack.send(prepared);
             }
             ShardCommand::AuthenticateTransport { source, address } => {
                 self.registry.authenticate_addr(source, address);
@@ -4440,6 +4456,27 @@ impl ShardExecution {
             });
             self.dirty.mark(origin, meta);
         }
+    }
+
+    fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
+        let PendingRtcInstall {
+            transport,
+            config,
+            installed,
+        } = pending;
+        let candidate = config.connection_id;
+        let carrier = match config.profile {
+            crate::control::controller::SignalingProtocol::State => "native-rtc",
+            _ => "rtc",
+        };
+        let accepted = self.add_participant(transport, config);
+        tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
+            event = "shard_install", %candidate, shard = self.shard_id.index(),
+            %transport, carrier, deferred, accepted);
+        if accepted && let Some(installed) = installed {
+            let _ = installed.send((candidate, transport));
+        }
+        accepted
     }
 
     fn add_participant(
@@ -5148,6 +5185,7 @@ mod wrong_owner_tests {
                             resources,
                         }),
                         ack,
+                        installed: None,
                     },
                     &router,
                 );
@@ -5266,15 +5304,17 @@ mod wrong_owner_tests {
             };
             let materialize = |core: &mut ShardCore, address, config| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
+                let (applied, installed) = pulsebeam_runtime::sync::oneshot::channel();
                 core.on_command(
                     ShardCommand::MaterializeParticipant {
                         transport: address,
                         config: Box::new(config),
                         ack,
+                        installed: Some(applied),
                     },
                     &router,
                 );
-                received
+                (received, installed)
             };
             let old = config();
             let old_id = old.connection_id;
@@ -5288,10 +5328,11 @@ mod wrong_owner_tests {
                 .with_span_events(FmtSpan::NEW)
                 .with_writer(trace.try_clone().unwrap())
                 .finish();
-            let received = tracing::subscriber::with_default(subscriber, || {
+            let (prepared, installed) = tracing::subscriber::with_default(subscriber, || {
                 materialize(&mut core, old_address, old)
             });
-            assert!(received.await.unwrap());
+            assert!(prepared.await.unwrap());
+            installed.await.unwrap();
             trace.rewind().unwrap();
             let mut output = String::new();
             trace.read_to_string(&mut output).unwrap();
@@ -5332,18 +5373,19 @@ mod wrong_owner_tests {
             let rejected_address = NodeTransportAddress::new(TransportRoute::new(shard, 53), 1);
             let rejected = config();
             let rejected_id = rejected.connection_id;
-            assert!(
-                materialize(&mut core, rejected_address, rejected)
-                    .await
-                    .unwrap()
-            );
+            let (prepared, mut rejected_install) =
+                materialize(&mut core, rejected_address, rejected);
+            assert!(prepared.await.unwrap());
             let replacement = config();
             let replacement_id = replacement.connection_id;
-            assert!(
-                materialize(&mut core, new_address, replacement)
-                    .await
-                    .unwrap()
-            );
+            let (prepared, mut installed) = materialize(&mut core, new_address, replacement);
+            assert!(prepared.await.unwrap());
+            use pulsebeam_runtime::sync::oneshot::error::TryRecvError;
+            assert!(matches!(
+                rejected_install.try_recv(),
+                Err(TryRecvError::Empty)
+            ));
+            assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             assert_eq!(
                 core.execution.registry.resolve_connection(replacement_id),
                 None
@@ -5389,6 +5431,11 @@ mod wrong_owner_tests {
             let turn_started = Instant::now();
             pulsebeam_runtime::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(core.apply_updates(1), 1);
+            assert!(matches!(
+                rejected_install.try_recv(),
+                Err(TryRecvError::Closed)
+            ));
+            assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core.execution.registry.resolve_endpoint(endpoint).unwrap();
             assert_ne!(new_handle, old_handle);
             assert_eq!(core.execution.registry.resolve_connection(old_id), None);
@@ -5449,7 +5496,9 @@ mod wrong_owner_tests {
             let other_connection = other.connection_id;
             let other_endpoint = other.scope.endpoint(participant).unwrap();
             let other_address = NodeTransportAddress::new(TransportRoute::new(shard, 54), 1);
-            assert!(materialize(&mut core, other_address, other).await.unwrap());
+            let (prepared, installed) = materialize(&mut core, other_address, other);
+            assert!(prepared.await.unwrap());
+            installed.await.unwrap();
             let other_handle = core
                 .execution
                 .registry

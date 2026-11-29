@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 from proof_receipt import ReceiptError, candidate_sha256, proof_identity
 from qa_evidence import (CONFIG, NATIVELINK_ENDPOINT, PROOF_OUTPUT, SIM_MANIFEST, SIM_REPLAY_TARGETS, SUITE,
-                         ZIP_OUTPUT, Proof, check, read_witness, sha256)
+                         ZIP_OUTPUT, Proof, check, read_proof, read_witness, sha256)
 
 
 CANDIDATE = "c" * 40
@@ -186,6 +186,30 @@ class EvidenceContract(unittest.TestCase):
         self.reject("stale executed test result")
         self.find("testSummary", PROOF)["testSummary"]["totalNumCached"] = 1
         self.reject("inconsistent cache evidence")
+
+    def test_generated_proof_input_must_be_retained_and_match(self):
+        generated = "Generated.tla"
+        content = b"finite generated decision table"
+        proof = Proof("tlc", ("proof/input.rs",), ("workers=1",), {"tlc": "pinned"},
+                      ("Agreement",), "model.cfg", (generated,))
+        config = b"INVARIANT Agreement"
+        identity = proof_identity(
+            owner=PROOF, engine=proof.engine, features=proof.features, tools=proof.tools,
+            properties=proof.properties,
+            sources={"input.rs": sha256(self.source), "Model.cfg": hashlib.sha256(config).hexdigest(),
+                     generated: hashlib.sha256(content).hexdigest()},
+        )
+        receipt = self.receipt | {"identity": identity, "candidate_sha256": candidate_sha256(identity)}
+        entries = [(PROOF_OUTPUT, json.dumps(receipt)), ("model.cfg", config), (generated, content)]
+        self.archive(PROOF, entries)
+        with ZipFile(self.zip_path(PROOF)) as archive:
+            self.assertEqual(read_proof(archive, PROOF, proof, self.root)["candidate_sha256"],
+                             receipt["candidate_sha256"])
+        for replacement, reason in [(None, "archive member"), (b"different", "wrong candidate or proof inputs")]:
+            with self.subTest(replacement=replacement):
+                self.archive(PROOF, entries[:-1] + ([(generated, replacement)] if replacement is not None else []))
+                with ZipFile(self.zip_path(PROOF)) as archive, self.assertRaisesRegex(ReceiptError, reason):
+                    read_proof(archive, PROOF, proof, self.root)
 
     def test_stale_proof_and_misattributed_proof(self):
         self.source.write_text("different candidate")

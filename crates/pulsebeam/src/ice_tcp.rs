@@ -27,8 +27,11 @@ use std::{
 /// Finite resource limits for the optional passive fallback.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Sockets holding an active flow permit, independent of the node's admitted connections.
     pub max_connections: usize,
+    /// Accepted sockets awaiting promotion to an active flow.
     pub max_pending: usize,
+    /// Live sockets from one IP across both phases, excluding queued terminal notices.
     pub max_per_ip: usize,
     pub max_frame_bytes: usize,
     pub inbox_capacity: usize,
@@ -53,6 +56,12 @@ impl Default for Limits {
 }
 
 impl Limits {
+    fn task_capacity(&self) -> Option<usize> {
+        self.max_connections
+            .checked_add(self.max_pending)
+            .filter(|tasks| *tasks <= Semaphore::MAX_PERMITS)
+    }
+
     pub(crate) fn validate(&self, shards: usize) -> io::Result<()> {
         let invalid = self.max_connections == 0
             || self.max_pending == 0
@@ -64,9 +73,7 @@ impl Limits {
             || self.first_stun_timeout.is_zero()
             || self.stalled_io_timeout.is_zero();
         let bounds = self
-            .max_connections
-            .checked_add(self.max_pending)
-            .filter(|tasks| *tasks <= Semaphore::MAX_PERMITS)
+            .task_capacity()
             .and_then(|_| self.outbound_capacity.checked_mul(self.max_connections))
             .and_then(|outbound| {
                 self.inbox_capacity
@@ -364,7 +371,10 @@ async fn accept_loop(
     shutdown: CancellationToken,
 ) {
     use std::sync::Arc;
-    let task_capacity = limits.max_connections.saturating_add(limits.max_pending);
+    // Service startup validates these exact bounds before spawning the acceptor.
+    let Some(task_capacity) = limits.task_capacity() else {
+        pulsebeam_runtime::fatal!("ICE-TCP acceptor started without valid task capacity");
+    };
     let tasks = Arc::new(Semaphore::new(task_capacity));
     let pending = Arc::new(Semaphore::new(limits.max_pending));
     let active = Arc::new(Semaphore::new(limits.max_connections));

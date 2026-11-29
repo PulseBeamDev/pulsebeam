@@ -11,19 +11,22 @@ use crate::tests::common::decoder::{
 };
 use crate::tests::common::media::{KeyframeRecoveryProbe, VbrProfile};
 use crate::tests::common::{
-    DEFAULT_SIM_SHARDS, reserve_subnet, sfu_node_builder, subnet_ip, subnet_ip_v6,
+    DEFAULT_SIM_SHARDS, RTC_PORT, reserve_subnet, sfu_node_builder, subnet_ip, subnet_ip_v6,
+    unspecified_addr,
 };
 use anyhow::Context;
+use pulsebeam::node::{IceTcpConfig, IceTcpLimits};
 use pulsebeam_agent_native::agent_core::{
     TopicMode, TopicNotification, TopicPublisher, TopicRegistrations, TopicSubscriber,
 };
 pub use pulsebeam_runtime::net::shaper::{Capacity, Loss, Reorder};
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 // Process-wide shimmed clock, not tokio's: turmoil virtualises `tokio::time::Instant` per host,
 // so a stamp taken on the coordinator cannot be compared with one taken inside a participant.
@@ -31,6 +34,7 @@ use tokio::sync::mpsc;
 use std::time::Instant;
 
 mod histories;
+mod udp_delay;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Role {
@@ -500,6 +504,17 @@ pub enum SourceInputTier {
     T0T1,
 }
 
+#[derive(Clone, Copy)]
+pub enum UdpDelay {
+    Arm {
+        participant: &'static str,
+        latency: Duration,
+    },
+    Seal,
+    WatchIngress,
+    CheckIngress,
+}
+
 #[allow(dead_code)]
 pub enum Step {
     IntentHistory {
@@ -564,6 +579,7 @@ pub enum Step {
     },
 
     // ── Network ───────────────────────────────────────────────────────────
+    UdpDelay(UdpDelay),
     Partition {
         description: &'static str,
         from: &'static str,
@@ -1561,6 +1577,7 @@ struct ParticipantTask {
     config: Participant,
     room_name: &'static str,
     tcp_only: bool,
+    expected_passive_tcp: Option<SocketAddr>,
     initial_topics: TopicRegistrations,
 }
 
@@ -1575,6 +1592,7 @@ async fn run_participant(
         config,
         room_name,
         tcp_only,
+        expected_passive_tcp,
         initial_topics,
     } = task;
     if config.starts_disconnected {
@@ -1607,6 +1625,9 @@ async fn run_participant(
         .with_initial_topics(initial_topics.clone())
         .with_driver_admission_retry(*shared.driver_admission_retry.lock().unwrap());
 
+        if let Some(listener) = expected_passive_tcp {
+            builder = builder.expect_passive_tcp_route(listener);
+        }
         if let Some(picture) = &config.solid_picture {
             builder = builder.with_solid_video(picture.clone());
         }
@@ -1857,6 +1878,7 @@ fn step_name(step: &Step) -> &'static str {
         Step::CheckNativeInputDuringControllerStall => "CheckNativeInputDuringControllerStall",
         Step::ReconnectThroughForeignShard { .. } => "ReconnectThroughForeignShard",
         Step::FailNextMaterialization { .. } => "FailNextMaterialization",
+        Step::UdpDelay(_) => "UdpDelay",
         Step::Partition { .. } => "Partition",
         Step::Repair { .. } => "Repair",
         Step::Hold { .. } => "Hold",
@@ -2177,13 +2199,14 @@ async fn measure_join_to_decode(
     assert_convergence(handles, description).await
 }
 
-enum ServerCommand {
-    Stop(tokio::sync::oneshot::Sender<()>),
-    Restart,
+enum SimCommand {
+    StopServer(tokio::sync::oneshot::Sender<()>),
+    RestartServer,
+    UdpDelay(UdpDelay, tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
 
-struct ServerControl {
-    commands: mpsc::Sender<ServerCommand>,
+struct SimControl {
+    commands: mpsc::Sender<SimCommand>,
     startup_notifications: mpsc::Receiver<()>,
 }
 
@@ -2267,7 +2290,7 @@ async fn execute_plan(
     handles: &mut PlanHandles,
     name_to_ip: &PlanIps,
     reports: &Mutex<HashMap<&'static str, LinkReport>>,
-    server: &mut ServerControl,
+    control: &mut SimControl,
     link: LinkProfile,
     mut media_claims: Option<&mut Vec<MediaClaim>>,
 ) -> anyhow::Result<()> {
@@ -2298,16 +2321,27 @@ async fn execute_plan(
             }
             Step::StopServer => {
                 let (stopped, complete) = tokio::sync::oneshot::channel();
-                server.commands.send(ServerCommand::Stop(stopped)).await?;
+                control
+                    .commands
+                    .send(SimCommand::StopServer(stopped))
+                    .await?;
                 complete.await?;
                 disturbances.insert((2, "server", "server"));
             }
             Step::RestartServer => {
-                server.commands.send(ServerCommand::Restart).await?;
-                server.startup_notifications.recv().await.ok_or_else(|| {
+                control.commands.send(SimCommand::RestartServer).await?;
+                control.startup_notifications.recv().await.ok_or_else(|| {
                     anyhow::anyhow!("restarted server did not supply startup acknowledgment")
                 })?;
                 disturbances.remove(&(2, "server", "server"));
+            }
+            Step::UdpDelay(action) => {
+                let (reply, complete) = tokio::sync::oneshot::channel();
+                control
+                    .commands
+                    .send(SimCommand::UdpDelay(*action, reply))
+                    .await?;
+                complete.await??;
             }
             Step::WaitForTopicPublisher {
                 participant,
@@ -6279,6 +6313,31 @@ impl Default for LinkProfile {
     }
 }
 
+async fn check_passive_tcp_expiry(
+    listener: SocketAddr,
+    deadline: Duration,
+    slack: Duration,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        deadline > slack,
+        "first-STUN deadline is below timing resolution"
+    );
+    let mut stream = turmoil::net::TcpStream::connect(listener).await?;
+    let connected = tokio::time::Instant::now();
+    let mut byte = [0];
+    let early = tokio::time::timeout_at(connected + deadline - slack, stream.read(&mut byte)).await;
+    anyhow::ensure!(
+        early.is_err(),
+        "idle ICE-TCP closed or delivered data before its deadline: {early:?}"
+    );
+    let closed = tokio::time::timeout_at(connected + deadline + slack, stream.read(&mut byte))
+        .await
+        .context("idle ICE-TCP still open after its first-STUN deadline")??;
+    anyhow::ensure!(closed == 0, "incomplete connection did not end with EOF");
+    tracing::info!(?deadline, elapsed = ?connected.elapsed(), %listener, "idle ICE-TCP expired before SDK join");
+    Ok(())
+}
+
 pub struct LocalNodeSim {
     rooms: Vec<Room>,
     tick_duration: Duration,
@@ -6286,6 +6345,7 @@ pub struct LocalNodeSim {
     subnet: Option<u8>,
     tcp_only: bool,
     udp_only: bool,
+    passive_tcp_deadline: Option<Duration>,
     num_shards: usize,
     link: LinkProfile,
     ip_version: turmoil::IpVersion,
@@ -6310,6 +6370,7 @@ impl LocalNodeSim {
             // The shaper models datagrams. Keep its default path truthful and
             // exercise reliable-stream framing only in explicit TCP scenarios.
             udp_only: true,
+            passive_tcp_deadline: None,
             num_shards: DEFAULT_SIM_SHARDS,
             link: LinkProfile::default(),
             ip_version: turmoil::IpVersion::V4,
@@ -6381,6 +6442,13 @@ impl LocalNodeSim {
         self.udp_only = true;
         self.tcp_only = false;
         self
+    }
+
+    /// Expire one ordinary idle connection before running the plan. Its fresh SDK
+    /// participants must start disconnected and select their own advertised TCP routes.
+    pub fn with_passive_tcp_expiry(mut self, deadline: Duration) -> Self {
+        self.passive_tcp_deadline = Some(deadline);
+        self.with_tcp_only()
     }
 
     /// Run the complete node and client scenario over Turmoil's IPv6 network.
@@ -6504,6 +6572,8 @@ impl LocalNodeSim {
         let seed = self.rng_seed;
         let tcp_only = self.tcp_only;
         let udp_only = self.udp_only;
+        let passive_tcp_deadline = self.passive_tcp_deadline;
+        let rtc_addr = SocketAddr::new(server_ip, RTC_PORT);
         let num_shards = self.num_shards;
         let mut name_to_ip = PlanIps::new();
         name_to_ip.insert("server", server_ip);
@@ -6536,7 +6606,7 @@ impl LocalNodeSim {
         };
 
         let (startup_tx, mut startup_rx) = mpsc::channel(1);
-        let (server_tx, mut server_rx) = mpsc::channel(1);
+        let (command_tx, mut command_rx) = mpsc::channel(1);
         sim.host(server_ip, move || {
             let startup_tx = startup_tx.clone();
             async move {
@@ -6547,6 +6617,15 @@ impl LocalNodeSim {
                     builder = builder.tcp_only();
                 } else if udp_only {
                     builder = builder.udp_only();
+                }
+                if let Some(first_stun_timeout) = passive_tcp_deadline {
+                    builder = builder.ice_tcp(IceTcpConfig::Passive {
+                        bind: unspecified_addr(server_ip, RTC_PORT),
+                        limits: IceTcpLimits {
+                            first_stun_timeout,
+                            ..IceTcpLimits::default()
+                        },
+                    });
                 }
                 builder
                     .run(tokio_util::sync::CancellationToken::new())
@@ -6644,12 +6723,14 @@ impl LocalNodeSim {
                     },
                 );
 
+                assert!(passive_tcp_deadline.is_none() || participant.starts_disconnected);
                 let task = ParticipantTask {
                     ip,
                     server_ip,
                     config: participant.clone(),
                     room_name: room.name,
                     tcp_only,
+                    expected_passive_tcp: passive_tcp_deadline.map(|_| rtc_addr),
                     initial_topics: initial_topics
                         .get(participant.name)
                         .cloned()
@@ -6666,14 +6747,22 @@ impl LocalNodeSim {
 
         let reports: Arc<Mutex<HashMap<&'static str, LinkReport>>> = Default::default();
         let reports_inner = reports.clone();
+        let udp_ips = name_to_ip.clone();
+        let (min_latency, max_latency) = (self.link.min_latency, self.link.max_latency);
         sim.client(coordinator_ip, async move {
             let mut handles = handles;
             startup_rx
                 .recv()
                 .await
                 .expect("server startup acknowledgment");
-            let mut server = ServerControl {
-                commands: server_tx,
+            if let Some(deadline) = passive_tcp_deadline {
+                // The client sees closure after the listener's accept/close and
+                // virtual link scheduling, not at the server's timeout instant.
+                let slack = self.link.max_latency * 4 + self.tick_duration * 8;
+                check_passive_tcp_expiry(rtc_addr, deadline, slack).await?;
+            }
+            let mut control = SimControl {
+                commands: command_tx,
                 startup_notifications: startup_rx,
             };
             let mut media_claims = media_receipt.as_ref().map(|_| Vec::new());
@@ -6682,7 +6771,7 @@ impl LocalNodeSim {
                 &mut handles,
                 &name_to_ip,
                 &reports_inner,
-                &mut server,
+                &mut control,
                 self.link,
                 media_claims.as_mut(),
             )
@@ -6698,21 +6787,43 @@ impl LocalNodeSim {
 
         let wall_budget = sim_duration * 3 + Duration::from_secs(120);
         let started = Instant::now();
+        let mut udp_flight = udp_delay::Flight::default();
         loop {
             assert!(
                 started.elapsed() <= wall_budget,
                 "simulation exceeded wall-clock budget"
             );
-            while let Ok(command) = server_rx.try_recv() {
+            while let Ok(command) = command_rx.try_recv() {
                 match command {
-                    ServerCommand::Stop(stopped) => {
+                    SimCommand::StopServer(stopped) => {
                         sim.crash(server_ip);
                         let _ = stopped.send(());
                     }
-                    ServerCommand::Restart => sim.bounce(server_ip),
+                    SimCommand::RestartServer => sim.bounce(server_ip),
+                    SimCommand::UdpDelay(action, reply) => {
+                        let result = match action {
+                            UdpDelay::Arm {
+                                participant,
+                                latency,
+                            } => resolve(&udp_ips, participant, "arm UDP delay")
+                                .and_then(|source| udp_flight.arm(&sim, source, rtc_addr, latency)),
+                            UdpDelay::Seal => {
+                                udp_flight.seal(&sim, rtc_addr, min_latency, max_latency)
+                            }
+                            UdpDelay::WatchIngress => udp_flight.watch(&sim),
+                            UdpDelay::CheckIngress => udp_flight.confirm(&sim),
+                        };
+                        let _ = reply.send(result);
+                    }
                 }
             }
-            if super::native::step(&mut sim).expect("simulation failed") {
+            let stepped = match udp_flight.dispatch() {
+                Some(dispatch) => {
+                    tracing::dispatcher::with_default(dispatch, || super::native::step(&mut sim))
+                }
+                None => super::native::step(&mut sim),
+            };
+            if stepped.expect("simulation failed") {
                 break;
             }
         }

@@ -731,9 +731,14 @@ mod tests {
         let mut index = ParticipantIndex::default();
 
         index.install_transport(old_address, old_handle);
+        assert_eq!(index.resolve_transport(old_address), Some(old_handle));
+        assert_eq!(index.resolve_transport(replacement_address), None);
+
         index.install_transport(replacement_address, replacement_handle);
+        assert_eq!(index.resolve_transport(old_address), None);
         index.retire_transport(old_address);
 
+        assert_eq!(index.resolve_transport(old_address), None);
         assert_eq!(
             index.resolve_transport(replacement_address),
             Some(replacement_handle)

@@ -149,6 +149,7 @@ impl RoomRegistry {
         room.add_participant(&participant_id, shard_id, partition_index);
     }
 
+    /// Installed incarnations, including roomless ones. Endpoint presence is not a charge unit.
     pub(super) fn connection_count(&self) -> usize {
         self.connections.len()
     }

@@ -4,9 +4,33 @@ use std::collections::{BTreeSet, HashMap};
 use crate::entity::{ConnectionId, ParticipantId};
 use crate::id::ShardId;
 
+mod holds;
+
+use holds::{Hold, replace_hold};
+
 struct RoomPartition {
     shard_id: ShardId,
-    occupants: usize,
+    live: usize,
+    reserved_only: usize,
+}
+
+impl RoomPartition {
+    fn is_empty(&self) -> bool {
+        self.live == 0 && self.reserved_only == 0
+    }
+
+    fn has_space(&self, capacity: usize) -> bool {
+        holds::has_space(self.live, self.reserved_only, capacity)
+    }
+
+    fn replace_hold(&mut self, prior: Hold, next: Hold) {
+        let Some((live, reserved_only)) = replace_hold(self.live, self.reserved_only, prior, next)
+        else {
+            pulsebeam_runtime::fatal!("partition counters disagree with participant holds");
+        };
+        self.live = live;
+        self.reserved_only = reserved_only;
+    }
 }
 
 struct PendingPlacement {
@@ -44,7 +68,7 @@ impl RoomShard {
         }
         self.partitions
             .iter()
-            .position(|partition| partition.occupants < capacity)
+            .position(|partition| partition.has_space(capacity))
             .unwrap_or(self.partitions.len())
     }
 
@@ -65,11 +89,13 @@ impl RoomShard {
         if let Some(pending) = reserved {
             assert_eq!(pending.partition_index, partition_index);
         }
-        let held = reserved.is_some();
-        let partition = self.partition_mut(shard_id, partition_index);
-        if !held {
-            partition.occupants = partition.occupants.saturating_add(1);
-        }
+        let prior = if reserved.is_some() {
+            Hold::Reserved
+        } else {
+            Hold::None
+        };
+        self.partition_mut(shard_id, partition_index)
+            .replace_hold(prior, Hold::Live);
         self.participants.insert(*participant_id, partition_index);
     }
 
@@ -84,10 +110,12 @@ impl RoomShard {
                 .get_mut(index)
                 .expect("a participant must reference a known partition");
             debug_assert_eq!(partition.shard_id, shard_id);
-            debug_assert!(partition.occupants > 0);
-            if !self.reservations.contains_key(participant_id) {
-                partition.occupants = partition.occupants.saturating_sub(1);
-            }
+            let next = if self.reservations.contains_key(participant_id) {
+                Hold::Reserved
+            } else {
+                Hold::None
+            };
+            partition.replace_hold(Hold::Live, next);
         }
     }
 
@@ -99,14 +127,15 @@ impl RoomShard {
         if index == self.partitions.len() {
             self.partitions.push(RoomPartition {
                 shard_id,
-                occupants: 0,
+                live: 0,
+                reserved_only: 0,
             });
         }
         let partition = self
             .partitions
             .get_mut(index)
             .expect("partition indices must be allocated in order");
-        if partition.occupants == 0 {
+        if partition.is_empty() {
             partition.shard_id = shard_id;
         }
         assert_eq!(
@@ -119,7 +148,7 @@ impl RoomShard {
     pub fn partition_owner(&self, index: usize) -> Option<ShardId> {
         self.partitions
             .get(index)
-            .filter(|partition| partition.occupants > 0)
+            .filter(|partition| !partition.is_empty())
             .map(|partition| partition.shard_id)
     }
 
@@ -140,7 +169,7 @@ impl RoomShard {
             || self.reservations.contains_key(&participant);
         let partition = self.partition_mut(shard, index);
         if !held {
-            partition.occupants = partition.occupants.saturating_add(1);
+            partition.replace_hold(Hold::None, Hold::Reserved);
         }
         self.reservations
             .entry(participant)
@@ -175,10 +204,11 @@ impl RoomShard {
         }
         let index = pending.partition_index;
         self.reservations.remove(&participant);
-        if !self.participants.contains_key(&participant)
-            && let Some(partition) = self.partitions.get_mut(index)
-        {
-            partition.occupants = partition.occupants.saturating_sub(1);
+        if !self.participants.contains_key(&participant) {
+            let Some(partition) = self.partitions.get_mut(index) else {
+                pulsebeam_runtime::fatal!("reservation must reference its held partition");
+            };
+            partition.replace_hold(Hold::Reserved, Hold::None);
         }
     }
 
@@ -199,6 +229,11 @@ impl RoomShard {
 mod tests {
     use super::*;
 
+    fn holds(room: &RoomShard, index: usize) -> (usize, usize) {
+        let partition = &room.partitions[index];
+        (partition.live, partition.reserved_only)
+    }
+
     #[test]
     fn pending_claims_hold_capacity_through_out_of_order_commit_and_departure() {
         let mut room = RoomShard::new();
@@ -210,14 +245,19 @@ mod tests {
         assert_eq!(room.next_partition_index(&second, 1), 1);
         room.reserve(second, b, ShardId::new(1), 1);
         assert_eq!(room.participant_count(), 0);
+        assert_eq!((holds(&room, 0), holds(&room, 1)), ((0, 1), (0, 1)));
         room.add_participant(&second, ShardId::new(1), 1);
+        assert_eq!((holds(&room, 0), holds(&room, 1)), ((0, 1), (1, 0)));
         room.release(second, b);
+        assert_eq!((holds(&room, 0), holds(&room, 1)), ((0, 1), (1, 0)));
         assert!(room.reserved(first, a, ShardId::new(0), 0));
         assert!(!room.reserved(first, a, ShardId::new(1), 0));
         room.remove_participant(&second, ShardId::new(1));
         assert!(!room.is_empty());
         assert_eq!(room.partition_owner(0), Some(ShardId::new(0)));
+        assert_eq!((holds(&room, 0), holds(&room, 1)), ((0, 1), (0, 0)));
         room.release(first, a);
+        assert_eq!(holds(&room, 0), (0, 0));
         assert!(room.is_empty());
         assert_eq!(
             room.next_partition_index(&crate::entity::fixture_participant_id(), 1),
@@ -239,18 +279,24 @@ mod tests {
         let shard = ShardId::new(0);
         room.add_participant(&participant, shard, 0);
         room.reserve(participant, a, shard, 0);
+        room.reserve(participant, a, shard, 0);
         room.reserve(participant, b, shard, 0);
+        assert_eq!(holds(&room, 0), (1, 0));
         assert_eq!(
             room.next_partition_index(&crate::entity::fixture_participant_id(), 1),
             1
         );
         room.remove_participant(&participant, shard);
+        assert_eq!(holds(&room, 0), (0, 1));
         room.release(participant, a);
+        assert_eq!(holds(&room, 0), (0, 1));
+        assert!(!room.reserved(participant, a, shard, 0));
         assert_eq!(room.participant_count(), 0);
         assert!(room.reserved(participant, b, shard, 0));
         room.add_participant(&participant, shard, 0);
         room.release(participant, b);
         room.release(participant, a);
+        assert_eq!(holds(&room, 0), (1, 0));
         assert_eq!(
             room.next_partition_index(&crate::entity::fixture_participant_id(), 1),
             1

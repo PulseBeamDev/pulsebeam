@@ -1,6 +1,7 @@
 pub mod client;
 pub mod decoder;
 pub mod harness;
+mod install_witness;
 pub mod media;
 pub mod native;
 pub mod native_audio;
@@ -9,9 +10,12 @@ pub mod native_video;
 pub mod oracle;
 pub mod provenance;
 
+pub(super) use install_witness::publish_install_witness;
+
 pub use harness::{
     Capacity, Content, Experience, LinkProfile, LinkReport, LocalNodeSim, MAX_TIME_TO_FIRST_FRAME,
-    Participant, Playback, PlaybackExpectation, Property, Reorder, Room, Step, VideoQuality,
+    Participant, Playback, PlaybackExpectation, Property, Reorder, Room, Step, UdpDelay,
+    VideoQuality,
 };
 
 use pulsebeam_core::auth::{
@@ -105,6 +109,8 @@ pub fn unspecified_addr(ip: IpAddr, port: u16) -> SocketAddr {
     }
 }
 
+const RTC_PORT: u16 = 3478;
+
 /// Configure an SFU node for the simulation.
 ///
 /// `shards` above one also sets `room_partition_size(1)` and `round_robin_rooms()`.
@@ -118,9 +124,8 @@ pub fn sfu_node_builder(
     rng: pulsebeam_runtime::rand::Rng,
     shards: usize,
 ) -> pulsebeam::node::NodeBuilder {
-    let rtc_port = 3478;
-    let external_addr = SocketAddr::new(ip, rtc_port);
-    let local_addr = unspecified_addr(ip, rtc_port);
+    let external_addr = SocketAddr::new(ip, RTC_PORT);
+    let local_addr = unspecified_addr(ip, RTC_PORT);
     let http_api_addr = unspecified_addr(ip, 7070);
 
     let mut builder = pulsebeam::node::NodeBuilder::new()

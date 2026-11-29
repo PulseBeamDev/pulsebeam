@@ -419,32 +419,175 @@ fn publish_catalog_audio_at(
     track
 }
 
+fn next_catalog_frame(
+    actor: &mut ControllerActor,
+    endpoint: &mut handoff::EndpointHandoff,
+    reader: &mut PageReader,
+) -> SignalingOutput {
+    for _ in 0..128 {
+        actor.service_native_connections();
+        service_catalog(actor);
+        if let Some(output) = endpoint.output() {
+            let batch = codec::decode_server(&output.bytes).unwrap();
+            if !batch.catalog_records.is_empty() {
+                // One empty cut or one publisher fits in one production frame.
+                assert_eq!(batch.catalog_records.len(), 1);
+                return output;
+            }
+            assert!(reader.consume(endpoint, output).is_none());
+        }
+    }
+    panic!("catalog cut was not emitted")
+}
+
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn empty_catalog_recovers_a_lost_first_publisher_wake() {
+    use std::{fs, path::PathBuf};
+
+    let replay = std::env::var_os("PULSEBEAM_CATALOG_REPLAY_DIR").map(PathBuf::from);
+    let schedule = replay.as_ref().map_or_else(
+        || "init\ninitial_page_1\npublish_first\nlose_wake\ninitial_page_2\nperiodic_requery\nquery_page_1\nquery_page_2\n".into(),
+        |dir| fs::read_to_string(dir.join("schedule.txt")).unwrap(),
+    );
     let (mut actor, _receivers) = actor_with_receivers(1);
     let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
     let room = RoomId::new("catalog-source").unwrap();
     let room_key = ProjectRoomKey { project, room };
     let (_, _, _, mut endpoint) = register_viewer(&mut actor, project);
-    request(&endpoint, 1, Vec::new());
-    let empty = receive_page(&mut actor, &mut endpoint, 1, 1);
-    assert!(empty.entries.is_empty() && !empty.partial && !empty.has_more);
-    service_catalog(&mut actor);
-    assert!(!actor.catalog.has_work());
+    let mut reader = PageReader::new(1, 1, None);
+    let mut frame = None;
+    let mut track = None;
+    let mut initial = None;
+    let mut current = None;
+    for action in schedule.lines() {
+        match action {
+            "init" => {
+                if let Some(dir) = &replay {
+                    assert!(endpoint.input(fs::read(dir.join("open.frame")).unwrap()));
+                } else {
+                    request(&endpoint, 1, Vec::new());
+                }
+            }
+            "initial_page_1" | "query_page_1" => {
+                assert!(frame.is_none());
+                frame = Some(next_catalog_frame(&mut actor, &mut endpoint, &mut reader));
+            }
+            "publish_first" => {
+                assert!(frame.is_some() && initial.is_none() && track.is_none());
+                track = Some(publish_catalog_audio(&mut actor, room_key));
+            }
+            "lose_wake" | "coalesce_wake" => {
+                assert!(track.is_some());
+                // Consume the changed stamp without scheduling work. For coalescence
+                // the already staged original cut still owns the pending output.
+                actor.catalog.skip_change_wake(
+                    actor.core.registry.catalog_version(),
+                    actor.lifecycle.catalog_version(),
+                );
+            }
+            "initial_page_2" | "query_page_2" => {
+                let output = frame.take().expect("staged cut");
+                let bytes = output.bytes.clone();
+                let page = reader.consume(&mut endpoint, output).expect("complete cut");
+                assert!(!page.partial && !page.has_more && page.next_cursor.is_empty());
+                if action == "initial_page_2" {
+                    assert!(track.is_some() && page.entries.is_empty());
+                    initial = Some(page.revision);
+                } else {
+                    assert!(page.revision > initial.unwrap());
+                    let [entry] = page.entries.as_slice() else {
+                        panic!("expected exactly one publisher")
+                    };
+                    let [visible] = entry.tracks.as_slice() else {
+                        panic!("expected exactly one publication")
+                    };
+                    let track = track.as_ref().unwrap();
+                    assert_eq!(
+                        entry.participant.as_ref().unwrap().participant_id,
+                        "publisher"
+                    );
+                    assert_eq!(visible.publication_id, track.id().as_str());
+                    current = Some(page.revision);
+                }
+                if let Some(dir) = &replay {
+                    fs::write(dir.join(format!("{action}.frame")), bytes).unwrap();
+                }
+            }
+            "periodic_requery" => {
+                assert!(initial.is_some() && frame.is_none());
+                // No other controller input after the add: withholding the timer
+                // must leave the original cut visible.
+                pulsebeam_runtime::time::sleep(Duration::from_millis(4999)).await;
+                service_catalog(&mut actor);
+                assert!(!actor.catalog.has_work());
+                assert!(reader.drain(&mut actor, &mut endpoint).is_none());
+                pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+                service_catalog(&mut actor);
+            }
+            _ => panic!("unmapped catalog action {action}"),
+        }
+    }
+    let (initial, current) = (initial.unwrap(), current.unwrap());
+    if let Some(dir) = replay {
+        fs::write(
+            dir.join("server-cut.txt"),
+            format!("{initial}\n{current}\n{}\n", track.unwrap().id().as_str()),
+        )
+        .unwrap();
+    }
+}
 
-    let track = publish_catalog_audio(&mut actor, room_key);
-    actor.catalog.skip_change_wake(
-        actor.core.registry.catalog_version(),
-        actor.lifecycle.catalog_version(),
-    );
-    service_catalog(&mut actor);
-    assert!(!actor.catalog.has_work());
-    pulsebeam_runtime::time::sleep(Duration::from_secs(5)).await;
-    let recovered = receive_page(&mut actor, &mut endpoint, 1, empty.revision + 1);
-    assert!(!recovered.partial);
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn catalog_output_overflow_fences_only_its_watch() {
+    use pulsebeam_proto::catalog::MAX_CATALOG_PAGE_RECORDS;
+    use wire::catalog_server_record::Response;
+
+    let (mut actor, _receivers) = actor_with_receivers(1);
+    let project = *pulsebeam_core::auth::DEVELOPMENT_PROJECT_ID;
+    let (_, connection, _, endpoint) = register_viewer(&mut actor, project);
+    for id in 1..=2 {
+        request(&endpoint, id, Vec::new());
+        actor.service_native_connections();
+    }
+    let catalog = &mut actor
+        .native_connections
+        .get_mut(&connection)
+        .unwrap()
+        .handler
+        .model
+        .catalog;
+    let page = |watch_id, revision, complete| wire::CatalogPageRecord {
+        watch_id,
+        room: "catalog-source".into(),
+        revision,
+        complete,
+        ..Default::default()
+    };
+    catalog.replace(1, 1, vec![page(1, 1, true)]).unwrap();
+    let mut held = wire::ServerStateBatch::default();
+    catalog.append(&mut held);
+    assert_eq!(held.catalog_records.len(), 1);
+    catalog.replace(1, 2, vec![page(1, 2, true)]).unwrap();
+    catalog.replace(2, 1, vec![page(2, 1, true)]).unwrap();
+    let oversized = vec![page(1, 3, false); MAX_CATALOG_PAGE_RECORDS + 1];
+    catalog.replace(1, 3, oversized).unwrap();
+    assert!(!catalog.contains(1) && catalog.contains(2));
+    catalog.restore_unsent(held.catalog_records).unwrap();
+    catalog.replace(1, 4, vec![page(1, 4, true)]).unwrap();
+    let mut output = wire::ServerStateBatch::default();
+    catalog.append(&mut output);
+    let [error, healthy] = output.catalog_records.as_slice() else {
+        panic!("overflow must drop held and queued pages without dropping its sibling")
+    };
     assert!(
-        matches!(recovered.entries.as_slice(), [entry] if entry.tracks.iter().any(|visible| visible.publication_id == track.id().as_str()))
+        matches!(error.response.as_ref(), Some(Response::Error(error))
+        if error.watch_id == 1 && error.failure.as_ref().unwrap().code() == wire::FailureCode::CapacityExceeded)
     );
+    assert_eq!(
+        healthy.response.as_ref(),
+        Some(&Response::Page(page(2, 1, true)))
+    );
+    assert!(!catalog.pending());
 }
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -1278,7 +1421,14 @@ async fn live_catalog_uses_bounded_ordered_presence_pages_and_independent_watche
     assert_eq!(first.next_cursor.len(), 32);
     request(&endpoint, 2, first.next_cursor.clone());
     let second = receive_page(&mut actor, &mut endpoint, 2, 1);
-    assert_eq!(second.entries.len(), 10);
+    assert_eq!(
+        second
+            .entries
+            .iter()
+            .map(|entry| entry.participant.as_ref().unwrap().participant_id.clone())
+            .collect::<Vec<_>>(),
+        ordered[70..]
+    );
     assert!(second.entries.iter().any(|entry| {
         entry
             .tracks

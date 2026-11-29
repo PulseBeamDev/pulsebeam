@@ -10,6 +10,10 @@ import sys
 import tempfile
 
 CASE = "tests::native_runtime::provisioned::provisioned_admission_refinement_witness"
+CARRIERS = {
+    "rtc": "tests::native_state::plain_rtc_install_witness",
+    "quic": "tests::quic_data::quic_install_witness",
+}
 PREFIX = "[admission-refinement] "
 
 
@@ -28,6 +32,41 @@ def one(records, event):
     return matching[0]
 
 
+def install_chain(records, candidate, carrier):
+    candidate_records = [e for e in records if e.get("candidate") == candidate]
+    reserve, submit, install, commit = (one(candidate_records, kind) for kind in
+                                        ("reserved", "submitted", "shard_install", "committed"))
+    sequence = reserve.get("sequence")
+    require(sequence == submit.get("sequence") == commit.get("sequence")
+            and (sequence is None if carrier == "rtc" else type(sequence) is int and sequence > 0),
+            "install changed the selected attempt")
+    require(len({(e["shard"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
+            "install changed the reserved shard or transport incarnation")
+    require(reserve["slot"] == commit["slot"] >= 0 and reserve["project"] == commit["project"],
+            "commit did not consume the selected reservation")
+    require(install["accepted"] is True and install["carrier"] == carrier,
+            f"missing {carrier} shard installation")
+    if carrier == "quic":
+        serial = submit.get("association")
+        require(type(serial) is int and serial > 0 and serial == install.get("association"),
+                "installation changed the selected QUIC association")
+    require(records.index(reserve) < records.index(submit) < records.index(install) < records.index(commit),
+            "installation must follow submission and precede commit")
+    return reserve, commit
+
+
+def carrier_trace(witness, carrier):
+    require(witness["carrier"] == carrier, "mislabeled carrier witness")
+    records = witness["events"]
+    joined = {e["candidate"] for e in records if e["event"] == "reserved"}
+    candidates = [e["candidate"] for e in records if e["event"] == "shard_install"
+                  and e["candidate"] in joined and e["carrier"] == carrier and e["accepted"] is True]
+    require(len(set(candidates)) >= (2 if carrier == "quic" else 1), f"missing joined {carrier} install")
+    for candidate in candidates:
+        install_chain(records, candidate, carrier)
+    return candidates
+
+
 def owner_trace(witness):
     incumbent, candidate = witness["incumbent"], witness["candidate"]
     require(incumbent != candidate, "reused connection identity")
@@ -37,15 +76,12 @@ def owner_trace(witness):
     require(len(shards) >= 2 and len(shards) == len(set(shards)), "missing independent cutoff shards")
     records = witness["events"]
     incumbent_commit = one([e for e in records if e.get("candidate") == incumbent], "committed")
-    candidate_records = [e for e in records if e.get("candidate") == candidate]
-    reserve = one(candidate_records, "reserved")
-    commit = one(candidate_records, "committed")
+    reserve, commit = install_chain(records, candidate, "native-rtc")
     # The owner looks up the predecessor within the authenticated ticket's
     # project, participant, and room. Do not retain those user identifiers.
     require(reserve.get("predecessor") == incumbent, "reservation did not name the installed predecessor")
     require(reserve["project"] == commit["project"] == incumbent_commit["project"], "project changed")
-    require((reserve["shard"], reserve["slot"]) == (commit["shard"], commit["slot"]), "commit did not consume the selected reservation")
-    require(reserve["shard"] in shards and reserve["slot"] >= 0, "unknown or absent reservation")
+    require(reserve["shard"] in shards, "unknown reservation shard")
     start, end = records.index(incumbent_commit), records.index(commit)
     require(start < records.index(reserve) < end, "attempt is outside the installed predecessor's lifetime")
 
@@ -78,6 +114,10 @@ def owner_trace(witness):
             require(len(fresh) == len(peers) and all(fresh.values()), "reservation lacks fresh pinned views")
             # Emitted only after the validated offer is bound to the reserved slot.
             actions.extend([("offer", "NewOwner", "TRUE"), ("reserve",)])
+        elif kind in ("submitted", "shard_install"):
+            # Already checked against the exact reservation and commit. They do not
+            # change the model's logical owner; that happens at commit.
+            continue
         elif kind == "cutoff_requested":
             # The scoped live witness has one selected attempt and one issued batch.
             actions.append(("request-cutoff", f"Shard{shards.index(event['shard'])}", "1"))
@@ -143,18 +183,22 @@ INVARIANTS TypeOK ReservationMatchesSelected CommittedWithReservation ExclusiveP
     print(f"{name}: {'blocked by model' if deadlock else 'replayed to completion'}")
 
 
-def main():
-    binary, tlc, model, replay_module = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
-    out = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
-    fixture = subprocess.run([binary, "--ignored", "--exact", CASE, "--nocapture", "--test-threads=1"],
+def run_fixture(binary, case, log):
+    fixture = subprocess.run([binary, "--ignored", "--exact", case, "--nocapture", "--test-threads=1"],
                              env={**os.environ, "PULSEBEAM_SIM_SEED": "1"}, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
-    (out / "fixture.log").write_text(fixture.stdout)
+    log.write_text(fixture.stdout)
     if fixture.returncode:
         raise RuntimeError(fixture.stdout)
     payloads = [line[len(PREFIX):] for line in fixture.stdout.splitlines() if line.startswith(PREFIX)]
-    require(len(payloads) == 1, f"expected one live takeover witness\n{fixture.stdout}")
-    witness = json.loads(payloads[0])
+    require(len(payloads) == 1, f"expected one live witness from {case}\n{fixture.stdout}")
+    return json.loads(payloads[0])
+
+
+def main():
+    binary, tlc, model, replay_module = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
+    out = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
+    witness = run_fixture(binary, CASE, out / "fixture.log")
     (out / "owner-witness.json").write_text(json.dumps(witness, indent=2) + "\n")
     actions = owner_trace(witness)
     (out / "model-trace.json").write_text(json.dumps(actions, indent=2) + "\n")
@@ -177,9 +221,45 @@ def main():
         raise TraceError("missing cutoff evidence was accepted")
     print("missing-cutoff: rejected by completeness check")
 
+    events = witness["events"]
+    for label, kind, identity, change in [
+        ("missing-install", "shard_install", "candidate", None),
+        ("wrong-transport", "shard_install", "candidate", {"transport": "different-incarnation"}),
+        ("wrong-shard", "shard_install", "candidate", {"shard": -1}),
+        ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
+        ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
+    ]:
+        connection = witness["incumbent" if identity == "predecessor" else "candidate"]
+        index = next(i for i, e in enumerate(events) if e["event"] == kind and e.get(identity) == connection)
+        replacement = [] if change is None else [{**events[index], **change}]
+        try:
+            owner_trace({**witness, "events": events[:index] + replacement + events[index + 1:]})
+        except TraceError:
+            print(f"{label}: rejected by ownership trace check")
+        else:
+            raise TraceError(f"{label}: invalid ownership evidence was accepted")
+
     impossible = [action for action in actions if action[0] != "commit"]
     impossible.insert(impossible.index(("reserve",)) + 1, ("commit",))
     replay(tlc, model, replay_module, witness, impossible, out, "premature-commit", deadlock=True)
+
+    for carrier, case in CARRIERS.items():
+        witness = run_fixture(binary, case, out / f"{carrier}-fixture.log")
+        (out / f"{carrier}-install-witness.json").write_text(json.dumps(witness, indent=2) + "\n")
+        candidates = carrier_trace(witness, carrier)
+        print(f"{carrier}: checked {len(candidates)} live joined install chains")
+        candidate = candidates[0]
+        records = witness["events"]
+        index = next(i for i, e in enumerate(records)
+                     if e["event"] == "shard_install" and e["candidate"] == candidate)
+        field, wrong = ("association", 0) if carrier == "quic" else ("transport", "different-incarnation")
+        changed = {**records[index], field: wrong}
+        try:
+            carrier_trace({**witness, "events": records[:index] + [changed] + records[index + 1:]}, carrier)
+        except TraceError:
+            print(f"{carrier}: wrong {field} rejected")
+        else:
+            raise TraceError(f"{carrier}: wrong {field} was accepted")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
+pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledRoute {
     pub address: NodeRouteAddress,

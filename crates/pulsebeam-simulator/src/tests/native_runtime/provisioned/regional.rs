@@ -5,7 +5,7 @@ use std::{
 };
 
 use pulsebeam::cluster::{RegionTree, SimLinkCost, SimRegionalRole};
-use pulsebeam_agent_native::ffi::{DataPublication, DataSubscription};
+use pulsebeam_agent_native::ffi::{DataPublication, DataSubscription, Watch};
 use pulsebeam_core::auth::ApiPublicKey;
 use pulsebeam_link::{PeerControl, StreamControl};
 use pulsebeam_runtime::sync::mpsc;
@@ -322,17 +322,34 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
         let observe = async {
             let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
             let source = publish_feed(&publisher).await?;
-            let (foreign, runtime) =
-                regional_agent_with_key(client, ips[2], "viewer", &["subscribe"], &foreign_key)?;
+            let (foreign, foreign_runtime) = regional_agent_with_key(
+                client,
+                ips[2],
+                "viewer",
+                &["discover", "subscribe"],
+                &foreign_key,
+            )?;
             let foreign_feed = subscribe_feed(&foreign)?;
-            runtime.connect().await?;
-            tokio::time::timeout(Duration::from_secs(5), wait_connected(&foreign, None))
-                .await
-                .context("foreign viewer did not connect")??;
-            let (local, runtime) = regional_agent(client, ips[1], "viewer", &["subscribe"])?;
+            foreign_runtime.connect().await?;
+            let neighbor =
+                tokio::time::timeout(Duration::from_secs(5), wait_connected(&foreign, None))
+                    .await
+                    .context("foreign viewer did not connect")??;
+            let (local, local_runtime) =
+                regional_agent(client, ips[1], "viewer", &["discover", "subscribe"])?;
             let local_feed = subscribe_feed(&local)?;
-            runtime.connect().await?;
-            warm(&source, &local_feed, b"same-project-wan").await?;
+            let local_watch = local.room(ROOM.into())?.watch(None)?;
+            local_runtime.connect().await?;
+            let initial = wait_connected(&local, None).await?;
+            let original_id = warm(&source, &local_feed, b"same-project-wan").await?;
+            let (_, local_id) = catalog_feed(&local_watch, 0, |id| id.is_some()).await?;
+            anyhow::ensure!(local_id.as_deref() == Some(original_id.as_str()));
+            let foreign_watch = foreign.room(ROOM.into())?.watch(None)?;
+            let (foreign_empty, foreign_id) = catalog_feed(&foreign_watch, 0, |_| true).await?;
+            anyhow::ensure!(
+                foreign_id.is_none(),
+                "foreign watch exposed local publication"
+            );
             anyhow::ensure!(
                 foreign_feed.state().source_track_id.is_none(),
                 "foreign demand bound the other project's publication"
@@ -345,8 +362,6 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
                 "foreign demand created a WAN data branch"
             );
 
-            // Same application names and API verification key, but a different
-            // project. Show the foreign viewer can receive its own source.
             let (foreign_publisher, _) = regional_agent_with_key(
                 client,
                 ips[2],
@@ -354,11 +369,34 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
                 &["join", "publish"],
                 &foreign_key,
             )?;
-            let foreign_source = publish_feed(&foreign_publisher).await?;
-            warm(&foreign_source, &foreign_feed, b"foreign-project-local").await?;
-            anyhow::ensure!(
-                local_feed.state().source_track_id != foreign_feed.state().source_track_id
-            );
+            let before = local_watch.state().observation_revision;
+            local_runtime.reconnect().await?;
+            let (reopened, (foreign_source, foreign_id)) = tokio::try_join!(
+                async {
+                    wait_connected(&local, initial.generation).await?;
+                    let (revision, id) =
+                        catalog_feed(&local_watch, before, |id| id.is_some()).await?;
+                    anyhow::ensure!(
+                        id.as_deref() == Some(original_id.as_str()),
+                        "reconnected watch did not recover its scoped publication"
+                    );
+                    anyhow::Ok(revision)
+                },
+                async {
+                    let foreign_source = publish_feed(&foreign_publisher).await?;
+                    let delivered =
+                        warm(&foreign_source, &foreign_feed, b"foreign-project-local").await?;
+                    let (_, id) =
+                        catalog_feed(&foreign_watch, foreign_empty, |id| id.is_some()).await?;
+                    anyhow::ensure!(
+                        id.as_deref() == Some(delivered.as_str()) && delivered != original_id,
+                        "foreign watch did not discover its own disjoint publication"
+                    );
+                    anyhow::Ok((foreign_source, delivered))
+                },
+            )?;
+            let recovered = warm(&source, &local_feed, b"reconnected-same-project").await?;
+            anyhow::ensure!(recovered == original_id);
             probe(
                 &source,
                 &[&local_feed],
@@ -366,12 +404,74 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
                 counts,
                 [1, 0],
             )
-            .await
+            .await?;
+
+            source.close().await?;
+            let (withdrawn, _) = catalog_feed(&local_watch, reopened, |id| id.is_none()).await?;
+            let replacement = publish_feed(&publisher).await?;
+            let fresh = warm(&replacement, &local_feed, b"after-reconnect").await?;
+            let (_, id) = catalog_feed(&local_watch, withdrawn, |id| id.is_some()).await?;
+            anyhow::ensure!(
+                id.as_deref() == Some(fresh.as_str())
+                    && fresh != original_id
+                    && fresh != foreign_id,
+                "reconnected watch did not discover the fresh, scoped publication"
+            );
+            let neighbor_id =
+                warm(&foreign_source, &foreign_feed, b"neighbor-after-reconnect").await?;
+            let (_, id) = catalog_feed(&foreign_watch, foreign_empty, |id| id.is_some()).await?;
+            anyhow::ensure!(
+                neighbor_id == foreign_id && id.as_deref() == Some(foreign_id.as_str())
+            );
+            anyhow::ensure!(foreign.snapshot().generation == neighbor.generation);
+            Ok(())
         };
         observe.await.map_err(Into::into)
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(10))
         .map_err(|error| anyhow::anyhow!("regional project isolation: {error:#}"))
+}
+
+async fn catalog_feed(
+    watch: &Watch,
+    after: u64,
+    ready: impl Fn(Option<&str>) -> bool,
+) -> anyhow::Result<(u64, Option<String>)> {
+    let updates = watch.updates()?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(state) = updates.next().await? {
+            anyhow::ensure!(
+                !state.status.is_terminal(),
+                "regional watch failed: {:?}",
+                state.error
+            );
+            if state.status != core_ffi::WatchStatus::Live || state.observation_revision <= after {
+                continue;
+            }
+            anyhow::ensure!(state.room == ROOM && state.has_more == Some(false));
+            let participants = state.participants.context("live catalog had no page")?;
+            let mut publication = None;
+            for participant in participants {
+                anyhow::ensure!(
+                    participant.id() == "alice",
+                    "unexpected catalog participant"
+                );
+                for track in participant.tracks() {
+                    anyhow::ensure!(
+                        publication.is_none() && track.track_id == "feed" && !track.id.is_empty(),
+                        "unexpected catalog publication: {track:?}"
+                    );
+                    publication = Some(track.id);
+                }
+            }
+            if ready(publication.as_deref()) {
+                return Ok((state.observation_revision, publication));
+            }
+        }
+        anyhow::bail!("regional watch closed")
+    })
+    .await
+    .with_context(|| format!("regional watch did not reach the expected live cut after {after}"))?
 }
 
 #[test]
@@ -1267,18 +1367,19 @@ async fn prove_weighted(
     probe(&source, &[], b"retired", counters, [0; 5]).await
 }
 
-async fn expect(feed: &DataSubscription, payload: &[u8]) -> anyhow::Result<()> {
+async fn expect(feed: &DataSubscription, payload: &[u8]) -> anyhow::Result<String> {
     use pulsebeam_agent_core::DataEvent;
     while let Some(event) = feed.next().await? {
         if let DataEvent::Message {
             participant_id,
+            publication_id,
             data,
             ..
         } = event
             && data == payload
         {
             anyhow::ensure!(participant_id == "alice");
-            return Ok(());
+            return Ok(publication_id);
         }
     }
     anyhow::bail!("regional subscription closed")
@@ -1288,8 +1389,8 @@ async fn warm(
     source: &DataPublication,
     feed: &DataSubscription,
     payload: &[u8],
-) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(9), async {
+) -> anyhow::Result<String> {
+    let publication = tokio::time::timeout(Duration::from_secs(9), async {
         let mut ticks = tokio::time::interval(Duration::from_millis(75));
         let delivered = expect(feed, payload);
         tokio::pin!(delivered);
@@ -1309,7 +1410,7 @@ async fn warm(
         )
     })??;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    Ok(())
+    Ok(publication)
 }
 
 async fn probe<const N: usize>(

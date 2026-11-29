@@ -47,6 +47,50 @@ fn shared_grants_round_trip_the_rfc_shape_and_match_concrete_addresses() {
 }
 
 #[test]
+fn selector_admission_and_resolved_subscribe_are_separate() {
+    let grants: GrantSet = serde_json::from_value(json!([
+        {
+            "rooms": ["stage"],
+            "participant": "alice",
+            "kind": "video",
+            "label": "camera",
+            "allow": ["subscribe"]
+        },
+        {"rooms": ["lobby"], "allow": ["discover"]}
+    ]))
+    .unwrap();
+
+    assert!(grants.may_match_subscription(None, None, Some(TrackKind::Video), None));
+    assert!(grants.may_match_subscription(
+        Some("stage"),
+        Some("alice"),
+        Some(TrackKind::Video),
+        Some("camera")
+    ));
+    assert!(!grants.may_match_subscription(Some("lobby"), None, None, None));
+
+    for (room, participant, kind, track, expected) in [
+        ("stage", "alice", TrackKind::Video, "camera", true),
+        ("lobby", "alice", TrackKind::Video, "camera", false),
+        ("stage", "bob", TrackKind::Video, "camera", false),
+        ("stage", "alice", TrackKind::Audio, "camera", false),
+        ("stage", "alice", TrackKind::Video, "slides", false),
+    ] {
+        assert_eq!(
+            grants.allows(
+                Action::Subscribe,
+                room,
+                Some(participant),
+                Some(kind),
+                Some(track)
+            ),
+            expected,
+            "{room}/{participant}/{kind:?}/{track}"
+        );
+    }
+}
+
+#[test]
 fn shared_grants_reject_malformed_schema_duplicates_and_received_budget_overflow() {
     for wire in [
         r#"null"#,

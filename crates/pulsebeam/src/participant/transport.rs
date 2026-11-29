@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{
+    collections::{VecDeque, hash_map::Entry},
+    net::SocketAddr,
+    time::Duration,
+};
 
 use ahash::{HashMap, HashMapExt};
 #[cfg(test)]
@@ -9,6 +13,7 @@ use pulsebeam_rtc::{
 };
 use pulsebeam_runtime::net::RecvPacketBatch;
 use pulsebeam_runtime::time::Instant;
+use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
@@ -334,26 +339,38 @@ impl RtcDriver {
         if !flow.is_open() {
             return false;
         }
-        self.tcp_flows.insert(flow.route.remote, flow);
+        let next = flow.route;
+        let entry = self.tcp_flows.entry(next.remote);
+        let current = match &entry {
+            Entry::Vacant(_) => None,
+            Entry::Occupied(entry) => Some(&entry.get().route),
+        };
+        let change = current.map_or(Change::Bind(next), |&expected| Change::Replace {
+            expected,
+            next,
+        });
+        if !matches!(change.decide(current), Update::Install(_)) {
+            return false;
+        }
+        entry.insert_entry(flow);
         true
     }
 
     pub(crate) fn retire_tcp_flow(&mut self, route: FlowRoute) {
-        if self
-            .tcp_flows
-            .get(&route.remote)
-            .is_some_and(|flow| flow.route == route)
+        if let Entry::Occupied(entry) = self.tcp_flows.entry(route.remote)
+            && Change::Withdraw(route).decide(Some(&entry.get().route)) == Update::Clear
         {
-            self.tcp_flows.remove(&route.remote);
+            entry.remove();
         }
     }
 
     pub(crate) fn enqueue_tcp(&mut self, packet: TcpPacket) -> bool {
-        if !self
-            .tcp_flows
-            .get(&packet.route.remote)
-            .is_some_and(|flow| flow.route == packet.route)
-        {
+        if !owns(
+            self.tcp_flows
+                .get(&packet.route.remote)
+                .map(|flow| &flow.route),
+            &packet.route,
+        ) {
             return false;
         }
         if self.pending_tcp.len() >= 8 {
@@ -492,12 +509,12 @@ impl RtcDriver {
                 .increment(payload.len() as u64);
             return false;
         };
-        let id = handle.route.id;
+        let route = handle.route;
         if handle.try_send(payload) {
             return true;
         }
-        tracing::debug!(%remote, ?id, "ICE-TCP egress full or closed; retiring flow");
-        self.tcp_flows.remove(&remote);
+        tracing::debug!(%remote, id = ?route.id, "ICE-TCP egress full or closed; retiring flow");
+        self.retire_tcp_flow(route);
         false
     }
 

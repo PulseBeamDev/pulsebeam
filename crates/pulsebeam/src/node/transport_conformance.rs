@@ -1,5 +1,6 @@
 //! Real dual-stack UDP and isolated ICE-TCP SDK/application witnesses.
 use super::*;
+use crate::route::NodeTransportAddress;
 use anyhow::{anyhow, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, DataEvent, DataUpdate, Generation, TopicMode,
@@ -54,6 +55,13 @@ impl DataWitness {
         matches!(self, Self::LiveUdp { cross_shard: false } | Self::LiveTcp)
     }
 
+    fn checks_fresh_reconnect(self) -> bool {
+        matches!(
+            self,
+            Self::ReliableUdp { cross_shard: false } | Self::LiveTcp
+        )
+    }
+
     fn crosses_shards(self) -> bool {
         matches!(
             self,
@@ -94,11 +102,11 @@ impl Family {
     }
 }
 
-// Retain candidate addresses and the logical shard, never credentials or SDP.
+// Retain candidate addresses and the allocated route identity, never credentials or SDP.
 #[derive(Clone, Debug)]
 struct AnswerEvidence {
     candidates: Vec<SocketAddr>,
-    shard: Option<ShardId>,
+    route: Option<NodeTransportAddress>,
 }
 
 fn constrain_answer(
@@ -152,12 +160,12 @@ fn constrain_answer(
             "actual server answer lacks required candidate {required}"
         );
     }
-    let shard = answer
+    let route = answer
         .lines()
         .filter_map(|line| line.strip_prefix("a=ice-ufrag:"))
         .find_map(crate::control::ufrag::IceUfrag::decode)
-        .map(|ufrag| ufrag.node_address().shard());
-    Ok((filtered.join("\r\n"), AnswerEvidence { candidates, shard }))
+        .map(|ufrag| ufrag.node_address());
+    Ok((filtered.join("\r\n"), AnswerEvidence { candidates, route }))
 }
 
 struct FamilyHttp {
@@ -455,6 +463,35 @@ fn live_generation(
     Ok(())
 }
 
+async fn close_agents(agents: &[Agent]) -> Result<()> {
+    for pair in agents.chunks(2) {
+        let (a, b) = futures_lite::future::zip(
+            async {
+                if let Some(a) = pair.first() {
+                    a.close().await?;
+                }
+                anyhow::Ok(())
+            },
+            async {
+                if let Some(b) = pair.get(1) {
+                    b.close().await?;
+                }
+                anyhow::Ok(())
+            },
+        )
+        .await;
+        a?;
+        b?;
+        for agent in pair {
+            retired(
+                &agent.snapshot().connection,
+                agent.statistics().borrow().is_some(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn retired(connection: &ConnectionState, has_statistics: bool) -> Result<()> {
     ensure!(
         *connection == ConnectionState::Disconnected && !has_statistics,
@@ -497,14 +534,35 @@ fn config(endpoint: &str, participant: &str) -> Result<Config> {
     Ok(Config::new(session))
 }
 
-async fn witness(
+struct DualStackData {
+    pair_a: SelectedPair,
+    pair_b: SelectedPair,
+    sender_a: String,
+    sender_b: String,
+    data_a: DataLeg,
+    data_b: DataLeg,
+}
+
+impl DualStackData {
+    async fn exchange(&self) -> Result<()> {
+        pulsebeam_runtime::try_join!(
+            self.data_a.sender.send(A_TO_B.to_vec()),
+            self.data_b.sender.send(B_TO_A.to_vec()),
+        )?;
+        pulsebeam_runtime::try_join!(
+            received(&self.data_b.receiver, &self.sender_a, A_TO_B),
+            received(&self.data_a.receiver, &self.sender_b, B_TO_A),
+        )?;
+        Ok(())
+    }
+}
+
+async fn connect_data(
     a: &Agent,
     b: &Agent,
     port: u16,
     candidate: DataWitness,
-    migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
-    native_worker: Option<(&str, noq_proto::rustls::pki_types::CertificateDer<'static>)>,
-) -> Result<()> {
+) -> Result<DualStackData> {
     let protocol = candidate.protocol();
     let mode = candidate.topic_mode();
     let started = Instant::now();
@@ -549,27 +607,49 @@ async fn witness(
         ?mode,
         "EXERCISED both selected families and owned DATA readiness"
     );
+    Ok(DualStackData {
+        pair_a,
+        pair_b,
+        sender_a,
+        sender_b,
+        data_a,
+        data_b,
+    })
+}
+
+async fn witness(
+    a: &Agent,
+    b: &Agent,
+    port: u16,
+    candidate: DataWitness,
+    migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
+    native_worker: Option<(&str, noq_proto::rustls::pki_types::CertificateDer<'static>)>,
+) -> Result<()> {
+    let protocol = candidate.protocol();
+    let mode = candidate.topic_mode();
+    let data = connect_data(a, b, port, candidate).await?;
+    let DualStackData {
+        pair_a,
+        pair_b,
+        sender_a,
+        sender_b,
+        data_a,
+        data_b,
+    } = &data;
     pulsebeam_runtime::time::timeout(DELIVERY, async {
-        pulsebeam_runtime::try_join!(
-            data_a.sender.send(A_TO_B.to_vec()),
-            data_b.sender.send(B_TO_A.to_vec()),
-        )?;
-        pulsebeam_runtime::try_join!(
-            received(&data_b.receiver, &sender_a, A_TO_B),
-            received(&data_a.receiver, &sender_b, B_TO_A)
-        )?;
+        data.exchange().await?;
         tracing::info!("EXERCISED both recipient application payloads");
         if let Some((endpoint, certificate)) = native_worker {
             let rtc_probe = async |payload: &'static [u8]| {
                 data_a.sender.send(payload.to_vec()).await?;
-                received(&data_b.receiver, &sender_a, payload).await
+                received(&data_b.receiver, sender_a, payload).await
             };
             worker::witness(endpoint, port, certificate, rtc_probe).await?;
         }
         let lossy = if matches!(candidate, DataWitness::LiveUdp { .. }) {
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
-            let leg_a = DataLeg::open(a, &sender_b, LOSSY_TOPIC, TopicMode::Lossy)?;
-            let leg_b = DataLeg::open(b, &sender_a, LOSSY_TOPIC, TopicMode::Lossy)?;
+            let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, TopicMode::Lossy)?;
+            let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, TopicMode::Lossy)?;
             tracing::info!("waiting for both Lossy DATA routes before migration");
             pulsebeam_runtime::try_join!(
                 async { leg_a.ready().await.context("IPv4 Lossy DATA route") },
@@ -614,13 +694,13 @@ async fn witness(
                 },
                 async {
                     data_a.sender.send(during_a.to_vec()).await?;
-                    received(&data_b.receiver, &sender_a, during_a).await?;
+                    received(&data_b.receiver, sender_a, during_a).await?;
                     tracing::info!(?protocol, "EXERCISED IPv4-to-IPv6 delivery during handoff");
                     anyhow::Ok(())
                 },
                 async {
                     data_b.sender.send(during_b.to_vec()).await?;
-                    received(&data_a.receiver, &sender_b, during_b).await?;
+                    received(&data_a.receiver, sender_b, during_b).await?;
                     tracing::info!(?protocol, "EXERCISED IPv6-to-IPv4 delivery during handoff");
                     anyhow::Ok(())
                 },
@@ -634,8 +714,8 @@ async fn witness(
         )
         .context("send maximum-fragment DATA on the selected pair")?;
         pulsebeam_runtime::try_join!(
-            received(&data_b.receiver, &sender_a, &max_a),
-            received(&data_a.receiver, &sender_b, &max_b)
+            received(&data_b.receiver, sender_a, &max_a),
+            received(&data_a.receiver, sender_b, &max_b)
         )
         .context("receive maximum-fragment DATA on both families")?;
         if let Some((leg_a, leg_b)) = &lossy {
@@ -645,8 +725,8 @@ async fn witness(
             )
             .context("send maximum-fragment Lossy DATA")?;
             pulsebeam_runtime::try_join!(
-                received(&leg_b.receiver, &sender_a, &max_a),
-                received(&leg_a.receiver, &sender_b, &max_b),
+                received(&leg_b.receiver, sender_a, &max_a),
+                received(&leg_a.receiver, sender_b, &max_b),
             )
             .context("receive maximum-fragment Lossy DATA")?;
             tracing::info!("EXERCISED capped maximum-fragment Lossy DATA on both families");
@@ -663,10 +743,10 @@ async fn witness(
             );
         }
         pulsebeam_runtime::try_join!(
-            ready(a, pair_a.remote, Some(&pair_a), protocol),
-            ready(b, pair_b.remote, Some(&pair_b), protocol)
+            ready(a, pair_a.remote, Some(pair_a), protocol),
+            ready(b, pair_b.remote, Some(pair_b), protocol)
         )?;
-        for (agent, pair) in [(a, &pair_a), (b, &pair_b)] {
+        for (agent, pair) in [(a, pair_a), (b, pair_b)] {
             let snapshot = agent.snapshot();
             live_generation(
                 &snapshot.connection,
@@ -682,6 +762,56 @@ async fn witness(
         protocol = ?protocol, "EXERCISED concurrent real IPv4/IPv6 selected pairs, DTLS/SCTP, bidirectional recipient application probes"
     );
     Ok(())
+}
+
+async fn spawn_peers(
+    endpoint: &str,
+    port: u16,
+    witness: DataWitness,
+    agents: &mut Vec<Agent>,
+    answers: &mut Vec<watch::Receiver<Option<AnswerEvidence>>>,
+) -> Result<()> {
+    for (family, name) in [(Family::V4, "v4"), (Family::V6, "v6")] {
+        let (answer, evidence) = watch::channel(None);
+        let agent = Agent::spawn(
+            config(endpoint, name)?,
+            Host::new(Box::new(FamilyHttp {
+                client: reqwest::Client::new(),
+                family,
+                port,
+                witness,
+                answer,
+            })),
+        )
+        .await?;
+        agents.push(agent);
+        answers.push(evidence);
+    }
+    Ok(())
+}
+
+fn answer_routes(
+    answers: &[watch::Receiver<Option<AnswerEvidence>>],
+    port: u16,
+) -> Result<[NodeTransportAddress; 2]> {
+    let [a, b] = answers else {
+        bail!("expected both actual Native HTTP answers");
+    };
+    let route = |answer: &watch::Receiver<Option<AnswerEvidence>>| {
+        let evidence = answer.borrow();
+        let evidence = evidence
+            .as_ref()
+            .context("actual HTTP advertisement evidence missing")?;
+        ensure!(
+            evidence.candidates.contains(&Family::V4.address(port))
+                && evidence.candidates.contains(&Family::V6.address(port)),
+            "both actual answers must advertise both IP families"
+        );
+        evidence
+            .route
+            .context("answer missing the allocated transport route")
+    };
+    Ok([route(a)?, route(b)?])
 }
 
 async fn run(candidate: DataWitness) -> Result<()> {
@@ -778,22 +908,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let mut answers = Vec::new();
     let result = async {
         let migration = pulsebeam_runtime::time::timeout(CONNECT, async {
-            for (family, name) in [(Family::V4, "v4"), (Family::V6, "v6")] {
-                let (answer, evidence) = watch::channel(None);
-                let agent = Agent::spawn(
-                    config(&endpoint, name)?,
-                    Host::new(Box::new(FamilyHttp {
-                        client: reqwest::Client::new(),
-                        family,
-                        port,
-                        witness: candidate,
-                        answer,
-                    })),
-                )
-                .await?;
-                agents.push(agent);
-                answers.push(evidence);
-            }
+            spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers).await?;
             let migration = match runtime_control {
                 Some(control) => Some(control.await.context("adaptive runtime control missing")?),
                 None => None,
@@ -820,59 +935,65 @@ async fn run(candidate: DataWitness) -> Result<()> {
                 bail!("production node exited before qualification: {result:?}");
             }
         }
-        for answer in &answers {
-            let evidence = answer.borrow();
-            let evidence = evidence
-                .as_ref()
-                .context("actual HTTP advertisement evidence missing")?;
-            ensure!(
-                evidence.candidates.contains(&Family::V4.address(port))
-                    && evidence.candidates.contains(&Family::V6.address(port)),
-                "both actual answers must advertise both IP families"
-            );
-        }
+        let original = answer_routes(&answers, port)?;
         if !candidate.needs_migration() {
-            let [a, b] = answers.as_slice() else {
-                bail!("expected both actual Native HTTP answers");
-            };
-            let shard = |answer: &watch::Receiver<Option<AnswerEvidence>>| {
-                answer.borrow().as_ref().and_then(|evidence| evidence.shard)
-            };
-            let a = shard(a).context("IPv4 answer missing the allocated transport shard")?;
-            let b = shard(b).context("IPv6 answer missing the allocated transport shard")?;
+            let [a, b] = original.map(NodeTransportAddress::shard);
             ensure!(
                 (a != b) == candidate.crosses_shards(),
                 "unexpected DATA placement: {a:?}, {b:?}"
             );
         }
+        if candidate.checks_fresh_reconnect() {
+            pulsebeam_runtime::time::timeout(CLEANUP, close_agents(&agents))
+                .await
+                .context("retire original SDK sessions before reconnect")??;
+            agents.clear();
+            answers.clear();
+            let fresh = async {
+                pulsebeam_runtime::time::timeout(
+                    CONNECT,
+                    spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers),
+                )
+                .await
+                .context("spawn fresh SDK sessions")??;
+                let [a, b] = agents.as_slice() else {
+                    bail!("expected two fresh SDK sessions");
+                };
+                let data = connect_data(a, b, port, candidate).await?;
+                let reconnected = answer_routes(&answers, port)?;
+                ensure!(
+                    reconnected.into_iter().all(|route| !original.contains(&route)),
+                    "fresh reconnect reused an original transport identity"
+                );
+                pulsebeam_runtime::time::timeout(DELIVERY, data.exchange())
+                    .await
+                    .context("fresh dual-stack application delivery")??;
+                for (agent, pair) in [(a, data.pair_a), (b, data.pair_b)] {
+                    let snapshot = agent.snapshot();
+                    live_generation(
+                        &snapshot.connection,
+                        snapshot.generation.map(Generation::get),
+                        pair.generation,
+                    )?;
+                }
+                tracing::info!(?protocol, "EXERCISED fresh IPv4/IPv6 sessions and selected-pair delivery");
+                anyhow::Ok(())
+            };
+            pulsebeam_runtime::select! {
+                result = fresh => result?,
+                result = &mut node => {
+                    node_observed = true;
+                    bail!("production node exited before fresh reconnect: {result:?}");
+                }
+            }
+        }
         anyhow::Ok(())
     }
     .await;
     let cleanup = pulsebeam_runtime::time::timeout(CLEANUP, async {
-        let closed = futures_lite::future::zip(
-            async {
-                if let Some(a) = agents.first() {
-                    a.close().await?;
-                }
-                anyhow::Ok(())
-            },
-            async {
-                if let Some(b) = agents.get(1) {
-                    b.close().await?;
-                }
-                anyhow::Ok(())
-            },
-        )
-        .await;
+        let closed = close_agents(&agents).await;
         shutdown.cancel();
-        closed.0?;
-        closed.1?;
-        for agent in &agents {
-            retired(
-                &agent.snapshot().connection,
-                agent.statistics().borrow().is_some(),
-            )?;
-        }
+        closed?;
         if !node_observed {
             (&mut node).await.context("joining owned node")??;
         }

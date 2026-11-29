@@ -6,6 +6,7 @@ use sha3::{Digest, Sha3_256};
 
 mod admission_credit;
 mod bookkeeping;
+pub(super) mod install;
 pub(crate) mod observations;
 mod physical_index;
 pub(super) mod receipt;
@@ -250,6 +251,10 @@ pub(crate) struct Ticket {
 impl Ticket {
     fn key(&self) -> AttemptId {
         (self.proof, self.sequence)
+    }
+
+    pub(super) fn sequence(&self) -> NonZeroU64 {
+        self.sequence
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -635,7 +640,39 @@ impl Authority {
         self.book.detach_waiter(ticket);
     }
 
+    pub(super) fn can_commit_install(&self, ticket: &Ticket, incarnation: Incarnation) -> bool {
+        self.book.ticket(&incarnation) == Some(ticket)
+            && self.selected(ticket)
+            && self.predecessors_retired(ticket)
+            && self.work(ticket).is_some_and(|work| {
+                work.pending() && install::matches_submitted(work.data.physical(), incarnation)
+            })
+    }
+
+    pub(super) fn commit_install(
+        &mut self,
+        ticket: &Ticket,
+        incarnation: Incarnation,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Result<(), Error> {
+        if !self.can_commit_install(ticket, incarnation) {
+            return Err(Error::InvalidTransition);
+        }
+        self.commit_result(ticket, bytes, now)
+    }
+
+    #[cfg(test)]
     pub(crate) fn commit(
+        &mut self,
+        ticket: &Ticket,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Result<(), Error> {
+        self.commit_result(ticket, bytes, now)
+    }
+
+    fn commit_result(
         &mut self,
         ticket: &Ticket,
         bytes: Vec<u8>,
@@ -769,17 +806,21 @@ impl Authority {
         self.book.ticket(&incarnation).is_some()
     }
 
-    pub(crate) fn submit(&mut self, incarnation: Incarnation) -> Result<(), Error> {
-        let Some(ticket) = self.book.ticket(&incarnation).cloned() else {
-            return Ok(());
-        };
-        self.family(&ticket)?;
+    pub(super) fn submit_bound(
+        &mut self,
+        ticket: &Ticket,
+        incarnation: Incarnation,
+    ) -> Result<(), Error> {
+        if self.book.ticket(&incarnation) != Some(ticket) {
+            return Err(Error::InvalidTransition);
+        }
+        self.family(ticket)?;
         let pins = self
             .ledger()
             .record(&ticket.principal)
             .ok_or(Error::UnknownProof)?
             .pins();
-        let permitted = if self.live_predecessor(&ticket).is_some() {
+        let permitted = if self.live_predecessor(ticket).is_some() {
             2
         } else {
             1
@@ -787,24 +828,34 @@ impl Authority {
         if pins != permitted {
             return Err(Error::QuiescencePending);
         }
-        if !self.work(&ticket).is_some_and(Work::pending)
-            || !self.book.edit_physical(&ticket, Edit::Submit)
+        if !self.work(ticket).is_some_and(Work::pending)
+            || !self.book.edit_physical(ticket, Edit::Submit)
         {
             return Err(Error::InvalidTransition);
         }
         Ok(())
     }
 
-    pub(crate) fn cancel_unsubmitted(&mut self, incarnation: Incarnation, now: Instant) {
-        let Some(ticket) = self.book.ticket(&incarnation).cloned() else {
-            return;
-        };
-        if self
-            .book
-            .edit_physical(&ticket, Edit::CancelUnsubmitted(incarnation))
+    pub(super) fn cancel_bound(&mut self, ticket: &Ticket, incarnation: Incarnation, now: Instant) {
+        if self.book.ticket(&incarnation) == Some(ticket)
+            && self
+                .book
+                .edit_physical(ticket, Edit::CancelUnsubmitted(incarnation))
         {
             self.after_removal(&ticket.principal, now);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn submit(&mut self, incarnation: Incarnation) -> Result<(), Error> {
+        let ticket = self.book.ticket(&incarnation).unwrap().clone();
+        self.submit_bound(&ticket, incarnation)
+    }
+
+    #[cfg(test)]
+    fn cancel_unsubmitted(&mut self, incarnation: Incarnation, now: Instant) {
+        let ticket = self.book.ticket(&incarnation).unwrap().clone();
+        self.cancel_bound(&ticket, incarnation, now);
     }
 
     // Call only after the last command is consumed and final cleanup is published.
@@ -1474,10 +1525,32 @@ mod tests {
             ..rejected
         };
         authority.bind(&next, &authorization, replacement).unwrap();
+        assert_eq!(
+            authority.submit_bound(&old, replacement),
+            Err(Error::InvalidTransition)
+        );
+        assert_eq!(
+            authority.submit_bound(&next, rejected),
+            Err(Error::InvalidTransition)
+        );
+        authority.cancel_bound(&old, replacement, now);
+        authority.cancel_bound(&next, rejected, now);
+        assert!(authority.has_incarnation(replacement));
+        assert!(!authority.can_commit_install(&next, replacement));
         authority.queue_retirement(old_incarnation);
         authority.start_retirement(&old);
         assert!(authority.finish_retirement(&old, old_incarnation, true, now));
-        authority.submit(replacement).unwrap();
+        authority.submit_bound(&next, replacement).unwrap();
+        assert_eq!(
+            authority.submit_bound(&next, replacement),
+            Err(Error::InvalidTransition)
+        );
+        assert!(authority.can_commit_install(&next, replacement));
+        assert_eq!(
+            authority.commit_install(&next, rejected, Vec::new(), now),
+            Err(Error::InvalidTransition)
+        );
+        assert!(authority.can_commit_install(&next, replacement));
         authority.cancel_unsubmitted(replacement, now);
         authority.queue_retirement(replacement);
         authority.start_retirement(&next);

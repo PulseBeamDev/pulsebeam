@@ -1,5 +1,6 @@
 use super::common::{
-    LinkProfile, LocalNodeSim, Participant, Playback, PlaybackExpectation, Room, Step, VideoQuality,
+    LinkProfile, LocalNodeSim, Participant, Playback, PlaybackExpectation, Room, Step, UdpDelay,
+    VideoQuality,
 };
 use pulsebeam_agent_native::agent_core::TopicMode;
 use std::time::Duration;
@@ -136,21 +137,30 @@ fn owned_publication_relabel_uses_a_fresh_wire_session() {
 #[test]
 fn tcp_simulation_test() {
     LocalNodeSim::new()
-        .with_tcp_only()
+        .with_passive_tcp_expiry(Duration::from_millis(750))
         .with_room(
             Room::new("room1")
-                .with_participant(Participant::single_publisher("alice"))
-                .with_participant(Participant::subscriber("bob")),
+                .with_participant(Participant::single_publisher("alice").starts_disconnected())
+                .with_participant(Participant::subscriber("bob").starts_disconnected()),
         )
         .run(vec![
-            Step::Run {
-                description: "Establish TCP flow",
-                duration: Duration::from_secs(40),
+            Step::Join {
+                description: "Start Alice's fresh SDK session after passive TCP expiry",
+                participant: "alice",
             },
-            Step::CheckRxBytes {
-                description: "Bob receives over TCP",
+            Step::Join {
+                description: "Start Bob's fresh SDK session after passive TCP expiry",
                 participant: "bob",
-                min_bytes: 1,
+            },
+            Step::Run {
+                description: "Establish fresh TCP flow",
+                duration: Duration::from_secs(20),
+            },
+            Step::CheckVideoDecodedPublication {
+                description: "Bob decodes Alice's current publication over ICE-TCP",
+                participant: "bob",
+                publisher: "alice",
+                min_frames: 50,
             },
             Step::CheckVideoQuality {
                 description: "Bob decodes valid TCP-framed video",
@@ -881,6 +891,113 @@ fn clean_departure_and_rejoin_converges_without_a_ghost() {
                 description: "Viewer receives the replacement stream after rejoin",
                 participant: "viewer",
                 quality: VideoQuality::min_frames(50),
+            },
+        ]);
+}
+
+#[test]
+fn delayed_udp_arrives_after_graceful_retirement_and_fresh_join() {
+    const TOPIC: &str = "udp-lifecycle";
+    const RETIRED: &[u8] = b"retiring publisher";
+    const FRESH: &[u8] = b"fresh publisher";
+    const MODE: TopicMode = TopicMode::Lossy;
+
+    LocalNodeSim::new()
+        .with_udp_only()
+        .with_link(LinkProfile::fiber())
+        .with_room(
+            Room::new("udp-lifecycle")
+                .with_participant(Participant::data_participant("retiring"))
+                .with_participant(Participant::data_participant("viewer"))
+                .with_participant(Participant::data_participant("fresh").starts_disconnected()),
+        )
+        .run(vec![
+            Step::DeclarePublishTopic {
+                description: "Register the original publisher",
+                participant: "retiring",
+                topic: TOPIC,
+                mode: MODE,
+            },
+            Step::DeclareSubscribeTopic {
+                description: "Keep one recipient observing both lifetimes",
+                participant: "viewer",
+                topic: TOPIC,
+                mode: MODE,
+            },
+            Step::DeclarePublishTopic {
+                description: "Register the fresh publisher on admission",
+                participant: "fresh",
+                topic: TOPIC,
+                mode: MODE,
+            },
+            Step::Run {
+                description: "Settle initial UDP data publication and subscription",
+                duration: Duration::from_secs(3),
+            },
+            Step::UdpDelay(UdpDelay::Arm {
+                participant: "retiring",
+                latency: Duration::from_secs(8),
+            }),
+            Step::PublishData {
+                description: "Send once on the established SDK publication",
+                participant: "retiring",
+                topic: TOPIC,
+                mode: MODE,
+                data: RETIRED,
+            },
+            Step::WaitForTopicPublisher {
+                participant: "retiring",
+                topic: TOPIC,
+                mode: MODE,
+                sent_units: 1,
+            },
+            Step::UdpDelay(UdpDelay::Seal),
+            Step::Disconnect {
+                description: "Retire the original participant with normal signaling",
+                participant: "retiring",
+            },
+            Step::Run {
+                description: "Confirm retirement converged before replacement admission",
+                duration: Duration::from_secs(3),
+            },
+            Step::Reconnect {
+                description: "Start a fresh SDK connection on its own host",
+                participant: "fresh",
+            },
+            Step::Run {
+                description: "Converge the new UDP connection while the original is still queued",
+                duration: Duration::from_secs(3),
+            },
+            Step::UdpDelay(UdpDelay::WatchIngress),
+            Step::Run {
+                description: "Let the original UDP flight reach node ingress on schedule",
+                duration: Duration::from_secs(3),
+            },
+            Step::UdpDelay(UdpDelay::CheckIngress),
+            Step::CheckDataCount {
+                description: "The retired send produced no recipient application message",
+                participant: "viewer",
+                topic: TOPIC,
+                expected: 0,
+            },
+            Step::PublishData {
+                description: "Send once from the freshly admitted publisher",
+                participant: "fresh",
+                topic: TOPIC,
+                mode: MODE,
+                data: FRESH,
+            },
+            Step::WaitForDataSequence {
+                participant: "viewer",
+                topic: TOPIC,
+                expected: &[FRESH],
+            },
+            Step::CheckTopicIdentity {
+                description: "Only the fresh admission and its authoritative publication delivered",
+                participant: "viewer",
+                topic: TOPIC,
+                mode: MODE,
+                publishers: &["fresh"],
             },
         ]);
 }

@@ -888,6 +888,12 @@ fn native_state_data_lifetimes_route_and_retire_exact_receivers_same_shard() {
     prove_native_state_data_lifetimes(1);
 }
 
+#[test]
+#[ignore = "collected by the admission refinement gate"]
+fn plain_rtc_install_witness() -> anyhow::Result<()> {
+    super::common::publish_install_witness("rtc", || prove_native_state_data_lifetimes(1))
+}
+
 fn prove_native_state_data_lifetimes(shards: usize) {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|seed| seed.parse().unwrap())

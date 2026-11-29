@@ -37,6 +37,16 @@ struct CatalogCut {
     coverage: responders::Cut,
 }
 
+impl CatalogCut {
+    fn require_current(&self, current: &Self) -> Result<(), wire::FailureCode> {
+        if self == current {
+            Ok(())
+        } else {
+            Err(wire::FailureCode::ResourceGone)
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Scope {
     project: ProjectId,
@@ -100,21 +110,6 @@ impl Cursors {
         self.values
             .get(&token)
             .ok_or(wire::FailureCode::InvalidConfiguration)
-    }
-
-    #[cfg(test)]
-    fn resolve(
-        &mut self,
-        scope: &Scope,
-        cut: &CatalogCut,
-        token: &[u8],
-        now: Instant,
-    ) -> Result<String, wire::FailureCode> {
-        let value = self.lookup(scope, token, now)?;
-        if &value.cut != cut {
-            return Err(wire::FailureCode::ResourceGone);
-        }
-        Ok(value.after.clone())
     }
 
     fn issue(
@@ -832,7 +827,7 @@ impl CatalogRuntime {
             return Ok(());
         }
         if let Some(prior) = &watch.prior
-            && *prior != cut
+            && let Err(stale) = prior.require_current(&cut)
         {
             if watch.cut.is_none()
                 && partial
@@ -841,7 +836,7 @@ impl CatalogRuntime {
             {
                 return Ok(());
             }
-            return Err(wire::FailureCode::ResourceGone);
+            return Err(stale);
         }
         let refresh = match watch.remote.as_ref() {
             Some(read) => read.refresh,

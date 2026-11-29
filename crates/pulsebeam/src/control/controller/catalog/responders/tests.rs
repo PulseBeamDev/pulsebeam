@@ -216,6 +216,186 @@ fn finalized_empty_room_counts_for_only_its_live_scope_and_stream() {
 }
 
 #[test]
+fn configured_cut_requires_current_evidence_from_each_owner() {
+    let now = Instant::now();
+    let soon = now.checked_add(Duration::from_secs(1)).unwrap();
+    let later = now.checked_add(Duration::from_secs(2)).unwrap();
+    let local = view(&[]);
+    let [a, b, gateway] = std::array::from_fn(|_| NodeId::new());
+    let [old, current, interest, changed_at] = [1, 2, 3, 4].map(|n| NonZeroU64::new(n).unwrap());
+    let a = (a, old);
+    let b = (b, current);
+    let declaration = DeclarationId {
+        stream: old,
+        interest,
+        changed_at,
+    };
+    let answer = View {
+        revision: owner::Revision {
+            presence: 19,
+            publications: 23,
+        },
+        ..local
+    };
+    let first_view = View {
+        revision: owner::Revision {
+            presence: 11,
+            publications: 13,
+        },
+        ..local
+    };
+    let ready = |peer, view, fresh_until| {
+        Observation::Ready(Reply {
+            peer,
+            declaration,
+            view,
+            fresh_until,
+        })
+    };
+    let empty = |peer, scope, fresh_until| Observation::Empty {
+        peer,
+        scope,
+        stream: current,
+        interest,
+        changed_at,
+        fresh_until,
+    };
+    let gap = |peer, scope| Observation::Gap { peer, scope };
+    let unrelated_scopes = [
+        ReadScope {
+            room: ProjectRoomKey {
+                project: ProjectId::from_bytes([2; 16]),
+                ..local.scope.room
+            },
+            ..local.scope
+        },
+        ReadScope {
+            room: ProjectRoomKey {
+                room: RoomId::new("other").unwrap(),
+                ..local.scope.room
+            },
+            ..local.scope
+        },
+        ReadScope {
+            viewer: ConnectionId::new(),
+            ..local.scope
+        },
+        ReadScope {
+            authorization: local.scope.authorization + 1,
+            ..local.scope
+        },
+    ];
+    let foreign = unrelated_scopes.map(|scope| View { scope, ..answer });
+    let previous_b = (b.0, old);
+    let future_b = (b.0, current.checked_add(1).unwrap());
+    let gateway = (gateway, current);
+    let noise = [
+        ready(previous_b, &answer, later),
+        empty(previous_b, local.scope, later),
+        gap(previous_b, local.scope),
+        ready(future_b, &answer, later),
+        empty(future_b, local.scope, later),
+        gap(future_b, local.scope),
+        ready(gateway, &answer, later),
+        ready(gateway, &answer, later),
+        empty(gateway, local.scope, later),
+        gap(gateway, local.scope),
+        ready(b, &answer, now),
+        empty(b, local.scope, now),
+    ]
+    .into_iter()
+    .chain(foreign.iter().flat_map(|view| {
+        [
+            ready(b, view, later),
+            empty(b, view.scope, later),
+            gap(b, view.scope),
+        ]
+    }));
+
+    let catalog = ReadyRevision::Catalog {
+        declaration,
+        catalog: answer.revision,
+    };
+    let absent = ReadyRevision::Empty {
+        stream: current,
+        interest,
+        changed_at,
+    };
+    let first_declaration = DeclarationId {
+        stream: current,
+        ..declaration
+    };
+    let first = Observation::Ready(Reply {
+        peer: a,
+        declaration: first_declaration,
+        fresh_until: later,
+        view: &first_view,
+    });
+    let first_revision = ReadyRevision::Catalog {
+        declaration: first_declaration,
+        catalog: first_view.revision,
+    };
+    let second = ready(b, &answer, soon);
+    let finalized = empty(b, local.scope, soon);
+    for (case, observation, revision, deadline, scan_cost) in [
+        ("missing", None, None, later, 2),
+        ("current answer", Some(second), Some(catalog), soon, 3),
+        ("finalized empty", Some(finalized), Some(absent), soon, 2),
+    ] {
+        let responders = Responders::at_cut(
+            &local,
+            [b, a, a],
+            noise.clone().chain(observation).chain([first]),
+            now,
+        )
+        .unwrap_or_else(|_| panic!("{case}: unexpected cut failure"));
+        let partial = revision.is_none();
+        let expected = BTreeMap::from([(a, Some(first_revision.clone())), (b, revision)]);
+        assert_eq!(
+            responders.cut(),
+            &Cut {
+                local: local.revision,
+                peers: expected.into_iter().collect(),
+            },
+            "{case}"
+        );
+        assert_eq!(responders.cut().partial(), partial, "{case}");
+        assert_eq!(responders.fresh_until(), Some(deadline), "{case}");
+        assert_eq!(responders.scan_cost(), scan_cost, "{case}");
+    }
+
+    for (case, observations) in [
+        ("identical answers", [second, second]),
+        ("identical empties", [finalized, finalized]),
+        ("answer and empty", [second, finalized]),
+        ("answer and gap", [second, gap(b, local.scope)]),
+    ] {
+        for order in [observations, [observations[1], observations[0]]] {
+            assert!(
+                matches!(
+                    Responders::at_cut(
+                        &local,
+                        [a, b],
+                        noise.clone().chain([first]).chain(order),
+                        now
+                    ),
+                    Err(wire::FailureCode::ResourceGone)
+                ),
+                "{case} must invalidate the cut"
+            );
+        }
+    }
+    assert!(matches!(
+        Responders::at_cut(&local, [a, b], [first, gap(b, local.scope)], now),
+        Err(wire::FailureCode::ResourceGone)
+    ));
+    assert!(matches!(
+        Responders::at_cut(&local, [a, previous_b, b], [first, second], now),
+        Err(wire::FailureCode::ResourceGone)
+    ));
+}
+
+#[test]
 fn maximum_configured_adjacencies_without_coverage_still_serve_local_rows() {
     let local = view(&["local"]);
     let cut = Responders::at_cut(

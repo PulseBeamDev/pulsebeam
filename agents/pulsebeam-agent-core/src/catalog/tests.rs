@@ -82,7 +82,7 @@ fn page(record: wire::CatalogPageRecord) -> wire::CatalogServerRecord {
 }
 
 #[test]
-fn agent_emits_raw_open_observes_page_and_closes_without_receive_demand() {
+fn agent_emits_raw_open_observes_partial_page_and_closes_without_receive_demand() {
     use crate::tests::{RunReconciliation, native_connection::connected};
     use crate::{DataChannelEffect, DataChannelEvent, Effect, HostEvent};
     let (mut agent, generation, channel) = connected(crate::TopicRegistrations::default());
@@ -111,9 +111,12 @@ fn agent_emits_raw_open_observes_page_and_closes_without_receive_demand() {
         }))
         .unwrap();
     let response = wire::ServerStateBatch {
-        catalog_records: records(id, 1, "presence-only", 0)
+        catalog_records: records(id, 1, "publisher", 1)
             .into_iter()
-            .map(page)
+            .map(|mut record| {
+                record.partial = true;
+                page(record)
+            })
             .collect(),
         ..Default::default()
     };
@@ -126,12 +129,14 @@ fn agent_emits_raw_open_observes_page_and_closes_without_receive_demand() {
         }))
         .unwrap();
     let state = agent.catalog_watch_state(owner).unwrap();
-    assert_eq!(state.status, WatchStatus::Live);
-    assert!(
+    assert_eq!(state.status, WatchStatus::Partial);
+    assert_eq!(
         state.page.as_ref().unwrap().participants()[0]
             .publications
-            .is_empty()
+            .len(),
+        1
     );
+    assert!(agent.snapshot().topics.subscribers.is_empty());
     let closed = agent.close_catalog_watch(owner).unwrap();
     assert_eq!(closed.status, WatchStatus::Closed);
     assert!(closed.page.is_none());
@@ -262,45 +267,81 @@ fn pre_admission_watch_scope_capacity_and_close_have_no_closed_owner_history() {
 }
 
 #[test]
-fn partial_empty_page_is_not_live_and_reset_removes_the_projection() {
-    let mut catalogs = Catalogs::default();
-    let mut resources = TrackResources::default();
-    let owner = open(&mut catalogs, &mut resources, "room");
-    catalogs
-        .reconcile(IdGenerator::new().generation(), &mut native())
-        .unwrap();
-    let id = catalogs.watches[&owner].wire.unwrap();
-    let empty = |revision, partial| {
-        page(wire::CatalogPageRecord {
-            watch_id: id,
-            room: "room".into(),
-            revision,
-            complete: true,
-            partial,
-            ..Default::default()
-        })
-    };
-    let (_, partial) = catalogs.apply(empty(1, true)).unwrap();
-    assert_eq!(partial.status, WatchStatus::Partial);
-    assert!(partial.page.unwrap().participants().is_empty());
-    let (_, live) = catalogs.apply(empty(2, false)).unwrap();
-    assert_eq!(live.status, WatchStatus::Live);
-    let (_, reset) = catalogs
-        .apply(wire::CatalogServerRecord {
-            response: Some(wire::catalog_server_record::Response::Error(
-                wire::CatalogWatchError {
-                    watch_id: id,
-                    failure: Some(wire::Failure {
-                        code: wire::FailureCode::ResourceGone as i32,
-                        diagnostic: String::new(),
-                    }),
-                },
-            )),
-        })
-        .unwrap();
-    assert_eq!(reset.status, WatchStatus::ResetRequired);
-    assert!(reset.status.is_terminal() && reset.page.is_none());
-    assert!(catalogs.apply(empty(3, false)).is_none());
+fn partial_is_not_live_and_terminal_errors_fence_committed_and_staged_pages() {
+    use wire::FailureCode;
+    for (failure, status, code) in [
+        (
+            FailureCode::ResourceGone,
+            WatchStatus::ResetRequired,
+            ErrorCode::Closed,
+        ),
+        (
+            FailureCode::CapacityExceeded,
+            WatchStatus::ResetRequired,
+            ErrorCode::CapacityExceeded,
+        ),
+        (
+            FailureCode::PermissionDenied,
+            WatchStatus::Failed,
+            ErrorCode::PermissionDenied,
+        ),
+    ] {
+        let mut catalogs = Catalogs::default();
+        let mut resources = TrackResources::default();
+        let owner = open(&mut catalogs, &mut resources, "room");
+        catalogs
+            .reconcile(IdGenerator::new().generation(), &mut native())
+            .unwrap();
+        let id = catalogs.watches[&owner].wire.unwrap();
+        let empty = |revision, partial| {
+            page(wire::CatalogPageRecord {
+                watch_id: id,
+                room: "room".into(),
+                revision,
+                complete: true,
+                partial,
+                ..Default::default()
+            })
+        };
+        let (_, partial) = catalogs.apply(empty(1, true)).unwrap();
+        assert_eq!(partial.status, WatchStatus::Partial);
+        assert!(partial.page.unwrap().participants().is_empty());
+        let (_, live) = catalogs.apply(empty(2, false)).unwrap();
+        assert_eq!(live.status, WatchStatus::Live);
+        assert_eq!(live.page.as_ref().unwrap().revision(), 2);
+        assert!(catalogs.apply(empty(1, true)).is_none());
+        let staged = records(
+            id,
+            3,
+            "publisher",
+            pulsebeam_proto::catalog::MAX_TRACKS_PER_PARTICIPANT,
+        );
+        let (first, tail) = staged.split_first().unwrap();
+        assert!(!tail.is_empty());
+        assert!(catalogs.apply(page(first.clone())).is_none());
+        assert_eq!(catalogs.state(owner).unwrap(), live);
+        let (_, terminal) = catalogs
+            .apply(wire::CatalogServerRecord {
+                response: Some(wire::catalog_server_record::Response::Error(
+                    wire::CatalogWatchError {
+                        watch_id: id,
+                        failure: Some(wire::Failure {
+                            code: failure as i32,
+                            ..Default::default()
+                        }),
+                    },
+                )),
+            })
+            .unwrap();
+        assert_eq!(terminal.status, status);
+        assert!(terminal.status.is_terminal() && terminal.page.is_none());
+        assert_eq!(terminal.error.unwrap().code, code);
+        for record in tail {
+            assert!(catalogs.apply(page(record.clone())).is_none());
+        }
+        assert!(catalogs.apply(empty(4, false)).is_none());
+        assert!(catalogs.state(owner).is_none());
+    }
 }
 
 #[test]

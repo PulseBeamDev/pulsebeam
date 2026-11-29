@@ -440,6 +440,15 @@ fn quic_mobility_replaces_failed_path_using_authenticated_placement() {
 }
 
 #[test]
+#[ignore = "collected by the admission refinement gate"]
+fn quic_install_witness() -> Result<()> {
+    super::common::publish_install_witness(
+        "quic",
+        quic_mobility_replaces_failed_path_using_authenticated_placement,
+    )
+}
+
+#[test]
 fn quic_mobility_preserves_media_and_generation_on_local_socket_replacement() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     replay_scenario(host, Scenario::Mobility);

@@ -19,11 +19,18 @@ pub enum IceEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IceTuple {
+    protocol: is::Protocol,
+    local: SocketAddr,
+    remote: SocketAddr,
+}
+
 pub(crate) struct IceLayer {
     agent: IceAgent,
     locals: Box<[Candidate]>,
-    validated: Option<(is::Protocol, SocketAddr, SocketAddr)>,
-    nominated: Option<(is::Protocol, SocketAddr, SocketAddr)>,
+    validated: Option<IceTuple>,
+    nominated: Option<IceTuple>,
 }
 
 impl IceLayer {
@@ -82,7 +89,11 @@ impl IceLayer {
         // The pinned ICE agent authenticates response transactions, but does
         // not validate their source tuple. Only requests prove this tuple.
         if binding_request {
-            self.validated = Some((proto, destination, source));
+            self.validated = Some(IceTuple {
+                protocol: proto,
+                local: destination,
+                remote: source,
+            });
         }
         // The pinned agent evaluates receive-driven nomination only on timeout;
         // once its reply is drained, poll_timeout can defer that work for 3 seconds.
@@ -121,7 +132,11 @@ impl IceLayer {
                     destination,
                     ..
                 } => {
-                    self.nominated = Some((proto, source, destination));
+                    self.nominated = Some(IceTuple {
+                        protocol: proto,
+                        local: source,
+                        remote: destination,
+                    });
                     return Some(IceEvent::Nominated {
                         proto,
                         source,
@@ -145,12 +160,7 @@ impl IceLayer {
         destination: SocketAddr,
         proto: is::Protocol,
     ) -> bool {
-        self.has_local_candidate(destination, proto)
-            && self
-                .nominated
-                .is_some_and(|(selected_proto, local, remote)| {
-                    selected_proto == proto && local == destination && remote == source
-                })
+        self.matches_tuple(self.nominated, source, destination, proto)
     }
 
     pub(crate) fn can_queue_tuple(
@@ -159,12 +169,23 @@ impl IceLayer {
         destination: SocketAddr,
         proto: is::Protocol,
     ) -> bool {
-        self.has_local_candidate(destination, proto)
-            && self
-                .validated
-                .is_some_and(|(validated_proto, local, remote)| {
-                    validated_proto == proto && local == destination && remote == source
-                })
+        self.matches_tuple(self.validated, source, destination, proto)
+    }
+
+    fn matches_tuple(
+        &self,
+        current: Option<IceTuple>,
+        remote: SocketAddr,
+        local: SocketAddr,
+        protocol: is::Protocol,
+    ) -> bool {
+        current
+            == Some(IceTuple {
+                protocol,
+                local,
+                remote,
+            })
+            && self.has_local_candidate(local, protocol)
     }
 
     pub(crate) fn has_local_candidate(&self, address: SocketAddr, proto: is::Protocol) -> bool {
@@ -190,7 +211,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn controlled_lite_agent_only_answers_authenticated_nominated_checks() {
+    fn controlled_lite_agent_validates_before_it_nominates() {
         let local = "192.0.2.1:5000".parse().expect("local");
         let remote = "192.0.2.2:5001".parse().expect("remote");
         let mut ice = IceLayer::new(
@@ -214,47 +235,55 @@ mod tests {
                 .expect("timeout");
             assert!(ice.poll_transmit().is_none(), "ICE-lite initiated a check");
         }
-        let request = is::stun::StunMessage::binding_request(
-            "local:remote",
-            is::stun::TransId::new(),
-            true,
-            2,
-            1_000,
-            true,
-        );
-        let mut bytes = [0; 512];
-        let length = request
-            .to_bytes(
-                Some(b"localpasswordlongenough22"),
-                &mut bytes,
-                |key, payloads| is::DefaultSha1HmacProvider.sha1_hmac(key, payloads),
-            )
-            .expect("signed nominated request");
-        assert_eq!(
-            ice.handle_packet(
-                now + Duration::from_secs(1),
-                remote,
-                local,
-                is::Protocol::Udp,
-                &bytes[..length]
-            ),
-            Ok(true)
-        );
-        assert!(ice.can_queue_tuple(remote, local, is::Protocol::Udp));
-        let (_, source, destination, reply) = ice.poll_transmit().expect("binding reply");
-        assert_eq!((source, destination), (local, remote));
-        assert!(
-            !is::stun::StunMessage::parse(&reply)
-                .expect("reply")
-                .is_binding_request()
-        );
-        let mut nominated = false;
-        while let Some(event) = ice.poll_event() {
-            nominated |= matches!(event, IceEvent::Nominated { .. });
+        assert!(!ice.can_queue_tuple(remote, local, is::Protocol::Udp));
+        assert!(!ice.accepts_tuple(remote, local, is::Protocol::Udp));
+        for (elapsed, nominate) in [(1, false), (2, true)] {
+            let request = is::stun::StunMessage::binding_request(
+                "local:remote",
+                is::stun::TransId::new(),
+                true,
+                2,
+                1_000,
+                nominate,
+            );
+            let mut bytes = [0; 512];
+            let length = request
+                .to_bytes(
+                    Some(b"localpasswordlongenough22"),
+                    &mut bytes,
+                    |key, payloads| is::DefaultSha1HmacProvider.sha1_hmac(key, payloads),
+                )
+                .expect("signed binding request");
+            assert_eq!(
+                ice.handle_packet(
+                    now + Duration::from_secs(elapsed),
+                    remote,
+                    local,
+                    is::Protocol::Udp,
+                    &bytes[..length]
+                ),
+                Ok(true)
+            );
+            assert!(ice.can_queue_tuple(remote, local, is::Protocol::Udp));
+            assert!(!ice.accepts_tuple(remote, local, is::Protocol::Udp));
+            let (_, source, destination, reply) = ice.poll_transmit().expect("binding reply");
+            assert_eq!((source, destination), (local, remote));
+            assert!(
+                !is::stun::StunMessage::parse(&reply)
+                    .expect("reply")
+                    .is_binding_request()
+            );
+            let mut nominated = false;
+            while let Some(event) = ice.poll_event() {
+                nominated |= matches!(event, IceEvent::Nominated { .. });
+            }
+            assert_eq!(nominated, nominate);
+            assert_eq!(
+                ice.accepts_tuple(remote, local, is::Protocol::Udp),
+                nominate
+            );
         }
-        assert!(nominated);
-        assert!(ice.accepts_tuple(remote, local, is::Protocol::Udp));
-        ice.handle_timeout(now + Duration::from_secs(2))
+        ice.handle_timeout(now + Duration::from_secs(3))
             .expect("timeout");
         assert!(
             ice.poll_transmit().is_none(),

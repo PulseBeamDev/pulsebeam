@@ -36,10 +36,9 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
             &mut entropy,
         )
         .unwrap();
-    assert_eq!(
-        cursors.resolve(&scope, &cut, &first, now).unwrap(),
-        "canonical-last"
-    );
+    let continuation = cursors.lookup(&scope, &first, now).unwrap();
+    assert_eq!(continuation.after, "canonical-last");
+    assert_eq!(continuation.cut.require_current(&cut), Ok(()));
     let mut presence_cut = cut.clone();
     presence_cut.coverage.local.presence = 3;
     let mut publication_cut = cut.clone();
@@ -66,7 +65,7 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
         responder_cut,
     ] {
         assert_eq!(
-            cursors.resolve(&scope, &stale, &first, now),
+            continuation.cut.require_current(&stale),
             Err(wire::FailureCode::ResourceGone)
         );
     }
@@ -93,18 +92,20 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
         },
     ] {
         assert_eq!(
-            cursors.resolve(&changed, &cut, &first, now),
-            Err(wire::FailureCode::InvalidConfiguration)
+            cursors.lookup(&changed, &first, now).err(),
+            Some(wire::FailureCode::InvalidConfiguration)
         );
     }
     assert_eq!(
-        cursors.resolve(&scope, &cut, &[0; 31], now),
-        Err(wire::FailureCode::InvalidConfiguration)
+        cursors.lookup(&scope, &[0; 31], now).err(),
+        Some(wire::FailureCode::InvalidConfiguration)
     );
-    let later = now.checked_add(Duration::from_secs(61)).unwrap();
+    let expiry = now.checked_add(CURSOR_LIFETIME).unwrap();
+    let before = expiry.checked_sub(Duration::from_millis(1)).unwrap();
+    assert!(cursors.lookup(&scope, &first, before).is_ok());
     assert_eq!(
-        cursors.resolve(&scope, &cut, &first, later),
-        Err(wire::FailureCode::InvalidConfiguration)
+        cursors.lookup(&scope, &first, expiry).err(),
+        Some(wire::FailureCode::InvalidConfiguration)
     );
     assert!(cursors.values.is_empty());
     let oldest = cursors
@@ -129,8 +130,8 @@ fn continuations_are_scoped_expiring_and_bounded_without_granting_authority() {
     }
     assert_eq!(cursors.values.len(), ENDPOINT_CURSORS);
     assert_eq!(
-        cursors.resolve(&scope, &cut, &oldest, now),
-        Err(wire::FailureCode::InvalidConfiguration)
+        cursors.lookup(&scope, &oldest, now).err(),
+        Some(wire::FailureCode::InvalidConfiguration)
     );
     for index in 0..SERVER_CURSORS {
         cursors

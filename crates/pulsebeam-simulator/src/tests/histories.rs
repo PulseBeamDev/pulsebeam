@@ -530,7 +530,7 @@ fn generated(rng: &mut ChaCha20Rng) -> History {
     let choices = (0..length)
         .map(|_| {
             (
-                choose_index(&mut driver, 3).expect("history participant") as u8,
+                u8::try_from(choose_index(&mut driver, 3).expect("history participant")).unwrap(),
                 driver.gen_bool(None).expect("history crash decision"),
                 choose_index(&mut driver, 5).expect("history intent"),
             )
