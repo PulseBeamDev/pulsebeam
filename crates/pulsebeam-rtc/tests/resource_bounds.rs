@@ -68,22 +68,39 @@ fn media_queue_admission_is_exact_and_preserves_ownership_and_index_on_retry() {
     }
     let write = rtp_write(packet, 3);
     let storage = write.payload.as_ptr();
+    let expected = write.clone();
     let rejected = fixture
         .connection
-        .write_rtp(fixture.at(), &mid, write.clone())
+        .write_rtp(fixture.at(), &mid, write)
         .expect_err("full queue");
     assert_eq!(rejected.reason, WriteError::WouldBlock);
-    assert_eq!(rejected.packet, write);
+    assert_eq!(rejected.packet, expected);
     assert_eq!(rejected.packet.payload.as_ptr(), storage);
     assert_eq!(
         fixture.connection.stats().senders[0].queued_payload_bytes,
         2
     );
     fixture.drive_for(std::time::Duration::from_millis(50));
+    assert_eq!(
+        fixture.connection.stats().senders[0].queued_payload_bytes,
+        0
+    );
     fixture
         .connection
         .write_rtp(fixture.at(), &mid, rejected.packet)
         .expect("retry the original owned index");
+    assert_eq!(
+        fixture.connection.stats().senders[0].queued_payload_bytes,
+        1
+    );
+    fixture
+        .connection
+        .discard_pending_rtp(&mid)
+        .expect("discard the uncommitted retry");
+    assert_eq!(
+        fixture.connection.stats().senders[0].queued_payload_bytes,
+        0
+    );
 }
 
 #[test]

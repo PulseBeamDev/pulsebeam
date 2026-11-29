@@ -16,9 +16,10 @@ use arrayvec::ArrayVec;
 
 use crate::rtp_serial::{ExtensionError, extend_u16, extend_u32};
 
+use self::window::{MAX_POSITIONS, PositionError, Window};
 use super::{Extension, ExtensionKind, ExtensionWidth, FabricPacket, Header, Profile, WireError};
 
-const MAX_POSITIONS: u16 = 4096;
+mod window;
 
 pub struct Limits {
     /// Owner-reserved positions, at most 4096. Copy evidence retains at most
@@ -94,8 +95,7 @@ pub struct MediaSource {
 pub struct MediaIdentity {
     profile: Profile,
     limits: Limits,
-    high: Option<u64>,
-    resume_floor: u64,
+    window: Window,
     last_progress: Option<Instant>,
     clock: Clock,
     ledger: BTreeMap<u64, Entry>,
@@ -201,8 +201,10 @@ impl MediaIdentity {
         }
         Some(Self {
             profile,
-            high: anchors.sequence,
-            resume_floor: 0,
+            window: Window {
+                high: anchors.sequence,
+                resume_floor: 0,
+            },
             clock: anchors.timestamp.map_or(Clock::Unanchored, Clock::Tracking),
             limits,
             last_progress: None,
@@ -221,16 +223,13 @@ impl MediaIdentity {
     }
 
     pub fn oldest(&self) -> u64 {
-        self.high
-            .unwrap_or_default()
-            .saturating_sub(u64::from(self.limits.positions.get()).saturating_sub(1))
-            .max(self.resume_floor)
+        self.window.oldest(u64::from(self.limits.positions.get()))
     }
 
     /// True only when every position in a nonempty range was authenticated
     /// as primary padding for this incarnation.
     pub fn covers_padding(&self, positions: std::ops::Range<u64>) -> bool {
-        if self.fenced || positions.is_empty() || positions.start < self.resume_floor {
+        if self.fenced || positions.is_empty() || positions.start < self.window.resume_floor {
             return false;
         }
         let count = positions.end.saturating_sub(positions.start);
@@ -267,13 +266,15 @@ impl MediaIdentity {
                 sequence
             }
             Position::LowSequence(low) if !idle => self
+                .window
                 .high
                 .map_or_else(|| Ok(u64::from(low)), |high| extend_u16(low, high))
                 .map_err(serial_rejection)?,
             Position::CanonicalSequence(raw)
                 if !idle || matches!(&input, Input::Media(copy) if !copy.is_repair) =>
             {
-                self.high
+                self.window
+                    .high
                     .map_or_else(|| Ok(u64::from(raw)), |high| extend_u32(raw, high))
                     .map_err(serial_rejection)?
             }
@@ -285,23 +286,18 @@ impl MediaIdentity {
         };
         // Only an advancing, replay-checked primary carrying media may resume
         // an idle binding. RTX's independent SRTP index proves no primary position.
-        if idle
-            && (self.high.is_none_or(|high| sequence <= high) || !matches!(&input, Input::Media(_)))
-        {
-            return Err(Rejected::Epoch);
-        }
-        if sequence < self.resume_floor {
-            return Err(Rejected::Stale);
-        }
-        let span = u64::from(self.limits.positions.get());
-        if let Some(high) = self.high {
-            if high.saturating_sub(sequence) >= span {
-                return Err(Rejected::Stale);
-            }
-            if sequence.saturating_sub(high) > u64::from(MAX_POSITIONS) {
-                return Err(Rejected::Epoch);
-            }
-        }
+        let prepared = self
+            .window
+            .prepare(
+                u64::from(self.limits.positions.get()),
+                sequence,
+                idle,
+                matches!(&input, Input::Media(_)),
+            )
+            .map_err(|reason| match reason {
+                PositionError::Stale => Rejected::Stale,
+                PositionError::Epoch => Rejected::Epoch,
+            })?;
         let (packet, primary) = match input {
             Input::PrimaryPadding => (None, true),
             Input::Media(copy) => {
@@ -351,13 +347,10 @@ impl MediaIdentity {
 
         // Commit only after canonical validation. A padding slot stays occupied
         // even though it has no Fabric representation.
-        let newer = self.high.is_none_or(|high| sequence > high);
+        let newer = self.window.high != prepared.high;
         if newer {
-            self.high = Some(sequence);
+            self.window = prepared;
             self.last_progress = Some(self.last_progress.map_or(arrival, |last| last.max(arrival)));
-            if idle {
-                self.resume_floor = sequence;
-            }
             let oldest = self.oldest();
             while self
                 .ledger

@@ -132,6 +132,8 @@ mod tests {
         let backlog = (0..257_u64).map(|sender| (sender, 2_000)).collect();
         assert_eq!(scheduler.select(&backlog), None);
         assert!(scheduler.deferred());
-        assert!(scheduler.select(&backlog).is_some());
+        assert_eq!(scheduler.deficits.len(), WORK_BUDGET);
+        assert_eq!(scheduler.select(&backlog), Some(0));
+        assert!(!scheduler.deferred());
     }
 }

@@ -1,4 +1,6 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@rules_python//python:defs.bzl", "py_test")
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test", "rust_test_suite", "rust_binary")
 
@@ -40,7 +42,7 @@ rust_test(
     name = "unit_tests",
     crate_name = "pulsebeam_rtc",
     crate_root = "src/lib.rs",
-    srcs = RTC_SRCS,
+    srcs = RTC_SRCS + ["qa/send_handoff.rs"],
     compile_data = RTC_COMPILE_DATA,
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
@@ -55,6 +57,61 @@ rust_test(
 
 # The receiver report gate reuses the production crate's owner tests.
 test_suite(name = "receiver_report_proof", tests = [":unit_tests"])
+
+REPAIR_PROOF_OWNERS = [
+    ":unit_tests",
+    ":integration_tests_tests/sender_cleanup_test",
+    "//crates/pulsebeam:unit_tests",
+    "//crates/pulsebeam-rtc/simulation:interop",
+    "//crates/pulsebeam-simulator:test_binary",
+]
+
+py_test(
+    name = "repair_proof",
+    size = "medium",
+    srcs = ["qa/repair_proof.py"],
+    main = "qa/repair_proof.py",
+    args = ["$(rootpath %s)" % owner for owner in REPAIR_PROOF_OWNERS],
+    data = REPAIR_PROOF_OWNERS,
+    deps = ["//tools:proof_receipt"],
+)
+
+RTP_PATCH_INPUTS = [
+    "qa/rtp_patch_proof.py",
+    "src/connection.rs",
+    "src/rtp_config.rs",
+] + glob(["src/rtp_config/*.rs"])
+
+py_test(
+    name = "rtp_patch_proof",
+    size = "small",
+    srcs = ["qa/rtp_patch_proof.py"],
+    main = "qa/rtp_patch_proof.py",
+    args = [
+        "$(rootpath :unit_tests)",
+        "$(rootpath //crates/pulsebeam:unit_tests)",
+    ] + ["$(rootpath :%s)" % src for src in RTP_PATCH_INPUTS],
+    data = [":unit_tests", "//crates/pulsebeam:unit_tests"] + RTP_PATCH_INPUTS,
+    deps = ["//tools:proof_receipt"],
+)
+
+SCTP_LIFETIME_INPUTS = [
+    "Cargo.toml",
+    "qa/sctp_lifetime_proof.py",
+    "src/connection.rs",
+    "src/event_buffer.rs",
+    "src/sctp.rs",
+] + glob(["src/sctp/*.rs"])
+
+py_test(
+    name = "sctp_lifetime_proof",
+    size = "small",
+    srcs = ["qa/sctp_lifetime_proof.py"],
+    main = "qa/sctp_lifetime_proof.py",
+    args = ["$(rootpath :unit_tests)"] + ["$(rootpath :%s)" % src for src in SCTP_LIFETIME_INPUTS],
+    data = [":unit_tests"] + SCTP_LIFETIME_INPUTS,
+    deps = ["//tools:proof_receipt"],
+)
 
 test_suite(
     name = "negotiation_proofs",
@@ -72,6 +129,55 @@ rust_test(
 
 INTEGRATION_SRCS = glob(["tests/*.rs"], exclude = ["tests/negotiation_proofs.rs"])
 INTEGRATION_TARGETS = [":integration_tests_" + src[:-3] + "_test" for src in INTEGRATION_SRCS]
+RTCP_REPORTING_OWNERS = [":unit_tests", ":integration_tests_tests/media_ingress_test"]
+
+py_test(
+    name = "rtcp_reporting_proof",
+    size = "small",
+    srcs = ["qa/rtcp_reporting_proof.py"],
+    main = "qa/rtcp_reporting_proof.py",
+    args = ["$(rootpath %s)" % owner for owner in RTCP_REPORTING_OWNERS],
+    data = RTCP_REPORTING_OWNERS,
+    deps = ["//tools:proof_receipt"],
+)
+
+SERVICE_PROGRESS_OWNERS = [":unit_tests", ":integration_tests_tests/datachannels_test", ":integration_tests_tests/connection_lifecycle_test"]
+
+py_test(
+    name = "service_progress_proof",
+    size = "small",
+    srcs = ["qa/service_progress_proof.py"],
+    main = "qa/service_progress_proof.py",
+    args = ["$(rootpath %s)" % owner for owner in SERVICE_PROGRESS_OWNERS],
+    data = SERVICE_PROGRESS_OWNERS,
+    deps = ["//tools:proof_receipt"],
+)
+
+RESOURCE_LIFECYCLE_OWNERS = [":unit_tests", ":integration_tests_tests/resource_bounds_test"]
+
+py_test(
+    name = "resource_lifecycle_witnesses",
+    size = "small",
+    srcs = ["qa/resource_lifecycle_proof.py"],
+    main = "qa/resource_lifecycle_proof.py",
+    args = ["$(rootpath %s)" % owner for owner in RESOURCE_LIFECYCLE_OWNERS],
+    data = RESOURCE_LIFECYCLE_OWNERS,
+    deps = ["//tools:proof_receipt"],
+)
+
+# Keep service, SCTP, flight and configuration obligations with their existing owners.
+test_suite(
+    name = "resource_lifecycle_proof",
+    tests = [
+        ":resource_lifecycle_witnesses",
+        ":service_progress_proof",
+        ":sctp_lifetime_proof",
+        "//crates/pulsebeam-feedback:flight_conservation_proof",
+        ":rtp_patch_proof",
+        ":rtc_storage_reservation_proof",
+    ],
+)
+
 CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", ":negotiation_offer_boundary", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation", "//crates/pulsebeam-rtc/simulation:interop", "//crates/pulsebeam-rtc/simulation:scream_differential"] + INTEGRATION_TARGETS
 rustfmt_test(name = "format", targets = CHECK_TARGETS)
 rust_clippy_test(name = "clippy", targets = CHECK_TARGETS)
@@ -118,4 +224,35 @@ rust_binary(
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     aliases = TEST_ALIASES,
     lint_config = ":lints",
+)
+
+verus_proof_test(
+    name = "rtc_storage_reservation_proof",
+    main = "qa/rtc_storage_contract.py",
+    source = "src/rtp_config/storage/reservation.rs",
+)
+
+test_suite(
+    name = "rtc_storage_proof",
+    tests = [
+        ":rtc_storage_reservation_proof",
+        ":unit_tests",
+        "//crates/pulsebeam-transport:unit_tests",
+    ],
+)
+
+py_test(
+    name = "send_handoff_proof",
+    size = "small",
+    srcs = ["qa/send_handoff_gate.py"],
+    main = "qa/send_handoff_gate.py",
+    args = [
+        "$(rootpath :unit_tests)",
+        "$(rootpath //crates/pulsebeam-transport:unit_tests)",
+    ],
+    data = [
+        ":unit_tests",
+        "//crates/pulsebeam-transport:unit_tests",
+    ],
+    deps = ["//tools:proof_receipt"],
 )

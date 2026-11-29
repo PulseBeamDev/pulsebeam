@@ -73,6 +73,11 @@ SERIAL_SOURCE = "crates/pulsebeam-core/src/rtp_serial.rs"
 ASSEMBLY = "agents/pulsebeam-agent-core/"
 # Pin evidence owners and claims, not the test inventory. Bazel supplies the latter in the BEP.
 PROOFS = {
+    "//agents/pulsebeam-agent-core:session_effect_transition_proof": Proof(
+        "verus", (ASSEMBLY + "src/session_effect.rs", ASSEMBLY + "qa/session_effect_proof.rs"),
+        VERUS_FLAGS, VERUS_TOOLS, (
+            "session_effect_step: generation and operation fences, installation credit, partial/coalesced evaluation, cutoff and stable repair descent",
+        )),
     "//tools:kani_host_contract": Proof("kani", ("tools/kani/host_proof.rs", SERIAL_SOURCE),
         ("--harness", "extend_across_wrap", *KANI_FLAGS, *KANI_TARGET, "unwind=4"), KANI_TOOLS,
         ("extend_across_wrap: assertion: extension preserves consecutive coordinates",
@@ -88,12 +93,37 @@ PROOFS = {
          "window_coordinates: final position without overflow", "window_coordinates: rollover rejected in previous window",
          "window_coordinates: rollover admitted in next window", "window_policy: exact WAN form and registry bit boundaries",
          "window_policy: all registered IDs allowed by bit gate", "window_policy: hop extension not in emission mask")),
+    "//crates/pulsebeam-core:media_identity_window_proof": Proof("kani", (
+        "crates/pulsebeam-core/qa/media_identity_window_proof.rs",
+        "crates/pulsebeam-core/src/fabric/media_source/window.rs",
+        "crates/pulsebeam-core/src/fabric/media_source.rs",
+    ), ("--harness", "media_identity_window", *KANI_FLAGS, *KANI_TARGET, "unwind=2", "control=forget-resume-floor"),
+        KANI_TOOLS, (
+            "position frontier matches exact admission and forgets monotonically",
+            "late hole in the recorded window", "extended position crosses 16-bit wrap",
+            "final extended position", "advancing primary resumes idle window",
+            "forgotten position stays behind retention floor", "forget-resume-floor fails the frontier assertion",
+        )),
     "//crates/pulsebeam-core:rtp_serial_proof": Proof("kani", (
         "crates/pulsebeam-core/qa/rtp_serial_proof.rs", SERIAL_SOURCE),
         (*KANI_FLAGS, *KANI_TARGET, "exact_u16", "exact_u32"), KANI_TOOLS,
         tuple(f"exact_{width}: {claim}" for width in ("u16", "u32") for claim in (
             "nearest congruent RTP coordinate", "extension accepted", "half-cycle ambiguous", "before origin",
             "position overflow"))),
+    "//crates/pulsebeam-rtc:rtc_storage_reservation_proof": verus(
+        "crates/pulsebeam-rtc/src/rtp_config/storage/reservation.rs",
+        "reserve_replacement: exact retained-plus-added admission including exact fill and refusal on underflow or overflow"),
+    "//crates/pulsebeam-feedback:flight_conservation_proof": Proof("kani", (
+        "crates/pulsebeam-feedback/qa/flight_proof.rs",
+        "crates/pulsebeam-feedback/src/sender/flight.rs",
+        "crates/pulsebeam-feedback/src/sender.rs",
+        "crates/pulsebeam-feedback/src/sender/feedback.rs",
+    ), ("--harness", "retire_flight_charge", *KANI_FLAGS, *KANI_TARGET, "unwind=2", "control=leave-charge-live"),
+        KANI_TOOLS, (
+            "charge is retired exactly once without consuming other flight",
+            "last funded charge released", "another funded charge preserved", "unfunded disposition requested",
+            "leave-charge-live fails flight conservation",
+        )),
     "//crates/pulsebeam-dtls:association_state_proof": Proof("kani", (
         "crates/pulsebeam-dtls/qa/association_state_proof.rs",
         "crates/pulsebeam-dtls/src/association_output.rs",
@@ -302,6 +332,10 @@ PROOFS = {
         ADMISSION + "AdmissionReplacement.tla"), "fair.cfg", (*ADMISSION_SAFETY, "ProgressAndRelease")),
     "//crates/pulsebeam:tlc_result_contract": tlc((ADMISSION + "ResultContract.tla",), "complete.cfg",
                                                  ("TypeOK", "Settled")),
+    "//crates/pulsebeam:branch_lease_model": tlc(
+        ("crates/pulsebeam/qa/branch_lease/BranchLease.tla",), "branch-lease.cfg",
+        ("TypeOK", "LeaseOwnership", "ExactBranchAck", "AuthorizedSend", "ProtectedOverlap", "LeaseContract"),
+        check_deadlock=False),
     "//crates/pulsebeam:regional_boot_model": tlc((ADMISSION + "RegionalBoot.tla",), "conditional-direct-progress.cfg",
         ("TypeOK", "OwnerAgreement", "DurablePublication", "MonotoneAuthority", "ConditionalProgress")),
     "//crates/pulsebeam:catalog_watch_recovery_model": tlc(
@@ -353,6 +387,9 @@ SIM_REPLAY_TARGETS = {
 }
 WITNESSES = {
     "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
+    "//crates/pulsebeam-rtc:sctp_lifetime_proof": ("finite-enumeration+rust-owner-witnesses", (
+        r"proof_receipt\.json",
+    )),
     "//crates/pulsebeam-transport:association_transport_transitions": ("rust-typed-transitions", (
         r"transport-transitions\.json",
     )),

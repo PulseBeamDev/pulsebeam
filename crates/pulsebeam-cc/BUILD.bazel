@@ -31,6 +31,15 @@ rust_test(
     deps = all_crate_deps(normal_dev = True),
 )
 
+test_suite(
+    name = "pacer_proof",
+    tests = [
+        ":unit_tests",
+        "//crates/pulsebeam-rtc:send_handoff_proof",
+        "//crates/pulsebeam-transport:unit_tests",
+    ],
+)
+
 test_suite(name = "test", tests = [":unit_tests"])
 rustfmt_test(name = "format", targets = [":pulsebeam-cc"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-cc", ":unit_tests"])

@@ -329,6 +329,19 @@ struct PendingSignal {
     retrying: bool,
 }
 
+impl PendingSignal {
+    fn matches(&self, generation: Generation, operation: OperationId) -> bool {
+        // The pending entry itself is cleared when its signaling lifetime is fenced.
+        crate::session_effect::completion_matches(
+            true,
+            self.generation.get(),
+            self.operation.get(),
+            generation.get(),
+            operation.get(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct Closing {
     generations: BTreeSet<Generation>,
@@ -2751,13 +2764,16 @@ impl Agent {
                 let Some(active) = self.active.as_mut() else {
                     return Ok(());
                 };
-                if active.generation != generation {
+                if !crate::session_effect::session_matches(
+                    !active.signaling_terminal,
+                    active.generation.get(),
+                    generation.get(),
+                ) {
                     return Ok(());
                 }
                 if active.signaling_channel != channel {
                     if let Some(physical) = active.payloads.get_mut(&channel) {
-                        if !active.signaling_terminal
-                            && physical.state == native::PayloadState::Active
+                        if physical.state == native::PayloadState::Active
                             && let Some(receiver) = &mut physical.data_v1_receiver
                             && let crate::TopicChannel::Subscriber(subscriber) =
                                 &physical.registration
@@ -2782,9 +2798,6 @@ impl Agent {
                     }
                     return Ok(());
                 }
-                if active.signaling_terminal {
-                    return Ok(());
-                }
                 if let Err(error) = self.apply_native(&payload) {
                     self.fail_terminal(Failure::protocol(error.to_string()));
                     return Err(error);
@@ -2796,9 +2809,7 @@ impl Agent {
                 channel,
             } => {
                 if self.pending_signal.as_ref().is_some_and(|pending| {
-                    pending.operation == operation
-                        && pending.generation == generation
-                        && pending.channel == channel
+                    pending.matches(generation, operation) && pending.channel == channel
                 }) {
                     agent_log!(
                         self,
@@ -2819,9 +2830,7 @@ impl Agent {
                 message,
             } => {
                 if let Some(pending) = self.pending_signal.as_mut().filter(|pending| {
-                    pending.operation == operation
-                        && pending.generation == generation
-                        && pending.channel == channel
+                    pending.matches(generation, operation) && pending.channel == channel
                 }) {
                     if pending.retryable {
                         pending.retrying = true;

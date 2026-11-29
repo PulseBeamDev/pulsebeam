@@ -416,65 +416,73 @@ impl Socket {
     }
 
     pub(crate) fn send(&mut self, entries: &[SendDatagram<'_>]) -> SendReport {
-        let max_batch = self.caps.max_batch_messages;
+        self.send_with(entries, Self::send_group)
+    }
+
+    pub(crate) fn send_with(
+        &mut self,
+        entries: &[SendDatagram<'_>],
+        mut submit: impl FnMut(&mut Self, &[SendDatagram<'_>]) -> io::Result<usize>,
+    ) -> SendReport {
+        submit_prefix(entries, self.caps.max_batch_messages, |group| {
+            submit(self, group)
+        })
+    }
+
+    pub(crate) fn send_group(&mut self, group: &[SendDatagram<'_>]) -> io::Result<usize> {
         let ordinary_headers = &mut self.send_headers;
         let gso_headers = &mut self.gso_headers;
-        submit_prefix(entries, max_batch, |group| {
-            let group = group.get(..group.len().min(max_batch)).unwrap_or_default();
-            let mut iovs: [[IoSlice<'_>; 1]; BATCH_SIZE] =
-                std::array::from_fn(|_| [IoSlice::new(&[])]);
-            let mut addresses: [Option<SockaddrStorage>; BATCH_SIZE] =
-                std::array::from_fn(|_| None);
-            for ((iov, addr), entry) in iovs.iter_mut().zip(addresses.iter_mut()).zip(group) {
-                *iov = [IoSlice::new(entry.payload)];
-                let destination = match (self.local_addr, entry.destination) {
-                    (SocketAddr::V6(_), SocketAddr::V4(addr)) => {
-                        SocketAddr::new(IpAddr::V6(addr.ip().to_ipv6_mapped()), addr.port())
-                    }
-                    (_, addr) => addr,
-                };
-                *addr = Some(SockaddrStorage::from(destination));
-            }
-            let segment = group
-                .first()
-                .and_then(|entry| entry.gso_segment_size)
-                .map(NonZeroU16::get);
-            let cmsg = segment.as_ref().map(ControlMessage::UdpGsoSegments);
-            let mut transmit = |socket: &socket2::Socket| {
-                // nix retains cmsg storage between calls. Separate ordinary
-                // headers prevent a previous GSO cmsg bleeding into a send.
-                let headers = if segment.is_some() {
-                    &mut *gso_headers
-                } else {
-                    &mut *ordinary_headers
-                };
-                sendmmsg(
-                    socket.as_raw_fd(),
-                    &mut headers.0,
-                    iovs.get(..group.len()).unwrap_or_default(),
-                    addresses.get(..group.len()).unwrap_or_default(),
-                    cmsg.as_slice(),
-                    MsgFlags::MSG_DONTWAIT,
-                )
-                .map(Iterator::count)
-                .map_err(|error| match error {
-                    Errno::EAGAIN => io::Error::from(io::ErrorKind::WouldBlock),
-                    other => io::Error::from(other),
-                })
+        let mut iovs: [[IoSlice<'_>; 1]; BATCH_SIZE] = std::array::from_fn(|_| [IoSlice::new(&[])]);
+        let mut addresses: [Option<SockaddrStorage>; BATCH_SIZE] = std::array::from_fn(|_| None);
+        for ((iov, addr), entry) in iovs.iter_mut().zip(addresses.iter_mut()).zip(group) {
+            *iov = [IoSlice::new(entry.payload)];
+            let destination = match (self.local_addr, entry.destination) {
+                (SocketAddr::V6(_), SocketAddr::V4(addr)) => {
+                    SocketAddr::new(IpAddr::V6(addr.ip().to_ipv6_mapped()), addr.port())
+                }
+                (_, addr) => addr,
             };
-            let mut attempted = false;
-            let result = self.socket.try_io(tokio::io::Interest::WRITABLE, |socket| {
-                attempted = true;
-                transmit(socket)
-            });
-            if attempted {
-                result
+            *addr = Some(SockaddrStorage::from(destination));
+        }
+        let segment = group
+            .first()
+            .and_then(|entry| entry.gso_segment_size)
+            .map(NonZeroU16::get);
+        let cmsg = segment.as_ref().map(ControlMessage::UdpGsoSegments);
+        let mut transmit = |socket: &socket2::Socket| {
+            // nix retains cmsg storage between calls. Separate ordinary
+            // headers prevent a previous GSO cmsg bleeding into a send.
+            let headers = if segment.is_some() {
+                &mut *gso_headers
             } else {
-                // A new reactor has no cached readiness yet. Probe once instead
-                // of turning that cache miss into a blocked submission.
-                transmit(self.socket.get_ref())
-            }
-        })
+                &mut *ordinary_headers
+            };
+            sendmmsg(
+                socket.as_raw_fd(),
+                &mut headers.0,
+                iovs.get(..group.len()).unwrap_or_default(),
+                addresses.get(..group.len()).unwrap_or_default(),
+                cmsg.as_slice(),
+                MsgFlags::MSG_DONTWAIT,
+            )
+            .map(Iterator::count)
+            .map_err(|error| match error {
+                Errno::EAGAIN => io::Error::from(io::ErrorKind::WouldBlock),
+                other => io::Error::from(other),
+            })
+        };
+        let mut attempted = false;
+        let result = self.socket.try_io(tokio::io::Interest::WRITABLE, |socket| {
+            attempted = true;
+            transmit(socket)
+        });
+        if attempted {
+            result
+        } else {
+            // A new reactor has no cached readiness yet. Probe once instead
+            // of turning that cache miss into a blocked submission.
+            transmit(self.socket.get_ref())
+        }
     }
 }
 

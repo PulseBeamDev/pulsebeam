@@ -270,6 +270,11 @@ impl History {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn charged_bytes(&self) -> u128 {
+        self.controller.diagnostics().charged_bytes
+    }
+
     pub(super) fn retire_send(&mut self, ssrc: NonZeroU32) {
         let space = space(ssrc);
         self.feedback_wait.remove(&space);

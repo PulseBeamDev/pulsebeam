@@ -1187,7 +1187,7 @@ impl<'a> RtcpPacketExt<'a> for RtcpPacket<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -1422,6 +1422,59 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn repair_rtcp_keeps_receiver_retries_independent_across_wrap() {
+        use crate::receive_stream::ReceiveStream;
+
+        let start = at();
+        let source = 7;
+        let mut left = ReceiveStream::new(90_000, true);
+        let mut right = ReceiveStream::new(90_000, true);
+        for receiver in [&mut left, &mut right] {
+            assert!(receiver.accept(65_534, 0, start, false));
+        }
+        assert!(right.accept(65_535, 3_000, start, false));
+        for receiver in [&mut left, &mut right] {
+            assert!(receiver.accept(1, 9_000, start, false));
+        }
+
+        let collect = |receiver: &mut ReceiveStream, now, reporter| {
+            let mut requests = Vec::new();
+            while let Some(control) = receiver.poll_control(now, reporter, source) {
+                requests.extend(
+                    parse(&control, now, PathEpoch::from_value(1), None)
+                        .unwrap()
+                        .repair,
+                );
+            }
+            requests
+        };
+        let at_ms = |ms| start.checked_add(Duration::from_millis(ms)).unwrap();
+        let missing = |sequence| RepairRequest {
+            media_ssrc: source,
+            sequence,
+        };
+        assert!(collect(&mut left, at_ms(9), 8).is_empty());
+        assert!(collect(&mut right, at_ms(9), 9).is_empty());
+        assert_eq!(
+            collect(&mut left, at_ms(10), 8),
+            [missing(65_535), missing(0)]
+        );
+        assert_eq!(collect(&mut right, at_ms(10), 9), [missing(0)]);
+
+        assert!(left.accept(65_535, 3_000, at_ms(11), true));
+        assert!(left.accept(0, 6_000, at_ms(12), true));
+        assert!(!left.accept(0, 6_000, at_ms(13), false));
+        assert!(collect(&mut right, at_ms(59), 9).is_empty());
+        assert!(collect(&mut left, at_ms(60), 8).is_empty());
+        assert_eq!(collect(&mut right, at_ms(60), 9), [missing(0)]);
+        assert_eq!((left.received(), right.received()), (4, 3));
+
+        assert!(right.accept(0, 6_000, at_ms(61), true));
+        assert!(collect(&mut right, at_ms(110), 9).is_empty());
+        assert_eq!(right.received(), 4);
     }
 
     #[test]

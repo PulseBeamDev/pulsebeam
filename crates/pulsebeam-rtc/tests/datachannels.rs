@@ -10,7 +10,9 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use pulsebeam_rtc::{DataChannelConfig, DataChannelPriority, DataMessage, DataReliability};
+use pulsebeam_rtc::{
+    CloseReason, DataChannelConfig, DataChannelPriority, DataMessage, DataReliability, Output,
+};
 use support::{FixtureCoexistenceEvent, FixtureDataEvent, PeerFixture};
 
 fn config(reliability: DataReliability, ordered: bool) -> DataChannelConfig {
@@ -266,6 +268,8 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
     fixture.configure_bottleneck(500_000);
     let packet = fixture.send_source(b"coexistence");
     const COUNT: u64 = 16;
+    const REFUSED: u16 = 4;
+    fixture.refuse_original_handoffs(1..=REFUSED);
     for index in 0..COUNT {
         let mut write = support::rtp_write(packet.clone(), index + 1);
         write.timestamp = write
@@ -286,10 +290,21 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
     }
     let mut rtp = 0;
     let mut data = 0;
-    while rtp < COUNT || data < COUNT {
+    let expected_rtp = COUNT.saturating_sub(u64::from(REFUSED));
+    while rtp < expected_rtp || data < COUNT {
         match fixture.next_coexistence_event() {
             FixtureCoexistenceEvent::Rtp(payload) => {
                 assert_eq!(payload, b"coexistence");
+                if rtp == 0 {
+                    assert!(fixture.handoff_losses_consumed());
+                    assert!(
+                        fixture
+                            .connection
+                            .data_channel_queued_payload_bytes(channel)
+                            .is_some_and(|bytes| bytes > 0),
+                        "RTP did not resume until the SCTP send queue drained"
+                    );
+                }
                 rtp += 1;
             }
             FixtureCoexistenceEvent::Data { binary, payload } => {
@@ -302,7 +317,7 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
             }
         }
     }
-    assert_eq!((rtp, data), (COUNT, COUNT));
+    assert_eq!((rtp, data), (expected_rtp, COUNT));
     let stats = fixture.connection.stats().connection;
     assert!(stats.transmitted_sctp_bytes > stats.transmitted_rtp_bytes);
     assert!(
@@ -311,4 +326,25 @@ fn fragmented_data_and_rtp_share_service_without_cross_accounting_starvation() {
                 .transmitted_rtp_bytes
                 .saturating_add(stats.transmitted_padding_bytes)
     );
+
+    let at = fixture.at();
+    fixture
+        .connection
+        .send_data(
+            at,
+            channel,
+            DataMessage::Binary(Bytes::from_static(b"pending")),
+        )
+        .expect("queue work before closing");
+    assert!(fixture.connection.stats().connection.buffered_data_bytes >= b"pending".len());
+    fixture.connection.abort();
+    assert!(matches!(
+        fixture.connection.poll(at),
+        Output::Closed(CloseReason::Aborted)
+    ));
+    assert_eq!(fixture.connection.stats().connection.buffered_data_bytes, 0);
+    assert!(matches!(
+        fixture.connection.poll(at),
+        Output::Idle { next_wakeup: None }
+    ));
 }

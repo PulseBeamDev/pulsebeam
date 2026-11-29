@@ -18,8 +18,10 @@ fn old_epoch_feedback_cannot_fund_reused_spaces_during_bounded_retirement() {
                 },
             );
         }
+        assert_eq!(sender.observations().bytes_in_flight, 246);
         let next = Epoch(epoch.0 + 1);
         sender.set_availability(next, true);
+        assert_eq!(sender.observations().bytes_in_flight, 0);
         sender.clear_observations();
         for space in spaces {
             send(
@@ -27,6 +29,7 @@ fn old_epoch_feedback_cannot_fund_reused_spaces_during_bounded_retirement() {
                 SendCommit {
                     at: now,
                     path_epoch: next,
+                    wire_len: 321,
                     ..context(mode, space, 1)
                 },
             );
@@ -42,7 +45,7 @@ fn old_epoch_feedback_cannot_fund_reused_spaces_during_bounded_retirement() {
             path_epoch: epoch,
             report: SendReport::Independent { reports: &reports },
         });
-        assert_eq!(sender.observations().bytes_in_flight, 246);
+        assert_eq!(sender.observations().bytes_in_flight, 642);
         assert!(sender.observations().feedback.is_empty());
         assert!(!sender.observations().fresh_network_feedback);
         sender.process_feedback(SendFeedback {
@@ -50,15 +53,17 @@ fn old_epoch_feedback_cannot_fund_reused_spaces_during_bounded_retirement() {
             path_epoch: next,
             report: SendReport::Independent { reports: &reports },
         });
-        assert_eq!(sender.observations().bytes_in_flight, 0);
-        assert_eq!(
-            sender
-                .observations()
-                .feedback
-                .iter()
-                .filter(|sample| sample.newly_acked)
-                .count(),
-            2
+        let observations = sender.observations();
+        assert_eq!(observations.bytes_in_flight, 0);
+        assert_eq!(observations.feedback.len(), 2);
+        for sample in &observations.feedback {
+            assert!(sample.newly_acked && sample.received);
+            assert!(spaces.contains(&sample.space));
+            assert_eq!((sample.packet, sample.transport_bytes), (PacketId(1), 321));
+        }
+        assert_ne!(
+            observations.feedback[0].space,
+            observations.feedback[1].space
         );
         assert!(sender.observations().fresh_network_feedback);
         sender.clear_observations();
@@ -81,6 +86,7 @@ fn old_epoch_feedback_cannot_fund_reused_spaces_during_bounded_retirement() {
             );
             sender.clear_observations();
         }
+        assert_eq!(sender.observations().bytes_in_flight, 0);
         assert!(sender.storage_bytes().unwrap() <= 64 * 1024);
         epoch = next;
     }

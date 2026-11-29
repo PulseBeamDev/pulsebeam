@@ -179,6 +179,167 @@ mod tests {
         tokio::join!(send, recv);
     }
 
+    #[test]
+    fn every_small_write_split_preserves_or_discards_the_original_suffix() {
+        use std::{
+            cell::{Cell, RefCell},
+            future::Future,
+            pin::{Pin, pin},
+            task::{Context, Poll, Waker},
+        };
+        use tokio::io::ReadBuf;
+
+        #[derive(Clone, Copy, Debug)]
+        enum WriteDisposition {
+            Prefix(usize),
+            Resume,
+            Fail,
+        }
+
+        struct LocalStream<'a> {
+            wire: &'a RefCell<Vec<u8>>,
+            disposition: &'a Cell<WriteDisposition>,
+            closed: &'a Cell<bool>,
+        }
+
+        impl Drop for LocalStream<'_> {
+            fn drop(&mut self) {
+                self.closed.set(true);
+            }
+        }
+
+        impl AsyncRead for LocalStream<'_> {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for LocalStream<'_> {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let n = match self.disposition.get() {
+                    WriteDisposition::Prefix(0) => return Poll::Pending,
+                    WriteDisposition::Prefix(left) => {
+                        let n = left.min(buf.len());
+                        self.disposition.set(WriteDisposition::Prefix(left - n));
+                        n
+                    }
+                    WriteDisposition::Resume => buf.len(),
+                    WriteDisposition::Fail => {
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                };
+                self.wire.borrow_mut().extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Ending {
+            Resume,
+            Close,
+            Fail,
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+        // Raw RFC 4571 fixtures, deliberately not encoded or decoded by the test.
+        for (packet, wire) in [
+            (b"".as_slice(), b"\0\0".as_slice()),
+            (b"abcde", b"\0\x05abcde"),
+        ] {
+            for cut in 0..=wire.len() {
+                for ending in [Ending::Resume, Ending::Close, Ending::Fail] {
+                    if cut == wire.len() && matches!(ending, Ending::Fail) {
+                        continue; // A complete frame has no pending write to fail.
+                    }
+                    let old_wire = RefCell::new(Vec::new());
+                    let old_closed = Cell::new(false);
+                    let disposition = Cell::new(WriteDisposition::Prefix(cut));
+                    let (_, mut old) = split(
+                        LocalStream {
+                            wire: &old_wire,
+                            disposition: &disposition,
+                            closed: &old_closed,
+                        },
+                        32,
+                    )
+                    .unwrap();
+                    {
+                        let mut send = pin!(old.send(packet));
+                        let first = send.as_mut().poll(&mut cx);
+                        if cut == wire.len() {
+                            assert!(matches!(first, Poll::Ready(Ok(()))));
+                        } else {
+                            assert!(first.is_pending());
+                        }
+                        assert_eq!(*old_wire.borrow(), &wire[..cut]);
+                        if cut < wire.len() {
+                            match ending {
+                                Ending::Resume => {
+                                    disposition.set(WriteDisposition::Resume);
+                                    assert!(matches!(
+                                        send.as_mut().poll(&mut cx),
+                                        Poll::Ready(Ok(()))
+                                    ));
+                                }
+                                Ending::Close => {} // Cancel the in-flight frame, then retire the writer below.
+                                Ending::Fail => {
+                                    disposition.set(WriteDisposition::Fail);
+                                    let Poll::Ready(Err(error)) = send.as_mut().poll(&mut cx)
+                                    else {
+                                        panic!("expected local write failure at {cut}");
+                                    };
+                                    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                                }
+                            }
+                        }
+                    }
+                    drop(old);
+                    assert!(old_closed.get());
+
+                    let new_wire = RefCell::new(Vec::new());
+                    let new_closed = Cell::new(false);
+                    let new_disposition = Cell::new(WriteDisposition::Resume);
+                    let (_, mut replacement) = split(
+                        LocalStream {
+                            wire: &new_wire,
+                            disposition: &new_disposition,
+                            closed: &new_closed,
+                        },
+                        32,
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        pin!(replacement.send(b"new")).poll(&mut cx),
+                        Poll::Ready(Ok(()))
+                    ));
+                    assert_eq!(*new_wire.borrow(), b"\0\x03new");
+                    let expected = if matches!(ending, Ending::Resume) {
+                        wire
+                    } else {
+                        &wire[..cut]
+                    };
+                    assert_eq!(*old_wire.borrow(), expected, "{ending:?} at {cut}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn big_endian_and_coalesced_frames() {
         let (mut raw, framed) = tokio::io::duplex(1024);

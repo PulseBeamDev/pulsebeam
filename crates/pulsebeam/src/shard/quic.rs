@@ -40,6 +40,9 @@ use pulsebeam_queue as mailbox;
 mod data;
 mod receivers;
 
+#[cfg(test)]
+mod tests;
+
 const CONTROL_CHANNEL: ChannelId = ChannelId::from_value(0);
 const MAX_PENDING_ADMISSIONS: usize = 64;
 

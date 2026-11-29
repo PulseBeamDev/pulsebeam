@@ -1,3 +1,4 @@
+load("//tools:kani.bzl", "standalone_kani_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
 
@@ -18,6 +19,28 @@ rust_library(
 )
 
 rust_test(name = "unit_tests", crate = ":pulsebeam-feedback", lint_config = ":lints")
+
+standalone_kani_test(
+    name = "flight_conservation_proof",
+    main = "qa/flight_contract.py",
+    sources = {
+        "feedback": "src/sender/feedback.rs",
+        "harness": "qa/flight_proof.rs",
+        "leaf": "src/sender/flight.rs",
+        "sender": "src/sender.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+test_suite(
+    name = "feedback_ledger_proof",
+    tests = [
+        ":flight_conservation_proof",
+        ":unit_tests",
+        "//crates/pulsebeam-rtc:unit_tests",
+        "//crates/pulsebeam-rtc/simulation:interop",
+    ],
+)
 rustfmt_test(name = "format", targets = [":pulsebeam-feedback", ":unit_tests"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-feedback", ":unit_tests"])
 test_suite(name = "test", tests = [":unit_tests", ":format", ":clippy"])

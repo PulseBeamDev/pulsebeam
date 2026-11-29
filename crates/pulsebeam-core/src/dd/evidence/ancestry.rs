@@ -7,14 +7,20 @@ use crate::dd::{DecodeTargetIndication, FrameDependencyTemplate, MAX_DECODE_TARG
 
 #[derive(Default)]
 pub(super) struct Ancestry {
-    packets: BTreeMap<u64, u64>,
+    packets: BTreeMap<u64, AdmittedPacket>,
     frames: BTreeMap<u64, AdmittedFrame>,
+}
+
+struct AdmittedPacket {
+    frame: u64,
+    forwarded: bool,
 }
 
 struct AdmittedFrame {
     start: Option<u64>,
     end: Option<u64>,
     initialized: bool,
+    structure_origin: u64,
     active_targets: u32,
     dependencies: FrameDependencyTemplate,
     chains: ArrayVec<u8, MAX_DECODE_TARGETS>,
@@ -52,6 +58,7 @@ impl Ancestry {
             start: None,
             end: None,
             initialized: false,
+            structure_origin: evidence.structure_origin,
             active_targets: evidence.active_targets,
             dependencies: descriptor.frame_dependencies.clone(),
             chains: evidence.target_chains.clone(),
@@ -64,13 +71,29 @@ impl Ancestry {
         if descriptor.end_of_frame {
             frame.end.get_or_insert(sequence);
         }
-        self.packets.insert(sequence, number);
+        self.packets.entry(sequence).or_insert(AdmittedPacket {
+            frame: number,
+            forwarded: false,
+        });
+    }
+
+    pub(super) fn confirm_forwarded(&mut self, sequence: u64) -> bool {
+        let Some(packet) = self.packets.get_mut(&sequence) else {
+            return false;
+        };
+        packet.forwarded = true;
+        true
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        self.packets.retain(|_, packet| packet.forwarded);
     }
 
     pub(super) fn supports_switch(&self, number: u64, evidence: &Qualified, target: usize) -> bool {
         let mut credited = BTreeSet::new();
         for (&ancestor, frame) in self.frames.range(..number) {
-            if frame.active_targets & (1_u32 << target) == 0
+            if frame.structure_origin != evidence.structure_origin
+                || frame.active_targets & (1_u32 << target) == 0
                 || frame
                     .dependencies
                     .dtis
@@ -80,8 +103,10 @@ impl Ancestry {
             {
                 continue;
             }
-            if frame.initialized
-                || (!frame.dependencies.frame_diffs.is_empty()
+            let independent =
+                dependencies_satisfied(&frame.dependencies, &frame.chains, target, |_| false);
+            if (independent && frame.initialized)
+                || (!independent
                     && proves_dependencies(
                         ancestor,
                         &frame.dependencies,
@@ -93,13 +118,18 @@ impl Ancestry {
                 credited.insert(ancestor);
             }
         }
-        proves_dependencies(
+        !dependencies_satisfied(
+            &evidence.descriptor.frame_dependencies,
+            &evidence.target_chains,
+            target,
+            |_| false,
+        ) && proves_dependencies(
             number,
             &evidence.descriptor.frame_dependencies,
             &evidence.target_chains,
             target,
             &credited,
-        ) && !credited.is_empty()
+        )
     }
 
     fn complete(&self, number: u64, frame: &AdmittedFrame) -> bool {
@@ -113,7 +143,7 @@ impl Ancestry {
             && u64::try_from(
                 self.packets
                     .range(start..=end)
-                    .take_while(|(_, frame)| **frame == number)
+                    .take_while(|(_, packet)| packet.frame == number && packet.forwarded)
                     .count(),
             )
             .ok()
@@ -150,5 +180,10 @@ pub fn dependencies_satisfied(
             .and_then(|chain| dependencies.chain_diffs.get(usize::from(*chain)))
             .is_some_and(|diff| *diff == 0 || has(u16::from(*diff)))
     };
-    chain_proven && dependencies.frame_diffs.iter().copied().all(has)
+    chain_proven
+        && dependencies
+            .frame_diffs
+            .iter()
+            .copied()
+            .all(|diff| diff != 0 && has(diff))
 }

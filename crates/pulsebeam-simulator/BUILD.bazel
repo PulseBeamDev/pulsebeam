@@ -142,6 +142,21 @@ py_test(
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
+# Reuse the media_fast case when checking the branch lease projection in isolation.
+py_test(
+    name = "branch_lifetime_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
+        "--filter", "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//crates/pulsebeam:__pkg__"],
+)
+
 test_suite(name = "property_corpus_contract", tests = [":media_fast"])
 
 py_test(

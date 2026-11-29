@@ -175,6 +175,55 @@ fn sender_keeps_fixed_offsets_on_backpressure_and_fails_without_replanning() {
 }
 
 #[test]
+fn a_lost_tail_expires_at_the_original_deadline_and_the_next_transfer_completes() {
+    use super::super::tests::{SLICED_DATA_FIXTURE_BYTES, canonical_fixture};
+    use pulsebeam_core::fabric::Profile;
+
+    let now = Instant::now();
+    let mut sender = Sender::new(framing(), BINDING);
+    let mut receiver = Receiver::new(framing(), BINDING);
+    let mut frames = Vec::new();
+    let mut send = |at, packet| {
+        sender.start(at, packet).unwrap();
+        for expected in [SendProgress::Partial, SendProgress::Admitted] {
+            assert_eq!(
+                sender.offer_with(at, |wire| {
+                    frames.push(wire.to_vec());
+                    Ok(())
+                }),
+                Ok(expected)
+            );
+        }
+        std::mem::take(&mut frames).try_into().unwrap()
+    };
+    let packet = canonical_fixture(Profile::Data, SLICED_DATA_FIXTURE_BYTES);
+    let [head, tail]: [Vec<u8>; 2] = send(now, packet.clone());
+    assert_eq!(receiver.receive(now, &head), Ok(None));
+    let deadline = now.checked_add(LIFETIME).unwrap();
+    let just_before = deadline.checked_sub(Duration::from_nanos(1)).unwrap();
+
+    // An identical valid tail is still usable one tick before the deadline.
+    let mut on_time = Receiver::new(framing(), BINDING);
+    assert_eq!(on_time.receive(now, &head), Ok(None));
+    let complete = on_time.receive(just_before, &tail).unwrap().unwrap();
+    assert_eq!(complete.as_ref(), packet.as_ref());
+    assert_eq!(on_time.receive(just_before, &tail), Ok(None));
+
+    // A normal duplicate of the head does not extend the lost tail's lifetime.
+    assert_eq!(receiver.receive(just_before, &head), Ok(None));
+    assert_eq!(receiver.next_deadline(), Some(deadline));
+    assert_eq!(receiver.receive(deadline, &tail), Ok(None));
+    assert_eq!(receiver.next_deadline(), None);
+    assert_eq!(receiver.receive(deadline, &head), Ok(None));
+
+    let [head, tail] = send(deadline, packet.clone());
+    assert_eq!(receiver.receive(deadline, &tail), Ok(None));
+    let complete = receiver.receive(deadline, &head).unwrap().unwrap();
+    assert_eq!(complete.as_ref(), packet.as_ref());
+    assert_eq!(receiver.next_deadline(), None);
+}
+
+#[test]
 fn slice_count_and_live_id_budget_poison_instead_of_admitting_partial_bytes() {
     let mut receiver = Receiver::new(framing(), BINDING);
     let now = Instant::now();

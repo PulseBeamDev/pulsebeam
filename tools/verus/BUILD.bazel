@@ -10,7 +10,9 @@ py_library(
     imports = ["."],
     deps = ["//tools:proof_receipt"],
     visibility = [
+        "//agents/pulsebeam-agent-core:__pkg__",
         "//crates/pulsebeam:__pkg__",
+        "//crates/pulsebeam-rtc:__pkg__",
         "//crates/pulsebeam-runtime:__pkg__",
         "//crates/pulsebeam-transport:__pkg__",
         "//tools:__pkg__",

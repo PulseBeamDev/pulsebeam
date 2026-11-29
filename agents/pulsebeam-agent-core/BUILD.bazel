@@ -1,4 +1,5 @@
 load("//tools:kani.bzl", "standalone_kani_test")
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "crate_edition")
 load("//tools:wasm-deps.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
@@ -76,6 +77,18 @@ standalone_kani_test(
         "leaf": "src/data_v1/assembly.rs",
     },
     deps = ["//tools:kani_runner"],
+)
+
+verus_proof_test(
+    name = "session_effect_transition_proof",
+    main = "qa/session_effect_contract.py",
+    source = "src/session_effect.rs",
+    fragments = ["qa/session_effect_proof.rs"],
+)
+
+test_suite(
+    name = "session_effect_proof",
+    tests = [":session_effect_transition_proof", ":unit_tests"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-core"])

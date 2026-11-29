@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ReceiveStream, ReceiverReport, ReceptionCounts};
+use super::{ReceiveStream, ReceptionCounts};
+
+const LOCAL_REPORTER: u32 = 0x1122_3344;
+const REMOTE_SOURCE: u32 = 0xa1b2_c3d4;
 
 struct Arrival {
     sequence: u64,
@@ -55,7 +58,7 @@ impl Ledger {
         u32::try_from(numerator / denominator).unwrap()
     }
 
-    fn check_report(&mut self, actual: ReceiverReport, at: Duration, clock_rate: u32) {
+    fn report_bytes(&self, at: Duration, clock_rate: u32, expected_reporter: u32) -> Vec<u8> {
         fn span(sequences: &BTreeSet<u64>) -> u64 {
             sequences
                 .first()
@@ -80,28 +83,22 @@ impl Ledger {
                 + u64::from(elapsed.subsec_nanos()) * 65_536 / 1_000_000_000;
             ((ntp >> 16) as u32, u32::try_from(delay).unwrap())
         });
-        assert_eq!(
-            actual.interval.fraction_lost(),
-            fraction_lost,
-            "fraction lost at {at:?}"
-        );
-        assert_eq!(
-            actual,
-            ReceiverReport {
-                interval: ReceptionCounts {
-                    expected: interval_expected,
-                    received: interval_received,
-                },
-                cumulative_lost: i32::try_from(total_expected).unwrap()
-                    - i32::try_from(all.len()).unwrap(),
-                highest_sequence: u32::try_from(*all.last().unwrap()).unwrap(),
-                jitter: self.jitter(clock_rate),
-                last_sender_report: stamp,
-                delay_since_last_sender_report: delay,
-            },
-            "report at {at:?}, {clock_rate} Hz"
-        );
-        self.reported = self.arrivals.len();
+        let cumulative_lost =
+            i32::try_from(total_expected).unwrap() - i32::try_from(all.len()).unwrap();
+        let mut expected = vec![0x81, 201, 0, 7];
+        expected.extend_from_slice(&expected_reporter.to_be_bytes());
+        expected.extend_from_slice(&REMOTE_SOURCE.to_be_bytes());
+        let [_, high, mid, low] = cumulative_lost.to_be_bytes();
+        expected.extend_from_slice(&[fraction_lost, high, mid, low]);
+        for field in [
+            u32::try_from(*all.last().unwrap()).unwrap(),
+            self.jitter(clock_rate),
+            stamp,
+            delay,
+        ] {
+            expected.extend_from_slice(&field.to_be_bytes());
+        }
+        expected
     }
 }
 
@@ -147,9 +144,28 @@ impl Scenario {
     fn report(&mut self, ms: u64) {
         let at = Duration::from_millis(ms);
         let now = self.start + at;
-        let actual = self.stream.take_report(now).unwrap();
-        self.ledger.check_report(actual, at, self.clock_rate);
-        assert!(self.stream.take_report(now).is_none());
+        let actual = self
+            .stream
+            .poll_control(now, LOCAL_REPORTER, REMOTE_SOURCE)
+            .unwrap();
+        assert_eq!(
+            actual,
+            self.ledger
+                .report_bytes(at, self.clock_rate, LOCAL_REPORTER),
+            "report at {at:?}, {} Hz",
+            self.clock_rate
+        );
+        // Same valid local bytes, same oracle, only the expected reporter is wrong.
+        assert_ne!(
+            actual,
+            self.ledger.report_bytes(at, self.clock_rate, REMOTE_SOURCE)
+        );
+        self.ledger.reported = self.ledger.arrivals.len();
+        assert!(
+            self.stream
+                .poll_control(now, LOCAL_REPORTER, REMOTE_SOURCE)
+                .is_none()
+        );
     }
 }
 

@@ -1057,6 +1057,11 @@ impl MediaEgress {
         self.controller.diagnostics().flight_peak
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_handoff_accounting(&self) -> (u128, u64) {
+        (self.controller.diagnostics().charged_bytes, self.next_twcc)
+    }
+
     pub(crate) fn observe_bytes_in_flight(&mut self, bytes: u64) {
         self.controller.observe_bytes_in_flight(bytes);
     }
@@ -2844,6 +2849,7 @@ mod tests {
     use super::*;
 
     mod cc;
+    mod rtcp_reporting;
 
     fn audio_egress(start: Instant) -> MediaEgress {
         let facts = EgressSenderFacts {
@@ -3479,15 +3485,20 @@ mod tests {
             );
         }
         let scope = crate::MediaScope::new(std::num::NonZeroU128::MIN);
-        egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
-        egress.request_keyframe(crate::rtcp::KeyframeRequest {
+        let pli = crate::rtcp::KeyframeRequest {
             media_ssrc: ssrc,
             fir: None,
-        });
+        };
+        egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
+        for _ in 0..3 {
+            egress.request_keyframe(pli);
+        }
+        assert_eq!(egress.keyframe_ready.len(), 1);
         egress.senders.get_mut(&1).unwrap().media_scope = None;
         assert!(
             matches!(egress.poll_event(), Some(Event::ScopedKeyframeRequested { scope: queued }) if queued == scope)
         );
+        assert!(egress.poll_event().is_none());
         assert_eq!(egress.senders[&1].fir_sequences.len(), 257);
         assert_eq!(egress.runtime_bytes, egress.max_runtime_bytes);
         egress.request_keyframe(request(257, 0));
@@ -3538,6 +3549,16 @@ mod tests {
             Some(Event::KeyframeRequested { .. })
         ));
         assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
+        egress.senders.get_mut(&1).unwrap().media_scope = Some(scope);
+        egress.request_keyframe(pli);
+        assert_eq!(egress.keyframe_ready.len(), 1);
+        egress.retire_scope(scope);
+        assert!(egress.keyframe_ready.is_empty());
+        assert!(egress.senders[&1].keyframe_scope.is_none());
+        egress.request_keyframe(pli);
+        assert!(egress.poll_event().is_none());
+        assert_eq!(egress.runtime_bytes, runtime_owned_bytes(&egress));
+
         let first = egress.senders[&1].runtime_bytes;
         let update = egress
             .stage_configuration(&[], &[7; 32], &[ssrc], false)
@@ -4383,19 +4404,27 @@ mod tests {
             },
         );
         assert!(egress.poll_event().is_none());
-        for sequence in [u32::MAX - 1, u32::MAX, 0, 2, 1, 2] {
+        for (millis, sequence) in (0..).zip([u32::MAX - 1, u32::MAX, 0, 2, 1, 2]) {
             egress.observe_receipt(
-                start,
+                start + Duration::from_millis(millis),
                 crate::rtcp::ReportReceipt {
                     ssrc,
                     highest_sequence: sequence,
                 },
             );
         }
+        for rate in [64_000, 128_000, 96_000] {
+            egress.update_estimate(rate);
+        }
+        assert!(
+            matches!(egress.poll_event(), Some(Event::BandwidthEstimate(rate))
+            if rate.as_bps() == 96_000)
+        );
         assert!(
             matches!(egress.poll_event(), Some(Event::ReceiverReport(report))
             if report.mid.as_ref() == "audio" && report.ssrc == ssrc
-                && report.arrival == start && report.extended_highest_sequence == 2)
+                && report.arrival == start + Duration::from_millis(3)
+                && report.extended_highest_sequence == 2)
         );
         assert!(
             egress.poll_event().is_none(),
@@ -4412,6 +4441,16 @@ mod tests {
             egress.poll_event().is_none(),
             "a delayed old report cannot reverse progress"
         );
+        let receipt = crate::rtcp::ReportReceipt {
+            ssrc,
+            highest_sequence: 3,
+        };
+        egress.observe_receipt(start, receipt);
+        assert_eq!(egress.report_ready.len(), 1);
+        egress.retire_sender(1);
+        assert!(egress.report_ready.is_empty());
+        egress.observe_receipt(start, receipt);
+        assert!(egress.poll_event().is_none());
     }
 
     #[test]
@@ -4433,63 +4472,5 @@ mod tests {
         assert_eq!(&wire[8..20], &[0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 3]);
         sender.highest_sender_report = Some(extended + 1);
         assert!(canonical_report(sender, time).is_none());
-    }
-
-    #[test]
-    fn sender_report_correspondence_preserves_wire_facts() {
-        let start = Instant::now();
-        let mut egress = audio_egress(start);
-        let sender = egress.senders.get_mut(&1).unwrap();
-        sender.latest_rtp = Some(u64::from(u32::MAX) - 11_999);
-        sender.canonical_offset = Some(0);
-        sender.committed_packets = 2;
-        sender.committed_payload_bytes = 777;
-        let (timestamp, packet) = canonical_report(
-            sender,
-            crate::SenderReportTime {
-                opus_rtp: 12_000,
-                video_rtp: 0,
-                ntp_seconds: 2_208_988_817,
-                ntp_fraction: 3 << 30,
-            },
-        )
-        .unwrap();
-        assert_eq!(timestamp, u64::from(u32::MAX) + 12_001);
-        assert_eq!(u32::from_be_bytes(packet[20..24].try_into().unwrap()), 2);
-        assert_eq!(u32::from_be_bytes(packet[24..28].try_into().unwrap()), 777);
-        let parsed = crate::rtcp::parse(
-            &packet,
-            start,
-            crate::transport::PathEpoch::from_value(1),
-            None,
-        )
-        .unwrap();
-        assert!(
-            matches!(&parsed.lifecycle[1], crate::rtcp::LifecycleFact::Cname { ssrc, cname }
-            if *ssrc == sender.ssrc && cname.as_ref() == sender.facts.rtcp.as_ref().unwrap().cname)
-        );
-        let arrival = start + Duration::from_secs(2);
-        let mut ingress = crate::ingress::IngressOwner::new(
-            Box::new([]),
-            4_096,
-            crate::ConnectionLimits::DEFAULT_MAX_RECEIVE_RUNTIME_BYTES,
-            99,
-            [b'r'; 32],
-            crate::receive_feedback::ReceiveFeedback::new(None, start),
-        )
-        .unwrap();
-        ingress.accept_rtcp(
-            arrival,
-            packet,
-            crate::transport::PathEpoch::from_value(1),
-            None,
-            None,
-        );
-        assert!(
-            matches!(ingress.poll_event(), Some(Event::SenderReport(report))
-            if report.ssrc == sender.ssrc && report.arrival == arrival
-                && report.ntp_seconds == 2_208_988_817 && report.ntp_fraction == 3 << 30
-                && report.rtp_timestamp == 12_000)
-        );
     }
 }

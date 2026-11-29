@@ -1586,6 +1586,131 @@ mod tests {
         assert!(!transport.encodings.contains_key(&2.into()));
     }
 
+    #[test]
+    fn scoped_rtp_patch_commits_sender_projection_only_after_rtc_admission() {
+        use pulsebeam_rtc::{
+            PacketFeedbackKind, RtcpParameters, RtpBinding, RtpCapabilities, RtpCodec,
+            RtpCodecCapability, RtpCodecParameters, RtpConfigurationError, RtpConfigurationPatch,
+            RtpEncoding, RtpExtensionMapping,
+        };
+        use std::collections::BTreeSet;
+
+        let accepted = crate::control::application_only_test_connection();
+        let mut transport = RtcDriver::new(
+            accepted,
+            8,
+            Instant::now(),
+            #[cfg(feature = "sim")]
+            tracing::Span::none(),
+        );
+        let parameters = RtpCodecParameters {
+            name: "vp8".into(),
+            clock_rate: 90_000,
+            channels: None,
+            fmtp: Default::default(),
+            feedback: BTreeSet::from(["transport-cc".into(), "nack".into()]),
+        };
+        let extensions = [pulsebeam_rtc::MID_EXTENSION, pulsebeam_rtc::TWCC_EXTENSION];
+        transport
+            .rtc
+            .set_rtp_capabilities(RtpCapabilities {
+                codecs: vec![RtpCodecCapability {
+                    parameters: parameters.clone(),
+                    repair: true,
+                }],
+                extensions: extensions.into_iter().map(str::to_owned).collect(),
+                feedback: PacketFeedbackKind::TransportWide,
+                limits: Default::default(),
+            })
+            .unwrap();
+        let compiler = transport.rtc.rtp_binding_compiler().unwrap();
+        let binding = |mid: &str, ssrc, repair| RtpBinding {
+            mid: mid.into(),
+            kind: MediaKind::Video,
+            codec: RtpCodec {
+                payload_type: 96,
+                repair_payload_type: Some(97),
+                parameters: parameters.clone(),
+            },
+            encodings: vec![RtpEncoding {
+                primary: ssrc,
+                repair: Some(repair),
+                rid: None,
+                active: true,
+            }],
+            extensions: extensions
+                .into_iter()
+                .zip([1, 2])
+                .map(|(uri, id)| RtpExtensionMapping {
+                    id,
+                    uri: uri.into(),
+                })
+                .collect(),
+            rtcp: RtcpParameters {
+                cname: "patch-fixture".into(),
+                reduced_size: false,
+            },
+            extmap_allow_mixed: None,
+        };
+        let patch = |inbound, outbound, remove_encodings| {
+            compiler
+                .compile_patch(RtpConfigurationPatch {
+                    inbound,
+                    outbound,
+                    remove_encodings,
+                })
+                .unwrap()
+        };
+        let old = binding("old", 100, 101);
+        let keep = binding("keep", 300, 301);
+        let old_mid = Mid::from("old");
+        let keep_mid = Mid::from("keep");
+        let new = binding("new", 400, 401);
+        transport
+            .update_compiled_rtp(patch(
+                vec![binding("input", 200, 201)],
+                vec![old.clone(), keep],
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        for (mid, index) in [(old_mid, 42), (keep_mid, 72)] {
+            transport.senders.get_mut(&mid).unwrap().highest_accepted = Some(index);
+        }
+        let before = transport.rtc.rtp_configuration();
+        transport.rtc_needs_drain = false;
+        assert_eq!(
+            transport.update_compiled_rtp(patch(
+                vec![],
+                vec![new.clone(), binding("collision", 201, 202)],
+                BTreeSet::from([100]),
+            )),
+            Err(RtpConfigurationError::Collision)
+        );
+        assert_eq!(transport.rtc.rtp_configuration(), before);
+        assert!(!transport.rtc_needs_drain);
+        assert_eq!(transport.senders.len(), 2);
+        assert_eq!(transport.senders[&old_mid].highest_accepted, Some(42));
+        assert_eq!(transport.senders[&keep_mid].highest_accepted, Some(72));
+
+        let mut paused = old.clone();
+        paused.encodings[0].active = false;
+        transport
+            .update_compiled_rtp(patch(vec![], vec![paused], BTreeSet::new()))
+            .unwrap();
+        assert_eq!(transport.senders[&old_mid].highest_accepted, Some(42));
+        transport
+            .update_compiled_rtp(patch(vec![], vec![new], BTreeSet::from([100])))
+            .unwrap();
+        assert!(!transport.senders.contains_key(&old_mid));
+        assert_eq!(transport.senders[&Mid::from("new")].highest_accepted, None);
+        assert_eq!(transport.senders[&keep_mid].highest_accepted, Some(72));
+        assert_eq!(
+            transport.update_compiled_rtp(patch(vec![], vec![old], BTreeSet::new())),
+            Err(RtpConfigurationError::Collision)
+        );
+        assert!(!transport.senders.contains_key(&old_mid));
+    }
+
     fn extensions(values: RtpExtensions) -> Vec<RtpExtension> {
         let mappings = [pulsebeam_rtc::RtpExtensionInfo {
             id: 1,

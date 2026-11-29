@@ -941,18 +941,18 @@ impl Sender {
     }
 
     fn retire_from_flight(&mut self, sent_id: SentPacketId) {
+        let total = self.bytes_in_flight;
         let Some(entry) = self.entry_mut(sent_id) else {
             return;
         };
-        if entry.in_flight {
-            entry.in_flight = false;
-            let wire_len = entry.wire_len as u64;
+        if let Some(remaining) = flight::retire(&mut entry.in_flight, total, entry.wire_len as u64)
+        {
             let (space, sequence) = (entry.space, entry.packet_sequence);
             if let Some(source) = self.spaces.get_mut(&space) {
                 source.remove_in_flight(sequence, sent_id);
             }
-            self.bytes_in_flight = self.bytes_in_flight.saturating_sub(wire_len);
-            self.inputs.bytes_in_flight = self.bytes_in_flight;
+            self.bytes_in_flight = remaining;
+            self.inputs.bytes_in_flight = remaining;
         }
     }
 

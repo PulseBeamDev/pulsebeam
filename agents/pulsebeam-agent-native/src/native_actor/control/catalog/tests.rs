@@ -1,4 +1,22 @@
 use super::*;
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Wake, Waker},
+};
+
+#[derive(Default)]
+struct ObservedWake(AtomicBool);
+
+impl Wake for ObservedWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 #[tokio::test]
 async fn terminal_transfer_preserves_error_after_core_slot_and_native_registration_release() {
@@ -36,4 +54,34 @@ async fn terminal_transfer_preserves_error_after_core_slot_and_native_registrati
     assert!(updates.next().unwrap().await.is_none());
     core.close_catalog_watch(owner, &observer);
     assert_eq!(observer.state(), final_state);
+    let released = Arc::downgrade(&observer);
+    drop(observer);
+    assert!(released.upgrade().is_none());
+
+    let (replacement_owner, replacement) = core
+        .open_catalog_watch("room".into(), WatchConfig::default())
+        .unwrap();
+    assert_ne!(replacement_owner, owner);
+    let replacement_updates = replacement.updates().unwrap();
+    let initial = replacement_updates.next().unwrap().await.unwrap();
+    assert_eq!(initial.status, WatchStatus::Loading);
+    let mut pending = Box::pin(replacement_updates.next().unwrap());
+    let observed = Arc::new(ObservedWake::default());
+    let waker = Waker::from(observed.clone());
+    assert!(
+        pending
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    core.watch_terminated(owner.id(), final_state);
+    assert!(!observed.0.load(Ordering::Relaxed));
+    assert_eq!(replacement.state(), initial);
+    assert!(updates.next().unwrap().await.is_none());
+
+    core.close_catalog_watch(replacement_owner, &replacement);
+    assert!(observed.0.load(Ordering::Relaxed));
+    assert_eq!(pending.await.unwrap().status, WatchStatus::Closed);
+    assert!(replacement_updates.next().unwrap().await.is_none());
 }

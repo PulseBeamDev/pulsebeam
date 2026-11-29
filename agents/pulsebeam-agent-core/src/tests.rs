@@ -4518,6 +4518,10 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
         panic!("serialized retry")
     };
     assert_eq!(retried, payload);
+    // A late success for the very same bytes is not a success for the retry.
+    acknowledge_send(&mut agent, generation, control, second_send);
+    acknowledge_send(&mut agent, generation, first.channel, retry);
+    assert!(agent.next_effect_after_turn().is_none());
     acknowledge_send(&mut agent, generation, control, retry);
     assert_ne!(retirement_revision, agent.snapshot().desired_revision);
     assert!(
@@ -4532,6 +4536,70 @@ fn pending_control_fences_completion_before_a_replacement_lifetime() {
         .unwrap();
     acknowledge_send(&mut agent, generation, control, retry);
     assert_eq!(agent.snapshot().desired_revision, 4);
+}
+
+#[test]
+fn session_cutoffs_drop_pending_effect_credit_without_restoring_signaling() {
+    use pulsebeam_proto::state;
+
+    for cutoff in [
+        Some(AgentCommand::Disconnect),
+        Some(AgentCommand::LeaveRoom),
+        None,
+    ] {
+        let (mut agent, generation, control) = native_connection::connected(TopicRegistrations {
+            publishers: vec![publisher("state", TopicMode::Latest)],
+            subscribers: vec![],
+        });
+        let (_, operation, _) =
+            native_connection::prepare_data_pending(&mut agent, generation, control);
+        if let Some(command) = cutoff {
+            let leave = matches!(command, AgentCommand::LeaveRoom);
+            agent.command(command).unwrap();
+            assert_eq!(agent.snapshot().connection, ConnectionState::Closing);
+            if leave {
+                assert!(agent.snapshot().desired_room.is_none());
+                assert!(agent.snapshot().room_id.is_none());
+            }
+        } else {
+            native_connection::observe(
+                &mut agent,
+                generation,
+                control,
+                vec![native_connection::session(
+                    1,
+                    Some(state::CloseReason::AuthorizationRevoked),
+                )],
+            );
+            assert_eq!(
+                agent.snapshot().connection,
+                ConnectionState::TerminalFailure
+            );
+            assert_eq!(
+                agent.snapshot().terminal_failure.as_ref().unwrap().class,
+                FailureClass::Authorization,
+            );
+        }
+        while agent.next_effect_after_turn().is_some() {}
+        let before = agent.snapshot().clone();
+        acknowledge_send(&mut agent, generation, control, operation);
+        agent
+            .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
+                operation,
+                generation,
+                channel: control,
+                message: "late completion".into(),
+            }))
+            .unwrap();
+        native_connection::observe(
+            &mut agent,
+            generation,
+            control,
+            vec![native_connection::grant(99)],
+        );
+        assert_eq!(agent.snapshot(), &before);
+        assert!(agent.next_effect_after_turn().is_none());
+    }
 }
 
 #[test]

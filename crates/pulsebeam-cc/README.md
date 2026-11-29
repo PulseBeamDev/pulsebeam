@@ -70,6 +70,13 @@ physical-capacity estimate. The host owns media allocation and authentication.
 
 ## Provenance and verification
 
+Run `./bazel test --config=local //crates/pulsebeam-cc:pacer_proof` to check
+complete-packet admission, the debt deadline, and accepted-byte accounting in
+both RTC and the WAN session. The owner checks assume the caller serializes
+readiness, the transport result, and commit. They do not prove throughput or
+network delivery. The simulator's `tests::bwe` cases check observed media and
+capacity or shared-link behavior on named link profiles.
+
 The Rust sources originate from `pulsebeam-rtc` at repository commit
 `14fd653774f61c7bb6de261d306b362fc0be39b4`. They adapt libwebrtc revision
 `7cfcf6dc8e6573d09d967d1641fc7bbcf65bd499`. Upstream `LICENSE` and `PATENTS`

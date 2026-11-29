@@ -9,7 +9,7 @@ use pulsebeam_proto::{
     state::{self as wire, codec, validation},
 };
 
-use crate::{MediaSlot, SignalingError, TrackSelector};
+use crate::{MediaSlot, SignalingError, TrackSelector, session_effect};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Resource {
@@ -174,9 +174,9 @@ impl Owned {
     }
 
     fn awaiting_evaluation(&self) -> bool {
-        self.confirmed
-            .as_ref()
-            .is_none_or(|state| state.evaluated_revision < self.sent_revision)
+        self.confirmed.as_ref().is_none_or(|state| {
+            !session_effect::evaluation_covers(state.evaluated_revision, self.sent_revision)
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -1555,18 +1555,17 @@ impl NativeState {
         }
         let owned = self.owned.get(&target.reference?)?;
         let state = owned.confirmed.as_ref()?;
-        if owned.retiring || state.evaluated_revision < owned.sent_revision {
+        let wire::confirmed_state::Value::Owned(live) = state.value.as_ref()? else {
             return None;
-        }
-        match state.value.as_ref()? {
-            wire::confirmed_state::Value::Owned(live)
-                if live.execution == wire::ExecutionStatus::Installed as i32
-                    && live.spec.as_ref()?.settings.as_ref()?.enabled == Some(true) =>
-            {
-                Some(live)
-            }
-            _ => None,
-        }
+        };
+        session_effect::credit_installed(
+            owned.retiring,
+            state.evaluated_revision,
+            owned.sent_revision,
+            live.execution == wire::ExecutionStatus::Installed as i32,
+            live.spec.as_ref()?.settings.as_ref()?.enabled == Some(true),
+        )
+        .then_some(live)
     }
 
     pub(crate) fn converged(&self, resource: &Resource) -> bool {
@@ -1580,7 +1579,7 @@ impl NativeState {
             return false;
         };
         owned.confirmed.as_ref().is_some_and(|state| {
-            state.evaluated_revision >= owned.sent_revision
+            session_effect::evaluation_covers(state.evaluated_revision, owned.sent_revision)
                 && state.rejection.is_none()
                 && accepted_spec(state).is_some_and(|spec| specs_equal(spec, &target.spec))
         })

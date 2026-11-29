@@ -1,0 +1,60 @@
+"""Check that both WAN transport and Link reach their window witnesses."""
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from tools.proof_receipt import proof_identity, require, write_receipt
+
+
+OWNER = "//crates/pulsebeam-link:wan_window_proof"
+WITNESSES = {
+    "link": ("wan::tests::exact_window_ack_gates_link_delivery_of_full_position",),
+    "transport": (
+        "dtls_srtp::srtp::wan::session::tests::live_deadline_renewal_keeps_window_without_extending_prepared_packets",
+        "dtls_srtp::srtp::wan::tests::queued_ciphertext_is_fenced_by_mtu_path_lease_and_window_retirement",
+        "dtls_srtp::srtp::wan::tests::mutually_pinned_dtls_drives_a_directional_lease_and_protected_media",
+    ),
+}
+
+
+def main():
+    binaries = dict(zip(WITNESSES, (Path(arg).absolute() for arg in sys.argv[1:]), strict=True))
+    for owner, binary in binaries.items():
+        cases = WITNESSES[owner]
+        run = subprocess.run(
+            [binary, "--exact", "--test-threads=1", *cases],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        print(run.stdout + run.stderr, end="", flush=True)
+        reached = re.findall(r"^test (.+) \.\.\. ok$", run.stdout, re.M)
+        require(run.returncode == 0 and sorted(reached) == sorted(cases),
+                f"{owner}: expected each WAN window witness to pass exactly once")
+
+    sources = {}
+    for name, path in {"driver": Path(__file__), **binaries}.items():
+        with path.open("rb") as stream:
+            sources[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    cases = tuple(case for group in WITNESSES.values() for case in group)
+    identity = proof_identity(
+        owner=OWNER, engine="rust-libtest-wan-window", sources=sources,
+        features=("native-dtls-srtp", "directional-window", "socket-handoff-outcome"),
+        tools={"rust-libtest": "embedded in Bazel Rust test binaries"}, properties=cases,
+    )
+    write_receipt(
+        Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]), identity,
+        domain="Bounded owner traces for authenticated establishment, lease renewal, typed window install and exact socket outcomes.",
+        trust=(
+            "Virtual time and local queues distinguish lease/authority from successful operation of an actual host network.",
+            "The host owns nonfragmentation, the MTU error oracle and exact reporting of kernel acceptance.",
+            "Regional reachability and shard installation are established by their own witnesses.",
+        ),
+        cost={"witnesses": len(cases)},
+    )
+
+
+if __name__ == "__main__":
+    main()

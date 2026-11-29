@@ -476,7 +476,7 @@ async fn flow(
         .copied()
         .find(|addr| addr.is_ipv4() == remote.ip().to_canonical().is_ipv4())
         .unwrap_or(socket_local);
-    let (mut reader, mut writer) = tcp::split(stream, limits.max_frame_bytes)?;
+    let (mut reader, writer) = tcp::split(stream, limits.max_frame_bytes)?;
     let cancel = shutdown.child_token();
     let handshake = async {
         let mut nulls = 0usize;
@@ -539,8 +539,8 @@ async fn flow(
         _ = shutdown.cancelled() => return Ok(()),
         result = time::timeout(limits.first_stun_timeout, handshake) => result??,
     };
-    let (route, sender, mut outgoing, _active) = adopted;
-    let read = async {
+    let (route, sender, outgoing, _active) = adopted;
+    let read = async move {
         let mut nulls = 0usize;
         loop {
             let packet = match time::timeout(limits.stalled_io_timeout, reader.recv()).await {
@@ -575,9 +575,30 @@ async fn flow(
             }
         }
     };
+    drive_adopted(
+        writer,
+        outgoing,
+        read,
+        &cancel,
+        limits.stalled_io_timeout,
+        async |writer: &mut tcp::Writer, packet| writer.send(packet).await,
+    )
+    .await
+}
+
+// The writer, in-flight send and queue are all owned by this incarnation.
+// Leaving the select retires them together, rather than retrying on a new flow.
+async fn drive_adopted<W>(
+    mut writer: W,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    read: impl Future<Output = io::Result<()>>,
+    cancel: &CancellationToken,
+    stalled_io_timeout: Duration,
+    mut send: impl AsyncFnMut(&mut W, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let write = async {
         while let Some(packet) = outgoing.recv().await {
-            match time::timeout(limits.stalled_io_timeout, writer.send(&packet)).await {
+            match time::timeout(stalled_io_timeout, send(&mut writer, &packet)).await {
                 Ok(result) => result?,
                 Err(error) => {
                     metrics::counter!("ice_tcp_stalled_write_close").increment(1);

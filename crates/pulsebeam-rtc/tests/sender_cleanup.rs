@@ -100,7 +100,7 @@ fn discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering() {
     fixture.set_desired_bitrate(None);
     let warmup = fixture.send_fragmented_video_source(None);
     write_frame(&mut fixture, &warmup, 1_000);
-    fixture.receive_video_frame();
+    let warmup_frame = fixture.receive_video_frame();
     fixture.drive_for(Duration::from_millis(200));
     let committed = fixture.connection.stats().senders[0].transmitted_packets;
     let sources = fixture.send_fragmented_video_source(None);
@@ -130,6 +130,8 @@ fn discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering() {
         committed + u64::try_from(sources.len()).unwrap()
     );
     let primary_ssrc = fixture.receive_video_wire_header().ssrc;
+    let [primary, rtx_ssrc] = fixture.installed_answer_fid(&fixture.sender_mid);
+    assert_eq!(primary_ssrc, primary);
     assert!(fixture.impairment_counts().1 > 0);
     let discarded_index = first + u64::try_from(sources.len()).unwrap();
     let mid = fixture.sender_mid.clone();
@@ -146,6 +148,7 @@ fn discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering() {
         .discard_pending_rtp(&mid)
         .expect("discard only pending originals");
     fixture.configure_impairment(RtpImpairment::Random { per_mille: 0 });
+    let before_repair = fixture.connection.stats();
     fixture.drive_for(Duration::from_millis(700));
     let repairs = fixture
         .take_video_wire_packets()
@@ -157,8 +160,9 @@ fn discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering() {
         "authenticated native NACK produces RTX after queue clearing"
     );
     let mut previous = padding.last().unwrap();
+    assert_eq!(previous.ssrc, rtx_ssrc);
     for packet in &repairs {
-        assert_eq!(packet.ssrc, previous.ssrc);
+        assert_eq!(packet.ssrc, rtx_ssrc);
         assert!(
             (1..32_768).contains(
                 &packet
@@ -175,7 +179,25 @@ fn discarding_uncommitted_work_preserves_native_repairs_and_rtx_numbering() {
             .iter()
             .any(|(_, kind)| matches!(kind, TransmitKind::Repair { .. }))
     );
-    fixture.receive_video_frame();
+    let after_repair = fixture.connection.stats();
+    let repair_bytes: u64 = repairs
+        .iter()
+        .map(|packet| u64::try_from(packet.wire_bytes).unwrap())
+        .sum();
+    assert_eq!(
+        after_repair.connection.transmitted_rtp_bytes,
+        before_repair.connection.transmitted_rtp_bytes + repair_bytes,
+        "committed repairs count as protected RTP bytes"
+    );
+    assert_eq!(
+        after_repair.connection.transmitted_padding_bytes,
+        before_repair.connection.transmitted_padding_bytes
+    );
+    assert_eq!(
+        after_repair.senders, before_repair.senders,
+        "RTX does not increment original packet or payload counters"
+    );
+    assert_eq!(fixture.receive_video_frame().data, warmup_frame.data);
     let next = fixture.send_fragmented_video_source(None);
     write_frame(&mut fixture, &next, discarded_index + 1);
     let header = fixture.receive_video_wire_header();

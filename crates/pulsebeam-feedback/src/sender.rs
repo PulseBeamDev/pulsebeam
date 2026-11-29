@@ -867,10 +867,12 @@ impl Sender {
             }
             if !entry.acknowledgment.is_terminal() && self.active_epoch != Some(entry.path_epoch) {
                 entry.acknowledgment = Acknowledgment::Retired;
-                if entry.in_flight {
-                    entry.in_flight = false;
-                    self.bytes_in_flight =
-                        self.bytes_in_flight.saturating_sub(entry.wire_len as u64);
+                if let Some(remaining) = flight::retire(
+                    &mut entry.in_flight,
+                    self.bytes_in_flight,
+                    entry.wire_len as u64,
+                ) {
+                    self.bytes_in_flight = remaining;
                 }
             }
         }
@@ -1071,5 +1073,6 @@ fn feedback_status_count(report: &SendReport<'_>) -> usize {
     }
 }
 mod feedback;
+mod flight;
 #[cfg(test)]
 mod tests;

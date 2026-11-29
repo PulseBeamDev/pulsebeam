@@ -523,8 +523,9 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         })
         .unwrap(),
     );
+    let audio_candidate = candidate.id();
     context
-        .finish(candidate.id(), client::ApplyOutcome::Applied)
+        .finish(audio_candidate, client::ApplyOutcome::Applied)
         .unwrap();
     let sink = transceiver.receiver().attach_encoded_audio_sink().unwrap();
     pump.audio(&source, 5);
@@ -658,7 +659,7 @@ fn sctp_bootstrap_reconciles_dynamic_media_and_repair_without_server_sdp() {
         &mut context,
         &mut pump,
         &source,
-        &configuration,
+        (&configuration, &sink, audio_candidate),
     );
     assert!(pump.feedback > feedback_before_video);
     let final_message = DataChannelMessage::text("after encodings and repair");
@@ -1052,6 +1053,24 @@ fn publication_passage(pump: &Pump<'_>, start: usize, binding: &RtpBinding) {
     }
 }
 
+fn assert_reference_audio_passage(
+    pump: &Pump<'_>,
+    start: usize,
+    sink: &EncodedAudioSink,
+    reference: &RtpBinding,
+) {
+    publication_passage(pump, start, reference);
+    let mut frames = 0;
+    while let Some(frame) = sink.try_next_frame() {
+        assert_eq!(frame.data, [0xf8, 0xff, 0xfe, 0]);
+        frames += 1;
+    }
+    assert!(
+        frames > 0,
+        "new native delivery on the unaffected audio binding"
+    );
+}
+
 fn encoding_cycles(
     world: &ControlledWorld,
     peer: &PeerConnection,
@@ -1059,8 +1078,9 @@ fn encoding_cycles(
     context: &mut client::Context,
     pump: &mut Pump<'_>,
     audio: &EncodedAudioSource,
-    reference: &RtpConfiguration,
+    reference: (&RtpConfiguration, &EncodedAudioSink, client::CandidateId),
 ) {
+    let (reference, audio_sink, stale_candidate) = reference;
     let codecs: Vec<_> = peer
         .video_sender_capabilities()
         .unwrap()
@@ -1144,9 +1164,16 @@ fn encoding_cycles(
         })
         .unwrap(),
     );
+    let live_audio = context.bindings().unwrap().clone();
+    assert_eq!(
+        context.finish(stale_candidate, client::ApplyOutcome::Applied),
+        Err(client::Error::CandidateState)
+    );
+    assert_eq!(context.bindings().unwrap(), &live_audio);
     context
         .finish(candidate.id(), client::ApplyOutcome::Applied)
         .unwrap();
+    while audio_sink.try_next_frame().is_some() {}
     let before_declaration = pump.received.len();
     for (index, source) in sources.iter().enumerate() {
         video_frames_sized(source, audio, pump, 70 + index as u8 * 50, 8, 640, 360);
@@ -1157,6 +1184,7 @@ fn encoding_cycles(
             .all(|(mid, _)| mid == &reference.inbound[0].mid),
         "native discovery traffic is not implicitly admitted"
     );
+    assert_reference_audio_passage(pump, before_declaration, audio_sink, &reference.inbound[0]);
     assert!(
         rid_binding.rtcp.cname.is_none(),
         "RID SDP must exercise omitted CNAME"
@@ -1187,11 +1215,14 @@ fn encoding_cycles(
     assert_eq!(tiers.len(), 2);
     assert_ne!(tiers[0].encodings[0].primary, tiers[1].encodings[0].primary);
     let declared = configuration(&accepted);
+    let unchanged_descriptions = peer.descriptions().unwrap();
+    while audio_sink.try_next_frame().is_some() {}
+    assert_eq!(
+        pump.connection.rtp_configuration().as_ref(),
+        Some(reference)
+    );
     pump.connection
-        .update_rtp(configuration_patch(
-            &pump.connection.rtp_configuration().unwrap(),
-            &declared,
-        ))
+        .update_rtp(configuration_patch(reference, &declared))
         .unwrap();
     assert_eq!(
         pump.connection.rtp_configuration().as_ref(),
@@ -1226,7 +1257,32 @@ fn encoding_cycles(
             "actual negotiated RID extension matches its observed primary"
         );
     }
-    let unchanged_descriptions = peer.descriptions().unwrap();
+    assert_reference_audio_passage(pump, start, audio_sink, &reference.inbound[0]);
+    let tier = |transceiver: &RtpTransceiver| {
+        let mid = transceiver.mid().unwrap();
+        declared.inbound.iter().find(|b| b.mid == mid).unwrap()
+    };
+    let mut collision = tier(&transceivers[0]).clone();
+    collision.encodings[0].primary = rid_config.encodings[0].repair.unwrap();
+    let would_remove = tier(&transceivers[1]);
+    while audio_sink.try_next_frame().is_some() {}
+    assert_eq!(
+        pump.connection.update_rtp(RtpConfigurationPatch {
+            inbound: vec![collision],
+            remove_encodings: BTreeSet::from([would_remove.encodings[0].primary]),
+            ..Default::default()
+        }),
+        Err(pulsebeam_rtc::RtpConfigurationError::Collision)
+    );
+    assert_eq!(
+        pump.connection.rtp_configuration().as_ref(),
+        Some(&declared)
+    );
+    let start = pump.received.len();
+    video_frames_sized(&sources[1], audio, pump, 120, 4, 640, 360);
+    publication_passage(pump, start, would_remove);
+    assert_reference_audio_passage(pump, start, audio_sink, &reference.inbound[0]);
+
     for active in [false, true] {
         let sender = transceivers[2].sender();
         let mut parameters = sender.parameters().unwrap();

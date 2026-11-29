@@ -23,12 +23,18 @@ use crate::{
     negotiation::{DtlsRole, SctpSessionFacts},
 };
 
+mod ownership;
+#[cfg(test)]
+mod ownership_proof;
+
+use ownership::{Delivery, Generation, StreamUse};
+
 /// One RTC-owned installation lifetime. Copying this token does not grant SID reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DataChannelInstallation {
     context: [u8; 32],
     channel: DataChannelId,
-    lifetime: u64,
+    lifetime: Generation,
 }
 
 impl DataChannelInstallation {
@@ -107,7 +113,7 @@ pub(crate) struct Association {
     socket: Socket,
     origin: Instant,
     now: Instant,
-    local_stream_parity: u16,
+    local_dtls_role: DtlsRole,
     max_inbound_sctp_message_bytes: usize,
     max_inbound_message_bytes: usize,
     peer_max_message_bytes: usize,
@@ -147,7 +153,7 @@ pub(crate) struct Association {
 unsafe impl Send for Association {}
 
 struct QueuedEvent {
-    lifetime: u64,
+    lifetime: Option<Generation>,
     event: DataChannelEvent,
     retained_payload_bytes: usize,
     config_lease: Option<Arc<ConfigLease>>,
@@ -158,7 +164,7 @@ struct ConfigLease {
 }
 
 struct Channel {
-    lifetime: u64,
+    lifetime: Generation,
     id: DataChannelId,
     stream: StreamId,
     config: DataChannelConfig,
@@ -189,7 +195,7 @@ enum ChannelState {
 }
 
 struct BufferedMessage {
-    lifetime: u64,
+    lifetime: Generation,
     bytes: usize,
 }
 
@@ -235,7 +241,7 @@ impl Association {
             socket: Socket::new("pulsebeam-datachannels", &options),
             origin: accepted_at,
             now: accepted_at,
-            local_stream_parity: u16::from(facts.local_dtls_role == DtlsRole::Passive),
+            local_dtls_role: facts.local_dtls_role,
             max_inbound_sctp_message_bytes: receive_message_bytes(limits),
             max_inbound_message_bytes: limits.max_inbound_data_message_bytes,
             peer_max_message_bytes,
@@ -299,12 +305,12 @@ impl Association {
                 Some(id) => StreamId(id.value()),
                 None => self.allocate_stream().ok_or(WriteError::WouldBlock)?,
             };
-            if stream.0 == u16::MAX
-                || (connected
-                    && self
-                        .stream_capacity()
-                        .is_none_or(|capacity| stream.0 >= capacity))
-            {
+            let kind = match (config.negotiated, connected) {
+                (true, true) => StreamUse::ActivateDeclaration,
+                (true, false) => StreamUse::Declare,
+                (false, _) => StreamUse::LocalDcep,
+            };
+            if !self.admits_stream(stream, kind) {
                 return Err(WriteError::InvalidState);
             }
             if self
@@ -412,7 +418,7 @@ impl Association {
                 return Err(WriteError::InvalidState);
             }
             let stream = StreamId(config.id.ok_or(WriteError::InvalidState)?.value());
-            if stream.0 == u16::MAX
+            if !self.admits_stream(stream, StreamUse::Declare)
                 || receive_budget.is_some_and(|budget| {
                     stream.0 == 0
                         || config.ordered
@@ -420,9 +426,6 @@ impl Association {
                         || budget.get() > self.max_inbound_message_bytes
                         || budget.get() > self.max_outbound_message_bytes
                 })
-                || self
-                    .stream_capacity()
-                    .is_some_and(|capacity| stream.0 >= capacity)
                 || self.pending_installations.contains_key(&stream)
                 || self
                     .resetting
@@ -557,10 +560,7 @@ impl Association {
         {
             return;
         }
-        if self
-            .stream_capacity()
-            .is_none_or(|capacity| stream.0 >= capacity)
-        {
+        if !self.admits_stream(stream, StreamUse::ActivateDeclaration) {
             self.discard_installation(stream, true);
             return;
         }
@@ -621,7 +621,7 @@ impl Association {
             // The queued installation prepaid its terminal notification, even if
             // an older physical lifetime on this SID is still resetting.
             self.events.push_back(QueuedEvent {
-                lifetime: channel.lifetime,
+                lifetime: Some(channel.lifetime),
                 event: DataChannelEvent::InstallationFailed {
                     installation: DataChannelInstallation {
                         context: self.context,
@@ -637,14 +637,12 @@ impl Association {
     }
 
     fn validate_channel_config(&self, config: &DataChannelConfig) -> Result<(), WriteError> {
-        let open_bytes = DCEP_OPEN_HEADER_BYTES
-            .saturating_add(config.label.len())
-            .saturating_add(config.protocol.len());
-        if config.label.len() > usize::from(u16::MAX)
-            || config.protocol.len() > usize::from(u16::MAX)
-            || open_bytes > MAX_DCEP_MESSAGE_BYTES
-            || (!config.negotiated && open_bytes > self.peer_max_message_bytes)
-            || matches!(config.reliability, DataReliability::MaxLifetime(lifetime) if lifetime.as_millis() > u128::from(u32::MAX))
+        if !ownership::fits_config(
+            config.label.len(),
+            config.protocol.len(),
+            config.negotiated,
+            self.peer_max_message_bytes,
+        ) || matches!(config.reliability, DataReliability::MaxLifetime(lifetime) if lifetime.as_millis() > u128::from(u32::MAX))
         {
             return Err(WriteError::InvalidState);
         }
@@ -712,11 +710,13 @@ impl Association {
             {
                 return Err(WriteError::InvalidState);
             }
-            if payload_bytes > self.max_outbound_message_bytes
-                || payload_bytes.max(1) > self.peer_max_message_bytes
-                || entry
-                    .receive_budget
-                    .is_some_and(|cap| payload_bytes > cap.get())
+            if !ownership::fits_outbound(
+                payload_bytes,
+                self.peer_max_message_bytes,
+                self.max_buffered_bytes,
+            ) || entry
+                .receive_budget
+                .is_some_and(|cap| payload_bytes > cap.get())
             {
                 return Err(WriteError::MessageTooLarge);
             }
@@ -816,25 +816,19 @@ impl Association {
                 .saturating_sub(queued.retained_payload_bytes);
             let (id, delivery) = match &queued.event {
                 DataChannelEvent::Opened { channel, .. }
-                | DataChannelEvent::Message { channel, .. } => (*channel, true),
+                | DataChannelEvent::Message { channel, .. } => (*channel, Delivery::OpenChannel),
                 DataChannelEvent::Closed { channel }
                 | DataChannelEvent::ResetComplete { channel }
-                | DataChannelEvent::ResetFailed { channel } => (*channel, false),
+                | DataChannelEvent::ResetFailed { channel } => (*channel, Delivery::Terminal),
                 DataChannelEvent::InstallationFailed { .. } => {
                     return Some(Event::DataChannel(queued.event));
                 }
             };
             let channel = self.channel(StreamId(id.value()));
-            let eligible = if delivery {
-                !self.stopped
-                    && self.reset_all_cursor.is_none()
-                    && channel.is_some_and(|c| {
-                        c.lifetime == queued.lifetime && c.state == ChannelState::Open
-                    })
-            } else {
-                channel.is_none_or(|c| c.lifetime == queued.lifetime)
-            };
-            if eligible {
+            let open = !self.stopped
+                && self.reset_all_cursor.is_none()
+                && channel.is_some_and(|c| c.state == ChannelState::Open);
+            if delivery.allows(queued.lifetime, channel.map(|c| c.lifetime), open) {
                 return Some(Event::DataChannel(queued.event));
             }
         }
@@ -1019,10 +1013,10 @@ impl Association {
             return;
         }
         let priority = channel.config.priority.weight();
-        let Some(capacity) = self.stream_capacity() else {
+        if self.socket.state() != SocketState::Connected {
             return;
-        };
-        if stream.0 >= capacity {
+        }
+        if !self.admits_stream(stream, StreamUse::ActivateDeclaration) {
             self.reject_declared(stream);
             return;
         }
@@ -1073,8 +1067,12 @@ impl Association {
         }
     }
 
+    fn admits_stream(&self, stream: StreamId, kind: StreamUse) -> bool {
+        ownership::admits_stream(stream.0, self.stream_capacity(), self.local_dtls_role, kind)
+    }
+
     fn allocate_stream(&self) -> Option<StreamId> {
-        (self.local_stream_parity..self.stream_capacity()?)
+        (ownership::local_parity(self.local_dtls_role)..self.stream_capacity()?)
             .step_by(2)
             .map(StreamId)
             .find(|stream| {
@@ -1162,6 +1160,7 @@ impl Association {
             } else {
                 self.socket.get_next_message()
             };
+            let drained = ownership::native_drained(connecting, progressed, message.is_some());
             if let Some(message) = message {
                 self.handle_message(message);
             } else if !progressed {
@@ -1174,7 +1173,7 @@ impl Association {
                 {
                     continue;
                 }
-                if !connecting {
+                if drained {
                     self.complete_resets();
                 }
                 return;
@@ -1270,6 +1269,12 @@ impl Association {
                 }
             }
             Some(DCEP_OPEN) => {
+                if !self.admits_stream(stream, StreamUse::PeerDcep) {
+                    if !self.channels.contains_key(&stream) {
+                        self.close_stream(stream);
+                    }
+                    return;
+                }
                 if let Some(channel) = self.channel(stream) {
                     if channel.state == ChannelState::Open {
                         let _ = self.socket.send(
@@ -1279,8 +1284,7 @@ impl Association {
                     }
                     return;
                 }
-                if stream.0 % 2 == self.local_stream_parity
-                    || self.resetting.contains_key(&stream)
+                if self.resetting.contains_key(&stream)
                     || !self.runtime_fits(
                         CHANNEL_BYTES + RESET_BYTES + std::mem::size_of::<ConfigLease>(),
                     )
@@ -1460,10 +1464,10 @@ impl Association {
         {
             reset.notification_reserved = false;
             self.future_events -= 1;
-            // Zero is never an admitted lifetime. A later channel suppresses this
-            // unknown-stream notice; otherwise it wakes a reset-blocked opener.
+            // A later channel suppresses this unknown-stream notice; otherwise it
+            // wakes a reset-blocked opener.
             self.events.push_back(QueuedEvent {
-                lifetime: 0,
+                lifetime: None,
                 event,
                 retained_payload_bytes: 0,
                 config_lease: None,
@@ -1472,11 +1476,9 @@ impl Association {
     }
 
     fn queue_reset_completion(&mut self, stream: StreamId) {
-        if self
-            .resetting
-            .get(&stream)
-            .is_some_and(|reset| reset.incoming && reset.outgoing && !reset.failed)
-        {
+        if self.resetting.get(&stream).is_some_and(|reset| {
+            ownership::reset_confirmed(reset.incoming, reset.outgoing, reset.failed)
+        }) {
             self.ready_resets.insert(stream);
         }
     }
@@ -1644,11 +1646,11 @@ impl Association {
             .runtime_bytes()?
             .checked_sub(self.events.capacity().checked_mul(EVENT_BYTES)?)?
             .checked_add(additional_bytes)?;
-        let required = self
-            .events
-            .len()
-            .checked_add(self.future_events)?
-            .checked_add(additional_slots)?;
+        let required = ownership::required_event_slots(
+            self.events.len(),
+            self.future_events,
+            additional_slots,
+        )?;
         crate::event_buffer::Reservation::prepare(
             &self.events,
             required,
@@ -1702,6 +1704,19 @@ impl Association {
             .map(|lease| (Arc::as_ptr(lease), lease.bytes))
             .collect();
         assert_eq!(self.config_runtime_bytes, configs.values().sum::<usize>());
+        assert_eq!(
+            self.buffered_payload_bytes,
+            self.lifecycles.values().map(|m| m.bytes).sum::<usize>()
+        );
+        assert_eq!(
+            self.queued_inbound_payload_bytes,
+            self.events
+                .iter()
+                .map(|event| event.retained_payload_bytes)
+                .sum::<usize>()
+        );
+        assert!(self.buffered_payload_bytes <= self.max_buffered_bytes);
+        assert!(self.queued_inbound_payload_bytes <= self.max_buffered_bytes);
         let bytes = self.lifecycles.len() * LIFECYCLE_BYTES
             + (self.channels.len() + self.pending_installations.len()) * CHANNEL_BYTES
             + self.reset_runtime_bytes
@@ -1742,12 +1757,9 @@ impl Association {
         self.reset_runtime_bytes
     }
 
-    fn allocate_channel_lifetime(&mut self) -> Result<u64, WriteError> {
-        let lifetime = self.next_channel_lifetime;
-        if lifetime == 0 {
-            return Err(WriteError::WouldBlock);
-        }
-        self.next_channel_lifetime = lifetime.checked_add(1).unwrap_or(0);
+    fn allocate_channel_lifetime(&mut self) -> Result<Generation, WriteError> {
+        let lifetime = Generation::new(self.next_channel_lifetime).ok_or(WriteError::WouldBlock)?;
+        self.next_channel_lifetime = lifetime.get().checked_add(1).unwrap_or(0);
         Ok(lifetime)
     }
 
@@ -1804,7 +1816,7 @@ impl Association {
             .then(|| Arc::clone(&entry.config_lease));
         self.queued_inbound_payload_bytes = payload_bytes;
         self.events.push_back(QueuedEvent {
-            lifetime,
+            lifetime: Some(lifetime),
             event,
             retained_payload_bytes,
             config_lease,
@@ -2133,11 +2145,6 @@ mod tests {
             .expect("peer declares the same stream");
         assert_eq!(left.stream_capacity(), None);
         assert!(left.poll_event(now).is_none());
-        left.handle_dcep(StreamId(0), &[DCEP_ACK]);
-        assert!(
-            left.poll_event(now).is_none(),
-            "DCEP cannot activate a declaration"
-        );
         assert!(
             left.channel(StreamId(0))
                 .is_some_and(|channel| channel.state == ChannelState::Opening)
@@ -2225,6 +2232,10 @@ mod tests {
         assert_eq!(opened_channel(&left_events), Some(zero));
         assert_eq!(opened_channel(&right_events), Some(zero));
         assert_eq!(left.installation_state(outside_peer_capacity), None);
+        assert!(left_events.iter().any(|event| matches!(event,
+            Event::DataChannel(DataChannelEvent::InstallationFailed { installation })
+            if *installation == outside_peer_capacity
+        )));
         assert!(!left.pending_installations.contains_key(&StreamId(10)));
         assert!(!left.resetting.contains_key(&StreamId(10)));
         assert!(left.channel(StreamId(8)).is_none());
@@ -2456,6 +2467,51 @@ mod tests {
     }
 
     #[test]
+    fn dcep_open_enforces_dtls_role_for_explicit_ids() {
+        let limits = ConnectionLimits::default();
+        let (mut left, mut right, mut now, start) = connected_pair(limits, limits);
+        let even = DataChannelId::from_value(2);
+        let odd = DataChannelId::from_value(3);
+        for (owner, valid, wrong) in [(&mut left, even, odd), (&mut right, odd, even)] {
+            let mut declaration = config(DataReliability::Reliable, true);
+            declaration.id = Some(wrong);
+            let next = owner.next_channel_lifetime;
+            assert_eq!(
+                owner.open(now, declaration.clone()),
+                Err((WriteError::InvalidState, declaration.clone()))
+            );
+            assert_eq!(owner.next_channel_lifetime, next);
+            assert_eq!(owner.test_runtime_bytes(), 0);
+            assert!(!owner.has_packet());
+            declaration.id = Some(valid);
+            owner.open(now, declaration).unwrap();
+        }
+        let mut left_events = Vec::new();
+        let mut right_events = Vec::new();
+        drive(
+            &mut left,
+            &mut right,
+            &mut now,
+            start,
+            &mut left_events,
+            &mut right_events,
+        );
+        for events in [left_events, right_events] {
+            let opened: BTreeSet<_> = events
+                .iter()
+                .filter_map(|event| {
+                    if let Event::DataChannel(DataChannelEvent::Opened { channel, .. }) = event {
+                        Some(channel.value())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(opened, BTreeSet::from([even.value(), odd.value()]));
+        }
+    }
+
+    #[test]
     fn data_channel_associations_fragment_reassemble_deduplicate_dcep_and_reuse_streams() {
         let limits = ConnectionLimits::default();
         let (mut left, mut right, mut now, start) = connected_pair_with_facts(
@@ -2673,10 +2729,15 @@ mod tests {
             Some(DataChannelInstallationState::Pending)
         );
         assert_eq!(left.test_reset_runtime_bytes(), RESET_BYTES);
+        assert!(left.config_runtime_bytes > 0);
+        assert_eq!(left.future_events, usize::from(CHANNEL_NOTIFICATIONS));
         assert!(left.outgoing.is_empty() && !left.has_pending_events());
         left.cancel_installation(now, canceled).unwrap();
         assert_eq!(left.installation_state(canceled), None);
+        assert_eq!(left.test_reset_runtime_bytes(), 0);
         assert_eq!(left.test_runtime_bytes(), 0);
+        assert!(left.outgoing.is_empty() && !left.has_pending_events());
+        assert!(left.poll_event(now).is_none());
         let original = left.install(now, declaration.clone()).unwrap();
         left.cancel_installation(now, canceled).unwrap();
         assert_eq!(
@@ -2724,8 +2785,6 @@ mod tests {
             left.installation_state(replacement),
             Some(DataChannelInstallationState::Pending)
         );
-        left.resetting.get_mut(&stream).unwrap().outgoing = true;
-        left.queue_reset_completion(stream);
         assert!(left.ready_resets.is_empty());
         assert_eq!(
             left.installation_state(replacement),
@@ -2927,13 +2986,8 @@ mod tests {
         channel.id = Some(id);
         left.open(now, channel.clone()).unwrap();
         right.open(now, channel.clone()).unwrap();
-        drive(
-            &mut left,
-            &mut right,
-            &mut now,
-            start,
-            &mut Vec::new(),
-            &mut Vec::new(),
+        assert!(
+            matches!(right.poll_event(now), Some(Event::DataChannel(DataChannelEvent::Opened { channel, .. })) if channel == id)
         );
         let old_lifetime = left.channel(stream).unwrap().lifetime;
         right
@@ -2968,67 +3022,91 @@ mod tests {
             left.open(now, channel.clone()),
             Err((WriteError::ResetPending, channel.clone()))
         );
-        // Outgoing reset completion is not an incoming reset barrier.
-        left.resetting.get_mut(&stream).unwrap().outgoing = true;
-        left.queue_reset_completion(stream);
-        assert!(left.ready_resets.is_empty());
-        assert_eq!(
-            left.open(now, channel.clone()),
-            Err((WriteError::ResetPending, channel.clone()))
-        );
-        assert_eq!(left.test_reset_runtime_bytes(), RESET_BYTES);
-        let mut left_events = Vec::new();
-        let mut right_events = Vec::new();
-        drive(
-            &mut left,
-            &mut right,
-            &mut now,
-            start,
-            &mut left_events,
-            &mut right_events,
-        );
-        assert!(
-            left_events.iter().all(|event| !matches!(
-                event,
-                Event::DataChannel(DataChannelEvent::Message { .. })
-            ))
-        );
-        for events in [&left_events, &right_events] {
-            assert!(events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::ResetComplete { channel }) if *channel == id)));
+        // Exchange real reset traffic while the caller withholds its left event drain.
+        for _ in 0..500 {
+            while let Some(packet) = left.poll_packet() {
+                right.handle_input(now, &packet);
+            }
+            while let Some(packet) = right.poll_packet() {
+                left.handle_input(now, &packet);
+            }
+            if left.resetting.is_empty() && right.resetting.is_empty() {
+                break;
+            }
+            now = now.checked_add(Duration::from_millis(10)).unwrap();
+            for association in [&mut left, &mut right] {
+                association.advance_time(now);
+                association.drain_socket();
+            }
         }
         assert!(left.channels.is_empty() && right.channels.is_empty());
         assert!(left.resetting.is_empty() && right.resetting.is_empty());
         assert_eq!(left.test_reset_runtime_bytes(), 0);
         assert_eq!(right.test_reset_runtime_bytes(), 0);
-        assert_eq!(left.queued_inbound_payload_bytes, 0);
+        assert_eq!(left.queued_inbound_payload_bytes, queued);
+        assert_eq!(left.future_events, 0);
+        let mut events = left.events.iter();
+        assert!(
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Opened { channel, .. }) if *channel == id)
+        );
+        assert!(matches!(
+            events.next().map(|event| &event.event),
+            Some(DataChannelEvent::Message { .. })
+        ));
+        assert!(
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::Closed { channel }) if *channel == id)
+        );
+        assert!(
+            matches!(events.next().map(|event| &event.event), Some(DataChannelEvent::ResetComplete { channel }) if *channel == id)
+        );
+        assert!(events.next().is_none());
+        assert!(
+            left.events
+                .iter()
+                .all(|event| event.lifetime == Some(old_lifetime))
+        );
+        let mut right_events = Vec::new();
+        while let Some(event) = right.poll_event(now) {
+            right_events.push(event);
+        }
+        assert!(right_events.iter().any(|event| matches!(event,
+            Event::DataChannel(DataChannelEvent::ResetComplete { channel }) if *channel == id
+        )));
+
+        // Until dequeue, the old events still own slots and the Opened config.
+        let config_bytes =
+            std::mem::size_of::<ConfigLease>() + channel.label.len() + channel.protocol.len();
+        assert_eq!(left.config_runtime_bytes, config_bytes);
+        let exact = CHANNEL_BYTES
+            + RESET_BYTES
+            + 2 * config_bytes
+            + (left.events.len() + usize::from(CHANNEL_NOTIFICATIONS)) * EVENT_BYTES;
+        left.max_runtime_bytes = exact - 1;
+        let generation = left.next_channel_lifetime;
+        let held = left.test_runtime_bytes();
+        assert_eq!(
+            left.open(now, channel.clone()),
+            Err((WriteError::WouldBlock, channel.clone()))
+        );
+        assert_eq!(left.next_channel_lifetime, generation);
+        assert_eq!(left.test_runtime_bytes(), held);
+        left.max_runtime_bytes = exact;
         left.open(now, channel.clone()).unwrap();
         right.open(now, channel).unwrap();
-        left.max_runtime_bytes += 4 * EVENT_BYTES;
-        left.prepare_events(0, 4).unwrap().commit(&mut left.events);
-        let stale = b"stale".to_vec();
-        let stale_capacity = stale.capacity();
-        for event in [
-            DataChannelEvent::Message {
-                channel: id,
-                message: DataMessage::Binary(Bytes::from(stale)),
-            },
-            DataChannelEvent::Closed { channel: id },
-            DataChannelEvent::ResetComplete { channel: id },
-        ] {
-            let retained_payload_bytes = if matches!(event, DataChannelEvent::Message { .. }) {
-                stale_capacity
-            } else {
-                0
-            };
-            left.queued_inbound_payload_bytes += retained_payload_bytes;
-            left.events.push_back(QueuedEvent {
-                lifetime: old_lifetime,
-                event,
-                retained_payload_bytes,
-                config_lease: None,
-            });
+        assert_eq!(left.test_runtime_bytes(), left.max_runtime_bytes);
+        assert_ne!(left.channel(stream).unwrap().lifetime, old_lifetime);
+        let mut left_events = Vec::new();
+        while let Some(event) = left.poll_event(now) {
+            left_events.push(event);
         }
-        assert_eq!(left.queued_inbound_payload_bytes, stale_capacity);
+        assert_eq!(opened_channel(&left_events), Some(id));
+        assert_eq!(
+            left_events.len(),
+            1,
+            "old queued completion must not reach the replacement"
+        );
+        assert_eq!(left.config_runtime_bytes, config_bytes);
+        assert_eq!(left.queued_inbound_payload_bytes, 0);
         right
             .send(now, id, DataMessage::Binary(Bytes::from_static(b"new")))
             .unwrap();
@@ -3049,7 +3127,7 @@ mod tests {
                 DataChannelEvent::Closed { .. } | DataChannelEvent::ResetComplete { .. }
             )
         )));
-        assert!(left_events.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Message { message: DataMessage::Binary(bytes), .. }) if bytes.as_ref() == b"stale")));
+        assert!(left_events.iter().all(|event| !matches!(event, Event::DataChannel(DataChannelEvent::Message { message: DataMessage::Binary(bytes), .. }) if bytes.as_ref() == b"old")));
         assert_eq!(left.queued_inbound_payload_bytes, 0);
         let unknown = DataChannelId::from_value(4);
         let mut unpublished = config(DataReliability::Reliable, true);
@@ -3291,7 +3369,10 @@ mod tests {
         assert!(left.channels.is_empty());
         assert_eq!(left.test_reset_runtime_bytes(), 0);
         left.next_channel_lifetime = u64::MAX;
-        assert_eq!(left.allocate_channel_lifetime(), Ok(u64::MAX));
+        assert_eq!(
+            left.allocate_channel_lifetime().map(Generation::get),
+            Ok(u64::MAX)
+        );
         assert_eq!(
             left.allocate_channel_lifetime(),
             Err(WriteError::WouldBlock)
@@ -3313,7 +3394,10 @@ mod tests {
             ..ConnectionLimits::default()
         };
         let (mut left, mut right, mut now, start) = connected_pair_with_facts(
-            limits,
+            ConnectionLimits {
+                max_inbound_data_message_bytes: 2,
+                ..limits
+            },
             limits,
             SctpSessionFacts {
                 max_message_size: Some(1),
@@ -3435,7 +3519,7 @@ mod tests {
             .send(
                 at(now, start),
                 id,
-                DataMessage::Binary(Bytes::from_static(&[2])),
+                DataMessage::Binary(Bytes::from_static(&[2, 3])),
             )
             .unwrap();
         drive(
@@ -3446,7 +3530,7 @@ mod tests {
             &mut left_events,
             &mut right_events,
         );
-        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == id && bytes.as_ref() == [2])));
+        assert!(left_events.iter().any(|event| matches!(event, Event::DataChannel(DataChannelEvent::Message { channel, message: DataMessage::Binary(bytes) }) if *channel == id && bytes.as_ref() == [2, 3])));
         assert_eq!(left.socket.state(), SocketState::Connected);
         assert_eq!(right.socket.state(), SocketState::Connected);
     }

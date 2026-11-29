@@ -1,4 +1,4 @@
-"""Run the existing module-local branch witness in the PulseBeam unit owner."""
+"""Run one exact branch witness in the PulseBeam unit owner."""
 
 from pathlib import Path
 import re
@@ -8,10 +8,7 @@ import sys
 
 if __name__ == "__main__":
     owner = Path(sys.argv[1]).absolute()
-    witness = (
-        "control::controller::regional_routing::media_permit::tests::"
-        "media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry"
-    )
+    witness = sys.argv[2]
     result = subprocess.run(
         [owner, "--exact", witness, "--nocapture", "--test-threads=1"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,

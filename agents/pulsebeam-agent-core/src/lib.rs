@@ -22,6 +22,7 @@ mod logging;
 mod model;
 mod native_state;
 mod rtc_preparation;
+mod session_effect;
 mod signaling;
 mod topic;
 mod track;

@@ -287,6 +287,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
     let report_at = now + Duration::from_millis(10);
     let feedback = feedback_wire(&mut server, report_at);
     assert_eq!(client.history.send.observations().bytes_in_flight, 87);
+    assert_eq!(client.history.charged_bytes(), 87);
     client
         .receive_feedback(report_at, binding(true), &feedback)
         .unwrap();
@@ -313,6 +314,7 @@ fn srtcp_accounts_for_accepted_loss_not_unsent_holes() {
             .receive_feedback(report_at, binding(true), &feedback)
             .is_err()
     );
+    assert_eq!(client.history.charged_bytes(), 87);
     let loss_at = report_at + Duration::from_millis(31);
     client
         .tick(loss_at, &mut |_, bytes| SocketOutcome::Accepted {
@@ -687,6 +689,7 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
             .unwrap();
         let result = client.submit_media(now, prepared, &mut |_, _| outcome);
         assert_eq!(client.history.send.observations().bytes_in_flight, 90);
+        assert_eq!(client.history.charged_bytes(), 90);
         if let Submission::Retry(retry) = result {
             assert!(matches!(
                 client.submit_media(accepted_at, retry, &mut |_, bytes| {
@@ -697,6 +700,7 @@ fn exercise_windows(client: &mut Session, server: &mut Session, now: Instant) {
         }
     }
     assert_eq!(client.history.send.observations().bytes_in_flight, 120);
+    assert_eq!(client.history.charged_bytes(), 120);
     let now = accepted_at;
     let old = windows[0];
     let earlier = rtp(old.spec().ssrc.get(), 0x8004);

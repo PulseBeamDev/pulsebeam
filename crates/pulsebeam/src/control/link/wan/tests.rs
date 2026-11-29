@@ -541,6 +541,55 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     });
     assert!(!live_cutoff.is_live());
     assert!(!relay_tx.is_live());
+
+    let mut routed = spec();
+    routed.routed = true;
+    let now = Instant::now();
+    routed.expires = now + timeout;
+    let mut gate = None;
+    let routed_window = links
+        .stage_wan_live_receive(now, routed, |child, cutoff| {
+            let (installed, receipt) = oneshot::channel();
+            gate = Some((installed, child, cutoff));
+            receipt
+        })
+        .unwrap();
+    let (installed, routed_child, routed_cutoff) = gate.unwrap();
+    links.reap();
+    assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
+    installed.send(Some(routed_child)).unwrap();
+    let routed_ack = pulsebeam_runtime::time::timeout(timeout, async {
+        loop {
+            links.reap();
+            if let Some(ack) = links.routed_wan_ack(peer, routed_window, Instant::now()) {
+                break ack;
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        routed_ack,
+        WanLiveRouteAck {
+            window: routed_window,
+            ..ack
+        }
+    );
+    assert!(
+        links
+            .routed_wan_ack(sender_peer, routed_window, now)
+            .is_none()
+    );
+    assert!(links.routed_wan_ack(peer, live_window, now).is_none());
+    links.retire_routed_wan_receive(peer, live_window);
+    assert!(routed_cutoff.is_live());
+    for _ in 0..2 {
+        links.retire_routed_wan_receive(peer, routed_window);
+        assert!(!routed_cutoff.is_live());
+        assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
+    }
+
     let mut replacement = spec();
     replacement.live.publication = receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.live.incarnation = NonZeroU64::new(2).unwrap();

@@ -1,10 +1,11 @@
-//! Filtered-branch decisions. This state does not own packet storage or infer delivery.
+//! Filtered-branch decisions. Queue admission is not forward evidence.
 
 use std::collections::BTreeMap;
 
 use super::{FRAME_HISTORY, FrameStatus, Qualified, SEQUENCE_HISTORY, ancestry::Ancestry};
 use crate::dd::DecodeTargetIndication;
 
+/// A DD target label, not a quality rank or a VLA layer index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeTarget(u8);
 
@@ -93,10 +94,23 @@ impl FilteredBranch {
         })
     }
 
+    /// Request an explicit label. Allocation metadata can inform the caller's
+    /// request but cannot replace qualified DD or forwarding evidence.
     pub fn select(&mut self, target: DecodeTarget) {
         self.pending = (target != self.target).then_some(target);
     }
 
+    /// Confirm irreversible local forwarding of a previously admitted source
+    /// position in this branch's current source incarnation. This is not a
+    /// remote reception acknowledgment.
+    /// Returns false for unknown, unadmitted, or discarded positions.
+    pub fn confirm_forwarded(&mut self, sequence: u64) -> bool {
+        self.ancestry.confirm_forwarded(sequence)
+    }
+
+    /// Evaluate qualified DD and its matching source frame observation. A
+    /// successful enqueue records admission only; it cannot prove ancestry
+    /// for a switch that would discard the queue.
     pub fn offer(
         &mut self,
         sequence: u64,
@@ -134,6 +148,9 @@ impl FilteredBranch {
         self.ancestry
             .prune(oldest, self.highest_evaluated.unwrap_or(sequence));
         let desired = self.pending.unwrap_or(self.target);
+        // A codec-qualified independent start can establish a new decoder
+        // mapping. Its chain history is checked only when crediting it as an
+        // ancestor for a later dependent switch.
         let independent = self.independent_entry_qualified
             && evidence.descriptor.start_of_frame
             && evidence
@@ -144,7 +161,8 @@ impl FilteredBranch {
         let fresh = !self.frames.contains_key(&number)
             && number == high
             && self.highest_evaluated == Some(sequence);
-        let can_switch = fresh
+        let can_switch = !independent
+            && fresh
             && self.active
             && self.pending.is_some()
             && evidence.descriptor.start_of_frame
@@ -166,6 +184,8 @@ impl FilteredBranch {
             self.frames.clear();
             if independent {
                 self.ancestry = Ancestry::default();
+            } else {
+                self.ancestry.discard_pending();
             }
             self.frames.insert(number, indication);
             self.ancestry

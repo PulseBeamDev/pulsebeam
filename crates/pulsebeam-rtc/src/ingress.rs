@@ -1812,12 +1812,211 @@ mod tests {
     }
 
     #[test]
+    fn negotiated_reduced_size_feedback_does_not_replace_compound_reports() {
+        use crate::{ConnectionConfig, ConnectionEntropy, LocalCandidate, SdpOffer};
+        use std::time::Duration;
+
+        const OFFER: &str = include_str!("../tests/fixtures/chrome-representative.sdp");
+        const SOURCE: [u8; 4] = [0, 0xa9, 0x8a, 0xc7]; // Video SSRC 11111111 in the offer.
+        const LOCAL: u32 = 0x1122_3344;
+        let start = Instant::now();
+        let config = ConnectionConfig {
+            local_candidates: vec![LocalCandidate::Udp("192.0.2.2:5000".parse().unwrap())],
+            ..ConnectionConfig::default()
+        };
+        let base = OFFER
+            .split_once("m=application")
+            .unwrap()
+            .0
+            .replace("BUNDLE audio video data", "BUNDLE audio video")
+            .replace("a=sendonly", "a=sendrecv");
+        for reduced_size in [false, true] {
+            let offer = if reduced_size {
+                base.replace("a=mid:video\n", "a=mid:video\na=rtcp-rsize\n")
+            } else {
+                base.clone()
+            };
+            let negotiated = crate::negotiation::negotiate(
+                &config,
+                &SdpOffer::new(offer),
+                start,
+                &mut crate::connection::EntropyConsumer::new(ConnectionEntropy::new([8; 32])),
+            )
+            .unwrap();
+            assert_eq!(
+                negotiated.answer.as_str().contains("a=rtcp-rsize\r\n"),
+                reduced_size
+            );
+            let video = negotiated
+                .facts
+                .egress_senders()
+                .into_vec()
+                .into_iter()
+                .find(|sender| sender.mid.as_ref() == "video")
+                .unwrap();
+            assert_eq!(video.rtcp.unwrap().reduced_size, reduced_size);
+            let mut ingress = IngressOwner::new(
+                negotiated.facts.ingress_media(),
+                4096,
+                crate::ConnectionLimits::DEFAULT_MAX_RECEIVE_RUNTIME_BYTES,
+                LOCAL,
+                [b'r'; 32],
+                ReceiveFeedback::new(None, start), // Isolate periodic RR from congestion feedback.
+            )
+            .unwrap();
+            let mut rtp = vec![0x80, 102, 0, 7, 0, 0, 0, 14];
+            rtp.extend_from_slice(&SOURCE);
+            rtp.push(0x65);
+            ingress.accept_rtp(start, rtp, None);
+
+            let mut compound = vec![0x80, 200, 0, 6];
+            compound.extend_from_slice(&SOURCE);
+            compound.extend_from_slice(&[
+                0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, // NTP
+                0, 0, 0, 14, 0, 0, 0, 1, 0, 0, 0, 1, // RTP clock and counts
+                0x81, 202, 0, 3, // SDES
+            ]);
+            compound.extend_from_slice(&SOURCE);
+            compound.extend_from_slice(b"\x01\x04peer\0\0");
+            let mut nack = vec![0x81, 205, 0, 3];
+            nack.extend_from_slice(&SOURCE);
+            nack.extend_from_slice(&[0, 0, 0, 77, 0, 9, 0, 0]);
+            let arrival = start + Duration::from_millis(250);
+            let epoch = PathEpoch::from_value(1);
+            if reduced_size {
+                // Periodic SR+SDES still circulates; only the early feedback stands alone.
+                ingress.accept_rtcp(arrival, compound, epoch, None, None);
+                ingress.accept_rtcp(arrival, nack, epoch, None, None);
+            } else {
+                compound.extend_from_slice(&nack);
+                ingress.accept_rtcp(arrival, compound, epoch, None, None);
+            }
+            assert_eq!(
+                ingress.poll_repair(),
+                Some(RepairRequest {
+                    media_ssrc: 77,
+                    sequence: 9
+                })
+            );
+            assert!(ingress.poll_repair().is_none());
+
+            let due = start + Duration::from_secs(1);
+            let wire = ingress.poll_control(due).unwrap();
+            let mut expected = vec![
+                0x81, 201, 0, 7, 0x11, 0x22, 0x33, 0x44, // RR and local reporter
+                0, 0xa9, 0x8a, 0xc7, // Report block names the remote RTP source
+                0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, // Loss, sequence, jitter
+                0x56, 0x78, 0x9a, 0xbc, 0, 0, 0xc0, 0, // LSR and 750 ms DLSR
+                0x81, 202, 0, 10, 0x11, 0x22, 0x33, 0x44, 1, 32, // Local SDES chunk
+            ];
+            expected.extend_from_slice(&[b'r'; 32]);
+            expected.extend_from_slice(&[0, 0]);
+            assert_eq!(wire, expected, "reduced-size negotiated: {reduced_size}");
+            assert!(ingress.poll_control(due).is_none());
+        }
+    }
+
+    #[test]
+    fn queued_rtp_backing_is_charged_until_event_transfer_or_retirement_drain() {
+        let now = Instant::now();
+        let mut ingress = rid_ingress(now);
+        ingress.accept_rtp(now, rid_packet(11, 1, Some(b'q')), None);
+        assert!(matches!(
+            ingress.poll_event(),
+            Some(Event::EncodingDiscovered(_))
+        ));
+        assert!(matches!(ingress.poll_event(), Some(Event::Rtp { .. })));
+        assert!(ingress.poll_event().is_none());
+        let queue_backing = ingress.event_backing_bytes();
+        assert!(
+            queue_backing > 0,
+            "live encoding reserves its retirement notice"
+        );
+        let base = ingress.test_runtime_bytes();
+
+        let packet = |sequence| {
+            let mut wire = Vec::with_capacity(128);
+            wire.extend_from_slice(&rid_packet(11, sequence, Some(b'q')));
+            wire
+        };
+        let wire = packet(2);
+        let backing = wire.capacity();
+        let range = RtpPacket::parse(&wire).unwrap().payload_range();
+        let payload_ptr = wire[range].as_ptr();
+        let metadata = metadata_bytes(&ingress, &wire, Some("q"));
+        let exact_runtime = base + metadata;
+        assert!(backing > wire.len());
+
+        // A refusal on either ledger must leave the event and receiver state untouched.
+        let dropped = ingress.dropped;
+        for (media, runtime) in [(backing - 1, exact_runtime), (backing, exact_runtime - 1)] {
+            ingress.max_bytes = media;
+            ingress.max_runtime_bytes = runtime;
+            ingress.accept_rtp(now, packet(2), None);
+            assert!(ingress.poll_event().is_none());
+            assert_eq!(ingress.queued_media_bytes, 0);
+            assert_eq!(ingress.test_runtime_bytes(), base);
+            assert_eq!(ingress.encodings[&11].receiver.received(), 1);
+        }
+        assert_eq!(ingress.dropped, dropped + 2);
+
+        ingress.max_bytes = backing;
+        ingress.max_runtime_bytes = exact_runtime;
+        ingress.accept_rtp(now, wire, None);
+        assert_eq!(ingress.queued_media_bytes, backing);
+        assert_eq!(ingress.test_runtime_bytes(), exact_runtime);
+        assert_eq!(ingress.event_backing_bytes(), queue_backing);
+        let Some(Event::Rtp {
+            mid,
+            rid,
+            packet: delivered,
+        }) = ingress.poll_event()
+        else {
+            panic!("expected the RTP event at exact capacity");
+        };
+        assert_eq!(mid.as_ref(), "v");
+        assert_eq!(rid.as_deref(), Some("q"));
+        assert_eq!(delivered.header.sequence, 2);
+        assert_eq!(delivered.payload.as_ref(), &[0x65]);
+        assert_eq!(delivered.payload.as_ptr(), payload_ptr);
+        assert_eq!(ingress.queued_media_bytes, 0);
+        assert_eq!(ingress.test_runtime_bytes(), base);
+
+        // Caller-owned backing is still alive when the owner admits another packet.
+        ingress.accept_rtp(now, packet(3), None);
+        assert_eq!(ingress.queued_media_bytes, backing);
+        assert_eq!(ingress.test_runtime_bytes(), exact_runtime);
+        assert_eq!(ingress.retire(11), Ok([Some(11), None]));
+        assert_eq!(ingress.retire(11), Ok([Some(11), None]));
+        assert_eq!(ingress.queued_media_bytes, backing);
+        assert_eq!(ingress.event_backing_bytes(), queue_backing);
+        assert!(matches!(
+            ingress.poll_event(),
+            Some(Event::EncodingRetired {
+                ssrc: 11,
+                reason: EncodingRetireReason::Retired
+            })
+        ));
+        assert!(ingress.poll_event().is_none());
+        assert_eq!(ingress.queued_media_bytes, 0);
+        assert_eq!(ingress.event_backing_bytes(), 0);
+        assert_eq!(
+            ingress.test_runtime_bytes(),
+            ingress.test_media_bytes() + ingress.guard_bytes
+        );
+        assert_eq!(delivered.payload.as_ref(), &[0x65]);
+    }
+
+    #[test]
     fn retirement_fences_queued_delivery_and_reclaims_receiver_without_rid_reassociation() {
         for remote_bye in [false, true] {
             let now = Instant::now();
             let mut ingress = rid_ingress(now);
-            ingress.max_bytes = 8192;
+            // Retained RTP backing (including normalized RTX) must not cap the queue.
+            ingress.max_bytes = 16 * 1024;
             ingress.accept_rtp(now, rid_packet(11, 1, Some(b'q')), None);
+            ingress.accept_rtp(now, repair_packet(12, 50, 2, b'q'), None);
+            assert_eq!(ingress.repair_by_ssrc.get(&12), Some(&11));
             let mut report = vec![0x80, 200, 0, 6, 0, 0, 0, 11];
             report.resize(28, 0);
             ingress.accept_rtcp(now, report.clone(), PathEpoch::from_value(1), None, None);
@@ -1830,7 +2029,7 @@ mod tests {
             for sequence in 1..u16::try_from(MAX_RECORDS).unwrap() {
                 ingress.accept_rtp(now, rid_packet(22, sequence, Some(b'h')), None);
             }
-            assert_eq!(ingress.events.len(), MAX_RECORDS + 3);
+            assert_eq!(ingress.events.len(), MAX_RECORDS + 4);
             let queued = ingress.events.len();
             let promises = ingress.runtime_reservations.len();
             let required = ingress.events.capacity() + 1;
@@ -1844,7 +2043,7 @@ mod tests {
             receipt.resize(32, 0);
             receipt[16..20].copy_from_slice(&17u32.to_be_bytes());
             batch.extend_from_slice(&receipt);
-            assert!(batch.len() <= ingress.max_bytes);
+            assert!(ingress.queued_media_bytes + batch.len() < ingress.max_bytes);
             let before = ingress.test_runtime_bytes();
             let backing = crate::event_buffer::Reservation::prepare(
                 &ingress.events,
@@ -1909,10 +2108,21 @@ mod tests {
                 let bye = vec![0x81, 203, 0, 1, 0, 0, 0, 11];
                 let (_, retired) =
                     ingress.accept_rtcp(now, bye, PathEpoch::from_value(1), None, None);
-                assert_eq!(retired, [11]);
+                assert_eq!(retired, [11, 12]);
             } else {
-                assert_eq!(ingress.retire(11).unwrap(), [Some(11), None]);
+                assert_eq!(ingress.retire(11).unwrap(), [Some(11), Some(12)]);
             }
+            assert!(ingress.terminal_ssrcs.contains(&11));
+            assert!(ingress.terminal_ssrcs.contains(&12));
+            assert!(!ingress.terminal_ssrcs.contains(&22));
+            let due = now + std::time::Duration::from_secs(3);
+            let wire = ingress.poll_control(due).unwrap();
+            assert_eq!(&wire[..12], &[0x81, 201, 0, 7, 0, 0, 0, 99, 0, 0, 0, 22]);
+            assert_eq!(&wire[24..32], &[0, 14, 0x34, 0x56, 0, 3, 0, 0]);
+            assert!(
+                ingress.poll_control(due).is_none(),
+                "retired encoding has no report"
+            );
             assert_eq!(ingress.stats().len(), 1);
             assert_eq!(ingress.stats()[0].ssrc, Some(22));
             assert_eq!(
@@ -1923,6 +2133,7 @@ mod tests {
             ingress.test_runtime_bytes();
             let mut passage = Vec::new();
             let mut reports = 0;
+            let mut retirement = None;
             while let Some(event) = ingress.poll_event() {
                 match event {
                     Event::Rtp { packet, .. } => passage.push(packet.header.ssrc),
@@ -1935,9 +2146,21 @@ mod tests {
                         assert_eq!(report.rtp_timestamp, 1234);
                         reports += 1;
                     }
+                    Event::EncodingRetired { ssrc, reason } => {
+                        assert_eq!(ssrc, 11);
+                        assert!(retirement.replace(reason).is_none());
+                    }
                     _ => {}
                 }
             }
+            assert_eq!(
+                retirement,
+                Some(if remote_bye {
+                    EncodingRetireReason::RemoteBye
+                } else {
+                    EncodingRetireReason::Retired
+                })
+            );
             assert_eq!(reports, notices);
             assert!(!passage.is_empty() && passage.iter().all(|ssrc| *ssrc == 22));
             assert_eq!(ingress.queued_media_bytes, 0);
@@ -1947,6 +2170,11 @@ mod tests {
                 ingress.accept_rtp(now, rid_packet(11, 2, rid), None);
                 assert!(received_rids(&mut ingress).is_empty());
             }
+            ingress.accept_rtp(now, repair_packet(12, 51, 2, b'q'), None);
+            assert!(
+                received_rids(&mut ingress).is_empty(),
+                "retired RTX cannot repair the replacement"
+            );
             // A different SSRC cannot steal the still-owned RID/receiver.
             ingress.accept_rtp(now, rid_packet(44, 2, Some(b'q')), None);
             assert!(received_rids(&mut ingress).is_empty());

@@ -5,8 +5,18 @@ use super::{
     RtpCodecParameters, RtpEncoding, RtpExtensionMapping,
 };
 
+mod reservation;
+pub(super) use reservation::reserve_replacement;
+
+const IDENTITY_GUARD_BYTES: usize = size_of::<(u32, bool)>();
+
+pub(super) fn guard_capacity(limit: usize) -> usize {
+    limit / IDENTITY_GUARD_BYTES
+}
+
+#[cfg(test)]
 pub(super) fn identity_bytes(count: usize) -> Option<usize> {
-    count.checked_mul(size_of::<(u32, bool)>())
+    count.checked_mul(IDENTITY_GUARD_BYTES)
 }
 
 pub(super) fn capability_bytes(capabilities: &RtpCapabilities) -> Option<usize> {

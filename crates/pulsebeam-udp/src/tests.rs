@@ -483,6 +483,161 @@ async fn dual_stack_preserves_actual_ipv4_and_ipv6_reply_addresses() {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
+#[tokio::test]
+async fn committed_prefix_matches_raw_loopback_transcript() {
+    #[derive(Clone, Copy, Debug)]
+    enum Disposition {
+        Short,
+        WouldBlock,
+        Fatal,
+    }
+
+    async fn expect_phase(
+        sender: &mut UdpSocket,
+        receiver: &tokio::net::UdpSocket,
+        expected: &[&[&[u8]]],
+    ) {
+        // Fence each phase on the same local socket. No silence window, and an
+        // early suffix or a replay cannot be mistaken for the next phase.
+        let fence = b"phase fence";
+        let report = sender.try_send_batch(&[SendDatagram {
+            destination: receiver.local_addr().unwrap(),
+            ..entry(fence, None)
+        }]);
+        assert_eq!(report.accepted, 1);
+        assert!(report.stop.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut buf = [0; 64];
+            for bytes in expected
+                .iter()
+                .flat_map(|group| group.iter().copied())
+                .chain([fence.as_slice()])
+            {
+                let (n, from) = receiver.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, sender.local_addr());
+                assert_eq!(&buf[..n], bytes);
+            }
+        })
+        .await
+        .expect("missing loopback datagram");
+        assert_eq!(
+            receiver.try_recv_from(&mut [0; 64]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn submitted(socket: &UdpSocket) -> (u64, u64) {
+        let counters = socket.counters();
+        (counters.submitted_datagrams, counters.submitted_bytes)
+    }
+
+    fn assert_accounted(socket: &UdpSocket, before: (u64, u64), phase: &[&[&[u8]]]) {
+        let (datagrams, bytes) = submitted(socket);
+        let logical: Vec<_> = phase.iter().flat_map(|group| group.iter()).collect();
+        assert_eq!(datagrams - before.0, logical.len() as u64);
+        assert_eq!(
+            bytes - before.1,
+            logical.iter().map(|part| part.len() as u64).sum::<u64>()
+        );
+    }
+
+    let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = receiver.local_addr().unwrap();
+    let mut options = BindOptions::new("127.0.0.1:0".parse().unwrap());
+    options.mode = Mode::Batch;
+    let mut sender = bind(options).await.unwrap().activate().unwrap();
+    let caps = sender.capabilities();
+    assert!(
+        caps.max_batch_messages >= 2 && caps.max_gso_segments >= 3,
+        "loopback must support UDP batch and GSO"
+    );
+
+    let to = |payload, segment| SendDatagram {
+        destination,
+        ..entry(payload, segment)
+    };
+    let entries = [
+        to(b"ab", None),
+        to(b"c", None),
+        to(b"DEFGH", Some(2)),
+        to(b"ijkl", Some(2)),
+        to(b"mn", None),
+    ];
+    // Literal receive-side oracle, independent of the send grouping and GSO arithmetic.
+    let wire: [&[&[u8]]; 5] = [
+        &[b"ab"],
+        &[b"c"],
+        &[b"DE", b"FG", b"H"],
+        &[b"ij", b"kl"],
+        &[b"mn"],
+    ];
+    // Short success can end inside a group; an errno can only occur at a
+    // submission boundary (sendmmsg returns a count after any success).
+    let cases = (0..=entries.len())
+        .map(|split| (split, Disposition::Short))
+        .chain([0, 2, 4].into_iter().flat_map(|split| {
+            [
+                (split, Disposition::WouldBlock),
+                (split, Disposition::Fatal),
+            ]
+        }));
+    for (split, disposition) in cases {
+        let before = submitted(&sender);
+        let blocked = sender.counters().blocked_submissions;
+        let errors = sender.counters().io_errors;
+        let mut remaining = split;
+        let report = sender.try_send_with(&entries, None, |backend, entries| {
+            backend.send_with(entries, |backend, group| {
+                if remaining == 0 {
+                    return match disposition {
+                        Disposition::Short => Ok(0),
+                        Disposition::WouldBlock => Err(io::ErrorKind::WouldBlock.into()),
+                        Disposition::Fatal => Err(io::ErrorKind::PermissionDenied.into()),
+                    };
+                }
+                let prefix = remaining.min(group.len());
+                let committed = backend.send_group(&group[..prefix])?;
+                assert_eq!(committed, prefix, "unexpected native loopback short send");
+                remaining -= committed;
+                Ok(committed)
+            })
+        });
+        assert_eq!(remaining, 0);
+        assert_eq!(report.accepted, split, "{disposition:?}");
+        match (disposition, report.stop) {
+            (Disposition::Fatal, Some(SendStop::Error(error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(sender.counters().io_errors, errors + 1);
+                assert_eq!(sender.counters().blocked_submissions, blocked);
+            }
+            (Disposition::Short | Disposition::WouldBlock, Some(SendStop::Blocked))
+                if split < entries.len() =>
+            {
+                assert_eq!(sender.counters().io_errors, errors);
+                assert_eq!(sender.counters().blocked_submissions, blocked + 1);
+            }
+            (Disposition::Short, None) if split == entries.len() => {
+                assert_eq!(sender.counters().io_errors, errors);
+                assert_eq!(sender.counters().blocked_submissions, blocked);
+            }
+            stop => panic!("split {split}: unexpected stop {stop:?}"),
+        }
+        assert_accounted(&sender, before, &wire[..split]);
+        expect_phase(&mut sender, &receiver, &wire[..split]).await;
+
+        let before = submitted(&sender);
+        let retry = sender.try_send_batch(&entries[report.accepted..]);
+        assert_eq!(retry.accepted, entries.len() - split);
+        assert!(retry.stop.is_none());
+        assert_accounted(&sender, before, &wire[split..]);
+        expect_phase(&mut sender, &receiver, &wire[split..]).await;
+    }
+}
+
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
 #[tokio::test]
 async fn gso_gro_preserves_a_full_segment_batch() {

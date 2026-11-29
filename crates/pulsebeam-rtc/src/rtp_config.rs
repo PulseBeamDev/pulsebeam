@@ -684,13 +684,17 @@ impl RtpConfigurationState {
                 bytes.checked_add(storage::live_bytes(record)?)
             })
             .ok_or(Error::Capacity)?;
-        let live_metadata_bytes = self
-            .live_metadata_bytes
-            .checked_sub(removed_bytes)
-            .ok_or(Error::ConnectionState)?
-            .checked_add(added_bytes)
-            .filter(|bytes| *bytes <= caps.limits.max_live_metadata_bytes)
-            .ok_or(Error::Capacity)?;
+        let live_metadata_bytes = storage::reserve_replacement(
+            self.live_metadata_bytes,
+            removed_bytes,
+            added_bytes,
+            caps.limits.max_live_metadata_bytes,
+        )
+        .ok_or(if removed_bytes > self.live_metadata_bytes {
+            Error::ConnectionState
+        } else {
+            Error::Capacity
+        })?;
         let mut update = RtpConfigurationUpdate {
             bindings: Vec::new(),
             scope: ConfigurationScope::Scoped,
@@ -876,12 +880,13 @@ impl RtpConfigurationState {
                 update.bindings.push((physical, encoding.active));
             }
         }
-        if self
-            .issued
-            .len()
-            .checked_add(update.new_ssrcs.len())
-            .and_then(storage::identity_bytes)
-            .is_none_or(|bytes| bytes > caps.limits.max_identity_guard_bytes)
+        if storage::reserve_replacement(
+            self.issued.len(),
+            0,
+            update.new_ssrcs.len(),
+            storage::guard_capacity(caps.limits.max_identity_guard_bytes),
+        )
+        .is_none()
         {
             return Err(Error::Capacity);
         }

@@ -2,6 +2,9 @@ use super::*;
 use crate::{ConnectionConfig, ConnectionEntropy, LocalCandidate, RtcConnection, SdpOffer};
 use std::time::Instant;
 
+#[path = "patch_proof.rs"]
+mod patch_proof;
+
 fn codec() -> RtpCodecParameters {
     RtpCodecParameters {
         name: "vp8".into(),
@@ -173,12 +176,17 @@ fn typed_receive_binding_is_available_before_ingress_and_fenced_on_retirement() 
     connection.set_rtp_capabilities(capabilities()).unwrap();
     let mut inbound = binding("in", 100);
     inbound.encodings[0].active = false;
+    let baseline = connection.test_receive_runtime_bytes();
+    let guards = connection.test_inbound_guard_bytes();
     connection
         .configure_rtp(RtpConfiguration {
-            inbound: vec![inbound],
+            inbound: vec![inbound.clone()],
             outbound: vec![binding("out", 200)],
         })
         .unwrap();
+    let funded = connection.test_receive_runtime_bytes();
+    assert!(funded > baseline);
+    assert_eq!(connection.test_inbound_guard_bytes(), guards);
     let receive = connection.rtp_receive_binding(100).unwrap();
     assert_eq!(receive.mid, "in");
     assert_eq!(receive.primary_ssrc, 100);
@@ -195,13 +203,29 @@ fn typed_receive_binding_is_available_before_ingress_and_fenced_on_retirement() 
     assert!(connection.rtp_receive_binding(200).is_none());
     connection.set_rtp_encoding_active(100, true).unwrap();
     assert!(connection.rtp_receive_binding(100).is_some());
-    connection
-        .update_rtp(RtpConfigurationPatch {
-            remove_encodings: [100].into_iter().collect(),
-            ..Default::default()
-        })
-        .unwrap();
+    assert_eq!(connection.test_receive_runtime_bytes(), funded);
+    let retire = RtpConfigurationPatch {
+        remove_encodings: [100].into_iter().collect(),
+        ..Default::default()
+    };
+    connection.update_rtp(retire.clone()).unwrap();
     assert!(connection.rtp_receive_binding(100).is_none());
+    let retained = connection.test_receive_runtime_bytes();
+    assert!(retained < funded && retained > baseline);
+    let fence_bytes = 2 * std::mem::size_of::<u32>();
+    let fenced = (guards.0 + fence_bytes, guards.1 + fence_bytes);
+    assert_eq!(connection.test_inbound_guard_bytes(), fenced);
+    assert!(connection.rtp_ssrc_reserved(100) && connection.rtp_ssrc_reserved(101));
+    connection.update_rtp(retire).unwrap();
+    assert_eq!(
+        connection.update_rtp(RtpConfigurationPatch {
+            inbound: vec![inbound],
+            ..Default::default()
+        }),
+        Err(RtpConfigurationError::Collision)
+    );
+    assert_eq!(connection.test_receive_runtime_bytes(), retained);
+    assert_eq!(connection.test_inbound_guard_bytes(), fenced);
 }
 
 #[test]

@@ -253,6 +253,64 @@ fn identity_retries_require_the_owners_exact_retained_original() {
 }
 
 #[test]
+fn compatible_copies_cannot_extend_first_arrival_or_reopen_evicted_positions() {
+    let now = Instant::now();
+    let mut identity = source(4, Anchors::default()).into_identity();
+    let position = Position::CanonicalSequence(30);
+    let authored = || media(false, 500, &[]);
+    let IdentityAdmission::Media {
+        sequence: 30,
+        arrival,
+        original: Some(original),
+    } = identity
+        .admit(now, now, position, authored(), |_| None)
+        .unwrap()
+    else {
+        panic!("expected first authored original at position 30");
+    };
+    assert_eq!(arrival, now);
+    assert_eq!(original.payload(), b"opaque");
+    assert_eq!(original.header().timestamp, 500);
+    let boundary = now + Duration::from_millis(120);
+    assert!(matches!(
+        identity.admit(boundary, boundary, position, media(true, 500, &[]), |key| {
+            assert_eq!(key, 30);
+            Some(&original)
+        }),
+        Ok(IdentityAdmission::Media { sequence: 30, arrival, original: None }) if arrival == now
+    ));
+    let expired = now + Duration::from_millis(121);
+    assert!(matches!(
+        identity.admit(expired, expired, position, authored(), |_| panic!(
+            "expired lookup"
+        )),
+        Err(Rejected::Stale)
+    ));
+    assert!(matches!(
+        identity.admit(
+            expired,
+            expired,
+            Position::CanonicalSequence(34),
+            media(false, 504, &[]),
+            |_| None
+        ),
+        Ok(IdentityAdmission::Media {
+            sequence: 34,
+            original: Some(_),
+            ..
+        })
+    ));
+    assert_eq!(identity.oldest(), 31);
+    assert!(!identity.ledger.contains_key(&30));
+    assert!(matches!(
+        identity.admit(expired, expired, position, authored(), |_| panic!(
+            "evicted lookup"
+        )),
+        Err(Rejected::Stale)
+    ));
+}
+
+#[test]
 fn a_value_first_seen_on_repair_must_match_later_primary() {
     let now = Instant::now();
     let mut source = source(4, Anchors::default());
@@ -320,7 +378,7 @@ fn padding_identity_and_current_wire_validation_precede_mutation() {
         source.admit(now, now, u16::MAX, empty),
         Err(Rejected::Wire(WireError::PayloadLength))
     );
-    assert_eq!(source.identity.high, None);
+    assert_eq!(source.identity.window.high, None);
     assert!(source.identity.ledger.is_empty());
     assert!(source.originals.is_empty());
     assert_eq!(

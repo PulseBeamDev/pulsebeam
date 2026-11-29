@@ -1,4 +1,5 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
@@ -37,6 +38,18 @@ rust_test(
         "//crates/pulsebeam-queue:pulsebeam-queue",
         "//crates/pulsebeam-transport:test_utils",
     ],
+)
+
+WAN_WINDOW_OWNERS = [":unit_tests", "//crates/pulsebeam-transport:unit_tests"]
+
+py_test(
+    name = "wan_window_proof",
+    size = "small",
+    srcs = ["qa/wan_window_proof.py"],
+    main = "qa/wan_window_proof.py",
+    args = ["$(rootpath %s)" % owner for owner in WAN_WINDOW_OWNERS],
+    data = WAN_WINDOW_OWNERS,
+    deps = ["//tools:proof_receipt"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-link"])

@@ -35,6 +35,7 @@ class Claim:
     function_mode: str = "exec"
     source_imports: tuple[str, ...] = ("vstd::prelude::*",)
     source_attributes: tuple[str, ...] = ()
+    checked_arithmetic: tuple[str, ...] = ("checked_add",)
 
 
 class EvidenceError(ValueError):
@@ -69,7 +70,7 @@ def audit_source(source, claim):
             "qualification source has an unaudited import or macro")
     if claim.function_mode == "exec" and not claim.exec_checks:
         declarations = re.sub(r"\bpub\s*\(\s*crate\s*\)", "pub", stripped)
-        require(set(re.findall(r"\b(\w+)\s*\(", declarations)) == {claim.function, "checked_add", "Some"},
+        require(set(re.findall(r"\b(\w+)\s*\(", declarations)) == {claim.function, "Some", *claim.checked_arithmetic},
                 "qualification arithmetic source has an unaudited call")
 
 

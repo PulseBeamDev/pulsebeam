@@ -248,6 +248,7 @@ impl Pair {
 }
 
 const TEST_BINDING: std::num::NonZeroU16 = std::num::NonZeroU16::MIN;
+pub(super) const SLICED_DATA_FIXTURE_BYTES: usize = 1186;
 
 fn framing_pair() -> (framing::Sender, framing::Receiver) {
     let version = crate::records::PacketFraming::negotiate(1).unwrap();
@@ -257,7 +258,7 @@ fn framing_pair() -> (framing::Sender, framing::Receiver) {
     )
 }
 
-fn canonical_fixture(profile: pulsebeam_core::fabric::Profile, len: usize) -> Box<[u8]> {
+pub(super) fn canonical_fixture(profile: pulsebeam_core::fabric::Profile, len: usize) -> Box<[u8]> {
     use pulsebeam_core::fabric::{
         Extension, ExtensionKind, FabricPacket, Header, Profile,
         packet::{Agreement, Offer},
@@ -400,7 +401,7 @@ fn floor_budget_is_identical_through_rebind_and_cid_rotation() {
             for (profile, len) in [
                 (Profile::Data, 1147),
                 (Profile::Data, 1148),
-                (Profile::Data, 1186),
+                (Profile::Data, SLICED_DATA_FIXTURE_BYTES),
                 (Profile::Opus, 1147),
                 (Profile::Opus, 1148),
                 (Profile::H264, 1147),
@@ -896,41 +897,60 @@ fn executor_admits_and_renews_a_core_session() {
 #[test]
 fn control_frame_reports_only_full_write_and_keeps_original_partial_deadline() {
     use super::control::{ControlStream, Error, Read, Write};
-    use crate::frame::{Kind, Phase};
+    use crate::{
+        data_bindings::FabricOffer,
+        frame::{Kind, Phase},
+        records::{Admit, Renew},
+    };
+    use std::num::NonZeroU64;
 
-    let mut pair = Pair::new("edge.example", true);
-    pair.advance(100);
-    let mut client = ControlStream::open(pair.client.conn()).unwrap().unwrap();
-    let body = [0x61; 24];
-    client.offer(Kind::Admit, &body, Phase::Bootstrap).unwrap();
-    assert_eq!(
-        client.offer(Kind::Admit, &body, Phase::Bootstrap),
-        Err(Error::Backpressure)
-    );
-    pair.client.conn().set_send_window(6);
-    assert_eq!(
-        client.write(pair.client.conn(), pair.now).unwrap(),
-        Write::Pending
-    );
-    pair.advance(100);
-    let mut server = ControlStream::accept(pair.server.conn()).unwrap().unwrap();
-    assert!(matches!(
-        server.read(pair.server.conn(), Phase::Bootstrap, pair.now),
-        Ok(Read::Pending)
-    ));
+    let body = Admit {
+        fabric: FabricOffer::CURRENT,
+        attempt: NonZeroU64::MIN,
+        room: Some("stage"),
+        owner: "proof",
+        token: "a.b.c",
+        successor: None,
+    }
+    .encode()
+    .unwrap();
+    let partial_admit = || {
+        let mut pair = Pair::new("edge.example", true);
+        pair.advance(100);
+        let mut client = ControlStream::open(pair.client.conn()).unwrap().unwrap();
+        client.offer(Kind::Admit, &body, Phase::Bootstrap).unwrap();
+        assert_eq!(
+            client.offer(Kind::Admit, &body, Phase::Bootstrap),
+            Err(Error::Backpressure)
+        );
+        pair.client.conn().set_send_window(6);
+        assert_eq!(
+            client.write(pair.client.conn(), pair.now).unwrap(),
+            Write::Pending
+        );
+        pair.advance(100);
+        let mut server = ControlStream::accept(pair.server.conn()).unwrap().unwrap();
+        assert!(matches!(
+            server.read(pair.server.conn(), Phase::Bootstrap, pair.now),
+            Ok(Read::Pending)
+        ));
+        assert_eq!(server.deadline(), Some(pair.now + Duration::from_secs(5)));
+        (pair, client, server)
+    };
+    let (mut stalled, _client, mut server) = partial_admit();
     let deadline = server.deadline().unwrap();
-    assert_eq!(deadline, pair.now + Duration::from_secs(5));
-    let now = pair.now + Duration::from_millis(1);
+    let just_before = deadline - Duration::from_nanos(1);
     assert!(matches!(
-        server.read(pair.server.conn(), Phase::Bootstrap, now),
+        server.read(stalled.server.conn(), Phase::Bootstrap, just_before),
         Ok(Read::Pending)
     ));
     assert_eq!(server.deadline(), Some(deadline));
     assert!(matches!(
-        server.read(pair.server.conn(), Phase::Bootstrap, deadline),
+        server.read(stalled.server.conn(), Phase::Bootstrap, deadline),
         Err(Error::PartialTimeout)
     ));
 
+    let (mut pair, mut client, mut server) = partial_admit();
     pair.client.conn().set_send_window(256);
     assert_eq!(
         client.write(pair.client.conn(), pair.now).unwrap(),
@@ -953,6 +973,37 @@ fn control_frame_reports_only_full_write_and_keeps_original_partial_deadline() {
     assert_eq!(frame.kind, Kind::Admit);
     assert_eq!(frame.body, body);
     assert_eq!(server.deadline(), None);
+
+    // Queue normal admitted records before the reader runs. The receiver
+    // delivers one whole record per read even without another UDP wake.
+    let renewal = Renew {
+        revision: NonZeroU64::MIN,
+        token: "new.signed.token",
+    }
+    .encode()
+    .unwrap();
+    for (kind, body) in [(Kind::Renew, renewal.as_slice()), (Kind::Close, &[])] {
+        client.offer(kind, body, Phase::Admitted).unwrap();
+        assert_eq!(
+            client.write(pair.client.conn(), pair.now).unwrap(),
+            Write::Admitted { kind, at: pair.now }
+        );
+    }
+    pair.advance(100);
+    for (kind, body) in [(Kind::Renew, renewal.as_slice()), (Kind::Close, &[])] {
+        let Read::Frame(frame) = server
+            .read(pair.server.conn(), Phase::Admitted, pair.now)
+            .unwrap()
+        else {
+            panic!("complete {kind:?} must arrive in stream order");
+        };
+        assert_eq!(frame.kind, kind);
+        assert_eq!(frame.body, body);
+    }
+    assert!(matches!(
+        server.read(pair.server.conn(), Phase::Admitted, pair.now),
+        Ok(Read::Pending)
+    ));
 }
 
 #[cfg(all(

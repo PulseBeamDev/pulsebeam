@@ -508,6 +508,25 @@ test_suite(
 )
 
 py_test(
+    name = "branch_lease_model",
+    srcs = ["qa/branch_lease/branch_lease_contract.py"],
+    main = "qa/branch_lease/branch_lease_contract.py",
+    size = "small",
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/branch_lease/BranchLease.tla)",
+    ],
+    data = [
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+        "qa/branch_lease/BranchLease.tla",
+    ],
+    tags = ["no-remote-exec"],
+    deps = [":tlc_model_contract"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+py_test(
     name = "mesh_sync_model",
     srcs = ["qa/mesh/mesh_sync_contract.py"],
     main = "qa/mesh/mesh_sync_contract.py",
@@ -637,7 +656,10 @@ py_test(
     name = "media_permit_owner",
     srcs = ["qa/media_permit/permit_check_owner.py"],
     main = "qa/media_permit/permit_check_owner.py",
-    args = ["$(rootpath :unit_tests)"],
+    args = [
+        "$(rootpath :unit_tests)",
+        "control::controller::regional_routing::media_permit::tests::media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry",
+    ],
     data = [":unit_tests"],
     size = "small",
 )
@@ -645,6 +667,28 @@ py_test(
 test_suite(
     name = "media_permit_proof",
     tests = [":media_permit_admission_proof", ":media_permit_owner"],
+)
+
+py_test(
+    name = "branch_transport_owner",
+    srcs = ["qa/media_permit/permit_check_owner.py"],
+    main = "qa/media_permit/permit_check_owner.py",
+    args = [
+        "$(rootpath :transport_conformance)",
+        "control::link::wan::tests::wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
+    ],
+    data = [":transport_conformance"],
+    size = "small",
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+test_suite(
+    name = "branch_install_proof",
+    tests = [
+        ":branch_transport_owner",
+        ":media_permit_proof",
+        "//crates/pulsebeam-simulator:branch_lifetime_replay",
+    ],
 )
 
 filegroup(
@@ -716,6 +760,8 @@ rust_test(
     crate_features = ["transport-conformance"],
     args = [
         "node::transport_conformance::",
+        "ice_tcp::tests::adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split",
+        "ice_tcp::tests::first_stun_is_delivered_once_and_ack_fences_following_frames",
         "protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_windows",
         "protected_send_receipts_charge_only_live_windows_on_the_hop",
         "warm_receive_relays_authenticated_media_without_installing_a_shard_route",
@@ -772,6 +818,27 @@ rust_test(
         "//crates/pulsebeam-core", "//crates/pulsebeam-link", "//crates/pulsebeam-membership", "//crates/pulsebeam-proto", "//crates/pulsebeam-runtime",
     ],
     proc_macro_deps = ["@crates//:async-trait"],
+)
+
+py_test(
+    name = "socket_handoff_tcp_owner",
+    srcs = ["qa/socket_handoff_contract.py"],
+    main = "qa/socket_handoff_contract.py",
+    size = "small",
+    args = ["$(rootpath :transport_conformance)"],
+    data = [":transport_conformance"],
+    tags = ["cpu:2"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+)
+
+test_suite(
+    name = "socket_handoff_contract",
+    tests = [
+        ":socket_handoff_tcp_owner",
+        "//crates/pulsebeam-tcp:unit_tests",
+        "//crates/pulsebeam-udp:transport_conformance",
+    ],
 )
 
 test_suite(

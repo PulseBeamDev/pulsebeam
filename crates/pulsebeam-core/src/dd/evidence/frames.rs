@@ -23,6 +23,7 @@ pub struct Frames {
 }
 
 struct Frame {
+    structure_origin: u64,
     dependencies: FrameDependencyTemplate,
     target_chains: ArrayVec<u8, MAX_DECODE_TARGETS>,
     first_seen: u64,
@@ -60,6 +61,7 @@ impl Frames {
         }
         let descriptor = &evidence.descriptor;
         let frame = self.frames.entry(number).or_insert_with(|| Frame {
+            structure_origin: evidence.structure_origin,
             dependencies: descriptor.frame_dependencies.clone(),
             target_chains: evidence.target_chains.clone(),
             first_seen: sequence,
@@ -76,7 +78,8 @@ impl Frames {
         if descriptor.end_of_frame {
             frame.end.get_or_insert(sequence);
         }
-        frame.contradictory |= frame.dependencies != descriptor.frame_dependencies
+        frame.contradictory |= frame.structure_origin != evidence.structure_origin
+            || frame.dependencies != descriptor.frame_dependencies
             || frame.target_chains != evidence.target_chains
             || frame.start.is_some_and(|start| {
                 start != frame.first_seen || (sequence == start) != descriptor.start_of_frame

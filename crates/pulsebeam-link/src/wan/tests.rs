@@ -178,8 +178,19 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
             codec.encode(staged.descriptor(), position, &42, dst)
         })
         .unwrap();
+    let mut attempted = None;
+    let Submission::Retry(sealed) = tx.submit(now, sealed, &mut |destination, bytes| {
+        attempted = Some((destination, bytes.to_vec()));
+        SocketOutcome::WouldBlock
+    }) else {
+        panic!("definite zero socket progress must retain the datagram");
+    };
+    let (expected_destination, expected_datagram) = attempted.unwrap();
+    assert!(tx.lease(now).is_some());
     assert!(matches!(
         tx.submit(now, sealed, &mut |destination, bytes| {
+            assert_eq!(destination, expected_destination);
+            assert_eq!(bytes, expected_datagram);
             wire.push_back((destination, bytes.to_vec()));
             SocketOutcome::Accepted { bytes: bytes.len() }
         }),
@@ -249,6 +260,40 @@ fn exact_window_ack_gates_link_delivery_of_full_position() {
         tx.send_budget(feedback_at + Duration::from_millis(500))
             .is_none()
     );
+    assert!(tx.retire(send));
+    let next_position = position.saturating_sub(1);
+    let next_key = window.key.saturating_add(1);
+    let next_window = TestWindow {
+        key: next_key,
+        ..window
+    };
+    let next_spec = WindowSpec {
+        ssrc: next_key,
+        purpose: Purpose::Repair {
+            position: next_position,
+        },
+        ..spec
+    };
+    let staged = tx
+        .stage(feedback_at, tx.binding(), next_spec, next_window)
+        .unwrap();
+    tx.activate(feedback_at, staged, next_window, next_spec)
+        .unwrap();
+    let sealed = tx.prepare(feedback_at, staged, next_position, &43).unwrap();
+    let expected_len = sealed.wire_len();
+    let mut mtu_attempts = 0_usize;
+    let result = tx.submit(feedback_at, sealed, &mut |destination, bytes| {
+        assert_eq!(destination, expected_destination);
+        assert_eq!(bytes.len(), expected_len);
+        mtu_attempts = mtu_attempts.saturating_add(1);
+        SocketOutcome::Mtu
+    });
+    assert!(matches!(result, Submission::Dropped(Dropped::Mtu)));
+    assert_eq!(mtu_attempts, 1);
+    assert!(wire.is_empty());
+    assert!(tx.lease(feedback_at).is_none());
+    assert!(tx.prepare(feedback_at, staged, next_position, &43).is_err());
+
     let binding = Binding {
         generation: NonZeroU64::MIN.saturating_add(1),
         ..tx.binding()

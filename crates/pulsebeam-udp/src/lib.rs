@@ -473,6 +473,15 @@ impl UdpSocket {
         datagrams: &[SendDatagram<'_>],
         controls: Option<(Option<IpAddr>, bool)>,
     ) -> SendReport {
+        self.try_send_with(datagrams, controls, backend::Socket::send)
+    }
+
+    fn try_send_with(
+        &mut self,
+        datagrams: &[SendDatagram<'_>],
+        controls: Option<(Option<IpAddr>, bool)>,
+        send: impl FnOnce(&mut backend::Socket, &[SendDatagram<'_>]) -> SendReport,
+    ) -> SendReport {
         let max_datagram = self
             .nonfragmenting_max_datagram_bytes
             .map_or(MAX_DATAGRAM_BYTES, |cap| usize::from(cap.get()));
@@ -481,7 +490,7 @@ impl UdpSocket {
             controls,
             datagrams,
         ) {
-            (Ok(()), None, _) => self.inner.send(datagrams),
+            (Ok(()), None, _) => send(&mut self.inner, datagrams),
             (Ok(()), Some((source, ect0)), [entry]) => self.inner.send_one(entry, source, ect0),
             (result, _, _) => SendReport {
                 accepted: 0,

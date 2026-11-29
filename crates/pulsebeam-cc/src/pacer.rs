@@ -239,6 +239,42 @@ mod tests {
     }
 
     #[test]
+    fn drain_deadline_is_the_first_covering_nanosecond_or_saturates() {
+        let max_nanos = Duration::MAX.as_nanos();
+        for rate in [0, 1, 3, 88_000, u32::MAX.into(), u64::MAX] {
+            for debt in [
+                0,
+                1,
+                u128::from(rate),
+                u128::from(rate) + 1,
+                DEBT_PER_BYTE,
+                max_nanos - 1,
+                max_nanos,
+                max_nanos + 1,
+                u128::MAX - 1,
+                u128::MAX,
+            ] {
+                let covers = |at: Duration| {
+                    at.as_nanos()
+                        .checked_mul(u128::from(rate))
+                        .is_none_or(|service| service >= debt)
+                };
+                let actual = drain_time(debt, rate);
+                if !covers(Duration::MAX) {
+                    assert_eq!(actual, Duration::MAX, "rate {rate}, debt {debt}");
+                    continue;
+                }
+                assert!(covers(actual), "rate {rate}, debt {debt}: too early");
+                if let Some(previous) = actual.checked_sub(Duration::from_nanos(1)) {
+                    assert!(!covers(previous), "rate {rate}, debt {debt}: too late");
+                } else {
+                    assert_eq!(debt, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn large_debt_does_not_truncate_drain_deadline() {
         let nanos = u128::from(u64::MAX).saturating_add(1);
         let drain = drain_time(nanos, 1);

@@ -494,4 +494,57 @@ fn check_branch(
     leases.expire(now + Duration::from_secs(1), wall + Duration::from_secs(1));
     assert_eq!(leases.iter().count(), 0);
     assert_eq!(leases.protected().count(), 0);
+
+    let replacement = Edge {
+        link: Link {
+            stream: NonZeroU64::new(2).unwrap(),
+            ..link
+        },
+        network: control.reserve_network_id().unwrap(),
+    };
+    let branch = |ack| {
+        media_branch::encode(
+            Row::new(assertion.descriptor, permit.into()),
+            ack,
+            vec![downstream],
+            None,
+        )
+        .unwrap()
+    };
+    let old_now = now;
+    let now = old_now + Duration::from_millis(1);
+    let receive = |leases: &mut Leases, from, payload: &[u8], now| {
+        leases
+            .receive(
+                tree,
+                local,
+                from,
+                Request {
+                    target,
+                    border: None,
+                    budget: HOPS,
+                    attempt: 0,
+                    payload,
+                },
+                now,
+                wall,
+            )
+            .is_some()
+    };
+    assert!(receive(&mut leases, edge, &branch(ack), old_now));
+    assert!(receive(&mut leases, replacement, &branch(distinct), now));
+    let withdraw_old = media_branch::withdraw(ack).unwrap();
+    let withdraw_current = media_branch::withdraw(distinct).unwrap();
+    for (from, withdraw) in [(replacement, &withdraw_old), (edge, &withdraw_current)] {
+        assert!(!receive(&mut leases, from, withdraw, now));
+        let mut active = leases.iter();
+        let current = active.next().unwrap();
+        assert_eq!(current.ack, distinct);
+        assert!(current.downstream == replacement);
+        assert!(active.next().is_none());
+    }
+    for _ in 0..2 {
+        assert!(!receive(&mut leases, replacement, &withdraw_current, now));
+        assert!(leases.iter().next().is_none());
+    }
 }

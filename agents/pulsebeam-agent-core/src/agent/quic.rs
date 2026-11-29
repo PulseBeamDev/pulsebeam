@@ -640,7 +640,11 @@ impl Agent {
                 payload,
             } => {
                 if self.active.as_ref().is_some_and(|active| {
-                    active.generation == generation && !active.signaling_terminal
+                    crate::session_effect::session_matches(
+                        !active.signaling_terminal,
+                        active.generation.get(),
+                        generation.get(),
+                    )
                 }) && let Err(error) = self.apply_native(&payload)
                 {
                     self.fail_terminal(Failure::protocol(error.to_string()));
@@ -666,9 +670,11 @@ impl Agent {
                 generation,
                 operation,
             } => {
-                if self.pending_signal.as_ref().is_some_and(|pending| {
-                    pending.generation == generation && pending.operation == operation
-                }) {
+                if self
+                    .pending_signal
+                    .as_ref()
+                    .is_some_and(|pending| pending.matches(generation, operation))
+                {
                     self.pending_signal = None;
                     self.request_reconciliation();
                 }

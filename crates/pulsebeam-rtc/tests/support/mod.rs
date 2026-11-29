@@ -96,7 +96,7 @@ pub struct PeerFixture<M = MediaFixture> {
     udp_srtcp_peaks: [usize; 2],
     bounded_udp: Option<BoundedUdpPath>,
     transmit_observations: Option<VecDeque<(Instant, pulsebeam_rtc::TransmitKind)>>,
-    refuse_handoff: Option<u16>,
+    refuse_handoffs: VecDeque<u16>,
     lose_after_handoff: Option<u16>,
     idle_observations: Option<VecDeque<(Instant, Option<Instant>)>>,
     extension_ids: FixtureExtensionIds,
@@ -1212,7 +1212,7 @@ impl<M> PeerFixture<M> {
             udp_srtcp_peaks: [0; 2],
             bounded_udp: None,
             transmit_observations: None,
-            refuse_handoff: None,
+            refuse_handoffs: VecDeque::new(),
             lose_after_handoff: None,
             idle_observations: None,
             extension_ids,
@@ -1510,8 +1510,12 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn configure_handoff_losses(&mut self, refused: u16, lost: u16) {
-        self.refuse_handoff = Some(refused);
+        self.refuse_original_handoffs([refused]);
         self.lose_next_handoff(lost);
+    }
+
+    pub fn refuse_original_handoffs(&mut self, sequences: impl IntoIterator<Item = u16>) {
+        self.refuse_handoffs = sequences.into_iter().collect();
     }
 
     pub fn lose_next_handoff(&mut self, sequence: u16) {
@@ -1519,7 +1523,7 @@ impl<M> PeerFixture<M> {
     }
 
     pub fn handoff_losses_consumed(&self) -> bool {
-        self.refuse_handoff.is_none() && self.lose_after_handoff.is_none()
+        self.refuse_handoffs.is_empty() && self.lose_after_handoff.is_none()
     }
 
     /// Returns and clears the native-to-edge and edge-to-native UDP payload peaks.
@@ -2154,6 +2158,8 @@ impl<M> PeerFixture<M> {
                         });
                     },
                 )
+            } else if !self.handoff_losses_consumed() {
+                self.connection.poll_for_handoff(now, None)
             } else {
                 self.connection.poll(now)
             };
@@ -2181,12 +2187,24 @@ impl<M> PeerFixture<M> {
                         }
                         _ => None,
                     };
-                    let refused = sequence.is_some() && sequence == self.refuse_handoff;
-                    assert!(self.connection.resolve_handoff(id, !refused));
+                    let refused =
+                        sequence.is_some() && sequence == self.refuse_handoffs.front().copied();
                     if refused {
-                        self.refuse_handoff = None;
+                        let at = self.at();
+                        let bytes = self.connection.stats().connection.transmitted_rtp_bytes;
+                        assert!(matches!(
+                            self.connection.poll_for_handoff(at, None),
+                            ConnectionOutput::Idle { next_wakeup: Some(wakeup) } if wakeup == at
+                        ));
+                        assert!(self.connection.resolve_handoff(id, false));
+                        assert_eq!(
+                            self.connection.stats().connection.transmitted_rtp_bytes,
+                            bytes
+                        );
+                        self.refuse_handoffs.pop_front();
                         return None;
                     }
+                    assert!(self.connection.resolve_handoff(id, true));
                     if sequence.is_some() && sequence == self.lose_after_handoff {
                         self.lose_after_handoff = None;
                         return None;

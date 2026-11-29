@@ -2244,20 +2244,19 @@ impl Agent {
         outcome: crate::client_sdp::ApplyOutcome,
         preparation: Result<crate::client_sdp::Bindings, crate::client_sdp::Error>,
     ) -> bool {
-        let Some(active) = self
-            .active
-            .as_mut()
-            .filter(|active| active.generation == generation && !active.signaling_terminal)
-        else {
+        let Some(active) = self.active.as_mut().filter(|active| {
+            active.media_allocation.as_ref().is_some_and(|pending| {
+                crate::session_effect::completion_matches(
+                    !active.signaling_terminal,
+                    active.generation.get(),
+                    pending.operation.get(),
+                    generation.get(),
+                    operation.get(),
+                )
+            })
+        }) else {
             return false;
         };
-        if !active
-            .media_allocation
-            .as_ref()
-            .is_some_and(|pending| pending.operation == operation)
-        {
-            return false;
-        }
         let Some(pending) = active.media_allocation.take() else {
             return true;
         };
@@ -2366,9 +2365,11 @@ impl Agent {
                     want.allocation.video_codec,
                 )
             });
-            let accepted = active.media_wanted.get(&slot) == Some(&want)
-                && media_needed(active, &demand, &slot, &want)
-                && (identity_pending && want.allocation.format.is_none() || complete);
+            let accepted = crate::session_effect::credit_preparation(
+                active.media_wanted.get(&slot) == Some(&want),
+                media_needed(active, &demand, &slot, &want),
+                identity_pending && want.allocation.format.is_none() || complete,
+            );
             if let Some(assigned) = assigned {
                 active
                     .coordinates
@@ -2435,20 +2436,19 @@ impl Agent {
         outcome: crate::client_sdp::ApplyOutcome,
         preparation: Result<crate::client_sdp::Bindings, crate::client_sdp::Error>,
     ) {
-        let Some(active) = self
-            .active
-            .as_mut()
-            .filter(|active| active.generation == generation && !active.signaling_terminal)
-        else {
+        let Some(active) = self.active.as_mut().filter(|active| {
+            active.media_retirement.as_ref().is_some_and(|pending| {
+                crate::session_effect::completion_matches(
+                    !active.signaling_terminal,
+                    active.generation.get(),
+                    pending.operation.get(),
+                    generation.get(),
+                    operation.get(),
+                )
+            })
+        }) else {
             return;
         };
-        if !active
-            .media_retirement
-            .as_ref()
-            .is_some_and(|pending| pending.operation == operation)
-        {
-            return;
-        }
         let Some(pending) = active.media_retirement.take() else {
             return;
         };

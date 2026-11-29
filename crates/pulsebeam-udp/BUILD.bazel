@@ -51,10 +51,16 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     target_compatible_with = ["@platforms//os:linux"],
 )
+_TRANSPORT_WITNESSES = [
+    "committed_prefix_matches_raw_loopback_transcript",
+    "dual_stack_preserves_actual_ipv4_and_ipv6_reply_addresses",
+    "gso_gro_preserves_a_full_segment_batch",
+]
+
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-udp",
-    args = ["--skip=gso_gro_preserves_a_full_segment_batch", "--skip=dual_stack_reader_preserves_actual_ipv4_and_ipv6_destinations"],
+    args = ["--skip=" + witness for witness in _TRANSPORT_WITNESSES],
     lint_config = ":lints",
 )
 rust_test(
@@ -66,7 +72,7 @@ rust_test(
 rust_test(
     name = "transport_conformance",
     crate = ":pulsebeam-udp",
-    args = ["gso_gro_preserves_a_full_segment_batch", "dual_stack_reader_preserves_actual_ipv4_and_ipv6_destinations", "--nocapture"],
+    args = _TRANSPORT_WITNESSES + ["--nocapture"],
     lint_config = ":lints",
 )
 rust_binary(

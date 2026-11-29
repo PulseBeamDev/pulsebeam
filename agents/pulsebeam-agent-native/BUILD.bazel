@@ -337,5 +337,10 @@ test_suite(
     tests = [":generated_node_contract", ":generated_python_contract"],
 )
 
+test_suite(
+    name = "native_owner_contract",
+    tests = [":unit_tests", ":generated_api_contract"],
+)
+
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-native"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-native", ":pulsebeam-agent-native-sim", ":pulsebeam-agent-native-transport", ":unit_tests"])

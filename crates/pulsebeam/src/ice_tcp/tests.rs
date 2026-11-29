@@ -96,7 +96,206 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         assert!(
             matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
         );
+
+        use pulsebeam_runtime::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = TcpStream::connect(bound).await.unwrap();
+        client
+            .write_all(&u16::try_from(binding.len()).unwrap().to_be_bytes())
+            .await
+            .unwrap();
+        client.write_all(&binding).await.unwrap();
+        let Some(TcpIngress::Adopt {
+            flow,
+            first_stun,
+            reply,
+        }) = inbox.receiver.recv().await
+        else {
+            panic!("missing replacement adoption");
+        };
+        assert_eq!(first_stun.packet, binding);
+        drop(first_stun);
+        assert_eq!(flow.route.address, route.address);
+        assert_ne!(flow.route.id, route.id);
+        reply.send(true).unwrap();
+        assert!(flow.try_send(b"fresh"));
+        let mut wire = [0; 7];
+        client.read_exact(&mut wire).await.unwrap();
+        assert_eq!(&wire, b"\0\x05fresh");
+        let replacement = flow.route;
+        drop(flow);
+        assert!(
+            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == replacement)
+        );
+        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
         service.finish().await.unwrap();
+    });
+}
+
+#[cfg(not(feature = "sim"))]
+#[test]
+fn adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split() {
+    use std::{
+        cell::{Cell, RefCell},
+        future::{pending, poll_fn},
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Disposition {
+        Hold,
+        Resume,
+        Fail,
+    }
+
+    struct LocalWriter<'a> {
+        wire: &'a RefCell<Vec<u8>>,
+        split: Option<usize>,
+        disposition: &'a Cell<Disposition>,
+        closed: &'a Cell<bool>,
+    }
+
+    impl Drop for LocalWriter<'_> {
+        fn drop(&mut self) {
+            self.closed.set(true);
+        }
+    }
+
+    impl LocalWriter<'_> {
+        async fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+            // Script a prefix from the local writer. Real short byte writes and
+            // framing are checked independently against raw bytes in pulsebeam-tcp.
+            let wire = match packet {
+                b"abc" => b"\0\x03abc".as_slice(),
+                b"queued" => b"\0\x06queued",
+                b"new" => b"\0\x03new",
+                _ => panic!("unexpected queued packet: {packet:?}"),
+            };
+            let cut = self.split.take().unwrap_or(wire.len());
+            self.wire.borrow_mut().extend_from_slice(&wire[..cut]);
+            if cut < wire.len() {
+                poll_fn(|_| match self.disposition.get() {
+                    Disposition::Hold => Poll::Pending,
+                    Disposition::Resume => Poll::Ready(Ok(())),
+                    Disposition::Fail => {
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+                    }
+                })
+                .await?;
+                self.wire.borrow_mut().extend_from_slice(&wire[cut..]);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        Resume,
+        Close,
+        Fail,
+    }
+
+    pulsebeam_runtime::testing::run_local(host(), async {
+        let local = SocketAddr::new(host(), 6000);
+        let remote = SocketAddr::new(host(), 5000);
+        let address = address(1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let old_frame = b"\0\x03abc";
+        for cut in 0..=old_frame.len() {
+            for ending in [Ending::Resume, Ending::Close, Ending::Fail] {
+                if cut == old_frame.len() && matches!(ending, Ending::Fail) {
+                    continue;
+                }
+                let (old, outgoing) = fixture(address, local, remote, 2);
+                let old_wire = RefCell::new(Vec::new());
+                let old_closed = Cell::new(false);
+                let disposition = Cell::new(Disposition::Hold);
+                let mut old_owner = pin!(drive_adopted(
+                    LocalWriter {
+                        wire: &old_wire,
+                        closed: &old_closed,
+                        split: Some(cut),
+                        disposition: &disposition
+                    },
+                    outgoing,
+                    pending(),
+                    &old.cancel,
+                    Duration::from_secs(2),
+                    async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
+                ));
+                assert!(old.try_send(b"abc"));
+                assert!(old_owner.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
+                assert!(old.try_send(b"queued"));
+
+                // Reuse every routing component except the flow incarnation.
+                let (replacement, outgoing) = fixture(address, local, remote, 2);
+                assert_ne!(old.route.id, replacement.route.id);
+                let fresh_wire = RefCell::new(Vec::new());
+                let fresh_closed = Cell::new(false);
+                let fresh_disposition = Cell::new(Disposition::Resume);
+                let mut fresh_owner = pin!(drive_adopted(
+                    LocalWriter {
+                        wire: &fresh_wire,
+                        closed: &fresh_closed,
+                        split: None,
+                        disposition: &fresh_disposition
+                    },
+                    outgoing,
+                    pending(),
+                    &replacement.cancel,
+                    Duration::from_secs(2),
+                    async |socket: &mut LocalWriter<'_>, packet| socket.send(packet).await,
+                ));
+                assert!(replacement.try_send(b"new"));
+                assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
+                assert_eq!(*old_wire.borrow(), &old_frame[..cut]);
+
+                let expected = match ending {
+                    Ending::Resume => {
+                        disposition.set(Disposition::Resume);
+                        assert!(old_owner.as_mut().poll(&mut cx).is_pending());
+                        assert!(!old_closed.get());
+                        old.cancel.cancel();
+                        assert!(matches!(
+                            old_owner.as_mut().poll(&mut cx),
+                            Poll::Ready(Ok(()))
+                        ));
+                        b"\0\x03abc\0\x06queued".as_slice()
+                    }
+                    Ending::Close => {
+                        old.cancel.cancel();
+                        assert!(matches!(
+                            old_owner.as_mut().poll(&mut cx),
+                            Poll::Ready(Ok(()))
+                        ));
+                        &old_frame[..cut]
+                    }
+                    Ending::Fail => {
+                        disposition.set(Disposition::Fail);
+                        let Poll::Ready(Err(error)) = old_owner.as_mut().poll(&mut cx) else {
+                            panic!("missing injected write failure at {cut}");
+                        };
+                        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                        &old_frame[..cut]
+                    }
+                };
+                assert_eq!(*old_wire.borrow(), expected, "{ending:?} at {cut}");
+                assert!(old_closed.get());
+                assert!(!old.is_open());
+                assert!(!old.try_send(b"queued"));
+                assert!(replacement.is_open());
+                assert!(fresh_owner.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(*fresh_wire.borrow(), b"\0\x03new");
+                replacement.cancel.cancel();
+                assert!(matches!(
+                    fresh_owner.as_mut().poll(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                assert!(fresh_closed.get());
+            }
+        }
     });
 }
 

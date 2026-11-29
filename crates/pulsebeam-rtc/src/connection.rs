@@ -813,6 +813,11 @@ impl RtcConnection {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_receive_runtime_bytes(&self) -> usize {
+        self.ingress.test_runtime_bytes()
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_inbound_guard_bytes(&self) -> (usize, usize) {
         (
             self.ingress.test_terminal_guard_bytes(),
@@ -1053,6 +1058,7 @@ impl RtcConnection {
     /// Callers may collect a bounded batch, then must service it promptly before
     /// requesting more finalized work. Budget exhaustion needs an immediate
     /// continuation; an `Idle` wakeup due now also denotes runnable work.
+    /// After `Closed`, later polls return `Idle` without a wakeup.
     pub fn poll(&mut self, at: Instant) -> Output {
         self.poll_inner(at, None, false)
     }
@@ -1716,6 +1722,10 @@ impl Drop for EntropyConsumer {
 mod feedback_trace;
 
 #[cfg(test)]
+#[path = "../qa/send_handoff.rs"]
+mod send_handoff;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{
@@ -2091,7 +2101,7 @@ mod tests {
         let mid = connection.stats().senders.first().unwrap().mid.clone();
         // Model buffered media left behind by unavailable transport, below the
         // public write API's connected-state gate.
-        for sequence in 0..257 {
+        for sequence in 0..769 {
             connection
                 .egress
                 .admit(
@@ -2116,12 +2126,14 @@ mod tests {
         connection.egress.commit_configuration(update);
         assert!(connection.stats().senders.is_empty());
         assert_eq!(connection.stats().connection.queued_media_bytes, charged);
-        let _ = connection.poll(now);
-        let remaining = connection.stats().connection.queued_media_bytes;
-        assert!(remaining > 0 && remaining < charged);
-        for _ in 0..20 {
+        let mut observed_successor = false;
+        for turn in 0..20 {
             let output = connection.poll(now);
-            if connection.stats().connection.queued_media_bytes == 0 {
+            let remaining = connection.stats().connection.queued_media_bytes;
+            if turn == 0 {
+                assert!(remaining > 0 && remaining < charged);
+            }
+            if remaining == 0 {
                 break;
             }
             if let Output::Idle { next_wakeup } = output {
@@ -2129,8 +2141,13 @@ mod tests {
                     next_wakeup.is_some_and(|at| at <= now),
                     "cleanup is ready without transport"
                 );
+                observed_successor = true;
             }
         }
+        assert!(
+            observed_successor,
+            "pending cleanup never advertised an idle successor"
+        );
         assert_eq!(connection.stats().connection.queued_media_bytes, 0);
     }
 
@@ -2712,16 +2729,9 @@ mod tests {
     fn secure_transport_history_admission_precedes_crypto_commit() {
         use crate::TransmitKind;
 
-        let mut fixture = PeerFixture::connected();
-        fixture.drive_for(Duration::from_millis(5));
-        let now = fixture.at();
-        let epoch = fixture
-            .connection
-            .commit
-            .history
-            .test_active_epoch()
-            .unwrap();
-        let left = &mut fixture.connection.transport;
+        let (now, mut connection) = super::send_handoff::local_send_owner();
+        let epoch = connection.commit.history.test_active_epoch().unwrap();
+        let left = &mut connection.transport;
         assert!(left.poll_prepared().is_none());
         let original = [0x80, 111, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0x55];
         let probe = SentHistory::new(PacketFeedbackKind::Rfc8888, now);
@@ -2752,6 +2762,31 @@ mod tests {
         assert_eq!(blocked.assert_storage(), fixed_bytes);
         assert!(left.poll_prepared().is_none());
         drop(blocked);
+
+        // This index matches the RTP header's low bits, but cannot be
+        // protected. Refusing admission must take precedence over that error.
+        for (decision, expected) in [
+            (Err(TransportError::Admission), TransportError::Admission),
+            (Ok(()), TransportError::Crypto),
+        ] {
+            let mut decision = Some(decision);
+            let invalid_index = 1_u64 << 48;
+            assert_eq!(
+                left.send_rtp_with_info(
+                    &original,
+                    invalid_index,
+                    TransmitKind::Original { ssrc: 7 },
+                    None,
+                    &mut |identity, _, _| {
+                        assert_eq!(identity.index, invalid_index);
+                        decision.take().expect("a single admission check")
+                    },
+                ),
+                Err(expected)
+            );
+            assert!(decision.is_none());
+            assert!(left.poll_prepared().is_none());
+        }
         let mut history = SentHistory::new(PacketFeedbackKind::Rfc8888, now);
         history.path_changed(epoch, true);
         let mut admitted_context = None;

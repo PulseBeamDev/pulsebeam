@@ -133,6 +133,22 @@ test_suite(
     tests = [":core_wire_values", "//crates/pulsebeam-transport:unit_tests"],
 )
 
+test_suite(
+    name = "media_identity_proof",
+    tests = [":media_identity_window_proof", ":unit_tests"],
+)
+
+standalone_kani_test(
+    name = "media_identity_window_proof",
+    main = "qa/media_identity_window_contract.py",
+    sources = {
+        "adapter": "src/fabric/media_source.rs",
+        "harness": "qa/media_identity_window_proof.rs",
+        "leaf": "src/fabric/media_source/window.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
 standalone_kani_test(
     name = "rtp_serial_proof",
     main = "qa/rtp_serial_contract.py",
@@ -160,5 +176,21 @@ test_suite(
     tests = [":fabric_projection_bits", ":unit_tests"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests", ":core_wire_values"])
+rust_test(
+    name = "dd_eligibility_histories",
+    crate_root = "qa/dd_eligibility_histories.rs",
+    srcs = ["qa/dd_eligibility_histories.rs"],
+    size = "small",
+    edition = crate_edition(),
+    lint_config = ":lints",
+    tags = ["block-network"],
+    deps = [":pulsebeam-core"],
+)
+
+test_suite(
+    name = "dd_ancestry_proof",
+    tests = [":dd_eligibility_histories", ":unit_tests"],
+)
+
+rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values", ":dd_eligibility_histories"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories"])

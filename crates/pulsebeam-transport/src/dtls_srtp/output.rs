@@ -172,6 +172,45 @@ impl OutputQueue {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl super::Transport {
+    /// Seed the local send owner after path admission and key export, without
+    /// driving ICE/DTLS or sending any prepared output to a peer.
+    pub fn install_local_send_path_for_test(
+        &mut self,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> Result<(), TransportError> {
+        use str0m::crypto::dtls::{KeyingMaterial, SrtpProfile};
+
+        assert_eq!(self.state, super::TransportState::Checking);
+        assert!(self.selected.is_none() && self.srtp.is_none() && self.dtls.is_none());
+        let path = self
+            .path_for_tuple(is::Protocol::Udp, local, remote)
+            .ok_or(TransportError::Configuration)?;
+        self.select_path(path)?;
+        let provider = str0m::crypto::from_feature_flags();
+        self.srtp = Some(
+            super::srtp::SrtpLayer::new(
+                KeyingMaterial::new(&[1; 56]),
+                SrtpProfile::AEAD_AES_128_GCM,
+                self.dtls_role == super::DtlsRole::Active,
+                &provider,
+                self.replay_limits,
+                self.reserved_inbound_ssrcs,
+            )
+            .map_err(|_| TransportError::Crypto)?,
+        );
+        self.state = super::TransportState::Connected;
+        self.push_event(super::TransportEvent::StateChanged(self.state))
+    }
+
+    pub fn replace_empty_output_limit_for_test(&mut self, max_bytes: usize) -> usize {
+        assert!(self.transmissions.is_empty());
+        std::mem::replace(&mut self.transmissions, OutputQueue::new(max_bytes)).max_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

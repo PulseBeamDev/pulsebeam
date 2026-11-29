@@ -259,6 +259,13 @@ fn answer_source_lookup(
 }
 
 pub(crate) fn grant(revision: u64) -> state::ServerStateRecord {
+    session(revision, None)
+}
+
+pub(super) fn session(
+    revision: u64,
+    closed: Option<state::CloseReason>,
+) -> state::ServerStateRecord {
     confirmed(
         state::resource_key::Key::Session(true),
         0,
@@ -267,9 +274,9 @@ pub(crate) fn grant(revision: u64) -> state::ServerStateRecord {
                 expires_at_unix_seconds: 10_000 + i64::try_from(revision).unwrap(),
                 revision,
             }),
-            closed: None,
+            closed: closed.map(|reason| reason as i32),
             diagnostic: String::new(),
-            successor_receipt: Some(state::SuccessorReceipt {
+            successor_receipt: closed.is_none().then(|| state::SuccessorReceipt {
                 proof: vec![17, 29],
                 expires_at_unix_seconds: 10_000 + revision,
             }),
