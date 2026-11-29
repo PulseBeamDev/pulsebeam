@@ -93,6 +93,38 @@ filegroup(
     ]
 ]
 
+[
+    py_test(
+        name = name,
+        srcs = ["qa/admission/regional_boot_contract.py", "qa/admission/admission_model_contract.py"],
+        main = "qa/admission/regional_boot_contract.py",
+        imports = ["qa/admission"],
+        args = ["$(rootpath :cluster_tests)"] + extra_args,
+        data = [":cluster_tests"] + extra_data,
+        size = "small",
+        tags = ["no-remote-exec"],
+        deps = ["//tools:proof_receipt"],
+        target_compatible_with = ["@platforms//os:linux"],
+    )
+    for name, extra_args, extra_data in [
+        ("regional_boot_handoff", [], []),
+        (
+            "regional_boot_model",
+            [
+                "--tlc",
+                "$(rootpath @admission_model_tools//:bin/tlc)",
+                "--model",
+                "$(rootpath qa/admission/RegionalBoot.tla)",
+            ],
+            [
+                "@admission_model_tools//:bin/tlc",
+                "@admission_model_tools//:share/java/tla2tools.jar",
+                "qa/admission/RegionalBoot.tla",
+            ],
+        ),
+    ]
+]
+
 verus_proof_test(
     name = "replacement_invariant_proof",
     main = "qa/admission/replacement_invariant_contract.py",
@@ -106,6 +138,23 @@ verus_proof_test(
 )
 
 verus_proof_test(
+    name = "ticket_ledger_proof",
+    main = "qa/admission/ticket_ledger_contract.py",
+    source = "src/control/controller/ownership/ticket_ledger.rs",
+)
+
+verus_proof_test(
+    name = "mesh_lifecycle_transition_proof",
+    main = "qa/mesh_lifecycle_contract.py",
+    source = "src/cluster/mesh/lifecycle.rs",
+)
+
+test_suite(
+    name = "mesh_lifecycle_proof",
+    tests = [":mesh_lifecycle_transition_proof", ":cluster_tests"],
+)
+
+verus_proof_test(
     name = "mesh_path_proof",
     main = "qa/mesh_path_contract.py",
     source = "src/cluster/mesh/search.rs",
@@ -115,6 +164,18 @@ verus_proof_test(
     name = "regional_floor_proof",
     main = "qa/admission/regional_floor_contract.py",
     source = "src/cluster/generation_floor_transition.rs",
+)
+
+verus_proof_test(
+    name = "reference_snapshot_numeric_proof",
+    main = "qa/reference_snapshot_contract.py",
+    source = "src/clock/reference/projection.rs",
+)
+
+test_suite(
+    name = "reference_snapshot_proof",
+    # Reuse the unit binary that exercises the shipped Instant/Duration adapter.
+    tests = [":reference_snapshot_numeric_proof", ":unit_tests"],
 )
 
 filegroup(

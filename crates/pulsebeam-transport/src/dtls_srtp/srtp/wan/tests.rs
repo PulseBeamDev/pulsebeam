@@ -153,20 +153,26 @@ fn rtp_rejects_unknown_windows_and_wrong_half_before_authentication() {
 #[test]
 fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
     let (mut tx, mut rx) = peers();
-    tx.install(Direction::Send, SSRC, UPPER).unwrap();
-    rx.install(Direction::Receive, SSRC, UPPER).unwrap();
-    let cap = MAX_DATAGRAM_BYTES - RTP_TAG_BYTES;
+    let previous = 0xffff_8000;
+    let rollover = 0x1_0000_0000;
+    tx.install(Direction::Send, SSRC, previous).unwrap();
+    rx.install(Direction::Receive, SSRC, previous).unwrap();
     assert_eq!(
-        tx.seal_rtp(&rtp(0x8000, SSRC, cap + 1)),
+        tx.seal_rtp(&rtp(0xffff, SSRC, 1217)),
         Err(SrtpError::OutputTooLarge.into())
     );
-    for (sequence, plaintext_bytes) in [(0x8000, cap - 1), (0x8001, cap)] {
-        let wire_bytes = plaintext_bytes + RTP_TAG_BYTES;
-        let plaintext = rtp(sequence, SSRC, plaintext_bytes);
+    for (sequence, plaintext_bytes, wire_bytes) in [(0xfffe, 1215, 1231), (0xffff, 1216, 1232)] {
+        let mut plaintext = rtp(sequence, SSRC, plaintext_bytes);
+        // A one-word RFC 8285 extension is authenticated as part of the
+        // header, but the envelope still counts every header byte.
+        plaintext[0] |= 0x10;
+        plaintext[12..20].copy_from_slice(&[0xbe, 0xde, 0, 1, 0x22, 0xc0, 0, 0]);
         let sealed = tx.seal_rtp(&plaintext).unwrap();
         assert_eq!(sealed.len(), wire_bytes);
+        assert!(40 + 8 + sealed.len() <= 1280);
+        assert_eq!(sealed[..20], plaintext[..20]);
         let mut oversize = sealed.clone();
-        oversize.resize(MAX_DATAGRAM_BYTES + 1, 0);
+        oversize.resize(1233, 0);
         assert_eq!(
             rx.open_rtp(&oversize),
             Err(SrtpError::OutputTooLarge.into())
@@ -175,24 +181,25 @@ fn rtp_protected_envelope_and_epoch_limits_do_not_reuse_ssrcs() {
     }
     let next = SSRC.saturating_add(1);
     assert_eq!(
-        tx.install(Direction::Send, next, 0x20000),
+        tx.install(Direction::Send, next, rollover),
         Err(Error::Exhausted)
     );
     tx.retire(Direction::Send, SSRC);
     assert_eq!(
-        tx.install(Direction::Send, SSRC, 0x20000),
+        tx.install(Direction::Send, SSRC, rollover),
         Err(Error::Binding)
     );
-    tx.install(Direction::Send, next, 0x20000).unwrap();
-    rx.install(Direction::Send, next, 0x20000).unwrap(); // Other key direction.
+    tx.install(Direction::Send, next, rollover).unwrap();
+    rx.install(Direction::Send, next, rollover).unwrap(); // Other key direction.
     assert_eq!(tx.seal_rtp(&rtp(0xffff, SSRC, 14)), Err(Error::Binding));
     rx.retire(Direction::Receive, SSRC);
-    rx.install(Direction::Receive, next, 0x20000).unwrap();
+    rx.install(Direction::Receive, next, rollover).unwrap();
+    assert_eq!(tx.seal_rtp(&rtp(0xffff, next, 14)), Err(Error::Binding));
     let first = rtp(0, next, 14);
     assert_eq!(rx.open_rtp(&tx.seal_rtp(&first).unwrap()), Ok(first));
     tx.retire(Direction::Send, next);
     assert_eq!(
-        tx.install(Direction::Send, next.saturating_add(1), 0x28000),
+        tx.install(Direction::Send, next.saturating_add(1), rollover + 0x8000),
         Err(Error::Exhausted)
     );
 }
@@ -249,11 +256,19 @@ fn feedback_is_encrypted_authenticated_and_separately_bounded() {
 
     let (mut tx, mut rx) = peers();
     let mut plaintext = Report::encode(SSRC, 0x8000, 1, &[Metric::MISSING; MAX_METRICS]).unwrap();
-    let cap = MAX_DATAGRAM_BYTES - RTCP_TRAILER_BYTES;
-    let index_offset = MAX_DATAGRAM_BYTES - 4;
+    // SRTCP has a 16-byte tag plus a four-byte index, not the RTP trailer.
+    let cap = 1212;
+    let index_offset = 1228;
     assert_eq!(plaintext.len(), cap);
     let sealed = tx.seal_feedback(&plaintext).unwrap();
-    assert_eq!(sealed.len(), MAX_DATAGRAM_BYTES);
+    assert_eq!(sealed.len(), plaintext.len() + 20);
+    assert_eq!(40 + 8 + sealed.len(), 1280);
+    let mut oversize = sealed.clone();
+    oversize.push(0);
+    assert_eq!(
+        rx.open_feedback(&oversize),
+        Err(SrtpError::OutputTooLarge.into())
+    );
     assert_eq!(sealed[..8], plaintext[..8]);
     assert_ne!(sealed[8..cap], plaintext[8..]);
     assert_eq!(sealed[index_offset] & 0x80, 0x80);
@@ -519,9 +534,17 @@ fn mutually_pinned_dtls_drives_a_directional_lease_and_protected_media() {
     let mut probe_wire = client.drain();
     assert_eq!(probe_wire.len(), 1);
     let probe_wire = probe_wire.pop().unwrap();
+    assert_eq!(40 + 8 + probe_wire.len(), 1280);
+    assert!(!outgoing_path.probe_submitted(now, probe, probe_wire.len() + 1));
     assert!(outgoing_path.probe_submitted(now, probe, probe_wire.len()));
     assert!(server.receive(&probe_wire).is_empty());
     let (app, wire) = server.control.pop().unwrap();
+    assert_eq!(wire, probe_wire.len());
+    assert!(
+        reverse_path
+            .receive(now, reverse_path.binding(), &app, wire + 1)
+            .is_none()
+    );
     let receipt = reverse_path
         .receive(now, reverse_path.binding(), &app, wire)
         .unwrap();

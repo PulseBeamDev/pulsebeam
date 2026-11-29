@@ -77,6 +77,9 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::arithmetic_side_effects)]
     use super::*;
@@ -166,7 +169,8 @@ mod tests {
             let claims: serde_json::Value =
                 serde_json::from_slice(&BASE64URL_NOPAD.decode(parts[1].as_bytes()).unwrap())
                     .unwrap();
-            let mut expected: serde_json::Value = serde_json::from_str(&golden.claims).unwrap();
+            let signed_claims: serde_json::Value = serde_json::from_str(&golden.claims).unwrap();
+            let mut expected = signed_claims.clone();
             assert_eq!(claims["jti"], issued.jti.to_string());
             expected["jti"] = claims["jti"].clone();
             assert_eq!(claims, expected);
@@ -202,17 +206,12 @@ mod tests {
             assert_eq!(principal.expiry().unix_seconds(), exp);
             let live = verify_participant_token(&registry, &issued.token, exp - 1).unwrap();
             assert_eq!(live.token_id().to_string(), issued.jti.to_string());
-            let selected = principal.authorize_room(RoomId::new(&input.requested_room).unwrap());
-            assert_eq!(selected.is_ok(), golden.name != "deny-all");
-            if let Ok(authorization) = selected {
-                assert_eq!(authorization.grants, input.grants);
-                assert_eq!(
-                    authorization.room_id.as_ref().unwrap().as_str(),
-                    input.requested_room
-                );
-                assert_eq!(authorization.participant_id.as_str(), input.participant);
-                assert_eq!(authorization.expiry.unix_seconds(), exp);
-            }
+            projection_tests::check_signed_projection(
+                &golden.name,
+                &principal,
+                &signed_claims,
+                RoomId::new(&input.requested_room).unwrap(),
+            );
             assert_eq!(
                 verify_participant_token(&registry, &golden.token, exp),
                 Err(TokenError::Expired)

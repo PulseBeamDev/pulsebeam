@@ -1,3 +1,4 @@
+load("//tools:kani.bzl", "standalone_kani_test")
 load("@crates//:defs.bzl", "aliases", "crate_edition")
 load("//tools:wasm-deps.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
@@ -62,6 +63,17 @@ rust_shared_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-proto:pulsebeam-proto-json"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+)
+
+standalone_kani_test(
+    name = "data_assembly_proof",
+    main = "qa/data_assembly_contract.py",
+    sources = {
+        "adapter": "src/data_v1.rs",
+        "harness": "qa/data_assembly_proof.rs",
+        "leaf": "src/data_v1/assembly.rs",
+    },
+    deps = ["//tools:kani_runner"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-core"])

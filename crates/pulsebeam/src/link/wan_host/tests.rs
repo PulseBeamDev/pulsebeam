@@ -544,6 +544,8 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     {
         let position = start | delta;
         let original = packet(sequence, payload).unwrap();
+        assert_eq!(Window::protected_len(&original, None), Ok(sealed_len));
+        assert!(sealed_len + 40 + 8 <= 1280);
         let prepared = left.prepare(now, sender, position, &original).unwrap();
         assert!(
             matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes } if bytes == sealed_len)
@@ -566,6 +568,10 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     }
     assert!(activity.observed());
     let oversize = packet(0x18003, 1205).unwrap();
+    assert_eq!(
+        Window::protected_len(&oversize, None),
+        Err(pulsebeam_core::fabric::WireError::Oversize)
+    );
     assert!(left.prepare(now, sender, start + 3, &oversize).is_err());
     assert_eq!(
         right.socket.local_addr().ip(),
@@ -814,26 +820,42 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
             assert!(right.select_projection(now, window, child.incarnation));
         }
         let position = start + delta;
-        let packet = FabricPacket::new(
-            Header {
-                profile: Profile::Vp9,
-                marker: true,
-                sequence: u32::try_from(position).unwrap(),
-                timestamp: 9000,
-            },
-            &[Extension {
-                kind: dd,
-                value: &[0xc0, 0, 0],
-            }],
-            vec![1; 100].into_boxed_slice(),
-        )
-        .unwrap();
+        let packet = |payload_len| {
+            FabricPacket::new(
+                Header {
+                    profile: Profile::Vp9,
+                    marker: true,
+                    sequence: u32::try_from(position).unwrap(),
+                    timestamp: 9000,
+                },
+                &[Extension {
+                    kind: dd,
+                    value: &[0xc0, 0, 0],
+                }],
+                vec![1; payload_len].into_boxed_slice(),
+            )
+            .unwrap()
+        };
+        // The omission element grows the DD's four-byte block to eight
+        // padded bytes. A 1193-byte payload still fits without the run.
+        let over = packet(1193);
+        assert_eq!(Window::protected_len(&over, None), Ok(1229));
+        assert_eq!(
+            Window::protected_len(&over, Some(run)),
+            Err(pulsebeam_core::fabric::WireError::Oversize)
+        );
+        assert!(
+            left.prepare_projected(now, sender, position, &over, Some(run))
+                .is_err()
+        );
+        let packet = packet(1192);
+        assert_eq!(Window::protected_len(&packet, Some(run)), Ok(1232));
         let prepared = left
             .prepare_projected(now, sender, position, &packet, Some(run))
             .unwrap();
         assert!(matches!(
             submit_paced(&mut left, &mut now, prepared).await,
-            Submission::Accepted { .. }
+            Submission::Accepted { bytes: 1232 }
         ));
         pulsebeam_runtime::time::timeout(Duration::from_secs(1), right.socket.readable())
             .await
@@ -845,7 +867,8 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         if selected {
             assert!(
                 matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
-                if image.position == position && image.omitted == Some(run) && image.packet.same_content(&packet))
+                if image.position == position && image.omitted == Some(run) && image.packet.same_content(&packet)
+                    && image.packet.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
             );
         }
     }

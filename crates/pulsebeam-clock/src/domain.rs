@@ -12,17 +12,16 @@ use crate::{
 
 mod affine;
 mod calibration;
-use affine::{DriftInterval, affine_scale};
+use affine::{DriftInterval, Line, PPM, Point, report_uncertainty};
 mod timeline;
 pub use calibration::{
     ActHint, ActiveExchange, CalibrationStatus, Evidence, ReferenceQuality, ReferenceSample,
 };
-use calibration::{Calibration, Measurement, SourceEstimate, drift_error};
+use calibration::{Calibration, Measurement, SourceEstimate};
 use timeline::Timeline;
 
 const MAX_TRACKS: u32 = 64;
 const MAX_WINDOW_NS: u64 = 3_600_000_000_000;
-const PPM: i128 = 1_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -150,33 +149,6 @@ pub struct Projection {
 }
 
 #[derive(Clone, Copy)]
-struct Point {
-    x: i128,
-    y: i64,
-}
-
-#[derive(Clone, Copy)]
-struct Line {
-    origin: Point,
-    units: i128,
-    per: i128,
-}
-
-impl Line {
-    fn at(self, x: i128) -> Result<i64, Error> {
-        narrow(self.wide_at(x)?)
-    }
-
-    fn wide_at(self, x: i128) -> Result<i128, Error> {
-        let delta = x.checked_sub(self.origin.x).ok_or(Error::Overflow)?;
-        let (scaled, _) = affine_scale(delta, self.units, self.per)?;
-        i128::from(self.origin.y)
-            .checked_add(scaled)
-            .ok_or(Error::Overflow)
-    }
-}
-
-#[derive(Clone, Copy)]
 struct ReportFit {
     line: Line,
     received_at: MonotonicTime,
@@ -241,22 +213,16 @@ impl ReportFit {
         max_drift_ppm: u32,
         source: i64,
     ) -> Result<SourceEstimate, Error> {
-        let nominal = nominal_rtp(self.line.origin.x, self.line.origin.y, rate).at(tick)?;
-        let tick_interval = crate::time::ceil_div(NS_PER_SECOND, i128::from(rate.hz()))?;
-        let span = i128::from(nominal.abs_diff(self.line.origin.y))
-            .checked_add(tick_interval)
-            .ok_or(Error::Overflow)?;
-        let drift = drift_error(span, max_drift_ppm)?;
-        let quantization = u64::try_from(tick_interval).map_err(|_| Error::Overflow)?;
+        let nominal = nominal_rtp(self.line.origin.x, self.line.origin.y, rate);
         Ok(SourceEstimate {
             time: SourceTime::from_nanos(source),
-            uncertainty_ns: self
-                .uncertainty_ns
-                .checked_add(drift)
-                .and_then(|n| n.checked_add(source.abs_diff(nominal)))
-                .and_then(|n| n.checked_add(quantization))
-                .and_then(|n| n.checked_add(2))
-                .ok_or(Error::Overflow)?,
+            uncertainty_ns: report_uncertainty(
+                nominal,
+                tick,
+                source,
+                self.uncertainty_ns,
+                max_drift_ppm,
+            )?,
         })
     }
 }

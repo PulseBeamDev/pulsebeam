@@ -28,6 +28,84 @@ fn sample(
 }
 
 #[test]
+fn snapshot_adapter_rejects_reversed_and_unrepresentable_elapsed_time() {
+    let start = Instant::now();
+    let mut snapshot = Authority::start(
+        Policy::parse(TABLE).unwrap(),
+        sample(start, 0, -2_000_000, 0, Some(0)),
+    )
+    .snapshot;
+    let ns = |ns| start.checked_add(Duration::from_nanos(ns)).unwrap();
+
+    assert!(snapshot.at(start - Duration::from_nanos(1)).is_none());
+    assert_eq!(snapshot.at(start).unwrap().uncertainty_ns, Some(0));
+    let max_age = u64::try_from(i64::MAX).unwrap();
+    assert_eq!(
+        snapshot.at(ns(max_age)).unwrap().global.as_nanos(),
+        i64::MAX - 2_000_000
+    );
+    assert!(snapshot.at(ns(max_age + 1)).is_none());
+
+    // The final sum would fit, but the elapsed displacement itself overflows.
+    snapshot.correction = i64::MAX;
+    assert!(snapshot.at(ns(max_age)).is_none());
+    snapshot.correction = 0;
+    snapshot.anchor.global = GlobalInstant::from_nanos(i64::MAX - 1);
+    assert_eq!(snapshot.at(ns(1)).unwrap().global.as_nanos(), i64::MAX);
+    assert!(snapshot.at(ns(2)).is_none());
+}
+
+#[test]
+fn snapshot_adapter_ages_the_interval_and_expires_at_the_exact_boundaries() {
+    let start = Instant::now();
+    let policy = Policy::parse(TABLE).unwrap();
+    let expiry = policy.expires.as_nanos();
+    let mut snapshot =
+        Authority::start(policy, sample(start, 0, expiry - 2_001, 0, Some(5))).snapshot;
+    snapshot.correction = 1;
+    snapshot.evidence_generation = 41;
+    snapshot.policy_generation = 7;
+    let ns = |ns| start.checked_add(Duration::from_nanos(ns)).unwrap();
+
+    let before = snapshot.at(ns(1_999)).unwrap();
+    assert_eq!(before.global.as_nanos(), expiry - 2);
+    assert_eq!(before.uncertainty_ns, Some(5));
+    assert_eq!(before.discipline, Discipline::Locked);
+    assert_eq!(before.evidence_generation, 41);
+    let expired = snapshot.at(ns(2_000)).unwrap();
+    assert_eq!(expired.global.as_nanos(), expiry);
+    assert_eq!(expired.uncertainty_ns, None);
+    assert_eq!(expired.discipline, Discipline::Holdover);
+    assert_eq!(expired.evidence_generation, 42);
+    assert_eq!(expired.policy_generation, 7);
+
+    snapshot.anchor.global = GlobalInstant::from_nanos(expiry - 10 * NS_PER_SEC);
+    snapshot.correction = i64::MIN;
+    snapshot.evidence_generation = u64::MAX;
+    let fresh = snapshot.at(ns(2_999_999_999)).unwrap();
+    let stale = snapshot.at(ns(3_000_000_000)).unwrap();
+    let later = snapshot.at(ns(3_000_000_001)).unwrap();
+    assert_eq!(fresh.uncertainty_ns, Some(1_500_004));
+    assert_eq!(fresh.discipline, Discipline::Locked);
+    assert_eq!(stale.global, fresh.global); // one more nanosecond of negative slew
+    assert_eq!(stale.uncertainty_ns, None);
+    assert_eq!(stale.discipline, Discipline::Holdover);
+    assert_eq!(stale.evidence_generation, u64::MAX);
+    assert_eq!(later.global.as_nanos(), stale.global.as_nanos() + 1);
+
+    snapshot.anchor.error_ns = Some(u64::MAX);
+    assert_eq!(
+        snapshot.at(ns(1_999)).unwrap().uncertainty_ns,
+        Some(u64::MAX)
+    );
+    assert!(snapshot.at(ns(2_000)).is_none());
+    snapshot.anchor.error_ns = None;
+    assert!(snapshot.at(start).is_none());
+    snapshot.discipline = Discipline::Slewing;
+    assert_eq!(snapshot.at(start).unwrap().uncertainty_ns, None);
+}
+
+#[test]
 fn linux_pair_is_qualified_only_when_attested_bounded_and_consistent() {
     let policy = Policy::parse(TABLE).unwrap();
     let before = Instant::now();

@@ -257,19 +257,36 @@ fn negotiation_does_not_guess_or_downgrade_required_features() {
             .extension_mask(),
         current.supported
     );
-    let narrow = Offer {
-        supported: 0,
-        ..current
-    };
-    let outbound = Agreement::negotiate(Profile::H264, current, narrow).unwrap();
     let inbound = Agreement::negotiate(Profile::H264, OLD_OFFER, current).unwrap();
-    let packet = inbound.decode(OLD_H264).unwrap();
+    let source = inbound.decode(OLD_H264).unwrap();
+    // A required capability is not a per-packet occurrence requirement.
+    let empty = FabricPacket::new(source.header(), &[], source.payload()).unwrap();
     let mut output = [0xff; MAX_PACKET_BYTES];
-    assert_eq!(
-        outbound.write(&packet, &mut output),
-        Err(WireError::RequiredFeature)
+    let len = inbound.write(&empty, &mut output).unwrap();
+    assert!(
+        inbound
+            .decode(&output[..len])
+            .unwrap()
+            .extensions()
+            .next()
+            .is_none()
     );
-    assert_eq!(output, [0xff; MAX_PACKET_BYTES]);
+    for missing in [
+        ExtensionKind::DependencyDescriptor,
+        ExtensionKind::AbsoluteCaptureTime,
+    ] {
+        let narrow = Offer {
+            supported: current.supported & !missing.bit(),
+            ..current
+        };
+        let outbound = Agreement::negotiate(Profile::H264, current, narrow).unwrap();
+        output.fill(0xff);
+        assert_eq!(
+            outbound.write(&source, &mut output),
+            Err(WireError::RequiredFeature)
+        );
+        assert_eq!(output, [0xff; MAX_PACKET_BYTES]);
+    }
 }
 
 #[test]

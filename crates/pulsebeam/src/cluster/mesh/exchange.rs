@@ -1,4 +1,7 @@
-use std::ops::Bound::{Excluded, Unbounded};
+use std::{
+    ops::Bound::{Excluded, Unbounded},
+    time::Duration,
+};
 
 use pulsebeam_link::{LinkTime, PeerControl};
 

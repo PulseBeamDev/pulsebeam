@@ -277,6 +277,9 @@ pub(crate) mod fixture {
 }
 
 #[cfg(all(test, feature = "cluster-tests"))]
+mod handoff_tests;
+
+#[cfg(all(test, feature = "cluster-tests"))]
 mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
 

@@ -12,7 +12,7 @@ extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Car
 rust_library(
     name = "pulsebeam-auth-conformance",
     crate_root = "src/lib.rs",
-    srcs = ["src/lib.rs"],
+    srcs = ["src/lib.rs", "src/projection_tests.rs"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",

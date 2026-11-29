@@ -18,18 +18,18 @@ use pulsebeam_proto::{
 use crate::ffi::{CaptureClock, CaptureTimestamp, DataSendOptions};
 
 mod admission;
+mod assembly;
 mod channel;
 pub use admission::{
     AdmissionAction, AdmittedUnit, PublisherDelivery, ReliablePublisher, TerminalDelivery,
 };
+use assembly::{BYTE_LIMIT, Partial, PendingReceipt, Placement, UNIT_LIMIT};
 pub use channel::{
     Channel, Progress, PublisherControl, ReceiveChannel, ReceiverControl, ReceiverReceipt,
     SendChannel,
 };
 
 const WINDOW: u64 = 512;
-const UNIT_LIMIT: usize = 64;
-const BYTE_LIMIT: usize = 4 * 1024 * 1024;
 const LIFETIME: Duration = Duration::from_secs(2);
 const CONTROL_RETRY: Duration = Duration::from_millis(100);
 const REPAIR_SPACING: Duration = Duration::from_millis(10);
@@ -242,22 +242,20 @@ pub struct AssembledUnit {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape {
     len: usize,
-    count: u16,
     capture: Option<(i64, Option<u32>)>,
 }
 
-struct Partial {
+struct Payload {
     shape: Shape,
     bytes: Vec<u8>,
     descriptors: Vec<DataFragmentDescriptor>,
     reserved_bytes: usize,
-    received: u64,
 }
 
 struct OpenUnit {
     expires: Duration,
     expected: Option<u16>,
-    partial: Option<Partial>,
+    partial: Option<Partial<Payload>>,
     repair_after: Option<Duration>,
     requested: u64,
 }
@@ -266,11 +264,11 @@ impl OpenUnit {
     fn bytes(&self) -> usize {
         self.partial
             .as_ref()
-            .map_or(0, |partial| partial.reserved_bytes)
+            .map_or(0, |partial| partial.payload.reserved_bytes)
     }
 
     fn missing_fragments(&self) -> Option<u64> {
-        let expected = u64::MAX.checked_shr(u64::BITS.checked_sub(u32::from(self.expected?))?)?;
+        let expected = assembly::fragment_mask(self.expected?)?;
         Some(expected & !self.partial.as_ref().map_or(0, |partial| partial.received))
     }
 
@@ -284,19 +282,6 @@ enum Slot {
     Open(OpenUnit),
     Closed,
     Delivered(u16),
-}
-
-struct PendingReceipt {
-    count: u16,
-    expires: Duration,
-    retry_at: Option<Duration>,
-}
-
-impl PendingReceipt {
-    fn deadline(&self) -> Duration {
-        self.retry_at
-            .map_or(Duration::ZERO, |retry| retry.min(self.expires))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,9 +402,9 @@ impl<A: Copy + Eq> Subscriber<A> {
             || unit
                 .partial
                 .as_ref()
-                .is_some_and(|partial| partial.shape.count != count)
+                .is_some_and(|partial| partial.count != count)
         {
-            self.finish(seq, Slot::Closed);
+            self.close_unit(seq);
             return Err(Error::Conflict);
         }
         if unit.expected.is_none() {
@@ -585,9 +570,9 @@ impl<A: Copy + Eq> Subscriber<A> {
         let index = header.index;
         let len = usize::try_from(header.unit_len)
             .map_err(|_| Error::Record(data_record::Error::UnitLength))?;
+        let count = header.count;
         let shape = Shape {
             len,
-            count: header.count,
             capture: header
                 .capture
                 .map(|capture| (capture.nanos, capture.uncertainty_ns)),
@@ -596,7 +581,7 @@ impl<A: Copy + Eq> Subscriber<A> {
         let descriptor = record.dependency_descriptor();
         let reserved_bytes = shape
             .len
-            .checked_add(descriptor_budget(self.record_dd, shape.count))
+            .checked_add(descriptor_budget(self.record_dd, count))
             .ok_or(Error::Capacity)?;
         self.expire(now);
         if self.latest.is_some_and(|delivered| seq <= delivered) || self.outside_window(seq) {
@@ -605,16 +590,16 @@ impl<A: Copy + Eq> Subscriber<A> {
         match self.slots.get(&seq) {
             Some(Slot::Closed | Slot::Delivered(_)) => return Ok(None),
             Some(Slot::Open(unit)) => {
-                if unit.expected.is_some_and(|count| count != shape.count)
-                    || unit
-                        .partial
-                        .as_ref()
-                        .is_some_and(|partial| partial.shape != shape)
+                if unit.expected.is_some_and(|expected| expected != count)
+                    || unit.partial.as_ref().is_some_and(|partial| {
+                        partial.count != count || partial.payload.shape != shape
+                    })
                 {
-                    self.finish(seq, Slot::Closed);
+                    self.close_unit(seq);
                     return Err(Error::Conflict);
                 }
-                if unit.partial.is_none() && self.bytes.saturating_add(reserved_bytes) > BYTE_LIMIT
+                if unit.partial.is_none()
+                    && !assembly::has_credit(self.bytes, reserved_bytes, BYTE_LIMIT)
                 {
                     return Err(Error::Capacity);
                 }
@@ -627,40 +612,45 @@ impl<A: Copy + Eq> Subscriber<A> {
         let partial = unit.partial.get_or_insert_with(|| {
             self.bytes = self.bytes.saturating_add(reserved_bytes);
             Partial {
-                shape,
-                bytes: vec![0; shape.len],
-                descriptors: Vec::new(),
-                reserved_bytes,
+                count,
                 received: 0,
+                payload: Payload {
+                    shape,
+                    bytes: vec![0; shape.len],
+                    descriptors: Vec::new(),
+                    reserved_bytes,
+                },
             }
         });
-        let offset = usize::from(index).saturating_mul(FRAGMENT_BYTES);
-        let target = partial
-            .bytes
-            .get_mut(offset..offset.saturating_add(fragment.len()))
-            .ok_or(Error::Record(data_record::Error::FragmentIndex))?;
-        let mask = 1_u64
-            .checked_shl(u32::from(index))
-            .ok_or(Error::Record(data_record::Error::FragmentIndex))?;
-        let descriptor_slot = partial
+        let payload = &mut partial.payload;
+        let placement = assembly::place_bytes(
+            &mut partial.received,
+            count,
+            index,
+            FRAGMENT_BYTES,
+            &mut payload.bytes,
+            fragment,
+        )
+        .ok_or(Error::Record(data_record::Error::FragmentIndex))?;
+        let descriptor_slot = payload
             .descriptors
             .binary_search_by_key(&index, |entry| entry.fragment_index);
-        if partial.received & mask != 0 {
+        if placement != Placement::New {
             let previous = descriptor_slot
                 .ok()
-                .and_then(|slot| partial.descriptors.get(slot))
+                .and_then(|slot| payload.descriptors.get(slot))
                 .map(|entry| entry.bytes.as_slice());
-            if target != fragment || previous != descriptor {
-                self.finish(seq, Slot::Closed);
+            if placement == Placement::Conflict || previous != descriptor {
+                self.close_unit(seq);
                 return Err(Error::Conflict);
             }
             return Ok(None);
         }
         if let (Some(bytes), Err(slot)) = (descriptor, descriptor_slot) {
-            if partial.descriptors.is_empty() {
-                partial.descriptors.reserve_exact(usize::from(shape.count));
+            if payload.descriptors.is_empty() {
+                payload.descriptors.reserve_exact(usize::from(count));
             }
-            partial.descriptors.insert(
+            payload.descriptors.insert(
                 slot,
                 DataFragmentDescriptor {
                     fragment_index: index,
@@ -668,41 +658,41 @@ impl<A: Copy + Eq> Subscriber<A> {
                 },
             );
         }
-        target.copy_from_slice(fragment);
-        partial.received |= mask;
         Ok(self.assemble(seq))
     }
 
     fn assemble(&mut self, seq: u64) -> Option<AssembledUnit> {
-        let Slot::Open(unit) = self.slots.get(&seq)? else {
+        let slot = self.slots.get_mut(&seq)?;
+        let Slot::Open(unit) = slot else {
             return None;
         };
-        let partial = unit.partial.as_ref()?;
-        let shape = partial.shape;
         let delivery = self.binding.format.delivery();
-        let terminal = if delivery == Delivery::Reliable {
-            Slot::Delivered(unit.expected?)
+        let completion = assembly::assemble(
+            &mut unit.partial,
+            seq,
+            unit.expected,
+            delivery == Delivery::Reliable,
+            self.now,
+            unit.expires,
+        )?;
+        let Payload {
+            shape,
+            bytes,
+            descriptors,
+            reserved_bytes,
+        } = completion.payload;
+        *slot = if let Some(receipt) = completion.receipt {
+            let count = receipt.count;
+            self.receipts.insert(completion.seq, receipt);
+            Slot::Delivered(count)
         } else {
             Slot::Closed
         };
-        if partial.received.count_ones() != u32::from(shape.count) {
-            return None;
-        }
-        let unit = self.finish(seq, terminal)?;
-        if let Some(count) = unit.expected {
-            self.receipts.insert(
-                seq,
-                PendingReceipt {
-                    count,
-                    expires: unit.expires,
-                    retry_at: None,
-                },
-            );
-        }
-        let partial = unit.partial?;
+        self.active = self.active.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(reserved_bytes);
         if delivery == Delivery::Latest {
-            self.latest = Some(seq);
-            for (_, slot) in self.slots.range_mut(..seq) {
+            self.latest = Some(completion.seq);
+            for (_, slot) in self.slots.range_mut(..completion.seq) {
                 if let Slot::Open(unit) = slot {
                     self.active = self.active.saturating_sub(1);
                     self.bytes = self.bytes.saturating_sub(unit.bytes());
@@ -718,10 +708,10 @@ impl<A: Copy + Eq> Subscriber<A> {
             })
         });
         Some(AssembledUnit {
-            unit_seq: seq,
+            unit_seq: completion.seq,
             captured_at,
-            bytes: partial.bytes,
-            fragment_descriptors: partial.descriptors,
+            bytes,
+            fragment_descriptors: descriptors,
         })
     }
 
@@ -735,8 +725,8 @@ impl<A: Copy + Eq> Subscriber<A> {
                 bytes = bytes.saturating_sub(unit.bytes());
             }
         }
-        if active.saturating_add(self.receipts.len()) >= UNIT_LIMIT
-            || bytes.saturating_add(reserve_bytes) > BYTE_LIMIT
+        if !assembly::has_credit(active, self.receipts.len(), UNIT_LIMIT.saturating_sub(1))
+            || !assembly::has_credit(bytes, reserve_bytes, BYTE_LIMIT)
         {
             return Err(Error::Capacity);
         }
@@ -765,17 +755,15 @@ impl<A: Copy + Eq> Subscriber<A> {
         Ok(())
     }
 
-    fn finish(&mut self, seq: u64, terminal: Slot) -> Option<OpenUnit> {
-        let slot = self.slots.get_mut(&seq)?;
-        let Slot::Open(unit) = slot else {
-            return None;
+    fn close_unit(&mut self, seq: u64) {
+        let Some(slot) = self.slots.get_mut(&seq) else {
+            return;
         };
-        self.active = self.active.saturating_sub(1);
-        self.bytes = self.bytes.saturating_sub(unit.bytes());
-        let Slot::Open(unit) = core::mem::replace(slot, terminal) else {
-            return None;
-        };
-        Some(unit)
+        if let Slot::Open(unit) = slot {
+            self.active = self.active.saturating_sub(1);
+            self.bytes = self.bytes.saturating_sub(unit.bytes());
+            *slot = Slot::Closed;
+        }
     }
 }
 

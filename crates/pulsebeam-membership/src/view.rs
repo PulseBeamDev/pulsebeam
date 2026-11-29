@@ -292,10 +292,13 @@ impl View {
 }
 
 #[cfg(test)]
-mod tests {
+mod observation_proof;
+
+#[cfg(test)]
+mod fixtures {
     use super::*;
 
-    fn incarnation(generation_id: u64, port: u16) -> Incarnation {
+    pub(super) fn incarnation(generation_id: u64, port: u16) -> Incarnation {
         Incarnation {
             node_id: NodeId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]),
             generation_id,
@@ -303,111 +306,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn high_water_survives_protocol_gc_and_expires_only_after_horizon() {
-        let mut view = View::new();
-        let old = incarnation(1, 7946);
-        let new = incarnation(2, 7947);
-        let now = Instant::now();
-        view.update(
-            vec![
-                (old.clone(), Liveness::Live, Some(Metadata::new())),
-                (new.clone(), Liveness::Suspected, Some(Metadata::new())),
-            ],
-            now,
-        )
-        .unwrap();
-        assert!(view.snapshot.members[&old].superseded);
-        assert!(!view.snapshot.members[&new].superseded);
-        view.update(
-            vec![(old.clone(), Liveness::Live, Some(Metadata::new()))],
-            now + HISTORY_RETENTION,
-        )
-        .unwrap();
-        assert!(view.snapshot.members[&old].superseded);
-        assert_eq!(view.snapshot.highest_generations[&old.node_id], 2);
-        view.update(
-            vec![(old.clone(), Liveness::Live, Some(Metadata::new()))],
-            now + HISTORY_RETENTION + Duration::from_secs(1),
-        )
-        .unwrap();
-        // No forever fencing guarantee after history is forgotten.
-        assert!(!view.snapshot.members[&old].superseded);
-        assert_eq!(view.snapshot.highest_generations[&old.node_id], 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn conflicts_and_invalid_metadata_never_create_a_usable_endpoint() {
-        let mut view = View::new();
-        let first = incarnation(1, 7946);
-        let second = incarnation(1, 7947);
-        view.update(
-            vec![
-                (first.clone(), Liveness::Live, Some(Metadata::new())),
-                (second, Liveness::Live, None),
-            ],
-            Instant::now(),
-        )
-        .unwrap();
-        assert_eq!(view.snapshot.members.len(), 2);
-        assert!(!view.snapshot.members[&first].is_usable());
-        assert!(view.snapshot.members[&first].conflicting);
-        let revision = view.snapshot.revision;
-        view.update(Vec::new(), Instant::now()).unwrap();
-        assert!(view.snapshot.revision > revision);
-        assert!(view.snapshot.changes.contains(&Change::Removed(first)));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn unusable_peer_address_still_advances_high_water() {
-        let old = incarnation(1, 7946);
-        let invalid = incarnation(2, 0);
-        let config = chitchat::ChitchatConfig {
-            chitchat_id: chitchat::ChitchatId::new(
-                invalid.node_id.to_string(),
-                2,
-                invalid.gossip_advertise_addr,
-            ),
-            cluster_id: "test".into(),
-            gossip_interval: Duration::from_secs(1),
-            listen_addr: invalid.gossip_advertise_addr,
-            seed_nodes: Vec::new(),
-            failure_detector_config: Default::default(),
-            marked_for_deletion_grace_period: Duration::from_secs(900),
-            catchup_callback: None,
-            extra_liveness_predicate: None,
-            protocol_version: chitchat::ProtocolVersion::V0,
-        };
-        let mut state = Chitchat::with_chitchat_id_and_seeds(
-            config,
-            tokio::sync::watch::channel(Default::default()).1,
-            vec![("pb.schema".into(), "1".into())],
-        );
-        let old_id =
-            chitchat::ChitchatId::new(old.node_id.to_string(), 1, old.gossip_advertise_addr);
-        state.reset_node_state_if_update(
-            &old_id,
-            vec![(
-                "pb.schema".into(),
-                chitchat::VersionedValue {
-                    value: "1".into(),
-                    version: 1,
-                    status: chitchat::DeletionStatus::Set,
-                },
-            )]
-            .into_iter(),
-            1,
-            0,
-        );
-        let mut view = View::new();
-        view.reconcile(&state).unwrap();
-        assert_eq!(view.snapshot.highest_generations[&old.node_id], 2);
-        assert!(view.snapshot.members[&old].superseded);
-        assert!(!view.snapshot.members[&invalid].supported);
-        assert!(!view.snapshot.members[&invalid].is_usable());
-    }
-
-    fn protocol_config(id: &Incarnation) -> chitchat::ChitchatConfig {
+    pub(super) fn protocol_config(id: &Incarnation) -> chitchat::ChitchatConfig {
         chitchat::ChitchatConfig {
             chitchat_id: chitchat::ChitchatId::new(
                 id.node_id.to_string(),
@@ -425,80 +324,12 @@ mod tests {
             protocol_version: chitchat::ProtocolVersion::V0,
         }
     }
+}
 
-    #[tokio::test(start_paused = true)]
-    async fn malformed_protocol_records_are_not_usable() {
-        let id = incarnation(1, 7946);
-        let cases = [
-            Vec::new(),
-            vec![("pb.schema".into(), "99".into())],
-            vec![
-                ("pb.schema".into(), "1".into()),
-                ("meta.bad key".into(), "x".into()),
-            ],
-            vec![
-                ("pb.schema".into(), "1".into()),
-                ("meta.large".into(), "x".repeat(1025)),
-            ],
-            std::iter::once(("pb.schema".into(), "1".into()))
-                .chain((0..17).map(|n| (format!("meta.key{n}"), "x".into())))
-                .collect(),
-        ];
-        for metadata in cases {
-            let state = Chitchat::with_chitchat_id_and_seeds(
-                protocol_config(&id),
-                tokio::sync::watch::channel(Default::default()).1,
-                metadata,
-            );
-            let mut view = View::new();
-            view.reconcile(&state).unwrap();
-            assert!(!view.snapshot.members[&id].supported);
-            assert!(!view.snapshot.members[&id].is_usable());
-        }
-        let mut config = protocol_config(&id);
-        config.chitchat_id.node_id = "not-a-node-id".into();
-        let state = Chitchat::with_chitchat_id_and_seeds(
-            config,
-            tokio::sync::watch::channel(Default::default()).1,
-            vec![("pb.schema".into(), "1".into())],
-        );
-        let mut view = View::new();
-        view.reconcile(&state).unwrap();
-        assert!(view.snapshot.members.is_empty() && view.snapshot.highest_generations.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn address_conflict_survives_record_removal_until_a_new_generation() {
-        let first = incarnation(1, 7946);
-        let second = incarnation(1, 7947);
-        let next = incarnation(2, 7948);
-        let mut view = View::new();
-        let now = Instant::now();
-        view.update(
-            vec![
-                (first.clone(), Liveness::Live, Some(Metadata::new())),
-                (second, Liveness::Live, Some(Metadata::new())),
-            ],
-            now,
-        )
-        .unwrap();
-        view.update(
-            vec![(first.clone(), Liveness::Live, Some(Metadata::new()))],
-            now + Duration::from_secs(1),
-        )
-        .unwrap();
-        assert!(view.snapshot.members[&first].conflicting);
-        assert!(!view.snapshot.members[&first].is_usable());
-        view.update(
-            vec![
-                (first, Liveness::Live, Some(Metadata::new())),
-                (next.clone(), Liveness::Live, Some(Metadata::new())),
-            ],
-            now + Duration::from_secs(2),
-        )
-        .unwrap();
-        assert!(view.snapshot.members[&next].is_usable());
-    }
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{incarnation, protocol_config};
+    use super::*;
 
     #[tokio::test(start_paused = true)]
     async fn real_protocol_gc_preserves_the_higher_generation_fence() {

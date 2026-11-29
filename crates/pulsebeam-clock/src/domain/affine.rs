@@ -1,4 +1,115 @@
-use super::{Error, PPM};
+use super::Error;
+use crate::time::{ceil_div, narrow};
+
+pub(super) const PPM: i128 = 1_000_000;
+
+#[derive(Clone, Copy)]
+pub(super) struct Point {
+    pub(super) x: i128,
+    pub(super) y: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    pub(super) origin: Point,
+    pub(super) units: i128,
+    pub(super) per: i128,
+}
+
+impl Line {
+    pub(super) fn at(self, x: i128) -> Result<i64, Error> {
+        narrow(self.wide_at(x)?)
+    }
+
+    pub(super) fn wide_at(self, x: i128) -> Result<i128, Error> {
+        let (floor, _) = self.floor_and_residue(x)?;
+        Ok(floor)
+    }
+
+    pub(super) fn floor_and_residue(self, x: i128) -> Result<(i128, i128), Error> {
+        let delta = x.checked_sub(self.origin.x).ok_or(Error::Overflow)?;
+        let (scaled, residue) = affine_scale(delta, self.units, self.per)?;
+        let floor = i128::from(self.origin.y)
+            .checked_add(scaled)
+            .ok_or(Error::Overflow)?;
+        Ok((floor, residue))
+    }
+}
+
+/// Floor the local RTT midpoint, including odd-RTT half ties. Enclose
+/// reference error and half the bound on the difference of path delays.
+pub(super) fn exchange_center(
+    received: i64,
+    rtt: u64,
+    asymmetry: u64,
+    reference_error: u64,
+) -> Result<(i64, u64), Error> {
+    let midpoint = i128::from(received)
+        .checked_sub(i128::from(rtt.div_ceil(2)))
+        .ok_or(Error::Overflow)?;
+    let radius = reference_error
+        .checked_add(asymmetry.div_ceil(2))
+        .and_then(|n| n.checked_add(rtt % 2))
+        .ok_or(Error::Overflow)?;
+    Ok((narrow(midpoint)?, radius))
+}
+
+/// Enclose the source-to-local projection given bounded source and anchor
+/// error and bounded rate deviation from 1. Age can only widen the bound.
+pub(super) fn global_uncertainty(
+    anchor: Point,
+    assigned: Point,
+    age: u64,
+    source_error: u64,
+    anchor_error: u64,
+    ppm: u32,
+) -> Result<u64, Error> {
+    let delta = assigned.x.checked_sub(anchor.x).ok_or(Error::Overflow)?;
+    let nominal = i128::from(anchor.y)
+        .checked_add(delta)
+        .ok_or(Error::Overflow)?;
+    anchor_error
+        .checked_add(drift_error(
+            delta
+                .checked_abs()
+                .ok_or(Error::Overflow)?
+                .max(i128::from(age)),
+            ppm,
+        )?)
+        .and_then(|n| n.checked_add(source_error))
+        .and_then(|n| n.checked_add(drift_error(i128::from(source_error), ppm).ok()?))
+        .and_then(|n| n.checked_add(u64::try_from(nominal.abs_diff(i128::from(assigned.y))).ok()?))
+        .ok_or(Error::Overflow)
+}
+
+/// The nominal slope is ns per RTP tick. Reserve one tick for phase and
+/// two ns for the nominal floor and that floor's effect on the drift term.
+pub(super) fn report_uncertainty(
+    nominal: Line,
+    tick: i128,
+    assigned: i64,
+    anchor_error: u64,
+    ppm: u32,
+) -> Result<u64, Error> {
+    let center = nominal.at(tick)?;
+    let tick_interval = ceil_div(nominal.units, nominal.per)?;
+    let span = i128::from(center.abs_diff(nominal.origin.y))
+        .checked_add(tick_interval)
+        .ok_or(Error::Overflow)?;
+    let drift = drift_error(span, ppm)?;
+    let quantization = u64::try_from(tick_interval).map_err(|_| Error::Overflow)?;
+    anchor_error
+        .checked_add(drift)
+        .and_then(|n| n.checked_add(assigned.abs_diff(center)))
+        .and_then(|n| n.checked_add(quantization))
+        .and_then(|n| n.checked_add(2))
+        .ok_or(Error::Overflow)
+}
+
+fn drift_error(span: i128, ppm: u32) -> Result<u64, Error> {
+    let product = span.checked_mul(i128::from(ppm)).ok_or(Error::Overflow)?;
+    u64::try_from(ceil_div(product, PPM)?).map_err(|_| Error::Overflow)
+}
 
 /// Feasible coordinates in an exact scaled space. Advancing the prior
 /// intersection keeps older constraints without retaining observations.
@@ -66,6 +177,9 @@ impl DriftInterval {
 /// keeps quotient and remainder separately rather than storing a 256-bit
 /// product. It has a fixed limit of 128 iterations regardless of stream length.
 pub(super) fn affine_scale(delta: i128, units: i128, per: i128) -> Result<(i128, i128), Error> {
+    if units <= 0 || per <= 0 {
+        return Err(Error::Invalid);
+    }
     if let Some(value) = delta.checked_mul(units) {
         return Ok((value.div_euclid(per), value.rem_euclid(per)));
     }
@@ -112,24 +226,4 @@ pub(super) fn affine_scale(delta: i128, units: i128, per: i128) -> Result<(i128,
         signed,
         i128::try_from(residue).map_err(|_| Error::Overflow)?,
     ))
-}
-
-#[cfg(test)]
-#[test]
-fn exact_floor_and_residue_when_product_is_wider_than_i128() {
-    let divisor = i128::MAX;
-    let units = 2;
-    assert_eq!(affine_scale(i128::MAX, units, divisor), Ok((2, 0)));
-    assert_eq!(
-        affine_scale(i128::MIN, units, divisor),
-        Ok((-3, i128::MAX - 2))
-    );
-    assert_eq!(
-        affine_scale(i128::MIN, divisor, divisor),
-        Ok((i128::MIN, 0))
-    );
-    assert_eq!(
-        affine_scale(i128::MAX, divisor, units),
-        Err(Error::Overflow)
-    );
 }

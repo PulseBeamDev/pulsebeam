@@ -378,6 +378,7 @@ struct NegotiatedMediaSection {
     mid: String,
     kind: SectionKind,
     direction: Direction,
+    disabled: bool,
     codecs: Box<[crate::CodecInfo]>,
     extensions: Box<[HeaderExtensionFacts]>,
     allow_mixed_extensions: bool,
@@ -545,6 +546,116 @@ fn negotiate_inner(
             config.rtp_capabilities.as_ref(),
         )?);
     }
+    let InitialMedia {
+        sections: builds,
+        session,
+        inbound_feedback,
+    } = lower_initial_media(builds, config)?;
+    let feedback = session.feedback;
+    let (dtls_identity, local_fingerprint) = dtls_identity(entropy)?;
+    let local_ice = match &config.local_ice_credentials {
+        Some(credentials) => IceCredentials {
+            ufrag: credentials.ufrag().to_owned(),
+            password: credentials.password().to_owned(),
+        },
+        None => IceCredentials {
+            ufrag: token(&entropy.take::<12>(b"ice ufrag")),
+            password: token(&entropy.take::<24>(b"ice password")),
+        },
+    };
+    let protocol_randomness = entropy.take::<32>(b"protocol randomness");
+    let local_candidates = local_candidates(config)?;
+    let remote_candidates = remote_candidates(offer.as_str())?;
+
+    let cname: String = local_cname(&protocol_randomness)
+        .into_iter()
+        .map(char::from)
+        .collect();
+    let answer_sections = builds
+        .iter()
+        .zip(&raw.sections)
+        .enumerate()
+        .map(|(index, (section, raw))| {
+            let mut answer = format_answer_section(
+                raw,
+                section,
+                &local_ice,
+                &local_fingerprint,
+                &local_candidates,
+                answer_setup,
+                index == 0,
+                [feedback, inbound_feedback],
+            );
+            if section.facts.sctp.is_some() {
+                answer.push_str(&format!(
+                    "a=max-message-size:{}\r\n",
+                    crate::sctp::receive_message_bytes(config.limits)
+                ));
+            }
+            if let Some(sender) = session
+                .senders
+                .iter()
+                .find(|sender| sender.receiver_index == section.facts.media_index)
+            {
+                let (ssrc, rtx_ssrc, _) =
+                    crate::egress::sender_rtp_identity(&protocol_randomness, sender.id);
+                // Declare the primary before any RTX-only probe: an RTX SSRC
+                // cannot identify its primary through MID and apt alone.
+                answer.push_str(&format!("a=ssrc:{ssrc} cname:{cname}\r\n"));
+                if sender.codec.retransmission_payload_type.is_some() {
+                    answer.push_str(&format!(
+                        "a=ssrc-group:FID {ssrc} {rtx_ssrc}\r\na=ssrc:{rtx_ssrc} cname:{cname}\r\n"
+                    ));
+                }
+            }
+            answer
+        })
+        .collect::<Vec<_>>();
+    let answer_text = format_answer(&mids, &answer_sections, allow_mixed);
+    let answer = Sdp::parse(&answer_text)
+        .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
+    answer
+        .assert_consistency()
+        .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
+
+    Ok(NegotiationResult {
+        answer: SdpAnswer::new(answer_text),
+        session,
+        facts: NegotiatedSessionFacts {
+            local_ice,
+            local_candidates: local_candidates.into_boxed_slice(),
+            remote_ice,
+            remote_candidates: remote_candidates.into_boxed_slice(),
+            local_fingerprint,
+            remote_fingerprint,
+            local_dtls_role,
+            dtls_identity,
+            protocol_randomness,
+            media: builds
+                .into_iter()
+                .map(|section| section.facts)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            feedback,
+            inbound_feedback,
+            limits: config.limits,
+            accepted_at: at,
+        },
+    })
+}
+
+struct InitialMedia {
+    sections: Vec<SectionBuild>,
+    session: SessionInfo,
+    inbound_feedback: Option<PacketFeedbackKind>,
+}
+
+// Section-local facts have already passed the syntax/profile checks. This is
+// the bundle-wide transition shared by the public snapshot and the runtime.
+fn lower_initial_media(
+    mut builds: Vec<SectionBuild>,
+    config: &ConnectionConfig,
+) -> Result<InitialMedia, NegotiationError> {
     for section in &mut builds {
         section.facts.extensions = std::mem::take(&mut section.facts.extensions)
             .into_vec()
@@ -643,21 +754,6 @@ fn negotiate_inner(
             .collect();
     }
 
-    let (dtls_identity, local_fingerprint) = dtls_identity(entropy)?;
-    let local_ice = match &config.local_ice_credentials {
-        Some(credentials) => IceCredentials {
-            ufrag: credentials.ufrag().to_owned(),
-            password: credentials.password().to_owned(),
-        },
-        None => IceCredentials {
-            ufrag: token(&entropy.take::<12>(b"ice ufrag")),
-            password: token(&entropy.take::<24>(b"ice password")),
-        },
-    };
-    let protocol_randomness = entropy.take::<32>(b"protocol randomness");
-    let local_candidates = local_candidates(config)?;
-    let remote_candidates = remote_candidates(offer.as_str())?;
-
     let inbound_media = builds
         .iter()
         .filter(|section| {
@@ -749,94 +845,22 @@ fn negotiate_inner(
     let session = SessionInfo {
         offered_media: builds
             .iter()
-            .zip(&parsed.media_lines)
-            .zip(&raw.sections)
-            .map(|((section, line), raw)| OfferedMediaSection {
+            .map(|section| OfferedMediaSection {
                 media_index: section.facts.media_index,
                 mid: Arc::from(section.facts.mid.as_str()),
                 kind: section.facts.kind,
                 direction: section.facts.direction,
-                disabled: line.disabled && !raw.iter().any(|value| value == "a=bundle-only"),
+                disabled: section.facts.disabled,
             })
             .collect(),
         feedback,
         inbound_media: Arc::from(inbound_media),
         senders: Arc::from(senders),
     };
-    let cname: String = local_cname(&protocol_randomness)
-        .into_iter()
-        .map(char::from)
-        .collect();
-    let answer_sections = builds
-        .iter()
-        .zip(&raw.sections)
-        .enumerate()
-        .map(|(index, (section, raw))| {
-            let mut answer = format_answer_section(
-                raw,
-                section,
-                &local_ice,
-                &local_fingerprint,
-                &local_candidates,
-                answer_setup,
-                index == 0,
-                [feedback, inbound_feedback],
-            );
-            if section.facts.sctp.is_some() {
-                answer.push_str(&format!(
-                    "a=max-message-size:{}\r\n",
-                    crate::sctp::receive_message_bytes(config.limits)
-                ));
-            }
-            if let Some(sender) = session
-                .senders
-                .iter()
-                .find(|sender| sender.receiver_index == section.facts.media_index)
-            {
-                let (ssrc, rtx_ssrc, _) =
-                    crate::egress::sender_rtp_identity(&protocol_randomness, sender.id);
-                // Declare the primary before any RTX-only probe: an RTX SSRC
-                // cannot identify its primary through MID and apt alone.
-                answer.push_str(&format!("a=ssrc:{ssrc} cname:{cname}\r\n"));
-                if sender.codec.retransmission_payload_type.is_some() {
-                    answer.push_str(&format!(
-                        "a=ssrc-group:FID {ssrc} {rtx_ssrc}\r\na=ssrc:{rtx_ssrc} cname:{cname}\r\n"
-                    ));
-                }
-            }
-            answer
-        })
-        .collect::<Vec<_>>();
-    let answer_text = format_answer(&mids, &answer_sections, allow_mixed);
-    let answer = Sdp::parse(&answer_text)
-        .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
-    answer
-        .assert_consistency()
-        .map_err(|_| NegotiationError(AcceptError::CryptographicFailure))?;
-
-    Ok(NegotiationResult {
-        answer: SdpAnswer::new(answer_text),
+    Ok(InitialMedia {
+        sections: builds,
         session,
-        facts: NegotiatedSessionFacts {
-            local_ice,
-            local_candidates: local_candidates.into_boxed_slice(),
-            remote_ice,
-            remote_candidates: remote_candidates.into_boxed_slice(),
-            local_fingerprint,
-            remote_fingerprint,
-            local_dtls_role,
-            dtls_identity,
-            protocol_randomness,
-            media: builds
-                .into_iter()
-                .map(|section| section.facts)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            feedback,
-            inbound_feedback,
-            limits: config.limits,
-            accepted_at: at,
-        },
+        inbound_feedback,
     })
 }
 
@@ -1050,6 +1074,7 @@ fn parse_section(
             mid: mid.to_owned(),
             kind,
             direction,
+            disabled,
             codecs: codecs.into_boxed_slice(),
             extensions: extensions.into_boxed_slice(),
             allow_mixed_extensions: allow_mixed,
@@ -2061,6 +2086,10 @@ fn format_answer(mids: &[String], sections: &[String], allow_mixed: bool) -> Str
     }
     output
 }
+
+#[cfg(test)]
+#[path = "negotiation/fact_proof.rs"]
+mod fact_proof;
 
 #[cfg(test)]
 mod tests {

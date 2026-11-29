@@ -12,15 +12,17 @@ use pulsebeam_runtime::{
     time::{Duration, HostClockRead, Instant, MissedTickBehavior, interval, read_host_clocks},
 };
 
+mod projection;
+
+pub(crate) use projection::Discipline;
+use projection::{Anchor, MAX_AGE_NS, SLEW_DIVISOR};
+
 const NS_PER_SEC: i64 = 1_000_000_000;
 const NTP_UNIX_OFFSET: i64 = 2_208_988_800;
 const UTC_1972: UtcSecond = UtcSecond(63_072_000);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_AGE_NS: i64 = 3_000_000_000;
 const MAX_BRACKET: Duration = Duration::from_millis(2);
 const MAX_KERNEL_ERROR: Duration = Duration::from_millis(100);
-// 500 ppm, both the rate allowance between observations and the slew limit.
-const SLEW_DIVISOR: i64 = 2_000;
 const MAX_TABLE_BYTES: usize = 16_384;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,14 +120,6 @@ impl Policy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Discipline {
-    Unqualified,
-    Locked,
-    Holdover,
-    Slewing,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     at: Instant,
@@ -201,38 +195,22 @@ pub(crate) struct Estimate {
 
 impl Snapshot {
     pub(crate) fn at(&self, now: Instant) -> Option<Estimate> {
-        let age = elapsed(now, self.anchor.at)?;
-        let budget = age.min(MAX_AGE_NS).checked_div(SLEW_DIVISOR)?;
-        let shift = self.correction.clamp(budget.saturating_neg(), budget);
-        let global = self
-            .anchor
-            .global
-            .checked_add(GlobalDuration::from_nanos(age.checked_add(shift)?))
-            .ok()?;
-        let expired = age >= MAX_AGE_NS || global >= self.policy.expires;
-        let discipline = if expired {
-            Discipline::Holdover
-        } else {
-            self.discipline
-        };
-        let uncertainty_ns = if discipline == Discipline::Locked {
-            self.anchor
-                .error_ns?
-                .checked_add(u64::try_from(age.checked_div(SLEW_DIVISOR)?).ok()?)
-        } else {
-            None
-        };
-        Some(Estimate {
-            global,
-            uncertainty_ns,
-            discipline,
-            evidence_generation: if expired
-                && matches!(self.discipline, Discipline::Locked | Discipline::Slewing)
-            {
-                self.evidence_generation.saturating_add(1)
-            } else {
-                self.evidence_generation
+        let projection = projection::project(
+            Anchor {
+                wall_ns: self.anchor.global.as_nanos(),
+                expires_ns: self.policy.expires.as_nanos(),
+                correction_ns: self.correction,
+                error_ns: self.anchor.error_ns,
+                discipline: self.discipline,
+                evidence_generation: self.evidence_generation,
             },
+            elapsed(now, self.anchor.at)?,
+        )?;
+        Some(Estimate {
+            global: GlobalInstant::from_nanos(projection.wall_ns),
+            uncertainty_ns: projection.uncertainty_ns,
+            discipline: projection.discipline,
+            evidence_generation: projection.evidence_generation,
             policy_generation: self.policy_generation,
         })
     }

@@ -249,6 +249,9 @@ fn reliable_assembly_requires_the_bound_expectation_in_either_order() {
             assert_eq!(subscriber.missing_fragments(0, now), Some(0b11));
         }
         assert_eq!(subscriber.offer(rx, &raw(&outgoing, 1), now), Ok(None));
+        assert_eq!(subscriber.offer(rx, &raw(&outgoing, 1), now), Ok(None));
+        assert_eq!(subscriber.receipt_deadline(), None);
+        assert_eq!(subscriber.next_receipt(now), None);
         assert_eq!(
             subscriber.missing_fragments(0, now),
             expectation_first.then_some(0b01)
@@ -268,21 +271,47 @@ fn reliable_assembly_requires_the_bound_expectation_in_either_order() {
         } else {
             assert_eq!(demand, None);
         }
-        let last = subscriber
-            .offer(rx, &raw(&outgoing, 0), CONTROL_RETRY)
-            .unwrap();
+        let first = raw(&outgoing, 0);
+        let mut different = rx;
+        different.channel.incarnation = NonZeroU64::MAX;
+        assert_eq!(
+            subscriber.offer(different, &first, CONTROL_RETRY),
+            Err(Error::Binding)
+        );
+        assert_eq!(subscriber.next_receipt(CONTROL_RETRY), None);
+        let last = subscriber.offer(rx, &first, CONTROL_RETRY).unwrap();
         let assembled = if expectation_first {
             last
         } else {
             assert_eq!(last, None);
             subscriber.expect(rx, expected, now).unwrap()
         };
-        assert_eq!(assembled.unwrap().bytes, vec![9; 1_025]);
+        let assembled = assembled.unwrap();
+        assert_eq!(assembled.unit_seq, outgoing.unit_seq());
+        assert_eq!(assembled.bytes, vec![9; 1_025]);
+        assert_eq!(
+            subscriber.next_receipt(CONTROL_RETRY),
+            Some(ReceiptAction::Send(SubscriberControl {
+                record: Some(subscriber_control::Record::AssemblyReceipt(expected)),
+            }))
+        );
+        assert_eq!(
+            subscriber.receipt_ack(rx, expected, CONTROL_RETRY),
+            Ok(true)
+        );
         assert_eq!(subscriber.expect(rx, expected, now), Ok(None));
         assert_eq!(subscriber.offer(rx, &raw(&outgoing, 0), now), Ok(None));
         assert_eq!(subscriber.missing_fragments(0, now), None);
         assert_eq!(subscriber.repair_deadline(), None);
+        assert_eq!(subscriber.receipt_deadline(), None);
     }
+
+    let mut expired = Subscriber::new(rx, None).unwrap();
+    assert_eq!(expired.expect(rx, expected, now), Ok(None));
+    assert_eq!(expired.offer(rx, &raw(&outgoing, 1), now), Ok(None));
+    assert_eq!(expired.offer(rx, &raw(&outgoing, 0), LIFETIME), Ok(None));
+    assert_eq!(expired.next_receipt(LIFETIME), None);
+    assert_eq!(expired.expect(rx, expected, LIFETIME), Err(Error::Retired));
 }
 
 #[test]
@@ -344,6 +373,44 @@ fn reliable_expectations_share_capacity_and_cannot_renew_expiry() {
     assert_eq!(subscriber.expect(rx, first, LIFETIME), Err(Error::Retired));
     assert_eq!(subscriber.missing_fragments(0, LIFETIME), None);
     assert_eq!(subscriber.expect(rx, later, LIFETIME), Ok(None));
+}
+
+#[test]
+fn reliable_partial_payload_credit_includes_reserved_descriptors() {
+    let (tx, _) = endpoints(Delivery::Unreliable);
+    let (_, rx) = endpoints(Delivery::Reliable);
+    let mut sender = Publisher::new(tx, None, 0).unwrap();
+    let mut receiver = Subscriber::new(rx, None).unwrap().with_record_dd(true);
+    let unit_bytes = data_record::MAX_UNIT_BYTES;
+    let count = data_record::MAX_FRAGMENTS;
+    let reservation = unit_bytes
+        .checked_add(descriptor_budget(true, count))
+        .unwrap();
+    let accepted = BYTE_LIMIT.checked_div(reservation).unwrap();
+    assert!(accepted.saturating_add(1) < UNIT_LIMIT);
+    let now = Duration::ZERO;
+    for index in 0..=accepted {
+        let outgoing = sender
+            .admit(tx, vec![0; unit_bytes], DataSendOptions::default())
+            .unwrap();
+        let expected = expectation(outgoing.unit_seq(), u32::from(count));
+        let first = raw(&outgoing, 0);
+        assert_eq!(receiver.expect(rx, expected, now), Ok(None));
+        if index < accepted {
+            assert_eq!(receiver.offer(rx, &first, now), Ok(None));
+        } else {
+            assert_eq!(receiver.offer(rx, &first, now), Err(Error::Capacity));
+            assert_eq!(receiver.bytes, accepted.checked_mul(reservation).unwrap());
+            assert_eq!(receiver.next_receipt(now), None);
+            receiver.expire(LIFETIME);
+            assert_eq!(receiver.bytes, 0);
+            let fresh = sender
+                .admit(tx, vec![0; unit_bytes], DataSendOptions::default())
+                .unwrap();
+            assert_eq!(receiver.offer(rx, &raw(&fresh, 0), LIFETIME), Ok(None));
+            assert_eq!(receiver.bytes, reservation);
+        }
+    }
 }
 
 #[test]

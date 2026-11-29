@@ -4,7 +4,6 @@
 use std::{
     collections::BTreeMap,
     num::{NonZeroU16, NonZeroU64},
-    time::Duration,
 };
 
 use pulsebeam_core::identity::NodeId;
@@ -14,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{MAX_PROVISIONED_PEERS, declarations::Role};
 
 mod exchange;
+mod lifecycle;
 mod search;
 pub(crate) use exchange::{Exchange, Outbound};
 
@@ -65,7 +65,6 @@ impl SimLinkCost {
 }
 
 pub(super) const MAX_MEMBERS: usize = search::MAX_MEMBERS;
-const HOLD: Duration = Duration::from_secs(1);
 
 pub(super) const fn default_link_cost() -> NonZeroU16 {
     const { NonZeroU16::new(100).unwrap() }
@@ -161,11 +160,17 @@ impl<'a> Graph<'a> {
         if !self.carries(source, active) {
             return None;
         }
+        let excluded: Vec<_> = active_relays
+            .iter()
+            .map(|relay| u128::from_be_bytes(*relay.node.as_bytes()))
+            .collect();
         self.shortest_paths_with(source, |from, to| {
-            // An alternate may share endpoints, not an interior relay or the
-            // direct edge when the incumbent has no interior relays.
-            !active_relays.iter().any(|relay| relay.node == to.node)
-                && !(active_relays.is_empty() && from == source && to == destination)
+            lifecycle::standby_admits(
+                &excluded,
+                u128::from_be_bytes(*to.node.as_bytes()),
+                from == source,
+                to == destination,
+            )
         })
         .remove(&destination)
     }
@@ -242,23 +247,21 @@ impl Routes {
             let Some(best) = preferred.remove(destination) else {
                 return false;
             };
-            if route.active == best {
-                route.pending = None;
-            } else if !graph.carries(source, &route.active)
-                || route.pending.as_ref().is_some_and(|(candidate, since)| {
-                    *candidate == best && now.saturating_duration_since(*since) >= HOLD
-                })
-            {
-                *route = Route {
-                    active: best,
-                    pending: None,
-                };
-            } else if !route
-                .pending
-                .as_ref()
-                .is_some_and(|(candidate, _)| *candidate == best)
-            {
-                route.pending = Some((best, now));
+            let same_path = route.active == best;
+            let active_valid = same_path || graph.carries(source, &route.active);
+            let preferred_age_s = route.pending.as_ref().and_then(|(candidate, since)| {
+                (*candidate == best).then(|| now.saturating_duration_since(*since).as_secs())
+            });
+            match lifecycle::route_action(same_path, active_valid, preferred_age_s) {
+                lifecycle::HoldAction::ClearPending => route.pending = None,
+                lifecycle::HoldAction::Switch => {
+                    *route = Route {
+                        active: best,
+                        pending: None,
+                    };
+                }
+                lifecycle::HoldAction::PreserveHold => {}
+                lifecycle::HoldAction::RestartHold => route.pending = Some((best, now)),
             }
             true
         });

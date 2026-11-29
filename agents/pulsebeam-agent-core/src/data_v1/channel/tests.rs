@@ -299,9 +299,54 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
     assert_eq!(receiver.next_receipt_control(LIFETIME), Ok(None));
     assert!(receiver.close(generation, rx.id));
     assert_eq!(
-        receiver.handle_control(generation, signaling, wrap(1, endpoint, offer), LIFETIME),
+        receiver.handle_control(
+            generation,
+            signaling,
+            wrap(1, endpoint, offer.clone()),
+            LIFETIME
+        ),
         Err(Error::Binding)
     );
+
+    let mut interrupted = ReceiveChannel::new_reliable(rx, None, owned, signaling).unwrap();
+    assert!(matches!(
+        interrupted.handle_control(generation, signaling, wrap(1, endpoint, offer.clone()), now),
+        Ok(ReceiverControl::Expected {
+            assembled: None,
+            ..
+        })
+    ));
+    assert!(interrupted.close(generation, rx.id));
+    assert_eq!(
+        interrupted.offer_binary(generation, rx.id, &bytes, now),
+        Err(Error::Binding)
+    );
+    assert_eq!(interrupted.next_receipt_control(now), Ok(None));
+
+    let mut replacement = rx;
+    replacement.id = ids.channel();
+    replacement.binding.channel.incarnation = NonZeroU64::MAX;
+    let mut fresh = ReceiveChannel::new_reliable(replacement, None, owned, signaling).unwrap();
+    assert_eq!(
+        fresh.offer_binary(generation, rx.id, &bytes, now),
+        Err(Error::Binding)
+    );
+    assert_eq!(
+        fresh.offer_binary(generation, replacement.id, &bytes, now),
+        Ok(None)
+    );
+    assert_eq!(fresh.next_receipt_control(now), Ok(None));
+    assert!(matches!(
+        fresh.handle_control(generation, signaling, wrap(1, endpoint, offer), now),
+        Ok(ReceiverControl::Expected {
+            assembled: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        fresh.next_receipt_control(now),
+        Ok(Some(ReceiverReceipt::Send(_)))
+    ));
 }
 
 #[test]

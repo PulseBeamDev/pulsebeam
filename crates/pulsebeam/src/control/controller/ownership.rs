@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use arrayvec::ArrayVec;
 use pulsebeam_core::auth::{VerifiedAuthorization, VerifiedPrincipal};
 use pulsebeam_runtime::{rand::RngCore, time::Instant};
 use sha3::{Digest, Sha3_256};
@@ -17,6 +16,7 @@ pub(super) mod receipt;
 mod result;
 #[cfg(feature = "sim")]
 pub(crate) mod sim;
+pub(crate) mod ticket_ledger;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -29,7 +29,7 @@ pub(crate) use admission_credit::MAX_RESULT_BYTES;
 pub(crate) use result::ResultBytes;
 use result::{CachedResult, ResultBudget, ResultReservation};
 
-const FRESH_PER_PRINCIPAL: usize = 4;
+use ticket_ledger::{Change, Outcome};
 const FRESH_LIFETIME: Duration = Duration::from_secs(60);
 const RESULT_LIFETIME: Duration = Duration::from_secs(60);
 const IDLE_LIFETIME: Duration = Duration::from_secs(300);
@@ -251,6 +251,10 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    fn key(&self) -> AttemptId {
+        (self.proof, self.sequence)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(self.principal.participant.as_str().len())
     }
@@ -295,6 +299,7 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Fresh {
     proof: Proof,
     carrier: Carrier,
@@ -306,7 +311,6 @@ struct Family {
     proof: Proof,
     sequence: NonZeroU64,
     binding: RequestBinding,
-    pending: bool,
     retryable_materialization: bool,
     idle: Option<Instant>,
     expired: bool,
@@ -321,12 +325,10 @@ struct Accepted {
 }
 
 #[derive(Default)]
-struct Record {
+struct RecordData {
     generation: Option<Proof>,
-    fresh: ArrayVec<Fresh, FRESH_PER_PRINCIPAL>,
     family: Option<Family>,
     accepted: Option<Accepted>,
-    pins: usize,
     deadline: Option<Instant>,
 }
 
@@ -353,22 +355,22 @@ struct Physical {
     retiring_claim: Option<(EndpointKey, ClaimRank)>,
 }
 
-struct Work {
-    pending: bool,
-    waiters: usize,
+struct WorkData {
     physical: Option<Physical>,
     result_reservation: Option<ResultReservation>,
 }
 
+type AttemptId = (Proof, NonZeroU64);
+type Work = ticket_ledger::Work<WorkData>;
+type Ledger = ticket_ledger::Ledger<PrincipalKey, AttemptId, Fresh, RecordData, WorkData>;
+type LedgerChange = Change<AttemptId, Fresh, RecordData, WorkData>;
+
 pub(crate) struct Authority {
     limits: Limits,
-    records: HashMap<PrincipalKey, Record>,
+    ledger: Ledger,
     deadlines: BTreeSet<(Instant, PrincipalKey)>,
-    work: HashMap<Ticket, Work>,
     incarnations: HashMap<Incarnation, Ticket>,
     retirements: BTreeSet<Ticket>,
-    fresh: usize,
-    in_flight: usize,
     result_bytes: usize,
     result_budget: ResultBudget,
 }
@@ -384,13 +386,10 @@ impl Authority {
         let result_budget = ResultBudget::new(limits.result_bytes);
         Self {
             limits,
-            records: HashMap::new(),
+            ledger: Ledger::new(),
             deadlines: BTreeSet::new(),
-            work: HashMap::new(),
             incarnations: HashMap::new(),
             retirements: BTreeSet::new(),
-            fresh: 0,
-            in_flight: 0,
             result_bytes: 0,
             result_budget,
         }
@@ -414,10 +413,10 @@ impl Authority {
         entropy: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Proof, Error> {
         self.expire_principal(&principal, now);
-        let record = self.records.get(&principal);
-        if self.fresh >= self.limits.fresh
-            || record.is_some_and(|record| record.fresh.is_full())
-            || record.is_none() && self.records.len() >= self.limits.records
+        let record = self.ledger.record(&principal);
+        if self.ledger.fresh() >= self.limits.fresh
+            || record.is_some_and(|record| record.fresh_slots().iter().all(Option::is_some))
+            || record.is_none() && self.ledger.records().len() >= self.limits.records
         {
             return Err(Error::Capacity);
         }
@@ -429,22 +428,30 @@ impl Authority {
                 let proof = Proof(bytes);
                 record
                     .is_none_or(|record| {
-                        record.generation != Some(proof)
-                            && !record.fresh.iter().any(|fresh| fresh.proof == proof)
+                        record.data.generation != Some(proof)
+                            && !record
+                                .fresh_slots()
+                                .iter()
+                                .flatten()
+                                .any(|fresh| fresh.proof == proof)
+                            && !record
+                                .works()
+                                .keys()
+                                .any(|(work_proof, _)| *work_proof == proof)
                     })
                     .then_some(proof)
             })
             .ok_or(Error::Capacity)?;
-        let mut record = self.take_record(&principal).unwrap_or_default();
-        record.fresh.push(Fresh {
-            proof,
-            carrier,
-            base: record.generation,
-            deadline,
-        });
-        add_credit(&mut self.fresh, 1);
-        self.put_record(principal, record);
-        Ok(proof)
+        let base = record.and_then(|record| record.data.generation);
+        self.issue_fresh(
+            principal,
+            Fresh {
+                proof,
+                carrier,
+                base,
+                deadline,
+            },
+        )
     }
 
     pub(super) fn issue_roomless(
@@ -454,7 +461,9 @@ impl Authority {
         now: Instant,
         entropy: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Proof, Error> {
-        if self.fresh >= self.limits.fresh || self.records.len() >= self.limits.records {
+        if self.ledger.fresh() >= self.limits.fresh
+            || self.ledger.records().len() >= self.limits.records
+        {
             return Err(Error::Capacity);
         }
         let deadline = now.checked_add(FRESH_LIFETIME).ok_or(Error::Capacity)?;
@@ -463,21 +472,47 @@ impl Authority {
             entropy.fill_bytes(&mut bytes);
             let proof = Proof(bytes);
             let key = principal.clone().roomless(proof);
-            if self.records.contains_key(&key) {
+            if self.ledger.record(&key).is_some() {
                 continue;
             }
-            let mut record = Record::default();
-            record.fresh.push(Fresh {
-                proof,
-                carrier,
-                base: None,
-                deadline,
-            });
-            add_credit(&mut self.fresh, 1);
-            self.put_record(key, record);
-            return Ok(proof);
+            return self.issue_fresh(
+                key,
+                Fresh {
+                    proof,
+                    carrier,
+                    base: None,
+                    deadline,
+                },
+            );
         }
         Err(Error::Capacity)
+    }
+
+    fn issue_fresh(&mut self, principal: PrincipalKey, fresh: Fresh) -> Result<Proof, Error> {
+        if !matches!(
+            self.ledger.apply(
+                principal.clone(),
+                Change::Issue(fresh, RecordData::default())
+            ),
+            Outcome::Applied
+        ) {
+            return Err(Error::Capacity);
+        }
+        self.reschedule(&principal);
+        Ok(fresh.proof)
+    }
+
+    fn work(&self, ticket: &Ticket) -> Option<&Work> {
+        self.ledger.record(&ticket.principal)?.work(&ticket.key())
+    }
+
+    fn change_ticket(
+        &mut self,
+        ticket: &Ticket,
+        change: impl FnOnce(AttemptId) -> LedgerChange,
+    ) -> Outcome<WorkData> {
+        self.ledger
+            .apply(ticket.principal.clone(), change(ticket.key()))
     }
 
     pub(super) fn can_continue(
@@ -488,9 +523,9 @@ impl Authority {
         now: Instant,
     ) -> bool {
         self.expire_principal(principal, now);
-        self.records.get(principal).is_some_and(|record| {
-            record.generation == Some(proof)
-                && record.family.as_ref().is_some_and(|family| {
+        self.ledger.record(principal).is_some_and(|record| {
+            record.data.generation == Some(proof)
+                && record.data.family.as_ref().is_some_and(|family| {
                     family.proof == proof && family.binding.1 == carrier && !family.expired
                 })
         })
@@ -505,7 +540,7 @@ impl Authority {
         now: Instant,
     ) -> Result<Admission, Error> {
         self.expire_principal(principal, now);
-        let record = self.records.get(principal).ok_or(Error::UnknownProof)?;
+        let record = self.ledger.record(principal).ok_or(Error::UnknownProof)?;
         let ticket = Ticket {
             principal: principal.clone(),
             proof,
@@ -525,11 +560,16 @@ impl Authority {
                 .ok_or(Error::ReplayUnavailable);
         }
         let continuation = record
+            .data
             .family
             .as_ref()
             .is_some_and(|family| family.proof == proof && !family.expired);
         if continuation {
-            let family = record.family.as_ref().ok_or(Error::InvalidTransition)?;
+            let family = record
+                .data
+                .family
+                .as_ref()
+                .ok_or(Error::InvalidTransition)?;
             if family.binding.1 != binding.1 {
                 return Err(Error::InvalidProof);
             }
@@ -539,12 +579,11 @@ impl Authority {
                     if family.binding != binding {
                         return Err(Error::ChangedAttempt);
                     }
-                    if family.pending {
+                    if let Some(work) = self.work(&ticket).filter(|work| work.pending()) {
                         if family.retryable_materialization {
                             return Err(Error::QuiescencePending);
                         }
-                        let work = self.work.get(&ticket).ok_or(Error::ReplayUnavailable)?;
-                        if work.waiters >= MAX_WAITERS {
+                        if work.waiters() >= MAX_WAITERS {
                             return Err(Error::Capacity);
                         }
                         return Ok(Admission::Pending(ticket));
@@ -557,14 +596,19 @@ impl Authority {
                 }
                 Ordering::Greater => {}
             }
-        } else if !record.fresh.iter().any(|fresh| {
-            fresh.proof == proof && fresh.carrier == binding.1 && fresh.base == record.generation
+        } else if !record.fresh_slots().iter().flatten().any(|fresh| {
+            fresh.proof == proof
+                && fresh.carrier == binding.1
+                && fresh.base == record.data.generation
         }) {
-            return Err(if record.generation.is_some() {
+            return Err(if record.data.generation.is_some() {
                 Error::Replaced
             } else {
                 Error::UnknownProof
             });
+        }
+        if self.work(&ticket).is_some() {
+            return Err(Error::QuiescencePending);
         }
         self.admission_bytes()?;
         Ok(Admission::Start(ticket))
@@ -574,15 +618,17 @@ impl Authority {
         admission_credit::admission_credit(
             self.result_bytes,
             self.limits.result_bytes,
-            self.in_flight,
+            self.ledger.in_flight(),
             self.limits.in_flight,
             self.result_budget.available_permits(),
         )
         .ok_or(Error::Capacity)
     }
 
-    pub(crate) fn reserve_binding(&mut self) -> Result<(), Error> {
-        self.work.try_reserve(1).map_err(|_| Error::Capacity)?;
+    pub(crate) fn reserve_binding(&mut self, principal: &PrincipalKey) -> Result<(), Error> {
+        if !self.ledger.reserve_work(principal) {
+            return Err(Error::Capacity);
+        }
         self.incarnations
             .try_reserve(1)
             .map_err(|_| Error::Capacity)
@@ -598,71 +644,76 @@ impl Authority {
     ) -> Result<Admission, Error> {
         let admission = self.preview(principal, proof, sequence, binding, now)?;
         let Admission::Start(ticket) = admission else {
-            if let Admission::Pending(ref ticket) = admission {
-                let work = self.work.get_mut(ticket).ok_or(Error::ReplayUnavailable)?;
-                work.waiters = work.waiters.checked_add(1).ok_or(Error::Capacity)?;
+            if let Admission::Pending(ref ticket) = admission
+                && !matches!(
+                    self.change_ticket(ticket, |key| Change::Attach(key, MAX_WAITERS)),
+                    Outcome::Applied
+                )
+            {
+                return Err(Error::Capacity);
             }
             return Ok(admission);
         };
-        let record = self.records.get(principal).ok_or(Error::UnknownProof)?;
+        let record = self.ledger.record(principal).ok_or(Error::UnknownProof)?;
         let bytes = self.admission_bytes()?;
         let continuation = record
+            .data
             .family
             .as_ref()
             .is_some_and(|family| family.proof == proof && !family.expired);
-        self.work.try_reserve(1).map_err(|_| Error::Capacity)?;
+        if !self.ledger.reserve_work(principal) {
+            return Err(Error::Capacity);
+        }
         let reservation = self.result_budget.reserve()?;
-        let mut record = self.take_record(principal).ok_or(Error::UnknownProof)?;
+        if !matches!(
+            self.change_ticket(&ticket, |key| Change::Start {
+                key,
+                data: WorkData {
+                    physical: None,
+                    result_reservation: Some(reservation),
+                },
+                consume_fresh: !continuation,
+            }),
+            Outcome::Applied
+        ) {
+            return Err(Error::Capacity);
+        }
+        let Some(record) = self.ledger.record_data_mut(principal) else {
+            pulsebeam_runtime::fatal!("ownership start lost its ledger record");
+        };
         if !continuation {
-            release_credit(&mut self.fresh, record.fresh.len());
-            record.fresh.clear();
             record.generation = Some(proof);
         }
         record.family = Some(Family {
             proof,
             sequence,
             binding,
-            pending: true,
             retryable_materialization: false,
             idle: None,
             expired: false,
         });
-        add_credit(&mut record.pins, 1);
-        self.work.insert(
-            ticket.clone(),
-            Work {
-                pending: true,
-                waiters: 1,
-                physical: None,
-                result_reservation: Some(reservation),
-            },
-        );
-        add_credit(&mut self.in_flight, 1);
         self.result_bytes = bytes;
-        self.put_record(principal.clone(), record);
+        self.reschedule(principal);
         Ok(Admission::Start(ticket))
     }
 
     pub(crate) fn retry_failed_materialization(&mut self, ticket: &Ticket) {
-        if !self.work.get(ticket).is_some_and(|work| work.pending) {
+        if !self.work(ticket).is_some_and(Work::pending) {
             return;
         }
         if let Some(family) = self
-            .records
-            .get_mut(&ticket.principal)
+            .ledger
+            .record_data_mut(&ticket.principal)
             .and_then(|record| record.family.as_mut())
             && family.proof == ticket.proof
             && family.sequence == ticket.sequence
-            && family.pending
         {
             family.retryable_materialization = true;
         }
     }
 
     pub(crate) fn detach_waiter(&mut self, ticket: &Ticket) {
-        if let Some(work) = self.work.get_mut(ticket) {
-            work.waiters = work.waiters.saturating_sub(1);
-        }
+        self.change_ticket(ticket, Change::Detach);
     }
 
     pub(crate) fn commit(
@@ -672,20 +723,20 @@ impl Authority {
         now: Instant,
     ) -> Result<(), Error> {
         self.expire_principal(&ticket.principal, now);
-        self.family(ticket)?;
+        let binding = self.family(ticket)?.binding;
         let record = self
-            .records
-            .get(&ticket.principal)
+            .ledger
+            .record(&ticket.principal)
             .ok_or(Error::UnknownProof)?;
-        if !self.work.get(ticket).is_some_and(|work| {
-            work.pending
-                && work.physical.as_ref().is_none_or(|physical| {
+        if !self.work(ticket).is_some_and(|work| {
+            work.pending()
+                && work.data.physical.as_ref().is_none_or(|physical| {
                     physical.submitted && physical.retirement == Retirement::Live
                 })
         }) {
             return Err(Error::InvalidTransition);
         }
-        if record.pins != 1 || record.accepted.is_some() {
+        if record.pins() != 1 || record.data.accepted.is_some() {
             return Err(Error::QuiescencePending);
         }
         if bytes.len() > MAX_RESULT_BYTES {
@@ -694,31 +745,24 @@ impl Authority {
         let deadline = now.checked_add(RESULT_LIFETIME).ok_or(Error::Capacity)?;
         let size = bytes.len();
         let reservation = self
-            .work
-            .get_mut(ticket)
-            .ok_or(Error::InvalidTransition)?
-            .result_reservation
-            .take()
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
+            .and_then(|work| work.result_reservation.take())
             .ok_or(Error::InvalidTransition)?;
+        if !matches!(self.change_ticket(ticket, Change::Commit), Outcome::Applied) {
+            pulsebeam_runtime::fatal!("ownership commit lost pending ledger work");
+        }
         let bytes = reservation.finish(bytes);
-        let record = self
-            .records
-            .get_mut(&ticket.principal)
-            .ok_or(Error::UnknownProof)?;
-        let family = record.family.as_mut().ok_or(Error::InvalidTransition)?;
-        family.pending = false;
+        let Some(record) = self.ledger.record_data_mut(&ticket.principal) else {
+            pulsebeam_runtime::fatal!("ownership commit lost its ledger record");
+        };
         record.accepted = Some(Accepted {
             proof: ticket.proof,
             sequence: ticket.sequence,
-            binding: family.binding,
+            binding,
             result: Some(CachedResult { bytes, deadline }),
             withdrawn: false,
         });
-        self.work
-            .get_mut(ticket)
-            .ok_or(Error::InvalidTransition)?
-            .pending = false;
-        release_credit(&mut self.in_flight, 1);
         release_credit(&mut self.result_bytes, MAX_RESULT_BYTES);
         add_credit(&mut self.result_bytes, size);
         self.reschedule(&ticket.principal);
@@ -744,9 +788,10 @@ impl Authority {
     pub(crate) fn is_current(&self, ticket: &Ticket) -> bool {
         self.accepted(ticket)
             .is_some_and(|accepted| !accepted.withdrawn)
-            && self.work.get(ticket).is_some_and(|work| {
-                !work.pending
+            && self.work(ticket).is_some_and(|work| {
+                !work.pending()
                     && work
+                        .data
                         .physical
                         .as_ref()
                         .is_none_or(|physical| physical.retirement == Retirement::Live)
@@ -754,8 +799,9 @@ impl Authority {
     }
 
     fn accepted(&self, ticket: &Ticket) -> Option<&Accepted> {
-        self.records
-            .get(&ticket.principal)?
+        self.ledger
+            .record(&ticket.principal)?
+            .data
             .accepted
             .as_ref()
             .filter(|accepted| {
@@ -780,17 +826,16 @@ impl Authority {
             || incarnation.participant != authorization.participant_id
             || self.incarnations.contains_key(&incarnation)
             || !self
-                .work
-                .get(ticket)
-                .is_some_and(|work| work.pending && work.physical.is_none())
+                .work(ticket)
+                .is_some_and(|work| work.pending() && work.data.physical.is_none())
         {
             return Err(Error::InvalidTransition);
         }
         self.incarnations
             .try_reserve(1)
             .map_err(|_| Error::Capacity)?;
-        self.work
-            .get_mut(ticket)
+        self.ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
             .ok_or(Error::InvalidTransition)?
             .physical = Some(Physical {
             incarnation,
@@ -809,7 +854,12 @@ impl Authority {
     }
 
     pub(super) fn live_predecessor(&self, ticket: &Ticket) -> Option<Incarnation> {
-        let accepted = self.records.get(&ticket.principal)?.accepted.as_ref()?;
+        let accepted = self
+            .ledger
+            .record(&ticket.principal)?
+            .data
+            .accepted
+            .as_ref()?;
         let prior = Ticket {
             principal: ticket.principal.clone(),
             proof: accepted.proof,
@@ -818,7 +868,7 @@ impl Authority {
         if prior == *ticket || !self.is_current(&prior) {
             return None;
         }
-        Some(self.work.get(&prior)?.physical.as_ref()?.incarnation)
+        Some(self.work(&prior)?.data.physical.as_ref()?.incarnation)
     }
 
     pub(super) fn withdraw_incarnation(
@@ -830,8 +880,8 @@ impl Authority {
             return;
         };
         if let Some(physical) = self
-            .work
-            .get_mut(ticket)
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
             .and_then(|work| work.physical.as_mut())
             && physical.submitted
             && physical.retiring_claim.is_none()
@@ -839,8 +889,8 @@ impl Authority {
             physical.retiring_claim = claim;
         }
         if let Some(accepted) = self
-            .records
-            .get_mut(&ticket.principal)
+            .ledger
+            .record_data_mut(&ticket.principal)
             .and_then(|record| record.accepted.as_mut())
             && accepted.proof == ticket.proof
             && accepted.sequence == ticket.sequence
@@ -850,9 +900,10 @@ impl Authority {
     }
 
     pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ClaimRank)> + '_ {
-        self.work
+        // Incarnation entries already index every work item that could have a claim.
+        self.incarnations
             .values()
-            .filter_map(|work| work.physical.as_ref()?.retiring_claim)
+            .filter_map(|ticket| self.work(ticket)?.data.physical.as_ref()?.retiring_claim)
     }
 
     pub(super) fn selected(&self, ticket: &Ticket) -> bool {
@@ -860,19 +911,18 @@ impl Authority {
     }
 
     pub(super) fn predecessors_retired(&self, ticket: &Ticket) -> bool {
-        self.records
-            .get(&ticket.principal)
-            .is_some_and(|record| record.pins == 1)
+        self.ledger
+            .record(&ticket.principal)
+            .is_some_and(|record| record.pins() == 1)
     }
 
     pub(crate) fn predecessors(&self, ticket: &Ticket) -> Vec<Incarnation> {
-        self.work
-            .iter()
-            .filter_map(|(older, work)| {
-                (older.principal == ticket.principal && older != ticket)
-                    .then(|| work.physical.as_ref().map(|physical| physical.incarnation))
-                    .flatten()
-            })
+        self.ledger
+            .record(&ticket.principal)
+            .into_iter()
+            .flat_map(ticket_ledger::Record::works)
+            .filter(|(older, _)| **older != ticket.key())
+            .filter_map(|(_, work)| Some(work.data.physical.as_ref()?.incarnation))
             .collect()
     }
 
@@ -880,8 +930,8 @@ impl Authority {
         let failed = self
             .incarnations
             .get(&incarnation)
-            .and_then(|ticket| self.work.get(ticket))
-            .and_then(|work| work.physical.as_ref())
+            .and_then(|ticket| self.work(ticket))
+            .and_then(|work| work.data.physical.as_ref())
             .is_some_and(|physical| physical.retirement == Retirement::Failed);
         if failed {
             self.queue_retirement(incarnation);
@@ -898,10 +948,10 @@ impl Authority {
         };
         self.family(ticket)?;
         let pins = self
-            .records
-            .get(&ticket.principal)
+            .ledger
+            .record(&ticket.principal)
             .ok_or(Error::UnknownProof)?
-            .pins;
+            .pins();
         let permitted = if self.live_predecessor(ticket).is_some() {
             2
         } else {
@@ -910,11 +960,14 @@ impl Authority {
         if pins != permitted {
             return Err(Error::QuiescencePending);
         }
-        let work = self.work.get_mut(ticket).ok_or(Error::InvalidTransition)?;
-        if !work.pending {
+        if !self.work(ticket).is_some_and(Work::pending) {
             return Err(Error::InvalidTransition);
         }
-        let physical = work.physical.as_mut().ok_or(Error::InvalidTransition)?;
+        let physical = self
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
+            .and_then(|work| work.physical.as_mut())
+            .ok_or(Error::InvalidTransition)?;
         if physical.submitted || physical.retirement != Retirement::Live {
             return Err(Error::InvalidTransition);
         }
@@ -927,9 +980,8 @@ impl Authority {
             return;
         };
         if self
-            .work
-            .get(&ticket)
-            .and_then(|work| work.physical.as_ref())
+            .work(&ticket)
+            .and_then(|work| work.data.physical.as_ref())
             .is_some_and(|physical| !physical.submitted)
         {
             self.retire(&ticket, now);
@@ -942,8 +994,8 @@ impl Authority {
             return;
         };
         let Some(physical) = self
-            .work
-            .get_mut(ticket)
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
             .and_then(|work| work.physical.as_mut())
         else {
             pulsebeam_runtime::fatal!("ownership incarnation index lost its work");
@@ -958,7 +1010,7 @@ impl Authority {
 
     pub(crate) fn next_retirement(&self) -> Option<(Ticket, Incarnation)> {
         let ticket = self.retirements.first()?;
-        let physical = self.work.get(ticket)?.physical.as_ref()?;
+        let physical = self.work(ticket)?.data.physical.as_ref()?;
         Some((ticket.clone(), physical.incarnation))
     }
 
@@ -967,8 +1019,8 @@ impl Authority {
             pulsebeam_runtime::fatal!("ownership retirement was not queued");
         }
         let Some(physical) = self
-            .work
-            .get_mut(ticket)
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
             .and_then(|work| work.physical.as_mut())
         else {
             pulsebeam_runtime::fatal!("ownership retirement lost its incarnation");
@@ -987,8 +1039,8 @@ impl Authority {
         now: Instant,
     ) -> bool {
         let Some(physical) = self
-            .work
-            .get_mut(ticket)
+            .ledger
+            .work_data_mut(&ticket.principal, &ticket.key())
             .and_then(|work| work.physical.as_mut())
         else {
             return false;
@@ -1011,48 +1063,46 @@ impl Authority {
     pub(crate) fn retire(&mut self, ticket: &Ticket, now: Instant) {
         self.expire_principal(&ticket.principal, now);
         if self
-            .work
-            .get(ticket)
-            .and_then(|work| work.physical.as_ref())
+            .work(ticket)
+            .and_then(|work| work.data.physical.as_ref())
             .is_some_and(|physical| {
                 physical.submitted && physical.retirement != Retirement::Applied
             })
         {
             return;
         }
-        let Some(work) = self.work.remove(ticket) else {
+        let Outcome::Removed(work) = self.change_ticket(ticket, Change::Cancel) else {
             return;
         };
-        if let Some(physical) = work.physical {
+        if work.pending() {
+            release_credit(&mut self.result_bytes, MAX_RESULT_BYTES);
+        }
+        if let Some(physical) = work.data.physical {
             if self.incarnations.remove(&physical.incarnation).as_ref() != Some(ticket) {
                 pulsebeam_runtime::fatal!("ownership incarnation index changed its ticket");
             }
             self.retirements.remove(ticket);
         }
-        if work.pending {
-            release_credit(&mut self.in_flight, 1);
-            release_credit(&mut self.result_bytes, MAX_RESULT_BYTES);
-        }
-        if let Some(record) = self.records.get_mut(&ticket.principal) {
-            release_credit(&mut record.pins, 1);
+        let no_work = self
+            .ledger
+            .record(&ticket.principal)
+            .is_some_and(|record| record.pins() == 0);
+        if let Some(record) = self.ledger.record_data_mut(&ticket.principal) {
             if record.accepted.as_ref().is_some_and(|accepted| {
                 accepted.proof == ticket.proof && accepted.sequence == ticket.sequence
             }) && let Some(result) = record.accepted.take().and_then(|accepted| accepted.result)
             {
                 release_credit(&mut self.result_bytes, result.bytes.len());
             }
-            if let Some(family) = record.family.as_mut() {
-                if family.proof == ticket.proof && family.sequence == ticket.sequence {
-                    family.pending = false;
-                }
-                if record.pins == 0 {
-                    family.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
-                }
+            if no_work && let Some(family) = record.family.as_mut() {
+                family.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
             }
         }
         self.reschedule(&ticket.principal);
     }
 
+    // The index only chooses which principal to visit. Each visit preserves
+    // accounting independently, including when the budget leaves entries due.
     pub(crate) fn expire(&mut self, now: Instant, budget: usize) -> usize {
         let mut spent = 0;
         while spent < budget {
@@ -1071,9 +1121,9 @@ impl Authority {
 
     fn family(&self, ticket: &Ticket) -> Result<&Family, Error> {
         let family = self
-            .records
-            .get(&ticket.principal)
-            .and_then(|record| record.family.as_ref())
+            .ledger
+            .record(&ticket.principal)
+            .and_then(|record| record.data.family.as_ref())
             .ok_or(Error::UnknownProof)?;
         if family.proof != ticket.proof || family.sequence != ticket.sequence || family.expired {
             return Err(Error::Replaced);
@@ -1082,16 +1132,24 @@ impl Authority {
     }
 
     fn expire_principal(&mut self, principal: &PrincipalKey, now: Instant) {
-        let Some(mut record) = self.take_record(principal) else {
+        let Some(record) = self.ledger.record(principal) else {
             return;
         };
-        let expired = record
-            .fresh
+        let no_work = record.pins() == 0;
+        let keep = record
+            .fresh_slots()
+            .map(|slot| slot.is_none_or(|fresh| fresh.deadline > now));
+        let no_fresh = record
+            .fresh_slots()
             .iter()
-            .filter(|fresh| fresh.deadline <= now)
-            .count();
-        record.fresh.retain(|fresh| fresh.deadline > now);
-        release_credit(&mut self.fresh, expired);
+            .zip(keep)
+            .all(|(slot, keep)| slot.is_none() || !keep);
+        if keep.contains(&false) {
+            self.ledger.apply(principal.clone(), Change::Expire(keep));
+        }
+        let Some(record) = self.ledger.record_data_mut(principal) else {
+            pulsebeam_runtime::fatal!("ownership expiry lost its ledger record");
+        };
         if let Some(accepted) = record.accepted.as_mut()
             && accepted
                 .result
@@ -1101,51 +1159,59 @@ impl Authority {
         {
             release_credit(&mut self.result_bytes, result.bytes.len());
         }
-        if let Some(family) = record.family.as_mut() {
-            if record.pins == 0 && family.idle.is_some_and(|deadline| deadline <= now) {
-                family.expired = true;
-                family.idle = None;
-            }
-        }
-        if record.pins == 0
-            && record.fresh.is_empty()
-            && record.family.as_ref().is_none_or(|family| family.expired)
+        if no_work
+            && let Some(family) = record.family.as_mut()
+            && family.idle.is_some_and(|deadline| deadline <= now)
         {
-            return;
+            family.expired = true;
+            family.idle = None;
         }
-        self.put_record(principal.clone(), record);
-    }
-
-    fn take_record(&mut self, principal: &PrincipalKey) -> Option<Record> {
-        let record = self.records.remove(principal)?;
-        if let Some(deadline) = record.deadline {
-            self.deadlines.remove(&(deadline, principal.clone()));
+        if no_work && no_fresh && record.family.as_ref().is_none_or(|family| family.expired) {
+            let deadline = record.deadline;
+            if !matches!(
+                self.ledger.apply(principal.clone(), Change::RemoveEmpty),
+                Outcome::Applied
+            ) {
+                pulsebeam_runtime::fatal!(
+                    "ownership expiry could not remove its empty ledger record"
+                );
+            }
+            if let Some(deadline) = deadline {
+                self.deadlines.remove(&(deadline, principal.clone()));
+            }
+        } else {
+            self.reschedule(principal);
         }
-        Some(record)
-    }
-
-    fn put_record(&mut self, principal: PrincipalKey, mut record: Record) {
-        record.deadline = record
-            .fresh
-            .iter()
-            .map(|fresh| fresh.deadline)
-            .chain(record.family.iter().filter_map(|family| family.idle))
-            .chain(
-                record
-                    .accepted
-                    .iter()
-                    .filter_map(|accepted| accepted.result.as_ref().map(|result| result.deadline)),
-            )
-            .min();
-        if let Some(deadline) = record.deadline {
-            self.deadlines.insert((deadline, principal.clone()));
-        }
-        self.records.insert(principal, record);
     }
 
     fn reschedule(&mut self, principal: &PrincipalKey) {
-        if let Some(record) = self.take_record(principal) {
-            self.put_record(principal.clone(), record);
+        let Some(record) = self.ledger.record(principal) else {
+            return;
+        };
+        let next =
+            record
+                .fresh_slots()
+                .iter()
+                .flatten()
+                .map(|fresh| fresh.deadline)
+                .chain(record.data.family.iter().filter_map(|family| family.idle))
+                .chain(
+                    record.data.accepted.iter().filter_map(|accepted| {
+                        accepted.result.as_ref().map(|result| result.deadline)
+                    }),
+                )
+                .min();
+        if record.data.deadline == next {
+            return;
+        }
+        if let Some(deadline) = record.data.deadline {
+            self.deadlines.remove(&(deadline, principal.clone()));
+        }
+        if let Some(deadline) = next {
+            self.deadlines.insert((deadline, principal.clone()));
+        }
+        if let Some(record) = self.ledger.record_data_mut(principal) {
+            record.deadline = next;
         }
     }
 }
@@ -1286,55 +1352,43 @@ mod tests {
     }
 
     fn check(authority: &Authority) {
-        assert!(authority.records.len() <= authority.limits.records);
-        assert!(authority.deadlines.len() <= authority.records.len());
-        assert!(authority.in_flight <= authority.limits.in_flight);
+        let ledger = &authority.ledger;
+        let records = ledger.records();
+        let work = || records.values().flat_map(|record| record.works().values());
+        assert!(records.len() <= authority.limits.records);
+        assert!(authority.deadlines.len() <= records.len());
+        assert!(ledger.in_flight() <= authority.limits.in_flight);
         assert_eq!(
-            authority.in_flight,
-            authority.work.values().filter(|work| work.pending).count()
+            ledger.in_flight(),
+            work().filter(|work| work.pending()).count()
         );
         assert_eq!(
-            authority.fresh,
-            authority
-                .records
+            ledger.fresh(),
+            records
                 .values()
-                .map(|record| record.fresh.len())
-                .sum::<usize>()
+                .flat_map(|record| record.fresh_slots().iter().flatten())
+                .count()
         );
-        assert_eq!(
-            authority.work.len(),
-            authority
-                .records
-                .values()
-                .map(|record| record.pins)
-                .sum::<usize>()
-        );
-        let cached = authority
-            .records
+        let cached = records
             .values()
-            .filter_map(|record| record.accepted.as_ref())
+            .filter_map(|record| record.data.accepted.as_ref())
             .filter_map(|accepted| accepted.result.as_ref())
             .map(|result| result.bytes.len())
             .sum::<usize>();
         assert_eq!(
             authority.result_bytes,
-            cached + authority.in_flight * MAX_RESULT_BYTES
+            cached + ledger.in_flight() * MAX_RESULT_BYTES
         );
         assert!(authority.result_bytes <= authority.limits.result_bytes);
         assert_eq!(
             authority.incarnations.len(),
-            authority
-                .work
-                .values()
-                .filter(|work| work.physical.is_some())
-                .count()
+            work().filter(|work| work.data.physical.is_some()).count()
         );
         assert_eq!(
             authority.retirements.len(),
-            authority
-                .work
-                .values()
+            work()
                 .filter(|work| work
+                    .data
                     .physical
                     .as_ref()
                     .is_some_and(|physical| physical.retirement == Retirement::Queued))
@@ -1343,12 +1397,68 @@ mod tests {
         for (incarnation, ticket) in &authority.incarnations {
             assert!(
                 authority
-                    .work
-                    .get(ticket)
-                    .and_then(|work| work.physical.as_ref())
+                    .work(ticket)
+                    .and_then(|work| work.data.physical.as_ref())
                     .is_some_and(|physical| physical.incarnation == *incarnation)
             );
         }
+    }
+
+    #[test]
+    fn reissuing_an_older_pinned_proof_cannot_overwrite_work() {
+        let mut authority = Authority::default();
+        let alice = principal("alice");
+        let bob = principal("bob");
+        let now = Instant::now();
+        let mut first_entropy = StdRng::seed_from_u64(31);
+        let first_proof = authority
+            .issue(alice.clone(), now, &mut first_entropy)
+            .unwrap();
+        let first = start(&mut authority, &alice, first_proof, 1, now);
+        let second_proof = authority
+            .issue(alice.clone(), now, &mut first_entropy)
+            .unwrap();
+        let second = start(&mut authority, &alice, second_proof, 1, now);
+
+        let mut repeated_entropy = StdRng::seed_from_u64(31);
+        let next = authority
+            .issue(alice.clone(), now, &mut repeated_entropy)
+            .unwrap();
+        assert_ne!(next, first_proof);
+        assert_ne!(next, second_proof);
+        let third = start(&mut authority, &alice, next, 1, now);
+        let fresh_b = authority
+            .issue(bob.clone(), now, &mut repeated_entropy)
+            .unwrap();
+        assert_eq!(authority.ledger.in_flight(), 3);
+        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 3);
+        assert_eq!(authority.ledger.record(&bob).unwrap().pins(), 0);
+        check(&authority);
+
+        authority.retry_failed_materialization(&third);
+        assert_eq!(
+            authority.begin(&alice, next, sequence(1), rtc_binding(1), now),
+            Err(Error::QuiescencePending)
+        );
+        authority.detach_waiter(&third);
+        authority.retire(&third, now);
+        authority.retire(&third, now);
+        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 2);
+        assert!(authority.work(&first).is_some() && authority.work(&second).is_some());
+        check(&authority);
+
+        let later = now + FRESH_LIFETIME;
+        assert_eq!(authority.expire(later, 0), 0);
+        assert_eq!(authority.ledger.fresh(), 1);
+        assert_eq!(authority.expire(later, 1), 1);
+        assert_eq!(authority.ledger.fresh(), 0);
+        assert_eq!(
+            authority.begin(&bob, fresh_b, sequence(1), rtc_binding(1), later),
+            Err(Error::UnknownProof)
+        );
+        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 2);
+        assert_eq!(authority.ledger.in_flight(), 2);
+        check(&authority);
     }
 
     #[test]
@@ -1458,7 +1568,10 @@ mod tests {
             ),
         };
         let attach = |authority: &mut Authority, incarnation| {
-            let work = authority.work.get_mut(&ticket).unwrap();
+            let work = authority
+                .ledger
+                .work_data_mut(&ticket.principal, &ticket.key())
+                .unwrap();
             assert!(work.physical.is_none());
             work.physical = Some(Physical {
                 incarnation,
@@ -1567,7 +1680,7 @@ mod tests {
         authority.retire(&current, later);
         let gone = later + IDLE_LIFETIME;
         assert_eq!(authority.expire(gone, 1), 1);
-        assert!(authority.records.is_empty());
+        assert!(authority.ledger.records().is_empty());
         assert_eq!(
             authority.begin(&principal, proof, sequence(3), rtc_binding(3), gone),
             Err(Error::UnknownProof)
@@ -1612,14 +1725,14 @@ mod tests {
             authority.begin(&bob, a, sequence(1), rtc_binding(1), now),
             Err(Error::UnknownProof)
         );
-        assert_eq!(authority.records.len(), 1);
+        assert_eq!(authority.ledger.records().len(), 1);
         let old = start(&mut authority, &alice, a, 1, now);
         let b = authority.issue(bob.clone(), now, &mut entropy).unwrap();
         assert_eq!(
             authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
             Err(Error::Capacity)
         );
-        assert_eq!(authority.records[&bob].generation, None);
+        assert_eq!(authority.ledger.records()[&bob].data.generation, None);
         let mut oversized_allocation = Vec::with_capacity(2 * MAX_RESULT_BYTES);
         oversized_allocation.extend_from_slice(b"answer");
         authority.commit(&old, oversized_allocation, now).unwrap();
@@ -1690,7 +1803,7 @@ mod tests {
             Err(Error::Capacity),
             "cache expiry cannot reclaim a delivered frame's allocation"
         );
-        assert_eq!(authority.records[&bob].generation, None);
+        assert_eq!(authority.ledger.records()[&bob].data.generation, None);
         drop(held_frame);
         let other = start(&mut authority, &bob, fresh_b, 1, later);
         authority.retire(&other, later);
@@ -1773,7 +1886,7 @@ mod tests {
                 "secret"
             ),
         );
-        for _ in 1..FRESH_PER_PRINCIPAL {
+        for _ in 1..ticket_ledger::FRESH_PER_PRINCIPAL {
             authority
                 .issue(principal.clone(), now, &mut entropy)
                 .unwrap();

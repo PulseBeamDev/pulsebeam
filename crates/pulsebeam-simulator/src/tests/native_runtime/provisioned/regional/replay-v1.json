@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "seed": 1,
+  "source": 0,
+  "receiver": 1,
+  "cut": {"from": 0, "to": 1},
+  "repair": {"from": 0, "to": 1},
+  "observe_cut_ms": 600,
+  "expected_repaired": "after-repair"
+}

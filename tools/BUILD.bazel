@@ -149,6 +149,21 @@ py_test(
     data = ["//:unrouted_formal_members", "//:.github/workflows/ci.yml", "//:workflow_inputs"],
 )
 
+py_binary(
+    name = "check_qa_evidence",
+    srcs = ["qa_evidence.py"],
+    main = "qa_evidence.py",
+    deps = [":proof_receipt"],
+)
+
+py_test(
+    name = "qa_evidence_contract",
+    srcs = ["qa_evidence_contract.py", "qa_evidence.py"],
+    main = "qa_evidence_contract.py",
+    size = "small",
+    deps = [":proof_receipt"],
+)
+
 py_binary(name = "scoreboard_parser", srcs = ["//:scripts/bwe-scoreboard.py"], main = "//:scripts/bwe-scoreboard.py")
 
 py_test(
@@ -242,7 +257,8 @@ py_library(
 
 standalone_kani_test(
     name = "kani_host_contract",
-    main = "kani/host_contract.py",
+    main = "kani/host_test.py",
+    deps = [":kani_runner"],
     sources = {
         "harness": "kani/host_proof.rs",
         "leaf": "//crates/pulsebeam-core:src/rtp_serial.rs",

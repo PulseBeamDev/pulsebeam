@@ -1,6 +1,10 @@
 use std::collections::VecDeque;
 
-use super::{Error, Line, PPM, Point, affine_scale};
+use super::{Error, Line, PPM, Point};
+
+#[cfg(test)]
+#[path = "affine_time_tests.rs"]
+mod affine_time_tests;
 use crate::time::narrow;
 
 #[derive(Clone, Copy)]
@@ -17,13 +21,7 @@ impl Correction {
     }
 
     fn build(target: Line, frontier: i128, previous: i64, ppm: u32) -> Result<Option<Self>, Error> {
-        let delta = frontier
-            .checked_sub(target.origin.x)
-            .ok_or(Error::Overflow)?;
-        let (scaled, residue) = affine_scale(delta, target.units, target.per)?;
-        let target_floor = i128::from(target.origin.y)
-            .checked_add(scaled)
-            .ok_or(Error::Overflow)?;
+        let (target_floor, residue) = target.floor_and_residue(frontier)?;
         if i128::from(previous) == target_floor {
             return Ok(None);
         }
@@ -254,7 +252,8 @@ impl Timeline {
     }
 
     /// Invert at a control-path transition from arrival time to source time.
-    /// Keep the residual when a quantized global value has no exact preimage.
+    /// Choose the latest source on a quantization plateau. Keep the residual
+    /// when a quantized global value inside the image bounds is skipped.
     pub(super) fn source_at_global(
         &self,
         global: i64,

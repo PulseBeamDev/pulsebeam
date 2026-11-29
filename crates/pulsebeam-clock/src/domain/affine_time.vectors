@@ -1,0 +1,35 @@
+# Name, operation and operands | result. Python rational proof and Rust clock tests share these cases.
+scale_neg_half scale -1 1 2 | -1 1
+scale_pos_half scale 1 1 2 | 0 1
+scale_wide_exact scale 170141183460469231731687303715884105727 2 170141183460469231731687303715884105727 | 2 0
+scale_wide_negative_fraction scale -170141183460469231731687303715884105728 2 170141183460469231731687303715884105727 | -3 170141183460469231731687303715884105725
+scale_wide_min scale -170141183460469231731687303715884105728 170141183460469231731687303715884105727 170141183460469231731687303715884105727 | -170141183460469231731687303715884105728 0
+scale_wide_quotient_overflow scale 170141183460469231731687303715884105727 170141183460469231731687303715884105727 2 | Overflow
+scale_zero_divisor scale 1 1 0 | Invalid
+line_delta_overflow line -1 0 1 2 170141183460469231731687303715884105727 | Overflow
+line_narrow_exact_min line 0 -9223372036854775807 1 2 -1 | -9223372036854775808
+line_narrow_underflow line 0 -9223372036854775808 1 2 -1 | Overflow
+line_narrow_exact_max line 0 9223372036854775807 1 2 1 | 9223372036854775807
+line_narrow_overflow line 0 9223372036854775807 1 2 2 | Overflow
+clock_rtp_negative_half line 10 -5 1000000000 2000000000 9 | -6
+clock_rtp_positive_half line 10 -5 1000000000 2000000000 11 | -5
+inverse_plateau_latest inverse 0 0 1 2 -1 1 | -1 0
+inverse_plateau_bootstrap inverse 1 0 1 2 0 0 | 2 0
+inverse_skipped_residue inverse 0 0 3 2 2 1 | 1 1
+inverse_exact_upper inverse 0 0 1 2 4611686018427387903 1 | 9223372036854775807 0
+inverse_above_upper inverse 0 0 1 2 4611686018427387904 1 | Unresolved
+inverse_residual_overflow inverse 0 0 18446744073709551616 1 -1 0 | Overflow
+slew_rounded_tie slew 0 0 1 2 0 1 100000 2 | 1 20
+slew_after_rounded_tie slew 0 0 1 2 0 1 100000 3 | 2 20
+slew_before_exact_crossing slew 0 2 1 2 1 1 100000 30 | 16 30
+slew_exact_crossing slew 0 2 1 2 1 1 100000 31 | 17 30
+slew_no_correction_floor_tie slew 0 0 1 2 1 0 100000 2 | 1 none
+clock_exchange_odd_tie exchange -9 3 1 4 | -11 6
+exchange_even_tie exchange -9 2 2 4 | -10 5
+exchange_center_underflow exchange -9223372036854775808 1 0 0 | Overflow
+exchange_radius_overflow exchange 0 2 2 18446744073709551615 | Overflow
+radius_fractional_source_drift radius 0 0 0 0 0 1 0 1 | 2
+radius_maximum radius 0 0 0 0 0 0 18446744073709551615 1 | 18446744073709551615
+radius_overflow radius 0 0 0 0 0 1 18446744073709551615 1 | Overflow
+report_negative_fraction report 0 0 2000000000 -1 0 3 1 | 8
+report_overflow report 0 0 2000000000 0 0 18446744073709551615 1 | Overflow

@@ -23,13 +23,15 @@ use super::{
     Profile, WireError, check_wan_size, wan_size,
 };
 
+mod window_bits;
+
+pub use window_bits::WINDOW_SPAN;
+use window_bits::low32;
+
 pub const TIMING_REVISION: u8 = 1;
 pub const WINDOW_TUPLE_BYTES: usize = 17;
-pub const WINDOW_SPAN: u64 = 0x8000;
-const WINDOW_MASK: u64 = WINDOW_SPAN - 1;
 const HOP_PT: u8 = 96;
 pub const FEEDBACK_SSRC: u32 = 0x0a0b_0c0d;
-const KNOWN_EXTENSIONS: u16 = 0x03fc;
 const GCM_TAG_BYTES: usize = 16;
 const OMISSION_ID: u8 = 10;
 
@@ -132,11 +134,7 @@ impl Window {
         if ssrc.get() == FEEDBACK_SSRC {
             return Err(WireError::RouteKey);
         }
-        if start & WINDOW_MASK != 0
-            || forms & !3 != 0
-            || emission & !KNOWN_EXTENSIONS != 0
-            || (forms == 0 && emission != 0)
-        {
+        if Self::start_for(start) != start || !window_bits::valid_policy(forms, emission) {
             return Err(WireError::Window);
         }
         for id in 2..=9 {
@@ -205,7 +203,7 @@ impl Window {
     }
 
     pub const fn start_for(position: u64) -> u64 {
-        position & !WINDOW_MASK
+        window_bits::start_for(position)
     }
 
     pub const fn forms(self) -> u8 {
@@ -226,14 +224,11 @@ impl Window {
 
     /// Resolve a sequence against the installed window, without ROC inference.
     pub fn position(self, sequence: u16) -> Result<u64, WireError> {
-        let position = (self.start & !0xffff) | u64::from(sequence);
-        self.contains(position)
-            .then_some(position)
-            .ok_or(WireError::Window)
+        window_bits::position(self.start, sequence).ok_or(WireError::Window)
     }
 
     pub const fn contains(self, position: u64) -> bool {
-        position & !WINDOW_MASK == self.start
+        Self::start_for(position) == self.start
     }
 
     /// Decode one authenticated RTP plaintext under the exact window binding.
@@ -482,6 +477,10 @@ impl Window {
         let mut needs_two = false;
         let mut omission = None;
         let mut canonical_len = 0;
+        // Accepted canonical IDs strictly raise `last` in 2..=9, so there
+        // are at most eight canonical steps. A ninth step can only be ID 10,
+        // after which no element can follow. `rest` shrinks by a complete
+        // element each step; its only legal tail is minimal zero padding.
         while rest.first().is_some_and(|byte| *byte != 0) {
             let (id, value, next) = form.read_element(rest)?;
             if id <= last || omission.is_some() {
@@ -525,11 +524,6 @@ impl Window {
 
 fn extension_bit(id: u8) -> u16 {
     1_u16.checked_shl(u32::from(id)).unwrap_or(0)
-}
-
-fn low32(position: u64) -> u32 {
-    let [_, _, _, _, a, b, c, d] = position.to_be_bytes();
-    u32::from_be_bytes([a, b, c, d])
 }
 
 #[cfg(test)]

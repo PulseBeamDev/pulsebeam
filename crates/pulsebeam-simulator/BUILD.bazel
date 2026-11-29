@@ -12,6 +12,8 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.tom
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
+
 # Compile the same external services module independently while migrating the
 # fixture consumers. This does not qualify the integrated SFU scenario.
 rust_library(
@@ -41,6 +43,7 @@ rust_library(
         "src/tests/histories/admission-replacement.history",
         "src/tests/locked-corpus.json",
         "src/tests/properties.regressions",
+        REGIONAL_PROGRAM,
         "//crates/pulsebeam-testdata:live_video_replay_inputs",
     ],
     edition = crate_edition(),
@@ -110,7 +113,10 @@ py_test(
     name = "media_fast",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS)] + INCIDENT_ARGS + select({
+    args = [
+        "$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS),
+        "--exclude-prefix", "tests::native_runtime::provisioned::regional::replay::",
+    ] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
     }),
@@ -141,6 +147,19 @@ py_test(
     data = ["//tools:run-simulations.py", ":sim_binary"],
     size = "small",
     tags = ["manual"],
+)
+
+py_test(
+    name = "regional_replay_contract",
+    srcs = ["scripts/regional_replay_contract.py"],
+    main = "scripts/regional_replay_contract.py",
+    args = [
+        "$(rootpath //tools:run-simulations.py)",
+        "$(rootpath :sim_binary)",
+        "$(rootpath %s)" % REGIONAL_PROGRAM,
+    ] + INCIDENT_ARGS,
+    data = ["//tools:run-simulations.py", ":sim_binary", REGIONAL_PROGRAM] + INCIDENT_DATA,
+    size = "small",
 )
 
 py_test(

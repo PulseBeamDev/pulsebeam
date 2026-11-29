@@ -1841,7 +1841,7 @@ impl ControllerActor {
         {
             return Err(ControllerError::ServiceUnavailable.into());
         }
-        self.ownership.reserve_binding()?;
+        self.ownership.reserve_binding(&principal)?;
         let mut pending = materialize(self, state)?;
         pending.claim = claim;
         let prepared = match project.validate(&pending) {

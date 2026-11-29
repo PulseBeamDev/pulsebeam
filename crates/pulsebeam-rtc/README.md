@@ -751,6 +751,12 @@ sockets or sleeps. Stored SDP is parser evidence, not browser compatibility.
 RFC 8888 retains parser, report, accounting, and ECN coverage, not a native-client
 interoperability claim.
 
+Run `./bazel test //crates/pulsebeam-rtc:negotiation_proofs` for the initial-offer
+boundary. Its bounded SDP cases exercise `RtcConnection::accept` and trust the
+pinned str0m parser for syntax recognition. A separate exhaustive two-section
+proof checks the same media fact lowerer used by `accept` after transport and
+section-local validation. Neither check applies the answer in libwebrtc.
+
 `simulation/tests/sdpless.rs` starts one native peer and RTC connection with SCTP
 only, then applies the actual client module's local answers before declaring typed
 media. It checks Opus/VP8/H.264/VP9 payload attribution, duplex directions,

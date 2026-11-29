@@ -1,8 +1,9 @@
+use super::affine::{exchange_center, global_uncertainty};
 use super::{
     Binding, Config, DriftInterval, Error, GlobalInstant, Line, MonotonicTime, PPM, Point, Quality,
     ReferenceLifecycle, ReferenceState, SourceTime,
 };
-use crate::time::{ceil_div, narrow};
+use crate::time::narrow;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReferenceQuality {
@@ -47,17 +48,16 @@ impl ActiveExchange {
         {
             return Err(Error::Invalid);
         }
-        let midpoint = i128::from(self.reference.global.as_nanos())
-            .checked_sub(i128::from(rtt.div_ceil(2)))
-            .ok_or(Error::Overflow)?;
-        let uncertainty_ns = uncertainty_ns
-            .checked_add(asymmetry.div_ceil(2))
-            .and_then(|n| n.checked_add(rtt % 2))
-            .ok_or(Error::Overflow)?;
+        let (midpoint, uncertainty_ns) = exchange_center(
+            self.reference.global.as_nanos(),
+            rtt,
+            asymmetry,
+            uncertainty_ns,
+        )?;
         Ok(Measurement {
             point: Point {
                 x: i128::from(self.source.as_nanos()),
-                y: narrow(midpoint)?,
+                y: midpoint,
             },
             at: self.reference.at,
             uncertainty_ns,
@@ -286,32 +286,17 @@ impl Calibration {
             };
             return Ok((status, None, quality));
         }
-        let delta = i128::from(source.time.as_nanos())
-            .checked_sub(self.latest.point.x)
-            .ok_or(Error::Overflow)?;
-        let nominal = i128::from(self.latest.point.y)
-            .checked_add(delta)
-            .ok_or(Error::Overflow)?;
-        let radius = self
-            .latest
-            .uncertainty_ns
-            .checked_add(drift_error(
-                delta
-                    .checked_abs()
-                    .ok_or(Error::Overflow)?
-                    .max(i128::from(age)),
-                config.max_drift_ppm,
-            )?)
-            .and_then(|n| n.checked_add(source.uncertainty_ns))
-            .and_then(|n| {
-                n.checked_add(
-                    drift_error(i128::from(source.uncertainty_ns), config.max_drift_ppm).ok()?,
-                )
-            })
-            .and_then(|n| {
-                n.checked_add(u64::try_from(nominal.abs_diff(i128::from(global.as_nanos()))).ok()?)
-            })
-            .ok_or(Error::Overflow)?;
+        let radius = global_uncertainty(
+            self.latest.point,
+            Point {
+                x: i128::from(source.time.as_nanos()),
+                y: global.as_nanos(),
+            },
+            age,
+            source.uncertainty_ns,
+            self.latest.uncertainty_ns,
+            config.max_drift_ppm,
+        )?;
         let quality =
             if age > config.observation_max_age_ns || reference.state == ReferenceState::Lost {
                 Quality::Holdover
@@ -338,9 +323,4 @@ fn drift_ppm(line: Line) -> Result<i32, Error> {
         .ok_or(Error::Overflow)?
         .div_euclid(line.per);
     i32::try_from(absolute.checked_sub(PPM).ok_or(Error::Overflow)?).map_err(|_| Error::Overflow)
-}
-
-pub(super) fn drift_error(span: i128, ppm: u32) -> Result<u64, Error> {
-    let product = span.checked_mul(i128::from(ppm)).ok_or(Error::Overflow)?;
-    u64::try_from(ceil_div(product, PPM)?).map_err(|_| Error::Overflow)
 }

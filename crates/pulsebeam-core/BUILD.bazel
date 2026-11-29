@@ -1,3 +1,4 @@
+load("//tools:kani.bzl", "standalone_kani_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
@@ -6,6 +7,7 @@ package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 exports_files(["Cargo.toml"])
 exports_files(["src/rtp_serial.rs"], visibility = ["//tools:__pkg__"])
+exports_files(["src/auth/projection.rs"], visibility = ["//crates/pulsebeam-auth:__pkg__"])
 
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 
@@ -102,6 +104,33 @@ rust_test(
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
+
+standalone_kani_test(
+    name = "rtp_serial_proof",
+    main = "qa/rtp_serial_contract.py",
+    sources = {
+        "harness": "qa/rtp_serial_proof.rs",
+        "leaf": "src/rtp_serial.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+standalone_kani_test(
+    name = "fabric_projection_bits",
+    main = "qa/fabric_projection_contract.py",
+    sources = {
+        "harness": "qa/fabric_projection_proof.rs",
+        "negotiation": "src/fabric/packet/negotiation.rs",
+        "window-bits": "src/fabric/wan/window_bits.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+# Structural round trips use the full crate; Kani quantifies the shared bit projections.
+test_suite(
+    name = "fabric_projection_proof",
+    tests = [":fabric_projection_bits", ":unit_tests"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-core"])

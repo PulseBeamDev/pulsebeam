@@ -322,6 +322,3 @@ def main():
     write_receipt(receipts, identity, domain=DOMAIN,
                   trust=("Kani compiler and CBMC machine model", "audited infeasible Ordering guard"), cost=cost)
 
-
-if __name__ == "__main__":
-    main()

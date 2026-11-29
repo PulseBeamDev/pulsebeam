@@ -1,4 +1,8 @@
+use std::time::Duration;
+
 use super::*;
+
+const HOLD: Duration = Duration::from_secs(1);
 
 fn member() -> Member {
     Member {
@@ -52,6 +56,42 @@ fn bilateral_max_and_hold_select_alternate_route_without_holding_a_dead_path() {
         now + HOLD,
     );
     assert_eq!(routes.path(viewer), Some([viewer].as_slice()));
+}
+
+#[test]
+fn changing_preference_restarts_hold_even_after_a_reconcile_gap() {
+    let (p, r, s, a) = (member(), member(), member(), member());
+    let publisher = report(p, Role::Router, &[(a, 30), (r, 10), (s, 10)]);
+    let viewer = report(a, Role::Edge, &[(p, 30), (r, 5), (s, 5)]);
+    let slow_r = report(r, Role::Router, &[(p, 10), (a, 50)]);
+    let fast_r = report(r, Role::Router, &[(p, 10), (a, 5)]);
+    let slow_s = report(s, Role::Router, &[(p, 10), (a, 50)]);
+    let fast_s = report(s, Role::Router, &[(p, 10), (a, 5)]);
+    let graph = |r, s| Graph::from_reports([&publisher, &viewer, r, s]).unwrap();
+    let via_r = graph(&fast_r, &slow_s);
+    let via_s = graph(&slow_r, &fast_s);
+    let just_direct = Graph::from_reports([&publisher, &viewer]).unwrap();
+    assert_eq!(just_direct.standby_for(p, &[a]), None);
+    let start = Instant::now();
+    let mut routes = Routes::default();
+    routes.reconcile(p, &graph(&slow_r, &slow_s), start);
+    routes.reconcile(p, &via_r, start);
+    for (millis, graph) in [
+        (2_000, &via_s),
+        (2_800, &via_r),
+        (3_000, &via_s),
+        (3_999, &via_s),
+    ] {
+        routes.reconcile(p, graph, start + Duration::from_millis(millis));
+        assert_eq!(routes.path(a), Some([a].as_slice()));
+    }
+    routes.reconcile(p, &via_s, start + Duration::from_millis(4_000));
+    assert_eq!(routes.path(a), Some([s, a].as_slice()));
+    routes.reconcile(p, &via_r, start + Duration::from_millis(4_100));
+    assert_eq!(routes.path(a), Some([s, a].as_slice()));
+    let lost_s = Graph::from_reports([&publisher, &viewer, &fast_r]).unwrap();
+    routes.reconcile(p, &lost_s, start + Duration::from_millis(4_101));
+    assert_eq!(routes.path(a), Some([r, a].as_slice()));
 }
 
 #[test]

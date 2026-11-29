@@ -53,9 +53,23 @@ rust_test(
     
 )
 
-INTEGRATION_SRCS = glob(["tests/*.rs"])
+test_suite(
+    name = "negotiation_proofs",
+    tests = [":unit_tests", ":negotiation_offer_boundary"],
+)
+
+rust_test(
+    name = "negotiation_offer_boundary",
+    size = "small",
+    srcs = ["tests/negotiation_proofs.rs"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [":pulsebeam-rtc"],
+)
+
+INTEGRATION_SRCS = glob(["tests/*.rs"], exclude = ["tests/negotiation_proofs.rs"])
 INTEGRATION_TARGETS = [":integration_tests_" + src[:-3] + "_test" for src in INTEGRATION_SRCS]
-CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation", "//crates/pulsebeam-rtc/simulation:interop", "//crates/pulsebeam-rtc/simulation:scream_differential"] + INTEGRATION_TARGETS
+CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", ":negotiation_offer_boundary", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation", "//crates/pulsebeam-rtc/simulation:interop", "//crates/pulsebeam-rtc/simulation:scream_differential"] + INTEGRATION_TARGETS
 rustfmt_test(name = "format", targets = CHECK_TARGETS)
 rust_clippy_test(name = "clippy", targets = CHECK_TARGETS)
 
@@ -74,7 +88,7 @@ rust_test_suite(
 
 test_suite(
     name = "test",
-    tests = [":unit_tests", ":integration_tests", "//crates/pulsebeam-rtc/simulation:interop"],
+    tests = [":negotiation_proofs", ":integration_tests", "//crates/pulsebeam-rtc/simulation:interop"],
 )
 
 rust_binary(

@@ -1,3 +1,4 @@
+load("//tools:kani.bzl", "standalone_kani_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
@@ -29,5 +30,15 @@ pkg_files(
 )
 
 rust_test(name = "unit_tests", crate = ":pulsebeam-auth", lint_config = "//crates/pulsebeam-core:lints")
+standalone_kani_test(
+    name = "grant_projection_proof",
+    main = "qa/grant_projection_contract.py",
+    sources = {
+        "harness": "qa/grant_projection_proof.rs",
+        "leaf": "//crates/pulsebeam-core:src/auth/projection.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
 rustfmt_test(name = "format", targets = [":pulsebeam-auth"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-auth", ":unit_tests"])

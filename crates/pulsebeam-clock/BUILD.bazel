@@ -1,3 +1,4 @@
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
 
@@ -18,7 +19,38 @@ rust_library(
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
-rust_test(name = "unit_tests", crate = ":pulsebeam-clock", lint_config = ":lints")
+AFFINE_VECTORS = "src/domain/affine_time.vectors"
+
+rust_test(
+    name = "unit_tests",
+    crate = ":pulsebeam-clock",
+    compile_data = [AFFINE_VECTORS],
+    lint_config = ":lints",
+)
+
+AFFINE_PROOF = "qa/affine_time_proof.py"
+AFFINE_PROOF_INPUTS = [
+    AFFINE_PROOF,
+    AFFINE_VECTORS,
+    "src/domain.rs",
+    "src/domain/affine.rs",
+    "src/domain/affine_time_tests.rs",
+    "src/domain/calibration.rs",
+    "src/domain/timeline.rs",
+    "src/lib.rs",
+    "src/time.rs",
+]
+
+py_test(
+    name = "affine_time_proof",
+    size = "small",
+    srcs = [AFFINE_PROOF],
+    main = AFFINE_PROOF,
+    args = ["$(rootpath :unit_tests)"] + ["$(rootpath :%s)" % path for path in AFFINE_PROOF_INPUTS],
+    data = [":unit_tests"] + AFFINE_PROOF_INPUTS,
+    deps = ["//tools:proof_receipt"],
+)
+
 rustfmt_test(name = "format", targets = [":pulsebeam-clock", ":unit_tests"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-clock", ":unit_tests"])
 test_suite(name = "test", tests = [":unit_tests", ":format", ":clippy"])

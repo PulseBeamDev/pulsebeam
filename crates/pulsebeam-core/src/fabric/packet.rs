@@ -8,6 +8,8 @@ use super::{
     REGISTRY_REVISION, WireError,
 };
 
+mod negotiation;
+
 pub const BASE_BYTES: usize = 12;
 pub const MAX_PACKET_BYTES: usize = 1280;
 
@@ -77,10 +79,12 @@ impl Agreement {
         if a.major != MAJOR || b.major != MAJOR || revision < a.min_revision.max(b.min_revision) {
             return Err(WireError::Version);
         }
-        let extensions = a.supported & b.supported & registered(profile, revision);
-        if (a.required | b.required) & !extensions != 0 {
-            return Err(WireError::RequiredFeature);
-        }
+        let extensions = negotiation::extensions(
+            registered(profile, revision),
+            (a.supported, a.required),
+            (b.supported, b.required),
+        )
+        .ok_or(WireError::RequiredFeature)?;
         Ok(Self {
             profile,
             revision,
@@ -152,6 +156,9 @@ impl Agreement {
         let mut last = 1;
         let mut needs_two = false;
         let mut has_video_dd = false;
+        // Each accepted step consumes one complete element and raises `last`
+        // to a registered ID (2..=9). After k steps last >= 1 + k: at most
+        // eight accepted elements, regardless of the length of `optional`.
         while !rest.is_empty() {
             let (id, value, next) = form.read_element(rest)?;
             if id <= last {
@@ -262,6 +269,11 @@ impl Agreement {
             return Err(WireError::RequiredFeature);
         }
         let form = if needs_two { Form::Two } else { Form::One };
+        // Projection takes an order-preserving subsequence of the validated
+        // list; mapped DD replaces at most one value in place. Both passes
+        // visit the same list. It has at most 8 elements of at most 255 bytes
+        // each, so count * header_bytes + values is exact and partitions the
+        // metadata buffer into exactly the elements the second pass writes.
         let extension_bytes = count
             .saturating_mul(form.header_bytes())
             .saturating_add(values);

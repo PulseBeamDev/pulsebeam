@@ -12,6 +12,8 @@ use pulsebeam_runtime::sync::mpsc;
 
 use super::*;
 
+mod replay;
+
 pub(super) struct Fixture {
     roles: Vec<SimRegionalRole>,
     costs: Vec<[SimLinkCost; 2]>,
@@ -253,9 +255,27 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("regional weighted routes: {error:#}"))
 }
 
+const REGION_EDGES: [(usize, usize); 2] = [(0, 1), (0, 2)];
+
+fn single_region() -> Fixture {
+    use SimRegionalRole::{Edge, Router};
+
+    Fixture {
+        roles: vec![Router, Edge, Edge],
+        costs: vec![std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)); REGION_EDGES.len()],
+        streams: Vec::new(),
+        hierarchy: Some(Hierarchy {
+            regions: &[("region", None, &[0, 1, 2])],
+            borders: &[],
+            owner: 0,
+        }),
+        protection: None,
+        foreign_registry: None,
+    }
+}
+
 #[test]
 fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> anyhow::Result<()> {
-    use SimRegionalRole::{Edge, Router};
     use pulsebeam_core::{
         auth::{DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, KeyRegistry, KeyRegistryEntry},
         identity::ProjectId,
@@ -286,23 +306,13 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
             public_key: *DEVELOPMENT_API_PUBLIC_KEY,
         }],
     )?;
-    let mut fixture = Fixture {
-        roles: vec![Router, Edge, Edge],
-        costs: vec![std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)); 2],
-        streams: Vec::new(),
-        hierarchy: Some(Hierarchy {
-            regions: &[("region", None, &[0, 1, 2])],
-            borders: &[],
-            owner: 0,
-        }),
-        protection: None,
-        foreign_registry: Some((2, registry)),
-    };
+    let mut fixture = single_region();
+    fixture.foreign_registry = Some((2, registry));
     install_nodes(
         &mut sim,
         root.path(),
         &ips,
-        &[(0, 1), (0, 2)],
+        &REGION_EDGES,
         seed,
         None,
         RoutingFixture::Regional(&mut fixture, None),
