@@ -1,14 +1,10 @@
-#![allow(
-    clippy::arithmetic_side_effects,
-    reason = "extension offsets were structurally validated before iterator construction"
-)]
-
 use std::{fmt, ops::Range};
 
 const MAX_RTP_CSRC: usize = 15;
 const MAX_RTP_EXTENSION_BYTES: usize = 16 * 1024;
 const MAX_RTCP_PACKET_BYTES: usize = 64 * 1024;
 const MAX_RTCP_REPORT_BLOCKS: usize = 256;
+const MAX_RTCP_COMPOUND_BYTES: usize = MAX_RTCP_PACKET_BYTES * MAX_RTCP_REPORT_BLOCKS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PacketError {
@@ -202,9 +198,7 @@ impl<'a> RtpPacket<'a> {
         let Some(range) = &self.extensions else {
             return Ok(ExtensionIter {
                 bytes: &[],
-                offset: 0,
-                end: 0,
-                profile: None,
+                format: None,
                 base: 0,
             });
         };
@@ -214,9 +208,9 @@ impl<'a> RtpPacket<'a> {
                 .bytes
                 .get(range.clone())
                 .ok_or(PacketError::InvalidExtension)?,
-            offset: 0,
-            end: range.len(),
-            profile: self.extension_profile,
+            format: self
+                .extension_profile
+                .and_then(ExtensionFormat::from_profile),
             base: range.start,
         })
     }
@@ -241,117 +235,127 @@ impl<'a> RtpExtension<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ExtensionFormat {
+    OneByte,
+    TwoByte,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ExtensionStep {
+    Stop,
+    Pad,
+    Element { id: u8, value: Range<usize> },
+}
+
+impl ExtensionStep {
+    pub(super) fn consumed(&self) -> usize {
+        match self {
+            Self::Stop => 0,
+            Self::Pad => 1,
+            Self::Element { value, .. } => value.end,
+        }
+    }
+}
+
+impl ExtensionFormat {
+    pub(super) fn from_profile(profile: u16) -> Option<Self> {
+        match profile {
+            0xBEDE => Some(Self::OneByte),
+            0x1000..=0x100f => Some(Self::TwoByte),
+            _ => None,
+        }
+    }
+
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "one-byte lengths are at most 16; two-byte lengths plus their header are at most 257"
+    )]
+    pub(super) fn step(
+        self,
+        tag: u8,
+        second: Option<u8>,
+        remaining: usize,
+    ) -> Result<ExtensionStep, PacketError> {
+        if remaining == 0 || matches!(self, Self::OneByte) && tag >> 4 == 15 {
+            return Ok(ExtensionStep::Stop);
+        }
+        if tag == 0 {
+            return Ok(ExtensionStep::Pad);
+        }
+        let (id, header, length) = match self {
+            Self::OneByte => (tag >> 4, 1, usize::from(tag & 0x0f) + 1),
+            Self::TwoByte => (
+                tag,
+                2,
+                usize::from(second.ok_or(PacketError::InvalidExtension)?),
+            ),
+        };
+        let end = header + length;
+        if end > remaining {
+            return Err(PacketError::InvalidExtension);
+        }
+        Ok(ExtensionStep::Element {
+            id,
+            value: header..end,
+        })
+    }
+
+    fn read(self, tail: &[u8]) -> Result<ExtensionStep, PacketError> {
+        self.step(
+            tail.first().copied().unwrap_or_default(),
+            tail.get(1).copied(),
+            tail.len(),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct ExtensionIter<'a> {
     bytes: &'a [u8],
-    offset: usize,
-    end: usize,
-    profile: Option<u16>,
+    format: Option<ExtensionFormat>,
     base: usize,
 }
 impl<'a> Iterator for ExtensionIter<'a> {
     type Item = RtpExtension<'a>;
     fn next(&mut self) -> Option<Self::Item> {
-        while self.offset < self.end {
-            let byte = *self.bytes.get(self.offset)?;
-            if self.profile == Some(0xBEDE) {
-                self.offset = self.offset.checked_add(1)?;
-                if byte == 0 {
-                    continue;
-                }
-                let id = byte >> 4;
-                let length = usize::from(byte & 0x0f).checked_add(1)?;
-                if id == 15 || self.offset.checked_add(length)? > self.end {
-                    self.offset = self.end;
-                    return None;
-                }
-                let end = self.offset.checked_add(length)?;
-                let value = self.bytes.get(self.offset..end)?;
-                self.offset = end;
+        let format = self.format?;
+        loop {
+            let Ok(step) = format.read(self.bytes) else {
+                self.format = None;
+                return None;
+            };
+            let used = step.consumed();
+            if used == 0 {
+                self.format = None;
+                return None;
+            }
+            let tail = self.bytes;
+            let base = self.base;
+            self.bytes = tail.get(used..)?;
+            self.base = base.checked_add(used)?;
+            if let ExtensionStep::Element { id, value } = step {
                 return Some(RtpExtension {
                     id,
-                    value,
-                    range: (self.base + self.offset - length)..(self.base + self.offset),
+                    value: tail.get(value.clone())?,
+                    range: base.checked_add(value.start)?..self.base,
                 });
             }
-            if self
-                .profile
-                .is_some_and(|profile| profile & 0xfff0 == 0x1000)
-            {
-                self.offset = self.offset.checked_add(1)?;
-                if byte == 0 {
-                    continue;
-                }
-                let id = byte;
-                let length = usize::from(*self.bytes.get(self.offset)?);
-                self.offset = self.offset.checked_add(1)?;
-                if id == 0 || self.offset.checked_add(length)? > self.end {
-                    self.offset = self.end;
-                    return None;
-                }
-                let end = self.offset.checked_add(length)?;
-                let value = self.bytes.get(self.offset..end)?;
-                self.offset = end;
-                return Some(RtpExtension {
-                    id,
-                    value,
-                    range: (self.base + self.offset - length)..(self.base + self.offset),
-                });
-            }
-            self.offset = self.end;
         }
-        None
     }
 }
 
-fn validate_extension_elements(bytes: &[u8], profile: u16) -> Result<(), PacketError> {
-    if profile == 0xBEDE {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let byte = *bytes.get(offset).ok_or(PacketError::InvalidExtension)?;
-            offset = offset.checked_add(1).ok_or(PacketError::InvalidExtension)?;
-            if byte == 0 {
-                continue;
-            }
-            let id = byte >> 4;
-            let length = usize::from(byte & 0x0f)
-                .checked_add(1)
-                .ok_or(PacketError::InvalidExtension)?;
-            if id == 15 {
-                return Ok(());
-            }
-            if offset
-                .checked_add(length)
-                .is_none_or(|end| end > bytes.len())
-            {
-                return Err(PacketError::InvalidExtension);
-            }
-            offset = offset
-                .checked_add(length)
-                .ok_or(PacketError::InvalidExtension)?;
+fn validate_extension_elements(mut bytes: &[u8], profile: u16) -> Result<(), PacketError> {
+    let Some(format) = ExtensionFormat::from_profile(profile) else {
+        return Ok(());
+    };
+    loop {
+        let used = format.read(bytes)?.consumed();
+        if used == 0 {
+            return Ok(());
         }
-    } else if profile & 0xfff0 == 0x1000 {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let id = *bytes.get(offset).ok_or(PacketError::InvalidExtension)?;
-            offset = offset.checked_add(1).ok_or(PacketError::InvalidExtension)?;
-            if id == 0 {
-                continue;
-            }
-            let length = usize::from(*bytes.get(offset).ok_or(PacketError::InvalidExtension)?);
-            offset = offset.checked_add(1).ok_or(PacketError::InvalidExtension)?;
-            if offset
-                .checked_add(length)
-                .is_none_or(|end| end > bytes.len())
-            {
-                return Err(PacketError::InvalidExtension);
-            }
-            offset = offset
-                .checked_add(length)
-                .ok_or(PacketError::InvalidExtension)?;
-        }
+        bytes = bytes.get(used..).ok_or(PacketError::InvalidExtension)?;
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,7 +426,7 @@ impl<'a> RtcpCompound<'a> {
         if bytes.is_empty() {
             return Err(PacketError::TooShort);
         }
-        if bytes.len() > MAX_RTCP_PACKET_BYTES * MAX_RTCP_REPORT_BLOCKS {
+        if bytes.len() > MAX_RTCP_COMPOUND_BYTES {
             return Err(PacketError::TooManyItems);
         }
         Ok(Self {
@@ -517,11 +521,30 @@ mod tests {
         assert_eq!(extensions[0].id(), 255);
         assert_eq!(extensions[0].value(), &[0xab]);
 
-        let packet = rtp(0x10, &[0x10, 0x00, 0, 1, 0xff, 0, 0, 0], &[]);
+        let packet = rtp(
+            0x31,
+            &[
+                0, 0x11, 0x22, 0x33, 0x10, 0x0a, 0, 2, 3, 1, 0xab, 0, 0xff, 0, 0, 0,
+            ],
+            &[0x66, 0, 2],
+        );
         let parsed = RtpPacket::parse(&packet).unwrap();
-        let extension = parsed.extensions().unwrap().next().unwrap();
-        assert_eq!(extension.id(), 255);
-        assert!(extension.value().is_empty());
+        assert_eq!(parsed.first_csrc(), Some(0x112233));
+        assert_eq!(parsed.extension_profile(), Some(0x100a));
+        assert_eq!(parsed.payload(), &[0x66]);
+        let mut iter = parsed.extensions().unwrap();
+        let first = iter.next().unwrap();
+        assert_eq!(
+            (first.id(), first.range(), first.value()),
+            (3, 22..23, &[0xab][..]),
+        );
+        let second = iter.next().unwrap();
+        assert_eq!(
+            (second.id(), second.range(), second.value()),
+            (255, 26..26, &[][..]),
+        );
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -548,7 +571,7 @@ mod tests {
         }
         for count in 0..=15u8 {
             let mut candidate = vec![0x80 | count, 96, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3];
-            candidate.resize(12 + usize::from(count) * 4, 0);
+            candidate.extend([0; 4].repeat(usize::from(count)));
             assert!(RtpPacket::parse(&candidate).is_ok());
         }
     }
@@ -568,15 +591,18 @@ mod tests {
             RtcpCompound::parse(&malformed).unwrap().next(),
             Some(Err(PacketError::InvalidLength))
         ));
-        let mut many = Vec::new();
-        for _ in 0..257 {
-            many.extend_from_slice(&[0x80, 204, 0, 1, 0, 0, 0, 0]);
+        let member = [0x80, 204, 0, 1, 0, 0, 0, 0];
+        for (reports, overflow) in [(256, false), (257, true)] {
+            let many = member.repeat(reports);
+            let mut compound = RtcpCompound::parse(&many).unwrap();
+            for _ in 0..256 {
+                assert!(compound.next().unwrap().is_ok());
+            }
+            if overflow {
+                assert_eq!(compound.next(), Some(Err(PacketError::TooManyItems)));
+            }
+            assert_eq!(compound.next(), None);
         }
-        let mut compound = RtcpCompound::parse(&many).unwrap();
-        for _ in 0..256 {
-            assert!(compound.next().unwrap().is_ok());
-        }
-        assert_eq!(compound.next(), Some(Err(PacketError::TooManyItems)));
         let padded_first = [
             0xa0, 204, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x80, 204, 0, 1, 0, 0, 0, 0,
         ];

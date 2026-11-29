@@ -19,6 +19,10 @@ fn accepted(parameters: SctpDataV1Parameters) -> TrackBinding {
 }
 
 fn pair(ids: &mut IdGenerator) -> (Channel, Channel) {
+    pair_with_delivery(ids, DataV1Delivery::Unreliable)
+}
+
+fn pair_with_delivery(ids: &mut IdGenerator, delivery: DataV1Delivery) -> (Channel, Channel) {
     let generation = ids.generation();
     let source = NonZeroU64::MIN;
     let stream = NonZeroU16::MIN;
@@ -34,7 +38,13 @@ fn pair(ids: &mut IdGenerator) -> (Channel, Channel) {
         reliability: DataChannelReliability::MaxRetransmits(0),
         association_max_channels: Some(16),
     };
-    let format = Format::negotiate(Some(data_endpoint::DATA_V1), Delivery::Unreliable).unwrap();
+    let parameters = SctpDataV1Parameters {
+        stream_id: Some(u32::from(stream.get())),
+        version: u32::from(data_endpoint::DATA_V1),
+        channel_incarnation: source.get(),
+        delivery: delivery as i32,
+    };
+    let format = parameters.format().unwrap();
     let pub_binding = Binding {
         channel: physical,
         format,
@@ -47,11 +57,10 @@ fn pair(ids: &mut IdGenerator) -> (Channel, Channel) {
         }),
         ..pub_binding
     };
-    let parameters = SctpDataV1Parameters {
-        stream_id: Some(u32::from(stream.get())),
-        version: u32::from(data_endpoint::DATA_V1),
-        channel_incarnation: source.get(),
-        delivery: DataV1Delivery::Unreliable as i32,
+    let different_delivery = if delivery == DataV1Delivery::Latest {
+        DataV1Delivery::Unreliable
+    } else {
+        DataV1Delivery::Latest
     };
     let tx = Channel::from_accepted(ids.channel(), pub_binding, &prepared, &accepted(parameters))
         .unwrap();
@@ -72,7 +81,7 @@ fn pair(ids: &mut IdGenerator) -> (Channel, Channel) {
             ..parameters
         }),
         accepted(SctpDataV1Parameters {
-            delivery: DataV1Delivery::Latest as i32,
+            delivery: different_delivery as i32,
             ..parameters
         }),
     ] {
@@ -94,6 +103,76 @@ fn pair(ids: &mut IdGenerator) -> (Channel, Channel) {
         Err(Error::Binding)
     );
     (tx, rx)
+}
+
+#[test]
+fn latest_only_suppresses_an_older_unit_after_a_newer_delivery() {
+    for mode in [DataV1Delivery::Unreliable, DataV1Delivery::Latest] {
+        let (tx, rx) = pair_with_delivery(&mut IdGenerator::new(), mode);
+        let mut publisher = Publisher::new(tx.binding, None, 10).unwrap();
+        let mut receive = ReceiveChannel::new(rx, None).unwrap();
+        let mut make = |byte| {
+            publisher
+                .admit(tx.binding, vec![byte; 1_025], DataSendOptions::default())
+                .unwrap()
+        };
+        let (oldest, middle, newest) = (make(0x10), make(0x11), make(0x12));
+        let offer = |receive: &mut ReceiveChannel, unit: &OutgoingUnit, index, now| {
+            let mut payload = vec![0; MAX_RECORD_BYTES];
+            let size = unit.write(index, &mut payload).unwrap();
+            payload.truncate(size);
+            receive
+                .handle(
+                    &DataChannelEvent::Message {
+                        generation: rx.binding.channel.association,
+                        channel: rx.id,
+                        binary: true,
+                        payload,
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        let assert_no_control = |receive: &mut ReceiveChannel, now| {
+            assert_eq!(receive.receipt_deadline(), None, "{mode:?}");
+            assert_eq!(receive.repair_deadline(), None, "{mode:?}");
+            assert_eq!(receive.next_receipt_control(now), Ok(None), "{mode:?}");
+            assert_eq!(receive.next_repair_control(now), Ok(None), "{mode:?}");
+        };
+
+        for unit in [&oldest, &middle, &newest] {
+            assert_eq!(offer(&mut receive, unit, 0, Duration::ZERO), None);
+        }
+        assert_eq!(receive.deadline(), Some(LIFETIME));
+        let now = crate::data_v1::CONTROL_RETRY;
+        assert_no_control(&mut receive, now);
+
+        let mut delivered = Vec::new();
+        for unit in [&middle, &newest, &oldest] {
+            if let Some(assembled) = offer(&mut receive, unit, 1, now) {
+                delivered.push(assembled);
+            }
+            assert_no_control(&mut receive, now);
+        }
+        let mut expected = vec![(11, 0x11), (12, 0x12)];
+        if mode == DataV1Delivery::Unreliable {
+            expected.push((10, 0x10));
+        }
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(unit_seq, byte)| AssembledUnit {
+                unit_seq,
+                captured_at: None,
+                bytes: vec![byte; 1_025],
+                fragment_descriptors: vec![],
+            })
+            .collect();
+        assert_eq!(delivered, expected, "{mode:?}");
+        // The assembly wake can remain armed until serviced, even with no partials left.
+        receive.expire(LIFETIME);
+        assert_eq!(receive.deadline(), None, "{mode:?}");
+        assert_no_control(&mut receive, LIFETIME);
+    }
 }
 
 #[test]
@@ -462,6 +541,112 @@ fn reliable_sender_retries_original_bytes_until_exact_publisher_control_ack() {
         sender.next_effect(ids.operation(), LIFETIME.saturating_mul(2)),
         Ok(None)
     );
+}
+
+#[test]
+fn reliable_sender_backpressure_ack_and_host_cancel_do_not_extend_retention() {
+    use pulsebeam_proto::{
+        data_control::{
+            self, OriginalDemand, PublisherObservation, SourceUnit, publisher_observation,
+        },
+        state::{NativeDataControl, OwnedDataControl, native_data_control::Endpoint as Role},
+    };
+
+    let mut ids = IdGenerator::new();
+    let (tx, _) = pair_with_delivery(&mut ids, DataV1Delivery::Reliable);
+    let Endpoint::Publisher(endpoint) = tx.binding.endpoint else {
+        panic!("publisher")
+    };
+    let generation = tx.binding.channel.association;
+    let signaling = ids.channel();
+    let mut sender = SendChannel::new_reliable(tx, None, 8, NonZeroU64::MIN, signaling).unwrap();
+    let now = Duration::ZERO;
+    let before_expiry = LIFETIME.saturating_sub(Duration::from_millis(1));
+    assert_eq!(
+        sender.admit(vec![1; 1_025], DataSendOptions::default(), now),
+        Ok(8)
+    );
+    let operation = ids.operation();
+    assert!(sender.next_effect(operation, now).unwrap().is_some());
+    assert_eq!(sender.next_effect(ids.operation(), before_expiry), Ok(None));
+    assert_eq!(
+        sender.admit(vec![], DataSendOptions::default(), before_expiry),
+        Err(Error::Capacity)
+    );
+    assert_eq!(sender.deadline(), Some(LIFETIME));
+
+    let unit = SourceUnit {
+        source_incarnation: endpoint.source.get(),
+        unit_seq: Some(8),
+    };
+    let frame = |endpoint, record| NativeDataControl {
+        endpoint: Some(Role::Publisher(OwnedDataControl {
+            owned: 1,
+            record: data_control::encode(
+                endpoint,
+                &PublisherObservation {
+                    record: Some(record),
+                },
+            )
+            .unwrap(),
+        })),
+    };
+    let ack = frame(endpoint, publisher_observation::Record::Admission(unit));
+    let stale_source = PublisherBinding {
+        source: NonZeroU64::MAX,
+    };
+    let stale_ack = frame(
+        stale_source,
+        publisher_observation::Record::Admission(SourceUnit {
+            source_incarnation: stale_source.source.get(),
+            ..unit
+        }),
+    );
+    assert_eq!(
+        sender.handle_publisher_control(ids.generation(), signaling, ack.clone(), before_expiry),
+        Err(Error::Binding)
+    );
+    assert_eq!(
+        sender.handle_publisher_control(generation, signaling, stale_ack, before_expiry),
+        Err(Error::Control(data_control::Error::Binding))
+    );
+    assert_eq!(
+        sender.handle_publisher_control(generation, signaling, ack, before_expiry),
+        Ok(PublisherControl::Admitted { unit_seq: 8 })
+    );
+    assert_eq!(sender.deadline(), Some(LIFETIME));
+
+    // Queue an original behind the host's unsettled send, then cancel that send.
+    let request = frame(
+        endpoint,
+        publisher_observation::Record::RequestOriginal(OriginalDemand {
+            unit: Some(unit),
+            fragment_index: Some(1),
+            request_id: 1,
+        }),
+    );
+    assert_eq!(
+        sender.handle_publisher_control(generation, signaling, request.clone(), before_expiry),
+        Ok(PublisherControl::Ignored)
+    );
+    assert_eq!(
+        sender.handle(
+            &DataChannelEvent::SendFailed {
+                operation,
+                generation,
+                channel: tx.id,
+                message: "host canceled send".into(),
+            },
+            before_expiry,
+        ),
+        Progress::Rejected
+    );
+    assert_eq!(sender.deadline(), Some(LIFETIME));
+    assert_eq!(sender.next_effect(ids.operation(), LIFETIME), Ok(None));
+    assert!(matches!(
+        sender.handle_publisher_control(generation, signaling, request, LIFETIME),
+        Ok(PublisherControl::Reply(_))
+    ));
 }
 
 #[test]

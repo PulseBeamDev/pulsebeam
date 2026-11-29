@@ -5,15 +5,19 @@ use pulsebeam_runtime::time::sleep;
 
 use crate::{
     clock::reference::{ClockService, Source},
-    cluster::{REGIONAL_FRAME_BYTES, admission::fixture},
+    cluster::{REGIONAL_FRAME_BYTES, admission::fixture, boot_announcement::VALID_FOR_MS},
+    id::ShardId,
+    shard::recorder::ShardRecorder,
 };
 
 use super::{super::Border, *};
 
 const EPOCH: [u8; 16] = [11; 16];
+const UNIX_NS: i64 = 1_700_000_000_000_000_000;
 
 struct Node {
     discovery: Discovery,
+    clocks: pulsebeam_queue::Sender<Snapshot>,
     journal: fixture::Journal,
     tree: RegionTree,
     borders: BTreeMap<Member, Border>,
@@ -30,7 +34,7 @@ impl Node {
         direct: &[NodeId],
         clock: Snapshot,
     ) -> anyhow::Result<Self> {
-        let (_, clocks) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let (clock_updates, clocks) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
         let mut tree = tree.clone();
         tree.begin_boot_admission(local)?;
         Ok(Self {
@@ -46,6 +50,7 @@ impl Node {
                 clocks,
                 port,
             ),
+            clocks: clock_updates,
             journal,
             tree,
             borders: BTreeMap::new(),
@@ -93,6 +98,67 @@ impl Node {
         }
         self.journal.drive()
     }
+
+    fn check_report(&mut self, qualified: bool, routed: bool) -> anyhow::Result<()> {
+        let recorder = ShardRecorder::new();
+        metrics::with_local_recorder(&recorder, || self.drive())?;
+        let report = recorder.snapshot(ShardId::new(0));
+        let schema = report
+            .schema
+            .ok_or_else(|| anyhow::anyhow!("missing discovery metric schema"))?;
+        let gauge = |name, labels: &[(&str, &str)]| {
+            schema
+                .gauges
+                .iter()
+                .zip(&report.gauges)
+                .find_map(|(series, value)| {
+                    (series.name == name
+                        && series
+                            .labels
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .eq(labels.iter().copied()))
+                    .then_some(*value)
+                })
+        };
+        assert_eq!(
+            gauge("regional_boot_discovery_clock_qualified", &[]),
+            Some(f64::from(u8::from(qualified)))
+        );
+        for (kind, available) in [("direct", true), ("routed", routed)] {
+            for (state, expect) in [("available", available), ("unavailable", !available)] {
+                let labels = [("kind", kind), ("state", state)];
+                assert_eq!(
+                    gauge("regional_control_boot_slots", &labels),
+                    Some(f64::from(u8::from(expect))),
+                    "{labels:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn snapshot<const UNIX_NANOS: i64>() -> anyhow::Result<Snapshot> {
+    Ok(ClockService::start(Source::Virtual {
+        unix_nanos: || UNIX_NANOS,
+    })
+    .await?
+    .snapshot())
+}
+
+async fn send_announcements(lane: &mut StreamControl, frames: &[[u8; FRAME_BYTES]]) {
+    let mut batch = TAG.to_vec();
+    for frame in frames {
+        batch.extend_from_slice(frame);
+    }
+    assert!(
+        lane.directions()
+            .1
+            .send(batch.into_boxed_slice())
+            .await
+            .is_ok()
+    );
 }
 
 async fn cross(from: &mut StreamControl, to: &mut StreamControl) {
@@ -120,11 +186,7 @@ async fn step(
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> anyhow::Result<()> {
-    let clock = ClockService::start(Source::Virtual {
-        unix_nanos: || 1_700_000_000_000_000_000,
-    })
-    .await
-    .unwrap();
+    let clock = snapshot::<UNIX_NS>().await?;
     let states = [
         fixture::State::new()?,
         fixture::State::new()?,
@@ -159,7 +221,7 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
             member(local),
             keys[index].clone(),
             direct,
-            clock.snapshot(),
+            clock.clone(),
         )
     };
     let mut a = build(0, west, &[hub], &[east])?;
@@ -185,6 +247,7 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
         1,
         "discovery never installs a WAN association"
     );
+    let delayed = c.discovery.records[&east].frame;
     // Reconnect the same physical slot with a higher, independently signed boot.
     let reboot = Member {
         generation: NonZeroU64::new(2).unwrap(),
@@ -198,7 +261,7 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
         reboot,
         keys[2].clone(),
         &[hub],
-        clock.snapshot(),
+        clock.clone(),
     )?;
     bc = (b.replace_lane(reboot), c.replace_lane(member(hub)));
     for _ in 0..10 {
@@ -208,11 +271,79 @@ async fn learns_a_non_neighbor_through_borders_and_fences_its_prior_boot() -> an
     assert_eq!(a.tree.region(member(east)), None);
     assert_eq!(a.tree.region(member(hub)), Some("hub"));
 
-    // Discovery fails closed without an attested clock, independent of WAN pins.
+    let newer = a.discovery.current[&east];
+    // Snapshot freshness, not the signed announcement lifetime, runs out first.
     sleep(Duration::from_secs(4)).await;
-    a.drive()?;
+    let now = Instant::now();
+    assert!(now < newer.deadline);
+    assert!(
+        clock
+            .at(now)
+            .is_none_or(|estimate| estimate.uncertainty_ns.is_none())
+    );
+    a.check_report(false, false)?;
     assert_eq!(a.tree.catalog_members().count(), 0);
     assert_eq!(a.tree.catalog_coverage_members().count(), 1);
+    assert_eq!(a.tree.region(member(hub)), Some("hub"));
+
+    // A fresh clock alone does not reinstate a withdrawn observation.
+    sleep(REPORT).await;
+    let recovered = snapshot::<{ UNIX_NS + 6_000_000_000 }>().await?;
+    assert!(a.clocks.try_send(recovered).is_ok());
+    a.check_report(true, false)?;
+    assert_eq!(a.tree.current_member(east), None);
+    let wall = a.discovery.time_floor_ms;
+    assert!(wall < newer.expires_ms);
+    let scope = a.discovery.scope;
+    let previous = Announcement::decode(&delayed)
+        .unwrap()
+        .verify(scope, keys[2].public_key(), wall)
+        .expect("the delayed lower generation is still correctly signed and fresh");
+    let wrong_epoch = Announcement::encode(
+        Scope {
+            epoch: [12; 16],
+            ..scope
+        },
+        reboot,
+        wall,
+        &keys[2],
+    );
+    let wrong_roster = Announcement::encode(
+        Scope {
+            roster: [0; 32],
+            ..scope
+        },
+        reboot,
+        wall,
+        &keys[2],
+    );
+    let direct = Announcement::encode(scope, member(hub), wall, &keys[1]);
+    send_announcements(&mut ab.0, &[delayed, wrong_epoch, wrong_roster, direct]).await;
+    a.drive()?;
+    a.drive()?;
+    assert_eq!(a.tree.current_member(east), None);
+    assert!(!a.discovery.current.contains_key(&hub));
+    assert_eq!(a.discovery.records[&east].expires_ms, newer.expires_ms);
+
+    // Independently exercise the same journal's floor without the volatile
+    // stamp filter. A clock outage must not reset the durable generation.
+    assert!(a.discovery.port.candidates.try_send(previous).is_ok());
+    a.journal.drive()?;
+    assert!(a.discovery.port.admitted.try_recv().is_err());
+
+    let fresh = Announcement::encode(scope, reboot, wall, &keys[2]);
+    send_announcements(&mut ab.0, &[fresh]).await;
+    a.drive()?;
+    sleep(REPORT).await;
+    a.check_report(true, true)?;
+    assert_eq!(a.tree.catalog_members().collect::<Vec<_>>(), [reboot]);
+
+    // A newer qualified snapshot does not extend the signed lifetime either.
+    sleep(Duration::from_millis(VALID_FOR_MS)).await;
+    let expired = snapshot::<{ UNIX_NS + 19_000_000_000 }>().await?;
+    assert!(a.clocks.try_send(expired).is_ok());
+    a.check_report(true, false)?;
+    assert_eq!(a.tree.current_member(east), None);
     assert_eq!(a.tree.region(member(hub)), Some("hub"));
     Ok(())
 }

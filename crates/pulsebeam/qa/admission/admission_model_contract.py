@@ -32,7 +32,7 @@ SUCCESS, STATS = 2193, 2199
 TEMPORAL_START, TEMPORAL_END = 2192, 2267
 INVARIANT_VIOLATED, TRACE_HEADER = 2110, 2121
 TEMPORAL_VIOLATED, COUNTER_EXAMPLE = 2116, 2264
-TRACE_STATE, TRACE_STUTTER = 2217, 2218
+TRACE_STATE, TRACE_STUTTER, TRACE_BACK_EDGE = 2217, 2218, 2122
 START = re.compile(r"@!@!@STARTMSG (\d+):(\d+) @!@!@")
 END = re.compile(r"@!@!@ENDMSG (\d+) @!@!@")
 QUEUE = re.compile(r"([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue\.")
@@ -112,6 +112,25 @@ def parse(log):
     return events, outside
 
 
+def recurring_states(trace):
+    states, terminal = trace[:-1], trace[-1:]  # TLC prints the closing step separately.
+    require(states and all(event.code == TRACE_STATE and event.payload.startswith(f"{index}: ")
+                           for index, event in enumerate(states, 1)),
+            "temporal counterexample did not list consecutive states")
+    end, = terminal
+    closing = end.payload.rstrip("\n")
+    if end.code == TRACE_STUTTER:
+        require(closing == f"{len(states) + 1}: Stuttering", "malformed TLC stuttering step")
+        start = len(states)
+    elif end.code == TRACE_BACK_EDGE:
+        back_edge = re.fullmatch(r"(\d+): Back to state: <[^\n]+>", closing)
+        require(back_edge and 1 <= int(back_edge[1]) <= len(states), "invalid TLC back edge")
+        start = int(back_edge[1])
+    else:
+        raise Rejected("temporal counterexample did not close its cycle")
+    return [state.payload for state in states[start - 1:]]
+
+
 def accept(run, check, model_sha256, dependencies=()):
     require(run.source.name == f"{check.module}.tla" and run.model_sha256 == model_sha256
             and tuple((path.name, digest) for path, digest in run.dependencies) == dependencies,
@@ -147,9 +166,7 @@ def accept(run, check, model_sha256, dependencies=()):
                 == [(TEMPORAL_VIOLATED, "Temporal properties were violated.")],
                 "TLC did not refute the configured temporal property")
         trace = [event for event in events if event.severity == 4]
-        require(len(trace) >= 2 and trace[-2].code == TRACE_STATE and trace[-1].code == TRACE_STUTTER,
-                "temporal starvation control did not provide a stuttering counterexample")
-        return {"violated_property": check.property, "stuttering_state": trace[-2].payload}
+        return {"violated_property": check.property, "recurring_states": recurring_states(trace)}
 
     require(run.exit_code == 0 and not errors and codes.count(SUCCESS) == codes.count(STATS) == 1
             and initial[0] < codes.index(SUCCESS) < codes.index(STATS), "TLC did not complete successfully")
@@ -306,9 +323,9 @@ def progress_contract(tlc, model, output, imports):
         fair, name="starved-commit", property="EligibleCommits", temporal_violation=True,
         constants=constants.replace("DropCommitFairness = FALSE", "DropCommitFairness = TRUE"),
     ), imports)
-    state = control["stuttering_state"]
-    require(all(part in state for part in ("attempt = 1", "current = incumbent", "retired |-> TRUE",
-                                           "reserved = <<candidateA, 1>>", "proofCurrent = TRUE")),
+    require(all(all(part in state for part in ("attempt = 1", "current = incumbent", "retired |-> TRUE",
+                                               "reserved = <<candidateA, 1>>", "proofCurrent = TRUE"))
+                for state in control["recurring_states"]),
             "starvation control did not reach an eligible retired predecessor awaiting commit")
     publish(output, "admission_progress", fair, result, assumptions=(
         "eventual stable matching proof, placement, credit, and responses for a named pending attempt",

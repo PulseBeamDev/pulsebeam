@@ -2,7 +2,7 @@
 
 load("@rules_python//python:defs.bzl", "py_test")
 
-def verus_proof_test(name, main, source, stable_erasure = None):
+def verus_proof_test(name, main, source, stable_erasure = None, fragments = []):
     inputs = [
         ("driver", "@verus_linux//:rust_verify"),
         ("version", "@verus_linux//:version.json"),
@@ -14,6 +14,7 @@ def verus_proof_test(name, main, source, stable_erasure = None):
     ]
     if stable_erasure:
         inputs.append(("erased", stable_erasure))
+    inputs.extend([("fragment", label) for label in fragments])
     py_test(
         name = name,
         srcs = [main],

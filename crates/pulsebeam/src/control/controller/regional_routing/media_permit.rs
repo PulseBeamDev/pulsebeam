@@ -23,6 +23,8 @@ use crate::{
     entity::{EndpointKey, ParticipantId, ProjectId, ProjectRoomKey, RoomId, TrackId, TrackKind},
 };
 
+pub(super) mod permit_check;
+
 const DOMAIN: &[u8] = b"pulsebeam/regional-media-source/v1\0";
 const SIGNATURE_BYTES: usize = 64;
 const MAX_BYTES: usize = 4096;
@@ -45,6 +47,7 @@ pub(super) struct VerifiedSource {
     pub(super) source: WanSourceWindow,
     pub(super) issued_ms: u64,
     pub(super) expires_ms: u64,
+    pub(super) lifetime: permit_check::LiveInterval,
 }
 
 pub(super) fn unix_millis(now: SystemTime) -> Option<u64> {
@@ -228,11 +231,13 @@ pub(super) fn verify(
     let (signed, signature) =
         permit.split_at_checked(permit.len().checked_sub(SIGNATURE_BYTES)?)?;
     let claim: Statement = serde_json::from_slice(signed.strip_prefix(DOMAIN)?).ok()?;
-    let now = unix_millis(now)?;
-    if claim.issued_ms > now
-        || claim.expires_ms <= now
-        || claim.expires_ms.checked_sub(claim.issued_ms)? > MAX_LEASE_MS
-        || &claim.tree != tree.fingerprint()
+    let lifetime = permit_check::live_interval(
+        claim.issued_ms,
+        claim.expires_ms,
+        unix_millis(now)?,
+        MAX_LEASE_MS,
+    )?;
+    if &claim.tree != tree.fingerprint()
         || claim.participant != expected.participant
         || claim.track != track
         || claim.descriptor != descriptor_hash(descriptor)
@@ -253,6 +258,7 @@ pub(super) fn verify(
         source,
         issued_ms: claim.issued_ms,
         expires_ms: claim.expires_ms,
+        lifetime,
     })
 }
 

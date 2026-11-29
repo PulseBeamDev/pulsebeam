@@ -1,0 +1,203 @@
+mod ack;
+
+use super::{
+    API_COMMAND_BUDGET, ControllerActor, NativeDeletionCompletion, PENDING_NATIVE_DELETE_BYTES,
+    ownership::{Authority, Incarnation, Ticket},
+};
+use crate::{
+    id::ShardId,
+    log,
+    shard_update::{ShardUpdate, ShardUpdateWriter},
+};
+use ack::AckSlot;
+use pulsebeam_runtime::{sync::oneshot, time::Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp {
+    // A Ticket includes the scoped endpoint (PrincipalKey) and the proof/sequence attempt.
+    ticket: Ticket,
+    incarnation: Incarnation,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "one immutable batch stamp is shared by bounded controller-side receipts and the Send completion task"
+)]
+struct BatchStamp(std::sync::Arc<Stamp>);
+
+impl BatchStamp {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "share one immutable allocation per retirement batch, never per packet"
+    )]
+    fn new(stamp: Stamp) -> Self {
+        Self(std::sync::Arc::new(stamp))
+    }
+}
+
+impl std::ops::Deref for BatchStamp {
+    type Target = Stamp;
+
+    fn deref(&self) -> &Stamp {
+        &self.0
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShardCutoffKey {
+    stamp: BatchStamp,
+    shard: ShardId,
+}
+
+struct AppliedReceipt {
+    key: ShardCutoffKey,
+    applied: oneshot::Receiver<()>,
+}
+
+impl AppliedReceipt {
+    fn stage(key: ShardCutoffKey, writer: &mut ShardUpdateWriter) -> Self {
+        let applied = writer.stage_cutoff(key.stamp.generation);
+        Self { key, applied }
+    }
+
+    async fn receive(self) -> (ShardCutoffKey, bool) {
+        (self.key, self.applied.await.is_ok())
+    }
+}
+
+struct IssuedCutoff {
+    outstanding: AckSlot<ShardCutoffKey>,
+    receipt: AppliedReceipt,
+}
+
+async fn finish_batch(stamp: BatchStamp, mut issued: Vec<IssuedCutoff>) -> Completion {
+    let mut success = true;
+    while let Some(IssuedCutoff {
+        mut outstanding,
+        receipt,
+    }) = issued.pop()
+    {
+        let (key, applied) = receipt.receive().await;
+        let Some(accepted) = outstanding.observe(&key, applied) else {
+            pulsebeam_runtime::fatal!("shard cutoff receipt did not match its outstanding request");
+        };
+        tracing::trace!(target: log::ADMISSION_REFINEMENT,
+            event = "cutoff_observed", predecessor = %key.stamp.incarnation.connection,
+            shard = key.shard.index(), generation = key.stamp.generation, accepted);
+        success &= accepted;
+    }
+    Completion { stamp, success }
+}
+
+#[derive(Debug)]
+pub(super) struct Completion {
+    stamp: BatchStamp,
+    success: bool,
+}
+
+impl Completion {
+    pub(super) fn finish(self, authority: &mut Authority, now: Instant) -> Option<Incarnation> {
+        // Retirement stays in flight until this sole completion consumes the batch.
+        let stamp = &self.stamp;
+        authority
+            .finish_retirement(&stamp.ticket, stamp.incarnation, self.success, now)
+            .then_some(stamp.incarnation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(ticket: Ticket, incarnation: Incarnation, success: bool) -> Self {
+        Self {
+            stamp: BatchStamp::new(Stamp {
+                ticket,
+                incarnation,
+                generation: 1,
+            }),
+            success,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn binding(&self) -> (&Ticket, Incarnation, u64) {
+        (
+            &self.stamp.ticket,
+            self.stamp.incarnation,
+            self.stamp.generation,
+        )
+    }
+}
+
+impl ControllerActor {
+    pub(super) fn advance_incarnation_cutoffs(&mut self) {
+        for _ in 0..API_COMMAND_BUDGET {
+            let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
+                break;
+            };
+            let bytes = self
+                .updates
+                .len()
+                .saturating_mul(
+                    std::mem::size_of::<ShardUpdate>()
+                        .saturating_add(std::mem::size_of::<IssuedCutoff>()),
+                )
+                .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
+                .saturating_add(
+                    std::mem::size_of::<Stamp>().saturating_sub(std::mem::size_of::<Ticket>()),
+                )
+                .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
+                .saturating_add(ticket.retained_bytes());
+            let mut issued = Vec::new();
+            if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
+                || self
+                    .updates
+                    .get(incarnation.transport.shard().index())
+                    .is_none()
+                || self.updates.iter().any(ShardUpdateWriter::is_closed)
+                || issued.try_reserve_exact(self.updates.len()).is_err()
+            {
+                break;
+            }
+            self.ownership.start_retirement(&ticket);
+            self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
+            self.publish_staged();
+            let generation = self.lifecycle.next_generation();
+            let stamp = BatchStamp::new(Stamp {
+                ticket,
+                incarnation,
+                generation,
+            });
+            for (index, writer) in self.updates.iter_mut().enumerate() {
+                // The controller's writer table is indexed by the destination shard.
+                let key = ShardCutoffKey {
+                    stamp: stamp.clone(),
+                    shard: ShardId::new(index),
+                };
+                let outstanding = AckSlot::issue(key.clone());
+                issued.push(IssuedCutoff {
+                    outstanding,
+                    receipt: AppliedReceipt::stage(key, writer),
+                });
+                tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                    event = "cutoff_requested", predecessor = %incarnation.connection,
+                    shard = index, generation);
+                let Some(touched) = self.update_touched.get_mut(index) else {
+                    pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
+                };
+                *touched = true;
+            }
+            self.publish_staged();
+            let completed = self.deletion_tx.clone();
+            pulsebeam_runtime::task::spawn(async move {
+                let completion = finish_batch(stamp, issued).await;
+                let _ = completed
+                    .send(NativeDeletionCompletion {
+                        bytes,
+                        publication: None,
+                        ownership: Some(completion),
+                    })
+                    .await;
+            });
+        }
+    }
+}

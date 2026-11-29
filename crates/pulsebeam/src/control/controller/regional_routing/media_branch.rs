@@ -30,7 +30,7 @@ use super::{
     Member, RegionTree,
     forwarding::Link,
     frames::{HOPS, Request},
-    media_permit,
+    media_permit::{self, permit_check},
     media_read::Row,
 };
 
@@ -121,12 +121,13 @@ impl Lease {
             visited,
             protection,
         } = serde_json::from_slice(request.payload).ok()?;
-        if visited.last().copied() != Some(downstream.link.member)
-            || visited.len().checked_add(request.budget.into())? != usize::from(HOPS) + 1
-            || !valid_path(tree, local, request.target, &visited)
-        {
-            return None;
-        }
+        let path = permit_check::path_header(
+            visited.len(),
+            request.budget,
+            HOPS,
+            visited.last().copied() == Some(downstream.link.member),
+        )?
+        .check(valid_path(tree, local, request.target, &visited))?;
         let ack = ack.decode()?;
         if protection.as_ref().is_some_and(|path| {
             request.border.is_some() || !path.matches_hop(tree, local, request.target, &visited)
@@ -143,18 +144,13 @@ impl Lease {
             &descriptor,
             &row.permit,
             wall,
-        )?;
-        if !permit.source.matches_ack(ack)
-            || (protection.is_some() && !supports_protection(permit.source, &descriptor))
-        {
+        )
+        .map(|permit| (permit, permit.lifetime, permit.source.matches_ack(ack)));
+        let (permit, ttl_ms) = permit_check::permit_check(path, permit)?;
+        if protection.is_some() && !supports_protection(permit.source, &descriptor) {
             return None;
         }
-        let ttl = Duration::from_millis(
-            permit
-                .expires_ms
-                .checked_sub(media_permit::unix_millis(wall)?)?,
-        );
-        let permit_deadline = now.checked_add(ttl)?;
+        let permit_deadline = now.checked_add(Duration::from_millis(ttl_ms))?;
         Some(Self {
             source: permit.source,
             descriptor,

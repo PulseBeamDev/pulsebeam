@@ -20,6 +20,8 @@ if __name__ == "__main__":
         trust=("Tokio owned permits acquire the requested count, split exactly and return their count on drop",
                "boxing the Vec preserves payload length; Arc drops the single credited allocation after the last owner",
                "bytes::Bytes::from_owner retains its owner through the last delivered reference",
-               "logical byte counts only; not allocator capacity, RSS or OS memory guarantees"),
-        exec_checks=("split_credit",),
+               "logical byte counts only; not allocator capacity, RSS or OS memory guarantees",
+               "ticket ledger supplies before/after pending counts; authority supplies the lengths of the actual inserted or removed cache objects"),
+        exec_checks=("split_credit", "reconcile"),
+        proof_checks=("one_pending",),
     ))

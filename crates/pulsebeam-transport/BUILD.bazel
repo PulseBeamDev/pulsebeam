@@ -257,6 +257,48 @@ standalone_kani_test(
     deps = ["//tools:kani_runner"],
 )
 
+RTP_BOUND_CASES = [
+    "short_datagrams",
+    "csrc_and_padding",
+    "extension_one_byte",
+    "extension_two_byte",
+]
+
+[
+    standalone_kani_test(
+        name = "rtp_%s_proof" % case,
+        main = "tests/fuzz/packet_bounds_contract.py",
+        sources = {
+            "harness": "tests/fuzz/rtp_bounds_proof.rs",
+            "leaf": ":packet_source",
+        },
+        args = ["--case", case],
+        deps = ["//tools:kani_runner"],
+    )
+    for case in RTP_BOUND_CASES
+]
+
+test_suite(
+    name = "rtp_packet_proofs",
+    tests = [":rtp_%s_proof" % case for case in RTP_BOUND_CASES],
+)
+
+standalone_kani_test(
+    name = "rtcp_compound_iteration_proof",
+    main = "tests/fuzz/packet_bounds_contract.py",
+    sources = {
+        "harness": "tests/fuzz/rtcp_compound_proof.rs",
+        "leaf": ":packet_source",
+    },
+    args = ["--case", "compound_iteration"],
+    deps = ["//tools:kani_runner"],
+)
+
+test_suite(
+    name = "rtcp_compound_proofs",
+    tests = [":rtcp_compound_iteration_proof"],
+)
+
 test_suite(
     name = "packet_engine_contract",
     tests = [":fuzz_driver_contract", ":packet_sequence_proof"],

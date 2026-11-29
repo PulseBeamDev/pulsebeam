@@ -15,6 +15,8 @@ const REPORTS_PER_FRAME: usize = 16;
 const MAX_FRAME: usize = 32 * 1024;
 
 #[cfg(test)]
+mod refinement;
+#[cfg(test)]
 mod tests;
 
 #[derive(Deserialize, Serialize)]
@@ -140,12 +142,7 @@ impl Exchange {
             );
         }
         if changed || now >= self.check_at {
-            let live = self
-                .records
-                .values()
-                .filter(|rec| now < rec.fresh_until)
-                .map(|rec| &rec.advertisement);
-            if let Some(graph) = Graph::from_reports(live) {
+            if let Some(graph) = Self::live_graph(&self.records, now) {
                 self.routes.reconcile(self.local, &graph, now);
             }
             self.check_at = now.checked_add(RECHECK).unwrap_or(now);
@@ -164,13 +161,17 @@ impl Exchange {
         now: Instant,
     ) -> Option<(&[Member], Vec<Member>)> {
         let active = self.path(destination)?;
-        let live = self
-            .records
-            .values()
-            .filter(|rec| now < rec.fresh_until)
-            .map(|rec| &rec.advertisement);
-        let standby = Graph::from_reports(live)?.standby_for(self.local, active)?;
+        let standby = Self::live_graph(&self.records, now)?.standby_for(self.local, active)?;
         Some((active, standby))
+    }
+
+    fn live_graph(records: &BTreeMap<NodeId, Record>, now: Instant) -> Option<Graph<'_>> {
+        Graph::from_reports(
+            records
+                .values()
+                .filter(|record| now < record.fresh_until)
+                .map(|record| &record.advertisement),
+        )
     }
 
     pub(crate) fn receive(&mut self, from: &Outbound, frame: &[u8], now: Instant) -> bool {

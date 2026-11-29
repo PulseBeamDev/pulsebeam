@@ -6,6 +6,8 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 use pulsebeam_core::identity::{ProjectId, RoomId};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod cut_tests;
 mod exchange;
 pub(crate) use exchange::{Exchange, Finalized, MAX_INTERESTS};
 

@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 
 from host_contract import (
-    Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    Binding, RUSTC, TRIPLE, add_tool_arguments, allocated_pointer_guard, check_report,
+    named_checks, record, require, run, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
 
@@ -19,15 +19,6 @@ TRUNCATED = "truncated RTP header is rejected"
 COVER = "distinct sequence octets reached"
 DOMAIN = "all 65,536 sequence octet pairs in a fixed RTP v2 header and its 11-byte prefix"
 UNWIND = 4
-
-
-def allocated_pointer_guard(check):
-    # Despite its category, this successful Kani-library assertion proves the
-    # unallocated-memory case cannot occur in the slice operations we exercise.
-    return (check["category"] == "unsupported_construct"
-            and check["function"] == "kani::mem::cbmc::same_allocation"
-            and check["location"]["file"] == "library/kani/src/lib.rs"
-            and check["description"] == "Kani does not support reasoning about pointer to unallocated memory")
 
 
 def check_sequence_report(report, result, binding, *, reversed_order):
@@ -53,9 +44,10 @@ def check_sequence_report(report, result, binding, *, reversed_order):
     def outside_fixed_header(check):
         # Header bit 0x10 is clear, so extension validation is outside this proof.
         return (check["status"] == "Unreachable" and check["category"] == "assertion"
-                and check["function"] == "packet_leaf::validate_extension_elements"
+                and check["function"] == "packet_leaf::ExtensionFormat::step"
                 and check["location"]["file"] == str(binding.leaf)
-                and check["description"] == "attempt to shift right with overflow")
+                and check["description"] in ("attempt to add with overflow",
+                                              "attempt to shift right with overflow"))
 
     require(all(
         (check["status"] == "Satisfied" if check["category"] == "cover" else check["status"] == "Success")

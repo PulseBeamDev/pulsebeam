@@ -1,6 +1,6 @@
 use std::{num::NonZeroU64, time::Duration};
 
-use pulsebeam_core::identity::NodeId;
+use pulsebeam_core::{fabric::wan::WINDOW_SPAN, identity::NodeId};
 use pulsebeam_proto::state::{DataDelivery, DataTrack, track::Kind};
 
 use super::*;
@@ -18,17 +18,30 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         node: NodeId::new(),
         generation: NonZeroU64::MIN,
     };
-    let gateway = Member {
-        node: NodeId::new(),
-        generation: NonZeroU64::MIN,
-    };
+    let [gateway, other_gateway, child_in, child_router, child_out] =
+        std::array::from_fn(|_| Member {
+            node: NodeId::new(),
+            generation: NonZeroU64::MIN,
+        });
+    let alternate_path = [other_gateway, child_in, child_router, child_out];
     let tree_for = |generation, key| {
         serde_json::from_value(serde_json::json!({
-            "regions": [{"name":"region", "members":[
-                {"node":origin.node, "generation":generation, "role":"router", "media_key":key},
-                {"node":gateway.node, "generation":1, "role":"gateway"}
-            ]}],
-            "borders":[]
+            "regions": [
+                {"name":"region", "members":[
+                    {"node":origin.node, "generation":generation, "role":"router", "media_key":key},
+                    {"node":gateway.node, "generation":1, "role":"gateway"},
+                    {"node":other_gateway.node, "generation":1, "role":"gateway"}
+                ]},
+                {"name":"child", "parent":"region", "members":[
+                    {"node":child_in.node, "generation":1, "role":"gateway"},
+                    {"node":child_router.node, "generation":1, "role":"router"},
+                    {"node":child_out.node, "generation":1, "role":"gateway"}
+                ]}
+            ],
+            "borders":[
+                {"child":child_in.node, "parent":other_gateway.node},
+                {"child":child_out.node, "parent":gateway.node}
+            ]
         }))
         .unwrap()
     };
@@ -50,7 +63,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     };
     let source = WanSourceWindow {
         origin: Some(origin),
-        ..WanSourceWindow::from_sample(endpoint.room, publisher, 42)
+        ..WanSourceWindow::from_sample(endpoint.room, publisher, WINDOW_SPAN + 42)
     };
     let descriptor = Track {
         publication_id: publisher.publication.as_str(),
@@ -133,7 +146,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     assert!(demand(&[interest(endpoint.room.project, "bob")]).is_none());
     assert!(demand(&[interest(ProjectId::new(), "alice")]).is_none());
     assert!(demand(&[]).is_none());
-    check_branch(&tree, gateway, assertion, &permit, now);
+    check_branch(&tree, gateway, alternate_path, assertion, &permit, now);
 
     let video_source = WanSourceWindow {
         publisher: PublisherAnchor {
@@ -161,7 +174,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
         ..assertion
     };
     let video_permit = sign(&tree, &origin_key, video, now, until).unwrap();
-    check_branch(&tree, gateway, video, &video_permit, now);
+    check_branch(&tree, gateway, alternate_path, video, &video_permit, now);
 
     assert!(
         check(
@@ -246,7 +259,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
     let mut altered = DOMAIN.to_vec();
     let mut body: Statement = serde_json::from_slice(&signed[DOMAIN.len()..]).unwrap();
     body.source = WanSourceWindow {
-        sequence_anchor: 43,
+        sequence_anchor: source.sequence_anchor + 1,
         ..source
     }
     .into();
@@ -258,6 +271,7 @@ fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
 fn check_branch(
     tree: &RegionTree,
     downstream: Member,
+    [other_gateway, child_in, child_router, child_out]: [Member; 4],
     assertion: SourceAssertion<'_>,
     permit: &[u8],
     wall: SystemTime,
@@ -324,7 +338,7 @@ fn check_branch(
     let now = Instant::now();
     let mut fwd = Forwarding::default();
     let mut leases = Leases::default();
-    let mut deliver = |from, ack, visited, protection| {
+    let mut deliver = |from, ack, visited, protection, budget, permit: &[u8], wall| {
         let body = media_branch::encode(
             Row::new(assertion.descriptor, permit.into()),
             ack,
@@ -335,7 +349,7 @@ fn check_branch(
         let frame = Frame::Branch(Request {
             target,
             border: None,
-            budget: HOPS,
+            budget,
             attempt: 0,
             payload: &body,
         })
@@ -355,28 +369,100 @@ fn check_branch(
             ack,
             vec![downstream],
             None,
+            HOPS,
+            permit,
+            wall,
         ),
-        (0, 0)
+        (0, 0),
+        "wrong stream"
     );
-    assert_eq!(deliver(link, ack, vec![local, downstream], None), (0, 0));
+    assert_eq!(
+        deliver(link, ack, vec![downstream], None, HOPS - 1, permit, wall),
+        (0, 0),
+        "wrong budget"
+    );
+    assert_eq!(
+        deliver(link, ack, vec![downstream], None, HOPS, &[], wall),
+        (0, 0),
+        "missing signed source"
+    );
     assert_eq!(
         deliver(
             link,
-            WanLiveRouteAck {
-                sequence_anchor: ack.sequence_anchor + 1,
-                ..ack
-            },
+            ack,
             vec![downstream],
             None,
+            HOPS,
+            permit,
+            wall + Duration::from_secs(1)
         ),
-        (0, 0)
+        (0, 0),
+        "permit at expiry"
     );
-    assert_eq!(deliver(link, ack, vec![downstream], None), (1, 0));
-    let protection = ProtectionPath::new(vec![downstream, local], NonZeroU64::MIN);
+    let mut deliver = |ack, visited: Vec<Member>, protection| {
+        let budget = HOPS + 1 - u8::try_from(visited.len()).unwrap();
+        deliver(link, ack, visited, protection, budget, permit, wall)
+    };
     assert_eq!(
-        deliver(link, ack, vec![downstream], protection.clone()),
-        (1, 0)
+        deliver(ack, vec![other_gateway], None),
+        (0, 0),
+        "wrong downstream"
     );
+    assert_eq!(
+        deliver(ack, vec![local, downstream], None),
+        (0, 0),
+        "visited local"
+    );
+    assert_eq!(
+        deliver(ack, vec![child_in, downstream], None),
+        (0, 0),
+        "unpinned border"
+    );
+    assert_eq!(
+        deliver(
+            ack,
+            vec![other_gateway, child_in, child_router, child_out, downstream],
+            None
+        ),
+        (0, 0),
+        "an adjacent and simple path that takes a border away from the origin"
+    );
+    let stale_window = Window::new(
+        ack.window.profile(),
+        source.window_start - WINDOW_SPAN,
+        ack.window.forms(),
+        ack.window.ssrc(),
+        ack.window.emission(),
+    )
+    .unwrap();
+    for stale in [
+        WanLiveRouteAck {
+            sequence_anchor: ack.sequence_anchor - 1,
+            ..ack
+        },
+        WanLiveRouteAck {
+            window: stale_window,
+            ..ack
+        },
+    ] {
+        assert_eq!(
+            deliver(stale, vec![downstream], None),
+            (0, 0),
+            "stale ACK/window"
+        );
+    }
+    assert_eq!(
+        deliver(
+            ack,
+            vec![child_in, child_router, child_out, downstream],
+            None
+        ),
+        (1, 0),
+        "a border taken toward the origin"
+    );
+    assert_eq!(deliver(ack, vec![downstream], None), (1, 0));
+    let protection = ProtectionPath::new(vec![downstream, local], NonZeroU64::MIN);
+    assert_eq!(deliver(ack, vec![downstream], protection.clone()), (1, 0));
     let distinct = WanLiveRouteAck {
         window: Window::new(
             source.publisher.emission.profile(),
@@ -390,16 +476,13 @@ fn check_branch(
     };
     let protected_count = usize::from(ack.window.profile().is_video());
     assert_eq!(
-        deliver(link, distinct, vec![downstream], protection.clone()),
+        deliver(distinct, vec![downstream], protection.clone()),
         (1, protected_count)
     );
     if protected_count == 1 {
         let changed_rate =
             ProtectionPath::new(vec![downstream, local], NonZeroU64::new(2).unwrap());
-        assert_eq!(
-            deliver(link, distinct, vec![downstream], changed_rate),
-            (1, 1)
-        );
+        assert_eq!(deliver(distinct, vec![downstream], changed_rate), (1, 1));
         let protected = leases.protected().next().unwrap();
         assert_eq!(protected.ack, distinct);
         assert_eq!(protected.protection, protection);

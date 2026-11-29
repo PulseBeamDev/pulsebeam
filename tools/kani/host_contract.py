@@ -88,7 +88,7 @@ PROPERTY_COUNTS = {
     "Unsatisfiable": "unsatisfiable", "Covered": "covered", "Uncovered": "uncovered",
 }
 SAFETY_CATEGORIES = {
-    "assertion", "arithmetic_overflow", "pointer_dereference", "unreachable",
+    "assertion", "arithmetic_overflow", "array_bounds", "pointer_dereference", "unreachable",
     "safety_check", "sanity_check", "reachability_check",
 }
 
@@ -98,6 +98,14 @@ def internal_infeasible(check, binding):
     # internal to extend; neither the harness assertion nor its cover is exempt.
     return (check["category"] == "unreachable" and check["description"] == "unreachable code"
             and check["function"] == "rtp_serial::extend" and check["location"]["file"] == str(binding.leaf))
+
+
+def allocated_pointer_guard(check):
+    # This Kani assertion rules out pointers to unallocated memory.
+    return (check["category"] == "unsupported_construct"
+            and check["function"] == "kani::mem::cbmc::same_allocation"
+            and check["location"]["file"] == "library/kani/src/lib.rs"
+            and check["description"] == "Kani does not support reasoning about pointer to unallocated memory")
 
 
 def check_report(report, binding, harness_id, *, failure_type=None, proven_guard=None):

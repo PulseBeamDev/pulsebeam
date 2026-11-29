@@ -1,17 +1,13 @@
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, HashMap},
-    fmt,
-    num::NonZeroU64,
-    time::Duration,
-};
+use std::{cmp::Ordering, collections::BTreeSet, fmt, num::NonZeroU64, time::Duration};
 
 use pulsebeam_core::auth::{VerifiedAuthorization, VerifiedPrincipal};
 use pulsebeam_runtime::{rand::RngCore, time::Instant};
 use sha3::{Digest, Sha3_256};
 
 mod admission_credit;
+mod bookkeeping;
 pub(crate) mod observations;
+mod physical_index;
 pub(super) mod receipt;
 mod result;
 #[cfg(feature = "sim")]
@@ -26,10 +22,11 @@ use crate::{
     route::NodeTransportAddress,
 };
 pub(crate) use admission_credit::MAX_RESULT_BYTES;
+use result::CachedResult;
 pub(crate) use result::ResultBytes;
-use result::{CachedResult, ResultBudget, ResultReservation};
 
-use ticket_ledger::{Change, Outcome};
+use bookkeeping::{Bookkeeping, WorkData};
+use physical_index::{Edit, Phase};
 const FRESH_LIFETIME: Duration = Duration::from_secs(60);
 const RESULT_LIFETIME: Duration = Duration::from_secs(60);
 const IDLE_LIFETIME: Duration = Duration::from_secs(300);
@@ -324,6 +321,12 @@ struct Accepted {
     withdrawn: bool,
 }
 
+impl Accepted {
+    fn matches(&self, ticket: &Ticket) -> bool {
+        self.proof == ticket.proof && self.sequence == ticket.sequence
+    }
+}
+
 #[derive(Default)]
 struct RecordData {
     generation: Option<Proof>,
@@ -339,40 +342,14 @@ pub(crate) struct Incarnation {
     pub transport: NodeTransportAddress,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Retirement {
-    Live,
-    Queued,
-    InFlight,
-    Failed,
-    Applied,
-}
-
-struct Physical {
-    incarnation: Incarnation,
-    submitted: bool,
-    retirement: Retirement,
-    retiring_claim: Option<(EndpointKey, ClaimRank)>,
-}
-
-struct WorkData {
-    physical: Option<Physical>,
-    result_reservation: Option<ResultReservation>,
-}
-
 type AttemptId = (Proof, NonZeroU64);
 type Work = ticket_ledger::Work<WorkData>;
 type Ledger = ticket_ledger::Ledger<PrincipalKey, AttemptId, Fresh, RecordData, WorkData>;
-type LedgerChange = Change<AttemptId, Fresh, RecordData, WorkData>;
 
 pub(crate) struct Authority {
     limits: Limits,
-    ledger: Ledger,
+    book: Bookkeeping,
     deadlines: BTreeSet<(Instant, PrincipalKey)>,
-    incarnations: HashMap<Incarnation, Ticket>,
-    retirements: BTreeSet<Ticket>,
-    result_bytes: usize,
-    result_budget: ResultBudget,
 }
 
 impl Default for Authority {
@@ -383,16 +360,15 @@ impl Default for Authority {
 
 impl Authority {
     fn new(limits: Limits) -> Self {
-        let result_budget = ResultBudget::new(limits.result_bytes);
         Self {
+            book: Bookkeeping::new(limits.result_bytes),
             limits,
-            ledger: Ledger::new(),
             deadlines: BTreeSet::new(),
-            incarnations: HashMap::new(),
-            retirements: BTreeSet::new(),
-            result_bytes: 0,
-            result_budget,
         }
+    }
+
+    fn ledger(&self) -> &Ledger {
+        self.book.ledger()
     }
 
     // The caller supplies runtime OS-seeded entropy, never request-derived randomness.
@@ -413,10 +389,10 @@ impl Authority {
         entropy: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Proof, Error> {
         self.expire_principal(&principal, now);
-        let record = self.ledger.record(&principal);
-        if self.ledger.fresh() >= self.limits.fresh
+        let record = self.ledger().record(&principal);
+        if self.ledger().fresh() >= self.limits.fresh
             || record.is_some_and(|record| record.fresh_slots().iter().all(Option::is_some))
-            || record.is_none() && self.ledger.records().len() >= self.limits.records
+            || record.is_none() && self.ledger().records().len() >= self.limits.records
         {
             return Err(Error::Capacity);
         }
@@ -461,8 +437,8 @@ impl Authority {
         now: Instant,
         entropy: &mut (impl RngCore + rand::CryptoRng),
     ) -> Result<Proof, Error> {
-        if self.ledger.fresh() >= self.limits.fresh
-            || self.ledger.records().len() >= self.limits.records
+        if self.ledger().fresh() >= self.limits.fresh
+            || self.ledger().records().len() >= self.limits.records
         {
             return Err(Error::Capacity);
         }
@@ -472,7 +448,7 @@ impl Authority {
             entropy.fill_bytes(&mut bytes);
             let proof = Proof(bytes);
             let key = principal.clone().roomless(proof);
-            if self.ledger.record(&key).is_some() {
+            if self.ledger().record(&key).is_some() {
                 continue;
             }
             return self.issue_fresh(
@@ -489,13 +465,7 @@ impl Authority {
     }
 
     fn issue_fresh(&mut self, principal: PrincipalKey, fresh: Fresh) -> Result<Proof, Error> {
-        if !matches!(
-            self.ledger.apply(
-                principal.clone(),
-                Change::Issue(fresh, RecordData::default())
-            ),
-            Outcome::Applied
-        ) {
+        if !self.book.issue(principal.clone(), fresh) {
             return Err(Error::Capacity);
         }
         self.reschedule(&principal);
@@ -503,16 +473,7 @@ impl Authority {
     }
 
     fn work(&self, ticket: &Ticket) -> Option<&Work> {
-        self.ledger.record(&ticket.principal)?.work(&ticket.key())
-    }
-
-    fn change_ticket(
-        &mut self,
-        ticket: &Ticket,
-        change: impl FnOnce(AttemptId) -> LedgerChange,
-    ) -> Outcome<WorkData> {
-        self.ledger
-            .apply(ticket.principal.clone(), change(ticket.key()))
+        self.book.work(ticket)
     }
 
     pub(super) fn can_continue(
@@ -523,7 +484,7 @@ impl Authority {
         now: Instant,
     ) -> bool {
         self.expire_principal(principal, now);
-        self.ledger.record(principal).is_some_and(|record| {
+        self.ledger().record(principal).is_some_and(|record| {
             record.data.generation == Some(proof)
                 && record.data.family.as_ref().is_some_and(|family| {
                     family.proof == proof && family.binding.1 == carrier && !family.expired
@@ -540,7 +501,7 @@ impl Authority {
         now: Instant,
     ) -> Result<Admission, Error> {
         self.expire_principal(principal, now);
-        let record = self.ledger.record(principal).ok_or(Error::UnknownProof)?;
+        let record = self.ledger().record(principal).ok_or(Error::UnknownProof)?;
         let ticket = Ticket {
             principal: principal.clone(),
             proof,
@@ -610,28 +571,12 @@ impl Authority {
         if self.work(&ticket).is_some() {
             return Err(Error::QuiescencePending);
         }
-        self.admission_bytes()?;
+        self.book.admission_bytes(&self.limits)?;
         Ok(Admission::Start(ticket))
     }
 
-    fn admission_bytes(&self) -> Result<usize, Error> {
-        admission_credit::admission_credit(
-            self.result_bytes,
-            self.limits.result_bytes,
-            self.ledger.in_flight(),
-            self.limits.in_flight,
-            self.result_budget.available_permits(),
-        )
-        .ok_or(Error::Capacity)
-    }
-
     pub(crate) fn reserve_binding(&mut self, principal: &PrincipalKey) -> Result<(), Error> {
-        if !self.ledger.reserve_work(principal) {
-            return Err(Error::Capacity);
-        }
-        self.incarnations
-            .try_reserve(1)
-            .map_err(|_| Error::Capacity)
+        self.book.reserve_binding(principal)
     }
 
     pub(crate) fn begin(
@@ -645,54 +590,31 @@ impl Authority {
         let admission = self.preview(principal, proof, sequence, binding, now)?;
         let Admission::Start(ticket) = admission else {
             if let Admission::Pending(ref ticket) = admission
-                && !matches!(
-                    self.change_ticket(ticket, |key| Change::Attach(key, MAX_WAITERS)),
-                    Outcome::Applied
-                )
+                && !self.book.attach_waiter(ticket, MAX_WAITERS)
             {
                 return Err(Error::Capacity);
             }
             return Ok(admission);
         };
-        let record = self.ledger.record(principal).ok_or(Error::UnknownProof)?;
-        let bytes = self.admission_bytes()?;
+        let record = self.ledger().record(principal).ok_or(Error::UnknownProof)?;
         let continuation = record
             .data
             .family
             .as_ref()
             .is_some_and(|family| family.proof == proof && !family.expired);
-        if !self.ledger.reserve_work(principal) {
-            return Err(Error::Capacity);
-        }
-        let reservation = self.result_budget.reserve()?;
-        if !matches!(
-            self.change_ticket(&ticket, |key| Change::Start {
-                key,
-                data: WorkData {
-                    physical: None,
-                    result_reservation: Some(reservation),
-                },
-                consume_fresh: !continuation,
-            }),
-            Outcome::Applied
-        ) {
-            return Err(Error::Capacity);
-        }
-        let Some(record) = self.ledger.record_data_mut(principal) else {
-            pulsebeam_runtime::fatal!("ownership start lost its ledger record");
-        };
-        if !continuation {
-            record.generation = Some(proof);
-        }
-        record.family = Some(Family {
-            proof,
-            sequence,
-            binding,
-            retryable_materialization: false,
-            idle: None,
-            expired: false,
-        });
-        self.result_bytes = bytes;
+        self.book.start(&ticket, !continuation, &self.limits)?;
+        self.book.select(
+            principal,
+            (!continuation).then_some(proof),
+            Family {
+                proof,
+                sequence,
+                binding,
+                retryable_materialization: false,
+                idle: None,
+                expired: false,
+            },
+        );
         self.reschedule(principal);
         Ok(Admission::Start(ticket))
     }
@@ -701,10 +623,7 @@ impl Authority {
         if !self.work(ticket).is_some_and(Work::pending) {
             return;
         }
-        if let Some(family) = self
-            .ledger
-            .record_data_mut(&ticket.principal)
-            .and_then(|record| record.family.as_mut())
+        if let Some(family) = self.book.family_mut(&ticket.principal)
             && family.proof == ticket.proof
             && family.sequence == ticket.sequence
         {
@@ -713,7 +632,7 @@ impl Authority {
     }
 
     pub(crate) fn detach_waiter(&mut self, ticket: &Ticket) {
-        self.change_ticket(ticket, Change::Detach);
+        self.book.detach_waiter(ticket);
     }
 
     pub(crate) fn commit(
@@ -724,50 +643,7 @@ impl Authority {
     ) -> Result<(), Error> {
         self.expire_principal(&ticket.principal, now);
         let binding = self.family(ticket)?.binding;
-        let record = self
-            .ledger
-            .record(&ticket.principal)
-            .ok_or(Error::UnknownProof)?;
-        if !self.work(ticket).is_some_and(|work| {
-            work.pending()
-                && work.data.physical.as_ref().is_none_or(|physical| {
-                    physical.submitted && physical.retirement == Retirement::Live
-                })
-        }) {
-            return Err(Error::InvalidTransition);
-        }
-        if record.pins() != 1 || record.data.accepted.is_some() {
-            return Err(Error::QuiescencePending);
-        }
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Err(Error::ResultTooLarge);
-        }
-        let deadline = now.checked_add(RESULT_LIFETIME).ok_or(Error::Capacity)?;
-        let reservation = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.result_reservation.take())
-            .ok_or(Error::InvalidTransition)?;
-        if !matches!(self.change_ticket(ticket, Change::Commit), Outcome::Applied) {
-            pulsebeam_runtime::fatal!("ownership commit lost pending ledger work");
-        }
-        let bytes = reservation.finish(bytes);
-        let Some(result_bytes) =
-            result::credit::consume_reservation(self.result_bytes, MAX_RESULT_BYTES, bytes.len())
-        else {
-            pulsebeam_runtime::fatal!("ownership result commit lost its reserved byte charge");
-        };
-        let Some(record) = self.ledger.record_data_mut(&ticket.principal) else {
-            pulsebeam_runtime::fatal!("ownership commit lost its ledger record");
-        };
-        record.accepted = Some(Accepted {
-            proof: ticket.proof,
-            sequence: ticket.sequence,
-            binding,
-            result: Some(CachedResult { bytes, deadline }),
-            withdrawn: false,
-        });
-        self.result_bytes = result_bytes;
+        self.book.commit(ticket, binding, bytes, now)?;
         self.reschedule(&ticket.principal);
         Ok(())
     }
@@ -795,21 +671,18 @@ impl Authority {
                 !work.pending()
                     && work
                         .data
-                        .physical
-                        .as_ref()
-                        .is_none_or(|physical| physical.retirement == Retirement::Live)
+                        .physical()
+                        .is_none_or(|physical| matches!(physical.phase, Phase::Live))
             })
     }
 
     fn accepted(&self, ticket: &Ticket) -> Option<&Accepted> {
-        self.ledger
+        self.ledger()
             .record(&ticket.principal)?
             .data
             .accepted
             .as_ref()
-            .filter(|accepted| {
-                accepted.proof == ticket.proof && accepted.sequence == ticket.sequence
-            })
+            .filter(|accepted| accepted.matches(ticket))
     }
 
     pub(crate) fn bind(
@@ -825,40 +698,22 @@ impl Authority {
         } else {
             principal
         };
-        if ticket.principal != principal
-            || incarnation.participant != authorization.participant_id
-            || self.incarnations.contains_key(&incarnation)
-            || !self
-                .work(ticket)
-                .is_some_and(|work| work.pending() && work.data.physical.is_none())
+        if ticket.principal != principal || incarnation.participant != authorization.participant_id
         {
             return Err(Error::InvalidTransition);
         }
-        self.incarnations
-            .try_reserve(1)
-            .map_err(|_| Error::Capacity)?;
-        self.ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .ok_or(Error::InvalidTransition)?
-            .physical = Some(Physical {
-            incarnation,
-            submitted: false,
-            retirement: Retirement::Live,
-            retiring_claim: None,
-        });
-        self.incarnations.insert(incarnation, ticket.clone());
-        Ok(())
+        self.book.bind(ticket, incarnation)
     }
 
     pub(super) fn accepted_incarnation(&self, incarnation: Incarnation) -> bool {
-        self.incarnations
-            .get(&incarnation)
+        self.book
+            .ticket(&incarnation)
             .is_some_and(|ticket| self.is_current(ticket))
     }
 
     pub(super) fn live_predecessor(&self, ticket: &Ticket) -> Option<Incarnation> {
         let accepted = self
-            .ledger
+            .ledger()
             .record(&ticket.principal)?
             .data
             .accepted
@@ -871,7 +726,7 @@ impl Authority {
         if prior == *ticket || !self.is_current(&prior) {
             return None;
         }
-        Some(self.work(&prior)?.data.physical.as_ref()?.incarnation)
+        Some(self.work(&prior)?.data.physical()?.incarnation)
     }
 
     pub(super) fn withdraw_incarnation(
@@ -879,34 +734,11 @@ impl Authority {
         incarnation: Incarnation,
         claim: Option<(EndpointKey, ClaimRank)>,
     ) {
-        let Some(ticket) = self.incarnations.get(&incarnation) else {
-            return;
-        };
-        if let Some(physical) = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.physical.as_mut())
-            && physical.submitted
-            && physical.retiring_claim.is_none()
-        {
-            physical.retiring_claim = claim;
-        }
-        if let Some(accepted) = self
-            .ledger
-            .record_data_mut(&ticket.principal)
-            .and_then(|record| record.accepted.as_mut())
-            && accepted.proof == ticket.proof
-            && accepted.sequence == ticket.sequence
-        {
-            accepted.withdrawn = true;
-        }
+        self.book.withdraw(incarnation, claim);
     }
 
     pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ClaimRank)> + '_ {
-        // Incarnation entries already index every work item that could have a claim.
-        self.incarnations
-            .values()
-            .filter_map(|ticket| self.work(ticket)?.data.physical.as_ref()?.retiring_claim)
+        self.book.retiring_claims()
     }
 
     pub(super) fn selected(&self, ticket: &Ticket) -> bool {
@@ -914,48 +746,40 @@ impl Authority {
     }
 
     pub(super) fn predecessors_retired(&self, ticket: &Ticket) -> bool {
-        self.ledger
+        self.ledger()
             .record(&ticket.principal)
             .is_some_and(|record| record.pins() == 1)
     }
 
     pub(crate) fn predecessors(&self, ticket: &Ticket) -> Vec<Incarnation> {
-        self.ledger
+        self.ledger()
             .record(&ticket.principal)
             .into_iter()
             .flat_map(ticket_ledger::Record::works)
             .filter(|(older, _)| **older != ticket.key())
-            .filter_map(|(_, work)| Some(work.data.physical.as_ref()?.incarnation))
+            .filter_map(|(_, work)| Some(work.data.physical()?.incarnation))
             .collect()
     }
 
     pub(crate) fn retry_retirement(&mut self, incarnation: Incarnation) {
-        let failed = self
-            .incarnations
-            .get(&incarnation)
-            .and_then(|ticket| self.work(ticket))
-            .and_then(|work| work.data.physical.as_ref())
-            .is_some_and(|physical| physical.retirement == Retirement::Failed);
-        if failed {
-            self.queue_retirement(incarnation);
-        }
+        self.edit_incarnation(incarnation, Edit::Retry);
     }
 
     pub(crate) fn has_incarnation(&self, incarnation: Incarnation) -> bool {
-        self.incarnations.contains_key(&incarnation)
+        self.book.ticket(&incarnation).is_some()
     }
 
     pub(crate) fn submit(&mut self, incarnation: Incarnation) -> Result<(), Error> {
-        let Some(ticket) = self.incarnations.get(&incarnation) else {
+        let Some(ticket) = self.book.ticket(&incarnation).cloned() else {
             return Ok(());
         };
-        self.family(ticket)?;
+        self.family(&ticket)?;
         let pins = self
-            .ledger
+            .ledger()
             .record(&ticket.principal)
             .ok_or(Error::UnknownProof)?
             .pins();
-        let permitted = if self.live_predecessor(ticket).is_some() {
+        let permitted = if self.live_predecessor(&ticket).is_some() {
             2
         } else {
             1
@@ -963,75 +787,39 @@ impl Authority {
         if pins != permitted {
             return Err(Error::QuiescencePending);
         }
-        if !self.work(ticket).is_some_and(Work::pending) {
+        if !self.work(&ticket).is_some_and(Work::pending)
+            || !self.book.edit_physical(&ticket, Edit::Submit)
+        {
             return Err(Error::InvalidTransition);
         }
-        let physical = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.physical.as_mut())
-            .ok_or(Error::InvalidTransition)?;
-        if physical.submitted || physical.retirement != Retirement::Live {
-            return Err(Error::InvalidTransition);
-        }
-        physical.submitted = true;
         Ok(())
     }
 
     pub(crate) fn cancel_unsubmitted(&mut self, incarnation: Incarnation, now: Instant) {
-        let Some(ticket) = self.incarnations.get(&incarnation).cloned() else {
+        let Some(ticket) = self.book.ticket(&incarnation).cloned() else {
             return;
         };
         if self
-            .work(&ticket)
-            .and_then(|work| work.data.physical.as_ref())
-            .is_some_and(|physical| !physical.submitted)
+            .book
+            .edit_physical(&ticket, Edit::CancelUnsubmitted(incarnation))
         {
-            self.retire(&ticket, now);
+            self.after_removal(&ticket.principal, now);
         }
     }
 
     // Call only after the last command is consumed and final cleanup is published.
     pub(crate) fn queue_retirement(&mut self, incarnation: Incarnation) {
-        let Some(ticket) = self.incarnations.get(&incarnation) else {
-            return;
-        };
-        let Some(physical) = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.physical.as_mut())
-        else {
-            pulsebeam_runtime::fatal!("ownership incarnation index lost its work");
-        };
-        if physical.submitted
-            && matches!(physical.retirement, Retirement::Live | Retirement::Failed)
-        {
-            physical.retirement = Retirement::Queued;
-            self.retirements.insert(ticket.clone());
-        }
+        self.edit_incarnation(incarnation, Edit::Queue);
     }
 
     pub(crate) fn next_retirement(&self) -> Option<(Ticket, Incarnation)> {
-        let ticket = self.retirements.first()?;
-        let physical = self.work(ticket)?.data.physical.as_ref()?;
-        Some((ticket.clone(), physical.incarnation))
+        self.book.next_retirement()
     }
 
     pub(crate) fn start_retirement(&mut self, ticket: &Ticket) {
-        if !self.retirements.remove(ticket) {
+        if !self.book.edit_physical(ticket, Edit::Start) {
             pulsebeam_runtime::fatal!("ownership retirement was not queued");
         }
-        let Some(physical) = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.physical.as_mut())
-        else {
-            pulsebeam_runtime::fatal!("ownership retirement lost its incarnation");
-        };
-        if physical.retirement != Retirement::Queued {
-            pulsebeam_runtime::fatal!("ownership retirement was started twice");
-        }
-        physical.retirement = Retirement::InFlight;
     }
 
     pub(crate) fn finish_retirement(
@@ -1041,90 +829,63 @@ impl Authority {
         success: bool,
         now: Instant,
     ) -> bool {
-        let Some(physical) = self
-            .ledger
-            .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.physical.as_mut())
-        else {
-            return false;
-        };
-        if physical.incarnation != incarnation || physical.retirement != Retirement::InFlight {
-            return false;
+        if self
+            .book
+            .edit_physical(ticket, Edit::Finish(incarnation, success))
+            && success
+        {
+            self.after_removal(&ticket.principal, now);
+            return true;
         }
-        physical.retirement = if success {
-            Retirement::Applied
-        } else {
-            Retirement::Failed
-        };
-        if success {
-            self.retire(ticket, now);
-        }
-        success
+        false
     }
 
-    // Submitted bindings require a positive applied receipt, even after registry removal.
+    // Synchronous rollback before bind. Bound work is addressed by incarnation,
+    // and submitted work requires a positive, exact applied receipt.
     pub(crate) fn retire(&mut self, ticket: &Ticket, now: Instant) {
-        self.expire_principal(&ticket.principal, now);
+        if self.book.edit_physical(ticket, Edit::CancelUnbound) {
+            self.after_removal(&ticket.principal, now);
+        }
+    }
+
+    fn edit_incarnation(&mut self, incarnation: Incarnation, edit: Edit<Incarnation>) {
+        if let Some(ticket) = self.book.ticket(&incarnation).cloned() {
+            self.book.edit_physical(&ticket, edit);
+        }
+    }
+
+    fn after_removal(&mut self, principal: &PrincipalKey, now: Instant) {
+        self.expire_principal(principal, now);
         if self
-            .work(ticket)
-            .and_then(|work| work.data.physical.as_ref())
-            .is_some_and(|physical| {
-                physical.submitted && physical.retirement != Retirement::Applied
-            })
+            .ledger()
+            .record(principal)
+            .is_some_and(|record| record.pins() == 0)
+            && let Some(family) = self.book.family_mut(principal)
         {
-            return;
+            family.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
+            self.reschedule(principal);
         }
-        let Outcome::Removed(work) = self.change_ticket(ticket, Change::Cancel) else {
-            return;
-        };
-        if work.pending() {
-            release_credit(&mut self.result_bytes, MAX_RESULT_BYTES);
-        }
-        if let Some(physical) = work.data.physical {
-            if self.incarnations.remove(&physical.incarnation).as_ref() != Some(ticket) {
-                pulsebeam_runtime::fatal!("ownership incarnation index changed its ticket");
-            }
-            self.retirements.remove(ticket);
-        }
-        let no_work = self
-            .ledger
-            .record(&ticket.principal)
-            .is_some_and(|record| record.pins() == 0);
-        if let Some(record) = self.ledger.record_data_mut(&ticket.principal) {
-            if record.accepted.as_ref().is_some_and(|accepted| {
-                accepted.proof == ticket.proof && accepted.sequence == ticket.sequence
-            }) && let Some(result) = record.accepted.take().and_then(|accepted| accepted.result)
-            {
-                release_credit(&mut self.result_bytes, result.bytes.len());
-            }
-            if no_work && let Some(family) = record.family.as_mut() {
-                family.idle = Some(now.checked_add(IDLE_LIFETIME).unwrap_or(now));
-            }
-        }
-        self.reschedule(&ticket.principal);
     }
 
     // The index only chooses which principal to visit. Each visit preserves
     // accounting independently, including when the budget leaves entries due.
     pub(crate) fn expire(&mut self, now: Instant, budget: usize) -> usize {
-        let mut spent = 0;
-        while spent < budget {
+        for spent in 0..budget {
             let Some((deadline, principal)) = self.deadlines.first() else {
-                break;
+                return spent;
             };
             if *deadline > now {
-                break;
+                return spent;
             }
             let principal = principal.clone();
             self.expire_principal(&principal, now);
-            add_credit(&mut spent, 1);
         }
-        spent
+        budget
     }
 
     fn family(&self, ticket: &Ticket) -> Result<&Family, Error> {
         let family = self
-            .ledger
+            .ledger()
             .record(&ticket.principal)
             .and_then(|record| record.data.family.as_ref())
             .ok_or(Error::UnknownProof)?;
@@ -1135,9 +896,10 @@ impl Authority {
     }
 
     fn expire_principal(&mut self, principal: &PrincipalKey, now: Instant) {
-        let Some(record) = self.ledger.record(principal) else {
+        let Some(record) = self.ledger().record(principal) else {
             return;
         };
+        let deadline = record.data.deadline;
         let no_work = record.pins() == 0;
         let keep = record
             .fresh_slots()
@@ -1148,37 +910,19 @@ impl Authority {
             .zip(keep)
             .all(|(slot, keep)| slot.is_none() || !keep);
         if keep.contains(&false) {
-            self.ledger.apply(principal.clone(), Change::Expire(keep));
+            self.book.expire_fresh(principal, keep);
         }
-        let Some(record) = self.ledger.record_data_mut(principal) else {
-            pulsebeam_runtime::fatal!("ownership expiry lost its ledger record");
-        };
-        if let Some(accepted) = record.accepted.as_mut()
-            && accepted
-                .result
-                .as_ref()
-                .is_some_and(|result| result.deadline <= now)
-            && let Some(result) = accepted.result.take()
-        {
-            release_credit(&mut self.result_bytes, result.bytes.len());
-        }
-        if no_work
-            && let Some(family) = record.family.as_mut()
-            && family.idle.is_some_and(|deadline| deadline <= now)
-        {
-            family.expired = true;
-            family.idle = None;
-        }
-        if no_work && no_fresh && record.family.as_ref().is_none_or(|family| family.expired) {
-            let deadline = record.deadline;
-            if !matches!(
-                self.ledger.apply(principal.clone(), Change::RemoveEmpty),
-                Outcome::Applied
-            ) {
-                pulsebeam_runtime::fatal!(
-                    "ownership expiry could not remove its empty ledger record"
-                );
-            }
+        self.book.expire_cache(principal, now);
+        let family_expired = no_work
+            && self.book.family_mut(principal).is_none_or(|family| {
+                if family.idle.is_some_and(|deadline| deadline <= now) {
+                    family.expired = true;
+                    family.idle = None;
+                }
+                family.expired
+            });
+        if no_fresh && family_expired {
+            self.book.remove_empty(principal);
             if let Some(deadline) = deadline {
                 self.deadlines.remove(&(deadline, principal.clone()));
             }
@@ -1188,7 +932,7 @@ impl Authority {
     }
 
     fn reschedule(&mut self, principal: &PrincipalKey) {
-        let Some(record) = self.ledger.record(principal) else {
+        let Some(record) = self.ledger().record(principal) else {
             return;
         };
         let next =
@@ -1213,23 +957,8 @@ impl Authority {
         if let Some(deadline) = next {
             self.deadlines.insert((deadline, principal.clone()));
         }
-        if let Some(record) = self.ledger.record_data_mut(principal) {
-            record.deadline = next;
-        }
+        self.book.set_deadline(principal, next);
     }
-}
-
-// Broken accounting must stop admission, not silently free authority budget.
-fn add_credit(counter: &mut usize, amount: usize) {
-    *counter = counter
-        .checked_add(amount)
-        .unwrap_or_else(|| pulsebeam_runtime::fatal!("ownership accounting overflow"));
-}
-
-fn release_credit(counter: &mut usize, amount: usize) {
-    *counter = counter
-        .checked_sub(amount)
-        .unwrap_or_else(|| pulsebeam_runtime::fatal!("ownership accounting released twice"));
 }
 
 #[cfg(test)]
@@ -1355,16 +1084,63 @@ mod tests {
     }
 
     fn check(authority: &Authority) {
-        let ledger = &authority.ledger;
+        let ledger = authority.ledger();
         let records = ledger.records();
-        let work = || records.values().flat_map(|record| record.works().values());
+        let mut incarnations = std::collections::HashMap::new();
+        let mut queued = BTreeSet::new();
+        let mut deadlines = BTreeSet::new();
+        let mut reserved = 0;
+        let mut cached = 0;
+        for (principal, record) in records {
+            if let Some(deadline) = record.data.deadline {
+                deadlines.insert((deadline, principal.clone()));
+            }
+            if let Some(accepted) = &record.data.accepted {
+                assert!(
+                    record
+                        .work(&(accepted.proof, accepted.sequence))
+                        .is_some_and(|work| !work.pending())
+                );
+                cached += accepted
+                    .result
+                    .as_ref()
+                    .map_or(0, |result| result.bytes.len());
+            }
+            for (&(proof, sequence), work) in record.works() {
+                let ticket = Ticket {
+                    principal: principal.clone(),
+                    proof,
+                    sequence,
+                };
+                assert_eq!(work.pending(), work.data.has_reservation());
+                assert_eq!(
+                    !work.pending(),
+                    record
+                        .data
+                        .accepted
+                        .as_ref()
+                        .is_some_and(|accepted| accepted.matches(&ticket))
+                );
+                if work.pending() {
+                    reserved += MAX_RESULT_BYTES;
+                }
+                if let Some(physical) = work.data.physical() {
+                    assert!(
+                        incarnations
+                            .insert(physical.incarnation, ticket.clone())
+                            .is_none()
+                    );
+                    if matches!(physical.phase, Phase::Queued) {
+                        queued.insert(ticket);
+                    }
+                }
+            }
+        }
+        assert_eq!(authority.book.indices(), (&incarnations, &queued));
+        assert_eq!(authority.deadlines, deadlines);
         assert!(records.len() <= authority.limits.records);
-        assert!(authority.deadlines.len() <= records.len());
         assert!(ledger.in_flight() <= authority.limits.in_flight);
-        assert_eq!(
-            ledger.in_flight(),
-            work().filter(|work| work.pending()).count()
-        );
+        assert_eq!(reserved, ledger.in_flight() * MAX_RESULT_BYTES);
         assert_eq!(
             ledger.fresh(),
             records
@@ -1372,38 +1148,49 @@ mod tests {
                 .flat_map(|record| record.fresh_slots().iter().flatten())
                 .count()
         );
-        let cached = records
-            .values()
-            .filter_map(|record| record.data.accepted.as_ref())
-            .filter_map(|accepted| accepted.result.as_ref())
-            .map(|result| result.bytes.len())
-            .sum::<usize>();
-        assert_eq!(
-            authority.result_bytes,
-            cached + ledger.in_flight() * MAX_RESULT_BYTES
-        );
-        assert!(authority.result_bytes <= authority.limits.result_bytes);
-        assert_eq!(
-            authority.incarnations.len(),
-            work().filter(|work| work.data.physical.is_some()).count()
-        );
-        assert_eq!(
-            authority.retirements.len(),
-            work()
-                .filter(|work| work
-                    .data
-                    .physical
-                    .as_ref()
-                    .is_some_and(|physical| physical.retirement == Retirement::Queued))
-                .count()
-        );
-        for (incarnation, ticket) in &authority.incarnations {
-            assert!(
-                authority
-                    .work(ticket)
-                    .and_then(|work| work.data.physical.as_ref())
-                    .is_some_and(|physical| physical.incarnation == *incarnation)
-            );
+        let (bytes, available) = authority.book.result_credit();
+        assert_eq!(bytes, cached + reserved);
+        assert!(bytes <= authority.limits.result_bytes);
+        assert!(available <= authority.limits.result_bytes - bytes);
+    }
+
+    fn authorization(principal: &PrincipalKey) -> VerifiedAuthorization {
+        VerifiedAuthorization {
+            token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            grants: pulsebeam_core::auth::grants::GrantSet::default(),
+            project_id: principal.project,
+            participant_id: principal.participant,
+            room_id: principal.room,
+            expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(10_000),
+        }
+    }
+
+    fn incarnation(principal: &PrincipalKey, slot: u32) -> Incarnation {
+        let connection = ConnectionId::from_bytes([
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x70,
+            0,
+            0x80,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u8::try_from(slot).unwrap(),
+        ]);
+        Incarnation {
+            participant: principal.participant,
+            connection,
+            transport: NodeTransportAddress::new(
+                crate::route::TransportRoute::new(crate::id::ShardId::new(0), slot),
+                1,
+            ),
         }
     }
 
@@ -1433,9 +1220,9 @@ mod tests {
         let fresh_b = authority
             .issue(bob.clone(), now, &mut repeated_entropy)
             .unwrap();
-        assert_eq!(authority.ledger.in_flight(), 3);
-        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 3);
-        assert_eq!(authority.ledger.record(&bob).unwrap().pins(), 0);
+        assert_eq!(authority.ledger().in_flight(), 3);
+        assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 3);
+        assert_eq!(authority.ledger().record(&bob).unwrap().pins(), 0);
         check(&authority);
 
         authority.retry_failed_materialization(&third);
@@ -1446,21 +1233,21 @@ mod tests {
         authority.detach_waiter(&third);
         authority.retire(&third, now);
         authority.retire(&third, now);
-        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 2);
+        assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
         assert!(authority.work(&first).is_some() && authority.work(&second).is_some());
         check(&authority);
 
         let later = now + FRESH_LIFETIME;
         assert_eq!(authority.expire(later, 0), 0);
-        assert_eq!(authority.ledger.fresh(), 1);
+        assert_eq!(authority.ledger().fresh(), 1);
         assert_eq!(authority.expire(later, 1), 1);
-        assert_eq!(authority.ledger.fresh(), 0);
+        assert_eq!(authority.ledger().fresh(), 0);
         assert_eq!(
             authority.begin(&bob, fresh_b, sequence(1), rtc_binding(1), later),
             Err(Error::UnknownProof)
         );
-        assert_eq!(authority.ledger.record(&alice).unwrap().pins(), 2);
-        assert_eq!(authority.ledger.in_flight(), 2);
+        assert_eq!(authority.ledger().record(&alice).unwrap().pins(), 2);
+        assert_eq!(authority.ledger().in_flight(), 2);
         check(&authority);
     }
 
@@ -1562,32 +1349,15 @@ mod tests {
             .issue(principal.clone(), now, &mut entropy)
             .unwrap();
         let ticket = start(&mut authority, &principal, proof, 1, now);
-        let old = Incarnation {
-            participant: crate::entity::fixture_participant_id(),
-            connection: ConnectionId::new(),
-            transport: NodeTransportAddress::new(
-                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 1),
-                1,
-            ),
-        };
+        let old = incarnation(&principal, 1);
         let attach = |authority: &mut Authority, incarnation| {
-            let work = authority
-                .ledger
-                .work_data_mut(&ticket.principal, &ticket.key())
+            authority.reserve_binding(&principal).unwrap();
+            authority
+                .bind(&ticket, &authorization(&principal), incarnation)
                 .unwrap();
-            assert!(work.physical.is_none());
-            work.physical = Some(Physical {
-                incarnation,
-                submitted: true,
-                retirement: Retirement::Live,
-                retiring_claim: None,
-            });
-            assert!(
-                authority
-                    .incarnations
-                    .insert(incarnation, ticket.clone())
-                    .is_none()
-            );
+            check(authority);
+            authority.submit(incarnation).unwrap();
+            check(authority);
         };
         attach(&mut authority, old);
         let endpoint = EndpointKey {
@@ -1599,30 +1369,40 @@ mod tests {
         authority.withdraw_incarnation(old, Some((endpoint, claim)));
         authority.retry_failed_materialization(&ticket);
         authority.queue_retirement(old);
+        assert_eq!(authority.next_retirement(), Some((ticket.clone(), old)));
+        check(&authority);
         authority.retire(&ticket, now);
         assert_eq!(
             authority.preview(&principal, proof, sequence(1), rtc_binding(1), now),
             Err(Error::QuiescencePending)
         );
         authority.start_retirement(&ticket);
-        authority.finish_retirement(&ticket, old, false, now);
+        assert!(!authority.finish_retirement(&ticket, old, false, now));
+        assert!(authority.has_incarnation(old));
+        assert_eq!(authority.next_retirement(), None);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        check(&authority);
         assert_eq!(
             authority.retiring_claims().collect::<Vec<_>>(),
             vec![(endpoint, claim)]
         );
+        assert!(!authority.finish_retirement(&ticket, old, true, now));
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         authority.retry_retirement(old);
+        assert_eq!(authority.next_retirement(), Some((ticket.clone(), old)));
+        check(&authority);
         authority.start_retirement(&ticket);
-        authority.finish_retirement(&ticket, old, true, now);
+        assert!(authority.finish_retirement(&ticket, old, true, now));
+        assert!(!authority.has_incarnation(old));
+        check_result_credit(&authority, 0, 0);
+        check(&authority);
         assert!(authority.retiring_claims().next().is_none());
         assert_eq!(
             authority.begin(&principal, proof, sequence(1), rtc_binding(2), now),
             Err(Error::ChangedAttempt)
         );
         assert_eq!(start(&mut authority, &principal, proof, 1, now), ticket);
-        let current = Incarnation {
-            connection: ConnectionId::new(),
-            ..old
-        };
+        let current = incarnation(&principal, 2);
         attach(&mut authority, current);
         check(&authority);
         authority.commit(&ticket, b"answer".to_vec(), now).unwrap();
@@ -1633,16 +1413,153 @@ mod tests {
         authority.retry_failed_materialization(&ticket);
         authority.queue_retirement(current);
         authority.start_retirement(&ticket);
-        authority.finish_retirement(&ticket, old, true, now);
+        let due = now + RESULT_LIFETIME;
+        assert!(!authority.finish_retirement(&ticket, old, true, due));
         assert!(
             authority.has_incarnation(current),
             "old cutoff cannot retire the retried incarnation"
         );
-        authority.finish_retirement(&ticket, current, true, now);
+        check_result_credit(&authority, b"answer".len(), b"answer".len());
+        check(&authority);
+        assert!(authority.finish_retirement(&ticket, current, true, due));
+        check_result_credit(&authority, 0, 0);
         assert_eq!(
-            authority.begin(&principal, proof, sequence(1), rtc_binding(1), now),
+            authority.begin(&principal, proof, sequence(1), rtc_binding(1), due),
             Err(Error::ReplayUnavailable)
         );
+        check(&authority);
+    }
+
+    #[test]
+    fn failed_submit_can_cancel_unsubmitted_and_retry_without_losing_the_replacement_reservation() {
+        let mut authority = Authority::default();
+        let mut entropy = StdRng::seed_from_u64(43);
+        let alice = principal("alice");
+        let authorization = authorization(&alice);
+        let now = Instant::now();
+        let proof = authority.issue(alice.clone(), now, &mut entropy).unwrap();
+        let old = start(&mut authority, &alice, proof, 1, now);
+        let old_incarnation = incarnation(&alice, 1);
+        authority
+            .bind(&old, &authorization, old_incarnation)
+            .unwrap();
+        authority.submit(old_incarnation).unwrap();
+        let next = start(&mut authority, &alice, proof, 2, now);
+        let rejected = incarnation(&alice, 2);
+        assert_eq!(
+            authority.bind(&next, &authorization, old_incarnation),
+            Err(Error::InvalidTransition)
+        );
+        authority.bind(&next, &authorization, rejected).unwrap();
+        assert_eq!(authority.submit(rejected), Err(Error::QuiescencePending));
+        authority.queue_retirement(rejected);
+        assert_eq!(authority.next_retirement(), None);
+        check_result_credit(&authority, 2 * MAX_RESULT_BYTES, 2 * MAX_RESULT_BYTES);
+        check(&authority);
+
+        authority.retry_failed_materialization(&next);
+        authority.cancel_unsubmitted(rejected, now);
+        assert!(!authority.has_incarnation(rejected));
+        assert!(authority.has_incarnation(old_incarnation));
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        check(&authority);
+        assert_eq!(start(&mut authority, &alice, proof, 2, now), next);
+        // Change only the transport epoch. Neither the ticket nor the route
+        // alone can distinguish a late cutoff from this retried binding.
+        let replacement = Incarnation {
+            transport: NodeTransportAddress::new(
+                crate::route::TransportRoute::new(crate::id::ShardId::new(0), 2),
+                2,
+            ),
+            ..rejected
+        };
+        authority.bind(&next, &authorization, replacement).unwrap();
+        authority.queue_retirement(old_incarnation);
+        authority.start_retirement(&old);
+        assert!(authority.finish_retirement(&old, old_incarnation, true, now));
+        authority.submit(replacement).unwrap();
+        authority.cancel_unsubmitted(replacement, now);
+        authority.queue_retirement(replacement);
+        authority.start_retirement(&next);
+        authority.queue_retirement(replacement);
+        assert_eq!(authority.next_retirement(), None);
+        assert!(!authority.finish_retirement(&next, rejected, true, now));
+        assert!(!authority.finish_retirement(&old, old_incarnation, true, now));
+        assert!(authority.has_incarnation(replacement));
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        check(&authority);
+        assert!(authority.finish_retirement(&next, replacement, true, now));
+        assert!(!authority.has_incarnation(replacement));
+        check_result_credit(&authority, 0, 0);
+        check(&authority);
+    }
+
+    #[test]
+    fn bounded_expiry_releases_only_visited_cache_lengths_and_frames_a_failed_retirement() {
+        let mut authority = Authority::default();
+        let mut entropy = StdRng::seed_from_u64(44);
+        let now = Instant::now();
+        for (name, at, payload) in [
+            ("alice", now, b"first".as_slice()),
+            (
+                "bob",
+                now + Duration::from_secs(1),
+                b"second image".as_slice(),
+            ),
+        ] {
+            let principal = principal(name);
+            let proof = authority
+                .issue(principal.clone(), at, &mut entropy)
+                .unwrap();
+            let ticket = start(&mut authority, &principal, proof, 1, at);
+            authority.commit(&ticket, payload.to_vec(), at).unwrap();
+            check(&authority);
+        }
+        let roomless = PrincipalKey {
+            room: None,
+            ..principal("carol")
+        };
+        let proof = authority
+            .issue_roomless(roomless.clone(), Carrier::Rtc, now, &mut entropy)
+            .unwrap();
+        let principal = roomless.roomless(proof);
+        let ticket = start(&mut authority, &principal, proof, 1, now);
+        assert!(authority.can_continue(&principal, proof, Carrier::Rtc, now));
+        assert!(!authority.can_continue(&principal, proof, Carrier::Quic, now));
+        let incarnation = incarnation(&principal, 3);
+        authority
+            .bind(&ticket, &authorization(&principal), incarnation)
+            .unwrap();
+        authority.submit(incarnation).unwrap();
+        authority.queue_retirement(incarnation);
+        authority.start_retirement(&ticket);
+        assert!(!authority.finish_retirement(&ticket, incarnation, false, now));
+        let due = now + RESULT_LIFETIME + Duration::from_secs(1);
+        let all = MAX_RESULT_BYTES + b"first".len() + b"second image".len();
+        assert_eq!(authority.expire(due, 0), 0);
+        check_result_credit(&authority, all, all);
+        assert_eq!(authority.expire(due, 1), 1);
+        let remaining = MAX_RESULT_BYTES + b"second image".len();
+        check_result_credit(&authority, remaining, remaining);
+        assert!(matches!(
+            authority
+                .work(&ticket)
+                .unwrap()
+                .data
+                .physical()
+                .unwrap()
+                .phase,
+            Phase::Failed
+        ));
+        check(&authority);
+        assert_eq!(authority.expire(due, 1), 1);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        assert_eq!(authority.expire(due, 1), 0);
+        check(&authority);
+        authority.retry_retirement(incarnation);
+        authority.start_retirement(&ticket);
+        assert!(authority.finish_retirement(&ticket, incarnation, true, due));
+        check_result_credit(&authority, 0, 0);
         check(&authority);
     }
 
@@ -1683,7 +1600,7 @@ mod tests {
         authority.retire(&current, later);
         let gone = later + IDLE_LIFETIME;
         assert_eq!(authority.expire(gone, 1), 1);
-        assert!(authority.ledger.records().is_empty());
+        assert!(authority.ledger().records().is_empty());
         assert_eq!(
             authority.begin(&principal, proof, sequence(3), rtc_binding(3), gone),
             Err(Error::UnknownProof)
@@ -1709,9 +1626,10 @@ mod tests {
         pending_and_cached: usize,
         pending_and_live: usize,
     ) {
-        assert_eq!(authority.result_bytes, pending_and_cached);
+        let (used, available) = authority.book.result_credit();
+        assert_eq!(used, pending_and_cached);
         assert_eq!(
-            authority.result_budget.available_permits(),
+            available,
             authority.limits.result_bytes - pending_and_live,
             "payload credit counts each live allocation once"
         );
@@ -1735,26 +1653,12 @@ mod tests {
             Err(Error::ResultTooLarge)
         );
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
-        assert!(
-            authority
-                .work(&ticket)
-                .unwrap()
-                .data
-                .result_reservation
-                .is_some()
-        );
+        assert!(authority.work(&ticket).unwrap().data.has_reservation());
 
         authority
             .commit(&ticket, vec![0; MAX_RESULT_BYTES], now)
             .unwrap();
-        assert!(
-            authority
-                .work(&ticket)
-                .unwrap()
-                .data
-                .result_reservation
-                .is_none()
-        );
+        assert!(!authority.work(&ticket).unwrap().data.has_reservation());
         assert_eq!(
             authority.result(&ticket, now).unwrap().len(),
             MAX_RESULT_BYTES
@@ -1794,7 +1698,7 @@ mod tests {
             authority.begin(&bob, a, sequence(1), rtc_binding(1), now),
             Err(Error::UnknownProof)
         );
-        assert_eq!(authority.ledger.records().len(), 1);
+        assert_eq!(authority.ledger().records().len(), 1);
         let old = start(&mut authority, &alice, a, 1, now);
         check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         let b = authority.issue(bob.clone(), now, &mut entropy).unwrap();
@@ -1802,7 +1706,7 @@ mod tests {
             authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
             Err(Error::Capacity)
         );
-        assert_eq!(authority.ledger.records()[&bob].data.generation, None);
+        assert_eq!(authority.ledger().records()[&bob].data.generation, None);
         let mut oversized_allocation = Vec::with_capacity(2 * MAX_RESULT_BYTES);
         oversized_allocation.extend_from_slice(b"answer");
         authority.commit(&old, oversized_allocation, now).unwrap();
@@ -1882,7 +1786,7 @@ mod tests {
             Err(Error::Capacity),
             "cache expiry cannot reclaim a delivered frame's allocation"
         );
-        assert_eq!(authority.ledger.records()[&bob].data.generation, None);
+        assert_eq!(authority.ledger().records()[&bob].data.generation, None);
         drop(held_frame);
         check_result_credit(&authority, 0, 0);
         let other = start(&mut authority, &bob, fresh_b, 1, later);

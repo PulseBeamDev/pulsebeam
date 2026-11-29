@@ -197,6 +197,8 @@ enum RepairLookupPhase {
 }
 
 #[cfg(test)]
+mod mesh_refinement;
+#[cfg(test)]
 mod tests;
 
 impl RepairLookups {
@@ -906,6 +908,19 @@ impl Association {
         self.refresh = now;
     }
 
+    fn receive_mesh(&self, mesh: Option<&mut mesh::Exchange>, bytes: &[u8], now: Instant) -> bool {
+        match (mesh, &self.mesh_outbound) {
+            (Some(mesh), Some(peer)) => mesh.receive(peer, bytes, now),
+            _ => false,
+        }
+    }
+
+    fn flush_mesh(&mut self, mesh: Option<&mesh::Exchange>, expires_at: LinkTime, now: Instant) {
+        if let (Some(mesh), Some(outbound)) = (mesh, &mut self.mesh_outbound) {
+            mesh.flush(outbound, &self.lane, expires_at, now);
+        }
+    }
+
     fn catalog_declaration(
         &self,
         room: ProjectRoomKey,
@@ -1588,10 +1603,7 @@ impl Association {
             {
                 continue;
             }
-            if let (Some(regional_mesh), Some(peer)) =
-                (&mut actor.regional_mesh, &self.mesh_outbound)
-                && regional_mesh.receive(peer, &bytes, now)
-            {
+            if self.receive_mesh(actor.regional_mesh.as_mut(), &bytes, now) {
                 continue;
             }
             if super::super::regional_routing::recognizes(&bytes) {
@@ -1968,9 +1980,7 @@ impl Association {
                 now,
             );
         }
-        if let (Some(mesh), Some(outbound)) = (&actor.regional_mesh, &mut self.mesh_outbound) {
-            mesh.flush(outbound, &self.lane, expires_at, now);
-        }
+        self.flush_mesh(actor.regional_mesh.as_ref(), expires_at, now);
     }
 }
 

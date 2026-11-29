@@ -170,16 +170,26 @@ def stage_executable(args, source, destination, root, env):
     require(patch.returncode == 0, f"could not stage {source.name}: {patch.stderr}")
 
 
-def run_claim(claim):
+def run_claim(claim, *, fragments=(), compose=None):
     parser = argparse.ArgumentParser(description=__doc__)
     paths = ("driver", "version", "z3", "rustc", "loader", "patchelf", "source")
     if claim.qualify_host:
         paths += ("erased",)
     for name in paths:
         parser.add_argument(f"--{name}", type=lambda value: Path(value).absolute(), required=True)
+    parser.add_argument("--fragment", type=lambda value: Path(value).absolute(), action="append", default=[])
     args = parser.parse_args()
     root = Path(os.environ["TEST_TMPDIR"]).absolute()
     receipt = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]).absolute()
+    require(len(args.fragment) == len(fragments), "wrong number of proof fragments")
+    require(not fragments or compose is not None and not claim.qualify_host,
+            "composed inputs require a recipe and cannot use host calibration")
+    inputs = dict(zip((claim.source_path, *fragments), (args.source, *args.fragment), strict=True))
+    originals = {name: path.read_bytes() for name, path in inputs.items()}
+    proof_source = args.source
+    if compose is not None:
+        proof_source = root / "composed_proof.rs"
+        proof_source.write_text(compose(*(raw.decode() for raw in originals.values())))
     # The driver is linked against the proof compiler; neither program may find
     # a sysroot, solver or driver library in the ambient Rust installation.
     sysroot = args.rustc.parent.parent
@@ -203,7 +213,7 @@ def run_claim(claim):
     record(receipt, "solver-version", tool)
     require(tool.returncode == 0 and "Z3 version 4.16.0" in tool.stdout, "wrong or unusable solver")
 
-    source_bytes = args.source.read_bytes()
+    source_bytes = proof_source.read_bytes()
     text = source_bytes.decode()
     audit_source(text, claim)
     require(text.count(claim.postcondition) == 1, "calibration proposition is missing or ambiguous")
@@ -215,7 +225,7 @@ def run_claim(claim):
     proof_flags = [*verification_features, "--output-json", "--time", "--error-format=json",
                    "--sysroot", sysroot, "--log", "smt"]
     cost = {}
-    for name, source, false_line in (("positive", args.source, None), ("negative", false_source, line)):
+    for name, source, false_line in (("positive", proof_source, None), ("negative", false_source, line)):
         log_dir = receipt / name
         result = run([driver, *proof_flags, "--log-dir", log_dir, source], root, proof_env)
         record(receipt, name, result)
@@ -225,7 +235,9 @@ def run_claim(claim):
 
     if claim.qualify_host:
         qualify_host(args, driver, proof_flags, root, receipt, env, proof_env, claim, source_bytes)
-    require(source_bytes == args.source.read_bytes(), "verified source changed during the proof")
+    require(source_bytes == proof_source.read_bytes()
+            and all(path.read_bytes() == originals[name] for name, path in inputs.items()),
+            "verified source changed during the proof")
     source_sha256 = hashlib.sha256(source_bytes).hexdigest()
     (receipt / "inputs.json").write_text(json.dumps({
         "function": claim.function, "calibrated_clause": claim.postcondition, "verus": installed,
@@ -235,7 +247,7 @@ def run_claim(claim):
     }, indent=2) + "\n")
     identity = proof_identity(
         owner=claim.owner, engine="verus",
-        sources={claim.source_path: source_sha256},
+        sources={name: hashlib.sha256(raw).hexdigest() for name, raw in originals.items()},
         features=(*verification_features, TRIPLE),
         tools={"verus": VERSION, "commit": COMMIT, "rustc": f"1.100.0-{TRIPLE}", "solver": "Z3 4.16.0"},
         properties=(f"{claim.function}: {claim.property_name}",),

@@ -170,48 +170,6 @@ fn late_join_suffix_never_delivers_but_a_later_complete_unit_does() {
     );
 }
 
-#[test]
-fn latest_only_suppresses_an_older_unit_after_a_newer_delivery() {
-    for mode in [Delivery::Unreliable, Delivery::Latest] {
-        let (tx, rx) = endpoints(mode);
-        let mut publisher = Publisher::new(tx, None, 10).unwrap();
-        let mut subscriber = Subscriber::new(rx, None).unwrap();
-        let mut make = || {
-            publisher
-                .admit(tx, vec![1; 1_025], DataSendOptions::default())
-                .unwrap()
-        };
-        let oldest = make();
-        let middle = make();
-        let newest = make();
-        let now = Duration::ZERO;
-        for unit in [&oldest, &middle, &newest] {
-            assert_eq!(subscriber.offer(rx, &raw(unit, 0), now), Ok(None));
-        }
-        assert_eq!(
-            subscriber
-                .offer(rx, &raw(&middle, 1), now)
-                .unwrap()
-                .unwrap()
-                .unit_seq,
-            11
-        );
-        assert_eq!(
-            subscriber
-                .offer(rx, &raw(&newest, 1), now)
-                .unwrap()
-                .unwrap()
-                .unit_seq,
-            12
-        );
-        let last = subscriber.offer(rx, &raw(&oldest, 1), now).unwrap();
-        assert_eq!(
-            last.map(|unit| unit.unit_seq),
-            (mode == Delivery::Unreliable).then_some(10)
-        );
-    }
-}
-
 fn expectation(seq: u64, count: u32) -> data_control::Expectation {
     data_control::Expectation {
         unit: Some(data_control::BranchUnit {
@@ -768,6 +726,75 @@ fn reliable_publisher_retains_acknowledged_units_to_their_original_deadline() {
         .admit(tx, vec![], DataSendOptions::default(), LIFETIME)
         .unwrap();
     assert_eq!(unit.unit_seq, u64::try_from(UNIT_LIMIT).unwrap());
+}
+
+#[test]
+fn reliable_publisher_byte_credit_includes_reserved_descriptors() {
+    let (tx, _) = endpoints(Delivery::Reliable);
+    let mut publisher = ReliablePublisher::new(tx, None, 0)
+        .unwrap()
+        .with_record_dd(true);
+    let unit_bytes = data_record::MAX_UNIT_BYTES;
+    let per_fragment = data_record::MAX_DESCRIPTOR_BYTES
+        .checked_add(core::mem::size_of::<DataFragmentDescriptor>())
+        .unwrap();
+    let full_charge = per_fragment
+        .checked_mul(usize::from(data_record::MAX_FRAGMENTS))
+        .unwrap()
+        .checked_add(unit_bytes)
+        .unwrap();
+    let full_units = BYTE_LIMIT.checked_div(full_charge).unwrap();
+    let remaining = BYTE_LIMIT.checked_rem(full_charge).unwrap();
+    let tail_count = remaining.div_ceil(FRAGMENT_BYTES.checked_add(per_fragment).unwrap());
+    let tail_bytes = remaining
+        .checked_sub(tail_count.checked_mul(per_fragment).unwrap())
+        .unwrap();
+    let over = tail_bytes.checked_add(1).unwrap();
+    // The rejected payload would fit without descriptor reservation.
+    assert!(full_units.checked_add(1).unwrap() < UNIT_LIMIT);
+    assert!(over <= unit_bytes);
+    let payload_bytes = full_units.checked_mul(unit_bytes).unwrap();
+    assert!(payload_bytes.checked_add(over).unwrap() <= BYTE_LIMIT);
+
+    let now = Duration::ZERO;
+    let ack = |seq| data_control::SourceUnit {
+        source_incarnation: 1,
+        unit_seq: Some(seq),
+    };
+    for seq in 0..u64::try_from(full_units).unwrap() {
+        let unit = publisher
+            .admit(tx, vec![7; unit_bytes], DataSendOptions::default(), now)
+            .unwrap();
+        assert_eq!(unit.unit_seq, seq);
+        assert_eq!(publisher.acknowledge(tx, ack(seq), now), Ok(true));
+    }
+    assert_eq!(
+        publisher.admit(tx, vec![7; over], DataSendOptions::default(), now),
+        Err(Error::Capacity)
+    );
+    let tail = publisher
+        .admit(tx, vec![9; tail_bytes], DataSendOptions::default(), now)
+        .unwrap();
+    assert_eq!(tail.unit_seq, u64::try_from(full_units).unwrap());
+    assert_eq!(usize::from(tail.fragment_count), tail_count);
+    assert_eq!(publisher.acknowledge(tx, ack(tail.unit_seq), now), Ok(true));
+
+    let before_expiry = LIFETIME.saturating_sub(Duration::from_millis(1));
+    assert_eq!(
+        publisher.admit(tx, vec![], DataSendOptions::default(), before_expiry),
+        Err(Error::Capacity)
+    );
+    assert_eq!(publisher.deadline(), Some(LIFETIME));
+    assert_eq!(publisher.next_action(LIFETIME), Ok(None));
+    let fresh = publisher
+        .admit(
+            tx,
+            vec![7; unit_bytes],
+            DataSendOptions::default(),
+            LIFETIME,
+        )
+        .unwrap();
+    assert_eq!(fresh.unit_seq, tail.unit_seq.checked_add(1).unwrap());
 }
 
 #[test]

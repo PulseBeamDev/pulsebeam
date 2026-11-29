@@ -65,6 +65,8 @@ rust_shared_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
 )
 
+test_suite(name = "data_mode_proof", tests = [":unit_tests"])
+
 standalone_kani_test(
     name = "data_assembly_proof",
     main = "qa/data_assembly_contract.py",

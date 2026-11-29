@@ -8,6 +8,7 @@ use std::{
 };
 
 mod catalog;
+mod cutoff;
 mod native_service;
 pub(crate) mod operator;
 pub(crate) mod ownership;
@@ -518,14 +519,7 @@ struct PublicationCutoff {
 struct NativeDeletionCompletion {
     bytes: usize,
     publication: Option<PublicationCutoff>,
-    ownership: Option<OwnershipCutoff>,
-}
-
-#[derive(Debug)]
-struct OwnershipCutoff {
-    ticket: ownership::Ticket,
-    incarnation: ownership::Incarnation,
-    success: bool,
+    ownership: Option<cutoff::Completion>,
 }
 
 struct PendingMaterialization {
@@ -2777,88 +2771,17 @@ impl ControllerActor {
         }
     }
 
-    fn advance_incarnation_cutoffs(&mut self) {
-        for _ in 0..API_COMMAND_BUDGET {
-            let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
-                break;
-            };
-            let bytes = self
-                .updates
-                .len()
-                .saturating_mul(
-                    std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                        .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>()),
-                )
-                .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
-                .saturating_add(ticket.retained_bytes());
-            let mut acks = Vec::new();
-            if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-                || self
-                    .updates
-                    .get(incarnation.transport.shard().index())
-                    .is_none()
-                || self
-                    .updates
-                    .iter()
-                    .any(crate::shard_update::ShardUpdateWriter::is_closed)
-                || acks.try_reserve_exact(self.updates.len()).is_err()
-            {
-                break;
-            }
-            self.ownership.start_retirement(&ticket);
-            self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
-            self.publish_staged();
-            let generation = self.lifecycle.next_generation();
-            for (index, writer) in self.updates.iter_mut().enumerate() {
-                acks.push(writer.stage_cutoff(generation));
-                tracing::trace!(target: log::ADMISSION_REFINEMENT,
-                    event = "cutoff_requested", predecessor = %incarnation.connection,
-                    shard = index, generation);
-                let Some(touched) = self.update_touched.get_mut(index) else {
-                    pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
-                };
-                *touched = true;
-            }
-            self.publish_staged();
-            let completed = self.deletion_tx.clone();
-            pulsebeam_runtime::task::spawn(async move {
-                let success = drain_cutoffs_reporting(&mut acks, |shard, accepted| {
-                    tracing::trace!(target: log::ADMISSION_REFINEMENT,
-                        event = "cutoff_observed", predecessor = %incarnation.connection,
-                        shard, generation, accepted);
-                })
-                .await;
-                let _ = completed
-                    .send(NativeDeletionCompletion {
-                        bytes,
-                        publication: None,
-                        ownership: Some(OwnershipCutoff {
-                            ticket,
-                            incarnation,
-                            success,
-                        }),
-                    })
-                    .await;
-            });
-        }
-    }
-
     fn release_deletion(&mut self, completed: NativeDeletionCompletion) {
         self.deletion_bytes = self
             .deletion_bytes
             .checked_sub(completed.bytes)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("native deletion credit released twice"));
         if let Some(result) = completed.ownership
-            && self.ownership.finish_retirement(
-                &result.ticket,
-                result.incarnation,
-                result.success,
-                pulsebeam_runtime::time::Instant::now(),
-            )
+            && let Some(incarnation) = result.finish(&mut self.ownership, Instant::now())
         {
             tracing::trace!(target: log::ADMISSION_REFINEMENT,
-                event = "retired", predecessor = %result.incarnation.connection);
-            self.publisher_handoffs.cutoff_applied(result.incarnation);
+                event = "retired", predecessor = %incarnation.connection);
+            self.publisher_handoffs.cutoff_applied(incarnation);
         }
         if let Some(result) = completed.publication
             && let Some(meta) = self
@@ -4953,19 +4876,10 @@ fn describe_controller_metrics() {
 }
 
 async fn drain_cutoffs(acks: &mut Vec<oneshot::Receiver<()>>) -> bool {
-    drain_cutoffs_reporting(acks, |_, _| {}).await
-}
-
-async fn drain_cutoffs_reporting(
-    acks: &mut Vec<oneshot::Receiver<()>>,
-    mut observe: impl FnMut(usize, bool),
-) -> bool {
     let mut success = true;
     while let Some(ack) = acks.last_mut() {
-        let accepted = ack.await.is_ok();
+        success &= ack.await.is_ok();
         acks.pop();
-        observe(acks.len(), accepted);
-        success &= accepted;
     }
     success
 }
@@ -7125,8 +7039,16 @@ mod replacement_tests {
         ));
         assert_eq!(shards[1].apply_updates(1), 1);
         let completed = actor.deletion_rx.recv().await.unwrap();
+        let (ticket, predecessor, generation) = completed.ownership.as_ref().unwrap().binding();
+        assert_eq!(ticket, &old_ticket);
+        assert_eq!(predecessor, incarnation);
+        assert!(generation > 0);
         actor.release_deletion(completed);
         assert!(!actor.ownership.has_incarnation(incarnation));
+        assert!(
+            actor.deletion_rx.try_recv().is_err(),
+            "no second batch completion"
+        );
         assert_eq!(actor.deletion_bytes, 0);
         actor
             .ownership
@@ -9808,11 +9730,11 @@ mod replacement_tests {
         let cutoff = |success| NativeDeletionCompletion {
             bytes: 0,
             publication: None,
-            ownership: Some(OwnershipCutoff {
-                ticket: ticket.clone(),
+            ownership: Some(cutoff::Completion::for_test(
+                ticket.clone(),
                 incarnation,
                 success,
-            }),
+            )),
         };
         actor.ownership.start_retirement(&ticket);
         actor.release_deletion(cutoff(false));

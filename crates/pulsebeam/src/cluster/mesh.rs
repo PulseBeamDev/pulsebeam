@@ -77,6 +77,15 @@ pub(crate) struct Member {
     pub(crate) generation: NonZeroU64,
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_member(node: u8, generation: NonZeroU64) -> Member {
+    // Canonical UUIDv7 shape, with a stable identity and ordering in each fixture.
+    Member {
+        node: NodeId::from_bytes([node, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        generation,
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Advertisement {
     pub(super) origin: Member,

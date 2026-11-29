@@ -53,6 +53,18 @@ def tlc(sources, config, properties, *, check_deadlock=True):
                  {"tlc": "2.19 (5a47802)"}, properties, config)
 
 
+def rtp_packet(harness, unwind, claims):
+    return Proof("kani", ("crates/pulsebeam-transport/tests/fuzz/rtp_bounds_proof.rs",
+                           "crates/pulsebeam-transport/src/dtls_srtp/packet.rs"),
+                 ("--harness", harness, *KANI_FLAGS, "--unwind", str(unwind), *KANI_TARGET),
+                 KANI_TOOLS, tuple(f"{harness}: {claim}" for claim in claims))
+
+
+RTP_PACKET_FIELDS = ("exact acceptance and error partition", "exact payload and padding range",
+                     "exact field projection in network order")
+RTP_EXTENSION_CLAIMS = ("exact recognized profile dispatch", "exact extension transition and value span",
+                        "iterator stops or strictly consumes its bounded suffix", "extension element fits exactly",
+                        "incomplete extension refused")
 ADMISSION = "crates/pulsebeam/qa/admission/"
 ADMISSION_SAFETY = ("TypeOK", "ReservationMatchesSelected", "CommittedWithReservation", "ExclusivePhysicalOwner",
                     "ObservedCutoffMatchesAttempt")
@@ -88,6 +100,27 @@ PROOFS = {
         ("--harness", "rtp_sequence_byte_order", *KANI_FLAGS, "--unwind", "4", *KANI_TARGET), KANI_TOOLS,
         ("RTP sequence octets match network order", "truncated RTP header is rejected",
          "distinct sequence octets reached")),
+    "//crates/pulsebeam-transport:rtcp_compound_iteration_proof": Proof("kani", (
+        "crates/pulsebeam-transport/tests/fuzz/rtcp_compound_proof.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/packet.rs"),
+        ("--harness", "compound_iteration", *KANI_FLAGS, "--unwind", "5", *KANI_TARGET),
+        KANI_TOOLS, tuple(f"compound_iteration: {claim}" for claim in (
+            "only the empty input fails compound construction", "exact member error or body span and fields",
+            "cursor and report count match exact progress or terminal framing error",
+            "end of iteration stays terminal", "multiple members accepted",
+            "trailing partial header terminates", "trailing partial body terminates",
+            "nonfinal padding rejected", "final padding accepted",
+            "accepted member follows rejected framed member"))),
+    "//crates/pulsebeam-transport:rtp_short_datagrams_proof": rtp_packet("short_datagrams", 4,
+        (*RTP_PACKET_FIELDS, "short extension yields no elements", "minimal header accepted",
+         "complete length rejected", "empty extension accepted")),
+    "//crates/pulsebeam-transport:rtp_csrc_and_padding_proof": rtp_packet("csrc_and_padding", 4,
+        (*RTP_PACKET_FIELDS, "all CSRCs and maximum padding fit",
+         "padding rejected independently of CSRC length", "partial CSRC list rejected")),
+    "//crates/pulsebeam-transport:rtp_extension_one_byte_proof": rtp_packet(
+        "extension_one_byte", 4, RTP_EXTENSION_CLAIMS),
+    "//crates/pulsebeam-transport:rtp_extension_two_byte_proof": rtp_packet(
+        "extension_two_byte", 4, RTP_EXTENSION_CLAIMS),
     "//crates/pulsebeam-auth:grant_projection_proof": Proof("kani", (
         "crates/pulsebeam-auth/qa/grant_projection_proof.rs", "crates/pulsebeam-core/src/auth/projection.rs"),
         (*KANI_FLAGS, *KANI_TARGET, "preserves_grant_scope"), KANI_TOOLS,
@@ -125,10 +158,21 @@ PROOFS = {
         "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
+    "//crates/pulsebeam:ownership_physical_index_proof": verus(
+        "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
+        "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),
+    "//crates/pulsebeam:replacement_ack_refinement": Proof("verus", (
+        "crates/pulsebeam/src/control/controller/cutoff/ack.rs",
+        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_effect_refinement.rs",
+    ), VERUS_FLAGS, VERUS_TOOLS,
+        ("cutoff_ack_refines_step: issuance and exact one-shot ACK accounting against RequestCutoff and ObserveCutoff",)),
     "//crates/pulsebeam:replacement_edge_view": verus(ADMISSION + "replacement_relation.rs",
         "edge_next: exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings"),
     "//crates/pulsebeam:replacement_invariant_proof": verus(ADMISSION + "replacement_relation.rs",
         "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
+    "//crates/pulsebeam:media_permit_admission_proof": verus(
+        "crates/pulsebeam/src/control/controller/regional_routing/media_permit/permit_check.rs",
+        "permit_check: exact admission and remaining lease time after the checked path and signed window"),
     "//crates/pulsebeam:mesh_lifecycle_transition_proof": verus("crates/pulsebeam/src/cluster/mesh/lifecycle.rs",
         "route_action: one-second live-route hold and disjoint nonduplicate standby paths"),
     "//crates/pulsebeam:mesh_path_proof": verus("crates/pulsebeam/src/cluster/mesh/search.rs",
@@ -149,11 +193,27 @@ PROOFS = {
                                                  ("TypeOK", "Settled")),
     "//crates/pulsebeam:regional_boot_model": tlc((ADMISSION + "RegionalBoot.tla",), "conditional-direct-progress.cfg",
         ("TypeOK", "OwnerAgreement", "DurablePublication", "MonotoneAuthority", "ConditionalProgress")),
+    "//crates/pulsebeam:declaration_cut_model": tlc(
+        ("crates/pulsebeam/qa/declarations/DeclarationCut.tla",), "cut.cfg",
+        ("TypeOK", "ScopedBound", "FinalProvenance", "CutStep", "OwnerAgreement"), check_deadlock=False),
+    "//crates/pulsebeam:declaration_association_model": tlc(
+        ("crates/pulsebeam/qa/declarations/DeclarationAssociation.tla",), "association.cfg",
+        ("TypeOK", "AssociationAgreement", "FifoOrder", "ScopedWithdraw", "Recovery"), check_deadlock=False),
+    "//crates/pulsebeam:mesh_exchange_proof": tlc(
+        ("crates/pulsebeam/qa/mesh/MeshExchangeRefinement.tla", "crates/pulsebeam/qa/mesh/MeshSync.tla"),
+        "mesh-edges.cfg", ("ProjectionOK", "MonotoneEnrollment"), check_deadlock=False),
+    "//crates/pulsebeam:mesh_sync_model": tlc(
+        ("crates/pulsebeam/qa/mesh/MeshSync.tla",), "mesh-sync.cfg",
+        ("TypeOK", "BilateralEdgeAdmission", "MonotoneEnrollment", "ConditionalConvergence"), check_deadlock=False),
+    "//crates/pulsebeam:routed_discovery_model": tlc(
+        ("crates/pulsebeam/qa/routed_discovery/RoutedDiscovery.tla",), "safety.cfg",
+        ("TypeOK", "Scoped", "DurablyBacked", "QualifiedAvailability")),
 }
 
 SIM_MANIFEST = r"simulations/run-[^/]+/manifest\.json"
 REGIONAL_MANIFEST = r"regional-replay-[^/]+/nominal/" + SIM_MANIFEST
 REQUIRED_CHECKS = {
+    "//agents/pulsebeam-agent-core:unit_tests",
     "//crates/pulsebeam:cluster_tests",
     "//crates/pulsebeam:transport_conformance",
     "//crates/pulsebeam:unit_tests",

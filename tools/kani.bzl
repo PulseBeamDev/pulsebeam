@@ -19,15 +19,15 @@ _RUNTIME = [
     "@nix_sdk//:proof_runtime",
 ]
 
-def standalone_kani_test(name, main, sources, deps = []):
-    args = []
+def standalone_kani_test(name, main, sources, deps = [], args = []):
+    input_args = []
     for key, target in (_TOOLS | sources).items():
-        args.extend(["--" + key, "$(rootpath %s)" % target])
+        input_args.extend(["--" + key, "$(rootpath %s)" % target])
     py_test(
         name = name,
         srcs = [main],
         main = main,
-        args = args,
+        args = input_args + args,
         data = _TOOLS.values() + sources.values() + _RUNTIME,
         size = "small",
         target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],

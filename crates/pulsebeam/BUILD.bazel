@@ -125,10 +125,75 @@ filegroup(
     ]
 ]
 
+[
+    py_test(
+        name = name,
+        srcs = [
+            "qa/admission/admission_model_contract.py",
+            "qa/admission/regional_boot_contract.py",
+            "qa/declarations/declaration_cut_contract.py",
+        ],
+        main = "qa/declarations/declaration_cut_contract.py",
+        imports = ["qa/admission"],
+        size = "small",
+        args = [
+            "$(rootpath @admission_model_tools//:bin/tlc)",
+            "$(rootpath %s)" % model,
+            "$(rootpath :cluster_tests)",
+        ],
+        data = [
+            model,
+            ":cluster_tests",
+            "@admission_model_tools//:bin/tlc",
+            "@admission_model_tools//:share/java/tla2tools.jar",
+        ],
+        tags = ["no-remote-exec"],
+        deps = ["//tools:proof_receipt"],
+        target_compatible_with = ["@platforms//os:linux"],
+    )
+    for name, model in [
+        ("declaration_cut_model", "qa/declarations/DeclarationCut.tla"),
+        ("declaration_association_model", "qa/declarations/DeclarationAssociation.tla"),
+    ]
+]
+
+test_suite(
+    name = "declaration_cut_proof",
+    tests = [":declaration_cut_model", ":declaration_association_model"],
+)
+
 verus_proof_test(
     name = "replacement_invariant_proof",
     main = "qa/admission/replacement_invariant_contract.py",
     source = "qa/admission/replacement_relation.rs",
+)
+
+py_test(
+    name = "routed_discovery_model",
+    size = "small",
+    srcs = [
+        "qa/admission/admission_model_contract.py",
+        "qa/admission/regional_boot_contract.py",
+        "qa/routed_discovery/routed_discovery_contract.py",
+    ],
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/routed_discovery/RoutedDiscovery.tla)",
+        "$(rootpath :cluster_tests)",
+        "$(rootpath :unit_tests)",
+    ],
+    data = [
+        ":cluster_tests",
+        ":unit_tests",
+        "qa/routed_discovery/RoutedDiscovery.tla",
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+    ],
+    imports = ["qa/admission"],
+    main = "qa/routed_discovery/routed_discovery_contract.py",
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//tools:proof_receipt"],
 )
 
 rust_binary(
@@ -148,6 +213,36 @@ verus_proof_test(
     main = "qa/admission/replacement_invariant_contract.py",
     source = "qa/admission/replacement_relation.rs",
     stable_erasure = ":replacement_edge_export",
+)
+
+verus_proof_test(
+    name = "replacement_ack_refinement",
+    main = "qa/admission/replacement_effect_contract.py",
+    source = "src/control/controller/cutoff/ack.rs",
+    fragments = [
+        "qa/admission/replacement_relation.rs",
+        "qa/admission/replacement_effect_refinement.rs",
+    ],
+)
+
+py_test(
+    name = "replacement_delayed_owner_ack",
+    srcs = [
+        "qa/admission/admission_model_contract.py",
+        "qa/admission/regional_boot_contract.py",
+        "qa/admission/replacement_effect_witness.py",
+    ],
+    main = "qa/admission/replacement_effect_witness.py",
+    imports = ["qa/admission"],
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
+    deps = ["//tools:proof_receipt"],
+    size = "small",
+)
+
+test_suite(
+    name = "replacement_effect_proof",
+    tests = [":replacement_ack_refinement", ":replacement_delayed_owner_ack"],
 )
 
 verus_proof_test(
@@ -173,6 +268,74 @@ test_suite(
     # The arithmetic proof composes with the real reservation and held-frame
     # tests in the existing unit owner.
     tests = [":result_credit_numeric_proof", ":unit_tests"],
+)
+
+py_test(
+    name = "mesh_sync_model",
+    srcs = [
+        "qa/admission/admission_model_contract.py",
+        "qa/mesh/mesh_sync_contract.py",
+    ],
+    main = "qa/mesh/mesh_sync_contract.py",
+    size = "small",
+    imports = ["qa/admission"],
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/mesh/MeshSync.tla)",
+    ],
+    data = [
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+        "qa/mesh/MeshSync.tla",
+    ],
+    tags = ["no-remote-exec"],
+    deps = ["//tools:proof_receipt"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+py_test(
+    name = "mesh_exchange_proof",
+    srcs = [
+        "qa/admission/admission_model_contract.py",
+        "qa/mesh/mesh_exchange_proof.py",
+    ],
+    main = "qa/mesh/mesh_exchange_proof.py",
+    size = "small",
+    imports = ["qa/admission"],
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath qa/mesh/MeshExchangeRefinement.tla)",
+        "$(rootpath qa/mesh/MeshSync.tla)",
+        "$(rootpath :cluster_tests)",
+        "$(rootpath :unit_tests)",
+    ],
+    data = [
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+        "qa/mesh/MeshExchangeRefinement.tla",
+        "qa/mesh/MeshSync.tla",
+        ":cluster_tests",
+        ":unit_tests",
+    ],
+    tags = ["no-remote-exec"],
+    deps = ["//tools:proof_receipt"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+verus_proof_test(
+    name = "ownership_physical_index_proof",
+    main = "qa/admission/physical_index_contract.py",
+    source = "src/control/controller/ownership/physical_index.rs",
+)
+
+test_suite(
+    name = "ownership_ledger_proof",
+    tests = [
+        ":admission_credit_proof",
+        ":ownership_physical_index_proof",
+        ":result_credit_proof",
+        ":ticket_ledger_proof",
+    ],
 )
 
 verus_proof_test(
@@ -233,6 +396,26 @@ py_test(
 test_suite(
     name = "protection_envelope_proof",
     tests = [":protection_envelope_numeric_proof", ":protection_envelope_owner"],
+)
+
+verus_proof_test(
+    name = "media_permit_admission_proof",
+    main = "qa/media_permit/permit_check_contract.py",
+    source = "src/control/controller/regional_routing/media_permit/permit_check.rs",
+)
+
+py_test(
+    name = "media_permit_owner",
+    srcs = ["qa/media_permit/permit_check_owner.py"],
+    main = "qa/media_permit/permit_check_owner.py",
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
+    size = "small",
+)
+
+test_suite(
+    name = "media_permit_proof",
+    tests = [":media_permit_admission_proof", ":media_permit_owner"],
 )
 
 filegroup(

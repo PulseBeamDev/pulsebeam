@@ -327,6 +327,9 @@ impl Exchange {
 }
 
 #[cfg(test)]
+mod association_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cluster::declarations::Kind;
