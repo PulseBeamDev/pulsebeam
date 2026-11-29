@@ -3999,7 +3999,11 @@ async fn execute_plan(
                 );
                 if let Some(claims) = media_claims.as_deref_mut() {
                     claims.push(MediaClaim::observe(
-                        handles, publisher, participant, false, *min_frames,
+                        handles,
+                        publisher,
+                        participant,
+                        false,
+                        *min_frames,
                     )?);
                 }
             }
@@ -4219,7 +4223,11 @@ async fn execute_plan(
                 }
                 if let Some(claims) = media_claims.as_deref_mut() {
                     claims.push(MediaClaim::observe(
-                        handles, publisher, participant, true, *min_frames,
+                        handles,
+                        publisher,
+                        participant,
+                        true,
+                        *min_frames,
                     )?);
                 }
             }

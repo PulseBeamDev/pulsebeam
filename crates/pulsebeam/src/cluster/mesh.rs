@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{MAX_PROVISIONED_PEERS, declarations::Role};
 
 mod exchange;
+mod search;
 pub(crate) use exchange::{Exchange, Outbound};
 
 pub(crate) struct Port {
@@ -63,7 +64,7 @@ impl SimLinkCost {
     }
 }
 
-pub(super) const MAX_MEMBERS: usize = 64;
+pub(super) const MAX_MEMBERS: usize = search::MAX_MEMBERS;
 const HOLD: Duration = Duration::from_secs(1);
 
 pub(super) const fn default_link_cost() -> NonZeroU16 {
@@ -115,13 +116,22 @@ impl<'a> Graph<'a> {
             .filter(|report| report.origin == member)
     }
 
-    fn cost(&self, a: &Advertisement, b: &Advertisement) -> Option<u32> {
-        if !a.role.adjacent(b.role) {
-            return None;
-        }
-        let outgoing = a.neighbors.get(&b.origin)?;
-        let incoming = b.neighbors.get(&a.origin)?;
-        Some(u32::from(outgoing.max(incoming).get()))
+    fn cost(a: &Advertisement, b: &Advertisement) -> Option<NonZeroU16> {
+        let outgoing = a
+            .neighbors
+            .get(&b.origin)
+            .copied()
+            .map_or(0, NonZeroU16::get);
+        let incoming = b
+            .neighbors
+            .get(&a.origin)
+            .copied()
+            .map_or(0, NonZeroU16::get);
+        NonZeroU16::new(search::bilateral_weight(
+            a.role.adjacent(b.role),
+            outgoing,
+            incoming,
+        ))
     }
 
     fn carries(&self, source: Member, path: &[Member]) -> bool {
@@ -132,7 +142,7 @@ impl<'a> Graph<'a> {
             let Some(to) = self.advertisement(node) else {
                 return false;
             };
-            if self.cost(from, to).is_none()
+            if Self::cost(from, to).is_none()
                 || (index < path.len().saturating_sub(1) && to.role != Role::Router)
             {
                 return false;
@@ -160,48 +170,58 @@ impl<'a> Graph<'a> {
         .remove(&destination)
     }
 
+    // The permit predicate describes a fixed directed graph for this search.
     fn shortest_paths_with(
         &self,
         source: Member,
         permits: impl Fn(Member, Member) -> bool,
     ) -> BTreeMap<Member, Vec<Member>> {
-        let mut routes = BTreeMap::new();
-        if self.advertisement(source).is_none() {
-            return routes;
-        }
-        let mut candidates = BTreeMap::from([(source, (0u32, Vec::new()))]);
-        while let Some((&best, _)) = candidates.iter().min_by(|(_, a), (_, b)| a.cmp(b)) {
-            let Some((distance, path)) = candidates.remove(&best) else {
-                break;
-            };
-            let Some(origin) = self.advertisement(best) else {
-                continue;
-            };
-            if best == source || origin.role == Role::Router {
-                for &peer in origin.neighbors.keys() {
-                    if peer == source || routes.contains_key(&peer) || !permits(best, peer) {
-                        continue;
-                    }
-                    let Some(cost) = self
-                        .advertisement(peer)
-                        .and_then(|report| self.cost(origin, report))
-                    else {
-                        continue;
-                    };
-                    let mut next = path.clone();
-                    next.push(peer);
-                    let option = (distance.saturating_add(cost), next);
-                    let current = candidates.entry(peer).or_insert_with(|| option.clone());
-                    if option < *current {
-                        *current = option;
-                    }
+        // Unique NodeIds make map order identical to Member order.
+        let members: Vec<_> = self.0.values().copied().collect();
+        let index_of = |member| members.binary_search_by_key(&member, |report| report.origin);
+        let Ok(source_index) = index_of(source) else {
+            return BTreeMap::new();
+        };
+
+        let mut weights = vec![vec![0; members.len()]; members.len()];
+        for (from, row) in members.iter().zip(&mut weights) {
+            for &peer in from.neighbors.keys() {
+                let Ok(to_index) = index_of(peer) else {
+                    continue;
+                };
+                if let (Some(to), Some(weight)) = (members.get(to_index), row.get_mut(to_index))
+                    && let Some(cost) = Self::cost(from, to)
+                    && permits(from.origin, to.origin)
+                {
+                    *weight = cost.get();
                 }
             }
-            if best != source {
-                routes.insert(best, path);
-            }
         }
-        routes
+        let network = search::Network {
+            weights,
+            routers: members
+                .iter()
+                .map(|report| report.role == Role::Router)
+                .collect(),
+        };
+
+        members
+            .iter()
+            .zip(search::shortest_paths(&network, source_index))
+            .enumerate()
+            .filter_map(|(destination, (report, label))| {
+                if destination == source_index {
+                    return None;
+                }
+                let path = label?
+                    .hops
+                    .into_iter()
+                    .skip(1)
+                    .map(|hop| members.get(hop).map(|report| report.origin))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((report.origin, path))
+            })
+            .collect()
     }
 }
 

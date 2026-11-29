@@ -5,6 +5,7 @@ pub(crate) mod boot_announcement;
 mod config;
 pub(crate) mod declarations;
 mod generation_floor;
+mod generation_floor_transition;
 pub(crate) mod handoff;
 mod hierarchy;
 mod identity;

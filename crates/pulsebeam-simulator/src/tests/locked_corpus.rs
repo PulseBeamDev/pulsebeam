@@ -124,16 +124,11 @@ pub(super) fn authored_seed() -> bool {
     sim_seed() == SIM_SEED
 }
 
-pub(super) fn properties(family: &str) -> Option<&'static [Property]> {
-    std::env::var_os("PULSEBEAM_SIM_REGRESSIONS")
-        .is_none()
-        .then(|| {
-            corpus()
-                .property_families
-                .get(family)
-                .expect("locked property strategy family")
-                .as_slice()
-        })
+pub(super) fn properties(family: &str) -> &'static [Property] {
+    corpus()
+        .property_families
+        .get(family)
+        .expect("locked property strategy family")
 }
 
 pub(super) fn histories() -> &'static [Program] {

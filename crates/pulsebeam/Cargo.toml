@@ -80,6 +80,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "aw
 tokio-stream = "0.1.18"
 tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "transport", "tls-aws-lc"] }
 tonic-prost = "0.14.9"
+vstd = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { version = "0.14.9", default-features = false, features = ["transport"] }

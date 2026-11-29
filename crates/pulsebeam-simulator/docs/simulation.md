@@ -27,8 +27,9 @@ the raw test binary. A subprocess fixture is marked ignored and executed by its
 parent with the required inputs, not counted as independent passing coverage.
 
 One simulation seed controls clock hooks, process randomness, network impairment
-and the proptest generator. Replay the exact case and seed printed on failure.
-A seed-dependent failure is a reproducible behavior difference, not flakiness.
+and Bolero generation. Replay the exact case and seed for ordinary scenarios, or
+use the retained concrete input for a generated failure. A seed-dependent failure
+is a reproducible behavior difference, not flakiness.
 Advisory sweeps discover inputs to retain; they are not additional merge gates.
 
 For measurements spanning turmoil hosts, use the shared simulated
@@ -103,15 +104,14 @@ for every intentional bystander.
 
 ## Retain and replay generated failures
 
-`src/tests/properties.regressions` is the declared committed corpus. Its entries
-are proptest RNG states evaluated under each current strategy family, not
-serialized historical scenarios. Historical shrink comments describe the former
-generator and are not current scenario fixtures.
+`src/tests/locked-corpus.json` contains the required concrete property scenarios
+and intent histories. The historical RNG file identifies their original cases;
+the simulator does not interpret those RNG states.
 
-The persistence adapter copies that corpus into a writable per-family
-`.regressions` artifact. The runner gives each case its own output directory;
-new minimized failures are appended there, never written into tracked source.
-The printed `[simulation-regressions]` line identifies the artifact.
+A property failure writes `property-incident.scenario.json` to its owned output
+directory. It contains both the original and reduced scenario, the exact case
+and simulation seed, and the failure signature. Reduction accepts a candidate
+only if it reproduces the same phase, reached assertions and first diagnostic.
 
 Every owner test, replay and sweep invocation prints `[simulation-artifacts]`
 with its unique owned run directory. Bazel test actions own this directory under
@@ -123,8 +123,8 @@ evidence does not itself change the recorded source candidate.
 
 The runner selects every non-ignored case by default. `--filter`, `--exact` and
 seed replay remain supported; `--mode` and the separate simulator `:slow` target
-are retired. Ordinary version 5 and calibration version 6 bundles omit workload
-modes and retain the owning replay target. Membership bundles point to
+are retired. Ordinary version 7 and calibration version 8 bundles retain the
+owning replay target. Membership bundles point to
 `:membership_replay`, not the media executable. An earlier version or wrong owner
 fails before discovery; use the original source candidate and owner for old bundles.
 
@@ -136,10 +136,10 @@ The run retains:
 - `replay.json`: the run selection and replay inputs. Each `case-NNNN/` has its
   own exact-case `replay.json` and `result.json`; per-case results also remain
   available if a campaign is interrupted before its final manifest update.
-- `inputs/supplied.regressions`, when provided: captured before discovery and
-  consumed from that copy by every child, not from the original external path.
+- The supplied replay input, when provided: captured before discovery and
+  consumed from that copy, not from the original external path.
 - For each failed case, `trace.log` with complete combined stdout/stderr and
-  `outputs/` containing the emitted family corpus and any other case artifacts.
+  `outputs/` containing the concrete incident and any other case artifacts.
   Failed discovery retains its trace and owned discovery outputs. Launch errors
   and host timeouts retain available diagnostics; timeouts kill the process group.
 
@@ -169,32 +169,24 @@ point at the run or one case:
 ./bazel run //:replay -- --replay-bundle /absolute/path/to/run/case-0000
 ```
 
-Replay restores the recorded selection, explicit `RUST_LOG` and proptest
-settings, including their absence, and verifies the captured corpus checksum.
+Replay restores the recorded selection and explicit replay settings, including
+their absence, and verifies the captured input checksum.
 Replay requires matching simulator, interpreter, runner and declared helper
 contents. The media owner includes its incident-report CLI; membership has no
 such input. Calibration also pins its classifier and selected transform. The
 runner does not read `.git`, and equivalent runtime contents may be used in a
 different checkout. Keep the invoking Bazel build-event stream with the test
 outputs for checkout attribution and cache status. It is separate from the
-bundle, which does not package sources, binaries or toolchains. RNG states
-remain subject to the current strategy; bundles do not preserve historical
-semantic scenarios that the case did not serialize.
+bundle, which does not package sources, binaries or toolchains. Legacy bundles
+with RNG states must use their original runtime and do not guarantee the same
+scenarios after a generator change.
 
-To replay an emitted minimized corpus rather than the originally captured input,
-provide its absolute path while retaining the case and whole-run seed:
-
-```sh
-PULSEBEAM_SIM_REGRESSIONS=/absolute/path/to/family.regressions \
-  ./bazel run //:replay -- --seed <seed> --exact --filter <case>
-```
-
-Review retained RNG states and promote useful regressions into the committed
-corpus or a focused authored case. The isolated persistence proof exercises both
-committed input under a current strategy and a newly minimized artifact in a
-fresh process with no novel cases. Nightly seed sweeps upload the owned run
-evidence and summary even on failure. They preserve non-zero results but remain
-advisory searches, not merge correctness gates.
+For a property incident, use the exact-case bundle, not the bare JSON file.
+Replay checks both retained scenarios without generating novel cases. A
+reproduced failure still exits nonzero; the runner reports missing or different
+reproduction as an evidence error. Promote useful scenarios to a focused
+authored case. Nightly seed sweeps retain their evidence but are advisory,
+not merge correctness gates.
 
 ## Replay semantic intent histories
 

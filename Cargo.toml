@@ -43,6 +43,7 @@ repository = "https://github.com/PulseBeamDev/pulsebeam"
 license = "AGPL-3.0"
 
 [workspace.dependencies]
+vstd = "=0.0.0-2026-11-22-0344"
 pulsebeam-webrtc-sys = { version = "=0.9.0", path = "crates/pulsebeam-libwebrtc-sys" }
 arc-swap = "1.7.1"
 anyhow = "1"

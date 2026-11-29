@@ -3945,6 +3945,7 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
+ "vstd",
  "zerocopy",
 ]
 
@@ -4228,6 +4229,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "turmoil",
+ "vstd",
  "zerocopy",
 ]
 
@@ -4266,7 +4268,6 @@ dependencies = [
  "opus",
  "opusic-sys",
  "pin-project-lite",
- "proptest",
  "pulsebeam",
  "pulsebeam-agent-core",
  "pulsebeam-agent-native",
@@ -4281,6 +4282,7 @@ dependencies = [
  "pulsebeam-testdata",
  "pulsebeam-udp",
  "rand 0.10.2",
+ "rand_chacha 0.9.0",
  "rcgen",
  "reqwest",
  "serde",

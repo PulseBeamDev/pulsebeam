@@ -279,8 +279,6 @@ if blocked == ("discovery" if "--list" in sys.argv else "case"):
     signal.pause()
 
 if "--list" in sys.argv:
-    if os.environ.get("MUTATE_CORPUS"):
-        Path(os.environ["MUTATE_CORPUS"]).write_text("changed after capture")
     if os.environ.get("MUTATE_HISTORY"):
         Path(os.environ["MUTATE_HISTORY"]).write_text("changed after capture")
     if os.environ.get("FAIL_DISCOVERY"):
@@ -305,20 +303,16 @@ if os.environ.get("RENDEZVOUS"):
             assert pipe.read() == "ready"
 print("[scoreboard] case=" + name + " pid=" + str(os.getpid()))
 print("stderr evidence", file=sys.stderr)
-if os.environ.get("EXPECT_CORPUS"):
-    corpus = Path(os.environ["PULSEBEAM_SIM_REGRESSIONS"]).read_text()
-    assert corpus == os.environ["EXPECT_CORPUS"], corpus
-    print("captured corpus=" + corpus)
-    outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
-    (outputs / "family.regressions").write_text(corpus + "new minimized state")
-    (outputs / "scenario.json").write_text('{"scenario": "concrete"}')
-    (Path(os.environ["TEST_TMPDIR"]) / "nested.regressions").write_text(corpus)
-    assert os.environ["RUST_LOG"] == "off"
-    assert os.environ["PROPTEST_CASES"] == "3"
+outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
 if os.environ.get("EXPECT_HISTORY"):
     history = Path(os.environ["PULSEBEAM_SIM_HISTORY"]).read_text()
     assert history == os.environ["EXPECT_HISTORY"], history
+    (outputs / "concrete-replay.receipt").write_text("history\\n")
     print("captured history=" + history)
+    if os.environ.get("EXPECT_ARTIFACTS"):
+        assert os.environ["RUST_LOG"] == "off"
+        (outputs / "scenario.json").write_text('{"scenario": "diagnostics"}')
+        (Path(os.environ["TEST_TMPDIR"]) / "nearby.history").write_text(history)
 if os.environ.get("EMIT_HISTORY"):
     outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
     (outputs / "claim.original.history").write_text("original history")
@@ -327,6 +321,14 @@ if os.environ.get("EMIT_HISTORY"):
     (outputs / "claim.reduced.history").write_text(os.environ["EMIT_HISTORY"])
     if os.environ.get("EXTRA_REDUCTION"):
         (outputs / "second.reduced.history").write_text("ambiguous reduction")
+if os.environ.get("EXPECT_SCENARIO"):
+    incident = Path(os.environ["PULSEBEAM_SIM_PROPERTY_INCIDENT"]).read_text()
+    assert incident == os.environ["EXPECT_SCENARIO"], incident
+    (outputs / "concrete-replay.receipt").write_text("property\\n")
+    print("reproduced original and reduced scenario")
+if os.environ.get("EMIT_SCENARIO"):
+    outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
+    (outputs / "property-incident.scenario.json").write_text(os.environ["EMIT_SCENARIO"])
 if os.environ.get("LINK_ARTIFACT"):
     (Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]) / "linked-artifact").symlink_to(os.environ["LINK_ARTIFACT"])
 if os.environ.get("FAIL_CASE") == name:
@@ -443,11 +445,11 @@ class SimulationProcessesContract(unittest.TestCase):
             fresh = Path(destination)
             with tempfile.TemporaryDirectory() as original:
                 root = Path(original)
-                corpus = root / "external.regressions"
-                corpus.write_text("retained RNG input\n")
-                env = {"PULSEBEAM_SIM_REGRESSIONS": str(corpus), "EXPECT_CORPUS": corpus.read_text(),
-                       "RUST_LOG": "off", "PROPTEST_CASES": "3", "PRIVATE_TOKEN": "never retain this",
-                       "FAIL_CASE": "tests::first", "MUTATE_CORPUS": str(corpus)}
+                history = root / "external.history"
+                history.write_text("retained history input\n")
+                env = {"PULSEBEAM_SIM_HISTORY": str(history), "EXPECT_HISTORY": history.read_text(),
+                       "RUST_LOG": "off", "EXPECT_ARTIFACTS": "1", "PRIVATE_TOKEN": "never retain this",
+                       "FAIL_CASE": "tests::first", "MUTATE_HISTORY": str(history)}
                 result = self.run_fixture(root, "--filter", "tests::first", "--exact", "--seed", "73", "--history-search", "guided", env=env)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 bundle = next(root.glob("simulations/run-*"))
@@ -455,12 +457,10 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertEqual(manifest["proof"]["inputs"]["simulator"], RUNNER.sha256(root / "libtest"))
                 self.assertEqual(manifest["selection"]["from_seed"], 73)
                 self.assertEqual(manifest["selection"]["history_search"], "guided")
-                self.assertEqual(manifest["settings"], {"RUST_LOG": "off", "PROPTEST_CASES": "3"})
-                self.assertEqual(corpus.read_text(), "changed after capture")
-                case = bundle / "case-0000"
-                self.assertEqual((case / "outputs/family.regressions").read_text(), env["EXPECT_CORPUS"] + "new minimized state")
+                self.assertEqual(manifest["settings"], {"RUST_LOG": "off"})
+                self.assertEqual(history.read_text(), "changed after capture")
                 self.assertIn("outputs/scenario.json", manifest["cases"][0]["artifacts"])
-                self.assertIn("outputs/scratch/nested.regressions", manifest["cases"][0]["artifacts"])
+                self.assertIn("outputs/scratch/nearby.history", manifest["cases"][0]["artifacts"])
                 self.assertNotIn("never retain this", (bundle / "manifest.json").read_text())
                 replay_command = manifest["cases"][0]["replay"]
                 self.assertNotIn(str(bundle), replay_command)
@@ -474,15 +474,15 @@ class SimulationProcessesContract(unittest.TestCase):
             args = shlex.split(command)
             self.assertEqual(args[:4], ["./bazel", "run", "//:replay", "--"])
             replay = self.run_fixture(fresh, *args[4:],
-                                      env={"EXPECT_CORPUS": "retained RNG input\n", "RUST_LOG": "wrong",
-                                           "PROPTEST_CASES": "999", "FAIL_CASE": "tests::first"})
+                                      env={"EXPECT_HISTORY": "retained history input\n", "RUST_LOG": "wrong",
+                                           "EXPECT_ARTIFACTS": "1", "FAIL_CASE": "tests::first"})
             self.assertEqual(replay.returncode, 1, replay.stderr)
             new = next(fresh.glob("simulations/run-*"))
             record = json.loads((new / "manifest.json").read_text())["cases"][0]
             self.assertEqual(record["seed"], 73)
             self.assertEqual(json.loads((new / "manifest.json").read_text())["selection"]["history_search"], "guided")
             self.assertEqual(record["exit_status"], 7)
-            self.assertIn("captured corpus=retained RNG input", (new / "case-0000/trace.log").read_text())
+            self.assertIn("captured history=retained history input", (new / "case-0000/trace.log").read_text())
             binary = fresh / "libtest"
             original_bytes = binary.read_bytes()
             binary.write_bytes(original_bytes + b"\n# changed program\n")
@@ -490,7 +490,7 @@ class SimulationProcessesContract(unittest.TestCase):
             self.assertEqual(mismatch.returncode, 1)
             self.assertIn("recorded runtime proof", mismatch.stderr)
             binary.write_bytes(original_bytes)
-            (fresh / "portable/inputs/supplied.regressions").write_text("tampered")
+            (fresh / "portable/inputs/supplied.history").write_text("tampered")
             mismatch = self.run_fixture(fresh, "--replay-bundle", str(fresh / "portable"))
             self.assertEqual(mismatch.returncode, 1)
             self.assertIn("checksum mismatch", mismatch.stderr)
@@ -553,8 +553,59 @@ class SimulationProcessesContract(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("history input checksum mismatch", result.stderr)
 
+    def test_concrete_scenario_is_selected_and_runtime_bound_on_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            value = json.dumps({"family": "tests::first", "seed": 73,
+                                "original": "two-viewer plan", "reduced": "one-viewer plan"})
+            failure = {"FAIL_CASE": "tests::first"}
+            result = self.run_fixture(root, "--exact", "--filter", "tests::first", "--seed", "73",
+                                      env=failure | {"EMIT_SCENARIO": value})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            case = next(root.glob("simulations/run-*/case-*"))
+            first = json.loads((case / "replay.json").read_text())
+            self.assertIsNone(first["history"])
+            path = case / first["input"]["path"]
+            self.assertEqual(path.read_text(), value)
+            self.assertEqual(first["input"]["sha256"], hashlib.sha256(value.encode()).hexdigest())
+            result = self.run_fixture(root, "--replay-bundle", str(case), "--show-output",
+                                      env=failure | {"EXPECT_SCENARIO": value, RUNNER.PROPERTY_INPUT: "/missing/ambient"})
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("reproduced original and reduced scenario", result.stdout)
+            self.assertNotIn("simulation-infrastructure", result.stdout)
+            ignored = self.run_fixture(root, "--replay-bundle", str(case))
+            self.assertEqual(ignored.returncode, 1)
+            self.assertIn("did not confirm concrete replay", ignored.stdout)
+            raw = self.run_fixture(root, "--exact", "--filter", "tests::first", "--seed", "73",
+                                   env={RUNNER.PROPERTY_INPUT: str(path)})
+            self.assertEqual(raw.returncode, 1)
+            self.assertIn("require --replay-bundle", raw.stderr)
+            foreign = root / "foreign.json"
+            foreign.write_text(value)
+            for changed, message in [
+                ({"selection": first["selection"] | {"exact": False}}, "one exact case"),
+                ({"selection": first["selection"] | {"filter": "tests::second"}}, "recorded exact case"),
+                ({"selection": first["selection"] | {"from_seed": 72}}, "recorded simulation seed"),
+                ({"history": first["input"]}, "cannot consume both"),
+                ({"settings": {RUNNER.PROPERTY_INPUT: str(path)}}, "unsupported replay settings"),
+                ({"input": first["input"] | {"sha256": None}}, "checksum mismatch"),
+                ({"input": first["input"] | {"path": os.path.relpath(foreign, case)}}, "inside the owning run"),
+            ]:
+                with self.subTest(changed=changed):
+                    RUNNER.write_json(case / "replay.json", first | changed)
+                    result = self.run_fixture(root, "--replay-bundle", str(case))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn("[simulation-run]", result.stdout)
+            RUNNER.write_json(case / "replay.json", first)
+            with (root / "libtest").open("a") as binary:
+                binary.write("\n# changed executable identity\n")
+            result = self.run_fixture(root, "--replay-bundle", str(case))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("recorded runtime proof", result.stderr)
+
     def test_retention_errors_preserve_the_child_failure_and_complete_trace(self):
-        for kind, message in [("ambiguous", "ambiguous concrete history"),
+        for kind, message in [("ambiguous", "ambiguous concrete scenario"),
                               ("external-link", "inside owned outputs")]:
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -574,6 +625,9 @@ class SimulationProcessesContract(unittest.TestCase):
                 self.assertNotIn("history", record)
                 self.assertEqual((bundle / "case-0000/trace.log").read_text().count("full failure context"), 100)
                 self.assertNotIn(external.read_text(), json.dumps(record))
+                self.assertNotIn("replay", record)
+                self.assertFalse((bundle / "case-0000/replay.json").exists())
+                self.assertNotIn("After extraction:", result.stdout)
 
     def test_replay_rejects_unsupported_versions_without_discovery(self):
         with tempfile.TemporaryDirectory() as temp:

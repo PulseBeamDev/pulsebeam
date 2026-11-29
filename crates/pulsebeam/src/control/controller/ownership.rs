@@ -11,6 +11,7 @@ use pulsebeam_core::auth::{VerifiedAuthorization, VerifiedPrincipal};
 use pulsebeam_runtime::{rand::RngCore, time::Instant};
 use sha3::{Digest, Sha3_256};
 
+mod admission_credit;
 pub(crate) mod observations;
 pub(super) mod receipt;
 mod result;
@@ -24,6 +25,7 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, RoomId},
     route::NodeTransportAddress,
 };
+pub(crate) use admission_credit::MAX_RESULT_BYTES;
 pub(crate) use result::ResultBytes;
 use result::{CachedResult, ResultBudget, ResultReservation};
 
@@ -31,7 +33,6 @@ const FRESH_PER_PRINCIPAL: usize = 4;
 const FRESH_LIFETIME: Duration = Duration::from_secs(60);
 const RESULT_LIFETIME: Duration = Duration::from_secs(60);
 const IDLE_LIFETIME: Duration = Duration::from_secs(300);
-pub(crate) const MAX_RESULT_BYTES: usize = 1_048_576;
 pub(super) const MAX_WAITERS: usize = 4;
 
 /// Ordering of current joined claims for the same authenticated endpoint.
@@ -570,15 +571,14 @@ impl Authority {
     }
 
     fn admission_bytes(&self) -> Result<usize, Error> {
-        let bytes = self
-            .result_bytes
-            .checked_add(MAX_RESULT_BYTES)
-            .filter(|bytes| *bytes <= self.limits.result_bytes)
-            .ok_or(Error::Capacity)?;
-        if self.in_flight >= self.limits.in_flight || !self.result_budget.can_reserve() {
-            return Err(Error::Capacity);
-        }
-        Ok(bytes)
+        admission_credit::admission_credit(
+            self.result_bytes,
+            self.limits.result_bytes,
+            self.in_flight,
+            self.limits.in_flight,
+            self.result_budget.available_permits(),
+        )
+        .ok_or(Error::Capacity)
     }
 
     pub(crate) fn reserve_binding(&mut self) -> Result<(), Error> {

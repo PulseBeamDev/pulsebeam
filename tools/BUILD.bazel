@@ -1,3 +1,5 @@
+load("//tools:kani.bzl", "standalone_kani_test")
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen_toolchain")
 
@@ -221,73 +223,30 @@ test_suite(
     ],
 )
 
-py_test(
+verus_proof_test(
     name = "verus_host_contract",
-    srcs = ["//tools/verus:host_contract.py"],
     main = "//tools/verus:host_contract.py",
-    args = [
-        "--driver", "$(rootpath @verus_linux//:rust_verify)",
-        "--version", "$(rootpath @verus_linux//:version.json)",
-        "--z3", "$(rootpath @verus_linux//:z3)",
-        "--rustc", "$(rootpath @verus_sysroot//:bin/rustc)",
-        "--loader", "$(rootpath @nix_sdk//:lib/ld-linux-x86-64.so.2)",
-        "--patchelf", "$(rootpath @native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf)",
-        "--source", "$(rootpath //tools/verus:host_proof.rs)",
-        "--erased", "$(rootpath //tools/verus:host_erasure)",
-    ],
-    data = [
-        "//tools/verus:host_erasure",
-        "//tools/verus:host_proof.rs",
-        "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
-        "@nix_sdk//:lib/ld-linux-x86-64.so.2",
-        "@nix_sdk//:proof_runtime",
-        "@verus_linux//:proof_libraries",
-        "@verus_linux//:rust_verify",
-        "@verus_linux//:version.json",
-        "@verus_linux//:z3",
-        "@verus_sysroot//:bin/rustc",
-        "@verus_sysroot//:sysroot",
-    ],
-    deps = [":proof_receipt"],
-    size = "small",
-    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    source = "//tools/verus:host_proof.rs",
+    stable_erasure = "//tools/verus:host_erasure",
 )
 
 # Reuse the root formal owner; do not execute a second copy of its proof.
 test_suite(name = "verus_result_contract", tests = [":verus_host_contract"])
 
-py_test(
-    name = "kani_host_contract",
+py_library(
+    name = "kani_runner",
     srcs = ["kani/host_contract.py"],
-    main = "kani/host_contract.py",
-    args = [
-        "--driver", "$(rootpath @kani_linux//:bin/kani-driver)",
-        "--rustc", "$(rootpath @kani_sysroot//:bin/rustc)",
-        "--clang", "$(rootpath @llvm_toolchain_llvm//:bin/clang-20)",
-        "--loader", "$(rootpath @nix_sdk//:lib/ld-linux-x86-64.so.2)",
-        "--patchelf", "$(rootpath @native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf)",
-        "--harness", "$(rootpath kani/host_proof.rs)",
-        "--leaf", "$(rootpath //crates/pulsebeam-core:src/rtp_serial.rs)",
-    ],
-    data = [
-        "kani/host_proof.rs",
-        "//crates/pulsebeam-core:src/rtp_serial.rs",
-        "@kani_linux//:bin/kani-driver",
-        "@kani_linux//:executables",
-        "@kani_linux//:runtime",
-        "@kani_sysroot//:bin/rustc",
-        "@kani_sysroot//:sysroot",
-        "@llvm_toolchain_llvm//:bin/clang-20",
-        "@llvm_toolchain_llvm//:include",
-        "@native_agent_patchelf//:patchelf-0.17.2.4.data/scripts/patchelf",
-        "@nix_sdk//:lib/ld-linux-x86-64.so.2",
-        "@nix_sdk//:proof_headers",
-        "@nix_sdk//:proof_runtime",
-    ],
-    size = "small",
-    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
-    tags = ["block-network"],
+    imports = ["kani"],
     deps = [":proof_receipt"],
+)
+
+standalone_kani_test(
+    name = "kani_host_contract",
+    main = "kani/host_contract.py",
+    sources = {
+        "harness": "kani/host_proof.rs",
+        "leaf": "//crates/pulsebeam-core:src/rtp_serial.rs",
+    },
 )
 
 # The protocol checks execute with the same proof already selected by //:formal.

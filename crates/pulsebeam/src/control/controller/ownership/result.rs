@@ -65,8 +65,8 @@ impl ResultBudget {
         Self(std::sync::Arc::new(Semaphore::new(limit)))
     }
 
-    pub fn can_reserve(&self) -> bool {
-        self.0.available_permits() >= MAX_RESULT_BYTES
+    pub fn available_permits(&self) -> usize {
+        self.0.available_permits()
     }
 
     #[allow(

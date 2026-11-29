@@ -98,6 +98,151 @@ fn protection_skips_cheaper_routes_through_the_same_relay() {
 }
 
 #[test]
+fn every_four_member_route_matches_simple_path_enumeration() {
+    #[derive(Clone, Copy)]
+    enum Oracle {
+        Exact,
+        ReverseTie,
+        MinimumCost,
+        IgnoreGeneration,
+    }
+
+    fn routes(
+        reports: &[Advertisement; 4],
+        source: usize,
+        permits: &impl Fn(Member, Member) -> bool,
+        oracle: Oracle,
+    ) -> BTreeMap<Member, Vec<Member>> {
+        fn visit(
+            reports: &[Advertisement; 4],
+            path: &mut Vec<usize>,
+            distance: u32,
+            permits: &impl Fn(Member, Member) -> bool,
+            oracle: Oracle,
+            best: &mut BTreeMap<Member, (u32, Vec<Member>)>,
+        ) {
+            let origin = &reports[*path.last().unwrap()];
+            if path.len() > 1 {
+                let hops: Vec<_> = path[1..].iter().map(|&i| reports[i].origin).collect();
+                let candidate = (distance, hops);
+                let slot = best
+                    .entry(origin.origin)
+                    .or_insert_with(|| candidate.clone());
+                if candidate.0 < slot.0
+                    || (candidate.0 == slot.0
+                        && if matches!(oracle, Oracle::ReverseTie) {
+                            candidate.1 > slot.1
+                        } else {
+                            candidate.1 < slot.1
+                        })
+                {
+                    *slot = candidate;
+                }
+                if origin.role != Role::Router {
+                    return;
+                }
+            }
+            let weight = |ad: &Advertisement, to: Member| {
+                ad.neighbors
+                    .iter()
+                    .find(|(peer, _)| {
+                        **peer == to
+                            || (matches!(oracle, Oracle::IgnoreGeneration) && peer.node == to.node)
+                    })
+                    .map(|(_, cost)| u32::from(cost.get()))
+            };
+            for (index, next) in reports.iter().enumerate() {
+                if path.contains(&index)
+                    || (origin.role != Role::Router && next.role != Role::Router)
+                    || !permits(origin.origin, next.origin)
+                {
+                    continue;
+                }
+                let (Some(outbound), Some(inbound)) =
+                    (weight(origin, next.origin), weight(next, origin.origin))
+                else {
+                    continue;
+                };
+                let edge = if matches!(oracle, Oracle::MinimumCost) {
+                    outbound.min(inbound)
+                } else {
+                    outbound.max(inbound)
+                };
+                path.push(index);
+                visit(reports, path, distance + edge, permits, oracle, best);
+                path.pop();
+            }
+        }
+
+        let mut best = BTreeMap::new();
+        visit(reports, &mut vec![source], 0, permits, oracle, &mut best);
+        best.into_iter()
+            .map(|(dest, (_, hops))| (dest, hops))
+            .collect()
+    }
+
+    const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    let mut current = [member(), member(), member(), member()];
+    current.sort_unstable();
+    for member in &mut current {
+        member.generation = NonZeroU64::new(2).unwrap();
+    }
+    let mut controls = [false; 3];
+    let pair_count = u32::try_from(PAIRS.len()).unwrap();
+    for encoding in 0..5u32.pow(pair_count) {
+        let roles = match encoding % 3 {
+            0 => [Role::Router; 4],
+            1 => [Role::Router, Role::Edge, Role::Router, Role::Gateway],
+            _ => [Role::Gateway, Role::Router, Role::Router, Role::Edge],
+        };
+        let mut reports = std::array::from_fn(|i| report(current[i], roles[i], &[]));
+        let mut digits = encoding;
+        for (a, b) in PAIRS {
+            let option = digits % 5;
+            digits /= 5;
+            if option == 0 {
+                continue;
+            }
+            let peer = if option == 4 {
+                Member {
+                    generation: NonZeroU64::MIN,
+                    ..current[b]
+                }
+            } else {
+                current[b]
+            };
+            reports[a].neighbors.insert(peer, NonZeroU16::MIN);
+            if option != 3 {
+                let cost = if option == 2 { 3 } else { 1 };
+                reports[b]
+                    .neighbors
+                    .insert(current[a], NonZeroU16::new(cost).unwrap());
+            }
+        }
+        let graph = Graph::from_reports(reports.iter().rev()).unwrap();
+        for (source, &member) in current.iter().enumerate() {
+            let permits = |from, to| encoding % 2 == 0 || (from, to) != (current[1], current[2]);
+            let expected = routes(&reports, source, &permits, Oracle::Exact);
+            assert_eq!(
+                graph.shortest_paths_with(member, permits),
+                expected,
+                "graph={encoding}, source={source}"
+            );
+            for (rejected, fault) in controls.iter_mut().zip([
+                Oracle::ReverseTie,
+                Oracle::MinimumCost,
+                Oracle::IgnoreGeneration,
+            ]) {
+                if !*rejected {
+                    *rejected = routes(&reports, source, &permits, fault) != expected;
+                }
+            }
+        }
+    }
+    assert_eq!(controls, [true; 3]);
+}
+
+#[test]
 fn incident_links_require_mutual_current_generations() {
     let (p, a) = (member(), member());
     let p0 = report(p, Role::Router, &[(a, 10)]);

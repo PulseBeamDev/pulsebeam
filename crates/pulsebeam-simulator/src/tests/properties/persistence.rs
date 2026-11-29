@@ -1,48 +1,128 @@
-use super::Generation;
-use proptest::test_runner::FileFailurePersistence;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use super::{Scenario, ScenarioFamily, runner::Outcome};
+use crate::tests::workload::FailureKey;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
-static ARTIFACT: OnceLock<PathBuf> = OnceLock::new();
-const BOLERO_HEADER: &[u8] = b"# pulsebeam-bolero-v1\n";
+const VERSION: u32 = 1;
+const MAX_REDUCTIONS: usize = 8;
+const FILE: &str = "property-incident.scenario.json";
+const INPUT: &str = "PULSEBEAM_SIM_PROPERTY_INCIDENT";
 
-pub(super) fn runtime() -> (Generation, FileFailurePersistence) {
-    let supplied = supplied_corpus();
-    let (source, corpus) = match supplied.as_deref() {
-        Some(data) if !data.starts_with(BOLERO_HEADER) => (Generation::Legacy, data),
-        Some(data) => (Generation::Bolero, data),
-        None => (Generation::Bolero, BOLERO_HEADER),
-    };
-    (source, persistence(corpus))
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Incident {
+    version: u32,
+    family: String,
+    seed: u64,
+    original: Scenario,
+    reduced: Scenario,
+    attempts: usize,
+    pub key: FailureKey,
 }
 
-fn supplied_corpus() -> Option<Vec<u8>> {
-    std::env::var_os("PULSEBEAM_SIM_REGRESSIONS")
-        .map(|path| std::fs::read(path).expect("read requested regression corpus"))
+pub(super) fn supplied() -> Option<Incident> {
+    std::env::var_os(INPUT).map(|path| {
+        let bytes = std::fs::read(path).expect("read requested concrete property incident");
+        serde_json::from_slice(&bytes).expect("unsupported concrete property incident; RNG-state bundles require their original runtime")
+    })
 }
 
-fn persistence(corpus: &[u8]) -> FileFailurePersistence {
-    let artifact = ARTIFACT.get_or_init(|| {
-        let family = std::thread::current()
-            .name()
-            .unwrap_or("properties")
-            .replace("::", "_");
-        let root = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::temp_dir()
-                    .join(format!("pulsebeam-sim-regressions-{}", std::process::id()))
-            });
-        std::fs::create_dir_all(&root).expect("writable regression artifact directory");
-        let path = root.join(format!("{family}.regressions"));
-        std::fs::write(&path, corpus).expect("initialize writable regression corpus");
-        eprintln!(
-            "[simulation-regressions] family={family} artifact={}",
-            path.display()
+impl Incident {
+    pub(super) fn replay(
+        &self,
+        family: &str,
+        seed: u64,
+        workload: ScenarioFamily,
+        evaluate: impl Fn(&Scenario) -> Outcome,
+    ) -> String {
+        assert_eq!(
+            self.version, VERSION,
+            "unsupported property incident version"
         );
-        path
-    });
-    FileFailurePersistence::Direct(artifact.to_str().expect("UTF-8 regression artifact path"))
+        assert_eq!(
+            self.family, family,
+            "property incident belongs to another case"
+        );
+        assert_eq!(
+            self.seed, seed,
+            "property incident requires its recorded simulation seed"
+        );
+        assert!(self.attempts <= MAX_REDUCTIONS);
+        assert!(
+            !self.key.first_diagnostic.is_empty(),
+            "property incident has no first diagnostic"
+        );
+        let verify = |lane, input| {
+            assert!(
+                workload.admits(input),
+                "{lane}: invalid retained scenario for {family}"
+            );
+            let Outcome::Failed(key, detail) = evaluate(input) else {
+                panic!("{lane}: retained scenario did not reproduce a failure");
+            };
+            assert_eq!(
+                key, self.key,
+                "{lane}: scenario reproduced a different failure"
+            );
+            detail
+        };
+        verify("original", &self.original);
+        verify("reduced", &self.reduced)
+    }
+
+    fn write(&self, root: &Path) {
+        let staging = root.join("property-incident.tmp");
+        std::fs::write(
+            &staging,
+            serde_json::to_vec_pretty(self).expect("serialize property incident"),
+        )
+        .expect("write property incident");
+        std::fs::rename(staging, root.join(FILE)).expect("publish property incident");
+    }
+}
+
+pub(super) fn retain(
+    family: &str,
+    seed: u64,
+    workload: ScenarioFamily,
+    original: &Scenario,
+    key: FailureKey,
+    evaluate: &impl Fn(&Scenario) -> Outcome,
+) -> PathBuf {
+    let root = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("pulsebeam-property-{}", std::process::id()))
+        });
+    std::fs::create_dir_all(&root).expect("writable property incident directory");
+    let mut incident = Incident {
+        version: VERSION,
+        family: family.to_owned(),
+        seed,
+        original: original.clone(),
+        reduced: original.clone(),
+        attempts: 0,
+        key,
+    };
+    incident.write(&root);
+    let mut seen = vec![original.clone()];
+    while incident.attempts < MAX_REDUCTIONS {
+        let Some(next) = workload
+            .simpler(&incident.reduced)
+            .find(|input| !seen.contains(input))
+        else {
+            break;
+        };
+        seen.push(next.clone());
+        incident.attempts += 1;
+        if let Outcome::Failed(other, _) = evaluate(&next)
+            && other == incident.key
+        {
+            incident.reduced = next;
+        }
+    }
+    incident.write(&root);
+    root.join(FILE)
 }
 
 #[test]
@@ -51,11 +131,9 @@ fn committed_and_minimized_failures_replay_in_fresh_processes() {
     let root = std::env::var_os("TEST_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(format!("pulsebeam-regression-proof-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let empty = root.join("empty.regressions");
-    std::fs::write(&empty, "# initially empty\n").unwrap();
-    let run = |mode: &str, input: Option<&std::path::Path>, output: &str| {
+        .join(format!("pulsebeam-property-proof-{}", std::process::id()));
+    let retained = root.join("recorded").join(FILE);
+    let run = |mode: &str| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -66,11 +144,11 @@ fn committed_and_minimized_failures_replay_in_fresh_processes() {
                 "--test-threads=1",
             ])
             .env("PULSEBEAM_REGRESSION_PROBE", mode)
-            .env_remove("PULSEBEAM_SIM_REGRESSIONS")
-            .env("TEST_UNDECLARED_OUTPUTS_DIR", root.join(output))
+            .env_remove(INPUT)
+            .env("TEST_UNDECLARED_OUTPUTS_DIR", root.join(mode))
             .env("RUST_LOG", "off");
-        if let Some(input) = input {
-            command.env("PULSEBEAM_SIM_REGRESSIONS", input);
+        if mode == "replay" {
+            command.env(INPUT, &retained);
         }
         let result = command.output().unwrap();
         assert!(
@@ -79,98 +157,76 @@ fn committed_and_minimized_failures_replay_in_fresh_processes() {
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .lines()
-            .find(|line| line.starts_with("[regression-probe]"))
-            .expect("probe result")
-            .to_owned()
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("[property-incident-probe] {mode}")),
+            "the subprocess did not reach the requested probe"
+        );
     };
-    let recorded = run("record", Some(&empty), "recorded");
-    let saved = root
-        .join("recorded")
-        .join(format!("{}.regressions", PROBE.replace("::", "_")));
+    run("recorded");
+    let saved: Incident = serde_json::from_slice(&std::fs::read(&retained).unwrap()).unwrap();
+    assert_ne!(
+        saved.original, saved.reduced,
+        "no same-failure simplification was reached"
+    );
     assert!(
-        std::fs::read_to_string(&saved)
-            .unwrap()
-            .lines()
-            .any(|line| line.starts_with("cc ")),
-        "failed RNG state was not persisted"
+        saved.attempts >= 2,
+        "the different-failure control was not exercised"
     );
-    let replayed = run("replay", Some(&saved), "replayed");
-    assert_eq!(
-        recorded, replayed,
-        "a fresh process with a different RNG and zero novel cases must replay the saved failure and shrink to the same input"
-    );
-    let committed = run("committed", None, "committed");
-    let seeds = include_str!("../properties.regressions")
-        .lines()
-        .filter(|line| line.starts_with("cc "))
-        .count();
-    assert!(seeds > 0, "committed replay must exercise retained inputs");
-    assert_eq!(
-        committed,
-        format!("[regression-probe] committed={seeds}"),
-        "zero novel cases must replay every committed RNG state under the current ample-family strategy"
-    );
+    run("replay");
 }
 
 #[test]
-#[ignore = "subprocess fixture for regression persistence assertions"]
+#[ignore = "subprocess fixture for concrete scenario persistence"]
 fn regression_probe() {
-    use proptest::test_runner::{
-        Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner,
+    use super::{
+        ANY_FAULT, Budget, Demand, DemandProfile, Fault, Path as Link, Placement, scenarios,
     };
-    let Ok(mode) = std::env::var("PULSEBEAM_REGRESSION_PROBE") else {
-        return;
-    };
-    assert!(matches!(mode.as_str(), "record" | "replay" | "committed"));
-    let replay = mode != "record";
-    let mut runner = TestRunner::new_with_rng(
-        Config {
-            cases: if replay { 0 } else { 1 },
-            max_shrink_iters: 128,
-            failure_persistence: Some(Box::new(persistence(
-                supplied_corpus()
-                    .as_deref()
-                    .unwrap_or(include_bytes!("../properties.regressions")),
-            ))),
-            ..Config::default()
+    use crate::tests::common::sim_seed;
+    let mode = std::env::var("PULSEBEAM_REGRESSION_PROBE").expect("select the persistence probe");
+    let thread = std::thread::current();
+    let family = thread.name().unwrap();
+    let seed = sim_seed();
+    let workload = scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT);
+    let original = Scenario {
+        demand: Demand {
+            temporal: false,
+            screenshare: false,
+            target_height: 180,
+            contended: true,
         },
-        TestRng::from_seed(RngAlgorithm::ChaCha, &[if replay { 91 } else { 7 }; 32]),
-    );
-    if mode == "committed" {
-        let visited = std::cell::Cell::new(0);
-        runner
-            .run(
-                &super::scenarios(super::Demand::any, super::Budget::Ample, super::ANY_FAULT)(
-                    Generation::Legacy,
-                ),
-                |scenario| {
-                    visited.set(visited.get() + 1);
-                    assert!(
-                        super::Budget::Ample.admits(scenario.capacity_bps, scenario.demand.bps())
-                    );
-                    Ok(())
-                },
-            )
-            .expect("committed seeds replay under the current strategy");
-        println!("\n[regression-probe] committed={}", visited.get());
-        return;
-    }
-    let first = std::cell::Cell::new(None);
-    let result = runner.run(&(1..1000u32), |value| {
-        if first.get().is_none() {
-            first.set(Some(value));
-        }
-        Err(TestCaseError::fail("deliberate persistence probe"))
-    });
-    let Err(TestError::Fail(_, minimum)) = result else {
-        panic!("the deliberately failing property was not replayed: {result:?}");
+        path: Link::Wifi,
+        placement: Placement::MultiShard,
+        fault: Fault::PeerCrash,
+        capacity_bps: 1_250_000,
     };
-    assert_eq!(minimum, 1, "the failure was not minimized");
-    println!(
-        "\n[regression-probe] first={} minimum={minimum}",
-        first.get().expect("property executed")
-    );
+    let key = FailureKey {
+        phase: "measure".to_owned(),
+        reached: ["publisher visible".to_owned()].into(),
+        first_diagnostic: "expected source did not decode".to_owned(),
+    };
+    let evaluate = |scenario: &Scenario| {
+        let mut outcome = key.clone();
+        // Simpler fault proposals fail differently; path/placement can simplify.
+        if scenario.fault != original.fault {
+            outcome.reached.clear();
+        }
+        Outcome::Failed(outcome, "deliberate persistence probe".to_owned())
+    };
+    match mode.as_str() {
+        "recorded" => {
+            retain(family, seed, workload, &original, key.clone(), &evaluate);
+        }
+        "replay" => {
+            let incident = supplied().unwrap();
+            assert_eq!(incident.original, original);
+            assert_eq!(incident.reduced.fault, original.fault);
+            assert_eq!(
+                incident.replay(family, seed, workload, evaluate),
+                "deliberate persistence probe"
+            );
+        }
+        _ => panic!("unknown property incident probe: {mode}"),
+    }
+    println!("[property-incident-probe] {mode}");
 }

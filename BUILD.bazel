@@ -80,7 +80,14 @@ test_suite(
 test_suite(
     name = "formal",
     tests = [
+        "//crates/pulsebeam:admission_credit_proof",
         "//crates/pulsebeam:admission_model",
+        "//crates/pulsebeam:admission_progress",
+        "//crates/pulsebeam:mesh_path_proof",
+        "//crates/pulsebeam:regional_floor_proof",
+        "//crates/pulsebeam:replacement_invariant_proof",
+        "//crates/pulsebeam-runtime:migration_ownership_proof",
+        "//crates/pulsebeam-transport:packet_sequence_proof",
         "//crates/pulsebeam:tlc_result_contract",
         "//tools:kani_host_contract",
         "//tools:proof_receipt_contract",

@@ -146,8 +146,8 @@ class CalibrationBundle(runner.Bundle):
                 raise ValueError("calibration replay requires the same finite target, transform and executable checksum")
         super().prepare(args, proof=proof)
 
-    def replay(self, directory, selection, history=None):
-        command = super().replay(directory, selection, history)
+    def replay(self, directory, selection, history=None, property_input=None):
+        command = super().replay(directory, selection, history, property_input)
         path = directory / "replay.json"
         replay = json.loads(path.read_text())
         runner.write_json(path, replay | {"variant": self.identity})

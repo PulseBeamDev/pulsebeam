@@ -1,7 +1,16 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 exports_files(["host_contract.py", "host_proof.rs"], visibility = ["//tools:__pkg__"])
+
+py_library(
+    name = "checked_proof",
+    srcs = ["checked_proof.py"],
+    imports = ["."],
+    deps = ["//tools:proof_receipt"],
+    visibility = ["//crates/pulsebeam:__pkg__", "//crates/pulsebeam-runtime:__pkg__", "//tools:__pkg__"],
+)
 
 filegroup(
     name = "cargo_metadata_inputs",

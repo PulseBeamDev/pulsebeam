@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     boot_announcement::VerifiedBoot,
+    generation_floor_transition::{
+        self as transition, Begin, DurableResult, Floor, Observation, Source,
+    },
     identity::{Identity, replace_json},
 };
 
@@ -30,21 +33,48 @@ struct Document {
     version: u32,
     local: NodeId,
     epoch: [u8; 16],
-    floors: Vec<(NodeId, Floor)>,
+    floors: Vec<(NodeId, DiskFloor)>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Floor {
+struct DiskFloor {
     generation: NonZeroU64,
-    source: Source,
+    source: DiskSource,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Source {
+enum DiskSource {
     Direct { media_leaf: Option<[u8; 32]> },
     Discovery,
+}
+
+impl From<DiskFloor> for Floor {
+    fn from(floor: DiskFloor) -> Self {
+        let source = match floor.source {
+            DiskSource::Direct { media_leaf } => Source::Direct { media_leaf },
+            DiskSource::Discovery => Source::Discovery,
+        };
+        Self {
+            generation: floor.generation.get(),
+            source,
+        }
+    }
+}
+
+impl TryFrom<Floor> for DiskFloor {
+    type Error = anyhow::Error;
+
+    fn try_from(floor: Floor) -> Result<Self> {
+        let source = match floor.source {
+            Source::Direct { media_leaf } => DiskSource::Direct { media_leaf },
+            Source::Discovery => DiskSource::Discovery,
+        };
+        let generation =
+            NonZeroU64::new(floor.generation).context("zero regional generation floor")?;
+        Ok(Self { generation, source })
+    }
 }
 
 /// One admission owner serializes observations. The retained identity lock also
@@ -53,8 +83,7 @@ pub(super) struct Store {
     directory: PathBuf,
     local: NodeId,
     epoch: [u8; 16],
-    floors: BTreeMap<NodeId, Floor>,
-    uncertain: bool,
+    floors: Option<BTreeMap<NodeId, Floor>>,
     _identity_lock: File,
 }
 
@@ -79,23 +108,23 @@ impl Store {
                 .map(|(node, generation)| {
                     (
                         node,
-                        Floor {
+                        DiskFloor {
                             generation,
-                            source: Source::Direct { media_leaf: None },
+                            source: DiskSource::Direct { media_leaf: None },
                         },
                     )
                 })
                 .chain(discovery.into_iter().map(|(node, generation)| {
                     (
                         node,
-                        Floor {
+                        DiskFloor {
                             generation,
-                            source: Source::Discovery,
+                            source: DiskSource::Discovery,
                         },
                     )
                 })),
         )?;
-        store.persist(&store.floors, File::sync_all)?;
+        store.persist(store.committed()?, File::sync_all)?;
         Ok(store)
     }
 
@@ -125,7 +154,7 @@ impl Store {
         directory: &Path,
         identity: &Identity,
         epoch: [u8; 16],
-        floors: impl IntoIterator<Item = (NodeId, Floor)>,
+        floors: impl IntoIterator<Item = (NodeId, DiskFloor)>,
     ) -> Result<Self> {
         let mut registered = BTreeMap::new();
         for (peer, floor) in floors {
@@ -134,7 +163,7 @@ impl Store {
                 "too many regional generation floors"
             );
             ensure!(
-                peer != identity.node_id && registered.insert(peer, floor).is_none(),
+                peer != identity.node_id && registered.insert(peer, floor.into()).is_none(),
                 "regional generation floors must name distinct remote nodes"
             );
         }
@@ -146,8 +175,7 @@ impl Store {
             directory: directory.to_path_buf(),
             local: identity.node_id,
             epoch,
-            floors: registered,
-            uncertain: false,
+            floors: Some(registered),
             _identity_lock: identity.retain_lock()?,
         })
     }
@@ -166,11 +194,12 @@ impl Store {
                     .map(|(node, minimum)| (node, (minimum, false))),
             )
             .collect();
+        let floors = self.committed()?;
         ensure!(
-            slots.len() == self.floors.len()
+            slots.len() == floors.len()
                 && slots.into_iter().all(|(node, (minimum, direct))| {
-                    self.floors.get(&node).is_some_and(|floor| {
-                        floor.generation >= minimum
+                    floors.get(&node).is_some_and(|floor| {
+                        floor.generation >= minimum.get()
                             && matches!(floor.source, Source::Direct { .. }) == direct
                     })
                 }),
@@ -195,80 +224,54 @@ impl Store {
         media_leaf: PeerFingerprint,
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<bool> {
-        ensure!(
-            !self.uncertain,
-            "regional generation persistence is uncertain"
-        );
-        let Some(&Floor {
-            source: Source::Direct { media_leaf: prior },
-            generation: floor,
-        }) = self.floors.get(&peer)
-        else {
-            return Ok(false);
-        };
-        let pin = media_leaf.to_bytes();
-        if generation < floor {
-            return Ok(false);
-        }
-        if generation == floor
-            && let Some(prior) = prior
-        {
-            return Ok(pin == prior);
-        }
-        if prior == Some(pin) {
-            return Ok(false);
-        }
         self.advance(
             peer,
-            Floor {
-                generation,
-                source: Source::Direct {
-                    media_leaf: Some(pin),
-                },
+            Observation {
+                generation: generation.get(),
+                media_leaf: Some(media_leaf.to_bytes()),
             },
             sync,
         )
     }
 
     pub(super) fn discover(&mut self, proof: &VerifiedBoot) -> Result<bool> {
-        ensure!(
-            !self.uncertain,
-            "regional generation persistence is uncertain"
-        );
-        let origin = proof.origin;
-        let Some(&Floor {
-            source: Source::Discovery,
-            generation: floor,
-        }) = self.floors.get(&origin.node)
-        else {
-            return Ok(false);
-        };
-        if origin.generation <= floor {
-            return Ok(origin.generation == floor);
-        }
         self.advance(
-            origin.node,
-            Floor {
-                generation: origin.generation,
-                source: Source::Discovery,
+            proof.origin.node,
+            Observation {
+                generation: proof.origin.generation.get(),
+                media_leaf: None,
             },
             File::sync_all,
         )
     }
 
+    fn committed(&self) -> Result<&BTreeMap<NodeId, Floor>> {
+        self.floors
+            .as_ref()
+            .context("regional generation persistence is uncertain")
+    }
+
     fn advance(
         &mut self,
         peer: NodeId,
-        floor: Floor,
+        incoming: Observation,
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<bool> {
-        let mut next = self.floors.clone();
-        next.insert(peer, floor);
-        self.uncertain = true;
-        self.persist(&next, sync)?;
-        self.floors = next;
-        self.uncertain = false;
-        Ok(true)
+        match transition::begin(&mut self.floors, peer, incoming) {
+            Begin::Uncertain => anyhow::bail!("regional generation persistence is uncertain"),
+            Begin::Reject => Ok(false),
+            Begin::Reuse => Ok(true),
+            Begin::Persist(pending) => {
+                let outcome = self.persist(pending.image(), sync);
+                let durability = if outcome.is_ok() {
+                    DurableResult::Synced
+                } else {
+                    DurableResult::Uncertain
+                };
+                self.floors = pending.complete(durability);
+                outcome.map(|()| self.floors.is_some())
+            }
+        }
     }
 
     fn persist(
@@ -280,7 +283,10 @@ impl Store {
             version: VERSION,
             local: self.local,
             epoch: self.epoch,
-            floors: floors.iter().map(|(&node, &floor)| (node, floor)).collect(),
+            floors: floors
+                .iter()
+                .map(|(&node, &floor)| Ok((node, floor.try_into()?)))
+                .collect::<Result<_>>()?,
         };
         replace_json(&self.directory, STATE, NEXT, &document, sync)
             .context("persisting regional generation floors")
@@ -423,6 +429,37 @@ mod tests {
         assert!(store.discover(&proof(routed, 5)).unwrap());
         assert!(store.admit(direct, floor, pin(1)).unwrap());
         assert!(!store.admit(direct, floor, pin(2)).unwrap());
+    }
+
+    #[test]
+    fn file_sync_failure_keeps_the_old_floor_only_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = Identity::allocate(root.path()).unwrap();
+        let peer = NodeId::new();
+        let mut store =
+            Store::enroll(root.path(), &identity, EPOCH, [(peer, generation(1))], []).unwrap();
+        assert!(store.admit(peer, generation(1), pin(1)).unwrap());
+        assert!(
+            store
+                .admit_with_sync(peer, generation(2), pin(2), |_| {
+                    Err(io::Error::other("floor file sync failed"))
+                })
+                .is_err()
+        );
+        assert!(store.admit(peer, generation(1), pin(1)).is_err());
+        assert!(root.path().join(NEXT).is_file());
+        drop(store);
+
+        let mut store = Store::open(root.path(), &identity, EPOCH).unwrap();
+        assert!(
+            store
+                .admit_with_sync(peer, generation(1), pin(1), |_| panic!(
+                    "old floor was not retained"
+                ))
+                .unwrap()
+        );
+        assert!(store.admit(peer, generation(2), pin(2)).unwrap());
+        assert!(!root.path().join(NEXT).exists());
     }
 
     #[test]

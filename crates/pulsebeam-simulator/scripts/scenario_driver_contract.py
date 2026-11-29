@@ -34,7 +34,7 @@ def main():
     locked = json.loads(corpus.read_text())
     outputs = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
     env = os.environ | {"RUST_LOG": "off"}
-    for setting in ("PULSEBEAM_SIM_HISTORY", "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_SIM_REGRESSIONS"):
+    for setting in ("PULSEBEAM_SIM_HISTORY", "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_SIM_PROPERTY_INCIDENT"):
         env.pop(setting, None)
     for case in PROPERTY_CASES:
         run(binary, f"tests::properties::{case}", env)

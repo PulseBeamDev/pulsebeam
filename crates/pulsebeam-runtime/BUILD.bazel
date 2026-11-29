@@ -1,3 +1,4 @@
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
@@ -38,6 +39,12 @@ rust_library(
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-tcp:pulsebeam-tcp", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-udp:pulsebeam-udp-sim"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+)
+
+verus_proof_test(
+    name = "migration_ownership_proof",
+    main = "qa/migration_ownership_contract.py",
+    source = "src/rt/migration_ownership.rs",
 )
 
 rust_test(

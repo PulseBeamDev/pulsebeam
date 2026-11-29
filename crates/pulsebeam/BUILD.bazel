@@ -1,4 +1,5 @@
 load("//tools:calibration.bzl", "VARIANTS", "sfu_variant_sources")
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script", "cargo_toml_env_vars", "extract_cargo_lints")
@@ -75,16 +76,46 @@ filegroup(
             model,
             "@admission_model_tools//:bin/tlc",
             "@admission_model_tools//:share/java/tla2tools.jar",
-        ],
+        ] + imports,
         tags = ["no-remote-exec"],
         deps = ["//tools:proof_receipt"],
         target_compatible_with = ["@platforms//os:linux"],
     )
-    for name, model, mode in [
-        ("admission_model", "qa/admission/AdmissionReplacement.tla", []),
-        ("tlc_result_contract", "qa/admission/ResultContract.tla", ["--result-contract"]),
+    for name, model, mode, imports in [
+        ("admission_model", "qa/admission/AdmissionReplacement.tla", [], []),
+        ("tlc_result_contract", "qa/admission/ResultContract.tla", ["--result-contract"], []),
+        (
+            "admission_progress",
+            "qa/admission/AdmissionProgress.tla",
+            ["--progress-import", "$(rootpath qa/admission/AdmissionReplacement.tla)"],
+            ["qa/admission/AdmissionReplacement.tla"],
+        ),
     ]
 ]
+
+verus_proof_test(
+    name = "replacement_invariant_proof",
+    main = "qa/admission/replacement_invariant_contract.py",
+    source = "qa/admission/replacement_relation.rs",
+)
+
+verus_proof_test(
+    name = "admission_credit_proof",
+    main = "qa/admission/admission_credit_contract.py",
+    source = "src/control/controller/ownership/admission_credit.rs",
+)
+
+verus_proof_test(
+    name = "mesh_path_proof",
+    main = "qa/mesh_path_contract.py",
+    source = "src/cluster/mesh/search.rs",
+)
+
+verus_proof_test(
+    name = "regional_floor_proof",
+    main = "qa/admission/regional_floor_contract.py",
+    source = "src/cluster/generation_floor_transition.rs",
+)
 
 filegroup(
     name = "calibration_inputs",
@@ -204,7 +235,7 @@ rust_test(
         "@crates//:anyhow", "@crates//:base64", "@crates//:chitchat", "@crates//:serde",
         "@crates//:serde_json", "@crates//:sha3", "@crates//:tempfile",
         "@crates//:toml", "@crates//:tracing", "@crates//:prost", "@crates//:tokio-stream",
-        "@crates//:tonic", "@crates//:tonic-prost", "@crates//:rcgen", "@crates//:rustls", ":regional_proto",
+        "@crates//:tonic", "@crates//:tonic-prost", "@crates//:rcgen", "@crates//:rustls", "@crates//:vstd", ":regional_proto",
         "//crates/pulsebeam-core", "//crates/pulsebeam-link", "//crates/pulsebeam-membership", "//crates/pulsebeam-proto", "//crates/pulsebeam-runtime",
     ],
     proc_macro_deps = ["@crates//:async-trait"],

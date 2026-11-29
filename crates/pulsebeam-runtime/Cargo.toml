@@ -39,6 +39,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7.18", features = ["time"] }
 tracing = { workspace = true }
+vstd = { workspace = true }
 turmoil = { workspace = true, optional = true }
 zerocopy = { version = "0.8.54", default-features = false, features = [
   "alloc",

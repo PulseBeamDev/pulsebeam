@@ -19,13 +19,10 @@ import time
 
 # Only replay-affecting settings, never an environment dump. Seed and corpus
 # are captured separately. Keep unset values absent on replay as well.
-SETTINGS = ("RUST_LOG", "PROPTEST_CASES", "PROPTEST_MAX_LOCAL_REJECTS",
-            "PROPTEST_MAX_GLOBAL_REJECTS", "PROPTEST_MAX_FLAT_MAP_REGENS",
-            "PROPTEST_MAX_SHRINK_TIME", "PROPTEST_MAX_SHRINK_ITERS",
-            "PROPTEST_MAX_DEFAULT_SIZE_RANGE", "PROPTEST_RNG_ALGORITHM",
-            "PROPTEST_RNG_SEED", "PROPTEST_VERBOSE", "PROPTEST_FORK",
-            "PROPTEST_TIMEOUT", "PROPTEST_DISABLE_FAILURE_PERSISTENCE",
-            "PULSEBEAM_AUTHOR_DATA_V1", "PULSEBEAM_QUIC_PROFILE")
+SETTINGS = ("RUST_LOG", "PULSEBEAM_AUTHOR_DATA_V1", "PULSEBEAM_QUIC_PROFILE")
+PROPERTY_INPUT = "PULSEBEAM_SIM_PROPERTY_INCIDENT"
+PROPERTY_FILE = "property-incident.scenario.json"
+REPLAY_RECEIPT = "concrete-replay.receipt"
 SELECTION = ("filter", "exact", "exclude_prefix", "skip", "run_skipped", "seeds", "from_seed",
              "jobs", "discovery_timeout", "case_timeout", "history_search")
 REPLAY_LIMITS = ("Requires the same owner and replay runtime contents. "
@@ -42,6 +39,28 @@ def write_json(path, value):
 def sha256(path):
     with Path(path).open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def replay_bytes(source, descriptor, kind):
+    relative = Path(descriptor["path"])
+    case = source.name.removeprefix("case-")
+    root = source.parent if source.name.startswith("case-") and case.isascii() and case.isdecimal() else source
+    path = (source / relative).resolve()
+    if relative.is_absolute() or not path.is_relative_to(root) or not path.is_file():
+        raise ValueError(f"retained {kind} input is not a file inside the owning run")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != descriptor["sha256"]:
+        raise ValueError(f"retained {kind} input checksum mismatch")
+    return data
+
+
+def property_owner(data, case, seed):
+    incident = json.loads(data)
+    if type(incident) is not dict or incident.get("family") != case:
+        raise ValueError("property incident requires its recorded exact case")
+    recorded = incident.get("seed")
+    if type(recorded) is not int or not 0 <= recorded < 2**64 or (seed is not None and recorded != seed):
+        raise ValueError("property incident requires its recorded simulation seed")
 
 
 def runtime_proof(owner, binary, incident_cli=None, *, calibrator=None):
@@ -149,10 +168,8 @@ class Bundle:
         incident_cli = args.incident_cli
         self.manifest["proof"] = proof if proof is not None else runtime_proof(self.replay_target, args.binary, incident_cli)
         settings = {key: os.environ[key] for key in SETTINGS if key in os.environ}
-        corpus = os.environ.get("PULSEBEAM_SIM_REGRESSIONS")
-        history = os.environ.get("PULSEBEAM_SIM_HISTORY")
-        history_checksum = None
-        expected_checksum = None
+        scenario = None
+        history = None
         self.manifest.update(selection={key: getattr(args, key) for key in SELECTION}, settings=settings, input=None)
         self.save()
         if args.replay_bundle:
@@ -169,37 +186,42 @@ class Bundle:
             for key in SELECTION:
                 setattr(args, key, replay["selection"][key])
             settings = replay["settings"]
-            corpus = None
-            history = None
-            if replay.get("history"):
-                history = source / replay["history"]["path"]
-                history_checksum = replay["history"]["sha256"]
-            if replay["input"]:
-                corpus = source / replay["input"]["path"]
-                expected_checksum = replay["input"]["sha256"]
-        captured = None
-        if corpus is not None:
-            data = Path(corpus).read_bytes()
-            if expected_checksum and hashlib.sha256(data).hexdigest() != expected_checksum:
-                raise ValueError("retained regression input checksum mismatch")
-            (self.root / "inputs").mkdir()
-            (self.root / "inputs" / "supplied.regressions").write_bytes(data)
-            captured = {"path": "inputs/supplied.regressions", "sha256": hashlib.sha256(data).hexdigest()}
-        captured_history = None
-        if history is not None:
-            data = Path(history).read_bytes()
-            checksum = hashlib.sha256(data).hexdigest()
-            if history_checksum and checksum != history_checksum:
-                raise ValueError("retained history input checksum mismatch")
-            (self.root / "inputs").mkdir(exist_ok=True)
-            (self.root / "inputs" / "supplied.history").write_bytes(data)
-            captured_history = {"path": "inputs/supplied.history", "sha256": checksum}
+            if type(settings) is not dict or any(key not in SETTINGS or type(value) is not str
+                                                 for key, value in settings.items()):
+                raise ValueError("unsupported replay settings")
+            if replay["history"] is not None:
+                history = replay_bytes(source, replay["history"], "history")
+            if replay["input"] is not None:
+                scenario = replay_bytes(source, replay["input"], "property incident")
+        else:
+            if any(key in os.environ for key in (PROPERTY_INPUT, "PULSEBEAM_SIM_REGRESSIONS")):
+                raise ValueError("property incidents require --replay-bundle with the recorded runtime proof")
+            if path := os.environ.get("PULSEBEAM_SIM_HISTORY"):
+                history = Path(path).read_bytes()
+        if history is not None and scenario is not None:
+            raise ValueError("a replay cannot consume both a history and a property incident")
+        if history is not None or scenario is not None:
+            if args.exact is not True or not args.filter or args.seeds != 1:
+                raise ValueError("concrete replay requires one exact case and one seed selection")
+        if scenario is not None:
+            property_owner(scenario, args.filter, args.from_seed)
+
+        def capture(data, name):
+            if data is None:
+                return None
+            relative = Path("inputs") / name
+            (self.root / relative.parent).mkdir(exist_ok=True)
+            (self.root / relative).write_bytes(data)
+            return {"path": str(relative), "sha256": hashlib.sha256(data).hexdigest()}
+
+        captured = capture(scenario, PROPERTY_FILE)
+        captured_history = capture(history, "supplied.history")
         self.manifest.update(selection={key: getattr(args, key) for key in SELECTION},
                              settings=settings, input=captured, history=captured_history)
         self.save()
         self.replay(self.root, self.manifest["selection"])
         self.env = os.environ.copy()
-        for key in (*SETTINGS, "PULSEBEAM_SIM_SEED", "PULSEBEAM_SIM_REGRESSIONS", "PULSEBEAM_SIM_HISTORY",
+        for key in (*SETTINGS, "PULSEBEAM_SIM_SEED", PROPERTY_INPUT, "PULSEBEAM_SIM_REGRESSIONS", "PULSEBEAM_SIM_HISTORY",
                     "PULSEBEAM_HISTORY_SEARCH", "PULSEBEAM_INCIDENT_CLI", "PULSEBEAM_SIM_MEDIA_CLAIMS"):
             self.env.pop(key, None)
         self.env.update(settings)
@@ -208,17 +230,19 @@ class Bundle:
         if args.history_search != "off":
             self.env["PULSEBEAM_HISTORY_SEARCH"] = args.history_search
         if captured:
-            self.env["PULSEBEAM_SIM_REGRESSIONS"] = str(self.root / captured["path"])
+            self.env[PROPERTY_INPUT] = str(self.root / captured["path"])
         if captured_history:
             self.env["PULSEBEAM_SIM_HISTORY"] = str(self.root / captured_history["path"])
         if args.from_seed is not None:
             self.env["PULSEBEAM_SIM_SEED"] = str(args.from_seed)
 
-    def replay(self, directory, selection, history=None):
-        captured = self.manifest["input"]
+    def replay(self, directory, selection, history=None, property_input=None):
+        if history is None and property_input is None:
+            history = self.manifest["history"]
+            property_input = self.manifest["input"]
+        captured = property_input
         if captured:
             captured = captured | {"path": os.path.relpath(self.root / captured["path"], directory)}
-        history = self.manifest["history"] if history is None else history
         if history:
             history = history | {"path": os.path.relpath(self.root / history["path"], directory)}
         write_json(directory / "replay.json", {"version": self.replay_version, "proof": self.manifest["proof"],
@@ -365,23 +389,39 @@ def execute(args, bundle, assess=None):
                 for path in files:
                     with path.open("rb") as artifact:
                         record["artifact_checksums"][str(path.relative_to(directory))] = hashlib.file_digest(artifact, "sha256").hexdigest()
-                histories = sorted(outputs.glob("*.reduced.history")) if category else []
-                if len(histories) > 1:
-                    raise ValueError("ambiguous concrete history replay inputs")
-                if histories:
-                    history = histories[0]
-                    captured = {"path": str(history.relative_to(bundle.root)),
-                                "sha256": record["artifact_checksums"][str(history.relative_to(directory))]}
-                    selection = json.loads((directory / "replay.json").read_text())["selection"]
-                    record["replay"] = bundle.replay(directory, selection, history=captured)
-                    record["history"] = captured
+                if category:
+                    replay_inputs = [(path, "history") for path in outputs.glob("*.reduced.history")]
+                    replay_inputs += [(path, "property_input") for path in outputs.glob(PROPERTY_FILE)]
+                    if len(replay_inputs) > 1:
+                        raise ValueError("ambiguous concrete scenario replay inputs")
+                    if replay_inputs:
+                        path, lane = replay_inputs[0]
+                        if lane == "property_input":
+                            property_owner(path.read_bytes(), record["case"], record["seed"])
+                        captured = {"path": str(path.relative_to(bundle.root)),
+                                    "sha256": record["artifact_checksums"][str(path.relative_to(directory))]}
+                        selection = json.loads((directory / "replay.json").read_text())["selection"]
+                        record["replay"] = bundle.replay(directory, selection, **{lane: captured})
+                        record[lane] = captured
             except (OSError, ValueError) as error:
                 record["evidence_error"] = str(error)
         if assess is not None:
             record["child_failure"] = category
             record.update(assess(record, outputs))
+        receipt = outputs / REPLAY_RECEIPT
+        if bundle.manifest["input"] or bundle.manifest["history"]:
+            expected = b"property\n" if bundle.manifest["input"] else b"history\n"
+            try:
+                if receipt.is_symlink() or not receipt.is_file() or receipt.read_bytes() != expected:
+                    raise ValueError("selected case did not confirm concrete replay")
+                if bundle.manifest["input"] and category != "exit":
+                    raise ValueError("property replay did not exit with the reproduced failure")
+            except (OSError, ValueError) as error:
+                record.setdefault("evidence_error", str(error))
         if record.get("evidence_error"):
             record["status"] = "failed"
+            record.pop("replay", None)
+            (directory / "replay.json").unlink(missing_ok=True)
         record["evidence_wall_seconds"] = time.perf_counter() - evidence_started
         write_json(directory / "result.json", record)
         return index, record, log
@@ -403,10 +443,12 @@ def execute(args, bundle, assess=None):
             seed_label = "committed" if record["seed"] is None else str(record["seed"])
             outcome = "FAIL" if record["failure"] or record.get("evidence_error") else "PASS"
             print(f"[simulation-result] {outcome} {record['case']} seed={seed_label} wall_seconds={record['wall_seconds']:.3f}", flush=True)
-            print(f"Replay: {bundle.replay_command(log.parent)}", flush=True)
+            if "replay" in record:
+                print(f"Replay: {bundle.replay_command(log.parent)}", flush=True)
             if record["failure"] or record.get("evidence_error"):
                 failed = True
-                print(f"After extraction: {record['replay']}", flush=True)
+                if "replay" in record:
+                    print(f"After extraction: {record['replay']}", flush=True)
                 if record["failure"] == "timeout":
                     print(f"Host timeout: {args.case_timeout:g}s; child process group terminated", flush=True)
                 if record.get("evidence_error"):

@@ -9,9 +9,8 @@
 //!
 //! Randomised simulation is only useful if a failure can be replayed exactly. That holds here:
 //! the clock and RNG are the simulated ones (see `sim_clock.rs` / `sim_rand.rs`), each plan runs
-//! in its own process, and a full run reproduces byte-identically. So a case that fails carries a
-//! seed which reproduces it, and proptest can shrink toward the smallest network that still
-//! breaks the claim rather than handing back the first mess it found.
+//! in its own process. Failed cases retain concrete inputs and only accept a smaller
+//! scenario when the same phase, reached assertions and first diagnostic reproduce.
 //!
 //! # Why the axes are coarse
 //!
@@ -38,15 +37,17 @@
 //! that were being violated in production.
 
 mod persistence;
+mod runner;
+
+use runner::{CaseError, check};
 
 use super::common::{
     Content, Experience, LinkProfile, LinkReport, LocalNodeSim, MAX_TIME_TO_FIRST_FRAME,
     Participant, Room, Step, sim_seed,
 };
-use super::workload::{Generation, seed_rng};
-use proptest::prelude::*;
-use proptest::strategy::ValueTree;
-use proptest::test_runner::{TestCaseError, TestCaseResult, TestRunner};
+use super::workload::{draw, driver, seed_rng};
+use bolero_generator::driver::Driver;
+use rand_chacha::ChaCha20Rng;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -170,15 +171,6 @@ impl Path {
             Path::Cellular => Duration::from_secs(35),
         }
     }
-
-    fn strategy(source: Generation) -> BoxedStrategy<Self> {
-        match source {
-            Generation::Bolero => source.select(&[Self::Fiber, Self::Wifi, Self::Cellular] as &[_]),
-            Generation::Legacy => {
-                prop_oneof![Just(Self::Fiber), Just(Self::Wifi), Just(Self::Cellular)].boxed()
-            }
-        }
-    }
 }
 
 /// Whether the node is spread across shards.
@@ -197,15 +189,6 @@ impl Placement {
         match self {
             Placement::SingleShard => 1,
             Placement::MultiShard => 3,
-        }
-    }
-
-    fn strategy(source: Generation) -> BoxedStrategy<Self> {
-        match source {
-            Generation::Bolero => source.select(&[Self::SingleShard, Self::MultiShard] as &[_]),
-            Generation::Legacy => {
-                prop_oneof![Just(Self::SingleShard), Just(Self::MultiShard)].boxed()
-            }
         }
     }
 }
@@ -398,72 +381,6 @@ impl Demand {
             &[180, 360, 720]
         }
     }
-
-    fn any(source: Generation) -> BoxedStrategy<Self> {
-        (source.flag(), source.flag())
-            .prop_flat_map(move |(screenshare, contended)| {
-                source
-                    .select(Self::heights(screenshare))
-                    .prop_map(move |target_height| Demand {
-                        temporal: false,
-                        screenshare,
-                        target_height,
-                        contended,
-                    })
-            })
-            .boxed()
-    }
-
-    /// A second stream competing for the same viewer's link.
-    fn contended(source: Generation) -> BoxedStrategy<Self> {
-        source
-            .flag()
-            .prop_flat_map(move |screenshare| {
-                source
-                    .select(Self::heights(screenshare))
-                    .prop_map(move |target_height| Demand {
-                        temporal: false,
-                        screenshare,
-                        target_height,
-                        contended: true,
-                    })
-            })
-            .boxed()
-    }
-
-    /// A camera publishing temporal layers, so the SFU has framerate to shed.
-    ///
-    /// Single spatial rung on purpose - `with_temporal_dd` decorates one encoding - so the only
-    /// way to fit a tight link is to drop temporal layers. That is the graceful degradation a weak
-    /// link should get, and the case the whole "renders blank instead of degrading" complaint is
-    /// about.
-    fn temporal_camera(source: Generation) -> BoxedStrategy<Self> {
-        source
-            .flag()
-            .prop_map(|contended| Demand {
-                temporal: true,
-                screenshare: false,
-                target_height: 180,
-                contended,
-            })
-            .boxed()
-    }
-
-    /// Contended, a camera, and asked for above the co-tenant's 180p floor.
-    fn contended_camera_above_the_floor(source: Generation) -> BoxedStrategy<Self> {
-        let heights = match source {
-            Generation::Bolero => source.select(&[360u32, 720] as &[_]),
-            Generation::Legacy => (0usize..2).prop_map(|index| [360, 720][index]).boxed(),
-        };
-        heights
-            .prop_map(|target_height| Demand {
-                temporal: false,
-                screenshare: false,
-                target_height,
-                contended: true,
-            })
-            .boxed()
-    }
 }
 
 enum CameraFixture {
@@ -504,52 +421,170 @@ pub(super) struct Scenario {
     capacity_bps: u64,
 }
 
-/// Scenarios whose capacity stands in the wanted relation to their demand, decided *before*
-/// anything is simulated.
-///
-/// The previous shape ran the plan and then called `prop_assume!` on the result, so a case
-/// rejected for the wrong height or the wrong headroom had already cost a full simulation.
-/// The rule now: an assumption about the input belongs in the generator, an assumption about the
-/// outcome has to stay in the body.
-fn scenarios(
-    demand: fn(Generation) -> BoxedStrategy<Demand>,
+#[derive(Clone, Copy)]
+enum DemandProfile {
+    Any,
+    Contended,
+    TemporalCamera,
+    ContendedCameraAboveFloor,
+}
+
+impl DemandProfile {
+    fn generate(self, choices: &mut impl Driver) -> Demand {
+        let flag = |choices: &mut _| draw(choices, &[false, true]);
+        let (temporal, screenshare, contended, heights) = match self {
+            Self::Any => {
+                let screenshare = flag(choices);
+                (
+                    false,
+                    screenshare,
+                    flag(choices),
+                    Demand::heights(screenshare),
+                )
+            }
+            Self::Contended => {
+                let screenshare = flag(choices);
+                (false, screenshare, true, Demand::heights(screenshare))
+            }
+            Self::TemporalCamera => (true, false, flag(choices), &[180][..]),
+            Self::ContendedCameraAboveFloor => (false, false, true, &[360, 720][..]),
+        };
+        Demand {
+            temporal,
+            screenshare,
+            contended,
+            target_height: draw(choices, heights),
+        }
+    }
+
+    fn allows(self, demand: Demand) -> bool {
+        match self {
+            Self::Any | Self::Contended => {
+                !demand.temporal
+                    && (matches!(self, Self::Any) || demand.contended)
+                    && Demand::heights(demand.screenshare).contains(&demand.target_height)
+            }
+            Self::TemporalCamera => {
+                demand.temporal && !demand.screenshare && demand.target_height == 180
+            }
+            Self::ContendedCameraAboveFloor => {
+                !demand.temporal
+                    && !demand.screenshare
+                    && demand.contended
+                    && [360, 720].contains(&demand.target_height)
+            }
+        }
+    }
+}
+
+const PATHS: &[Path] = &[Path::Fiber, Path::Wifi, Path::Cellular];
+const PLACEMENTS: &[Placement] = &[Placement::SingleShard, Placement::MultiShard];
+
+#[derive(Clone, Copy)]
+struct ScenarioFamily {
+    demand: DemandProfile,
     budget: Budget,
     faults: &'static [Fault],
-) -> impl Fn(Generation) -> BoxedStrategy<Scenario> {
-    move |source: Generation| {
-        (
-            demand(source),
-            Path::strategy(source),
-            Placement::strategy(source),
-            source.select(faults),
-        )
-            .prop_flat_map(move |(demand, path, placement, fault)| {
-                let wanted = demand.bps();
-                let admissible: Vec<u64> = CAPACITIES_BPS
-                    .into_iter()
-                    .filter(|&c| budget.admits(c, wanted))
-                    .collect();
-                debug_assert!(
-                    !admissible.is_empty(),
-                    "no capacity on the ladder satisfies {budget:?} for {wanted} bps of demand, so \
-                 this property would generate nothing and pass vacuously"
-                );
-                (
-                    Just(demand),
-                    Just(path),
-                    Just(placement),
-                    Just(fault),
-                    source.select(admissible),
-                )
-            })
-            .prop_map(|(demand, path, placement, fault, capacity_bps)| Scenario {
-                demand,
-                path,
-                placement,
+}
+
+fn scenarios(demand: DemandProfile, budget: Budget, faults: &'static [Fault]) -> ScenarioFamily {
+    ScenarioFamily {
+        demand,
+        budget,
+        faults,
+    }
+}
+
+impl ScenarioFamily {
+    fn generate(self, rng: &mut ChaCha20Rng) -> Scenario {
+        let choices = &mut driver(rng);
+        let demand = self.demand.generate(choices);
+        let path = draw(choices, PATHS);
+        let placement = draw(choices, PLACEMENTS);
+        let fault = draw(choices, self.faults);
+        let admissible: Vec<_> = CAPACITIES_BPS
+            .into_iter()
+            .filter(|&capacity| self.budget.admits(capacity, demand.bps()))
+            .collect();
+        assert!(!admissible.is_empty(), "no admissible generated capacity");
+        Scenario {
+            demand,
+            path,
+            placement,
+            fault,
+            capacity_bps: draw(choices, &admissible),
+        }
+    }
+
+    fn admits(self, scenario: &Scenario) -> bool {
+        self.demand.allows(scenario.demand)
+            && self.faults.contains(&scenario.fault)
+            && CAPACITIES_BPS.contains(&scenario.capacity_bps)
+            && self
+                .budget
+                .admits(scenario.capacity_bps, scenario.demand.bps())
+    }
+
+    fn simpler(self, scenario: &Scenario) -> impl Iterator<Item = Scenario> {
+        let mut candidates = Vec::new();
+        let mut propose = |candidate| {
+            if self.admits(&candidate) && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        };
+        for &fault in self
+            .faults
+            .iter()
+            .take_while(|&&fault| fault != scenario.fault)
+        {
+            propose(Scenario {
                 fault,
+                ..scenario.clone()
+            });
+        }
+        for &path in PATHS.iter().take_while(|&&path| path != scenario.path) {
+            propose(Scenario {
+                path,
+                ..scenario.clone()
+            });
+        }
+        if scenario.placement == Placement::MultiShard {
+            propose(Scenario {
+                placement: Placement::SingleShard,
+                ..scenario.clone()
+            });
+        }
+        for &target_height in Demand::heights(false)
+            .iter()
+            .filter(|&&height| height < scenario.demand.target_height)
+        {
+            propose(Scenario {
+                demand: Demand {
+                    target_height,
+                    ..scenario.demand
+                },
+                ..scenario.clone()
+            });
+        }
+        if scenario.demand.contended {
+            propose(Scenario {
+                demand: Demand {
+                    contended: false,
+                    ..scenario.demand
+                },
+                ..scenario.clone()
+            });
+        }
+        for capacity_bps in CAPACITIES_BPS
+            .into_iter()
+            .take_while(|capacity| *capacity < scenario.capacity_bps)
+        {
+            propose(Scenario {
                 capacity_bps,
-            })
-            .boxed()
+                ..scenario.clone()
+            });
+        }
+        candidates.into_iter()
     }
 }
 
@@ -795,18 +830,6 @@ impl DeliverySignature {
     }
 }
 
-fn config(cases: u32) -> ProptestConfig {
-    ProptestConfig {
-        cases,
-        max_shrink_iters: 8,
-        // Runtime-premise rejection costs a full simulation. Bound it so an unreachable
-        // qualifying condition fails instead of spending an unbounded workload searching.
-        max_global_rejects: cases.saturating_mul(16),
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    }
-}
-
 /// The generated space stays small enough that one run samples it meaningfully and large enough
 /// that two seeds still disagree.
 ///
@@ -870,22 +893,14 @@ fn the_generated_space_is_small_enough_to_sample_and_large_enough_to_differ() {
 
 /// The seed must reach the *generator*, not only the network.
 ///
-/// `check` exists because proptest otherwise seeds itself from the OS. If that regressed, every
-/// property below would keep passing while the replay command they print on failure quietly
-/// became a lie — the worst possible failure mode for a randomised suite, because it is invisible
-/// until someone needs it.
-///
-/// The network-level counterpart lives in `bwe.rs`
-/// (`a_different_seed_is_a_different_network_test`). This one asserts at the generator so it costs
-/// no simulation.
+/// Reusing a seed is deterministic within this generator version. Failure replay
+/// uses the retained scenario instead of invoking the generator.
 #[test]
 fn the_seed_selects_the_generated_scenarios() {
     fn sample(seed: u64) -> Vec<Scenario> {
-        let mut runner = TestRunner::new_with_rng(config(SPACIOUS), seed_rng(seed));
-        let strategy = scenarios(Demand::any, Budget::Ample, ANY_FAULT)(Generation::Bolero);
-        (0..16)
-            .map(|_| strategy.new_tree(&mut runner).unwrap().current())
-            .collect()
+        let mut rng = seed_rng(seed);
+        let family = scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT);
+        (0..16).map(|_| family.generate(&mut rng)).collect()
     }
 
     assert_eq!(
@@ -901,98 +916,26 @@ fn the_seed_selects_the_generated_scenarios() {
     );
 }
 
-fn check(
-    cases: u32,
-    namespace: &str,
-    conditional_hits: Option<&Cell<u32>>,
-    strategy: impl Fn(Generation) -> BoxedStrategy<Scenario>,
-    test: impl Fn(Scenario, &str) -> TestCaseResult,
-) {
-    let thread = std::thread::current();
-    let family = thread.name().expect("named property child");
-    let seed = sim_seed();
-    let (source, persistence) = persistence::runtime();
-    let mut settings = config(cases);
-    settings.failure_persistence = Some(Box::new(persistence));
-    let mut runner = TestRunner::new_with_rng(settings, seed_rng(seed));
-    let accepted = Cell::new(0u32);
-    let rejected = Cell::new(0u32);
-    let failed = Cell::new(0u32);
-    let assess = |input| {
-        let result = test(input, namespace);
-        let count = match &result {
-            Ok(()) => &accepted,
-            Err(TestCaseError::Reject(_)) => &rejected,
-            Err(TestCaseError::Fail(_)) => &failed,
-        };
-        count.set(count.get() + 1);
-        result
-    };
-    let outcome = (|| {
-        if let Some(rows) = super::locked_corpus::properties(family) {
-            for entry in rows {
-                assert_eq!(entry.namespace, namespace);
-                runner.run_one(Just(entry.scenario.clone()), |input| {
-                    let hits_before = conditional_hits.map(Cell::get);
-                    let result = assess(input);
-                    if super::locked_corpus::authored_seed() {
-                        let reached = conditional_hits
-                            .zip(hits_before)
-                            .map(|(hits, before)| hits.get() > before);
-                        check_locked_premise(&result, &entry.premise, reached, family);
-                    }
-                    result
-                })?;
-            }
-            println!(
-                "[simulation-premise] claim=locked-property-corpus family={family} seed={seed} reached={}",
-                rows.len()
-            );
+macro_rules! case_check {
+    ($reached:expr, $condition:expr, $($detail:tt)+) => {{
+        let claim = stringify!($condition);
+        if !$condition {
+            return Err(CaseError::Assert(claim, format!($($detail)+)));
         }
-        runner.run(&strategy(source), assess)
-    })();
-    // Counts include retained inputs and shrink invocations, not only novel cases.
-    println!(
-        "[simulation-generated] seed={seed} budget={cases} accepted={} rejected={} failed={}",
-        accepted.get(),
-        rejected.get(),
-        failed.get()
-    );
-    if let Err(err) = outcome {
-        panic!(
-            "{err}\n\nreplay this exact run with:\n    ./bazel run //:replay -- --seed {seed}\n"
-        );
-    }
+        $reached.0.insert(claim.to_owned());
+    }};
 }
 
-fn check_locked_premise(
-    result: &TestCaseResult,
-    expected: &super::locked_corpus::Premise,
-    reached: Option<bool>,
-    family: &str,
-) {
-    let reason = match result {
-        Ok(()) => None,
-        Err(TestCaseError::Reject(reason)) => Some(reason.to_string()),
-        Err(TestCaseError::Fail(_)) => return,
+macro_rules! case_eq {
+    ($reached:expr, $left:expr, $right:expr, $($detail:tt)+) => {
+        case_check!($reached, $left == $right, $($detail)+)
     };
-    let reason = reason
-        .as_deref()
-        .map(|text| text.rsplit_once(": ").map_or(text, |(_, expr)| expr));
-    assert_eq!(
-        result.is_ok(),
-        expected.accepted,
-        "{family}: locked premise"
-    );
-    assert_eq!(
-        reason,
-        expected.reason.as_deref(),
-        "{family}: rejection reason"
-    );
-    assert_eq!(
-        reached, expected.cotenant_reached,
-        "{family}: conditional premise"
-    );
+}
+
+macro_rules! case_ne {
+    ($reached:expr, $left:expr, $right:expr, $($detail:tt)+) => {
+        case_check!($reached, $left != $right, $($detail)+)
+    };
 }
 
 /// How the node is sharded must not change who gets served.
@@ -1020,12 +963,13 @@ mod slow {
             SPACIOUS,
             "shard_equiv",
             None,
-            scenarios(Demand::any, Budget::Ample, NO_FAULT),
-            |scenario, namespace| {
+            scenarios(DemandProfile::Any, Budget::Ample, NO_FAULT),
+            |scenario, namespace, reached| {
                 let single = scenario.run_two_viewers(namespace, Placement::SingleShard);
                 let multi = scenario.run_two_viewers(namespace, Placement::MultiShard);
 
-                prop_assert!(
+                case_check!(
+                    reached,
                     single.len() == 2
                         && single
                             .values()
@@ -1033,7 +977,8 @@ mod slow {
                     "every intended viewer must decode the intended publisher before comparing \
                  sharding ({scenario:?}, {single:?})"
                 );
-                prop_assert_eq!(
+                case_eq!(
+                    reached,
                     &single,
                     &multi,
                     "spreading the node across shards changed who was served. A subscriber cannot \
@@ -1062,15 +1007,17 @@ mod slow {
             SATURATED,
             "temporal_shedding",
             None,
-            scenarios(Demand::temporal_camera, Budget::Tight, NO_FAULT),
-            |scenario, namespace| {
+            scenarios(DemandProfile::TemporalCamera, Budget::Tight, NO_FAULT),
+            |scenario, namespace, reached| {
                 let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.samples > 0 && report.received_bytes.is_some_and(|bytes| bytes > 0),
                     "missing allocation or media is a failed scenario, not a discarded input ({scenario:?}, {report:?})"
                 );
 
-                prop_assert_ne!(
+                case_ne!(
+                    reached,
                     report.qoe.experience(scenario.content()),
                     Experience::Blank,
                     "a temporal-layer source produced a blank experience on a tight link ({:?}, {:?})",
@@ -1113,15 +1060,17 @@ mod slow {
             SATURATED,
             "renders_floor",
             None,
-            scenarios(Demand::any, Budget::Tight, PEER_CHURN),
-            |scenario, namespace| {
+            scenarios(DemandProfile::Any, Budget::Tight, PEER_CHURN),
+            |scenario, namespace, reached| {
                 let report = scenario.run(namespace, CameraFixture::Floor);
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.samples > 0,
                     "no allocation was recorded on a generated link that carries the floor ({scenario:?})"
                 );
 
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.decoded_video_in_window.contains_key("publisher"),
                     "no fresh publisher frames decoded at {} bps ({scenario:?}, {:?})",
                     scenario.capacity_bps,
@@ -1141,14 +1090,16 @@ mod slow {
             SPACIOUS,
             "subscribed_stream",
             None,
-            scenarios(Demand::any, Budget::Ample, ANY_FAULT),
-            |scenario, namespace| {
+            scenarios(DemandProfile::Any, Budget::Ample, ANY_FAULT),
+            |scenario, namespace, reached| {
                 let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.samples > 0,
                     "no allocation passes recorded; the viewer was never exercised ({scenario:?})"
                 );
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.received_bytes.is_some_and(|bytes| bytes > 0),
                     "nothing delivered over 30s on a {} bps link carrying {} bps of demand ({scenario:?}, {report:?})",
                     scenario.capacity_bps,
@@ -1157,7 +1108,8 @@ mod slow {
                 let need = report.need_bps();
                 if need > 0 {
                     let got = report.estimate_last_bps as f64 / need as f64 * 100.0;
-                    prop_assert!(
+                    case_check!(
+                        reached,
                         got >= 60.0,
                         "estimate ended at {} bps against a need of {need} bps ({got:.0}%) on a {} bps link, dropping {:.1}% with {:.2}% congestion loss ({scenario:?})",
                         report.estimate_last_bps,
@@ -1168,7 +1120,8 @@ mod slow {
                 }
                 let utilisation = report.utilisation_percent();
                 if let Some(utilisation) = utilisation.filter(|utilisation| *utilisation < 50.0) {
-                    prop_assert!(
+                    case_check!(
+                        reached,
                         report.congestion_loss_percent() < 1.0,
                         "{:.2}% congestion loss using only {utilisation:.1}% of the link ({} of {} packets, queue peaked at {:?}) ({scenario:?})",
                         report.congestion_loss_percent(),
@@ -1178,19 +1131,22 @@ mod slow {
                     );
                 }
                 // Capacity is an input premise, including during an outage.
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.capacity_fixed,
                     "a generated fixed-capacity link was not measured as fixed ({scenario:?})"
                 );
                 if scenario.fault != Fault::Outage {
-                    prop_assert_ne!(
+                    case_ne!(
+                        reached,
                         report.qoe.experience(scenario.content()),
                         Experience::Blank,
                         "media arrived but nothing rendered ({:?}, {:?})",
                         scenario,
                         report.qoe,
                     );
-                    prop_assert_eq!(
+                    case_eq!(
+                        reached,
                         report.qoe.undecodable_keyframes,
                         0,
                         "keyframes arrived without their parameter sets ({:?})",
@@ -1200,14 +1156,16 @@ mod slow {
                     if let (Content::Motion, Some(ttff)) =
                         (scenario.content(), report.qoe.time_to_first_frame)
                     {
-                        prop_assert!(
+                        case_check!(
+                            reached,
                             ttff <= MAX_TIME_TO_FIRST_FRAME,
                             "the viewer waited {ttff:?} to see anything after subscribing ({:?})",
                             scenario
                         );
                     }
                     for (publisher, reversals) in &report.quality_reversals {
-                        prop_assert!(
+                        case_check!(
+                            reached,
                             *reversals <= 2,
                             "{publisher}'s layer reversed direction {reversals} times on a {} bps link ({scenario:?}, estimate {} bps, drawdown {:.1}%)",
                             scenario.capacity_bps,
@@ -1216,7 +1174,8 @@ mod slow {
                         );
                     }
                     if report.capacity_fixed {
-                        prop_assert!(
+                        case_check!(
+                            reached,
                             report.worst_drawdown_percent < 75.0,
                             "the estimate fell {:.1}% on a fixed link, ending at {} bps against {} bps of demand ({scenario:?})",
                             report.worst_drawdown_percent,
@@ -1227,9 +1186,21 @@ mod slow {
                 }
                 // Outages still exercise delivery/demand/loss, but cannot qualify the
                 // uninterrupted peer-churn claims. Bound rejection with the existing runner.
-                prop_assume!(scenario.fault != Fault::Outage);
-                prop_assume!(need > 0);
-                prop_assume!(utilisation.is_some_and(|utilisation| utilisation < 50.0));
+                for (eligible, reason) in [
+                    (
+                        scenario.fault != Fault::Outage,
+                        "scenario.fault != Fault::Outage",
+                    ),
+                    (need > 0, "need > 0"),
+                    (
+                        utilisation.is_some_and(|utilisation| utilisation < 50.0),
+                        "utilisation.is_some_and(|utilisation| utilisation < 50.0)",
+                    ),
+                ] {
+                    if !eligible {
+                        return Err(CaseError::Reject(reason));
+                    }
+                }
                 Ok(())
             },
         );
@@ -1258,10 +1229,11 @@ mod slow {
             SATURATED,
             "cheap_cotenant",
             Some(&exercised),
-            scenarios(Demand::contended, Budget::Ample, ANY_FAULT),
-            |scenario, namespace| {
+            scenarios(DemandProfile::Contended, Budget::Ample, ANY_FAULT),
+            |scenario, namespace, reached| {
                 let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
-                prop_assert!(
+                case_check!(
+                    reached,
                     report.samples > 0 && report.received_bytes.is_some_and(|bytes| bytes > 0),
                     "missing allocation or media is a failed scenario, not a discarded input ({scenario:?}, {report:?})"
                 );
@@ -1276,7 +1248,8 @@ mod slow {
                 exercised.set(exercised.get() + 1);
 
                 for source in ["publisher", "cotenant"] {
-                    prop_assert!(
+                    case_check!(
+                        reached,
                         report.decoded_video_in_window.contains_key(source),
                         "{source} did not decode in the live window despite sufficient estimated capacity \
                         ({scenario:?}, estimate {} bps, demand {} bps, decoded {:?})",
@@ -1310,18 +1283,19 @@ mod slow {
             "contended_sizes",
             None,
             scenarios(
-                Demand::contended_camera_above_the_floor,
+                DemandProfile::ContendedCameraAboveFloor,
                 Budget::Tight,
                 ANY_FAULT,
             ),
-            |scenario, namespace| {
+            |scenario, namespace, reached| {
                 let report = scenario.run(namespace, CameraFixture::AtRequestedHeight);
                 for (source, expected) in [
                     ("publisher", scenario.demand.target_height as usize),
                     ("cotenant", 180),
                 ] {
                     let decoded = report.decoded_video_in_window.get(source);
-                    prop_assert!(
+                    case_check!(
+                        reached,
                         decoded.is_some_and(|video| video.frames > 0 && video.height == expected),
                         "{source} did not make fresh progress at {expected}p ({scenario:?}, {decoded:?})",
                     );

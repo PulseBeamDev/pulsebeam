@@ -94,27 +94,31 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     let delivery = destination.clone().try_reserve_owned().unwrap();
     let rollback = source.clone().try_reserve_owned().unwrap();
     source
-        .send(Command::Move {
-            id: 7,
-            request: MoveRequest {
+        .send(Command::Move(MoveRequest {
+            stamp: MoveStamp {
+                id: 7,
+                source: 0,
+                destination: 1,
                 generation: 1,
-                slot: dest_slots.clone().try_acquire_owned().unwrap(),
-                delivery,
-                rollback,
             },
-        })
+            slot: dest_slots.clone().try_acquire_owned().unwrap(),
+            delivery,
+            rollback,
+        }))
         .await
         .unwrap();
     source
-        .send(Command::Move {
-            id: 7,
-            request: MoveRequest {
+        .send(Command::Move(MoveRequest {
+            stamp: MoveStamp {
+                id: 7,
+                source: 0,
+                destination: 1,
                 generation: 1,
-                slot: dest_slots.clone().try_acquire_owned().unwrap(),
-                delivery: destination.clone().try_reserve_owned().unwrap(),
-                rollback: source.clone().try_reserve_owned().unwrap(),
             },
-        })
+            slot: dest_slots.clone().try_acquire_owned().unwrap(),
+            delivery: destination.clone().try_reserve_owned().unwrap(),
+            rollback: source.clone().try_reserve_owned().unwrap(),
+        }))
         .await
         .unwrap();
     send.send(2).await.unwrap();
@@ -125,17 +129,35 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     destination.send(handoff).await.unwrap();
     let destination_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown.clone()));
     match completed.recv().await.unwrap() {
-        Event::Moved {
+        Event::Moved(MoveStamp {
             id,
             source,
             destination,
             generation,
-        } => assert_eq!((id, source, destination, generation), (7, 0, 1, 1)),
+        }) => assert_eq!((id, source, destination, generation), (7, 0, 1, 1)),
         _ => panic!("missing completed migration"),
     }
     assert_eq!(reports.recv().await.unwrap(), (address, 2));
     assert_eq!(reports.recv().await.unwrap(), (address, 99));
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert_eq!(source_slots.available_permits(), 2);
+    destination
+        .send(Command::Move(MoveRequest {
+            stamp: MoveStamp {
+                id: 7,
+                source: 1,
+                destination: 0,
+                generation: 1,
+            },
+            slot: source_slots.clone().try_acquire_owned().unwrap(),
+            delivery: source.clone().try_reserve_owned().unwrap(),
+            rollback: destination.clone().try_reserve_owned().unwrap(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
+    send.send(3).await.unwrap();
+    assert_eq!(reports.recv().await.unwrap(), (address, 3));
     assert_eq!(source_slots.available_permits(), 2);
     destination.send(Command::Snapshot(2)).await.unwrap();
     let Some(Event::Snapshot(snapshot)) = completed.recv().await else {
@@ -167,21 +189,20 @@ async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
     let delivery = dest.clone().try_reserve_owned().unwrap();
     let rollback = source.clone().try_reserve_owned().unwrap();
     source
-        .send(Command::Move {
-            id: 100,
-            request: MoveRequest {
+        .send(Command::Move(MoveRequest {
+            stamp: MoveStamp {
+                id: 100,
+                source: 0,
+                destination: 1,
                 generation: 2,
-                slot: slots.clone().try_acquire_owned().unwrap(),
-                delivery,
-                rollback,
             },
-        })
+            slot: slots.clone().try_acquire_owned().unwrap(),
+            delivery,
+            rollback,
+        }))
         .await
         .unwrap();
-    assert!(matches!(
-        completed.recv().await,
-        Some(Event::Rejected { .. })
-    ));
+    assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
     drop(dest_receiver);
     assert!(dest.try_reserve_owned().is_err());
     assert_eq!(slots.available_permits(), 2);
@@ -240,24 +261,23 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         send.send(1).await.unwrap();
         let (address, _) = reports.recv().await.unwrap();
         source
-            .send(Command::Move {
-                id: 0,
-                request: MoveRequest {
+            .send(Command::Move(MoveRequest {
+                stamp: MoveStamp {
+                    id: 0,
+                    source: 0,
+                    destination: 1,
                     generation: 1,
-                    slot: dest_slots.clone().try_acquire_owned().unwrap(),
-                    delivery: destination.clone().try_reserve_owned().unwrap(),
-                    rollback: source.clone().try_reserve_owned().unwrap(),
                 },
-            })
+                slot: dest_slots.clone().try_acquire_owned().unwrap(),
+                delivery: destination.clone().try_reserve_owned().unwrap(),
+                rollback: source.clone().try_reserve_owned().unwrap(),
+            }))
             .await
             .unwrap();
         if fatal {
             shutdown.cancelled().await;
         } else {
-            assert!(matches!(
-                completed.recv().await,
-                Some(Event::Rejected { .. })
-            ));
+            assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
             assert!(!shutdown.is_cancelled());
             send.send(2).await.unwrap();
             assert_eq!(reports.recv().await.unwrap(), (address, 2));
@@ -315,15 +335,17 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     send.send(1).await.unwrap();
     reports.recv().await.unwrap();
     source
-        .send(Command::Move {
-            id: 0,
-            request: MoveRequest {
+        .send(Command::Move(MoveRequest {
+            stamp: MoveStamp {
+                id: 0,
+                source: 0,
+                destination: 1,
                 generation: 1,
-                slot: slots.clone().try_acquire_owned().unwrap(),
-                delivery: destination.clone().try_reserve_owned().unwrap(),
-                rollback: source.clone().try_reserve_owned().unwrap(),
             },
-        })
+            slot: slots.clone().try_acquire_owned().unwrap(),
+            delivery: destination.clone().try_reserve_owned().unwrap(),
+            rollback: source.clone().try_reserve_owned().unwrap(),
+        }))
         .await
         .unwrap();
     let arrival = destination_rx.recv().await.unwrap();
@@ -494,27 +516,65 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
     }
     let mut migration = handle.try_move_service(1, 1).unwrap();
     assert!(!migration.try_complete().unwrap());
-    let Some(Command::Move { id, request }) = source_rx.recv().await else {
+    let Some(Command::Move(request)) = source_rx.recv().await else {
         panic!("missing explicit move");
     };
-    assert_eq!(id, 1);
+    let stamp = request.stamp;
+    assert_eq!(
+        (stamp.id, stamp.source, stamp.destination, stamp.generation),
+        (1, 0, 1, 1)
+    );
     assert!(handle.with_snapshot(|snapshot| snapshot.is_none()));
     published.borrow_and_update();
     events
-        .send(Event::Moved {
-            id,
-            source: 0,
-            destination: 1,
-            generation: request.generation,
-        })
+        .send(Event::Rejected(MoveStamp {
+            generation: 0,
+            ..stamp
+        }))
         .await
         .unwrap();
+    events.send(Event::Moved(stamp)).await.unwrap();
     published.changed().await.unwrap();
     assert!(migration.try_complete().unwrap());
     assert!(handle.with_snapshot(|snapshot| snapshot.is_none()));
     drop(request);
     shutdown.cancel();
     control.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
+    let (commands, mut incoming) = mpsc::channel(2);
+    let mut executor = DataExecutor {
+        config: ExecutionConfig::new(Profile::ThreadPerCore, 1, 1),
+        started: HashSet::new(),
+        control: None,
+        workers: vec![Worker {
+            commands,
+            slots: Arc::new(Semaphore::new(2)),
+            thread: None,
+        }],
+        local: JoinSet::new(),
+        coordinator: None,
+        shutdown: CancellationToken::new(),
+    };
+
+    let mut launch = Box::pin(executor.spawn_on::<Probe>(0, 0, || unreachable!()));
+    assert!(matches!(futures::poll!(&mut launch), Poll::Pending));
+    drop(launch);
+    assert_eq!(
+        executor
+            .spawn_on::<Probe>(0, 0, || unreachable!())
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(matches!(
+        incoming.try_recv(),
+        Ok(Command::Start { id: 0, .. })
+    ));
+    assert!(incoming.try_recv().is_err());
 }
 
 #[tokio::test]

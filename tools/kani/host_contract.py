@@ -74,9 +74,12 @@ class Binding:
     leaf: Path
     harness_sha256: str
     leaf_sha256: str
+    extra_sources: tuple[tuple[Path, str], ...] = ()
 
     def matches(self):
-        return self.harness_sha256 == sha256(self.source) and self.leaf_sha256 == sha256(self.leaf)
+        return all(sha256(path) == digest for path, digest in (
+            (self.source, self.harness_sha256), (self.leaf, self.leaf_sha256), *self.extra_sources,
+        ))
 
 
 PROPERTY_COUNTS = {
@@ -86,7 +89,7 @@ PROPERTY_COUNTS = {
 }
 SAFETY_CATEGORIES = {
     "assertion", "arithmetic_overflow", "pointer_dereference", "unreachable",
-    "sanity_check", "reachability_check",
+    "safety_check", "sanity_check", "reachability_check",
 }
 
 
@@ -97,12 +100,13 @@ def internal_infeasible(check, binding):
             and check["function"] == "rtp_serial::extend" and check["location"]["file"] == str(binding.leaf))
 
 
-def one_harness(records, detail):
-    require(len(records) == 1 and records[0]["harness_id"] == HARNESS, detail)
-    return records[0]
+def check_report(report, binding, harness_id, *, failure_type=None, proven_guard=None):
+    negative = failure_type is not None
 
+    def one_harness(records, detail):
+        require(len(records) == 1 and records[0]["harness_id"] == harness_id, detail)
+        return records[0]
 
-def check_result(report, exit_status, binding, *, negative):
     require(binding.matches(), "staged proof input does not match the declared domain input")
     metadata, tools = report["metadata"], report["tools"]
     require(metadata["version"] == "1.0" and metadata["target"] == TRIPLE
@@ -118,7 +122,7 @@ def check_result(report, exit_status, binding, *, negative):
 
     project = report["project"]
     metadata = report["harness_metadata"]
-    require(len(metadata) == 1 and metadata[0]["pretty_name"] == HARNESS, "wrong declared harness")
+    require(len(metadata) == 1 and metadata[0]["pretty_name"] == harness_id, "wrong declared harness")
     harness_meta = metadata[0]
     require(project["crate_name"] == [binding.source.stem]
             and project["output_dir"] == str(binding.source.parent)
@@ -130,8 +134,8 @@ def check_result(report, exit_status, binding, *, negative):
     error = one_harness(report["error_details"], "missing harness error disposition")
     require(error["has_errors"] is negative, "unexpected harness error disposition")
     if negative:
-        require(error["error_type"] == "verification_failure" and error["exit_status"] == "properties_failed",
-                "insufficient unwind did not complete with a property failure")
+        require(error["error_type"] == failure_type and error["exit_status"] == "properties_failed",
+                f"the negative control did not complete with {failure_type}: {error}")
     cbmc = one_harness(report["cbmc"], "missing CBMC result")
     require(cbmc["cbmc_metadata"]["version"] == "6.11.0"
             and cbmc["configuration"]["solver"] == "cadical", "wrong CBMC run configuration")
@@ -148,17 +152,30 @@ def check_result(report, exit_status, binding, *, negative):
     }
     require(details == expected_totals, "property totals do not match the actual checks")
 
+    unexpected = sorted({(check["category"], check["status"], check["function"]) for check in checks
+                         if check["category"] not in SAFETY_CATEGORIES | {"cover", "unwind"}
+                         and not (proven_guard is not None and check["status"] == "Success" and proven_guard(check))})
+    require(not unexpected, f"unexpected or unsupported property category: {unexpected}")
+    return checks, {"properties": len(checks), "elapsed_ms": summary["duration_ms"]}
+
+
+def named_checks(checks, source, function, category, description):
+    return [check for check in checks if check["category"] == category
+            and check["description"] == description and check["function"] == function
+            and check["location"]["file"] == str(source)]
+
+
+def check_result(report, exit_status, binding, *, negative):
+    checks, cost = check_report(report, binding, HARNESS,
+                                failure_type="verification_failure" if negative else None)
+
     def named(category, description):
-        return [check for check in checks if check["category"] == category
-                and check["description"] == description and check["function"] == HARNESS
-                and check["location"]["file"] == str(binding.source)]
+        return named_checks(checks, binding.source, HARNESS, category, description)
 
     assertion = named("assertion", json.dumps(ASSERTION))
     require(len(assertion) == 1, "missing or duplicate required wrap assertion")
     cover = named("cover", COVER)
     require(len(cover) == 1 and cover[0]["status"] == "Satisfied", "the required wrap cover was not reached")
-    require(all(check["category"] in SAFETY_CATEGORIES | {"cover", "unwind"} for check in checks),
-            "unexpected or unsupported property category")
     require(any(check["function"] == "rtp_serial::extend" and check["location"]["file"] == str(binding.leaf)
                 for check in checks), "missing checks in the staged Rust leaf")
     unwinds = [check for check in checks if check["category"] == "unwind"]
@@ -181,7 +198,7 @@ def check_result(report, exit_status, binding, *, negative):
         )
 
     require(all(resolved(check) for check in checks), "the successful harness reported an unresolved obligation")
-    return {"properties": len(checks), "elapsed_ms": summary["duration_ms"]}
+    return cost
 
 
 def calibrate(report, binding):
@@ -228,13 +245,12 @@ def calibrate(report, binding):
             raise EvidenceError(f"{name}: accepted incomplete or stale evidence")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("driver", "rustc", "clang", "loader", "patchelf", "harness", "leaf"):
+def add_tool_arguments(parser, *sources):
+    for name in ("driver", "rustc", "clang", "loader", "patchelf", *sources):
         parser.add_argument(f"--{name}", type=lambda val: Path(val).absolute(), required=True)
-    args = parser.parse_args()
-    root = Path(os.environ["TEST_TMPDIR"]).absolute()
-    receipts = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]).absolute()
+
+
+def stage_toolchain(args, root, receipts):
     sysroot = args.rustc.parent.parent
     sdk = args.loader.parent.parent
     bundle = root / "kani"
@@ -254,6 +270,16 @@ def main():
     rustc = run([args.loader, args.rustc, "--version"], root, env)
     record(receipts, "rustc-version", rustc)
     require(rustc.returncode == 0 and rustc.stdout.strip() == RUSTC, "wrong or unusable nightly compiler")
+    return bin_dir, env
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_tool_arguments(parser, "harness", "leaf")
+    args = parser.parse_args()
+    root = Path(os.environ["TEST_TMPDIR"]).absolute()
+    receipts = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"]).absolute()
+    bin_dir, env = stage_toolchain(args, root, receipts)
     flags = ["--harness", HARNESS, "--exact", "-Z", "unstable-options"]
     harness_sha256, leaf_sha256 = sha256(args.harness), sha256(args.leaf)
     for name, bound in (("positive", 4), ("insufficient-unwind", 1)):

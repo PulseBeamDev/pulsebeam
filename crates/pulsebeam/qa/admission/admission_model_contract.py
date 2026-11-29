@@ -31,10 +31,12 @@ INIT_DONE = (2190, 2191)
 SUCCESS, STATS = 2193, 2199
 TEMPORAL_START, TEMPORAL_END = 2192, 2267
 INVARIANT_VIOLATED, TRACE_HEADER = 2110, 2121
+TEMPORAL_VIOLATED, COUNTER_EXAMPLE = 2116, 2264
+TRACE_STATE, TRACE_STUTTER = 2217, 2218
 START = re.compile(r"@!@!@STARTMSG (\d+):(\d+) @!@!@")
 END = re.compile(r"@!@!@ENDMSG (\d+) @!@!@")
 QUEUE = re.compile(r"([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue\.")
-COMPLETE_TEMPORAL = re.compile(r"Checking (?:\d+ )?temporal properties for the complete state space with ([\d,]+) total distinct states at .+")
+COMPLETE_TEMPORAL = re.compile(r"Checking (?:(\d+) branches of )?temporal properties for the complete state space with ([\d,]+) total distinct states at .+")
 
 
 class Rejected(ValueError):
@@ -55,9 +57,13 @@ class Check:
     constants: str = ""
     check_deadlock: bool = True
     violation: str | None = None
+    specification: str = "Spec"
+    temporal_violation: bool = False
+    temporal_branches: int = 1
 
     def config(self):
-        lines = ["SPECIFICATION Spec", "CHECK_DEADLOCK " + ("TRUE" if self.check_deadlock else "FALSE")]
+        lines = [f"SPECIFICATION {self.specification}",
+                 "CHECK_DEADLOCK " + ("TRUE" if self.check_deadlock else "FALSE")]
         if self.constants:
             lines.extend(self.constants.splitlines())
         if self.invariants:
@@ -74,6 +80,7 @@ class Run:
     model_sha256: str
     exit_code: int | None
     log: str
+    dependencies: tuple[tuple[Path, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -105,13 +112,16 @@ def parse(log):
     return events, outside
 
 
-def accept(run, check, model_sha256):
-    require(run.source.name == f"{check.module}.tla" and run.model_sha256 == model_sha256,
+def accept(run, check, model_sha256, dependencies=()):
+    require(run.source.name == f"{check.module}.tla" and run.model_sha256 == model_sha256
+            and tuple((path.name, digest) for path, digest in run.dependencies) == dependencies,
             "wrong model input")
     require(run.config == check.config(), "configuration does not match the requested specification and checks")
     require(run.exit_code is not None, "TLC timed out")
     events, outside = parse(run.log)
-    require(outside.count(f"Parsing file {run.source}") == 1, "TLC did not parse the staged model")
+    require(all(outside.count(f"Parsing file {path}") == 1
+                for path in (run.source, *(path for path, _ in run.dependencies))),
+            "TLC did not parse the staged model and its declared imports")
     require(events and events[0].code == VERSION
             and re.fullmatch(r"TLC2 Version 2\.19 .+\(rev: 5a47802\)", events[0].payload),
             "wrong TLC version")
@@ -131,6 +141,16 @@ def accept(run, check, model_sha256):
             f"TLC did not reach the named invariant violation {check.violation}")
         return {"violated_invariant": check.violation}
 
+    if check.temporal_violation:
+        require(check.property and run.exit_code == 13 and SUCCESS not in codes
+                and [(event.code, event.payload.strip()) for event in errors if event.code != COUNTER_EXAMPLE]
+                == [(TEMPORAL_VIOLATED, "Temporal properties were violated.")],
+                "TLC did not refute the configured temporal property")
+        trace = [event for event in events if event.severity == 4]
+        require(len(trace) >= 2 and trace[-2].code == TRACE_STATE and trace[-1].code == TRACE_STUTTER,
+                "temporal starvation control did not provide a stuttering counterexample")
+        return {"violated_property": check.property, "stuttering_state": trace[-2].payload}
+
     require(run.exit_code == 0 and not errors and codes.count(SUCCESS) == codes.count(STATS) == 1
             and initial[0] < codes.index(SUCCESS) < codes.index(STATS), "TLC did not complete successfully")
     counts = QUEUE.fullmatch(events[codes.index(STATS)].payload)
@@ -142,7 +162,10 @@ def accept(run, check, model_sha256):
         require(len(temporal) >= 2 and temporal[-1].code == TEMPORAL_END
                 and temporal[-2].code == TEMPORAL_START, "temporal checking did not finish")
         complete = COMPLETE_TEMPORAL.fullmatch(temporal[-2].payload)
-        require(complete and int(complete[1].replace(",", "")) == distinct
+        # TLC 2.19 LiveCheck sums graph sizes over all branches. The supported
+        # checks here expect one full reachable graph per branch.
+        require(complete and int(complete[1] or 1) == check.temporal_branches
+                and int(complete[2].replace(",", "")) == distinct * check.temporal_branches
                 and initial[0] < events.index(temporal[-2]) < events.index(temporal[-1]) < codes.index(SUCCESS),
                 "temporal check did not cover the complete state space")
     else:
@@ -150,11 +173,13 @@ def accept(run, check, model_sha256):
     return {"generated": generated, "distinct": distinct, "queued": queued, "property": check.property}
 
 
-def run(tlc, model, output, check):
+def run(tlc, model, output, check, imports=()):
     with tempfile.TemporaryDirectory(prefix="pulsebeam-admission-", dir=os.environ["TEST_TMPDIR"]) as temp:
         root = Path(temp).resolve()
         source = root / model.name
         source.write_bytes(model.read_bytes())
+        for dependency in imports:
+            (root / dependency.name).write_bytes(dependency.read_bytes())
         config = root / "Model.cfg"
         config.write_text(check.config())
         command = [tlc, "-tool", "-workers", "1", "-fp", "0", "-config", config.name, source.stem]
@@ -167,11 +192,14 @@ def run(tlc, model, output, check):
             log = (error.stdout or b"").decode(errors="replace")
             exit_code = None
         elapsed_ms = (time.monotonic_ns() - start) // 1_000_000
-        observed = Run(config.read_text(), source, hashlib.sha256(source.read_bytes()).hexdigest(), exit_code, log)
+        observed = Run(config.read_text(), source, hashlib.sha256(source.read_bytes()).hexdigest(), exit_code, log,
+                       tuple((root / dep.name, hashlib.sha256((root / dep.name).read_bytes()).hexdigest())
+                             for dep in imports))
         (output / f"{check.name}.log").write_text(log)
         (output / f"{check.name}.cfg").write_text(observed.config)
         try:
-            evidence = accept(observed, check, hashlib.sha256(model.read_bytes()).hexdigest())
+            evidence = accept(observed, check, hashlib.sha256(model.read_bytes()).hexdigest(),
+                              tuple((dep.name, hashlib.sha256(dep.read_bytes()).hexdigest()) for dep in imports))
         except Rejected as error:
             raise Rejected(f"{check.name}: {error} (exit {exit_code})\n{log}") from error
         (output / f"{check.name}.json").write_text(json.dumps({
@@ -184,11 +212,12 @@ def run(tlc, model, output, check):
         return observed, evidence, elapsed_ms
 
 
-def publish(output, owner, check, result):
+def publish(output, owner, check, result, *, assumptions=()):
     observed, evidence, elapsed_ms = result
     identity = proof_identity(
         owner=f"//crates/pulsebeam:{owner}", engine="tlc",
         sources={observed.source.name: observed.model_sha256,
+                 **{path.name: digest for path, digest in observed.dependencies},
                  "Model.cfg": hashlib.sha256(observed.config.encode()).hexdigest()},
         features=("bfs", "workers=1", "fp=0", f"check_deadlock={check.check_deadlock}"),
         tools={"tlc": "2.19 (5a47802)"},
@@ -196,7 +225,7 @@ def publish(output, owner, check, result):
     )
     write_receipt(output, identity,
                   domain=f"{check.module}: finite reachable state space of the recorded Model.cfg",
-                  trust=("TLC fingerprinting", "configured specification and finite constants"),
+                  trust=("TLC fingerprinting", "configured specification and finite constants", *assumptions),
                   cost={"generated": evidence["generated"], "distinct": evidence["distinct"],
                         "elapsed_ms": elapsed_ms})
 
@@ -257,15 +286,53 @@ def admission_contract(tlc, model, output):
     publish(output, "admission_model", safe, result)
 
 
+def progress_contract(tlc, model, output, imports):
+    constants = DOMAIN.replace("{candidateA, candidateB}", "{candidateA}") + """\
+    MaxAttempts = 1
+    MaxRevision = 1
+    MaxGeneration = 2
+    TrackWitnesses = FALSE
+    AllowPriorGeneration = FALSE
+    AllowPrematureCommit = FALSE
+    DropCommitFairness = FALSE
+"""
+    fair = Check("fair", "AdmissionProgress", SAFETY, property="ProgressAndRelease",
+                 constants=constants, specification="FairSpec", temporal_branches=2)
+    result = run(tlc, model, output, fair, imports)
+    for witness in ("NoEligibleCommitWitness", "NoInvalidReservedWitness"):
+        run(tlc, model, output, replace(fair, name=witness, property=None,
+                                       invariants=(*SAFETY, witness), violation=witness), imports)
+    _, control, _ = run(tlc, model, output, replace(
+        fair, name="starved-commit", property="EligibleCommits", temporal_violation=True,
+        constants=constants.replace("DropCommitFairness = FALSE", "DropCommitFairness = TRUE"),
+    ), imports)
+    state = control["stuttering_state"]
+    require(all(part in state for part in ("attempt = 1", "current = incumbent", "retired |-> TRUE",
+                                           "reserved = <<candidateA, 1>>", "proofCurrent = TRUE")),
+            "starvation control did not reach an eligible retired predecessor awaiting commit")
+    publish(output, "admission_progress", fair, result, assumptions=(
+        "eventual stable matching proof, placement, credit, and responses for a named pending attempt",
+        "weak fairness of enabled owner actions and each matching shard response",
+        "one attempted replacement and two bounded cutoff generations",
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tlc", type=Path)
     parser.add_argument("model", type=Path)
-    parser.add_argument("--result-contract", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--result-contract", action="store_true")
+    mode.add_argument("--progress-import", type=Path)
     args = parser.parse_args()
     output = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
-    check = result_contract if args.result_contract else admission_contract
-    check(args.tlc.resolve(), args.model.resolve(), output)
+    tlc, model = args.tlc.resolve(), args.model.resolve()
+    if args.progress_import:
+        progress_contract(tlc, model, output, (args.progress_import.resolve(),))
+    elif args.result_contract:
+        result_contract(tlc, model, output)
+    else:
+        admission_contract(tlc, model, output)
 
 
 if __name__ == "__main__":

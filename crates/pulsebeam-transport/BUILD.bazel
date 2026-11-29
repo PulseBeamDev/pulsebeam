@@ -1,3 +1,4 @@
+load("//tools:kani.bzl", "standalone_kani_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_deps", "crate_edition")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
@@ -11,11 +12,15 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.r
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+_PACKET_FILES = ["src/dtls_srtp/packet.rs"]
+
+filegroup(name = "packet_source", srcs = _PACKET_FILES)
+
 rust_library(
     name = "pulsebeam-transport",
     crate_features = ["datagram", "dtls-srtp"],
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
@@ -31,7 +36,7 @@ rust_library(
     name = "test_utils",
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
     crate_features = ["datagram", "dtls-srtp", "test-utils"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
@@ -49,7 +54,7 @@ rust_test(
     crate_features = ["datagram", "dtls-srtp"],
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
@@ -65,7 +70,7 @@ rust_library(
     name = "dtls_srtp",
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
     crate_features = ["dtls-srtp"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
@@ -83,7 +88,7 @@ rust_library(
     testonly = True,
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
     crate_features = ["dtls-srtp", "test-utils"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
@@ -170,7 +175,7 @@ rust_library(
     name = "packet_leaf_native",
     crate_name = "packet_leaf",
     crate_root = "src/dtls_srtp/packet.rs",
-    srcs = ["src/dtls_srtp/packet.rs"],
+    srcs = [":packet_source"],
     edition = crate_edition(),
     lint_config = ":lints",
     testonly = True,
@@ -181,7 +186,7 @@ rust_library(
     name = "packet_leaf_instrumented",
     crate_name = "packet_leaf",
     crate_root = "src/dtls_srtp/packet.rs",
-    srcs = ["src/dtls_srtp/packet.rs"],
+    srcs = [":packet_source"],
     edition = crate_edition(),
     lint_config = ":lints",
     rustc_flags = [
@@ -198,7 +203,7 @@ rust_library(
 rust_binary(
     name = "fuzz_driver_native",
     crate_root = "tests/fuzz/driver.rs",
-    srcs = ["tests/fuzz/driver.rs"],
+    srcs = ["tests/fuzz/driver.rs", "tests/fuzz/sequence_predicate.rs"],
     edition = crate_edition(),
     rustc_flags = ["--check-cfg=cfg(fuzzing_libfuzzer)"],
     testonly = True,
@@ -209,7 +214,7 @@ rust_binary(
 rust_binary(
     name = "fuzz_driver_libfuzzer",
     crate_root = "tests/fuzz/driver.rs",
-    srcs = ["tests/fuzz/driver.rs"],
+    srcs = ["tests/fuzz/driver.rs", "tests/fuzz/sequence_predicate.rs"],
     edition = crate_edition(),
     rustc_flags = ["--cfg=fuzzing_libfuzzer", "--check-cfg=cfg(fuzzing_libfuzzer)"],
     testonly = True,
@@ -225,17 +230,35 @@ py_test(
         "--native", "$(rootpath :fuzz_driver_native)",
         "--libfuzzer", "$(rootpath :fuzz_driver_libfuzzer)",
         "--input", "$(rootpath tests/fuzz/corpus/rtp-header-fields)",
-        "--leaf", "$(rootpath src/dtls_srtp/packet.rs)",
+        "--leaf", "$(rootpath :packet_source)",
+        "--predicate", "$(rootpath tests/fuzz/sequence_predicate.rs)",
     ],
     data = [
         ":fuzz_driver_native",
         ":fuzz_driver_libfuzzer",
-        "src/dtls_srtp/packet.rs",
+        ":packet_source",
+        "tests/fuzz/sequence_predicate.rs",
         "tests/fuzz/corpus/rtp-header-fields",
     ],
     size = "small",
     tags = ["block-network"],
     target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+standalone_kani_test(
+    name = "packet_sequence_proof",
+    main = "tests/fuzz/sequence_contract.py",
+    sources = {
+        "harness": "tests/fuzz/sequence_proof.rs",
+        "leaf": ":packet_source",
+        "predicate": "tests/fuzz/sequence_predicate.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+test_suite(
+    name = "packet_engine_contract",
+    tests = [":fuzz_driver_contract", ":packet_sequence_proof"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native"])

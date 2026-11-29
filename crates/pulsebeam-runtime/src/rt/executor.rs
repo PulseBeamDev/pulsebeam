@@ -1,4 +1,10 @@
-use super::{ExecutionConfig, ManagedService, Profile, Service, managed::ServiceFuture};
+use super::{
+    ExecutionConfig, ManagedService, Profile, Service,
+    managed::ServiceFuture,
+    migration_ownership::{
+        MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
+    },
+};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -103,10 +109,7 @@ struct Relocation {
     reply: oneshot::Sender<io::Result<()>>,
 }
 struct Pending {
-    id: usize,
-    source: usize,
-    destination: usize,
-    generation: u64,
+    stamp: MoveStamp,
     reply: oneshot::Sender<io::Result<()>>,
 }
 
@@ -115,7 +118,7 @@ type Factory = Box<dyn FnOnce() -> io::Result<ServiceFuture> + Send>;
 const CONTROL_CAPACITY: usize = 64;
 
 struct MoveRequest {
-    generation: u64,
+    stamp: MoveStamp,
     slot: OwnedSemaphorePermit,
     delivery: mpsc::OwnedPermit<Command>,
     rollback: mpsc::OwnedPermit<Command>,
@@ -126,12 +129,12 @@ enum Request {
     Sample(oneshot::Sender<ServiceSnapshot>),
 }
 
+type ServiceOwner = Runnable<ServiceFuture, OwnedSemaphorePermit>;
+type ServiceTransit = Transit<ServiceFuture, OwnedSemaphorePermit>;
+
 struct Arrival {
-    id: usize,
-    generation: u64,
-    future: ServiceFuture,
-    slot: OwnedSemaphorePermit,
-    rollback: Option<(usize, OwnedSemaphorePermit, mpsc::OwnedPermit<Command>)>,
+    owner: ServiceTransit,
+    rollback: Option<mpsc::OwnedPermit<Command>>,
 }
 
 enum Command {
@@ -143,25 +146,14 @@ enum Command {
         ready: oneshot::Sender<io::Result<()>>,
     },
     Arrive(Arrival),
-    Move {
-        id: usize,
-        request: MoveRequest,
-    },
+    Move(MoveRequest),
     Snapshot(u64),
 }
 
 enum Event {
     Snapshot(WorkerSnapshot),
-    Moved {
-        id: usize,
-        source: usize,
-        destination: usize,
-        generation: u64,
-    },
-    Rejected {
-        id: usize,
-        generation: u64,
-    },
+    Moved(MoveStamp),
+    Rejected(MoveStamp),
 }
 
 struct Resident {
@@ -171,9 +163,7 @@ struct Resident {
 }
 
 struct Departure {
-    id: usize,
-    future: ServiceFuture,
-    slot: OwnedSemaphorePermit,
+    owner: ServiceOwner,
     request: Option<MoveRequest>,
     result: io::Result<()>,
 }
@@ -194,10 +184,11 @@ impl Future for Measured<'_> {
 }
 
 async fn envelope(
-    mut arrival: Arrival,
+    mut owner: ServiceOwner,
     mut requests: mpsc::Receiver<Request>,
     shutdown: CancellationToken,
 ) -> Departure {
+    let (id, _, generation) = owner.stamp();
     let mut busy = Duration::ZERO;
     let (request, result) = loop {
         tokio::select! {
@@ -206,26 +197,24 @@ async fn envelope(
             request = requests.recv() => match request {
                 Some(Request::Sample(reply)) => {
                     let _ = reply.send(ServiceSnapshot {
-                        id: arrival.id,
-                        generation: arrival.generation,
+                        id,
+                        generation,
                         at: Instant::now(),
                         busy,
-                        scheduling_wait: arrival.future.as_ref().scheduling_wait(),
+                        scheduling_wait: owner.future().as_ref().scheduling_wait(),
                     });
                 }
                 Some(Request::Move(request)) => {
-                    let result = arrival.future.as_mut().detach();
+                    let result = owner.future_mut().as_mut().detach();
                     break (Some(request), result);
                 }
                 None => break (None, Err(io::Error::other("service control channel closed"))),
             },
-            result = (Measured { future: &mut arrival.future, busy: &mut busy }) => break (None, result),
+            result = (Measured { future: owner.future_mut(), busy: &mut busy }) => break (None, result),
         }
     };
     Departure {
-        id: arrival.id,
-        future: arrival.future,
-        slot: arrival.slot,
+        owner,
         request,
         result,
     }
@@ -246,21 +235,22 @@ async fn run_current(
 }
 
 fn install(
-    arrival: Arrival,
+    owner: ServiceOwner,
     residents: &mut HashMap<usize, Resident>,
     tasks: &mut JoinSet<Departure>,
     shutdown: &CancellationToken,
 ) {
+    let (id, _, generation) = owner.stamp();
     let (requests, receiver) = mpsc::channel(2);
     residents.insert(
-        arrival.id,
+        id,
         Resident {
-            generation: arrival.generation,
+            generation,
             moving: false,
             requests,
         },
     );
-    tasks.spawn(envelope(arrival, receiver, shutdown.clone()));
+    tasks.spawn(envelope(owner, receiver, shutdown.clone()));
 }
 
 async fn worker_loop(
@@ -289,27 +279,41 @@ async fn worker_loop(
                     Ok(departure) => departure,
                     Err(error) => break Err(io::Error::other(error)),
                 };
-                let Some(resident) = residents.remove(&departure.id) else { break Err(io::Error::other("departing service has no resident owner")); };
-                if let Err(error) = departure.result {
-                    if departure.request.is_some() {
-                        let mut future = departure.future;
-                        if let Err(restore) = future.as_mut().attach() { break Err(io::Error::other(format!("source detach failed ({error}) and restoration failed: {restore}"))); }
-                        install(Arrival { id: departure.id, generation: resident.generation, future, slot: departure.slot, rollback: None }, &mut residents, &mut tasks, &shutdown);
-                        let generation = departure.request.as_ref().map_or(0, |request| request.generation);
-                        let _ = events.send(Event::Rejected { id: departure.id, generation }).await;
-                        continue;
-                    }
-                    break Err(error);
-                }
+                let (id, _, _) = departure.owner.stamp();
+                let Some(resident) = residents.remove(&id) else { break Err(io::Error::other("departing service has no resident owner")); };
                 if let Some(request) = departure.request {
-                    retired.insert(departure.id, request.generation);
-                    request.delivery.send(Command::Arrive(Arrival {
-                        id: departure.id, generation: request.generation,
-                        future: departure.future, slot: request.slot,
-                        rollback: Some((worker, departure.slot, request.rollback)),
-                    }));
-                } else if !shutdown.is_cancelled() {
-                    break Err(io::Error::other("managed service exited before node shutdown"));
+                    let stamp = request.stamp;
+                    if resident.generation != stamp.generation || !resident.moving {
+                        break Err(io::Error::other("departing service has no matching move"));
+                    }
+                    let Some(owner) = departure.owner.depart(stamp, request.slot) else {
+                        break Err(io::Error::other("departing owner does not match the move"));
+                    };
+                    if let Err(error) = departure.result {
+                        let Some(mut owner) = owner.rollback() else {
+                            break Err(io::Error::other("invalid source restoration"));
+                        };
+                        if let Err(restore) = owner.future_mut().as_mut().attach() {
+                            break Err(io::Error::other(format!("source detach failed ({error}) and restoration failed: {restore}")));
+                        }
+                        let Some(owner) = owner.install(worker, true) else {
+                            break Err(io::Error::other("restored owner does not belong to the source"));
+                        };
+                        install(owner, &mut residents, &mut tasks, &shutdown);
+                        let _ = events.send(Event::Rejected(stamp)).await;
+                    } else {
+                        retired.insert(id, stamp.generation);
+                        request.delivery.send(Command::Arrive(Arrival {
+                            owner,
+                            rollback: Some(request.rollback),
+                        }));
+                    }
+                } else {
+                    departure.owner.retire();
+                    if let Err(error) = departure.result { break Err(error); }
+                    if !shutdown.is_cancelled() {
+                        break Err(io::Error::other("managed service exited before node shutdown"));
+                    }
                 }
             }
             Some(result) = samples.join_next() => {
@@ -322,52 +326,65 @@ async fn worker_loop(
             command = commands.recv() => match command {
                 #[cfg(not(feature = "sim"))]
                 Some(Command::Start {id, factory, slot, ready}) => {
-                    if residents.contains_key(&id) {
+                    if residents.contains_key(&id) || retired.contains_key(&id) {
                         let _ = ready.send(Err(io::Error::other("duplicate service identity")));
                         continue;
                     }
                     match factory() {
                         Ok(future) => {
-                            install(Arrival { id, generation: 0, future, slot, rollback: None }, &mut residents, &mut tasks, &shutdown);
+                            install(Runnable::initial(id, worker, future, slot), &mut residents, &mut tasks, &shutdown);
                             let _ = ready.send(Ok(()));
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }
                 }
                 Some(Command::Arrive(mut arrival)) => {
-                    retired.remove(&arrival.id);
-                    if residents.contains_key(&arrival.id) { break Err(io::Error::other("duplicate service owner at destination")); }
-                    match arrival.future.as_mut().attach() {
+                    let stamp = arrival.owner.route();
+                    let id = stamp.id;
+                    let returning = arrival.owner.is_returning();
+                    if arrival.owner.target() != worker || returning != arrival.rollback.is_none() {
+                        break Err(io::Error::other("invalid service handoff route"));
+                    }
+                    if residents.contains_key(&id) { break Err(io::Error::other("duplicate service owner at destination")); }
+                    match arrival.owner.future_mut().as_mut().attach() {
                         Ok(()) => {
-                            if let Some((source, _, _)) = arrival.rollback.take() {
-                                if events.send(Event::Moved { id: arrival.id, source, destination: worker, generation: arrival.generation }).await.is_err() {
-                                    break Err(io::Error::other("execution coordinator stopped during transfer"));
-                                }
-                            } else if events.send(Event::Rejected { id: arrival.id, generation: arrival.generation }).await.is_err() {
-                                break Err(io::Error::other("execution coordinator stopped during rollback"));
+                            let Some(owner) = arrival.owner.install(worker, true) else {
+                                break Err(io::Error::other("arrived owner does not belong to this worker"));
+                            };
+                            let event = if returning { Event::Rejected(stamp) } else { Event::Moved(stamp) };
+                            retired.remove(&id);
+                            drop(arrival.rollback);
+                            if events.send(event).await.is_err() {
+                                break Err(io::Error::other("execution coordinator stopped during handoff"));
                             }
-                            install(arrival, &mut residents, &mut tasks, &shutdown);
+                            install(owner, &mut residents, &mut tasks, &shutdown);
                         }
                         Err(error) => {
-                            if let Some((_source, slot, rollback)) = arrival.rollback.take() {
-                                arrival.slot = slot;
-                                rollback.send(Command::Arrive(arrival));
+                            if let Some(rollback) = arrival.rollback {
+                                let Some(owner) = arrival.owner.rollback() else {
+                                    break Err(io::Error::other("service cannot roll back twice"));
+                                };
+                                rollback.send(Command::Arrive(Arrival { owner, rollback: None }));
                             } else { break Err(io::Error::other(format!("service registration and rollback failed: {error}"))); }
                         }
                     }
                 }
-                Some(Command::Move {id, request}) => {
-                    let generation = request.generation;
+                Some(Command::Move(request)) => {
+                    let stamp @ MoveStamp { id, generation, .. } = request.stamp;
                     if retired.get(&id).is_some_and(|retired| generation <= *retired)
                         || residents.get(&id).is_some_and(|resident| resident.moving && resident.generation == generation) { continue; }
-                    let valid = residents.get(&id).is_some_and(|resident| !resident.moving && resident.generation.checked_add(1) == Some(request.generation));
+                    let valid = residents.get(&id).is_some_and(|resident| {
+                        !resident.moving && accepts_move(id, worker, resident.generation, stamp)
+                    });
                     if valid {
                         if let Some(resident) = residents.get_mut(&id) {
+                            // The control sequence consumes a generation even if the mailbox
+                            // rejects it. The still-running owner retains its installed generation.
                             resident.generation = generation;
-                            if resident.requests.try_send(Request::Move(request)).is_err() { let _ = events.send(Event::Rejected { id, generation }).await; }
+                            if resident.requests.try_send(Request::Move(request)).is_err() { let _ = events.send(Event::Rejected(stamp)).await; }
                             else { resident.moving = true; }
                         }
-                    } else { let _ = events.send(Event::Rejected { id, generation }).await; }
+                    } else { let _ = events.send(Event::Rejected(stamp)).await; }
                 }
                 Some(Command::Snapshot(epoch)) => {
                     if !samples.is_empty() { continue; }
@@ -566,12 +583,12 @@ impl DataExecutor {
             let future = launch()?;
             let stop = self.shutdown.clone();
             self.local.spawn_local(run_current(future, stop));
+            self.started.insert(id);
+            Ok(())
         } else {
             self.spawn_factory(id, worker, Box::new(move || Ok(Box::pin(launch()?))))
-                .await?;
+                .await
         }
-        self.started.insert(id);
-        Ok(())
     }
 
     #[cfg(feature = "sim")]
@@ -614,7 +631,12 @@ impl DataExecutor {
     }
 
     #[cfg(not(feature = "sim"))]
-    async fn spawn_factory(&self, id: usize, worker: usize, factory: Factory) -> io::Result<()> {
+    async fn spawn_factory(
+        &mut self,
+        id: usize,
+        worker: usize,
+        factory: Factory,
+    ) -> io::Result<()> {
         let worker = self
             .workers
             .get(worker)
@@ -635,7 +657,14 @@ impl DataExecutor {
             })
             .await
             .map_err(|_| io::Error::other("data worker stopped"))?;
-        started.await.map_err(io::Error::other)?
+        // After enqueue the worker may install the owner even if the caller goes away.
+        // Only an explicit launch failure releases this identity for retry.
+        self.started.insert(id);
+        let launched = started.await.map_err(io::Error::other)?;
+        if launched.is_err() {
+            self.started.remove(&id);
+        }
+        launched
     }
 
     pub fn worker_count(&self) -> usize {
@@ -720,15 +749,17 @@ fn request_move(
         .map_err(io::Error::other)?;
     let delivery = dest.clone().try_reserve_owned().map_err(io::Error::other)?;
     let rollback = src.clone().try_reserve_owned().map_err(io::Error::other)?;
-    src.try_send(Command::Move {
-        id,
-        request: MoveRequest {
+    src.try_send(Command::Move(MoveRequest {
+        stamp: MoveStamp {
+            id,
+            source,
+            destination,
             generation,
-            slot,
-            delivery,
-            rollback,
         },
-    })
+        slot,
+        delivery,
+        rollback,
+    }))
     .map_err(|_| io::Error::other("source worker control unavailable"))?;
     Ok(())
 }
@@ -764,14 +795,14 @@ async fn coordinate_execution(
                         let _ = reply.send(Err(io::Error::new(kind, "service has no fresh placement observation")));
                         continue;
                     };
-                    let Some(generation) = generations.get(&id).copied().unwrap_or(0).checked_add(1) else {
+                    let Some(generation) = next_generation(generations.get(&id).copied().unwrap_or(0)) else {
                         let _ = reply.send(Err(io::Error::other("migration generation exhausted")));
                         continue;
                     };
                     match request_move(id, source, destination, generation, &commands, &slots) {
                         Ok(()) => {
                             generations.insert(id, generation);
-                            pending = Some(Pending { id, source, destination, generation, reply });
+                            pending = Some(Pending { stamp: MoveStamp { id, source, destination, generation }, reply });
                             observations.send_replace(None);
                         }
                         Err(error) => { let _ = reply.send(Err(error)); }
@@ -793,25 +824,23 @@ async fn coordinate_execution(
                     }
                 }
                 Some(Event::Snapshot(_)) => {}
-                Some(Event::Moved {id, source, destination, generation}) => {
+                Some(Event::Moved(stamp)) => {
                     let Some(move_request) = pending.take() else {
                         shutdown.cancel();
                         return Err(io::Error::other("migration completed without a request"));
                     };
-                    if (move_request.id, move_request.source, move_request.destination, move_request.generation)
-                        != (id, source, destination, generation) {
+                    if !matches_move(move_request.stamp, stamp) {
                         shutdown.cancel();
                         return Err(io::Error::other("stale or conflicting migration completion"));
                     }
-                    generations.insert(id, generation);
                     locations.clear();
                     cohort_ready = false;
                     observations.send_replace(None);
                     let _ = move_request.reply.send(Ok(()));
                     metrics::counter!("runtime_shard_moves").increment(1);
                 }
-                Some(Event::Rejected { id, generation }) => {
-                    if !pending.as_ref().is_some_and(|request| request.id == id && request.generation == generation) { continue; }
+                Some(Event::Rejected(stamp)) => {
+                    if !pending.as_ref().is_some_and(|request| matches_move(request.stamp, stamp)) { continue; }
                     if let Some(request) = pending.take() {
                         let _ = request.reply.send(Err(io::Error::other("service relocation rejected or rolled back")));
                     }

@@ -1,8 +1,10 @@
 //! Concrete, bounded programs. Replay never consults the generator.
 use super::common::{harness::*, sim_seed};
-use super::workload::{choose_index, seed_rng};
-use bolero_generator::driver::{Driver, Options, Rng};
-use proptest::test_runner::TestRng;
+use super::workload::{
+    choose_index, confirm_concrete_replay, driver, first_diagnostic, panic_message, seed_rng,
+};
+use bolero_generator::driver::Driver;
+use rand_chacha::ChaCha20Rng;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -521,8 +523,8 @@ fn forced() -> Vec<History> {
     ]
 }
 
-fn generated(rng: &mut TestRng) -> History {
-    let mut driver = Rng::new(rng, &Options::default());
+fn generated(rng: &mut ChaCha20Rng) -> History {
+    let mut driver = driver(rng);
     let family = choose_index(&mut driver, 5).expect("history family");
     let length = 2 + choose_index(&mut driver, 5).expect("history length");
     let choices = (0..length)
@@ -736,21 +738,15 @@ fn execute_local(history: &History) -> Result<Witness, (String, Witness)> {
     let witness = witness.lock().unwrap().clone();
     match result {
         Ok(()) => Ok(witness),
-        Err(error) => {
-            let message = error
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| error.downcast_ref::<&str>().map(|s| (*s).into()))
-                .unwrap_or_else(|| "non-string panic".into());
-            Err((message, witness))
-        }
+        Err(error) => Err((panic_message(error.as_ref()), witness)),
     }
 }
 
 fn same_failure(original: &(String, Witness), candidate: &(String, Witness)) -> bool {
     original.1.phase == candidate.1.phase
         && original.1.reached == candidate.1.reached
-        && original.0.lines().find(|s| !s.is_empty()) == candidate.0.lines().find(|s| !s.is_empty())
+        && !first_diagnostic(&original.0).is_empty()
+        && first_diagnostic(&original.0) == first_diagnostic(&candidate.0)
 }
 
 fn reduce(
@@ -822,7 +818,9 @@ fn required_intent_histories() {
             sim_seed(),
             "whole-run seed differs from concrete artifact"
         );
-        match execute_local(&history) {
+        let result = execute_local(&history);
+        confirm_concrete_replay("history");
+        match result {
             Err((error, witness)) => {
                 panic!("direct history replay failed: {error}; witnesses={witness:?}")
             }

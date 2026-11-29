@@ -3,7 +3,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use packet_leaf::RtpPacket;
+use packet_leaf::{PacketError, RtpPacket};
+
+mod sequence_predicate;
+use sequence_predicate::{
+    ExpectedOrder, SequenceOctets, sequence_matches, truncated_header_rejected,
+};
 
 const WIDTH: usize = 7;
 
@@ -14,6 +19,11 @@ fn main() {
     let witness = env::var_os("PB_FUZZ_WITNESS").expect("witness output path");
     let novel = env::var_os("PB_FUZZ_NOVEL");
     let wrote_novel = AtomicBool::new(false);
+    let order = if env::var_os("PB_FUZZ_REVERSE_ORDER").is_some() {
+        ExpectedOrder::Reversed
+    } else {
+        ExpectedOrder::Network
+    };
 
     let location = bolero::TargetLocation {
         package_name: "pulsebeam-transport",
@@ -33,7 +43,7 @@ fn main() {
         let Ok(fields) = <[u8; WIDTH]>::try_from(bytes) else {
             return;
         };
-        let decoded = check_header(fields);
+        let decoded = check_header(fields, order);
         if bytes == expected.as_slice() {
             fs::write(&witness, decoded).expect("write the reached field witness");
         } else if let Some(path) = &novel
@@ -44,16 +54,20 @@ fn main() {
     });
 }
 
-fn check_header(fields: [u8; WIDTH]) -> [u8; WIDTH] {
-    let mut header = [0; 12];
-    header[0] = 0x80;
+fn check_header(fields: [u8; WIDTH], order: ExpectedOrder) -> [u8; WIDTH] {
+    let octets = SequenceOctets(fields[0], fields[1]);
+    let mut header = octets.header();
     header[1] = fields[6];
-    header[2..8].copy_from_slice(&fields[..6]);
+    header[4..8].copy_from_slice(&fields[2..6]);
 
     let packet = RtpPacket::parse(&header).expect("well-formed fixed RTP header");
-    assert_eq!(
-        packet.sequence(),
-        u16::from_be_bytes([fields[0], fields[1]])
+    assert!(
+        truncated_header_rejected(&header),
+        "truncated RTP header is rejected"
+    );
+    assert!(
+        sequence_matches(&packet, octets, order),
+        "RTP sequence octets match network order"
     );
     assert_eq!(
         packet.timestamp(),
