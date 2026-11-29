@@ -1,4 +1,5 @@
 load("//tools:calibration.bzl", "VARIANTS", "sfu_variant_sources")
+load("//tools:kani.bzl", "standalone_kani_test")
 load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
@@ -65,6 +66,13 @@ py_library(
     deps = ["//tools:proof_receipt"],
 )
 
+py_library(
+    name = "regional_boot_contract_lib",
+    srcs = ["qa/admission/regional_boot_contract.py"],
+    testonly = True,
+    deps = [":tlc_model_contract"],
+)
+
 filegroup(
     name = "admission_model_spec",
     srcs = ["qa/admission/AdmissionReplacement.tla"],
@@ -75,8 +83,8 @@ filegroup(
 [
     py_test(
         name = name,
-        srcs = ["qa/admission/admission_model_contract.py"],
-        main = "qa/admission/admission_model_contract.py",
+        srcs = ["qa/admission/admission_model_test.py"],
+        main = "qa/admission/admission_model_test.py",
         size = "small",
         args = [
             "$(rootpath @admission_model_tools//:bin/tlc)",
@@ -88,7 +96,7 @@ filegroup(
             "@admission_model_tools//:share/java/tla2tools.jar",
         ] + imports,
         tags = ["no-remote-exec"],
-        deps = ["//tools:proof_receipt"],
+        deps = [":tlc_model_contract"],
         target_compatible_with = ["@platforms//os:linux"],
     )
     for name, model, mode, imports in [
@@ -106,14 +114,13 @@ filegroup(
 [
     py_test(
         name = name,
-        srcs = ["qa/admission/regional_boot_contract.py", "qa/admission/admission_model_contract.py"],
-        main = "qa/admission/regional_boot_contract.py",
-        imports = ["qa/admission"],
+        srcs = ["qa/admission/regional_boot_test.py"],
+        main = "qa/admission/regional_boot_test.py",
         args = ["$(rootpath :cluster_tests)"] + extra_args,
         data = [":cluster_tests"] + extra_data,
         size = "small",
         tags = ["no-remote-exec"],
-        deps = ["//tools:proof_receipt"],
+        deps = [":regional_boot_contract_lib"],
         target_compatible_with = ["@platforms//os:linux"],
     )
     for name, extra_args, extra_data in [
@@ -139,12 +146,9 @@ filegroup(
     py_test(
         name = name,
         srcs = [
-            "qa/admission/admission_model_contract.py",
-            "qa/admission/regional_boot_contract.py",
             "qa/declarations/declaration_cut_contract.py",
         ],
         main = "qa/declarations/declaration_cut_contract.py",
-        imports = ["qa/admission"],
         size = "small",
         args = [
             "$(rootpath @admission_model_tools//:bin/tlc)",
@@ -158,7 +162,7 @@ filegroup(
             "@admission_model_tools//:share/java/tla2tools.jar",
         ],
         tags = ["no-remote-exec"],
-        deps = ["//tools:proof_receipt"],
+        deps = [":regional_boot_contract_lib"],
         target_compatible_with = ["@platforms//os:linux"],
     )
     for name, model in [
@@ -186,7 +190,6 @@ test_suite(
 ]
 
 _WATCH_MODEL_SRCS = [
-    "qa/admission/admission_model_contract.py",
     "qa/catalog/catalog_watch_recovery_contract.py",
 ]
 
@@ -205,13 +208,12 @@ py_test(
     name = "catalog_watch_recovery_model",
     srcs = _WATCH_MODEL_SRCS,
     main = "qa/catalog/catalog_watch_recovery_contract.py",
-    imports = ["qa/admission"],
     size = "small",
     args = _WATCH_MODEL_ARGS,
     data = _WATCH_MODEL_DATA,
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":tlc_model_contract"],
 )
 
 py_test(
@@ -221,7 +223,7 @@ py_test(
         "qa/catalog/catalog_watch_contract.py",
     ],
     main = "qa/catalog/catalog_watch_contract.py",
-    imports = ["qa/admission", "qa/catalog"],
+    imports = ["qa/catalog"],
     size = "small",
     args = _WATCH_MODEL_ARGS + [
         "$(rootpath :unit_tests)",
@@ -233,7 +235,7 @@ py_test(
     ],
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":tlc_model_contract", "//tools:proof_receipt"],
 )
 
 py_test(
@@ -309,11 +311,7 @@ verus_proof_test(
 py_test(
     name = "routed_discovery_model",
     size = "small",
-    srcs = [
-        "qa/admission/admission_model_contract.py",
-        "qa/admission/regional_boot_contract.py",
-        "qa/routed_discovery/routed_discovery_contract.py",
-    ],
+    srcs = ["qa/routed_discovery/routed_discovery_contract.py"],
     args = [
         "$(rootpath @admission_model_tools//:bin/tlc)",
         "$(rootpath qa/routed_discovery/RoutedDiscovery.tla)",
@@ -327,11 +325,10 @@ py_test(
         "@admission_model_tools//:bin/tlc",
         "@admission_model_tools//:share/java/tla2tools.jar",
     ],
-    imports = ["qa/admission"],
     main = "qa/routed_discovery/routed_discovery_contract.py",
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":regional_boot_contract_lib"],
 )
 
 rust_binary(
@@ -346,6 +343,35 @@ rust_binary(
     deps = ["@crates//:vstd"],
 )
 
+test_suite(
+    name = "source_selection_proof",
+    tests = [
+        ":source_selection_kernel_proof",
+        ":source_selection_owner_witness",
+        "//crates/pulsebeam-simulator:source_selection_replay",
+    ],
+)
+
+standalone_kani_test(
+    name = "source_selection_kernel_proof",
+    main = "qa/source_selection_contract.py",
+    sources = {
+        "adapter": "src/control/lifecycle.rs",
+        "harness": "qa/source_selection_proof.rs",
+        "leaf": "src/control/lifecycle/source_selection.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+py_test(
+    name = "source_selection_owner_witness",
+    srcs = ["qa/source_selection_witness.py"],
+    main = "qa/source_selection_witness.py",
+    size = "small",
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
+)
+
 verus_proof_test(
     name = "replacement_edge_view",
     main = "qa/admission/replacement_invariant_contract.py",
@@ -353,12 +379,41 @@ verus_proof_test(
     stable_erasure = ":replacement_edge_export",
 )
 
-verus_proof_test(
+py_test(
+    name = "replacement_correspondence",
+    size = "small",
+    srcs = ["qa/admission/replacement_correspondence.py"],
+    args = [
+        "$(rootpath @admission_model_tools//:bin/tlc)",
+        "$(rootpath :admission_model_spec)",
+        "$(rootpath qa/admission/ReplacementEdgeCapture.tla)",
+        "$(rootpath :replacement_edge_export)",
+    ],
+    data = [
+        ":admission_model_spec",
+        ":replacement_edge_export",
+        "qa/admission/ReplacementEdgeCapture.tla",
+        "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
+    ],
+    main = "qa/admission/replacement_correspondence.py",
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":tlc_model_contract"],
+)
+
+test_suite(
     name = "replacement_step_proof",
+    tests = [":replacement_publication_refinement", ":replacement_retirement_refinement"],
+)
+
+verus_proof_test(
+    name = "replacement_publication_refinement",
     main = "qa/admission/replacement_step_contract.py",
     source = "src/control/controller/ownership/install.rs",
     fragments = [
         "src/control/controller/ownership/physical_index.rs",
+        "src/control/lifecycle.rs",
         "qa/admission/replacement_relation.rs",
         "qa/admission/replacement_step_refinement.rs",
     ],
@@ -376,17 +431,28 @@ verus_proof_test(
 
 py_test(
     name = "replacement_delayed_owner_ack",
-    srcs = [
-        "qa/admission/admission_model_contract.py",
-        "qa/admission/regional_boot_contract.py",
-        "qa/admission/replacement_effect_witness.py",
-    ],
+    srcs = ["qa/admission/replacement_effect_witness.py"],
     main = "qa/admission/replacement_effect_witness.py",
-    imports = ["qa/admission"],
     args = ["$(rootpath :unit_tests)"],
     data = [":unit_tests"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":regional_boot_contract_lib"],
     size = "small",
+)
+
+verus_proof_test(
+    name = "replacement_retirement_refinement",
+    main = "qa/admission/replacement_retirement_contract.py",
+    source = "src/control/controller/ownership/ticket_ledger/retirement.rs",
+    fragments = [
+        "src/control/controller/ownership/ticket_ledger.rs",
+        "src/control/controller/ownership/physical_index.rs",
+        "src/control/controller/ownership/install.rs",
+        "qa/admission/replacement_relation.rs",
+        "src/control/controller/cutoff.rs",
+        "src/control/controller/ownership.rs",
+        "src/control/controller/ownership/bookkeeping.rs",
+        "qa/admission/replacement_retirement_refinement.rs",
+    ],
 )
 
 test_suite(
@@ -443,13 +509,9 @@ test_suite(
 
 py_test(
     name = "mesh_sync_model",
-    srcs = [
-        "qa/admission/admission_model_contract.py",
-        "qa/mesh/mesh_sync_contract.py",
-    ],
+    srcs = ["qa/mesh/mesh_sync_contract.py"],
     main = "qa/mesh/mesh_sync_contract.py",
     size = "small",
-    imports = ["qa/admission"],
     args = [
         "$(rootpath @admission_model_tools//:bin/tlc)",
         "$(rootpath qa/mesh/MeshSync.tla)",
@@ -460,19 +522,15 @@ py_test(
         "qa/mesh/MeshSync.tla",
     ],
     tags = ["no-remote-exec"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":tlc_model_contract"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 
 py_test(
     name = "mesh_exchange_proof",
-    srcs = [
-        "qa/admission/admission_model_contract.py",
-        "qa/mesh/mesh_exchange_proof.py",
-    ],
+    srcs = ["qa/mesh/mesh_exchange_proof.py"],
     main = "qa/mesh/mesh_exchange_proof.py",
     size = "small",
-    imports = ["qa/admission"],
     args = [
         "$(rootpath @admission_model_tools//:bin/tlc)",
         "$(rootpath qa/mesh/MeshExchangeRefinement.tla)",
@@ -489,7 +547,7 @@ py_test(
         ":unit_tests",
     ],
     tags = ["no-remote-exec"],
-    deps = ["//tools:proof_receipt"],
+    deps = [":tlc_model_contract"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 
@@ -665,6 +723,7 @@ rust_test(
         "sparse_repair_requires_exact_receipt_and_live_parent",
         "provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier",
         "wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
+        "regional_control_is_ready_before_pinned_wan_media_delivery",
         "filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket",
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
         "maximum_native_data_record_crosses_capped_dtls13_udp",

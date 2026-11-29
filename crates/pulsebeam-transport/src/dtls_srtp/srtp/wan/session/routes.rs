@@ -9,9 +9,11 @@ use std::{
 };
 
 use crate::dtls_srtp::wan::{
-    Direction, MAX_DATAGRAM_BYTES, POSITION_MASK, RTP_TAG_BYTES,
-    handoff::{Dropped, PrepareError, Prepared, SocketOutcome, Submission},
+    Direction, MAX_DATAGRAM_BYTES, RTP_TAG_BYTES,
+    handoff::{Dropped, PrepareError, Prepared, Submission},
+    index::{POSITION_MASK, original_index},
     rtp_header,
+    write::Handoff,
 };
 
 use super::{Binding, Error, Lease, Send, Session};
@@ -34,10 +36,7 @@ pub struct WindowSpec {
 
 impl WindowSpec {
     pub(super) fn admits(self, sequence: u16) -> Option<u64> {
-        let position = (self.start & !0xffff) | u64::from(sequence);
-        if position & !POSITION_MASK != self.start {
-            return None;
-        }
+        let position = original_index(self.start, sequence)?;
         match self.purpose {
             Purpose::Live => Some(position),
             Purpose::Repair { position: sought } if sought == position => Some(position),
@@ -318,20 +317,21 @@ impl Session {
         else {
             return Submission::Dropped(Dropped::Failed);
         };
-        let mut ect0 = false;
-        let submission = protector.submit(path, now, prepared, |destination, payload| {
-            let outcome = send(destination, payload);
-            ect0 = matches!(outcome, SocketOutcome::AcceptedEct0 { .. });
-            outcome
-        });
-        if matches!(submission, Submission::Accepted { .. })
-            && self.history.accepted(now, commit, ect0).is_err()
-        {
-            // The socket receipt is still final even if accounting fails.
-            self.close();
-        } else {
-            let _ = self.prune_windows();
-        }
+        let submission = match protector.handoff(path, now, prepared, send) {
+            Handoff::Accepted(write) => {
+                let submission = Submission::Accepted {
+                    bytes: write.bytes(),
+                };
+                if self.history.accepted(now, commit, write).is_err() {
+                    // The socket receipt is still final even if accounting fails.
+                    self.close();
+                    return submission;
+                }
+                submission
+            }
+            other => other.into(),
+        };
+        let _ = self.prune_windows();
         submission
     }
 

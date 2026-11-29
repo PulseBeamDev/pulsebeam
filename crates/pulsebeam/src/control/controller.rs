@@ -2006,7 +2006,11 @@ impl ControllerActor {
             return Ok(());
         };
         match self.successor_rank(proof, pending.endpoint(), pending.connection_id(), wall_now) {
-            Ok(rank) if rank == pending.claim => Ok(()),
+            Ok(rank) => ownership::install::confirm_rank(
+                rank,
+                pending.claim,
+                ControllerError::RecoveryUnavailable,
+            ),
             Err(OwnedAdmissionError::Authority(ownership::Error::Replaced)) => {
                 Err(ControllerError::Superseded)
             }
@@ -2340,29 +2344,37 @@ impl ControllerActor {
         } = work;
         // Immediate insertion precedes the preparation ack. Deferred insertion occurs in
         // the predecessor removal operation, before that shard acknowledges its cutoff.
-        use ownership::install::InstallObservation;
+        use ownership::install::{self, Finish, InstallObservation};
+        let incarnation = pending.incarnation();
         let observation = match rtc_install {
             Some(mut receipt) => InstallObservation::Rtc {
                 prepared,
-                applied: receipt.try_recv().ok(),
+                applied: receipt.try_recv().ok().map(|(connection, transport)| {
+                    ownership::Incarnation {
+                        participant: incarnation.participant,
+                        connection,
+                        transport,
+                    }
+                }),
             },
             None => InstallObservation::Command(prepared),
         };
-        let materialized = observation.installed((pending.connection_id(), pending.transport));
-        let incarnation = pending.incarnation();
         let (shard, transport) = (pending.shard, pending.transport);
         let (scope, slot) = (pending.scope, pending.partition_index);
         let owned = pending.owned.take();
         let wall_now = SystemTime::now();
+        let applied = observation.applied(incarnation);
+        let selected = match (applied, &owned) {
+            (Some(receipt), Some(owned)) => {
+                self.ownership
+                    .select_install(&owned.ticket, receipt, ControllerError::Superseded)
+            }
+            (receipt, _) => Ok(receipt),
+        };
         let validation = if superseded
             || matches!(&reply, MaterializationReply::Quic(waiter, _) if waiter.is_closed())
             || !cutoffs.is_empty()
-            || (materialized
-                && owned.as_ref().is_some_and(|owned| {
-                    !self
-                        .ownership
-                        .can_commit_install(&owned.ticket, incarnation)
-                }))
+            || selected.is_err()
             || pending
                 .endpoint()
                 .is_some_and(|endpoint| !self.candidate_is_newer(endpoint, pending.claim))
@@ -2373,26 +2385,31 @@ impl ControllerActor {
         };
         metrics::histogram!("control_materialization_wait_us")
             .record(started.elapsed().as_micros() as f64);
-        let result = match (validation, materialized) {
-            (Ok(()), true) => self.complete_materialization(pending, wall_now),
-            (validation, _) => {
+        let result = match install::finish(selected, validation) {
+            Finish::Publish(publication) => {
+                self.complete_materialization(pending, publication, wall_now)
+            }
+            Finish::Retry => {
                 pending.release_partition(&mut self.core.registry);
-                validation.and_then(|()| {
-                    if let Some(owned) = &owned {
-                        self.ownership.retry_failed_materialization(&owned.ticket);
-                    }
-                    Err(ControllerError::ServiceUnavailable)
-                })
+                if let Some(owned) = &owned {
+                    self.ownership.retry_failed_materialization(&owned.ticket);
+                }
+                Err(ControllerError::ServiceUnavailable)
+            }
+            Finish::Reject(error) => {
+                pending.release_partition(&mut self.core.registry);
+                Err(error)
             }
         };
         let committed = result.is_ok();
-        let result = result.and_then(|answer| {
+        let result = result.and_then(|(published, answer)| {
+            let installed = published.into_target();
             let (success, sequence) = if let Some(OwnedMaterialization { ticket, image, .. }) =
                 owned
             {
                 let now = pulsebeam_runtime::time::Instant::now();
                 self.ownership
-                    .commit_install(&ticket, incarnation, image, now)
+                    .commit_install(&ticket, installed, image, now)
                     .map_err(|_| ControllerError::ServiceUnavailable)?;
                 let bytes = self.ownership.result(&ticket, now).unwrap_or_else(|_| {
                     pulsebeam_runtime::fatal!("committed ownership image must remain available");
@@ -2407,8 +2424,8 @@ impl ControllerActor {
             if let Some(slot) = slot {
                 tracing::trace!(target: log::ADMISSION_REFINEMENT,
                     event = "committed", project = %scope.project,
-                    candidate = %incarnation.connection, shard = shard.index(), slot,
-                    transport = %transport, sequence);
+                    candidate = %installed.connection, shard = shard.index(), slot,
+                    transport = %installed.transport, sequence);
             }
             Ok(success)
         });
@@ -4444,25 +4461,45 @@ impl ControllerActor {
     fn complete_materialization(
         &mut self,
         pending: PendingMaterialization,
+        publication: ownership::install::Publication<ownership::Incarnation>,
         wall_now: SystemTime,
-    ) -> Result<String, ControllerError> {
+    ) -> Result<
+        (
+            ownership::install::Published<ownership::Incarnation>,
+            String,
+        ),
+        ControllerError,
+    > {
         let endpoint = pending.endpoint();
-        let connection = pending.connection_id();
-        let result = self.commit_materialization(pending, wall_now);
+        let installed = publication.target();
+        let result = self.commit_applied_materialization(pending, installed, wall_now);
         if let Some(endpoint) = endpoint {
-            self.core
-                .registry
-                .release_partition(endpoint.room, endpoint.participant, connection);
+            self.core.registry.release_partition(
+                endpoint.room,
+                endpoint.participant,
+                installed.connection,
+            );
         }
-        result
+        publication.record(result)
     }
 
+    #[cfg(test)]
     fn commit_materialization(
         &mut self,
-        mut pending: PendingMaterialization,
+        pending: PendingMaterialization,
         wall_now: SystemTime,
     ) -> Result<String, ControllerError> {
-        let participant_id = pending.participant;
+        let installed = pending.incarnation();
+        self.commit_applied_materialization(pending, installed, wall_now)
+    }
+
+    fn commit_applied_materialization(
+        &mut self,
+        mut pending: PendingMaterialization,
+        installed: ownership::Incarnation,
+        wall_now: SystemTime,
+    ) -> Result<String, ControllerError> {
+        let participant_id = installed.participant;
         for (_, &(room, publication)) in pending.whep_bindings.iter() {
             if self
                 .lifecycle
@@ -4480,7 +4517,7 @@ impl ControllerActor {
                 pending.partition_index.unwrap_or_else(|| {
                     pulsebeam_runtime::fatal!("joined placement reserves a partition")
                 }),
-                pending.transport,
+                installed.transport,
                 pending.claim,
                 pending.authorization.take(),
                 pending.profile,
@@ -4503,8 +4540,8 @@ impl ControllerActor {
                     pending.scope.project,
                     participant_id,
                     pending.shard,
-                    pending.transport,
-                    pending.connection_id(),
+                    installed.transport,
+                    installed.connection,
                     pending.profile,
                 )
                 .map_err(|_| ControllerError::Superseded)?;
@@ -9437,14 +9474,23 @@ mod replacement_tests {
             cutoffs: MaterializationCutoffs::new(),
             started: pulsebeam_runtime::time::Instant::now(),
         });
-        assert_eq!(
+        let complete = |actor: &mut ControllerActor, pending: PendingMaterialization| {
+            use ownership::install::{self, Finish, InstallObservation};
+            let applied = InstallObservation::Command(true).applied(pending.incarnation());
+            let Finish::Publish(publication) = install::finish(Ok(applied), Ok::<(), ()>(()))
+            else {
+                panic!("command applied the prepared incarnation");
+            };
             actor
-                .complete_materialization(prepared(current, current_transport), UNIX_EPOCH)
-                .unwrap(),
+                .complete_materialization(pending, publication, UNIX_EPOCH)
+                .map(|(_, answer)| answer)
+        };
+        assert_eq!(
+            complete(&mut actor, prepared(current, current_transport)).unwrap(),
             "native-answer"
         );
         assert!(matches!(
-            actor.complete_materialization(prepared(old, old_transport), UNIX_EPOCH),
+            complete(&mut actor, prepared(old, old_transport)),
             Err(ControllerError::Superseded)
         ));
 

@@ -37,6 +37,12 @@ def check_frame(source):
             "the Clippy exception must apply only to the erased ghost constructor")
 
 
+def compose_ledger(source):
+    module = "pub(crate) mod retirement;\n"
+    require(source.count(module) == 1, "missing retirement proof boundary")
+    return source.replace(module, "")
+
+
 if __name__ == "__main__":
     check_frame(Path(sys.argv[sys.argv.index("--source") + 1]).read_text())
     run_claim(Claim(
@@ -67,4 +73,4 @@ if __name__ == "__main__":
     vstd::iset::group_iset_lemmas,
 }"""),
         source_attributes=("#[trigger]", "#[verifier::external]", GHOST_LINT),
-    ))
+    ), compose=compose_ledger)

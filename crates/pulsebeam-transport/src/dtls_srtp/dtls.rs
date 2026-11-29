@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ops::RangeInclusive;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::time::Instant;
 
 use pulsebeam_dtls::{Association, LocalIdentity, Output, Role, SrtpVersion};
@@ -23,10 +23,8 @@ pub enum DtlsError {
 
 #[derive(Debug)]
 pub enum DtlsEvent {
-    Connected,
     KeyingMaterial(KeyingMaterial, SrtpProfile),
     ApplicationData(Vec<u8>),
-    CloseNotify,
 }
 
 // Bounded transport output ownership only; all DTLS/authentication policy lives
@@ -111,6 +109,9 @@ impl DtlsLayer {
     pub(crate) fn connected(&self) -> bool {
         self.connected
     }
+    pub(super) fn closed(&self) -> bool {
+        self.closed
+    }
     #[cfg(test)]
     pub(crate) fn protocol_version(&self) -> Option<ProtocolVersion> {
         self.instance
@@ -142,6 +143,9 @@ impl DtlsLayer {
             return Err(DtlsError::InvalidState);
         }
         self.tick(now)?;
+        if self.closed {
+            return Ok(());
+        }
         self.instance.handle_packet(packet).map_err(map_error)?;
         self.drive()
     }
@@ -155,10 +159,16 @@ impl DtlsLayer {
         self.tick(now)
     }
     pub(crate) fn close(&mut self, now: Instant) -> Result<(), DtlsError> {
+        self.clear_pending();
         if self.closed {
             return Ok(());
         }
         self.tick(now)?;
+        // Local close forwards shutdown records, not earlier queued output.
+        self.clear_pending();
+        if self.closed {
+            return Ok(());
+        }
         self.instance.shutdown().map_err(map_error)?;
         self.closing = true;
         self.next_deadline = None;
@@ -184,7 +194,7 @@ impl DtlsLayer {
     pub(crate) fn poll_event(&mut self) -> Option<DtlsEvent> {
         self.events.pop_front()
     }
-    pub(crate) fn clear_pending(&mut self) {
+    fn clear_pending(&mut self) {
         self.packets.clear();
         self.events.clear();
     }
@@ -197,49 +207,57 @@ impl DtlsLayer {
     }
     fn drive_with_buffer(&mut self, buffer: &mut [u8]) -> Result<(), DtlsError> {
         for _ in 0..MAX_OUTPUT {
-            match self.instance.poll_output(buffer).map_err(map_error)? {
-                Output::Datagram(packet) => {
-                    if packet.is_empty()
-                        || packet.len() > *DTLS_MTU.end()
-                        || self.packets.len() >= MAX_OUTPUT
-                    {
-                        return Err(DtlsError::OutputFull);
-                    }
-                    self.packets.push_back(packet.to_vec());
-                }
-                Output::BufferTooSmall { .. } => return Err(DtlsError::BufferTooSmall),
-                Output::Timeout(at) => {
-                    self.next_deadline = (!self.connected && !self.closing).then_some(at);
-                    return Ok(());
-                }
-                Output::Connected => {
-                    self.connected = true;
-                    self.enqueue_event(DtlsEvent::Connected)?;
-                    self.next_deadline = None;
-                }
-                Output::KeyingMaterial(material, profile) => {
-                    let material = KeyingMaterial::new(&material);
-                    self.enqueue_event(DtlsEvent::KeyingMaterial(
-                        material,
-                        convert_profile(profile)?,
-                    ))?;
-                }
-                Output::ApplicationData(bytes) => {
-                    let bytes = bytes.to_vec();
-                    self.enqueue_event(DtlsEvent::ApplicationData(bytes))?;
-                }
-                Output::Progress => {}
-                Output::Closed => {
-                    self.connected = false;
-                    self.closing = true;
-                    self.closed = true;
-                    self.next_deadline = None;
-                    self.enqueue_event(DtlsEvent::CloseNotify)?;
-                    return Ok(());
-                }
+            let output = self.instance.poll_output(buffer).map_err(map_error)?;
+            if self.apply_output(output)?.is_break() {
+                return Ok(());
             }
         }
         Err(DtlsError::OutputFull)
+    }
+
+    pub(super) fn apply_output(
+        &mut self,
+        output: Output<'_>,
+    ) -> Result<ControlFlow<()>, DtlsError> {
+        match output {
+            Output::Datagram(packet) => {
+                if packet.is_empty()
+                    || packet.len() > *DTLS_MTU.end()
+                    || self.packets.len() >= MAX_OUTPUT
+                {
+                    return Err(DtlsError::OutputFull);
+                }
+                self.packets.push_back(packet.to_vec());
+            }
+            Output::BufferTooSmall { .. } => return Err(DtlsError::BufferTooSmall),
+            Output::Timeout(at) => {
+                self.next_deadline = (!self.connected && !self.closing).then_some(at);
+                return Ok(ControlFlow::Break(()));
+            }
+            Output::Connected => {
+                self.connected = true;
+                self.next_deadline = None;
+            }
+            Output::KeyingMaterial(material, profile) => {
+                let material = KeyingMaterial::new(&material);
+                self.enqueue_event(DtlsEvent::KeyingMaterial(
+                    material,
+                    convert_profile(profile)?,
+                ))?;
+            }
+            Output::ApplicationData(bytes) => {
+                self.enqueue_event(DtlsEvent::ApplicationData(bytes.to_vec()))?;
+            }
+            Output::Progress => {}
+            Output::Closed => {
+                self.connected = false;
+                self.closing = true;
+                self.closed = true;
+                self.next_deadline = None;
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
     fn enqueue_event(&mut self, event: DtlsEvent) -> Result<(), DtlsError> {
         if self.events.len() >= MAX_OUTPUT {

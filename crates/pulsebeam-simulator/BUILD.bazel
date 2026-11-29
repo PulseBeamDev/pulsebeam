@@ -127,6 +127,21 @@ py_test(
     exec_properties = {"cpu_count": str(SIMULATION_JOBS), "memory_kb": str(SIMULATION_JOBS * 1024 * 1024)},
 )
 
+# media_fast already runs this case. Keep the exact replay available to the source proof suite.
+py_test(
+    name = "source_selection_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
+        "--filter", "tests::native_runtime::provisioned::provisioned_wan_warm_video_switches_only_on_owner_selection",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//crates/pulsebeam:__pkg__"],
+)
+
 test_suite(name = "property_corpus_contract", tests = [":media_fast"])
 
 py_test(
@@ -199,6 +214,7 @@ py_test(
     data = [
         ":sim_binary",
         "@admission_model_tools//:bin/tlc",
+        "@admission_model_tools//:share/java/tla2tools.jar",
         "//crates/pulsebeam:admission_model_spec",
         "scripts/AdmissionTraceReplay.tla",
     ],

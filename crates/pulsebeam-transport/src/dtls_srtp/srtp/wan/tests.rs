@@ -16,6 +16,44 @@ const LIMITS: Limits = Limits {
     epoch_windows: 2,
 };
 
+#[test]
+fn receive_admission_retired_ssrc_keeps_terminal_fence() {
+    let stream = NonZeroU32::new(7).unwrap();
+    let next = NonZeroU32::new(11).unwrap();
+    let third = NonZeroU32::new(13).unwrap();
+    let mut receive = Windows::default();
+    assert_eq!(receive.install(stream, 0, LIMITS), Ok(()));
+    assert_eq!(
+        receive.admit_receive(stream.get(), 10, || Err::<(), _>(SrtpError::Crypto)),
+        Err(Error::Protection(SrtpError::Crypto))
+    );
+    assert_eq!(receive.admit_receive(stream.get(), 10, || Ok(())), Ok(()));
+    assert_eq!(
+        receive.admit_receive::<()>(stream.get(), 10, || panic!("already committed")),
+        Err(Error::Protection(SrtpError::Replay))
+    );
+    assert_eq!(receive.install(next, 0, LIMITS), Err(Error::Exhausted));
+
+    receive.retire(stream);
+    receive.retire(stream);
+    assert!(matches!(receive.entries.get(&stream.get()), Some(None)));
+    assert_eq!(receive.install(stream, 0, LIMITS), Err(Error::Binding));
+    assert_eq!(receive.install(next, 0, LIMITS), Ok(()));
+    // A delayed, previously unseen counter is fenced, not just a duplicate.
+    for sequence in [9, 10] {
+        assert_eq!(
+            receive.admit_receive::<()>(stream.get(), sequence, || panic!("retired stream")),
+            Err(Error::Binding)
+        );
+        assert_eq!(
+            receive.admit_receive(next.get(), sequence, || Ok(())),
+            Ok(())
+        );
+    }
+    receive.retire(next);
+    assert_eq!(receive.install(third, 0, LIMITS), Err(Error::Exhausted));
+}
+
 fn peers() -> (Protector, Protector) {
     let provider = str0m::crypto::from_feature_flags();
     let mut exporter = vec![0x17; PROFILE.keying_material_len()];

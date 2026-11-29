@@ -14,6 +14,7 @@ mod result;
 #[cfg(feature = "sim")]
 pub(crate) mod sim;
 pub(crate) mod ticket_ledger;
+use ticket_ledger::retirement;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -241,18 +242,11 @@ impl fmt::Debug for RequestBinding {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Ticket {
-    principal: PrincipalKey,
-    proof: Proof,
-    sequence: NonZeroU64,
-}
+pub(crate) type Ticket = retirement::Ticket<PrincipalKey, Proof, NonZeroU64>;
+pub(super) type RetirementCompletion =
+    retirement::Completion<PrincipalKey, Proof, NonZeroU64, Incarnation>;
 
 impl Ticket {
-    fn key(&self) -> AttemptId {
-        (self.proof, self.sequence)
-    }
-
     pub(super) fn sequence(&self) -> NonZeroU64 {
         self.sequence
     }
@@ -640,13 +634,32 @@ impl Authority {
         self.book.detach_waiter(ticket);
     }
 
-    pub(super) fn can_commit_install(&self, ticket: &Ticket, incarnation: Incarnation) -> bool {
-        self.book.ticket(&incarnation) == Some(ticket)
-            && self.selected(ticket)
-            && self.predecessors_retired(ticket)
-            && self.work(ticket).is_some_and(|work| {
-                work.pending() && install::matches_submitted(work.data.physical(), incarnation)
-            })
+    fn install_cut(
+        &self,
+        ticket: &Ticket,
+        incarnation: Incarnation,
+    ) -> install::InstallCut<AttemptId, Incarnation> {
+        let record = self.ledger().record(&ticket.principal);
+        let selected = record
+            .and_then(|record| record.data.family.as_ref())
+            .filter(|family| !family.expired)
+            .map(|family| (family.proof, family.sequence));
+        retirement::install_cut(record, self.book.ticket(&incarnation), ticket, selected)
+    }
+
+    pub(super) fn select_install<E>(
+        &self,
+        ticket: &Ticket,
+        receipt: install::Applied<Incarnation>,
+        superseded: E,
+    ) -> Result<Option<install::Applied<Incarnation>>, E> {
+        self.install_cut(ticket, receipt.target())
+            .for_attempt(ticket.key(), receipt, superseded)
+    }
+
+    fn can_commit_install(&self, ticket: &Ticket, incarnation: Incarnation) -> bool {
+        self.install_cut(ticket, incarnation)
+            .ready(ticket.key(), incarnation)
     }
 
     pub(super) fn commit_install(
@@ -873,6 +886,17 @@ impl Authority {
         }
     }
 
+    pub(super) fn apply_retirement(
+        &mut self,
+        completion: RetirementCompletion,
+        now: Instant,
+    ) -> Option<Incarnation> {
+        let removed = self.book.finish_retirement(&completion)?;
+        self.after_removal(&completion.ticket.principal, now);
+        Some(removed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn finish_retirement(
         &mut self,
         ticket: &Ticket,
@@ -880,15 +904,11 @@ impl Authority {
         success: bool,
         now: Instant,
     ) -> bool {
-        if self
-            .book
-            .edit_physical(ticket, Edit::Finish(incarnation, success))
-            && success
-        {
-            self.after_removal(&ticket.principal, now);
-            return true;
-        }
-        false
+        self.apply_retirement(
+            RetirementCompletion::new(ticket.clone(), incarnation, 1, success),
+            now,
+        )
+        .is_some()
     }
 
     // Synchronous rollback before bind. Bound work is addressed by incarnation,

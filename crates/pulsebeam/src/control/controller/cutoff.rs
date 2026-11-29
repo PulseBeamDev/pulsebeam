@@ -2,7 +2,7 @@ mod ack;
 
 use super::{
     API_COMMAND_BUDGET, ControllerActor, NativeDeletionCompletion, PENDING_NATIVE_DELETE_BYTES,
-    ownership::{Authority, Incarnation, Ticket},
+    ownership::{Authority, Incarnation, RetirementCompletion, Ticket},
 };
 use crate::{
     id::ShardId,
@@ -12,7 +12,7 @@ use crate::{
 use ack::AckSlot;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp {
     // A Ticket includes the scoped endpoint (PrincipalKey) and the proof/sequence attempt.
     ticket: Ticket,
@@ -34,6 +34,14 @@ impl BatchStamp {
     )]
     fn new(stamp: Stamp) -> Self {
         Self(std::sync::Arc::new(stamp))
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "recover the owned stamp when the bounded cutoff batch ends"
+    )]
+    fn into_stamp(self) -> Stamp {
+        std::sync::Arc::unwrap_or_clone(self.0)
     }
 }
 
@@ -88,43 +96,30 @@ async fn finish_batch(stamp: BatchStamp, mut issued: Vec<IssuedCutoff>) -> Compl
             shard = key.shard.index(), generation = key.stamp.generation, accepted);
         success &= accepted;
     }
-    Completion { stamp, success }
+    let Stamp {
+        ticket,
+        incarnation,
+        generation,
+    } = stamp.into_stamp();
+    Completion::new(ticket, incarnation, generation, success)
 }
 
-#[derive(Debug)]
-pub(super) struct Completion {
-    stamp: BatchStamp,
-    success: bool,
-}
+pub(super) type Completion = RetirementCompletion;
 
 impl Completion {
     pub(super) fn finish(self, authority: &mut Authority, now: Instant) -> Option<Incarnation> {
         // Retirement stays in flight until this sole completion consumes the batch.
-        let stamp = &self.stamp;
-        authority
-            .finish_retirement(&stamp.ticket, stamp.incarnation, self.success, now)
-            .then_some(stamp.incarnation)
+        authority.apply_retirement(self, now)
     }
 
     #[cfg(test)]
     pub(super) fn for_test(ticket: Ticket, incarnation: Incarnation, success: bool) -> Self {
-        Self {
-            stamp: BatchStamp::new(Stamp {
-                ticket,
-                incarnation,
-                generation: 1,
-            }),
-            success,
-        }
+        Self::new(ticket, incarnation, 1, success)
     }
 
     #[cfg(test)]
     pub(super) fn binding(&self) -> (&Ticket, Incarnation, u64) {
-        (
-            &self.stamp.ticket,
-            self.stamp.incarnation,
-            self.stamp.generation,
-        )
+        (&self.ticket, self.incarnation, self.generation)
     }
 }
 

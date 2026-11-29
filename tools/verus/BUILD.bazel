@@ -9,7 +9,12 @@ py_library(
     srcs = ["checked_proof.py"],
     imports = ["."],
     deps = ["//tools:proof_receipt"],
-    visibility = ["//crates/pulsebeam:__pkg__", "//crates/pulsebeam-runtime:__pkg__", "//tools:__pkg__"],
+    visibility = [
+        "//crates/pulsebeam:__pkg__",
+        "//crates/pulsebeam-runtime:__pkg__",
+        "//crates/pulsebeam-transport:__pkg__",
+        "//tools:__pkg__",
+    ],
 )
 
 filegroup(

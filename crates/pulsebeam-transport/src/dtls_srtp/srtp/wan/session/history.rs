@@ -16,6 +16,7 @@ use crate::dtls_srtp::wan::{
     Direction,
     feedback::{MAX_METRICS, Metric, Report},
     handoff::Submission,
+    write::ExactWrite,
 };
 
 const CAPACITY: usize = 8192;
@@ -251,9 +252,9 @@ impl History {
         &mut self,
         now: Instant,
         mut commit: SendCommit,
-        ect0: bool,
+        write: ExactWrite,
     ) -> Result<(), Error> {
-        commit.identity.tag = u64::from(ect0);
+        commit.identity.tag = u64::from(write.ect0());
         self.send
             .commit_preflighted(commit)
             .map_err(|_| Error::Capacity)?;

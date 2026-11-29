@@ -61,7 +61,7 @@ if __name__ == "__main__":
                "the authority adapter supplies the slot found by the exact ticket's principal and attempt key",
                "only the audited capacity and read adapters escape verification",
                "a physical identity includes a connection and generation-tagged transport address; the allocator must not recycle the full identity for a live receipt"),
-        exec_checks=("Phase::clone", "Physical::clone", "Slot::empty", "Slot::physical",
+        exec_checks=("Phase::clone", "Physical::clone", "Slot::empty", "Slot::from_state", "Slot::physical",
                      "Removal::into_ticket", "Indexes::new",
                      "Indexes::ticket", "Indexes::edit"),
         source_imports=("std::collections::{BTreeSet, HashMap}", "std::hash::Hash", "vstd::prelude::*", """{

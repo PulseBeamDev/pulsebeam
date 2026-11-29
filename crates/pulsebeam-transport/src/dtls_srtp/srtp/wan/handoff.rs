@@ -4,36 +4,12 @@
 use std::{net::SocketAddr, time::Instant};
 
 use super::{
-    Error, MAX_DATAGRAM_BYTES, Protector,
+    Error, MAX_DATAGRAM_BYTES, Protector, SendRoute,
     path::{Lease, Path},
+    write::{self, Handoff},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SocketOutcome {
-    Accepted {
-        bytes: usize,
-    },
-    /// Exact submission with the ECT(0) codepoint requested at the socket.
-    AcceptedEct0 {
-        bytes: usize,
-    },
-    /// Definite zero submission and a retryable local condition, such as EAGAIN.
-    WouldBlock,
-    /// Definite path MTU failure, with no fragment transmitted.
-    Mtu,
-    /// Terminal failure with no submission.
-    Failed,
-    /// The host cannot prove whether the datagram was submitted.
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Dropped {
-    Stale,
-    Failed,
-    Uncertain,
-    Mtu,
-}
+pub use super::write::{Dropped, SocketOutcome};
 
 pub enum Submission {
     Accepted {
@@ -52,7 +28,7 @@ pub enum Submission {
 /// handoff returns ownership for retry. Never re-seal it.
 pub struct Prepared {
     payload: Vec<u8>,
-    route: Option<(u32, u16)>,
+    route: Option<SendRoute>,
     lease: Lease,
     expires: Instant,
 }
@@ -60,6 +36,8 @@ pub struct Prepared {
 impl Prepared {
     pub(super) fn route(&self) -> Option<(u32, u16)> {
         self.route
+            .as_ref()
+            .map(|route| (route.ssrc, route.spent.get()))
     }
 
     /// Exact UDP payload bytes that would be handed to the socket.
@@ -89,10 +67,10 @@ impl Protector {
         plaintext: &[u8],
     ) -> Result<Prepared, PrepareError> {
         let lease = current_lease(path, now, expires)?;
-        let (payload, header) = self.seal_rtp_with_route(plaintext)?;
+        let (payload, route) = self.seal_rtp_with_route(plaintext)?;
         Ok(Prepared {
             payload,
-            route: Some((header.ssrc, header.sequence)),
+            route: Some(route),
             lease,
             expires,
         })
@@ -122,31 +100,44 @@ impl Protector {
         prepared: Prepared,
         send: impl FnOnce(SocketAddr, &[u8]) -> SocketOutcome,
     ) -> Submission {
+        self.handoff(path, now, prepared, send).into()
+    }
+
+    pub(super) fn handoff(
+        &self,
+        path: &mut Path,
+        now: Instant,
+        prepared: Prepared,
+        send: impl FnOnce(SocketAddr, &[u8]) -> SocketOutcome,
+    ) -> Handoff<Prepared> {
         if !path.advance(now)
             || current_lease(path, now, prepared.expires) != Ok(prepared.lease)
             || prepared
-                .route
+                .route()
                 .is_some_and(|(ssrc, _)| !self.send.entries.get(&ssrc).is_some_and(Option::is_some))
-            || prepared.payload.len() > MAX_DATAGRAM_BYTES
+            || prepared.wire_len() > MAX_DATAGRAM_BYTES
         {
-            return Submission::Dropped(Dropped::Stale);
+            return Handoff::Dropped(Dropped::Stale);
         }
         let binding = path.binding();
-        match send(binding.peer, &prepared.payload) {
-            SocketOutcome::Accepted { bytes } | SocketOutcome::AcceptedEct0 { bytes }
-                if bytes == prepared.payload.len() =>
-            {
-                Submission::Accepted { bytes }
-            }
-            SocketOutcome::WouldBlock => Submission::Retry(prepared),
-            SocketOutcome::Mtu => {
-                path.fail_mtu(now, binding);
-                Submission::Dropped(Dropped::Mtu)
-            }
-            SocketOutcome::Failed => Submission::Dropped(Dropped::Failed),
-            SocketOutcome::Unknown
-            | SocketOutcome::Accepted { .. }
-            | SocketOutcome::AcceptedEct0 { .. } => Submission::Dropped(Dropped::Uncertain),
+        let outcome = send(binding.peer, &prepared.payload);
+        let wire_len = prepared.wire_len();
+        let handoff = write::finish(prepared, wire_len, outcome);
+        if matches!(handoff, Handoff::Dropped(Dropped::Mtu)) {
+            path.fail_mtu(now, binding);
+        }
+        handoff
+    }
+}
+
+impl From<Handoff<Prepared>> for Submission {
+    fn from(value: Handoff<Prepared>) -> Self {
+        match value {
+            Handoff::Accepted(write) => Self::Accepted {
+                bytes: write.bytes(),
+            },
+            Handoff::Retry(prepared) => Self::Retry(prepared),
+            Handoff::Dropped(reason) => Self::Dropped(reason),
         }
     }
 }

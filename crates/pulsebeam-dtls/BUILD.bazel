@@ -1,6 +1,7 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
+load("//tools:kani.bzl", "standalone_kani_test")
 
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md"]))
@@ -40,6 +41,17 @@ rust_test(
     lint_config = ":lints",
     aliases = aliases(normal_dev = True),
     deps = all_crate_deps(normal_dev = True) + ["//crates/pulsebeam-cc:pulsebeam-cc"],
+)
+
+standalone_kani_test(
+    name = "association_state_proof",
+    main = "qa/association_state_contract.py",
+    sources = {
+        "adapter": "src/lib.rs",
+        "harness": "qa/association_state_proof.rs",
+        "leaf": "src/association_output.rs",
+    },
+    deps = ["//tools:kani_runner"],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-dtls"])

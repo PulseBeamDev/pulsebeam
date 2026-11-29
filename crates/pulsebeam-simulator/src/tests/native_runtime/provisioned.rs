@@ -15,6 +15,7 @@ use pulsebeam::{
     cluster::{Options, ProvisionedPeer, Topology, prepare_provisioned_fixture},
     control::controller::SimStandbyControl,
 };
+use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
 use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole, SecretCredential};
 use serde_json::{Value, json};
@@ -803,7 +804,7 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             let (_, viewer, _) = make_agent(2, "viewer", false)?;
             let (_, primary_listener, _) = make_agent(0, "primary-listener", false)?;
             let (_, standby_listener, _) = make_agent(1, "standby-listener", false)?;
-            let (_, _, viewing, _, _) = tokio::try_join!(
+            let (_, _, viewing, _, independent_viewing) = tokio::try_join!(
                 wait_connected(&owner, None),
                 wait_connected(&encoder, None),
                 wait_connected(&viewer, None),
@@ -831,21 +832,29 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     .video("camera".into())?
                     .subscribe(None)?)
             };
-            // Warm both encoders with local demand. The remote viewer is the decode oracle.
+            // The local listener requests the encoder directly, independent of the WAN
+            // viewer requesting the owner's camera. Both demands already warm the fixture.
             let _warm_primary = subscribe(&primary_listener, "owner")?;
-            let _warm_standby = subscribe(&standby_listener, "encoder")?;
+            let direct = subscribe(&standby_listener, "encoder")?;
             let subscription = subscribe(&viewer, "owner")?;
             let frames = subscription.frames()?;
+            let direct_frames = direct.frames()?;
             use pulsebeam_testdata::QualityVideoSource::{One, Zero};
-            let pictures = [StandbyPicture::new(Zero)?, StandbyPicture::new(One)?];
+            let [primary_picture, successor_picture] = StandbyPicture::epochs(Zero)?;
+            let [standby_picture, standby_after_select] = StandbyPicture::epochs(One)?;
+            let standby_marker = Cell::new(&standby_picture);
             let pump = async {
                 // Each warm encoder supplies periodic decoder entry points independently of PLI.
                 loop {
                     primary_input
-                        .submit(pictures[0].input(primary_input.capture_time_us().await?))
+                        .submit(primary_picture.input(primary_input.capture_time_us().await?))
                         .await?;
                     standby_input
-                        .submit(pictures[1].input(standby_input.capture_time_us().await?))
+                        .submit(
+                            standby_marker
+                                .get()
+                                .input(standby_input.capture_time_us().await?),
+                        )
                         .await?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -858,10 +867,10 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
             let owner_control = &controls[&0];
             let encoder_control = &controls[&1];
             let generation = viewing.generation.context("viewer generation")?;
-            let scenario = async {
+            let select = async {
                 let (first, second) = tokio::try_join!(
                     async { wait_publication_admitted(primary.updates()?.as_ref()).await },
-                    async { wait_publication_admitted(standby.updates()?.as_ref()).await }
+                    async { wait_publication_admitted(standby.updates()?.as_ref()).await },
                 )?;
                 let first_id = first
                     .admission
@@ -872,12 +881,39 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                     .publication_id
                     .context("standby publication")?;
                 tokio::try_join!(primary.ready(), standby.ready()).context("warm both encoders")?;
-                wait_mixed_video_installed(&subscription)
-                    .await
-                    .context("install primary video")?;
-                let before = decode_standby_picture(|| frames.next(), generation, &pictures, 0)
-                    .await
-                    .context("decode primary")?;
+                let mut switched = WarmVideoOutput::new(frames, generation, first_id.to_string());
+                let mut unaffected = WarmVideoOutput::new(
+                    direct_frames,
+                    independent_viewing
+                        .generation
+                        .context("direct viewer generation")?,
+                    second_id.to_string(),
+                );
+                tokio::try_join!(
+                    async {
+                        tokio::time::timeout(
+                            Duration::from_secs(4),
+                            wait_standby_binding(&subscription, first_id.as_str()),
+                        )
+                        .await
+                        .context("install primary video")??;
+                        switched
+                            .decode(&primary_picture, &standby_picture, false)
+                            .await
+                    },
+                    async {
+                        tokio::time::timeout(
+                            Duration::from_secs(4),
+                            wait_standby_binding(&direct, second_id.as_str()),
+                        )
+                        .await
+                        .context("install direct standby output")??;
+                        unaffected
+                            .decode(&standby_picture, &primary_picture, false)
+                            .await
+                    },
+                )
+                .context("decode initial WAN outputs")?;
                 let grant = json!({
                     "operation": "grant",
                     "publication": {"video": first_id.as_str()},
@@ -918,11 +954,10 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 )
                 .await
                 .context("advertise independent encoder")?;
-                let still_primary =
-                    decode_standby_picture(|| frames.next(), generation, &pictures, 0)
-                        .await
-                        .context("primary continues after standby advertisement")?;
-                assert_eq!(before, still_primary);
+                switched
+                    .decode(&primary_picture, &standby_picture, false)
+                    .await
+                    .context("primary continues after standby advertisement")?;
                 assert_eq!(
                     subscription.state().source_track_id.as_deref(),
                     Some(first_id.as_str())
@@ -939,48 +974,39 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 )
                 .await
                 .context("select standby")?;
-                // Source changes retire the exact receiver binding, not the logical subscription.
                 tokio::time::timeout(Duration::from_secs(4), async {
-                    while frames.next().await?.is_some() {}
+                    tokio::try_join!(
+                        switched.retire(),
+                        wait_standby_binding(&subscription, second_id.as_str()),
+                    )?;
                     anyhow::Ok(())
                 })
                 .await
-                .context("retire primary frame stream")??;
-                let updates = subscription.updates()?;
-                tokio::time::timeout(Duration::from_secs(4), async {
-                    loop {
-                        let state = updates
-                            .next()
-                            .await?
-                            .context("logical subscription closed")?;
-                        anyhow::ensure!(!state.closed);
-                        if state.execution == core_ffi::PublicationExecution::Failed {
-                            anyhow::bail!("standby execution: {:?}", state.execution_error);
-                        }
-                        if state.execution == core_ffi::PublicationExecution::Installed
-                            && state.source_track_id.as_deref() == Some(second_id.as_str())
-                        {
-                            return anyhow::Ok(());
-                        }
-                    }
-                })
-                .await
-                .context("install selected standby on logical subscription")??;
-                let standby_frames = subscription.frames()?;
-                decode_standby_picture(|| standby_frames.next(), generation, &pictures, 1)
-                    .await
-                    .context("decode selected standby")?;
-                assert_eq!(
-                    subscription.state().source_track_id.as_deref(),
-                    Some(second_id.as_str())
+                .context("rebind selected output on the logical subscription")??;
+                let mut selected =
+                    WarmVideoOutput::new(subscription.frames()?, generation, second_id.to_string());
+                // Only submissions after the new binding carry this picture. The direct
+                // listener must decode it on the same receiver and advancing RTP timeline.
+                standby_marker.set(&standby_after_select);
+                tokio::try_join!(
+                    selected.decode(&standby_after_select, &standby_picture, true),
+                    unaffected.decode(&standby_after_select, &standby_picture, true),
+                )
+                .context("decode selected and direct standby outputs")?;
+                anyhow::ensure!(
+                    switched.receiver() != selected.receiver(),
+                    "standby reused the primary receiver"
                 );
-                anyhow::Ok(())
+                anyhow::ensure!(
+                    direct.state().source_track_id.as_deref() == Some(second_id.as_str())
+                );
+                anyhow::Ok((first_id, selected))
             };
-            tokio::time::timeout(Duration::from_secs(18), async {
-                tokio::select! { result = scenario => result, result = pump => result }
+            let (first_id, selected) = tokio::time::timeout(Duration::from_secs(18), async {
+                tokio::select! { result = select => result, result = pump => result }
             })
             .await
-            .context("standby scenario timed out")??;
+            .context("standby selection timed out")??;
 
             let phase = Cell::new("reserve successor");
             let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -1026,52 +1052,57 @@ fn provisioned_wan_warm_video_switches_only_on_owner_selection() -> anyhow::Resu
                 })
                 .await
                 .with_context(|| format!("planned handoff deadline: {}", phase.get()))??;
-            let pump = async {
+            let pump_successor = async {
                 loop {
                     input
-                        .submit(pictures[0].input(input.capture_time_us().await?))
+                        .submit(successor_picture.input(input.capture_time_us().await?))
                         .await?;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };
             let receive = async {
-                tokio::time::timeout_at(bind_deadline, async {
+                let id = tokio::time::timeout_at(bind_deadline, async {
                     let admitted =
                         wait_publication_admitted(publication.updates()?.as_ref()).await?;
                     let id = admitted
                         .admission
                         .publication_id
                         .context("successor publication")?;
-                    let updates = subscription.updates()?;
-                    while let Some(state) = updates.next().await? {
-                        anyhow::ensure!(!state.closed);
-                        if state.execution == core_ffi::PublicationExecution::Installed
-                            && state.source_track_id.as_deref() == Some(id.as_str())
-                        {
-                            return anyhow::Ok(());
-                        }
-                    }
-                    anyhow::bail!("logical subscription closed before binding the successor")
+                    anyhow::ensure!(id != first_id && id.as_str() != selected.publication_id);
+                    tokio::try_join!(
+                        selected.retire(),
+                        wait_standby_binding(&subscription, id.as_str()),
+                    )?;
+                    anyhow::Ok(id)
                 })
                 .await
                 .context("planned handoff deadline: bind successor to existing subscription")??;
-                let frames = subscription.frames()?;
-                decode_standby_picture(|| frames.next(), generation, &pictures, 0)
+                let mut republished =
+                    WarmVideoOutput::new(subscription.frames()?, generation, id.to_string());
+                republished
+                    .decode(&successor_picture, &primary_picture, false)
                     .await
-                    .context("decode successor video")?;
+                    .context("decode republished successor")?;
                 anyhow::ensure!(
-                    owner_runtime.snapshot().connection_id != Some(owner_connection),
+                    selected.receiver() != republished.receiver(),
+                    "successor reused the standby receiver"
+                );
+
+                anyhow::ensure!(
+                    owner_runtime.snapshot().connection_id.as_ref() != Some(&owner_connection),
                     "predecessor still admitted after successor decode"
                 );
                 anyhow::Ok(())
             };
-            tokio::select! { result = pump => result, result = receive => result }
+            tokio::select! { result = pump_successor => result, result = receive => result }
         }
         .await
         .map_err(|error: anyhow::Error| anyhow::anyhow!("{error:#}").into())
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("WAN standby video simulation failed: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("WAN standby video simulation failed: {error:#}"))?;
+    println!("WAN standby video virtual elapsed: {:?}", sim.elapsed());
+    Ok(())
 }
 
 async fn submit_operator(
@@ -1092,6 +1123,94 @@ async fn submit_operator(
     Ok(response)
 }
 
+async fn wait_standby_binding(subscription: &VideoSubscription, id: &str) -> anyhow::Result<()> {
+    let updates = subscription.updates()?;
+    loop {
+        let state = updates
+            .next()
+            .await?
+            .context("logical subscription closed")?;
+        anyhow::ensure!(!state.closed, "logical subscription closed");
+        if state.execution == core_ffi::PublicationExecution::Failed {
+            anyhow::bail!("standby execution: {:?}", state.execution_error);
+        }
+        if state.execution == core_ffi::PublicationExecution::Installed
+            && state.source_track_id.as_deref() == Some(id)
+        {
+            return Ok(());
+        }
+    }
+}
+
+struct WarmVideoOutput {
+    frames: Arc<VideoFrames>,
+    generation: u64,
+    publication_id: String,
+    last: Option<(NativeReceiverInfo, u32)>,
+}
+
+impl WarmVideoOutput {
+    fn new(frames: Arc<VideoFrames>, generation: u64, publication_id: String) -> Self {
+        Self {
+            frames,
+            generation,
+            publication_id,
+            last: None,
+        }
+    }
+
+    async fn decode(
+        &mut self,
+        expected: &StandbyPicture,
+        other: &StandbyPicture,
+        allow_buffered: bool,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut accepted = 0;
+            while accepted < 2 {
+                let picture = self.frames.next().await?.context("WAN video frames closed")?;
+                let timestamp = picture.metadata.rtp_timestamp.context("decoded RTP timestamp")?;
+                anyhow::ensure!(
+                    picture.track.generation == self.generation,
+                    "expected current generation for {}, got {:?}", self.publication_id, picture.track,
+                );
+                if let Some((track, previous)) = &self.last {
+                    anyhow::ensure!(track == &picture.track, "changed native receiver for {}", self.publication_id);
+                    let delta = timestamp.wrapping_sub(*previous);
+                    anyhow::ensure!((1..(1 << 31)).contains(&delta), "RTP timestamp did not advance on {}: {previous} -> {timestamp}", self.publication_id);
+                }
+                self.last = Some((picture.track, timestamp));
+                let expected_error = expected.frame_error(&picture.frame).context("unexpected decoded dimensions or luma")?;
+                let other_error = other.frame_error(&picture.frame).context("unexpected competing picture dimensions")?;
+                let error_limit = 8 * expected.luma.len();
+                if allow_buffered && accepted == 0 && other_error < error_limit && other_error < expected_error {
+                    continue;
+                }
+                anyhow::ensure!(expected_error < error_limit && expected_error < other_error,
+                    "unexpected publisher picture on {}: expected error {expected_error}, other {other_error}", self.publication_id);
+                accepted += 1;
+            }
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("fewer than two fresh WAN pictures from {}", self.publication_id))?
+    }
+
+    fn receiver(&self) -> Option<&NativeReceiverInfo> {
+        self.last.as_ref().map(|(track, _)| track)
+    }
+
+    async fn retire(&self) -> anyhow::Result<()> {
+        while let Some(picture) = self.frames.next().await? {
+            anyhow::ensure!(
+                self.receiver() == Some(&picture.track),
+                "retiring reader delivered a different receiver"
+            );
+        }
+        Ok(())
+    }
+}
+
 struct StandbyPicture {
     access_unit: &'static [u8],
     luma: Vec<u8>,
@@ -1101,17 +1220,50 @@ impl StandbyPicture {
     const LUMA_BYTES: usize = 320 * 180;
 
     fn new(source: pulsebeam_testdata::QualityVideoSource) -> anyhow::Result<Self> {
+        Self::load(source)?(0)
+    }
+
+    fn epochs(source: pulsebeam_testdata::QualityVideoSource) -> anyhow::Result<[Self; 2]> {
+        let picture = Self::load(source)?;
+        Ok([
+            picture(0)?,
+            picture(pulsebeam_testdata::QUALITY_CORPUS_EPOCH_FRAME_COUNT)?,
+        ])
+    }
+
+    fn load(
+        source: pulsebeam_testdata::QualityVideoSource,
+    ) -> anyhow::Result<impl Fn(usize) -> anyhow::Result<Self>> {
         let corpus = pulsebeam_testdata::quality_corpus_video(
             source,
             pulsebeam_testdata::QualityVideoLayer::P180,
         );
-        let access_unit = corpus.frame(0).context("corpus IDR")?.encoded;
         let decoded = corpus.decode_reference()?;
-        let luma = decoded
-            .get(..Self::LUMA_BYTES)
-            .context("corpus luma")?
-            .to_vec();
-        Ok(Self { access_unit, luma })
+        Ok(move |index| {
+            let access_unit = corpus.frame(index).context("corpus IDR")?.encoded;
+            let luma = corpus
+                .reference_frame(&decoded, index)
+                .and_then(|frame| frame.get(..Self::LUMA_BYTES))
+                .context("corpus luma")?
+                .to_vec();
+            Ok(Self { access_unit, luma })
+        })
+    }
+
+    fn frame_error(&self, frame: &pulsebeam_agent_native::I420Frame) -> Option<usize> {
+        if (frame.width, frame.height) != (320, 180) {
+            return None;
+        }
+        // Keep sub-pixel mean differences: the epoch marker covers only part of the frame.
+        Some(
+            frame
+                .data
+                .get(..self.luma.len())?
+                .iter()
+                .zip(&self.luma)
+                .map(|(&observed, &expected)| usize::from(observed.abs_diff(expected)))
+                .sum(),
+        )
     }
 
     fn input(&self, timestamp_us: i64) -> InputFrame {

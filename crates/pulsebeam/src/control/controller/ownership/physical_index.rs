@@ -42,6 +42,12 @@ impl<I> Slot<I> {
         Self { physical: None }
     }
 
+    pub(crate) fn from_state(physical: Option<Physical<I>>) -> (slot: Self)
+        ensures slot.state() == physical,
+    {
+        Self { physical }
+    }
+
     pub(crate) fn physical(&self) -> (physical: Option<Physical<I>>) where I: Copy
         ensures physical == self.state(),
     {
@@ -210,8 +216,17 @@ impl<T: Ord, I: Copy + Eq + Hash> Indexes<T, I> {
             edit is Finish ==> (effect is Removed <==> edit->Finish_1
                 && old(slot).state() is Some && old(slot).state()->Some_0.phase is InFlight
                 && edit->Finish_0 == old(slot).state()->Some_0.incarnation),
-            edit is Finish && (old(slot).state() is None || edit->Finish_0 != old(slot).state()->Some_0.incarnation)
-                ==> effect is Refused,
+            edit is Finish ==> {
+                let prior = old(slot).state();
+                let exact = prior is Some && prior->Some_0.phase is InFlight
+                    && edit->Finish_0 == prior->Some_0.incarnation;
+                &&& (effect is Refused <==> !exact)
+                &&& (effect is Updated <==> exact && !edit->Finish_1)
+                &&& effect is Updated ==> final(slot).state() == Some(Physical {
+                    incarnation: edit->Finish_0, phase: Phase::Failed,
+                }) && final(self).owners() == old(self).owners()
+                &&& effect is Removed ==> final(self).owners() == old(self).owners().remove(edit->Finish_0)
+            },
     {
         let ghost before = *self;
         let ghost key = ticket;

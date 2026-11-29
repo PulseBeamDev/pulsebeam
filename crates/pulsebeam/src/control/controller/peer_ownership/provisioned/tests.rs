@@ -17,6 +17,9 @@ use crate::{
 
 use super::{fabric_data::*, *};
 
+#[cfg(all(target_os = "linux", not(feature = "sim")))]
+mod regional;
+
 #[test]
 fn lookup_accepts_reordered_fragments_but_keeps_replay_and_cancel_fences() {
     let now = Instant::now();

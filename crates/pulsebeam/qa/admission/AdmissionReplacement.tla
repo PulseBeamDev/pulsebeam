@@ -1,5 +1,5 @@
 ---------------------- MODULE AdmissionReplacement ----------------------
-EXTENDS FiniteSets, Naturals
+EXTENDS FiniteSets, Naturals, TLC
 
 CONSTANTS Peers, CutoffShards, Candidates, Incumbent, None,
           MaxAttempts, MaxRevision, MaxGeneration, TrackWitnesses,
@@ -11,15 +11,18 @@ ASSUME /\ Peers # {} /\ CutoffShards # {} /\ Candidates # {}
        /\ AllowPriorGeneration \in BOOLEAN /\ AllowPrematureCommit \in BOOLEAN
 
 VARIABLES current, live, attempt, pending, reserved, proofCurrent,
-          fresh, revisions, generation, batch, issued, installedFrom, witnessed
+          fresh, revisions, generation, batch, issued, retirement, installedFrom, installedRetirement, witnessed
 
 vars == <<current, live, attempt, pending, reserved, proofCurrent,
-          fresh, revisions, generation, batch, issued, installedFrom, witnessed>>
+          fresh, revisions, generation, batch, issued, retirement, installedFrom, installedRetirement, witnessed>>
+\* A completed cutoff survives Abort; Commit consumes and records its exact stamp.
+cutoffEvidence == <<retirement, installedFrom, installedRetirement>>
 Owners == Candidates \cup {Incumbent}
 Revisions == [Peers -> 0..MaxRevision]
 Reservations == Candidates \X (1..MaxAttempts)
 Attempts == [candidate: Candidates, predecessor: Owners, pin: Revisions]
 Stamps == [attempt: 1..MaxAttempts, predecessor: Owners, generation: 1..MaxGeneration]
+Retirements == [stamp: Stamps, observed: SUBSET CutoffShards]
 FullWitness == {"stale refusal", "invalid proof refusal", "stale release", "complete replacement"}
 Witnesses == FullWitness \cup {"abort after retirement"}
 Seen(events) == IF TrackWitnesses THEN witnessed \cup events ELSE witnessed
@@ -38,7 +41,7 @@ Init == /\ current = Incumbent
         /\ generation = 0
         /\ batch = EmptyBatch
         /\ issued = {}
-        /\ installedFrom = None
+        /\ retirement = None /\ installedFrom = None /\ installedRetirement = None
         /\ witnessed = {}
 
 TypeOK == /\ current \in Owners /\ live \subseteq Owners
@@ -51,7 +54,9 @@ TypeOK == /\ current \in Owners /\ live \subseteq Owners
           /\ batch.observed \in [CutoffShards -> Stamps \cup {None}]
           /\ batch.retired \in BOOLEAN
           /\ \A request \in issued : request \in CutoffShards \X Stamps
+          /\ retirement \in Retirements \cup {None}
           /\ installedFrom \in Reservations \cup {None}
+          /\ installedRetirement \in Retirements \cup {None}
           /\ witnessed \subseteq Witnesses
 
 PeerView(peer, isFresh, revision) ==
@@ -59,20 +64,20 @@ PeerView(peer, isFresh, revision) ==
     /\ revisions' = [revisions EXCEPT ![peer] = revision]
     /\ fresh' = IF isFresh THEN fresh \cup {peer} ELSE fresh \ {peer}
     /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
-                   generation, batch, issued, installedFrom, witnessed>>
+                   generation, batch, issued, cutoffEvidence, witnessed>>
 
 Offer(candidate, proofValid) ==
     /\ pending = None
     /\ candidate # current
-    /\ attempt < MaxAttempts
     /\ IF proofValid /\ fresh = Peers
-          THEN /\ attempt' = attempt + 1
+          THEN /\ attempt < MaxAttempts
+               /\ attempt' = attempt + 1
                /\ pending' = [candidate |-> candidate, predecessor |-> current, pin |-> revisions]
                /\ proofCurrent' = TRUE
                /\ UNCHANGED witnessed
           ELSE /\ witnessed' = Seen({IF proofValid THEN "stale refusal" ELSE "invalid proof refusal"})
                /\ UNCHANGED <<attempt, pending, proofCurrent>>
-    /\ UNCHANGED <<current, live, reserved, fresh, revisions, generation, batch, issued, installedFrom>>
+    /\ UNCHANGED <<current, live, reserved, fresh, revisions, generation, batch, issued, cutoffEvidence>>
 
 Revalidated == IF pending = None THEN FALSE
                ELSE proofCurrent /\ fresh = Peers /\ revisions = pending.pin /\ current = pending.predecessor
@@ -81,13 +86,13 @@ Reserve == /\ Revalidated
            /\ reserved = None
            /\ reserved' = <<pending.candidate, attempt>>
            /\ UNCHANGED <<current, live, attempt, pending, proofCurrent, fresh, revisions,
-                          generation, batch, issued, installedFrom, witnessed>>
+                          generation, batch, issued, cutoffEvidence, witnessed>>
 
 RevokeProof == /\ pending # None
                /\ proofCurrent
                /\ proofCurrent' = FALSE
                /\ UNCHANGED <<current, live, attempt, pending, reserved, fresh, revisions,
-                              generation, batch, issued, installedFrom, witnessed>>
+                              generation, batch, issued, cutoffEvidence, witnessed>>
 
 CutoffStamp(attemptId, predecessor, cutoffGeneration) ==
     [attempt |-> attemptId, predecessor |-> predecessor, generation |-> cutoffGeneration]
@@ -103,7 +108,7 @@ RequestPhysicalCutoff(shard, cutoffGeneration) ==
        IN /\ batch' = [batch EXCEPT !.stamp = stamp, !.requested = @ \cup {shard}]
           /\ issued' = issued \cup {<<shard, stamp>>}
     /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
-                   fresh, revisions, installedFrom, witnessed>>
+                   fresh, revisions, cutoffEvidence, witnessed>>
 
 OpenRequest(shard) == /\ shard \in batch.requested \ batch.failed
                       /\ batch.observed[shard] = None /\ ~batch.retired
@@ -115,21 +120,23 @@ ObservePhysicalCutoff(shard, stamp, accepted) ==
           THEN /\ batch' = IF accepted THEN [batch EXCEPT !.observed[shard] = stamp]
                           ELSE [batch EXCEPT !.failed = @ \cup {shard}]
                /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
-                              fresh, revisions, generation, issued, installedFrom, witnessed>>
+                              fresh, revisions, generation, issued, cutoffEvidence, witnessed>>
           ELSE UNCHANGED vars
 
 RetirementReported == \A s \in CutoffShards : batch.observed[s] # None \/ s \in batch.failed
 RetryCutoff == /\ pending # None /\ ~batch.retired /\ batch.failed # {} /\ RetirementReported
-               /\ generation < MaxGeneration
                /\ batch' = EmptyBatch
                /\ UNCHANGED <<current, live, attempt, pending, reserved, proofCurrent,
-                              fresh, revisions, generation, issued, installedFrom, witnessed>>
+                              fresh, revisions, generation, issued, cutoffEvidence, witnessed>>
 
 RetirePredecessor == /\ pending # None /\ ~batch.retired /\ batch.failed = {} /\ RetirementReported
                      /\ live' = live \ {pending.predecessor}
                      /\ batch' = [batch EXCEPT !.retired = TRUE]
+                     /\ retirement' = [stamp |-> batch.stamp,
+                                        observed |-> {s \in CutoffShards : batch.observed[s] # None}]
                      /\ UNCHANGED <<current, attempt, pending, reserved, proofCurrent,
-                                    fresh, revisions, generation, issued, installedFrom, witnessed>>
+                                    fresh, revisions, generation, issued, installedFrom,
+                                     installedRetirement, witnessed>>
 
 ClearCandidate == /\ pending' = None /\ reserved' = None /\ proofCurrent' = FALSE
                   /\ batch' = EmptyBatch
@@ -139,27 +146,42 @@ Abort == /\ pending # None /\ ~Revalidated
          /\ witnessed' = Seen((IF reserved # None /\ (fresh # Peers \/ revisions # pending.pin)
                                THEN {"stale release"} ELSE {})
                               \cup (IF batch.retired /\ live = {} THEN {"abort after retirement"} ELSE {}))
-         /\ UNCHANGED <<current, live, attempt, fresh, revisions, generation, issued, installedFrom>>
+         /\ UNCHANGED <<current, live, attempt, fresh, revisions, generation, issued, cutoffEvidence>>
 
 Commit == /\ Revalidated /\ reserved = <<pending.candidate, attempt>>
-          /\ (AllowPrematureCommit \/ pending.predecessor \notin live)
+          /\ (AllowPrematureCommit \/ retirement # None)
           /\ current' = pending.candidate
+          /\ retirement' = None
           /\ installedFrom' = reserved
+          /\ installedRetirement' = retirement
           /\ live' = live \cup {pending.candidate}
           /\ ClearCandidate
           /\ witnessed' = Seen({"complete replacement"})
           /\ UNCHANGED <<attempt, fresh, revisions, generation, issued>>
 
-Next == \/ \E p \in Peers, f \in BOOLEAN, r \in 0..MaxRevision : PeerView(p, f, r)
-        \/ \E c \in Candidates, v \in BOOLEAN : Offer(c, v)
-        \/ Reserve
-        \/ RevokeProof
+\* The export config overrides the capture switch and value encodings.
+\* MarkEdge is always true and runs after the selected action binds every variable.
+CaptureEdges == FALSE
+CapturedState == vars
+CapturedLabel(label) == label
+MarkEdge(label) == IF CaptureEdges
+                   THEN PrintT(<<"edge", CapturedState, CapturedLabel(label), CapturedState'>>)
+                   ELSE TRUE
+
+Next == \/ \E p \in Peers, f \in BOOLEAN, r \in 0..MaxRevision :
+               PeerView(p, f, r) /\ MarkEdge(<<"PeerView", p, f, r>>)
+        \/ \E c \in Candidates, v \in BOOLEAN : Offer(c, v) /\ MarkEdge(<<"Offer", c, v>>)
+        \/ Reserve /\ MarkEdge(<<"Reserve">>)
+        \/ RevokeProof /\ MarkEdge(<<"RevokeProof">>)
         \/ \E s \in CutoffShards : RequestPhysicalCutoff(s, NextCutoffGeneration)
-        \/ \E request \in issued, accepted \in BOOLEAN : ObservePhysicalCutoff(request[1], request[2], accepted)
-        \/ RetryCutoff
-        \/ RetirePredecessor
-        \/ Abort
-        \/ Commit
+                                  /\ MarkEdge(<<"RequestCutoff", s, NextCutoffGeneration>>)
+        \/ \E request \in issued, accepted \in BOOLEAN :
+               ObservePhysicalCutoff(request[1], request[2], accepted)
+               /\ MarkEdge(<<"ObserveCutoff", request[1], request[2], accepted>>)
+        \/ RetryCutoff /\ MarkEdge(<<"RetryCutoff">>)
+        \/ RetirePredecessor /\ MarkEdge(<<"RetirePredecessor">>)
+        \/ Abort /\ MarkEdge(<<"Abort">>)
+        \/ Commit /\ MarkEdge(<<"Commit">>)
 
 Spec == Init /\ [][Next]_vars
 ExclusivePhysicalOwner == live \subseteq {current}

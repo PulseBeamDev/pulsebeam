@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use vstd::prelude::*;
 
+pub(crate) mod retirement;
+
 verus! {
 
 pub const FRESH_PER_PRINCIPAL: usize = 4;
@@ -265,6 +267,8 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
 
     pub closed spec fn work_image(&self) -> Map<K, Work<W>> { self.work@ }
 
+    pub closed spec fn record_data(&self) -> R { self.data }
+
     pub(crate) fn pins(&self) -> (pins: usize)
         requires lawful::<K>(),
         ensures pins == self.work_image().len(),
@@ -294,6 +298,13 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
             final(self).pending as int <= old(self).pending as int + if change is Start { 1int } else { 0int },
             fresh_count(final(self).fresh) <= fresh_count(old(self).fresh) + if change is Issue { 1int } else { 0int },
             outcome is Refused ==> *final(self) == *old(self),
+            change is Cancel && old(self).work_image().contains_key(change->Cancel_0) ==> {
+                &&& outcome == Outcome::Removed(old(self).work_image()[change->Cancel_0])
+                &&& final(self).work_image() == old(self).work_image().remove(change->Cancel_0)
+                &&& final(self).fresh == old(self).fresh && final(self).data == old(self).data
+                &&& final(self).pending as int == old(self).pending as int
+                    - Self::weight(old(self).work_image()[change->Cancel_0])
+            },
     {
         match change {
             Change::Issue(fresh, _) => {
@@ -355,6 +366,12 @@ impl<K: Eq + Hash + Copy, F, R, W> Record<K, F, R, W> {
             final(self).wf(), final(self).fresh == old(self).fresh,
             final(self).pending <= old(self).pending,
             !(outcome is Refused),
+            final(self).data == old(self).data,
+            change is Cancel ==> {
+                &&& outcome == Outcome::Removed(old(self).work_image()[key])
+                &&& final(self).work_image() == old(self).work_image().remove(key)
+                &&& final(self).pending as int == old(self).pending as int - Self::weight(old(self).work_image()[key])
+            },
     {
         let ghost before = self.work@;
         proof { total_bounds(before, key, |w: Work<W>| Self::weight(w)); }
@@ -511,6 +528,20 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
             outcome is Refused ==> final(self).image() == old(self).image()
                 && final(self).fresh_credit() == old(self).fresh_credit()
                 && final(self).pending_credit() == old(self).pending_credit(),
+            change is Cancel && old(self).image().contains_key(principal)
+                && old(self).image()[principal].work_image().contains_key(change->Cancel_0) ==> {
+                let before = old(self).image()[principal];
+                let after = final(self).image()[principal];
+                let key = change->Cancel_0;
+                &&& outcome == Outcome::Removed(before.work_image()[key])
+                &&& final(self).image().contains_key(principal)
+                &&& after.work_image() == before.work_image().remove(key)
+                &&& after.record_data() == before.record_data()
+                &&& after.work_image().len() + 1 == before.work_image().len()
+                &&& final(self).fresh_credit() == old(self).fresh_credit()
+                &&& final(self).pending_credit() as int == old(self).pending_credit() as int
+                    - Record::<K, F, R, W>::weight(before.work_image()[key])
+            },
     {
         let grows_fresh = if let Change::Issue(..) = &change { true } else { false };
         let grows_pending = if let Change::Start { .. } = &change { true } else { false };
@@ -539,6 +570,12 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
             self.replace(principal, before, Some(record), snapshot);
             proof {
                 if outcome is Refused { assert(self.records@ =~= pre.records@); }
+                if change is Cancel && pre.records@[principal].work_image().contains_key(change->Cancel_0) {
+                    let before = pre.records@[principal].work_image();
+                    let key = change->Cancel_0;
+                    vstd::map::lemma_map_remove_domain(before, key);
+                    assert(before.dom().remove(key).insert(key) =~= before.dom());
+                }
             }
             outcome
         } else if let Change::Issue(fresh, data) = change {
@@ -578,6 +615,12 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
                 Some(r) => pre.records@.insert(principal, r),
                 None => pre.records@.remove(principal),
             },
+            final(self).fresh as int == pre.fresh as int
+                - at(pre.records@, principal, |r: Record<K, F, R, W>| fresh_count(r.fresh))
+                + (if after is Some { fresh_count(after->Some_0.fresh) } else { 0 }),
+            final(self).in_flight as int == pre.in_flight as int
+                - at(pre.records@, principal, |r: Record<K, F, R, W>| r.pending as int)
+                + (if after is Some { after->Some_0.pending as int } else { 0 }),
     {
         if let Some((fresh, pending)) = before {
             self.fresh -= fresh;

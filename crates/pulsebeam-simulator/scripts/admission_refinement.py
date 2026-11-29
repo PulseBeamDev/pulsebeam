@@ -85,51 +85,85 @@ def owner_trace(witness):
     start, end = records.index(incumbent_commit), records.index(commit)
     require(start < records.index(reserve) < end, "attempt is outside the installed predecessor's lifetime")
 
-    scoped = [e for e in records[start + 1:end + 1]
-              if e.get("candidate") == candidate or e.get("predecessor") == incumbent]
-    retired = one(scoped, "retired")
-    requests = [e for e in scoped if e["event"] == "cutoff_requested"]
-    observed = [e for e in scoped if e["event"] == "cutoff_observed"]
-    require(sorted(e["shard"] for e in requests) == sorted(shards), "cutoff requests not complete")
-    require(sorted(e["shard"] for e in observed) == sorted(shards), "cutoff observations not complete")
-    generation = requests[0]["generation"]
-    require(type(generation) is int and generation > 0
-            and all(e["generation"] == generation for e in [*requests, *observed]), "cutoff generation changed")
-    require(all(e["accepted"] is True for e in observed), "cutoff observation was not acknowledged")
-    require(max(scoped.index(e) for e in observed) < scoped.index(retired) < scoped.index(commit), "retirement not between cutoff and commit")
-
-    actions = []
+    actions, origins = [], []
     fresh = {}
-    for event in scoped:
+    shard_ids = {shard: f"Shard{i}" for i, shard in enumerate(shards)}
+    requested, observed, failed = set(), {}, set()
+    generation, model_generation = 0, 0
+    reserved = retired = False
+
+    for index in range(start + 1, end + 1):
+        event = records[index]
+        if event.get("candidate") != candidate and event.get("predecessor") != incumbent:
+            continue
         kind = event["event"]
+
+        def emit(*action, sources=(index,), origin="observed"):
+            actions.append(action)
+            origins.append({"origin": origin, "event_indices": sources})
         if kind == "peer_view":
             require(event["peer"] in peers, "view outside the pinned domain")
             peer, incarnation = peers[event["peer"]]
             revision = event["revision"]
             require(incarnation == event["incarnation"] and type(revision) is int and revision > 0,
                     "invalid peer view identity")
+            require(type(event["fresh"]) is bool, "invalid peer freshness")
             fresh[peer] = event["fresh"]
-            actions.append(("peer-view", f"Peer{peer}", "TRUE" if fresh[peer] else "FALSE", str(revision)))
+            emit("peer-view", f"Peer{peer}", "TRUE" if fresh[peer] else "FALSE", str(revision))
         elif kind == "reserved":
-            require(len(fresh) == len(peers) and all(fresh.values()), "reservation lacks fresh pinned views")
-            # Emitted only after the validated offer is bound to the reserved slot.
-            actions.extend([("offer", "NewOwner", "TRUE"), ("reserve",)])
+            require(not reserved and event == reserve and len(fresh) == len(peers) and all(fresh.values()),
+                    "reservation lacks the selected offer and fresh pinned views")
+            reserved = True
+            emit("offer", "NewOwner", "TRUE", origin="validated-offer-bound-to-reservation")
+            emit("reserve")
         elif kind in ("submitted", "shard_install"):
             # Already checked against the exact reservation and commit. They do not
             # change the model's logical owner; that happens at commit.
             continue
-        elif kind == "cutoff_requested":
-            # The scoped live witness has one selected attempt and one issued batch.
-            actions.append(("request-cutoff", f"Shard{shards.index(event['shard'])}", "1"))
-        elif kind == "cutoff_observed":
-            actions.append(("observe-cutoff", f"Shard{shards.index(event['shard'])}", "1", "Incumbent", "1"))
+        elif kind in ("cutoff_requested", "cutoff_observed"):
+            shard = event["shard"]
+            stamp = event["generation"]
+            require(reserved and not retired and event["predecessor"] == incumbent and shard in shard_ids,
+                    "cutoff outside the reserved predecessor and configured shards")
+            require(type(stamp) is int and stamp > 0, "invalid cutoff generation")
+            if kind == "cutoff_requested":
+                if stamp != generation:
+                    require(stamp > generation, "cutoff generation went backwards")
+                    if generation:
+                        require(observed.keys() == shard_ids.keys() and failed,
+                                "retry lacks a fully answered failed generation")
+                        # No standalone retry record: the failed batch and first
+                        # newer request bracket the reset in this scoped attempt.
+                        emit("retry-cutoff", sources=(*observed.values(), index),
+                             origin="failed-batch-followed-by-new-generation")
+                    generation, model_generation = stamp, model_generation + 1
+                    requested, observed, failed = set(), {}, set()
+                require(shard not in requested, "duplicate cutoff request")
+                requested.add(shard)
+                emit("request-cutoff", shard_ids[shard], str(model_generation))
+            else:
+                require(stamp == generation and shard in requested and shard not in observed,
+                        "ACK did not name an outstanding cutoff")
+                accepted = event["accepted"]
+                require(type(accepted) is bool, "invalid ACK outcome")
+                observed[shard] = index
+                if not accepted:
+                    failed.add(shard)
+                emit("observe-cutoff", shard_ids[shard], "1", "Incumbent", str(model_generation),
+                     "TRUE" if accepted else "FALSE")
         elif kind == "retired":
-            actions.append(("retire", "Incumbent"))
+            require(not retired and event["predecessor"] == incumbent, "wrong or duplicate retirement")
+            require(requested == shard_ids.keys(), "cutoff requests not complete")
+            require(observed.keys() == shard_ids.keys(), "cutoff observations not complete")
+            require(not failed, "retirement followed a rejected cutoff ACK")
+            retired = True
+            emit("retire", "Incumbent")
         elif kind == "committed":
-            actions.append(("commit",))
+            require(retired and event == commit, "retirement did not precede the selected commit")
+            emit("commit")
         else:
             raise TraceError(f"unmapped ownership event: {kind}")
-    return actions
+    return actions, origins
 
 
 def replay(tlc, model, replay_module, witness, actions, out, name, *, deadlock=False):
@@ -140,7 +174,8 @@ def replay(tlc, model, replay_module, witness, actions, out, name, *, deadlock=F
     domain = lambda symbols: "{" + ", ".join(symbol.lower() for symbol in symbols) + "}"
     sequence = ",\n    ".join("<<" + ", ".join([json.dumps(action), *args]) + ">>" for action, *args in actions)
     max_revision = max(int(action[3]) for action in actions if action[0] == "peer-view")
-    with tempfile.TemporaryDirectory(prefix="pulsebeam-refinement-") as temp:
+    max_generation = max((int(action[2]) for action in actions if action[0] == "request-cutoff"), default=1)
+    with tempfile.TemporaryDirectory(prefix="pulsebeam-refinement-", dir=os.environ["TEST_TMPDIR"]) as temp:
         root = Path(temp)
         for source in [model, replay_module]:
             shutil.copyfile(source, root / source.name)
@@ -150,9 +185,21 @@ CONSTANTS {', '.join(constants)}
 WitnessTrace == <<
     {sequence}
 >>
+""" + r"""
+\* Extend only the replay vocabulary for explicit negative ACKs and retry.
+\* The original replay owns the other actions and cursor semantics.
+OutcomeStep ==
+    IF cursor > Len(Trace) THEN FALSE
+    ELSE LET event == Trace[cursor] IN
+         CASE event[1] = "retry-cutoff" -> RetryCutoff /\ cursor' = cursor + 1
+           [] event[1] = "observe-cutoff" ->
+                /\ ObservePhysicalCutoff(event[2], CutoffStamp(event[3], event[4], event[5]), event[6])
+                /\ cursor' = cursor + 1
+           [] OTHER -> ReplayNext
+OutcomeSpec == ReplayInit /\ [][OutcomeStep]_<<vars, cursor>>
 ====
 """)
-        (root / "WitnessCase.cfg").write_text(f"""SPECIFICATION ReplaySpec
+        (root / "WitnessCase.cfg").write_text(f"""SPECIFICATION OutcomeSpec
 CONSTANTS
     Peers = {domain(peers)}
     CutoffShards = {domain(shards)}
@@ -161,7 +208,7 @@ CONSTANTS
     None = absent
     MaxAttempts = 1
     MaxRevision = {max_revision}
-    MaxGeneration = 1
+    MaxGeneration = {max_generation}
     TrackWitnesses = FALSE
     AllowPriorGeneration = FALSE
     AllowPrematureCommit = FALSE
@@ -195,14 +242,39 @@ def run_fixture(binary, case, log):
     return json.loads(payloads[0])
 
 
+def retry_control(witness, origins, actions):
+    # The production fixture sees success only. Derive a counterfactual input for
+    # the projector: a fully answered failed batch before the live-shaped success.
+    indices = [origin["event_indices"][0] for action, origin in zip(actions, origins, strict=True)
+               if action[0] in ("request-cutoff", "observe-cutoff")]
+    events = list(witness["events"])
+    failed_batch = [dict(events[i]) for i in indices]
+    failed_ack = next(event for event in failed_batch if event["event"] == "cutoff_observed")
+    failed_ack["accepted"] = False
+    for i in indices:
+        events[i] = {**events[i], "generation": events[i]["generation"] + 1}
+    return {**witness, "events": events[:indices[0]] + failed_batch + events[indices[0]:]}
+
+
 def main():
     binary, tlc, model, replay_module = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
     out = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
     witness = run_fixture(binary, CASE, out / "fixture.log")
     (out / "owner-witness.json").write_text(json.dumps(witness, indent=2) + "\n")
-    actions = owner_trace(witness)
+    actions, origins = owner_trace(witness)
     (out / "model-trace.json").write_text(json.dumps(actions, indent=2) + "\n")
+    (out / "model-trace-origins.json").write_text(json.dumps(origins, indent=2) + "\n")
     replay(tlc, model, replay_module, witness, actions, out, "observed-order")
+
+    counterfactual = retry_control(witness, origins, actions)
+    retry_actions, retry_origins = owner_trace(counterfactual)
+    require(sum(action[0] == "retry-cutoff" for action in retry_actions) == 1
+            and any(action[0] == "observe-cutoff" and action[4:] == ("1", "FALSE") for action in retry_actions)
+            and any(action[0] == "observe-cutoff" and action[4:] == ("2", "TRUE") for action in retry_actions),
+            "retry control did not preserve ACK outcomes and generation")
+    (out / "retry-control.json").write_text(json.dumps({"origin": "counterfactual", "witness": counterfactual,
+                                                        "trace": retry_actions, "origins": retry_origins}, indent=2) + "\n")
+    replay(tlc, model, replay_module, counterfactual, retry_actions, out, "failed-ack-retry-control")
 
     reordered = list(actions)
     left, right = [index for index, action in enumerate(actions) if action[0] == "observe-cutoff"][:2]
@@ -228,6 +300,7 @@ def main():
         ("wrong-shard", "shard_install", "candidate", {"shard": -1}),
         ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
         ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
+        ("rejected-ack-without-retry", "cutoff_observed", "predecessor", {"accepted": False}),
     ]:
         connection = witness["incumbent" if identity == "predecessor" else "candidate"]
         index = next(i for i, e in enumerate(events) if e["event"] == kind and e.get(identity) == connection)

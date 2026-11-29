@@ -4,6 +4,7 @@ use std::{
 };
 
 use pulsebeam_runtime::time::Instant;
+use vstd::prelude::*;
 
 use crate::{
     control::{
@@ -26,6 +27,18 @@ use crate::{
     },
     track::{Track, TrackSelector},
 };
+
+verus! {
+fn succeeding_generation(current: u64) -> (next: Option<u64>)
+    ensures
+        next.is_none() == (current == u64::MAX),
+        next.is_some() ==> next.unwrap() as int == current as int + 1,
+{
+    current.checked_add(1)
+}
+} // verus!
+
+mod source_selection;
 
 const SELECTOR_SCAN_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -317,10 +330,8 @@ impl TrackLifecycle {
         reason = "generation exhaustion is fatal because update order must stay monotonic"
     )]
     pub(crate) fn next_generation(&mut self) -> u64 {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("track lifecycle generation exhausted");
+        self.generation =
+            succeeding_generation(self.generation).expect("track lifecycle generation exhausted");
         self.generation
     }
 
@@ -1067,21 +1078,26 @@ impl TrackLifecycle {
         local: Option<&super::registry::ParticipantMeta>,
         subscriber: Option<ConnectionId>,
     ) -> Option<&Track> {
-        let mut sources = self
-            .topology
-            .exact_named_sources(endpoint.room, endpoint.participant, kind, track_id)?
-            .filter(|track| {
-                let identity = TrackAncestry::from_track(track);
-                let remote = self.ingress.contains_key(&identity);
-                let visible = self.routed_visible(identity, subscriber);
-                local.map_or(remote && visible, |local| {
-                    !remote
-                        && local.materialized
-                        && track.meta().connection_id == local.connection_id
-                })
-            });
-        let source = sources.next()?;
-        sources.next().is_none().then_some(source)
+        let sources = self.topology.exact_named_sources(
+            endpoint.room,
+            endpoint.participant,
+            kind,
+            track_id,
+        )?;
+        source_selection::select(sources.map(|track| {
+            let identity = TrackAncestry::from_track(track);
+            let routed = self.ingress.contains_key(&identity);
+            let scope = match local {
+                Some(local) => source_selection::Scope::Local {
+                    materialized: local.materialized,
+                    current_connection: track.meta().connection_id == local.connection_id,
+                },
+                None => source_selection::Scope::Remote {
+                    visible: self.routed_visible(identity, subscriber),
+                },
+            };
+            (track, routed, scope)
+        }))
     }
 
     pub(crate) fn source_for_connection(

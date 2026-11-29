@@ -1,29 +1,26 @@
 use super::{
     Accepted, AttemptId, ClaimRank, EndpointKey, Error, Family, Fresh, Incarnation, Instant,
     Ledger, Limits, MAX_RESULT_BYTES, PrincipalKey, RESULT_LIFETIME, RecordData, RequestBinding,
-    Ticket, Work, admission_credit,
-    physical_index::{Edit, Effect, Indexes, Phase, Physical, Removal, Slot},
+    RetirementCompletion, Ticket, Work, admission_credit,
+    physical_index::{Edit, Effect, Indexes, Phase, Removal, Slot},
     result::{
         CachedResult, ResultBudget, ResultReservation,
         credit::{self, Change as Charge},
     },
-    ticket_ledger::{Change, Outcome},
+    ticket_ledger::{Change, Outcome, retirement::PhysicalWork},
 };
 
-pub(super) struct WorkData {
-    slot: Slot<Incarnation>,
+pub(super) struct Resources {
     result_reservation: Option<ResultReservation>,
     retiring_claim: Option<(EndpointKey, ClaimRank)>,
 }
 
-impl WorkData {
-    pub(super) fn physical(&self) -> Option<Physical<Incarnation>> {
-        self.slot.physical()
-    }
+pub(super) type WorkData = PhysicalWork<Incarnation, Resources>;
 
-    #[cfg(test)]
+#[cfg(test)]
+impl WorkData {
     pub(super) fn has_reservation(&self) -> bool {
-        self.result_reservation.is_some()
+        self.resources.result_reservation.is_some()
     }
 }
 
@@ -119,8 +116,10 @@ impl Bookkeeping {
                     key: ticket.key(),
                     data: WorkData {
                         slot: Slot::empty(),
-                        result_reservation: Some(reservation),
-                        retiring_claim: None,
+                        resources: Resources {
+                            result_reservation: Some(reservation),
+                            retiring_claim: None,
+                        },
                     },
                     consume_fresh,
                 }
@@ -163,7 +162,7 @@ impl Bookkeeping {
         let reservation = self
             .ledger
             .work_data_mut(&ticket.principal, &ticket.key())
-            .and_then(|work| work.result_reservation.take())
+            .and_then(|work| work.resources.result_reservation.take())
             .ok_or(Error::InvalidTransition)?;
         let before = self.ledger.in_flight();
         if !matches!(
@@ -232,11 +231,25 @@ impl Bookkeeping {
         let Outcome::Removed(work) = self.apply(&ticket, Change::Cancel(ticket.key())) else {
             pulsebeam_runtime::fatal!("ownership physical removal lost its ledger work");
         };
+        self.release_removed(&ticket, before, work);
+    }
+
+    pub(super) fn finish_retirement(
+        &mut self,
+        completion: &RetirementCompletion,
+    ) -> Option<Incarnation> {
+        let before = self.ledger.in_flight();
+        let work = completion.finish_retirement(&mut self.ledger, &mut self.indexes)?;
+        self.release_removed(&completion.ticket, before, work);
+        Some(completion.incarnation)
+    }
+
+    fn release_removed(&mut self, ticket: &Ticket, before: usize, work: Work) {
         let record = self.record_mut(&ticket.principal);
         let cached = if record
             .accepted
             .as_ref()
-            .is_some_and(|accepted| accepted.matches(&ticket))
+            .is_some_and(|accepted| accepted.matches(ticket))
         {
             record
                 .accepted
@@ -267,9 +280,9 @@ impl Bookkeeping {
             && work
                 .physical()
                 .is_some_and(|physical| !matches!(physical.phase, Phase::Bound))
-            && work.retiring_claim.is_none()
+            && work.resources.retiring_claim.is_none()
         {
-            work.retiring_claim = claim;
+            work.resources.retiring_claim = claim;
         }
         if let Some(accepted) = self
             .ledger
@@ -284,7 +297,7 @@ impl Bookkeeping {
     pub(super) fn retiring_claims(&self) -> impl Iterator<Item = (EndpointKey, ClaimRank)> + '_ {
         self.indexes
             .tickets()
-            .filter_map(|ticket| self.work(ticket)?.data.retiring_claim)
+            .filter_map(|ticket| self.work(ticket)?.data.resources.retiring_claim)
     }
 
     pub(super) fn expire_fresh(

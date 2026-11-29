@@ -1,4 +1,5 @@
 load("//tools:kani.bzl", "standalone_kani_test")
+load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_deps", "crate_edition")
 load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
@@ -7,7 +8,7 @@ load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_libr
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "experiments/*.md"], allow_empty = True))
 exports_files(["Cargo.toml"])
-filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
+filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]) + ["qa/association_transport_transitions.rs"])
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -45,6 +46,58 @@ py_test(
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
     deps = ["//crates/pulsebeam:tlc_model_contract", "//tools:proof_receipt"],
+)
+
+_REPLAY_WINDOW = "src/dtls_srtp/srtp/replay_window.rs"
+
+standalone_kani_test(
+    name = "replay_window_boundary_proof",
+    main = "qa/replay_window_kani.py",
+    sources = {
+        "harness": "qa/replay_window_vectors.rs",
+        "leaf": _REPLAY_WINDOW,
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+verus_proof_test(
+    name = "replay_window_refinement_proof",
+    main = "qa/replay_window_verus.py",
+    source = _REPLAY_WINDOW,
+    fragments = ["qa/replay_window_refinement.rs"],
+)
+
+test_suite(
+    name = "receive_replay_proof",
+    tests = [":replay_window_numeric_proof", ":unit_tests"],
+)
+
+test_suite(
+    name = "replay_window_numeric_proof",
+    tests = [
+        ":replay_window_boundary_proof",
+        ":replay_window_refinement_proof",
+    ],
+)
+
+standalone_kani_test(
+    name = "srtp_transmit_index_numeric_proof",
+    main = "qa/transmit_index_kani.py",
+    sources = {
+        "harness": "qa/transmit_index_proof.rs",
+        "counter": "src/dtls_srtp/srtp/srtcp_tx.rs",
+        "index": "src/dtls_srtp/srtp/wan/index.rs",
+        "write": "src/dtls_srtp/srtp/wan/write.rs",
+    },
+    deps = ["//tools:kani_runner"],
+)
+
+test_suite(
+    name = "srtp_state_proof",
+    tests = [
+        ":receive_replay_proof",
+        ":srtp_transmit_index_numeric_proof",
+    ],
 )
 
 _PACKET_FILES = ["src/dtls_srtp/packet.rs"]
@@ -90,7 +143,7 @@ rust_test(
     crate_features = ["datagram", "dtls-srtp"],
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source"],
+    srcs = glob(["src/**/*.rs"], exclude = _PACKET_FILES) + [":packet_source", "qa/association_transport_transitions.rs"],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
@@ -100,6 +153,23 @@ rust_test(
         "//crates/pulsebeam-cc:pulsebeam-cc",
         "//crates/pulsebeam-feedback:pulsebeam-feedback",
     ],
+)
+
+test_suite(
+    name = "association_epoch_proof",
+    tests = [
+        ":association_transport_transitions",
+        "//crates/pulsebeam-dtls:association_state_proof",
+    ],
+)
+
+py_test(
+    name = "association_transport_transitions",
+    srcs = ["qa/association_transport_contract.py"],
+    main = "qa/association_transport_contract.py",
+    size = "small",
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
 )
 
 rust_library(
@@ -339,5 +409,5 @@ test_suite(
     tests = [":fuzz_driver_contract", ":packet_sequence_proof"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
+rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":unit_tests", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":ice_ownership_table"])

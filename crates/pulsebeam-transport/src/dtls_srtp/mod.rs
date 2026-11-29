@@ -479,8 +479,12 @@ impl Transport {
         Some((dtls.protocol_version()?, dtls.negotiated_profile()?))
     }
 
+    fn is_terminal(&self) -> bool {
+        matches!(self.state, TransportState::Closed | TransportState::Failed)
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
-        if matches!(self.state, TransportState::Closed | TransportState::Failed) {
+        if self.is_terminal() {
             None
         } else {
             self.next_deadline
@@ -673,6 +677,7 @@ impl Transport {
                         self.drain_ice(now, &provider)?;
                         // ICE nomination is tuple-based and may not repeat on a new stream.
                         if authenticated
+                            && !self.is_terminal()
                             && matches!(path.envelope, NetworkEnvelope::IceTcp { .. })
                             && self.selected.is_none()
                             && self.ice.accepts_tuple(source, destination, proto)
@@ -686,6 +691,9 @@ impl Transport {
             DatagramKind::Dtls => {
                 let provider = str0m::crypto::from_feature_flags();
                 self.drain_ice(now, &provider)?;
+                if self.is_terminal() {
+                    return Ok(());
+                }
                 if !self.accepts_path(&path) {
                     if self.state == TransportState::Connecting && self.can_queue_path(&path) {
                         self.select_path(path.clone())?;
@@ -711,13 +719,7 @@ impl Transport {
                         .get(8..12)
                         .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
                         .map(u32::from_be_bytes)
-                        .is_none_or(|ssrc| {
-                            self.retired_inbound_ssrcs.contains(&ssrc)
-                                || self
-                                    .allowed_inbound_ssrcs
-                                    .as_ref()
-                                    .is_some_and(|allowed| !allowed.contains(&ssrc))
-                        })
+                        .is_none_or(|ssrc| !self.allows_inbound_ssrc(ssrc))
                 {
                     self.drop_input();
                     return Ok(());
@@ -856,7 +858,7 @@ impl Transport {
         }
         let provider = str0m::crypto::from_feature_flags();
         self.drain_ice(now, &provider)?;
-        self.drain_dtls(now, DatagramKind::Dtls)
+        self.drain_dtls(DatagramKind::Dtls)
     }
 
     /// Protected RTP bytes at the selected transport handoff, including the
@@ -913,40 +915,28 @@ impl Transport {
         let dtls = self.dtls.as_mut().ok_or(TransportError::InvalidInput)?;
         dtls.send_application_data(packet, now)
             .map_err(error_to_transport)?;
-        self.drain_dtls(now, DatagramKind::Sctp)
+        self.drain_dtls(DatagramKind::Sctp)
     }
 
     pub fn close(&mut self, now: Instant) -> Result<(), TransportError> {
-        if matches!(self.state, TransportState::Closed | TransportState::Failed) {
+        if self.is_terminal() {
             return Err(TransportError::Closed);
         }
-        self.transmissions.clear();
-        self.events.clear();
-        self.pending_dtls.clear();
-        if let Some(dtls) = self.dtls.as_mut() {
-            dtls.clear_pending();
-            dtls.close(now).map_err(error_to_transport)?;
-            self.drain_dtls(now, DatagramKind::Dtls)?;
+        let dtls = self.dtls.take();
+        self.clear_dtls_epoch();
+        if let Some(mut dtls) = dtls {
+            if let Err(error) = dtls.close(now) {
+                return self.fail(error_to_transport(error));
+            }
+            self.queue_dtls_packets(&mut dtls, DatagramKind::Dtls)?;
         }
-        self.dtls = None;
-        self.srtp = None;
-        self.next_deadline = None;
-        if self.state != TransportState::Closed {
-            self.state = TransportState::Closed;
-            self.push_event(TransportEvent::Closed)?;
-        }
-        Ok(())
+        self.state = TransportState::Closed;
+        self.push_event(TransportEvent::Closed)
     }
 
     pub fn abort(&mut self) {
         self.state = TransportState::Closed;
-        self.next_deadline = None;
-        self.transmissions.clear();
-        self.events.clear();
-        self.pending_dtls.clear();
-        self.dtls = None;
-        self.srtp = None;
-        self.certificate = None;
+        self.clear_dtls_epoch();
         self.allowed_inbound_ssrcs = None;
         self.retired_inbound_ssrcs.clear();
     }
@@ -1082,12 +1072,7 @@ impl Transport {
                         self.drop_input();
                         continue;
                     };
-                    self.select_path(path)?;
-                    if self.srtp.is_none() {
-                        self.state = TransportState::Connecting;
-                        self.push_event(TransportEvent::StateChanged(TransportState::Connecting))?;
-                        self.start_dtls(now, provider)?;
-                    }
+                    self.nominate_dtls_path(now, path, provider)?;
                 }
                 ice::IceEvent::Restart => {
                     if self.dtls.is_some() {
@@ -1102,6 +1087,9 @@ impl Transport {
             }
         }
         self.drain_pending_dtls(now, provider)?;
+        if self.is_terminal() {
+            return Ok(());
+        }
         let ice_deadline = self.ice.next_deadline();
         let dtls_deadline = self.dtls.as_ref().and_then(dtls::DtlsLayer::next_deadline);
         self.next_deadline = match (ice_deadline, dtls_deadline) {
@@ -1111,102 +1099,132 @@ impl Transport {
         Ok(())
     }
 
+    fn nominate_dtls_path(
+        &mut self,
+        now: Instant,
+        path: SelectedPath,
+        provider: &str0m::crypto::CryptoProvider,
+    ) -> Result<(), TransportError> {
+        if self.is_terminal() {
+            return Err(TransportError::Closed);
+        }
+        self.select_path(path)?;
+        if self.dtls.is_none() {
+            self.state = TransportState::Connecting;
+            self.push_event(TransportEvent::StateChanged(TransportState::Connecting))?;
+            self.start_dtls(now, provider)?;
+        }
+        Ok(())
+    }
+
+    fn associate_admitted_dtls(
+        &mut self,
+        now: Instant,
+        path: SelectedPath,
+        provider: &str0m::crypto::CryptoProvider,
+    ) -> Result<(), TransportError> {
+        if self.is_terminal() {
+            return Err(TransportError::Closed);
+        }
+        if self.dtls.is_none() {
+            self.select_path(path)?;
+            self.state = TransportState::Connecting;
+            self.start_dtls(now, provider)?;
+        }
+        Ok(())
+    }
+
     fn start_dtls(
         &mut self,
         now: Instant,
         provider: &str0m::crypto::CryptoProvider,
     ) -> Result<(), TransportError> {
-        if self.dtls.is_some() {
-            return Ok(());
-        }
-        let certificate = self
-            .certificate
-            .take()
-            .ok_or(TransportError::Configuration)?;
+        let Some(certificate) = self.certificate.take() else {
+            return self.fail(TransportError::Configuration);
+        };
         let dtls = dtls::DtlsLayer::new(
             certificate,
             self.remote_fingerprint.clone(),
             self.dtls_role == DtlsRole::Active,
             now,
             provider,
-        )
-        .map_err(error_to_transport)?;
+        );
+        match dtls {
+            Ok(dtls) => self.dtls = Some(dtls),
+            Err(error) => return self.fail(error_to_transport(error)),
+        }
+        self.drain_dtls(DatagramKind::Dtls)
+    }
+
+    fn queue_dtls_packets(
+        &mut self,
+        dtls: &mut dtls::DtlsLayer,
+        packet_kind: DatagramKind,
+    ) -> Result<(), TransportError> {
+        // Records produced without a live path are discarded with the drain.
+        if let Some(path) = self.selected.clone() {
+            while let Some(bytes) = dtls.poll_packet() {
+                if let Err(error) = self.prepare_transmit(
+                    path.clone(),
+                    bytes,
+                    packet_kind,
+                    None,
+                    TransmitKind::Control,
+                ) {
+                    return self.fail(error);
+                }
+            }
+        } else {
+            while dtls.poll_packet().is_some() {}
+        }
+        Ok(())
+    }
+
+    fn drain_dtls(&mut self, packet_kind: DatagramKind) -> Result<(), TransportError> {
+        let Some(mut dtls) = self.dtls.take() else {
+            return Ok(());
+        };
+        if dtls.closed() {
+            self.clear_dtls_epoch();
+            self.state = TransportState::Closed;
+            return self.push_event(TransportEvent::Closed);
+        }
+        self.queue_dtls_packets(&mut dtls, packet_kind)?;
+        while let Some(event) = dtls.poll_event() {
+            match event {
+                dtls::DtlsEvent::KeyingMaterial(material, profile) => {
+                    if !dtls.connected() || self.state != TransportState::Connecting {
+                        return self.fail(TransportError::Protocol);
+                    }
+                    let provider = str0m::crypto::from_feature_flags();
+                    let Ok(srtp) = srtp::SrtpLayer::new(
+                        material,
+                        profile,
+                        self.dtls_role == DtlsRole::Active,
+                        &provider,
+                        self.replay_limits,
+                        self.reserved_inbound_ssrcs,
+                    ) else {
+                        return self.fail(TransportError::Crypto);
+                    };
+                    self.srtp = Some(srtp);
+                    self.state = TransportState::Connected;
+                    self.push_event(TransportEvent::StateChanged(TransportState::Connected))?;
+                }
+                dtls::DtlsEvent::ApplicationData(data) => {
+                    if self.state != TransportState::Connected {
+                        return self.fail(TransportError::Protocol);
+                    }
+                    self.push_event(TransportEvent::Data(data))?;
+                }
+            }
+        }
         let ice_deadline = self.ice.next_deadline();
         self.next_deadline = match (ice_deadline, dtls.next_deadline()) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, None) | (None, left) => left,
         };
         self.dtls = Some(dtls);
-        self.drain_dtls(now, DatagramKind::Dtls)
-    }
-
-    fn drain_dtls(
-        &mut self,
-        _now: Instant,
-        packet_kind: DatagramKind,
-    ) -> Result<(), TransportError> {
-        let Some(dtls) = self.dtls.as_mut() else {
-            return Ok(());
-        };
-        let mut packets = Vec::new();
-        while let Some(bytes) = dtls.poll_packet() {
-            packets.push(bytes);
-        }
-        let mut events = Vec::new();
-        while let Some(event) = dtls.poll_event() {
-            events.push(event);
-        }
-        let connected = dtls.connected();
-        let next_deadline = dtls.next_deadline();
-        let _ = dtls;
-        // Records produced without a live path are discarded, never retargeted later.
-        if let Some(path) = self.selected.clone() {
-            for bytes in packets {
-                self.prepare_transmit(
-                    path.clone(),
-                    bytes,
-                    packet_kind,
-                    None,
-                    TransmitKind::Control,
-                )?;
-            }
-        }
-        for event in events {
-            match event {
-                dtls::DtlsEvent::Connected => {
-                    self.push_event(TransportEvent::StateChanged(TransportState::Connected))?;
-                }
-                dtls::DtlsEvent::KeyingMaterial(material, profile) => {
-                    let provider = str0m::crypto::from_feature_flags();
-                    self.srtp = Some(
-                        srtp::SrtpLayer::new(
-                            material,
-                            profile,
-                            self.dtls_role == DtlsRole::Active,
-                            &provider,
-                            self.replay_limits,
-                            self.reserved_inbound_ssrcs,
-                        )
-                        .map_err(|_| TransportError::Crypto)?,
-                    );
-                }
-                dtls::DtlsEvent::ApplicationData(data) => {
-                    self.push_event(TransportEvent::Data(data))?;
-                }
-                dtls::DtlsEvent::CloseNotify => {
-                    self.state = TransportState::Closed;
-                    self.push_event(TransportEvent::Closed)?;
-                }
-            }
-        }
-        if connected && self.srtp.is_some() && self.state == TransportState::Connecting {
-            self.state = TransportState::Connected;
-        }
-        let ice_deadline = self.ice.next_deadline();
-        self.next_deadline = match (ice_deadline, next_deadline) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (left, None) | (None, left) => left,
-        };
         Ok(())
     }
 
@@ -1217,18 +1235,14 @@ impl Transport {
         bytes: &[u8],
         provider: &str0m::crypto::CryptoProvider,
     ) -> Result<(), TransportError> {
-        if self.dtls.is_none() {
-            self.select_path(path)?;
-            self.state = TransportState::Connecting;
-            self.start_dtls(now, provider)?;
-        }
+        self.associate_admitted_dtls(now, path, provider)?;
         let Some(dtls) = self.dtls.as_mut() else {
             return Ok(());
         };
         if let Err(error) = dtls.handle_packet(bytes, now) {
-            self.fail(error_to_transport(error))?;
+            return self.fail(error_to_transport(error));
         }
-        self.drain_dtls(now, DatagramKind::Dtls)
+        self.drain_dtls(DatagramKind::Dtls)
     }
 
     fn drain_pending_dtls(
@@ -1247,13 +1261,16 @@ impl Transport {
                     .accepts_tuple(path.source(), path.destination(), path.protocol())
             {
                 self.handle_dtls_packet(now, path, &bytes, provider)?;
+                if self.is_terminal() {
+                    break;
+                }
             }
         }
         Ok(())
     }
 
     fn observe(&mut self, now: Instant) -> Result<(), TransportError> {
-        if matches!(self.state, TransportState::Closed | TransportState::Failed) {
+        if self.is_terminal() {
             return Err(TransportError::Closed);
         }
         if self.last_now.is_some_and(|previous| now < previous) {
@@ -1418,8 +1435,7 @@ impl Transport {
         Ok(())
     }
 
-    fn fail(&mut self, error: TransportError) -> Result<(), TransportError> {
-        self.state = TransportState::Failed;
+    fn clear_dtls_epoch(&mut self) {
         self.next_deadline = None;
         self.transmissions.clear();
         self.events.clear();
@@ -1427,6 +1443,11 @@ impl Transport {
         self.dtls = None;
         self.srtp = None;
         self.certificate = None;
+    }
+
+    fn fail(&mut self, error: TransportError) -> Result<(), TransportError> {
+        self.state = TransportState::Failed;
+        self.clear_dtls_epoch();
         self.events
             .push_back(TransportEvent::StateChanged(TransportState::Failed));
         Err(error)
@@ -1513,6 +1534,14 @@ impl Transport {
         }
     }
 
+    fn allows_inbound_ssrc(&self, ssrc: u32) -> bool {
+        !self.retired_inbound_ssrcs.contains(&ssrc)
+            && self
+                .allowed_inbound_ssrcs
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&ssrc))
+    }
+
     fn accepts_payload_type(&self, payload_type: u8) -> bool {
         self.outbound_payload_types.is_empty()
             || self.outbound_payload_types.contains(&payload_type)
@@ -1568,6 +1597,10 @@ fn secure_output_buffer(
 }
 
 #[cfg(test)]
+#[path = "../../qa/association_transport_transitions.rs"]
+mod association_transport_transitions;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[allow(
@@ -1579,11 +1612,11 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::time::Duration;
 
-    fn address(port: u16) -> SocketAddr {
+    pub(super) fn address(port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
     }
 
-    fn certificate() -> DtlsCert {
+    pub(super) fn certificate() -> DtlsCert {
         let provider = str0m::crypto::from_feature_flags();
         provider
             .dtls_provider
@@ -1602,7 +1635,7 @@ mod tests {
         }
     }
 
-    fn config(
+    pub(super) fn config(
         local: SocketAddr,
         remote: SocketAddr,
         local_certificate: DtlsCert,
@@ -2291,6 +2324,30 @@ mod tests {
     }
 
     #[test]
+    fn receive_admission_rtp_retirement_fences_reconfigured_mapping() {
+        let peer = certificate();
+        let local = certificate();
+        let mut transport = Transport::new(
+            config(address(42000), address(42001), local, &peer, true),
+            Instant::now(),
+        )
+        .expect("configured peer");
+        let (retired, retained, unknown) = (7, 8, 9);
+        assert!(transport.allows_inbound_ssrc(unknown));
+        let mappings = [(retired, true), (retained, true)];
+        transport.configure_rtp_mappings(Box::new([]), Box::new([]), mappings);
+        assert!(transport.allows_inbound_ssrc(retired));
+        assert!(transport.allows_inbound_ssrc(retained));
+        assert!(!transport.allows_inbound_ssrc(unknown));
+
+        transport.retire_inbound_ssrcs([retired, retired]);
+        transport.configure_rtp_mappings(Box::new([]), Box::new([]), mappings);
+        assert!(!transport.allows_inbound_ssrc(retired));
+        assert!(transport.allows_inbound_ssrc(retained));
+        assert!(!transport.allows_inbound_ssrc(unknown));
+    }
+
+    #[test]
     fn ambiguous_rtp_payload_types_are_rejected() {
         let left_certificate = certificate();
         let right_certificate = certificate();
@@ -2428,13 +2485,39 @@ mod tests {
         .expect("right transport");
         let mut now = Instant::now();
         connect(&mut left, &mut right, &mut now);
+        for transport in [&mut left, &mut right] {
+            assert!(transport.can_send_user_data());
+            assert!(transport.authenticated_rtp_epoch().is_some());
+            assert_eq!(
+                std::iter::from_fn(|| transport.poll_event())
+                    .filter(|event| matches!(
+                        event,
+                        TransportEvent::StateChanged(TransportState::Connected)
+                    ))
+                    .count(),
+                1
+            );
+        }
 
         left.close(now).expect("close emits DTLS alert");
         assert_eq!(left.state(), TransportState::Closed);
         assert_eq!(left.next_deadline(), None);
+        let packets: Vec<_> = std::iter::from_fn(|| left.poll_transmit()).collect();
         assert!(
-            std::iter::from_fn(|| left.poll_transmit())
-                .any(|transmit| transmit.kind == DatagramKind::Dtls)
+            !packets.is_empty(),
+            "close emits a record without another timer"
         );
+        for packet in packets {
+            assert_eq!(packet.kind, DatagramKind::Dtls);
+            right
+                .handle_datagram(now, packet.source, packet.destination, packet.bytes)
+                .expect("peer consumes real shutdown output");
+        }
+        assert_eq!(right.state(), TransportState::Closed);
+        assert!(right.dtls.is_none() && right.srtp.is_none());
+        assert_eq!(right.next_deadline(), None);
+        assert_eq!(right.authenticated_rtp_epoch(), None);
+        assert!(matches!(right.poll_event(), Some(TransportEvent::Closed)));
+        assert!(!right.has_pending_output());
     }
 }

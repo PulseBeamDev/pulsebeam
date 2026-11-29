@@ -190,7 +190,7 @@ def accept(run, check, model_sha256, dependencies=()):
     return {"generated": generated, "distinct": distinct, "queued": queued, "property": check.property}
 
 
-def run(tlc, model, output, check, imports=()):
+def run(tlc, model, output, check, imports=(), *, user_file=None):
     with tempfile.TemporaryDirectory(prefix="pulsebeam-admission-", dir=os.environ["TEST_TMPDIR"]) as temp:
         root = Path(temp).resolve()
         source = root / model.name
@@ -199,7 +199,10 @@ def run(tlc, model, output, check, imports=()):
             (root / dependency.name).write_bytes(dependency.read_bytes())
         config = root / "Model.cfg"
         config.write_text(check.config())
-        command = [tlc, "-tool", "-workers", "1", "-fp", "0", "-config", config.name, source.stem]
+        command = [tlc, "-tool", "-workers", "1", "-fp", "0", "-config", config.name]
+        if user_file is not None:
+            command.extend(["-userFile", str(user_file)])
+        command.append(source.stem)
         start = time.monotonic_ns()
         try:
             result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE,

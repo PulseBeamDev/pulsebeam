@@ -94,6 +94,18 @@ PROOFS = {
         tuple(f"exact_{width}: {claim}" for width in ("u16", "u32") for claim in (
             "nearest congruent RTP coordinate", "extension accepted", "half-cycle ambiguous", "before origin",
             "position overflow"))),
+    "//crates/pulsebeam-dtls:association_state_proof": Proof("kani", (
+        "crates/pulsebeam-dtls/qa/association_state_proof.rs",
+        "crates/pulsebeam-dtls/src/association_output.rs",
+        "crates/pulsebeam-dtls/src/lib.rs",
+    ), ("--harness", "association_poll_authority", *KANI_FLAGS, "--unwind", "7", *KANI_TARGET,
+        "control=bypass-pin"), KANI_TOOLS, (
+        "Association poll agrees with the authority contract", "pre-auth offer later exported",
+        "pin mismatch discards pending offer and stays closed", "peer close with pending offer",
+        "local discard after Connected before export", "repeated negotiation fails closed",
+        "wrong WAN profile fails closed", "premature application fails closed",
+        "repeated handshake after Connected", "bypass-pin fails the authority assertion",
+    )),
     "//crates/pulsebeam-transport:ice_demux_proof": tlc(
         ("crates/pulsebeam-transport/qa/IceOwnership.tla",
          "crates/pulsebeam-steer/src/ownership.rs",
@@ -102,6 +114,58 @@ PROOFS = {
         "ice_ownership.cfg", ("TypeOK", "LiveOwnerWasIssued", "ExactLookup", "TransitionAgreement",
                               "overlap_reachable"), check_deadlock=False,
         archived_sources=("IceOwnershipRust.tla", "ice_ownership_overlap.cfg")),
+    "//crates/pulsebeam-transport:replay_window_boundary_proof": Proof("kani", (
+        "crates/pulsebeam-transport/qa/replay_window_vectors.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/replay_window.rs",
+    ), ("--harness", "replay_boundary_vectors", *KANI_FLAGS, "--unwind", "2", *KANI_TARGET), KANI_TOOLS, (
+        "boundary vector matches decision and exact next state", "distance 63 empty bit exercised",
+        "distance 63 set bit exercised", "distance 64 exercised", "advance by 63 exercised", "advance by 64 exercised",
+    )),
+    "//crates/pulsebeam-transport:replay_window_refinement_proof": Proof("verus", (
+        "crates/pulsebeam-transport/qa/replay_window_refinement.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/replay_window.rs",
+    ), VERUS_FLAGS, VERUS_TOOLS, (
+        "refine_history: exact decision, monotone highest, unchanged rejection and full history refinement for every prefix",
+    )),
+    "//crates/pulsebeam-transport:srtp_transmit_index_numeric_proof": Proof("kani", (
+        "crates/pulsebeam-transport/qa/transmit_index_kani.py",
+        "crates/pulsebeam-transport/qa/transmit_index_proof.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/srtcp_tx.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/index.rs",
+        "crates/pulsebeam-transport/src/dtls_srtp/srtp/wan/write.rs",
+    ), (*KANI_FLAGS, "--unwind", "2", *KANI_TARGET, "wan_window: --cbmc-args --arrays-uf-always"), KANI_TOOLS, (
+        "SRTCP refuses at or above terminal without calling the writer",
+        "SRTCP increments once on successful write only",
+        "SRTCP last permitted success requested",
+        "SRTCP terminal success requested",
+        "SRTCP above-terminal success requested",
+        "SRTCP permitted writer refusal requested",
+        "WAN requires the aligned original-index half and preserves the full index",
+        "WAN spends only the unused position in the correct half",
+        "WAN changes exactly the selected bitmap bit on spend",
+        "WAN last original index requested",
+        "WAN lower unused half requested",
+        "WAN wrong half requested",
+        "WAN used position requested",
+        "WAN misaligned start requested",
+        "WAN accepted originals are distinct for one transmit owner",
+        "WAN repeat of an accepted original requested",
+        "WAN two accepted originals reached",
+        "WAN only exact success commits and only definite zero returns the same pending item",
+        "WAN exact unmarked write requested",
+        "WAN exact ECT0 write requested",
+        "WAN short write requested",
+        "WAN over-counted write requested",
+        "WAN definite zero requested",
+        "WAN failure requested",
+        "WAN MTU refusal requested",
+        "WAN uncertain write requested",
+        "control allow-terminal fails only: SRTCP refuses at or above terminal without calling the writer",
+        "control count-refusal fails only: SRTCP increments once on successful write only",
+        "control ignore-window-half fails only: WAN requires the aligned original-index half and preserves the full index",
+        "control do-not-spend fails only: WAN accepted originals are distinct for one transmit owner",
+        "control accept-short fails only: WAN only exact success commits and only definite zero returns the same pending item",
+    )),
     "//crates/pulsebeam-transport:packet_sequence_proof": Proof("kani", (
         "crates/pulsebeam-transport/tests/fuzz/sequence_proof.rs",
         "crates/pulsebeam-transport/src/dtls_srtp/packet.rs",
@@ -185,12 +249,37 @@ PROOFS = {
         "edge_next: exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings"),
     "//crates/pulsebeam:replacement_invariant_proof": verus(ADMISSION + "replacement_relation.rs",
         "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
-    "//crates/pulsebeam:replacement_step_proof": Proof("verus", (
+    "//crates/pulsebeam:source_selection_kernel_proof": Proof("kani", (
+        "crates/pulsebeam/qa/source_selection_proof.rs",
+        "crates/pulsebeam/src/control/lifecycle/source_selection.rs",
+        "crates/pulsebeam/src/control/lifecycle.rs",
+    ), ("--harness", "exact_named_source", *KANI_FLAGS, *KANI_TARGET, "unwind=6", "control=first-wins"), KANI_TOOLS, (
+        "selection returns exactly one eligible publication", "current local owner reached",
+        "one owner on several paths reached", "distinct eligible publications reached",
+        "stale local connection reached", "last eligible candidate reached",
+        "first-wins fails the exact selection assertion",
+    )),
+    "//crates/pulsebeam:replacement_retirement_refinement": Proof("verus", (
+        "crates/pulsebeam/src/control/controller/cutoff.rs",
+        "crates/pulsebeam/src/control/controller/ownership.rs",
+        "crates/pulsebeam/src/control/controller/ownership/bookkeeping.rs",
         "crates/pulsebeam/src/control/controller/ownership/install.rs",
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
+        "crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
+        "crates/pulsebeam/src/control/controller/ownership/ticket_ledger/retirement.rs",
+        ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_retirement_refinement.rs",
+    ), VERUS_FLAGS, VERUS_TOOLS, (
+        "replacement_retirement_refines_step: exact successful cutoff completion removes only its predecessor pin "
+        "and enables only the sole selected candidate cut",
+    )),
+    "//crates/pulsebeam:replacement_publication_refinement": Proof("verus", (
+        "crates/pulsebeam/src/control/controller/ownership/install.rs",
+        "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
+        "crates/pulsebeam/src/control/lifecycle.rs",
         ADMISSION + "replacement_relation.rs", ADMISSION + "replacement_step_refinement.rs",
     ), VERUS_FLAGS, VERUS_TOOLS, (
-        "replacement_install_refines_step: exact bound and submitted slot, applied installation, and rechecked retirement refine replacement Commit",
+        "replacement_publish_refines_step: exact selected applied receipt to publication refines Commit; "
+        "reject and retry stutter at the publication cut",
     )),
     "//crates/pulsebeam:media_permit_admission_proof": verus(
         "crates/pulsebeam/src/control/controller/regional_routing/media_permit/permit_check.rs",
@@ -264,6 +353,10 @@ SIM_REPLAY_TARGETS = {
 }
 WITNESSES = {
     "//crates/pulsebeam:catalog_watch_contract": ("tlc/rust-owner-replay", (r"catalog_watch_replay\.json",)),
+    "//crates/pulsebeam-transport:association_transport_transitions": ("rust-typed-transitions", (
+        r"transport-transitions\.json",
+    )),
+
     "//crates/pulsebeam-simulator:media_fast": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:membership_fast": ("simulation", (SIM_MANIFEST,)),
     "//crates/pulsebeam-simulator:node_capacity_replay": ("simulation", (SIM_MANIFEST,)),

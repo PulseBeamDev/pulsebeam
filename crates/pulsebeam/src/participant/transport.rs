@@ -247,12 +247,19 @@ impl Sender {
         )
     }
 
-    fn accept_index(&mut self, sequence: u64) {
+    fn write_original_index(&mut self, sequence: u64, write: impl FnOnce(u64) -> bool) -> bool {
+        let Some(index) = self.rtp_index(sequence) else {
+            return false;
+        };
+        if !write(index) {
+            return false;
+        }
         // A receiver starts its SRTP rollover counter at zero. Anchor only on an
         // accepted original, never on a rejected write, discard, or source switch.
         self.sequence_origin
             .get_or_insert_with(|| sequence & !u64::from(u16::MAX));
         self.highest_accepted = Some(self.highest_accepted.unwrap_or(sequence).max(sequence));
+        true
     }
 }
 
@@ -1254,28 +1261,31 @@ impl RtcDriver {
         ) else {
             return AppliedMutation::RtpNotWritten;
         };
-        let Some(index) = sender.rtp_index(sequence) else {
-            return AppliedMutation::RtpNotWritten;
-        };
-        let packet = RtpWrite {
-            sequence: index,
-            timestamp: u32::try_from(timestamp & u64::from(u32::MAX)).unwrap_or_default(),
-            marker,
-            payload: rtc_bytes(&command.pkt.payload),
-            extensions,
-        };
-        if let Err(rejected) =
-            self.rtc
+        if !sender.write_original_index(sequence, |index| {
+            let packet = RtpWrite {
+                sequence: index,
+                timestamp: u32::try_from(timestamp & u64::from(u32::MAX)).unwrap_or_default(),
+                marker,
+                payload: rtc_bytes(&command.pkt.payload),
+                extensions,
+            };
+            match self
+                .rtc
                 .write_rtp(self.rtc_clock.into(), command.mid.as_str(), packet)
-        {
-            metrics::counter!("participant_rtp_write_rejected").increment(1);
-            tracing::debug!(reason = ?rejected.reason, "RTC rejected primary RTP");
+            {
+                Ok(()) => true,
+                Err(rejected) => {
+                    metrics::counter!("participant_rtp_write_rejected").increment(1);
+                    tracing::debug!(reason = ?rejected.reason, "RTC rejected primary RTP");
+                    false
+                }
+            }
+        }) {
             return AppliedMutation::RtpNotWritten;
         }
         if command.kind == MediaKind::Video {
             tracing::trace!(target: crate::log::TARGET_VIDEO, sequence, timestamp, marker, "Writing RTP packet");
         }
-        sender.accept_index(sequence);
         self.rtc_needs_drain = true;
         #[cfg(debug_assertions)]
         if let Some(violation) = self.egress_guard.check(
@@ -1622,12 +1632,25 @@ mod tests {
             descriptor_writer: Default::default(),
             extensions: [].into(),
         };
-        assert_eq!(sender.rtp_index(65535), Some(65535));
-        assert_eq!(sender.rtp_index(65536), Some(0));
-        sender.accept_index(65536);
-        assert_eq!(sender.rtp_index(65539), Some(3));
-        sender.accept_index(65539);
-        assert_eq!(sender.rtp_index(65537), Some(1));
+        assert!(!sender.write_original_index(65_535, |index| {
+            assert_eq!(index, 65_535);
+            false
+        }));
+        assert_eq!(
+            (sender.sequence_origin, sender.highest_accepted),
+            (None, None)
+        );
+        assert!(sender.write_original_index(65_536, |index| index == 0));
+        assert!(!sender.write_original_index(65_539, |index| {
+            assert_eq!(index, 3);
+            false
+        }));
+        assert_eq!(sender.highest_accepted, Some(65_536));
+        assert!(sender.write_original_index(65_539, |index| index == 3));
+        assert!(sender.write_original_index(65_537, |index| index == 1));
+        assert_eq!(sender.highest_accepted, Some(65_539));
+        assert!(sender.write_original_index(131_072, |index| index == 65_536));
+        assert!(!sender.write_original_index(65_535, |_| panic!("before sender origin")));
     }
 
     #[test]

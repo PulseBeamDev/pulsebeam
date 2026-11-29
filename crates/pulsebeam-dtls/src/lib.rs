@@ -10,6 +10,11 @@ use std::{fmt, time::Instant};
 use aws_lc_rs::digest::{SHA256, digest};
 use dimpl::{Config, Dtls, DtlsCertificate};
 
+mod association_output;
+use association_output::{
+    AssociationOutput, Delivery, Effect, EngineResult, ExportPolicy, Rejection,
+};
+
 pub use dimpl::{KeyingMaterial, ProtocolVersion, SrtpProfile};
 
 /// Version policy for the explicitly selected DTLS-SRTP profile.
@@ -30,8 +35,12 @@ enum Profile {
 }
 
 impl Profile {
-    fn exports_srtp(self) -> bool {
-        matches!(self, Self::DtlsSrtp(_) | Self::FabricWan)
+    fn export_policy(self) -> ExportPolicy<SrtpProfile> {
+        match self {
+            Self::Datagrams | Self::SingleRecordDatagrams => ExportPolicy::Disabled,
+            Self::DtlsSrtp(_) => ExportPolicy::Negotiated,
+            Self::FabricWan => ExportPolicy::Exact(SrtpProfile::AEAD_AES_256_GCM),
+        }
     }
 }
 
@@ -199,13 +208,10 @@ impl fmt::Debug for Output<'_> {
 pub struct Association {
     inner: Option<Dtls>,
     expected_peer: Fingerprint,
-    peer_verified: bool,
-    handshake_complete: bool,
+    output: AssociationOutput<KeyingMaterial, SrtpProfile>,
     profile: Profile,
     single_record: Option<SingleRecordState>,
     wan_application_wire_bytes: Option<usize>,
-    srtp_material: Option<(KeyingMaterial, SrtpProfile)>,
-    srtp_profile: Option<SrtpProfile>,
     now: Instant,
 }
 
@@ -418,22 +424,16 @@ impl Association {
         Ok(Self {
             inner: Some(inner),
             expected_peer,
-            peer_verified: false,
-            handshake_complete: false,
+            output: AssociationOutput::new(profile.export_policy()),
             profile,
             single_record,
             wan_application_wire_bytes: None,
-            srtp_material: None,
-            srtp_profile: None,
             now,
         })
     }
 
     pub fn is_connected(&self) -> bool {
-        self.inner.is_some()
-            && self.peer_verified
-            && self.handshake_complete
-            && (!self.profile.exports_srtp() || self.srtp_profile.is_some())
+        self.output.is_connected()
     }
 
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
@@ -441,7 +441,7 @@ impl Association {
     }
 
     pub fn negotiated_srtp_profile(&self) -> Option<SrtpProfile> {
-        self.is_connected().then_some(self.srtp_profile).flatten()
+        self.output.negotiated_srtp_profile()
     }
 
     /// Queue a graceful close-notify, then drain output. `close` remains immediate.
@@ -556,17 +556,32 @@ impl Association {
 
     pub fn poll_output<'a>(&mut self, buffer: &'a mut [u8]) -> Result<Output<'a>, Error> {
         self.wan_application_wire_bytes = None;
-        if self.is_connected()
-            && let Some((material, profile)) = self.srtp_material.take()
-        {
-            return Ok(Output::KeyingMaterial(material, profile));
-        }
-        let was_connected = self.is_connected();
         let Some(inner) = self.inner.as_mut() else {
             return Ok(Output::Closed);
         };
-        match inner.poll_output(buffer) {
-            dimpl::Output::Packet(bytes) => {
+        let effect = self.output.poll(|| {
+            Ok(match inner.poll_output(buffer) {
+                dimpl::Output::Packet(bytes) => EngineResult::Deliver(Delivery::Datagram(bytes)),
+                dimpl::Output::ApplicationData(bytes) => {
+                    EngineResult::Deliver(Delivery::Application(bytes))
+                }
+                dimpl::Output::Timeout(at) => EngineResult::Deliver(Delivery::Timeout(at)),
+                dimpl::Output::BufferTooSmall { needed } => {
+                    EngineResult::Deliver(Delivery::BufferTooSmall { needed })
+                }
+                dimpl::Output::PeerCert(der) => EngineResult::PeerPin {
+                    matched: Fingerprint::of_certificate(der) == self.expected_peer,
+                },
+                dimpl::Output::Connected => EngineResult::HandshakeComplete,
+                dimpl::Output::KeyingMaterial(material, profile) => {
+                    EngineResult::SrtpExport(material, profile)
+                }
+                dimpl::Output::CloseNotify => EngineResult::CloseNotify,
+                _ => return Err(Rejection::UnsupportedOutput),
+            })
+        });
+        Ok(match effect {
+            Ok(Effect::Deliver(Delivery::Datagram(bytes))) => {
                 if let Some(state) = &mut self.single_record {
                     let records = inner.last_output_application_records();
                     let wan_application =
@@ -585,14 +600,10 @@ impl Association {
                         return Err(Error::DatagramShape);
                     }
                 }
-                return Ok(Output::Datagram(bytes));
+                Output::Datagram(bytes)
             }
-            dimpl::Output::ApplicationData(bytes) => {
+            Ok(Effect::Deliver(Delivery::Application(bytes))) => {
                 let record = inner.last_input_application_datagram_len();
-                if !self.is_connected() {
-                    self.close();
-                    return Err(Error::NotConnected);
-                }
                 if matches!(self.profile, Profile::FabricWan) {
                     let expected = bytes.len().saturating_add(SINGLE_RECORD_OVERHEAD);
                     if record != Some(expected) {
@@ -601,17 +612,9 @@ impl Association {
                     }
                     self.wan_application_wire_bytes = record;
                 }
-                return Ok(Output::ApplicationData(bytes));
+                Output::ApplicationData(bytes)
             }
-            dimpl::Output::PeerCert(der) => {
-                if Fingerprint::of_certificate(der) != self.expected_peer {
-                    self.close();
-                    return Err(Error::PeerMismatch);
-                }
-                self.peer_verified = true;
-            }
-            dimpl::Output::Connected => self.handshake_complete = true,
-            dimpl::Output::Timeout(at) => {
+            Ok(Effect::Deliver(Delivery::Timeout(at))) => {
                 if let Some(state) = &mut self.single_record {
                     if state.expected.is_some() {
                         self.close();
@@ -619,40 +622,27 @@ impl Association {
                     }
                     state.drained = true;
                 }
-                return Ok(Output::Timeout(at));
+                Output::Timeout(at)
             }
-            dimpl::Output::BufferTooSmall { needed } => {
-                return Ok(Output::BufferTooSmall { needed });
+            Ok(Effect::Deliver(Delivery::BufferTooSmall { needed })) => {
+                Output::BufferTooSmall { needed }
             }
-            dimpl::Output::KeyingMaterial(material, profile) => {
-                if self.profile.exports_srtp() {
-                    if matches!(self.profile, Profile::FabricWan)
-                        && profile != SrtpProfile::AEAD_AES_256_GCM
-                    {
-                        self.close();
-                        return Err(Error::WanSrtpProfile);
-                    }
-                    if self.srtp_profile.is_some() {
-                        self.close();
-                        return Err(Error::UnsupportedOutput);
-                    }
-                    self.srtp_profile = Some(profile);
-                    self.srtp_material = Some((material, profile));
-                }
-            }
-            dimpl::Output::CloseNotify => {
+            Ok(Effect::Connected) => Output::Connected,
+            Ok(Effect::Export(material, profile)) => Output::KeyingMaterial(material, profile),
+            Ok(Effect::Progress) => Output::Progress,
+            Ok(Effect::Closed) => {
                 self.close();
-                return Ok(Output::Closed);
+                Output::Closed
             }
-            _ => {
+            Err(rejection) => {
                 self.close();
-                return Err(Error::UnsupportedOutput);
+                return Err(match rejection {
+                    Rejection::PeerMismatch => Error::PeerMismatch,
+                    Rejection::NotConnected => Error::NotConnected,
+                    Rejection::WrongSrtpProfile => Error::WanSrtpProfile,
+                    Rejection::UnsupportedOutput => Error::UnsupportedOutput,
+                });
             }
-        }
-        Ok(if !was_connected && self.is_connected() {
-            Output::Connected
-        } else {
-            Output::Progress
         })
     }
 
@@ -670,10 +660,7 @@ impl Association {
         self.inner = None;
         self.single_record = None;
         self.wan_application_wire_bytes = None;
-        self.peer_verified = false;
-        self.handshake_complete = false;
-        self.srtp_material = None;
-        self.srtp_profile = None;
+        self.output.close();
     }
 
     fn protocol_result(&mut self, result: Result<(), dimpl::Error>) -> Result<(), Error> {

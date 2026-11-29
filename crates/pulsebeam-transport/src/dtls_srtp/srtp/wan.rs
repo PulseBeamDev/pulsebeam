@@ -7,9 +7,12 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 
 pub mod feedback;
 pub mod handoff;
+mod index;
 pub mod path;
 pub mod session;
+mod write;
 
+use self::index::{BITMAP_WORDS, Position, SEQUENCE_HALF, SlotError, SpentSequence, window_half};
 use super::{
     CryptoProvider, KeyingMaterial, ReplayLimits, RtpHeaderFacts, SrtpError, SrtpLayer,
     SrtpProfile, decrypt_rtp,
@@ -18,9 +21,6 @@ use super::{
 pub const MAX_DATAGRAM_BYTES: usize = pulsebeam_dtls::FABRIC_WAN_DATAGRAM_BYTES;
 const RTP_TAG_BYTES: usize = 16;
 const RTCP_TRAILER_BYTES: usize = 20;
-const SEQUENCE_HALF: u16 = 0x8000;
-const POSITION_MASK: u64 = 0x7fff;
-const BITMAP_WORDS: usize = 512;
 const FEEDBACK_SSRC: u32 = 0x0a0b_0c0d;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -48,6 +48,11 @@ impl From<SrtpError> for Error {
     fn from(value: SrtpError) -> Self {
         Self::Protection(value)
     }
+}
+
+struct SendRoute {
+    ssrc: u32,
+    spent: SpentSequence,
 }
 
 pub struct Protector {
@@ -118,39 +123,12 @@ impl Protector {
         ssrc: NonZeroU32,
         start: u64,
     ) -> Result<(), Error> {
-        if start & POSITION_MASK != 0 || ssrc.get() == FEEDBACK_SSRC {
-            return Err(Error::Binding);
-        }
         let limits = self.limits;
-        let windows = self.windows(direction);
-        if windows.entries.contains_key(&ssrc.get()) {
-            return Err(Error::Binding);
-        }
-        if windows.active >= limits.active_windows || windows.entries.len() >= limits.epoch_windows
-        {
-            return Err(Error::Exhausted);
-        }
-        windows.entries.insert(
-            ssrc.get(),
-            Some(Window {
-                upper: start & u64::from(SEQUENCE_HALF) != 0,
-                used: Box::new([0; BITMAP_WORDS]),
-            }),
-        );
-        windows.active = windows.active.saturating_add(1);
-        Ok(())
+        self.windows(direction).install(ssrc, start, limits)
     }
 
     pub fn retire(&mut self, direction: Direction, ssrc: NonZeroU32) {
-        let windows = self.windows(direction);
-        if windows
-            .entries
-            .get_mut(&ssrc.get())
-            .and_then(Option::take)
-            .is_some()
-        {
-            windows.active = windows.active.saturating_sub(1);
-        }
+        self.windows(direction).retire(ssrc);
     }
 
     fn windows(&mut self, direction: Direction) -> &mut Windows {
@@ -165,41 +143,45 @@ impl Protector {
         self.seal_rtp_with_route(plaintext).map(|(bytes, _)| bytes)
     }
 
-    fn seal_rtp_with_route(
-        &mut self,
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, RtpHeaderFacts), Error> {
+    fn seal_rtp_with_route(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, SendRoute), Error> {
         let layout = self
             .crypto
             .rtp_layout(plaintext.len())?
             .check_limit(Some(MAX_DATAGRAM_BYTES))?;
         let header = rtp_header(plaintext, 0)?;
-        let position = self.send.unused_position(&header)?;
+        let position = self.send.unused_position(header.ssrc, header.sequence)?;
         let mut output = vec![0; layout.initialized_bytes];
         // The nonce is spent when attempting AEAD, regardless of later handoff.
-        position.commit();
+        let spent = position.commit();
         let written = self.crypto.protect_rtp_into(
             plaintext,
-            u64::from(header.sequence),
+            u64::from(spent.get()),
             Some(MAX_DATAGRAM_BYTES),
             &mut output,
         )?;
         output.truncate(written);
-        Ok((output, header))
+        Ok((
+            output,
+            SendRoute {
+                ssrc: header.ssrc,
+                spent,
+            },
+        ))
     }
 
     pub fn open_rtp(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
         check_wire_len(sealed.len())?;
         let header = rtp_header(sealed, RTP_TAG_BYTES)?;
-        let position = self.receive.unused_position(&header)?;
-        let (plaintext, _) = decrypt_rtp(
-            &mut self.crypto.rx,
-            sealed,
-            &header,
-            u64::from(header.sequence),
-        )?;
-        position.commit();
-        Ok(plaintext)
+        self.receive
+            .admit_receive(header.ssrc, header.sequence, || {
+                decrypt_rtp(
+                    &mut self.crypto.rx,
+                    sealed,
+                    &header,
+                    u64::from(header.sequence),
+                )
+                .map(|(plaintext, _)| plaintext)
+            })
     }
 
     fn seal_feedback(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
@@ -246,34 +228,62 @@ struct Window {
     used: Box<[u64; BITMAP_WORDS]>,
 }
 
-struct Position<'a> {
-    word: &'a mut u64,
-    mask: u64,
-}
-
-impl Position<'_> {
-    fn commit(self) {
-        *self.word |= self.mask;
-    }
-}
-
 impl Windows {
-    fn unused_position(&mut self, header: &RtpHeaderFacts) -> Result<Position<'_>, Error> {
-        let window = self
-            .entries
-            .get_mut(&header.ssrc)
-            .and_then(Option::as_mut)
-            .ok_or(Error::Binding)?;
-        if window.upper != (header.sequence & SEQUENCE_HALF != 0) {
+    fn install(&mut self, ssrc: NonZeroU32, start: u64, limits: Limits) -> Result<(), Error> {
+        let upper = window_half(start).ok_or(Error::Binding)?;
+        if ssrc.get() == FEEDBACK_SSRC {
             return Err(Error::Binding);
         }
-        let offset = usize::from(header.sequence & !SEQUENCE_HALF);
-        let word = window.used.get_mut(offset / 64).ok_or(Error::Binding)?;
-        let mask = 1 << (offset % 64);
-        if *word & mask != 0 {
-            return Err(SrtpError::Replay.into());
+        if self.entries.contains_key(&ssrc.get()) {
+            return Err(Error::Binding);
         }
-        Ok(Position { word, mask })
+        if self.active >= limits.active_windows || self.entries.len() >= limits.epoch_windows {
+            return Err(Error::Exhausted);
+        }
+        self.entries.insert(
+            ssrc.get(),
+            Some(Window {
+                upper,
+                used: Box::new([0; BITMAP_WORDS]),
+            }),
+        );
+        self.active = self.active.saturating_add(1);
+        Ok(())
+    }
+
+    fn retire(&mut self, ssrc: NonZeroU32) {
+        if self
+            .entries
+            .get_mut(&ssrc.get())
+            .and_then(Option::take)
+            .is_some()
+        {
+            self.active = self.active.saturating_sub(1);
+        }
+    }
+
+    fn admit_receive<T>(
+        &mut self,
+        ssrc: u32,
+        sequence: u16,
+        authenticate: impl FnOnce() -> Result<T, SrtpError>,
+    ) -> Result<T, Error> {
+        let position = self.unused_position(ssrc, sequence)?;
+        let result = authenticate()?;
+        position.commit();
+        Ok(result)
+    }
+
+    fn unused_position(&mut self, ssrc: u32, sequence: u16) -> Result<Position<'_>, Error> {
+        let window = self
+            .entries
+            .get_mut(&ssrc)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Binding)?;
+        Position::unused(window.upper, sequence, &mut window.used).map_err(|error| match error {
+            SlotError::WrongHalf => Error::Binding,
+            SlotError::Used => SrtpError::Replay.into(),
+        })
     }
 }
 

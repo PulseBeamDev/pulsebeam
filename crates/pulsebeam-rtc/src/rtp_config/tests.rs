@@ -1927,9 +1927,16 @@ fn pause_preserves_egress_but_terminal_omission_requires_a_fresh_identity() {
     egress.set_encoding_active(0, true).unwrap();
     assert_eq!(egress.stats().1.len(), 2);
     assert_eq!(egress.stats().1[0].ssrc, 0);
-    let mut next = packet();
-    next.sequence = next.sequence.saturating_add(1);
-    egress.admit(now, "v", next).unwrap();
+    let next = |sequence| crate::RtpWrite {
+        sequence,
+        ..packet()
+    };
+    egress.admit(now, "v", next(65_537)).unwrap();
+    assert_eq!(egress.stats().1[0].queued_packets, 1);
+    egress.discard_pending("v").unwrap();
+    assert_eq!(egress.stats().1[0].queued_packets, 0);
+    assert_eq!(egress.stats().1[1].queued_packets, 1);
+    egress.admit(now, "v", next(65_538)).unwrap();
     assert_eq!(egress.stats().1[0].queued_packets, 1);
     let update = egress
         .stage_configuration(&[], &[7; 32], &[0], false)

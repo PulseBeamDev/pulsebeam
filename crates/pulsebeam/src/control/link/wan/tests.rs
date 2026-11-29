@@ -18,6 +18,16 @@ use crate::{
 
 use super::*;
 
+impl Links {
+    pub(in crate::control) fn wan_receive_pending_for_test(&self, peer: NetworkId) -> bool {
+        self.wan.get(&peer).is_some_and(|peer| {
+            peer.receives
+                .values()
+                .any(|receive| receive.pending.is_some())
+        })
+    }
+}
+
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
