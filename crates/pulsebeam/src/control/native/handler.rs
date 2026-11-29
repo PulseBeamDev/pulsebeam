@@ -11,6 +11,7 @@ use crate::{
         topology::NamedTrack,
     },
     entity::{ParticipantId, PublicationKey, RoomId},
+    participant::policy::ResourceObservation,
 };
 
 const FACT_BUDGET: usize = 32;
@@ -82,19 +83,22 @@ impl StateProtocolHandler {
         Ok(())
     }
 
-    fn flush_commands(&mut self) -> bool {
+    fn flush_commands(&mut self, unix_now: u64) -> Result<bool, OutputError> {
         let mut transferred = false;
         for _ in 0..PREPARATION_BUDGET {
             let Some(command) = self.commands.pop_front() else {
                 break;
             };
+            if !self.model.command_current(&command, unix_now)? {
+                continue;
+            }
             if let Err(command) = self.handoff.command(command) {
                 self.commands.push_front(command);
                 break;
             }
             transferred = true;
         }
-        transferred
+        Ok(transferred)
     }
 
     pub(in crate::control) fn close(
@@ -172,7 +176,7 @@ impl StateProtocolHandler {
         if let Some(opened) = self.handoff.opened() {
             self.model.set_cid(opened.channel, opened.at);
         }
-        let mut wake = self.flush_commands();
+        let mut wake = self.flush_commands(unix_now)?;
         for _ in 0..FACT_BUDGET {
             let Some(fact) = self.handoff.fact() else {
                 break;
@@ -184,6 +188,14 @@ impl StateProtocolHandler {
                 }
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
+                    if let ResourceObservation::StorageReleased { binding, sequence } = &observation
+                    {
+                        // The local attempt already owns the current charge. A release
+                        // of its predecessor matters if this attempt is later discarded.
+                        for command in &mut self.commands {
+                            command.storage_released(*binding, *sequence);
+                        }
+                    }
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
@@ -243,7 +255,7 @@ impl StateProtocolHandler {
                 self.retain(command)?;
             }
         }
-        wake |= self.flush_commands();
+        wake |= self.flush_commands(unix_now)?;
         self.model.poll()?;
         if let Some(output) = self.model.take_output() {
             match self.handoff.output(output) {

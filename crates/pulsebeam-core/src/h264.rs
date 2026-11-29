@@ -780,23 +780,41 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_depacketizer_payloads_never_panic() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..4_000 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let len = usize::try_from(state % 32).expect("a value below 32 fits usize");
-            let payload: Vec<u8> = (0..len)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    u8::try_from(state & 0xff).expect("masked to a byte")
-                })
-                .collect();
-            let _ = Depacketizer::new().push(&payload, true, true);
-        }
+    fn generated_access_units_preserve_classification_and_frame_state() {
+        bolero::check!()
+            .with_iterations(512)
+            .with_type::<(bool, bool, bool, u8, Vec<u8>)>()
+            .for_each(|(sps, pps, idr, size, tail)| {
+                let mut access_unit = Vec::new();
+                if *sps {
+                    access_unit.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42]);
+                }
+                if *pps {
+                    access_unit.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xce]);
+                }
+                access_unit.extend_from_slice(&[0, 0, 0, 1, if *idr { 0x65 } else { 0x61 }, 0x80]);
+                // Payload values cannot introduce a second Annex B delimiter while shrinking.
+                access_unit.extend(tail.iter().map(|byte| byte | 0x80));
+                let mtu = usize::from((*size % 64).saturating_add(3));
+                let chunks = Packetizer::new(mtu).packetize(&access_unit);
+                assert!(!chunks.is_empty());
+                let mut depacketizer = Depacketizer::new();
+                let mut seen = [false; 3];
+                for chunk in chunks {
+                    let flags = classify(&chunk.payload);
+                    seen[0] |= flags.sps();
+                    seen[1] |= flags.pps();
+                    seen[2] |= flags.idr();
+                    let output = depacketizer
+                        .push(&chunk.payload, chunk.start_of_frame, chunk.end_of_frame)
+                        .expect("a complete valid packetization");
+                    assert_eq!(output.is_some(), chunk.end_of_frame);
+                    if let Some(output) = output {
+                        assert_eq!(output, access_unit);
+                    }
+                }
+                assert_eq!(seen, [*sps, *pps, *idr]);
+            });
     }
 
     #[test]
@@ -810,25 +828,14 @@ mod tests {
         );
     }
 
-    /// Arbitrary bytes: the classifier runs on whatever a peer sends, so it
-    /// must terminate and stay in bounds for all of it.
     #[test]
-    fn arbitrary_payloads_never_panic() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..4_000 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let len = usize::try_from(state % 24).expect("a value below 24 fits usize");
-            let buf: Vec<u8> = (0..len)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    u8::try_from((state >> 32) & 0xff).expect("masked to one byte")
-                })
-                .collect();
-            let _ = classify(&buf);
-        }
+    fn short_payloads_are_handled_by_both_h264_consumers() {
+        bolero::check!()
+            .with_iterations(4_000)
+            .with_max_len(32)
+            .for_each(|payload| {
+                let _ = classify(payload);
+                let _ = Depacketizer::new().push(payload, true, true);
+            });
     }
 }

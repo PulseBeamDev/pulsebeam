@@ -1,4 +1,5 @@
 use super::*;
+use crate::deadline::{Expiry, Timing, evaluate};
 
 const GLOBAL_ORIGIN: i64 = 100_000_000_000;
 const FRAME_NS: i64 = 100_000_000;
@@ -313,6 +314,47 @@ fn two_publishers_converge_through_loss_and_reference_step() {
             first.project_rtp(foreign, publishers[0].arrived(step, 42_000_000)),
             Err(Error::WrongBinding)
         );
+        if step == 25 {
+            // Same caller time and subscription target, but one publisher's
+            // capture arrived a frame later from its independent source clock.
+            let now = at(2_550_000_000);
+            let caller = Timing {
+                instant: receipt(now).latest_global.unwrap(),
+                absolute_uncertainty_ns: Some(3_000),
+                quality: Quality::Synchronized,
+            };
+            let target = GlobalDuration::from_nanos(FRAME_NS);
+            for (publisher, clock, frame, expected) in [
+                (publishers[0], first, step - 1, Expiry::Definite),
+                (publishers[1], second, step, Expiry::Inconclusive),
+            ] {
+                let capture = publisher.data(clock, frame, now);
+                assert_eq!(capture.quality, Quality::Synchronized);
+                let truth_age = caller
+                    .instant
+                    .duration_since(GlobalInstant::from_nanos(publisher.truth(frame)))
+                    .unwrap();
+                let result = evaluate(capture.into(), caller, target).unwrap();
+                let age = result.age.unwrap();
+                assert!(age.earliest <= truth_age && truth_age <= age.latest);
+                assert_eq!(result.expiry, expected, "publisher {}", publisher.id);
+                if expected == Expiry::Inconclusive {
+                    assert!(result.remaining.unwrap().earliest.as_nanos() > 0);
+                }
+            }
+            assert_eq!(
+                first.project_data(
+                    Some(DataCapture {
+                        binding: second.binding(),
+                        source: SourceTime::from_nanos(publishers[1].source(step)),
+                        uncertainty_ns: 0,
+                    }),
+                    receipt(now),
+                    now,
+                ),
+                Err(Error::WrongBinding)
+            );
+        }
     }
 
     for (clock, tracks, _, convergence) in &mut worlds {

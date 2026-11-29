@@ -160,9 +160,14 @@ fn aged_same_epoch_bound_survives_wide_refresh_and_rejection() {
         clock.observe_exchange(invalid, invalid.source, now),
         Err(Error::OutOfWindow)
     );
+    let after = checkpoints.map(|source| project(&clock, source, now).unwrap());
+    assert_eq!(after, before);
+    let evidence = before.map(|projection| zero_target(projection, now));
+    assert!(evidence.iter().all(|evidence| evidence.age.is_some()));
     assert_eq!(
-        checkpoints.map(|source| project(&clock, source, now).unwrap()),
-        before
+        after.map(|projection| zero_target(projection, now)),
+        evidence,
+        "a rejected exchange cannot narrow an already bounded deadline interval"
     );
 
     // The opposite edge is allowed: the physical rate can reverse from

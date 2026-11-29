@@ -7,11 +7,16 @@ use pulsebeam_runtime::{
 
 use super::{Error, MAX_RESULT_BYTES};
 
+pub(super) mod credit;
+
 pub(super) struct CachedResult {
     pub bytes: ResultBytes,
     pub deadline: Instant,
 }
 
+// Charge the immutable payload length once. The Arc, including any Bytes
+// owner, keeps the permit alive after cache eviction. This is not an allocator
+// footprint or an RSS bound.
 struct Allocation {
     bytes: Box<[u8]>,
     credit: OwnedSemaphorePermit,
@@ -93,7 +98,7 @@ impl ResultReservation {
     )]
     pub fn finish(mut self, bytes: Vec<u8>) -> ResultBytes {
         let bytes = bytes.into_boxed_slice();
-        let Some(unused) = self.0.num_permits().checked_sub(bytes.len()) else {
+        let Some(unused) = credit::split_credit(self.0.num_permits(), bytes.len()) else {
             pulsebeam_runtime::fatal!("HTTP result exceeds its reserved allocation credit");
         };
         let released = self.0.split(unused).unwrap_or_else(|| {

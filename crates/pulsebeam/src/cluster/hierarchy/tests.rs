@@ -90,6 +90,78 @@ fn sibling_routes_use_the_parent_and_only_pinned_gateway_pairs() {
 }
 
 #[test]
+fn next_region_strictly_reduces_distance_on_all_five_region_parent_assignments() {
+    let names = ["root", "one", "two", "three", "four"];
+    let size = names.len();
+    let gateways: [_; 5] = std::array::from_fn(|_| configured(Role::Gateway));
+    for second in 0..2 {
+        for third in 0..3 {
+            for fourth in 0..4 {
+                let edges = [(1, 0), (2, second), (3, third), (4, fourth)];
+                let regions = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| RegionConfig {
+                        name: (*name).into(),
+                        parent: edges.iter().find_map(|&(child, parent)| {
+                            (child == i).then(|| names[parent].into())
+                        }),
+                        members: vec![gateways[i]],
+                    })
+                    .collect();
+                let borders = edges
+                    .iter()
+                    .map(|&(child, parent)| Border {
+                        child: gateways[child].node,
+                        parent: gateways[parent].node,
+                    })
+                    .collect();
+                let tree = RegionTree::try_from(Manifest { regions, borders }).unwrap();
+                for target in 0..size {
+                    let mut distance = [usize::MAX; 5];
+                    distance[target] = 0;
+                    let mut pending = std::collections::VecDeque::from([target]);
+                    while let Some(node) = pending.pop_front() {
+                        for (a, b) in edges {
+                            let other = match node {
+                                n if n == a => b,
+                                n if n == b => a,
+                                _ => continue,
+                            };
+                            if distance[other] == usize::MAX {
+                                distance[other] = distance[node].checked_add(1).unwrap();
+                                pending.push_back(other);
+                            }
+                        }
+                    }
+                    for from in 0..size {
+                        let expected = (0..size).find(|&neighbor| {
+                            (edges.contains(&(from, neighbor)) || edges.contains(&(neighbor, from)))
+                                && distance[neighbor].checked_add(1) == Some(distance[from])
+                        });
+                        assert_eq!(
+                            tree.next_region(names[from], names[target]),
+                            expected.map(|next| names[next])
+                        );
+                        let pairs = tree
+                            .border_pairs(names[from], names[target])
+                            .collect::<Vec<_>>();
+                        if edges.contains(&(from, target)) || edges.contains(&(target, from)) {
+                            assert_eq!(
+                                pairs,
+                                [(gateways[from].identity(), gateways[target].identity())]
+                            );
+                        } else {
+                            assert!(pairs.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn malformed_hierarchies_are_rejected_before_opening_links() {
     let mut cyclic = fixture();
     cyclic.regions[1].parent = Some("east".into());

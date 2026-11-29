@@ -287,6 +287,8 @@ fn unknown_asymmetry_and_act_cannot_authorize_lock() {
 
 #[test]
 fn data_reuses_only_its_bound_source_and_otherwise_degrades() {
+    use crate::deadline::{DeadlineEvidence, Expiry, Timing, evaluate};
+
     let mut clock = domain(3);
     let now = at(1_000_000_000);
     let source = SourceTime::from_nanos(-8_000_000_000);
@@ -320,6 +322,22 @@ fn data_reuses_only_its_bound_source_and_otherwise_degrades() {
     assert_eq!(mapped.provenance, Provenance::DataCapture);
     assert_eq!(mapped.absolute_uncertainty_ns, None);
     assert_eq!(mapped.global.as_nanos(), 100_980_000_000);
+    assert_eq!(
+        evaluate(
+            mapped.into(),
+            Timing {
+                instant: receipt(now).latest_global.unwrap(),
+                absolute_uncertainty_ns: Some(0),
+                quality: Quality::Synchronized,
+            },
+            GlobalDuration::from_nanos(0),
+        ),
+        Ok(DeadlineEvidence {
+            age: None,
+            remaining: None,
+            expiry: Expiry::Inconclusive,
+        })
+    );
     let old = Binding {
         generation: Generation(6),
         ..clock.binding()

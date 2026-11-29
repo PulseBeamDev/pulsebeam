@@ -1,6 +1,6 @@
 #![allow(
     clippy::cast_possible_truncation,
-    reason = "RTP sequence cycles and RTCP wire counters deliberately retain their low bits"
+    reason = "RTP sequence cycles retain their low bits and signed RTCP loss is clamped before narrowing"
 )]
 
 use std::{
@@ -19,6 +19,47 @@ struct Missing {
     attempts: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReceptionCounts {
+    expected: u64,
+    received: u64,
+}
+
+impl ReceptionCounts {
+    fn since(self, prior: Self) -> Self {
+        Self {
+            expected: self.expected.saturating_sub(prior.expected),
+            received: self.received.saturating_sub(prior.received),
+        }
+    }
+
+    fn cumulative_lost(self) -> i32 {
+        i128::from(self.expected)
+            .saturating_sub(i128::from(self.received))
+            .clamp(-0x80_0000, 0x7f_ffff) as i32
+    }
+
+    fn fraction_lost(self) -> u8 {
+        let lost = self.expected.saturating_sub(self.received);
+        let scaled = u128::from(lost)
+            .saturating_mul(256)
+            .checked_div(u128::from(self.expected))
+            .unwrap_or(0);
+        u8::try_from(scaled).unwrap_or(u8::MAX)
+    }
+}
+
+/// Receiver report arithmetic, before RTCP encoding.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct ReceiverReport {
+    interval: ReceptionCounts,
+    cumulative_lost: i32,
+    highest_sequence: u32,
+    jitter: u32,
+    last_sender_report: u32,
+    delay_since_last_sender_report: u32,
+}
+
 /// Primary RTP receive state, shared by originals and normalized RTX.
 pub(crate) struct ReceiveStream {
     base: Option<u64>,
@@ -31,8 +72,7 @@ pub(crate) struct ReceiveStream {
     previous_arrival: Option<(Instant, u32)>,
     jitter_q4: u64,
     next_report: Option<Instant>,
-    expected_prior: u64,
-    received_prior: u64,
+    prior_report: ReceptionCounts,
     last_sr: Option<(u32, Instant)>,
 }
 
@@ -53,8 +93,7 @@ impl ReceiveStream {
             previous_arrival: None,
             jitter_q4: 0,
             next_report: None,
-            expected_prior: 0,
-            received_prior: 0,
+            prior_report: ReceptionCounts::default(),
             last_sr: None,
         }
     }
@@ -170,47 +209,53 @@ impl ReceiveStream {
             packet.extend_from_slice(&0_u16.to_be_bytes());
             return Some(packet);
         }
-        if self.next_report.is_none_or(|deadline| deadline > now) {
-            return None;
-        }
-        self.next_report = Some(now.checked_add(REPORT_INTERVAL).unwrap_or(now));
-        let expected = self.highest.saturating_sub(self.base?).saturating_add(1);
-        let lost = expected.saturating_sub(self.received).min(0x7f_ffff);
-        let interval_expected = expected.saturating_sub(self.expected_prior);
-        let interval_lost =
-            interval_expected.saturating_sub(self.received.saturating_sub(self.received_prior));
-        self.expected_prior = expected;
-        self.received_prior = self.received;
-        let fraction = interval_lost
-            .saturating_mul(256)
-            .checked_div(interval_expected)
-            .unwrap_or(0)
-            .min(255) as u8;
-        let (last_sr, delay) = self.last_sr.map_or((0, 0), |(stamp, arrival)| {
-            let ticks = now
-                .saturating_duration_since(arrival)
-                .as_micros()
-                .saturating_mul(65_536)
-                / 1_000_000;
-            (stamp, u32::try_from(ticks).unwrap_or(u32::MAX))
-        });
+        let report = self.take_report(now)?;
         let mut packet = vec![0x81, 201, 0, 7];
         packet.extend_from_slice(&receiver_ssrc.to_be_bytes());
         packet.extend_from_slice(&source_ssrc.to_be_bytes());
-        packet.push(fraction);
-        let [_, high, middle, low] = (lost as u32).to_be_bytes();
+        packet.push(report.interval.fraction_lost());
+        let [_, high, middle, low] = report.cumulative_lost.to_be_bytes();
         packet.extend_from_slice(&[high, middle, low]);
-        packet.extend_from_slice(&(self.highest as u32).to_be_bytes());
-        packet.extend_from_slice(
-            &u32::try_from(self.jitter_q4 / 16)
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-        packet.extend_from_slice(&last_sr.to_be_bytes());
-        packet.extend_from_slice(&delay.to_be_bytes());
+        packet.extend_from_slice(&report.highest_sequence.to_be_bytes());
+        packet.extend_from_slice(&report.jitter.to_be_bytes());
+        packet.extend_from_slice(&report.last_sender_report.to_be_bytes());
+        packet.extend_from_slice(&report.delay_since_last_sender_report.to_be_bytes());
         Some(packet)
     }
+
+    fn take_report(&mut self, now: Instant) -> Option<ReceiverReport> {
+        if self.next_report? > now {
+            return None;
+        }
+        let total = ReceptionCounts {
+            expected: self.highest.saturating_sub(self.base?).saturating_add(1),
+            received: self.received,
+        };
+        let interval = total.since(self.prior_report);
+        self.prior_report = total;
+        self.next_report = Some(now.checked_add(REPORT_INTERVAL).unwrap_or(now));
+        let (last_sender_report, delay_since_last_sender_report) =
+            self.last_sr.map_or((0, 0), |(stamp, arrival)| {
+                let ticks = now
+                    .saturating_duration_since(arrival)
+                    .as_nanos()
+                    .saturating_mul(65_536)
+                    / 1_000_000_000;
+                (stamp, u32::try_from(ticks).unwrap_or(u32::MAX))
+            });
+        Some(ReceiverReport {
+            interval,
+            cumulative_lost: total.cumulative_lost(),
+            highest_sequence: self.highest as u32,
+            jitter: u32::try_from(self.jitter_q4 / 16).unwrap_or(u32::MAX),
+            last_sender_report,
+            delay_since_last_sender_report,
+        })
+    }
 }
+
+#[cfg(test)]
+mod rr_math;
 
 #[cfg(test)]
 mod tests {

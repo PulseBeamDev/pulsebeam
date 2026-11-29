@@ -237,6 +237,62 @@ fn discovery_filters_do_not_expose_or_fund_hidden_sources_and_context_is_referen
 }
 
 #[test]
+fn renewal_reselects_retained_discovery_metadata_under_the_new_grants() {
+    let mut model = session();
+    let publisher = ParticipantId::new("publisher").unwrap();
+    let connection = ConnectionId::new();
+    let tracks = [
+        track(connection, publisher, "allowed"),
+        track(connection, publisher, "hidden"),
+    ];
+    settle(&mut model, &tracks, &publisher);
+    drain(&mut model);
+    for track in &tracks {
+        model
+            .observe_candidate(ResolvedSource {
+                track,
+                publisher: &publisher,
+            })
+            .unwrap();
+    }
+    assert!(output(&mut model).unwrap().records.iter().any(|record| {
+        matches!(record.confirmed.as_ref().and_then(|state| state.value.as_ref()),
+            Some(wire::confirmed_state::Value::Track(track)) if track.track_id == "hidden")
+    }));
+    let old_sequence = model.pending.as_ref().unwrap().sequence;
+
+    model
+        .authorization(
+            10_000,
+            2,
+            scope(
+                vec![Action::Discover],
+                Some(GrantKind::Data),
+                Some("allowed"),
+            ),
+        )
+        .unwrap();
+    assert!(model.pending.is_none());
+    settle(&mut model, &tracks, &publisher);
+    let first = output(&mut model).unwrap();
+    assert!(model.pending.as_ref().unwrap().sequence > old_sequence);
+    let mut visible = Vec::new();
+    for batch in std::iter::once(first).chain({
+        commit_sent(&mut model);
+        drain(&mut model)
+    }) {
+        for record in batch.records {
+            if let Some(wire::confirmed_state::Value::Track(track)) =
+                record.confirmed.and_then(|state| state.value)
+            {
+                visible.push(track.track_id);
+            }
+        }
+    }
+    assert_eq!(visible, ["allowed"]);
+}
+
+#[test]
 fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_receivers() {
     let mut model = session();
     let publisher = ParticipantId::new("publisher").unwrap();

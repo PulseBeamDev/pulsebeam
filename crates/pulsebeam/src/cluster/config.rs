@@ -499,10 +499,10 @@ impl Options {
         let mut control_listeners = BTreeSet::new();
         let mut control_endpoints = BTreeSet::new();
         if regional {
-            RegionalControlConfig::ipv6(self.listen, true)?;
-            RegionalControlConfig::ipv6(self.advertise, false)?;
+            RegionalControlConfig::ipv6(self.listen, true).context("cluster.gossip.listen")?;
+            RegionalControlConfig::ipv6(self.advertise, false).context("cluster.advertise_host")?;
             for &seed in &self.seeds {
-                RegionalControlConfig::ipv6(seed, false)?;
+                RegionalControlConfig::ipv6(seed, false).context("cluster.seeds")?;
             }
         }
         for peer in peers {
@@ -538,10 +538,14 @@ impl Options {
                     local_region.get_or_insert(scope) == &scope,
                     "all regional adjacencies must share a local region and role"
                 );
-                RegionalControlConfig::ipv6(peer.listen, false)?;
-                RegionalControlConfig::ipv6(peer_endpoint, false)?;
-                RegionalControlConfig::ipv6(control.listen, true)?;
-                RegionalControlConfig::ipv6(control.endpoint, false)?;
+                RegionalControlConfig::ipv6(peer.listen, false)
+                    .context("cluster.adjacency.listen")?;
+                RegionalControlConfig::ipv6(peer_endpoint, false)
+                    .context("cluster.adjacency.peer_endpoint")?;
+                RegionalControlConfig::ipv6(control.listen, true)
+                    .context("cluster.adjacency.regional_control.listen")?;
+                RegionalControlConfig::ipv6(control.endpoint, false)
+                    .context("cluster.adjacency.regional_control.endpoint")?;
                 ensure!(
                     control_listeners.insert(control.listen)
                         && control_endpoints.insert(control.endpoint),
@@ -755,6 +759,114 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
+    async fn regional_inter_node_addresses_reject_non_native_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.der");
+        let key_path = dir.path().join("key.der");
+        let receipt_path = dir.path().join("receipt.key");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(&cert_path, cert.der().as_ref()).unwrap();
+        std::fs::write(&key_path, key.serialize_der()).unwrap();
+        std::fs::write(
+            &receipt_path,
+            ApiSigningKey::from_seed([1; 32]).to_secret_string(),
+        )
+        .unwrap();
+        let local = NodeId::new();
+        let peer = NodeId::new();
+        let peer_key = ApiSigningKey::from_seed([2; 32]).public_key();
+        let pin = "ab".repeat(32);
+        let valid = format!(
+            "[cluster]\nid='regional'\nadvertise_host='fd00::1'\nseeds=['[fd00::2]:7946']\n\
+             [cluster.gossip]\nlisten='[::]:7946'\n\
+             [[cluster.adjacency]]\nlisten='[::1]:9000'\n\
+             local_node='{local}'\nlocal_generation=1\npeer_node='{peer}'\npeer_generation=1\n\
+             peer_endpoint='[::1]:9001'\npeer_sha256='{pin}'\n\
+             certificate_der={cert_path:?}\nkey_pkcs8_der={key_path:?}\n\
+             authority_epoch='0123456789abcdef0123456789abcdef'\n\
+             receipt_key_file={receipt_path:?}\npeer_receipt_key='{peer_key}'\n\
+             [cluster.adjacency.regional_control]\nregion='test'\nrole='edge'\npeer_role='router'\n\
+             listen='[::]:9002'\nendpoint='[::1]:9003'\npeer_name='neighbor.test'\n\
+             certificate_pem='unused'\nprivate_key_pem='unused'\npeer_ca_pem='unused'\npeer_certificate_der='unused'\n"
+        );
+        async fn resolve(text: &str) -> Result<Options> {
+            Ok(toml::from_str::<ServerConfig>(text)
+                .unwrap()
+                .resolve(Some("state".into()))
+                .await?
+                .unwrap())
+        }
+        let options = resolve(&valid).await.unwrap();
+        assert_eq!(options.advertise, "[fd00::1]:7946".parse().unwrap());
+        assert_eq!(options.seeds, ["[fd00::2]:7946".parse().unwrap()]);
+        assert_eq!(options.ownership_peers.len(), 1);
+
+        // V4-mapped addresses are SocketAddr::V6, so the family checks alone
+        // cannot reject them. Each configured role must enforce the policy.
+        for (field, good, mapped) in [
+            (
+                "cluster.gossip.listen",
+                "[::]:7946",
+                "[::ffff:127.0.0.1]:7946",
+            ),
+            ("cluster.advertise_host", "fd00::1", "::ffff:127.0.0.1"),
+            ("cluster.seeds", "[fd00::2]:7946", "[::ffff:127.0.0.2]:7946"),
+            (
+                "cluster.adjacency.listen",
+                "[::1]:9000",
+                "[::ffff:127.0.0.1]:9000",
+            ),
+            (
+                "cluster.adjacency.peer_endpoint",
+                "[::1]:9001",
+                "[::ffff:127.0.0.1]:9001",
+            ),
+            (
+                "cluster.adjacency.regional_control.listen",
+                "[::]:9002",
+                "[::ffff:127.0.0.1]:9002",
+            ),
+            (
+                "cluster.adjacency.regional_control.endpoint",
+                "[::1]:9003",
+                "[::ffff:127.0.0.1]:9003",
+            ),
+        ] {
+            let error = resolve(&valid.replace(good, mapped)).await.unwrap_err();
+            assert_eq!(error.to_string(), field);
+            assert!(format!("{error:#}").contains("IPv6"));
+        }
+        let ipv4_gossip = valid
+            .replace("[::]:7946", "0.0.0.0:7946")
+            .replace("fd00::1", "127.0.0.1")
+            .replace("[fd00::2]:7946", "127.0.0.2:7946");
+        assert_eq!(
+            resolve(&ipv4_gossip).await.unwrap_err().to_string(),
+            "cluster.gossip.listen"
+        );
+        for (concrete, rejected) in [
+            ("[::1]:9000", "[::]:9000"),
+            ("[::1]:9001", "127.0.0.1:9001"),
+            ("[::]:9002", "[fe80::1%1]:9002"),
+            ("[::1]:9003", "[::]:9003"),
+            ("[::1]:9003", "[ff02::1]:9003"),
+            ("[::1]:9003", "[fe80::1]:9003"),
+            ("[::1]:9003", "[::1]:0"),
+        ] {
+            let error = resolve(&valid.replace(concrete, rejected))
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("IPv6"),
+                "{rejected}: {error:#}"
+            );
+        }
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]

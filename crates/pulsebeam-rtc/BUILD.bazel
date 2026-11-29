@@ -53,6 +53,9 @@ rust_test(
     
 )
 
+# The receiver report gate reuses the production crate's owner tests.
+test_suite(name = "receiver_report_proof", tests = [":unit_tests"])
+
 test_suite(
     name = "negotiation_proofs",
     tests = [":unit_tests", ":negotiation_offer_boundary"],

@@ -220,18 +220,33 @@ pub(crate) async fn live_send_fixture(
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
-    let (mut host, _remote, mut control) = ready_pair_with_windows(8).await.unwrap();
+    let (mut host, _remote, mut control) = ready_pair_with_windows(4).await.unwrap();
     let (commands, inbox, media) = command_channel(host.id);
     host.commands = Some(inbox);
     host.egress.inbox = Some(media);
     let now = Instant::now();
     let expires = now + Duration::from_millis(500);
     let extension = expires + Duration::from_millis(500);
-    let mut install = |host: &mut WanHost, label: u32, rate, at: Instant, deadline: Instant| {
-        let ssrc = NonZeroU32::new(label).unwrap();
-        let start = (1 << 32) | 0x18000;
-        let window = Window::new(Profile::H264, start, 0, ssrc, 0).unwrap();
-        let cutoff = control.reserve_wan_send(host.id).unwrap();
+    let window = |label| {
+        Window::new(
+            Profile::H264,
+            (1 << 32) | 0x18000,
+            0,
+            NonZeroU32::new(label).unwrap(),
+            0,
+        )
+        .unwrap()
+    };
+    let mut install = |host: &mut WanHost,
+                       label,
+                       rate,
+                       at: Instant,
+                       deadline: Instant,
+                       repeat: Option<&WanTx>| {
+        let window = window(label);
+        let cutoff =
+            repeat.map_or_else(|| control.reserve_wan_send(host.id).unwrap(), WanTx::cutoff);
+        let live = cutoff.is_live();
         let mut pending = commands
             .install_send(
                 cutoff.clone(),
@@ -240,8 +255,8 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
                 WindowSpec {
                     authority: NonZeroU64::MIN,
                     direction: Direction::Send,
-                    start,
-                    ssrc,
+                    start: window.start(),
+                    ssrc: window.ssrc(),
                     purpose: Purpose::Live,
                     expires: deadline.into_std(),
                 },
@@ -255,31 +270,131 @@ async fn protected_send_receipts_charge_only_live_windows_on_the_hop() {
         let std::task::Poll::Ready(result) = pending.poll() else {
             panic!("host must resolve the install receipt");
         };
-        assert_eq!(cutoff.is_live(), result.is_some());
+        assert_eq!(
+            cutoff.is_live(),
+            if repeat.is_some() {
+                live
+            } else {
+                result.is_some()
+            }
+        );
         result
     };
-    assert!(install(&mut host, 100, 1, now, expires).is_none());
+    let first_rate = 550_000;
+    assert!(install(&mut host, 100, 1, now, expires, None).is_none());
     host.egress.protected_egress_bps = NonZeroU64::new(1_000_000);
-    let first = install(&mut host, 101, 550_000, now, expires).unwrap();
-    let second = install(&mut host, 102, 450_000, now, expires).unwrap();
-    assert!(install(&mut host, 103, 1, now, expires).is_none());
+    let first = install(&mut host, 101, first_rate, now, expires, None).unwrap();
+    let second = install(&mut host, 102, 450_000, now, expires, None).unwrap();
+    assert!(install(&mut host, 103, 1, now, expires, None).is_none());
+
+    // Debit at the funding boundary: socket pacing is independent of this
+    // bucket. The wire-size witness checks that the exact-fit protected UDP
+    // payload is 1232 bytes before the additional 48 on the IPv6 path.
+    let udp = wan::MAX_DATAGRAM_BYTES;
+    let first_id = first.cutoff().id();
+    let second_id = second.cutoff().id();
+    let quote = |host: &WanHost, at, bytes| {
+        host.protection_funding(at, first_id, window(101), extension, bytes)
+    };
+    assert!(
+        host.protection_funding(now, second_id, window(101), expires, udp)
+            .is_none()
+    );
+    assert!(
+        host.protection_funding(now, first_id, window(101), now, udp)
+            .is_none()
+    );
+    assert!(
+        host.protection_funding(now, first_id, window(101), expires, udp + 1)
+            .is_none()
+    );
+    for _ in 0..egress::PACKETS_PER_FLOW {
+        assert!(
+            quote(&host, now, udp).is_some(),
+            "checking funding does not spend it"
+        );
+        host.egress.commit_funding(quote(&host, now, udp).unwrap());
+    }
+    assert!(
+        quote(&host, now, udp).is_none(),
+        "first refusal at exact exhaustion"
+    );
+    assert!(quote(&host, now, 1).is_none());
+    let sibling = host
+        .protection_funding(now, second_id, window(102), expires, udp)
+        .unwrap();
+    host.egress.commit_funding(sibling);
+    assert!(quote(&host, now, udp).is_none());
+
+    assert!(install(&mut host, 101, first_rate, now, expires, Some(&first)).is_none());
+    assert!(install(&mut host, 101, first_rate, now, expires, None).is_none());
+    assert!(install(&mut host, 103, 1, now, expires, None).is_none());
     assert!(first.renew(now, extension));
+    assert!(first.renew(now, extension));
+    assert!(
+        quote(&host, now, 1).is_none(),
+        "control must not mint or refund credit"
+    );
+
+    let refill_ns = 1280_u64 * 8_000_000_000;
+    let first_ns = refill_ns.div_ceil(first_rate);
+    assert!(quote(&host, now + Duration::from_nanos(first_ns - 1), udp).is_none());
+    assert!(quote(&host, now + Duration::from_nanos(first_ns), udp).is_some());
+
     second.cutoff().fence();
-    assert!(install(&mut host, 104, 450_001, now, expires).is_none());
-    assert!(install(&mut host, 105, 450_001, expires, extension).is_none());
-    assert!(install(&mut host, 106, 450_000, expires, extension).is_some());
+    assert!(
+        host.protection_funding(now, second_id, window(102), expires, udp)
+            .is_none()
+    );
+    assert!(install(&mut host, 104, 450_001, now, expires, None).is_none());
+    assert!(install(&mut host, 105, 450_001, expires, extension, None).is_none());
+    assert!(install(&mut host, 106, 450_000, expires, extension, None).is_some());
+    assert!(
+        host.protection_funding(
+            extension,
+            first_id,
+            window(101),
+            extension + Duration::from_secs(1),
+            udp
+        )
+        .is_none()
+    );
+    assert!(
+        install(
+            &mut host,
+            101,
+            first_rate,
+            extension,
+            extension + Duration::from_millis(500),
+            None,
+        )
+        .is_none(),
+        "an expired window label cannot be used to issue another burst"
+    );
     assert!(
         install(
             &mut host,
             107,
             1_000_000,
             extension,
-            extension + Duration::from_millis(500)
+            extension + Duration::from_millis(500),
+            None,
         )
         .is_some()
     );
     assert!(!first.is_live());
     assert!(!first.renew(extension, extension + Duration::from_millis(500)));
+    assert!(
+        install(
+            &mut host,
+            101,
+            first_rate,
+            extension,
+            extension + Duration::from_millis(500),
+            Some(&first)
+        )
+        .is_none()
+    );
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
@@ -301,7 +416,7 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
     let ssrc = NonZeroU32::new(0x0506_0708).unwrap();
     let start = (1 << 32) | 0x18000;
     let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::H264, start, 0, ssrc, dd.bit()).unwrap();
+    let window = Window::new(Profile::H264, start, 1, ssrc, dd.bit()).unwrap();
     let authority = NonZeroU64::MIN;
     let warm = commands
         .stage_warm_receive(window, authority, expires)
@@ -328,7 +443,14 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         expires: expires.into_std(),
     };
     let downstream_label = ssrc.saturating_add(1);
-    let downstream = Window::new(Profile::H264, start, 0, downstream_label, dd.bit()).unwrap();
+    let downstream = Window::new(
+        Profile::H264,
+        start,
+        window.forms(),
+        downstream_label,
+        dd.bit(),
+    )
+    .unwrap();
     let downstream_receive = terminal_commands
         .stage_warm_receive(downstream, authority, expires)
         .unwrap();
@@ -375,8 +497,22 @@ async fn warm_receive_relays_authenticated_media_without_installing_a_shard_rout
         Box::<[u8]>::from([0x65, 1, 2, 3]),
     )
     .unwrap();
+    let omitted = OmissionRun::new(2);
+    let protected_len = Window::protected_len(&packet, omitted).unwrap();
+    assert!(
+        onward
+            .protection_funding(
+                now,
+                output.cutoff().id(),
+                downstream,
+                expires,
+                protected_len
+            )
+            .is_some()
+    );
+    assert_eq!(downstream_receive.last_media_at(now), None);
     let prepared = left
-        .prepare_projected(now, sender, position, &packet, OmissionRun::new(2))
+        .prepare_projected(now, sender, position, &packet, omitted)
         .unwrap();
     assert!(matches!(
         submit_paced(&mut left, &mut now, prepared).await,
@@ -547,6 +683,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         assert_eq!(Window::protected_len(&original, None), Ok(sealed_len));
         assert!(sealed_len + 40 + 8 <= 1280);
         let prepared = left.prepare(now, sender, position, &original).unwrap();
+        assert_eq!(prepared.wire_len(), sealed_len);
         assert!(
             matches!(submit_paced(&mut left, &mut now, prepared).await, Submission::Accepted { bytes } if bytes == sealed_len)
         );

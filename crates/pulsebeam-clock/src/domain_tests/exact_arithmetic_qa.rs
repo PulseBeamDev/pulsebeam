@@ -237,7 +237,13 @@ fn data_receipt_and_deadline_include_their_exact_uncertainty_edges() {
             GlobalDuration::from_nanos(target),
         )
         .unwrap();
-        assert_eq!(evidence.remaining.unwrap().latest.as_nanos(), -extra);
+        let total_radius = radius + i64::try_from(now_radius).unwrap();
+        let age = evidence.age.unwrap();
+        assert_eq!(age.earliest.as_nanos(), target + extra);
+        assert_eq!(age.latest.as_nanos(), target + extra + 2 * total_radius);
+        let remaining = evidence.remaining.unwrap();
+        assert_eq!(remaining.earliest.as_nanos(), -extra - 2 * total_radius);
+        assert_eq!(remaining.latest.as_nanos(), -extra);
         assert_eq!(evidence.expiry, expiry);
     }
 }

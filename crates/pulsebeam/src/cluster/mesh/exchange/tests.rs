@@ -14,7 +14,11 @@ async fn send(exchange: &Exchange, peer: &mut Outbound, now: Instant) -> Box<[u8
     let (lane, mut stream) =
         StreamControl::new_authenticated(NonZeroUsize::new(MAX_FRAME).unwrap());
     exchange.flush(peer, &lane, LinkTime::from_nanos(u64::MAX), now);
-    stream.directions().0.recv().await.unwrap().0
+    pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
+        .await
+        .expect("expected a queued mesh report")
+        .unwrap()
+        .0
 }
 
 #[test]
@@ -116,4 +120,33 @@ async fn router_relays_fresh_bilateral_links_but_a_replay_cannot_extend_them() {
         router.path(p).is_none(),
         "an edge cannot attest another origin"
     );
+
+    let recovered_at = now + FRESH + RECHECK;
+    edge.reconcile(BTreeMap::from([(r, cost)]), recovered_at);
+    assert!(router.receive(
+        &router_from_edge,
+        &send(&edge, &mut edge_to_router, recovered_at).await,
+        recovered_at,
+    ));
+    router.reconcile(BTreeMap::from([(p, cost), (a, cost)]), recovered_at);
+    // The previous lane accepted the fresh report but ended before delivery.
+    drop(send(&router, &mut router_to_publisher, recovered_at).await);
+    let (lane, mut stream) =
+        StreamControl::new_authenticated(NonZeroUsize::new(MAX_FRAME).unwrap());
+    let live = LinkTime::from_nanos(u64::MAX);
+    router.flush(&mut router_to_publisher, &lane, live, recovered_at);
+    assert!(
+        pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
+            .await
+            .is_err()
+    );
+    let mut replacement = Outbound::new(p, Role::Router);
+    router.flush(&mut replacement, &lane, live, recovered_at);
+    let (fresh, _) = pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
+        .await
+        .expect("fresh stream must re-advertise even a previously enqueued revision")
+        .unwrap();
+    assert!(publisher.receive(&publisher_from_router, &fresh, recovered_at));
+    publisher.reconcile(BTreeMap::from([(r, cost)]), recovered_at);
+    assert_eq!(publisher.path(a), Some([r, a].as_slice()));
 }

@@ -8,6 +8,10 @@ use std::sync::OnceLock;
 
 const INPUT: &str = include_str!("locked-corpus.json");
 const SIM_SEED: u64 = 0xdead_beef;
+const RETAINED_COUNT: usize = 8;
+const FORCED_COUNT: usize = 4;
+// SHA-256 of the retained origin IDs in history order, one newline-terminated ID per row.
+const RETAINED_ORIGINS: &str = "a41b4d867744cc308baa7740f6fb8eed0a088e33ba467c0ae44acf0fb2be87d9";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,12 +60,19 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
     if corpus.version != 1 || corpus.sim_seed != SIM_SEED || corpus.legacy_proptest != "1.11.0" {
         return Err("unsupported locked input envelope".into());
     }
-    let states: Vec<_> = include_str!("properties.regressions")
-        .lines()
-        .filter_map(|line| line.strip_prefix("cc ")?.split_whitespace().next())
+    let programs = &corpus.required_histories;
+    if programs.len() != FORCED_COUNT.saturating_add(RETAINED_COUNT) {
+        return Err("missing forced or retained history association".into());
+    }
+    let states: Vec<_> = programs
+        .iter()
+        .skip(FORCED_COUNT)
+        .filter_map(|program| program.cc.as_deref())
         .collect();
-    if states.len() != 8 || states.iter().collect::<BTreeSet<_>>().len() != states.len() {
-        return Err("expected eight distinct legacy CC states".into());
+    let mut origins = states.join("\n");
+    origins.push('\n');
+    if states.len() != RETAINED_COUNT || sha256(origins) != RETAINED_ORIGINS {
+        return Err("missing or reordered retained origin IDs".into());
     }
     if corpus.property_families.len() != 6 {
         return Err("expected six property strategy families".into());
@@ -87,15 +98,14 @@ fn validate(corpus: &Corpus) -> Result<(), String> {
             }
         }
     }
-    let programs = &corpus.required_histories;
-    if programs.len() != 4 + states.len() {
-        return Err("missing forced or retained history association".into());
-    }
     for (index, row) in programs.iter().enumerate() {
-        let (lane, state) = if index < 4 {
-            (format!("forced-{index}"), None)
+        let (lane, state) = if let Some(retained_index) = index.checked_sub(FORCED_COUNT) {
+            (
+                format!("retained-{retained_index}"),
+                Some(states[retained_index]),
+            )
         } else {
-            (format!("retained-{}", index - 4), Some(states[index - 4]))
+            (format!("forced-{index}"), None)
         };
         let (seed, _) = History::decode(&row.history)?;
         if row.lane != lane

@@ -8,6 +8,7 @@ use super::*;
 mod protection;
 mod schedule;
 use protection::Envelope;
+pub(super) use schedule::PACKETS_PER_FLOW;
 use schedule::{Class, Lanes, Schedule};
 
 const BUDGET: usize = 32;
@@ -150,6 +151,11 @@ struct Scope {
     binding: BindingId,
     window: Window,
     deadline: Instant,
+}
+
+pub(crate) struct Funding {
+    scope: Scope,
+    next: Envelope,
 }
 
 pub(super) struct Media {
@@ -440,8 +446,14 @@ impl PendingTx {
                 }
                 live
             })),
+            Ok(Err(_)) => {
+                // The owner fences rejected new bindings. A duplicate receipt
+                // can name an incumbent that must keep its original funding.
+                self.tx = None;
+                Poll::Ready(None)
+            }
             Err(oneshot::error::TryRecvError::Empty) => Poll::Pending,
-            _ => {
+            Err(oneshot::error::TryRecvError::Closed) => {
                 if let Some(tx) = self.tx.take() {
                     tx.cutoff.fence();
                 }
@@ -648,22 +660,28 @@ impl Egress {
             .min()
     }
 
-    fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
+    fn scoped_route(&self, scope: Scope) -> Option<&Active> {
         let active = self.routes.get(&scope.window.ssrc())?;
-        (now < scope.deadline
-            && active.is_live()
-            && now.into_std() < active.expires()
-            && active.cutoff.id() == scope.binding
-            && active.route.descriptor() == scope.window)
-            .then_some(active)
+        (active.cutoff.id() == scope.binding
+            && active.route.descriptor() == scope.window
+            && active.is_live())
+        .then_some(active)
     }
 
-    // Only used after the exact route and scope have been checked by drain_media.
-    fn protection(&mut self, scope: Scope) -> Option<&mut Envelope> {
-        self.routes
-            .get_mut(&scope.window.ssrc())?
-            .protection
-            .as_mut()
+    fn route(&self, now: Instant, scope: Scope) -> Option<&Active> {
+        let active = self.scoped_route(scope)?;
+        (now < scope.deadline && now.into_std() < active.expires()).then_some(active)
+    }
+
+    pub(super) fn commit_funding(&mut self, funding: Funding) {
+        let Funding { scope, next } = funding;
+        // The submit can retire a route but cannot install or refill one.
+        if let Some(active) = self.routes.get_mut(&scope.window.ssrc())
+            && active.cutoff.id() == scope.binding
+            && active.route.descriptor() == scope.window
+        {
+            active.protection = Some(next);
+        }
     }
 
     pub(super) fn fence_stale(
@@ -782,7 +800,7 @@ impl WanHost {
             let _ = report.send(Err(Error::Binding));
             return;
         }
-        if let Some(wire_bps) = protected_wire_bps {
+        let protection = if let Some(wire_bps) = protected_wire_bps {
             if spec.purpose != Purpose::Live || !window.profile().is_video() {
                 cutoff.fence();
                 let _ = report.send(Err(Error::Binding));
@@ -793,7 +811,23 @@ impl WanHost {
                 let _ = report.send(Err(Error::Capacity));
                 return;
             }
-        }
+            let (Ok(max_datagram), Ok(packets)) = (
+                u32::try_from(wan::MAX_DATAGRAM_BYTES),
+                u32::try_from(PACKETS_PER_FLOW),
+            ) else {
+                cutoff.fence();
+                let _ = report.send(Err(Error::Capacity));
+                return;
+            };
+            Some(Envelope::new(
+                wire_bps.get(),
+                now.saturating_duration_since(self.origin).as_nanos(),
+                max_datagram,
+                packets,
+            ))
+        } else {
+            None
+        };
         let route = match self.stage_send_with_deadline(now, window, spec, deadline.clone()) {
             Ok(route) => route,
             Err(error) => {
@@ -809,7 +843,7 @@ impl WanHost {
                 window.ssrc(),
                 Active {
                     route,
-                    protection: protected_wire_bps.map(|rate| Envelope::new(rate, now)),
+                    protection,
                     deadline,
                     cutoff,
                     parent: parent.as_ref().map(SendParent::gate),
@@ -819,6 +853,32 @@ impl WanHost {
             cutoff.fence();
             self.driver.retire(route);
         }
+    }
+
+    /// Owner-local status check for one exact directed send window and a
+    /// complete protected UDP payload length. Funding is not path or media
+    /// activity, nor a reservation against later sends.
+    pub(crate) fn protection_funding(
+        &self,
+        now: Instant,
+        binding: BindingId,
+        window: Window,
+        deadline: Instant,
+        protected_udp_bytes: usize,
+    ) -> Option<Funding> {
+        let scope = Scope {
+            binding,
+            window,
+            deadline,
+        };
+        let active = self.egress.scoped_route(scope)?;
+        let deadline = deadline.min(Instant::from_std(active.expires()));
+        let next = active.protection.as_ref()?.funding(
+            now.checked_duration_since(self.origin)?.as_nanos(),
+            deadline.checked_duration_since(self.origin)?.as_nanos(),
+            u32::try_from(protected_udp_bytes).ok()?,
+        )?;
+        Some(Funding { scope, next })
     }
 
     pub(super) fn drain_media(&mut self, now: Instant) {
@@ -883,19 +943,26 @@ impl WanHost {
                     wait: Wait::Writable,
                 }
             };
-            if self.egress.route(now, scope).is_none() {
-                continue;
-            }
-            let wire_len = prepared.wire_len();
-            if class == Class::Protected
-                && !self
-                    .egress
-                    .protection(scope)
-                    .is_some_and(|rate| rate.allows(now, wire_len))
-            {
-                metrics::counter!("fabric_wan_protected_envelope_dropped").increment(1);
-                continue;
-            }
+            let funding = if class == Class::Protected {
+                let Some(funding) = self.protection_funding(
+                    now,
+                    scope.binding,
+                    scope.window,
+                    scope.deadline,
+                    prepared.wire_len(),
+                ) else {
+                    if self.egress.route(now, scope).is_some() {
+                        metrics::counter!("fabric_wan_protected_envelope_dropped").increment(1);
+                    }
+                    continue;
+                };
+                Some(funding)
+            } else {
+                if self.egress.route(now, scope).is_none() {
+                    continue;
+                }
+                None
+            };
             let reserve = if Class::PRIORITY
                 .into_iter()
                 .any(|priority| priority_live[priority] && priority.precedes(class))
@@ -917,10 +984,8 @@ impl WanHost {
                     if class == Class::Protected {
                         crate::sim_metrics::record_routing_counter("fabric_wan_protected_sent");
                     }
-                    if class == Class::Protected
-                        && let Some(rate) = self.egress.protection(scope)
-                    {
-                        rate.sent(bytes);
+                    if let Some(funding) = funding {
+                        self.egress.commit_funding(funding);
                     }
                     if class == Class::Audio {
                         opus_egress_event("fabric_wan_opus_sent");
@@ -929,11 +994,10 @@ impl WanHost {
                     continue;
                 }
                 Submission::Dropped(outcome) => {
-                    if class == Class::Protected
-                        && outcome == wan::Dropped::Uncertain
-                        && let Some(rate) = self.egress.protection(scope)
+                    if outcome == wan::Dropped::Uncertain
+                        && let Some(funding) = funding
                     {
-                        rate.sent(wire_len);
+                        self.egress.commit_funding(funding);
                     }
                     if class == Class::Audio {
                         opus_egress_event("fabric_wan_opus_transport_dropped");

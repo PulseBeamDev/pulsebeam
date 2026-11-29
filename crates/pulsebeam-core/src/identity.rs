@@ -1,8 +1,8 @@
 //! Canonical PulseBeam entity identities.
 
-pub use pulsebeam_auth::identity::{IdValidationError, MAX_APPLICATION_NAME_BYTES};
 #[cfg(test)]
-use pulsebeam_auth::identity::{UUID_TEXT_LEN, decode_uuid, encode_uuid};
+use pulsebeam_auth::identity::UUID_TEXT_LEN;
+pub use pulsebeam_auth::identity::{IdValidationError, MAX_APPLICATION_NAME_BYTES};
 use pulsebeam_auth::identity::{format_id, parse_id, validate_application_name};
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-utils"))]
@@ -327,7 +327,6 @@ mod tests {
     )]
 
     use super::*;
-    use proptest::prelude::*;
 
     fn project(mut bytes: [u8; 16]) -> ProjectId {
         bytes[6] = (bytes[6] & 0x0f) | 0x70;
@@ -564,13 +563,5 @@ mod tests {
             serde_json::from_str::<ProjectId>(&encoded).unwrap(),
             project
         );
-    }
-
-    proptest! {
-        #[test]
-        fn codec_round_trips_all_uuid_payloads(value in any::<u128>()) {
-            let encoded = encode_uuid(Uuid::from_u128(value));
-            prop_assert_eq!(decode_uuid(&encoded).unwrap().as_u128(), value);
-        }
     }
 }

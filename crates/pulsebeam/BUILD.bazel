@@ -131,6 +131,25 @@ verus_proof_test(
     source = "qa/admission/replacement_relation.rs",
 )
 
+rust_binary(
+    name = "replacement_edge_export",
+    testonly = True,
+    srcs = [
+        "qa/admission/replacement_edge_export.rs",
+        "qa/admission/replacement_relation.rs",
+    ],
+    crate_root = "qa/admission/replacement_edge_export.rs",
+    edition = crate_edition(),
+    deps = ["@crates//:vstd"],
+)
+
+verus_proof_test(
+    name = "replacement_edge_view",
+    main = "qa/admission/replacement_invariant_contract.py",
+    source = "qa/admission/replacement_relation.rs",
+    stable_erasure = ":replacement_edge_export",
+)
+
 verus_proof_test(
     name = "admission_credit_proof",
     main = "qa/admission/admission_credit_contract.py",
@@ -141,6 +160,19 @@ verus_proof_test(
     name = "ticket_ledger_proof",
     main = "qa/admission/ticket_ledger_contract.py",
     source = "src/control/controller/ownership/ticket_ledger.rs",
+)
+
+verus_proof_test(
+    name = "result_credit_numeric_proof",
+    main = "qa/admission/result_credit_contract.py",
+    source = "src/control/controller/ownership/result/credit.rs",
+)
+
+test_suite(
+    name = "result_credit_proof",
+    # The arithmetic proof composes with the real reservation and held-frame
+    # tests in the existing unit owner.
+    tests = [":result_credit_numeric_proof", ":unit_tests"],
 )
 
 verus_proof_test(
@@ -176,6 +208,31 @@ test_suite(
     name = "reference_snapshot_proof",
     # Reuse the unit binary that exercises the shipped Instant/Duration adapter.
     tests = [":reference_snapshot_numeric_proof", ":unit_tests"],
+)
+
+test_suite(
+    name = "scope_at_use_proof",
+    tests = [":unit_tests"],
+)
+
+verus_proof_test(
+    name = "protection_envelope_numeric_proof",
+    main = "qa/protection_envelope_contract.py",
+    source = "src/link/wan_host/egress/protection.rs",
+)
+
+py_test(
+    name = "protection_envelope_owner",
+    srcs = ["qa/protection_envelope_owner.py"],
+    size = "small",
+    args = ["$(rootpath :transport_conformance)"],
+    data = [":transport_conformance"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+test_suite(
+    name = "protection_envelope_proof",
+    tests = [":protection_envelope_numeric_proof", ":protection_envelope_owner"],
 )
 
 filegroup(
@@ -248,6 +305,8 @@ rust_test(
     args = [
         "node::transport_conformance::",
         "protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_windows",
+        "protected_send_receipts_charge_only_live_windows_on_the_hop",
+        "warm_receive_relays_authenticated_media_without_installing_a_shard_route",
         "omission_metadata_requires_explicit_selection_on_the_live_window",
         "sparse_repair_requires_exact_receipt_and_live_parent",
         "provisioned_reverse_and_wan_sockets_cannot_activate_either_carrier",
@@ -300,6 +359,19 @@ rust_test(
         "//crates/pulsebeam-core", "//crates/pulsebeam-link", "//crates/pulsebeam-membership", "//crates/pulsebeam-proto", "//crates/pulsebeam-runtime",
     ],
     proc_macro_deps = ["@crates//:async-trait"],
+)
+
+test_suite(
+    name = "border_routing_proof",
+    tests = [":cluster_tests", ":unit_tests"],
+)
+
+test_suite(
+    name = "regional_lane_contract",
+    tests = [
+        ":cluster_tests",
+        "//crates/pulsebeam-link:unit_tests",
+    ],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam", ":transport_conformance", ":cluster_tests"])

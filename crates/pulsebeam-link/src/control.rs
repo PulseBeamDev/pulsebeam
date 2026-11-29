@@ -17,6 +17,8 @@ pub struct PeerControl {
     outbound: pulsebeam_queue::Sender<Chunk>,
     inbound: pulsebeam_queue::Receiver<Box<[u8]>>,
     frame_bytes: usize,
+    // Dropping the controller end must wake a stream blocked outside its mailboxes.
+    _stream_lifetime: Option<pulsebeam_queue::Sender<()>>,
 }
 
 impl PeerControl {
@@ -92,13 +94,16 @@ pub struct StreamControl {
     state: Shared<Fence>,
     outbound: StreamOutbound,
     inbound: StreamInbound,
+    peer_closed: pulsebeam_queue::Receiver<()>,
 }
 
 impl StreamControl {
     pub fn new_authenticated(frame_bytes: std::num::NonZeroUsize) -> (PeerControl, Self) {
         let state = Shared::new(Fence::new(network::READY));
         let frame_bytes = frame_bytes.get();
-        let (peer, host) = pair_with_limit(state.clone(), frame_bytes);
+        let (mut peer, host) = pair_with_limit(state.clone(), frame_bytes);
+        let (stream_lifetime, peer_closed) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
+        peer._stream_lifetime = Some(stream_lifetime);
         (
             peer,
             Self {
@@ -108,6 +113,7 @@ impl StreamControl {
                     incoming: host.incoming,
                     frame_bytes,
                 },
+                peer_closed,
             },
         )
     }
@@ -116,6 +122,20 @@ impl StreamControl {
     /// stop the transport from driving the other.
     pub fn directions(&mut self) -> (&mut StreamOutbound, &mut StreamInbound) {
         (&mut self.outbound, &mut self.inbound)
+    }
+
+    /// Also observe controller drop while both directions are waiting on I/O.
+    pub fn directions_and_peer_closed(
+        &mut self,
+    ) -> (
+        &mut StreamOutbound,
+        &mut StreamInbound,
+        impl Future<Output = ()> + use<'_>,
+    ) {
+        let peer_closed = &mut self.peer_closed;
+        (&mut self.outbound, &mut self.inbound, async move {
+            let _ = peer_closed.recv().await;
+        })
     }
 }
 
@@ -166,6 +186,7 @@ fn pair_with_limit(state: Shared<Fence>, frame_bytes: usize) -> (PeerControl, Ho
             outbound,
             inbound,
             frame_bytes,
+            _stream_lifetime: None,
         },
         HostLane {
             outgoing,

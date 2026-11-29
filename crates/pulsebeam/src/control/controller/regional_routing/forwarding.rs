@@ -11,6 +11,9 @@ use super::{
     frames::{Frame, HOPS, Request},
 };
 
+#[cfg(test)]
+mod tests;
+
 const MAX_FLIGHTS: usize = 64;
 // A routed flight includes both directions and the owner's shard sampling.
 pub(super) const ROUTED_READ_TTL: Duration = Duration::from_secs(3);

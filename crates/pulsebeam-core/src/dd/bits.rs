@@ -235,7 +235,6 @@ fn floor_log2(v: u32) -> u32 {
 mod tests {
     // Tests assert by panicking; the process ending is the mechanism.
     use super::*;
-    use proptest::prelude::*;
 
     #[test]
     fn reads_across_byte_boundaries() {
@@ -315,54 +314,5 @@ mod tests {
         let mut w = BitWriter::new(&mut buf);
         w.write_ns(2, 3).unwrap();
         assert_eq!(w.bits_written(), 2);
-    }
-
-    proptest! {
-        #[test]
-        fn bits_roundtrip_arbitrary_widths(chunks in prop::collection::vec((0u32..=32, any::<u32>()), 1..24)) {
-            let mut buf = [0u8; 128];
-            let total: u32 = chunks.iter().map(|(n, _)| n).sum();
-            prop_assume!(total as usize <= buf.len().saturating_mul(8));
-
-            let masked: Vec<(u32, u32)> = chunks
-                .iter()
-                .map(|&(n, v)| {
-                    let masked = if n == 32 {
-                        v
-                    } else if n == 0 {
-                        0
-                    } else {
-                        v & (1u32 << n).saturating_sub(1)
-                    };
-                    (n, masked)
-                })
-                .collect();
-
-            let mut w = BitWriter::new(&mut buf);
-            for &(n, v) in &masked {
-                w.write_bits(v, n).unwrap();
-            }
-            let len = w.finish();
-
-            let mut r = BitReader::new(&buf[..len]);
-            for &(n, v) in &masked {
-                prop_assert_eq!(r.read_bits(n).unwrap(), v);
-            }
-        }
-
-        #[test]
-        fn reader_never_panics_on_arbitrary_input(
-            buf in prop::collection::vec(any::<u8>(), 0..64),
-            ops in prop::collection::vec((0u32..=32, any::<bool>()), 1..40),
-        ) {
-            let mut r = BitReader::new(&buf);
-            for (n, is_ns) in ops {
-                if is_ns {
-                    let _ = r.read_ns(n.max(1));
-                } else {
-                    let _ = r.read_bits(n);
-                }
-            }
-        }
     }
 }

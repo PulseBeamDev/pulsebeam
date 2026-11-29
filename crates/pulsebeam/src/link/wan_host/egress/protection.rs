@@ -1,82 +1,97 @@
-use std::num::NonZeroU64;
+use vstd::prelude::*;
 
-use pulsebeam_runtime::time::Instant;
+verus! {
 
-use super::schedule::PACKETS_PER_FLOW;
-
-const UDP_IPV6_BYTES: usize = 48;
+const UDP_IPV6_BYTES: u128 = 40 + 8;
 const NANOBITS_PER_BYTE: u128 = 8_000_000_000;
-const BURST_BYTES: usize =
-    PACKETS_PER_FLOW * (pulsebeam_link::wan::MAX_DATAGRAM_BYTES + UDP_IPV6_BYTES);
-const BURST: u128 = BURST_BYTES as u128 * NANOBITS_PER_BYTE;
 
-/// A protected window may burst by one bounded flow queue. Envelopes are in
-/// IP wire bits; charge IPv6 plus UDP even if the adjacency uses IPv4.
-pub(super) struct Envelope {
-    rate: NonZeroU64,
+/// One directed send window owns one bucket. Clock values are nanoseconds on
+/// the socket owner's clock; credit is in nanobits to retain fractional refill.
+pub(crate) struct Envelope {
+    rate: u64,
+    max_datagram: u32,
+    burst: u128,
     credit: u128,
-    updated: Instant,
+    updated: u128,
+}
+
+fn wire_cost(protected_udp_bytes: u32) -> (cost: u128)
+    ensures
+        cost as int == (protected_udp_bytes as int + 48) * 8_000_000_000,
+        cost <= 0x4_0000_0000_0000_0000u128,
+{
+    (protected_udp_bytes as u128)
+        .saturating_add(UDP_IPV6_BYTES)
+        .saturating_mul(NANOBITS_PER_BYTE)
 }
 
 impl Envelope {
-    pub(super) fn new(rate: NonZeroU64, now: Instant) -> Self {
-        Self {
-            rate,
-            credit: BURST,
-            updated: now,
+    pub(crate) fn new(rate: u64, now: u128, max_datagram: u32, packets: u32) -> (out: Self)
+        ensures
+            out.rate == rate,
+            out.max_datagram == max_datagram,
+            out.burst as int == packets as int * ((max_datagram as int + 48) * 8_000_000_000),
+            out.credit == out.burst,
+            out.updated == now,
+    {
+        let cost = wire_cost(max_datagram);
+        assert(packets as int * cost as int <= u128::MAX as int) by (nonlinear_arith)
+            requires packets <= u32::MAX, cost <= 0x4_0000_0000_0000_0000u128,
+        {}
+        let burst = (packets as u128).saturating_mul(cost);
+        Self { rate, max_datagram, burst, credit: burst, updated: now }
+    }
+
+    pub(crate) fn rate(&self) -> (rate: u64)
+        ensures rate == self.rate,
+    {
+        self.rate
+    }
+
+    spec fn replenished(&self, now: u128) -> int {
+        let total = self.credit as int + (now as int - self.updated as int) * self.rate as int;
+        if total >= self.burst as int { self.burst as int } else { total }
+    }
+
+    fn available(&self, now: u128) -> (available: u128)
+        requires self.credit <= self.burst, now >= self.updated,
+        ensures available <= self.burst, available as int == self.replenished(now),
+    {
+        let room = self.burst.saturating_sub(self.credit);
+        let elapsed = now.saturating_sub(self.updated);
+        match elapsed.checked_mul(self.rate as u128) {
+            Some(added) if added < room => self.credit.saturating_add(added),
+            _ => self.burst,
         }
     }
 
-    pub(super) fn rate(&self) -> u64 {
-        self.rate.get()
-    }
-
-    fn cost(udp_bytes: usize) -> u128 {
-        udp_bytes.saturating_add(UDP_IPV6_BYTES) as u128 * NANOBITS_PER_BYTE
-    }
-
-    pub(super) fn allows(&mut self, now: Instant, udp_bytes: usize) -> bool {
-        if let Some(elapsed) = now.checked_duration_since(self.updated) {
-            self.credit = self
-                .credit
-                .saturating_add(
-                    elapsed
-                        .as_nanos()
-                        .saturating_mul(u128::from(self.rate.get())),
-                )
-                .min(BURST);
-            self.updated = now;
+    /// Non-consuming check, returning the successor to install only for an
+    /// accepted or possibly accepted datagram. A quote is not a departure.
+    pub(crate) fn funding(&self, now: u128, deadline: u128, protected_udp_bytes: u32) -> (next: Option<Self>)
+        ensures
+            next.is_some() == (self.credit <= self.burst && self.updated <= now && now < deadline
+                && 0 < protected_udp_bytes && protected_udp_bytes <= self.max_datagram
+                && self.replenished(now) >= (protected_udp_bytes as int + 48) * 8_000_000_000),
+            match next {
+                Some(out) => out.rate == self.rate && out.burst == self.burst
+                    && out.max_datagram == self.max_datagram && out.updated == now
+                    && out.credit <= self.burst
+                    && out.credit as int == self.replenished(now) - (protected_udp_bytes as int + 48) * 8_000_000_000,
+                None => true,
+            },
+    {
+        if self.credit > self.burst || now < self.updated || now >= deadline
+            || protected_udp_bytes == 0 || protected_udp_bytes > self.max_datagram
+        {
+            return None;
         }
-        self.credit >= Self::cost(udp_bytes)
-    }
-
-    pub(super) fn sent(&mut self, udp_bytes: usize) {
-        self.credit = self.credit.saturating_sub(Self::cost(udp_bytes));
+        let available = self.available(now);
+        let cost = wire_cost(protected_udp_bytes);
+        match available.checked_sub(cost) {
+            Some(credit) => Some(Self { credit, updated: now, ..*self }),
+            None => None,
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn protected_envelope_charges_ip_overhead_and_refills_at_the_reserved_wire_rate() {
-        let now = Instant::now();
-        let udp = pulsebeam_link::wan::MAX_DATAGRAM_BYTES;
-        let rate = NonZeroU64::new(((udp + UDP_IPV6_BYTES) * 8) as u64).unwrap();
-        let mut envelope = Envelope::new(rate, now);
-        for _ in 0..PACKETS_PER_FLOW {
-            assert!(envelope.allows(now, udp));
-            assert!(envelope.allows(now, udp), "a retry is not a departure");
-            envelope.sent(udp);
-        }
-        assert!(!envelope.allows(now, udp));
-        assert!(!envelope.allows(now + Duration::from_millis(999), udp));
-        let next = now + Duration::from_secs(1);
-        assert!(envelope.allows(next, udp));
-        envelope.sent(udp);
-        assert!(!envelope.allows(next, udp));
-    }
-}
+} // verus!

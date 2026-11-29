@@ -42,7 +42,6 @@ rust_library(
     compile_data = [
         "src/tests/histories/admission-replacement.history",
         "src/tests/locked-corpus.json",
-        "src/tests/properties.regressions",
         REGIONAL_PROGRAM,
         "//crates/pulsebeam-testdata:live_video_replay_inputs",
     ],

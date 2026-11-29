@@ -11,7 +11,8 @@ fn track_switch_is_continuous_and_keeps_fallback_reordering() {
         .unwrap();
     let now = at(200_000_000);
     let before = clock.project_rtp(frontier, now).unwrap();
-    let old = clock.project_rtp(first, now).unwrap();
+    let preceding = sample(audio, frontier.tick - 1);
+    let old = [first, preceding].map(|sample| clock.project_rtp(sample, now).unwrap());
     let report = sr(frontier, 160_000_000, at(180_000_000).as_nanos());
     clock
         .observe_sender_report(report, frontier.tick, now)
@@ -20,7 +21,18 @@ fn track_switch_is_continuous_and_keeps_fallback_reordering() {
         clock.project_rtp(frontier, now).unwrap().global,
         before.global
     );
-    assert_eq!(clock.project_rtp(first, now).unwrap(), old);
+    assert_eq!(
+        [first, preceding].map(|sample| clock.project_rtp(sample, now).unwrap()),
+        old
+    );
+    assert!(old[1].global < before.global);
+    assert!(
+        clock
+            .project_rtp(sample(audio, frontier.tick + 1), now)
+            .unwrap()
+            .global
+            > before.global
+    );
     let mut last = before;
     for n in 1_i128..=40 {
         let tick = 4_800 + n * 2_400;
@@ -170,16 +182,32 @@ fn history_has_a_cap_and_reset_fences_old_incarnations() {
         clock.observe_exchange(later, later.source, later.reference.at),
         Err(Error::WrongBinding)
     );
-    let fresh = clock.bind_track(0, ClockRate::OPUS).unwrap();
-    let fresh = sample(fresh, 0);
-    clock
-        .bootstrap_track(fresh, later.reference.at, later.reference.at)
-        .unwrap();
-    assert_eq!(
-        clock
-            .project_rtp(fresh, later.reference.at)
-            .unwrap()
-            .binding,
-        next
+    let reset_at = later.reference.at;
+    let fresh = sample(clock.bind_track(0, ClockRate::OPUS).unwrap(), 0);
+    assert_eq!(clock.project_rtp(fresh, reset_at), Err(Error::Unresolved));
+    let old_report = sr(
+        sample(track, 0),
+        later.source.as_nanos(),
+        reset_at.as_nanos(),
     );
+    assert_eq!(
+        clock.observe_sender_report(old_report, 0, reset_at),
+        Err(Error::WrongBinding)
+    );
+    let in_flight = ActiveExchange {
+        binding: next,
+        ..later
+    };
+    assert_eq!(
+        clock.observe_exchange(in_flight, in_flight.source, reset_at),
+        Err(Error::Stale),
+        "a reply at the reset instant cannot qualify an exchange sent before reset"
+    );
+    clock.bootstrap_track(fresh, reset_at, reset_at).unwrap();
+    let projected = clock.project_rtp(fresh, reset_at).unwrap();
+    assert_eq!(projected.binding, next);
+    assert_eq!(projected.absolute_uncertainty_ns, None);
+    let fresh_data = data(&clock, later.source.as_nanos(), reset_at.as_nanos());
+    assert_eq!(fresh_data.provenance, Provenance::ArrivalEstimate);
+    assert_eq!(fresh_data.absolute_uncertainty_ns, None);
 }

@@ -32,11 +32,25 @@ fn independent_targets_use_both_clocks_uncertainty() {
     assert_eq!(loose.remaining, interval(15, 45));
     assert_eq!(tight.expiry, Expiry::Definite);
     assert_eq!(loose.expiry, Expiry::Inconclusive);
-    for (target, remaining) in [(45, interval(-30, 0)), (50, interval(-25, 5))] {
+    assert_eq!(capture_age(capture, now).unwrap(), tight.age);
+    for (target, remaining, expiry) in [
+        (44, interval(-31, -1), Expiry::Definite),
+        (45, interval(-30, 0), Expiry::Inconclusive),
+        (75, interval(0, 30), Expiry::Inconclusive),
+    ] {
         let result = evaluate(capture, now, GlobalDuration::from_nanos(target)).unwrap();
+        assert_eq!(result.age, tight.age);
         assert_eq!(result.remaining, remaining);
-        assert_eq!(result.expiry, Expiry::Inconclusive);
+        assert_eq!(result.expiry, expiry);
     }
+    assert_eq!(
+        evaluate(time(10, 0), time(70, 0), GlobalDuration::from_nanos(60)),
+        Ok(DeadlineEvidence {
+            age: interval(60, 60),
+            remaining: interval(0, 0),
+            expiry: Expiry::Inconclusive,
+        })
+    );
 }
 
 #[test]

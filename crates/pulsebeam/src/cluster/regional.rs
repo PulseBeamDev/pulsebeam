@@ -22,7 +22,10 @@ use pulsebeam_runtime::{
     task,
     time::Instant,
 };
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{
+    Stream, StreamExt,
+    wrappers::{ReceiverStream, TcpListenerStream},
+};
 use tonic::{
     Request, Response, Status, Streaming,
     metadata::{Ascii, MetadataMap, MetadataValue},
@@ -521,15 +524,7 @@ impl NeighborDialer {
         identity: transport::Identity,
         handshake: Handshake,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            remote.port() != 0
-                && remote.scope_id() == 0
-                && !remote.ip().is_unspecified()
-                && !remote.ip().is_multicast()
-                && !remote.ip().is_unicast_link_local()
-                && remote.ip().to_ipv4_mapped().is_none(),
-            "neighbor control requires a concrete IPv6 unicast endpoint"
-        );
+        RegionalControlConfig::ipv6(remote.into(), false)?;
         let endpoint = transport::Endpoint::from_shared(format!("https://{remote}"))?
             .connect_timeout(HANDSHAKE_TIMEOUT);
         let tls = transport::ClientTlsConfig::new()
@@ -737,17 +732,17 @@ impl NeighborControl for Service {
 
 async fn drive<T>(
     mut stream: StreamControl,
-    mut rx: Streaming<ControlFrame>,
+    mut rx: impl Stream<Item = Result<ControlFrame, Status>> + Unpin,
     tx: &mpsc::Sender<T>,
     envelope: impl Fn(ControlFrame) -> T,
     origin: Instant,
     shutdown: CancellationToken,
 ) -> Result<(), Status> {
-    let (outbound, inbound) = stream.directions();
+    let (outbound, inbound, peer_closed) = stream.directions_and_peer_closed();
     let receive = async {
-        while let Some(frame) = rx.message().await? {
+        while let Some(frame) = rx.next().await {
             inbound
-                .send(frame.payload.into_boxed_slice())
+                .send(frame?.payload.into_boxed_slice())
                 .await
                 .map_err(|error| match error {
                     pulsebeam_link::SendErrorKind::TooLarge => {
@@ -758,13 +753,19 @@ async fn drive<T>(
         }
         Ok(())
     };
+    let now = || {
+        let elapsed = Instant::now().saturating_duration_since(origin).as_nanos();
+        LinkTime::from_nanos(u64::try_from(elapsed).unwrap_or(u64::MAX))
+    };
     let send = async {
         while let Some((frame, deadline)) = outbound.recv().await {
+            if deadline <= now() {
+                continue;
+            }
             let Ok(slot) = tx.reserve().await else {
                 break;
             };
-            let elapsed = Instant::now().saturating_duration_since(origin).as_nanos();
-            if deadline > LinkTime::from_nanos(u64::try_from(elapsed).unwrap_or(u64::MAX)) {
+            if deadline > now() {
                 slot.send(envelope(ControlFrame {
                     payload: frame.into_vec(),
                 }));
@@ -772,20 +773,95 @@ async fn drive<T>(
         }
         Ok(())
     };
+    let exchange = async {
+        pulsebeam_runtime::select! {
+            result = receive => result,
+            result = send => result,
+        }
+    };
     pulsebeam_runtime::select! {
-        result = receive => result,
-        result = send => result,
-        _ = tx.closed() => Ok(()),
+        biased;
         _ = shutdown.cancelled() => Ok(()),
+        _ = peer_closed => Ok(()),
+        _ = tx.closed() => Ok(()),
+        result = exchange => result,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::declarations::{Declaration, Exchange, Kind};
+    use pulsebeam_core::identity::{ProjectId, RoomId};
+    use pulsebeam_link::SendErrorKind;
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     };
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn delivery_checks_expiry_and_owner_close_while_backpressured() {
+        use std::{
+            future::{Future, poll_fn},
+            pin::pin,
+            task::Poll,
+        };
+
+        let (peer, stream) = StreamControl::new_authenticated(FRAME_LIMIT);
+        let (tx, mut rx) = mpsc::channel(1);
+        let origin = Instant::now();
+        let mut driver = pin!(drive(
+            stream,
+            tokio_stream::pending(),
+            &tx,
+            std::convert::identity,
+            origin,
+            CancellationToken::new(),
+        ));
+        let live = LinkTime::from_nanos(u64::MAX);
+        for (byte, expiry) in [
+            (0, LinkTime::from_nanos(0)),
+            (1, live),
+            (2, LinkTime::from_nanos(1)),
+            (3, live),
+        ] {
+            assert_eq!(peer.try_send(Box::from([byte]), expiry), Ok(()));
+        }
+        assert!(
+            poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        pulsebeam_runtime::time::advance(Duration::from_nanos(1)).await;
+        assert_eq!(rx.try_recv().unwrap().payload, [1]);
+        assert!(
+            poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert_eq!(rx.try_recv().unwrap().payload, [3]);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(peer.try_send(Box::from([4]), live), Ok(()));
+        assert_eq!(peer.try_send(Box::from([5]), live), Ok(()));
+        assert!(
+            poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(peer);
+        pulsebeam_runtime::time::timeout(Duration::ZERO, driver)
+            .await
+            .expect("controller drop must end delivery without waiting for gRPC capacity")
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().payload, [4]);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
     #[test]
     fn border_binding_pins_both_regions_and_exact_tree() {
         let a = ((NodeId::new(), NonZeroU64::MIN), Role::Gateway);
@@ -802,6 +878,32 @@ mod tests {
         assert!(!wrong_tree.matches(&metadata));
         assert!(!wrong_border.matches(&metadata));
         assert!(!unscoped.matches(&metadata));
+    }
+
+    async fn finalize_interest(
+        client: &mut PeerControl,
+        peer: &mut PeerControl,
+        wanted: Declaration,
+        present: bool,
+    ) {
+        let mut edge = Exchange::new(Role::Edge, Role::Router);
+        let mut router = Exchange::new(Role::Router, Role::Edge);
+        let now = Instant::now();
+        let live = LinkTime::from_nanos(u64::MAX);
+        assert!(edge.ready(wanted, now).is_none());
+        assert_eq!(client.try_recv(), None);
+        assert_eq!(peer.try_recv(), None);
+        edge.step(&[wanted].into(), |_| false, client, live, now);
+        assert!(router.receive(&peer.recv().await.unwrap(), now));
+        router.step(
+            &Default::default(),
+            |key| key == wanted && present,
+            peer,
+            live,
+            now,
+        );
+        assert!(edge.receive(&client.recv().await.unwrap(), now));
+        assert_eq!(edge.ready(wanted, now).unwrap().present, present);
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
@@ -836,7 +938,7 @@ mod tests {
             let client_binding =
                 Binding::with_regions(region, Some(&realm), source, destination).unwrap();
             let listener = NeighborListener::bind(
-                "[::1]:0".parse().unwrap(),
+                "[::]:0".parse().unwrap(),
                 server_identity.clone(),
                 ca.clone(),
                 Handshake::Exact(
@@ -845,12 +947,19 @@ mod tests {
             )
             .await
             .unwrap();
-            let std::net::SocketAddr::V6(remote) = listener.listener.local_addr().unwrap() else {
+            let std::net::SocketAddr::V6(bound) = listener.listener.local_addr().unwrap() else {
                 panic!("expected IPv6 listener");
             };
+            let remote = SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, bound.port(), 0, 0);
+            // A separate IPv4 bind on the same port is possible only if the
+            // wildcard control socket does not also claim mapped IPv4.
+            let _separate_v4 = tcp::bind(([127, 0, 0, 1], bound.port()).into())
+                .await
+                .expect("regional control wildcard must use IPV6_V6ONLY");
             let origin = Instant::now();
             let shutdown = CancellationToken::new();
             let (sessions, mut accepted) = mpsc::channel(1);
+            let held_slot = sessions.clone().try_reserve_owned().unwrap();
             let task =
                 task::spawn(listener.serve(client_der.clone(), origin, sessions, shutdown.clone()));
             let dial = |name: &str, identity, server_leaf| {
@@ -946,6 +1055,23 @@ mod tests {
             ));
 
             let dialer = dial("neighbor.test", client_identity.clone(), server_der.clone());
+            let full = dialer
+                .run(origin, &sessions, shutdown.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                full.downcast_ref::<Status>().unwrap().code(),
+                tonic::Code::Unavailable
+            );
+            assert!(matches!(
+                accepted.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                connected.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            drop(held_slot);
             let dial_shutdown = CancellationToken::new();
             let connection = task::spawn({
                 let dialer = dialer.clone();
@@ -975,9 +1101,26 @@ mod tests {
                 duplicate.downcast_ref::<Status>().unwrap().code(),
                 tonic::Code::ResourceExhausted
             );
+            let wanted = Declaration {
+                project: ProjectId::new(),
+                room: RoomId::new("reconnect").unwrap(),
+                kind: Kind::Queryable,
+            };
+            finalize_interest(&mut client, &mut peer, wanted, true).await;
+            for marker in 64..80 {
+                assert_eq!(client.try_send(Box::from([marker]), live), Ok(()));
+            }
+            assert_eq!(
+                client.try_send(Box::from([80]), live),
+                Err(SendErrorKind::Full)
+            );
             dial_shutdown.cancel();
             connection.await.unwrap().unwrap();
             assert!(client.is_closed());
+            assert_eq!(
+                client.try_send(Box::from([81]), live),
+                Err(SendErrorKind::Closed)
+            );
             assert_eq!(peer.recv().await, None);
             assert!(peer.is_closed());
 
@@ -987,9 +1130,10 @@ mod tests {
                 shutdown.child_token(),
             ));
             let mut next_peer = accepted.recv().await.unwrap();
-            let next_client = connected.recv().await.unwrap();
+            let mut next_client = connected.recv().await.unwrap();
             assert!(next_client.try_send(Box::from([3]), live).is_ok());
             assert_eq!(next_peer.recv().await.unwrap().as_ref(), [3]);
+            finalize_interest(&mut next_client, &mut next_peer, wanted, false).await;
             assert!(client.is_closed() && peer.is_closed());
             shutdown.cancel();
             replacement.await.unwrap().unwrap();
@@ -1079,11 +1223,15 @@ mod tests {
                 scope,
                 local: dial_boot,
             }));
-            let dial_stop = stop.child_token();
-            let dial_task =
-                task::spawn(async move { dialer.run_sessions(origin, &sessions, dial_stop).await });
+            let connect = || {
+                let dialer = dialer.clone();
+                let sessions = sessions.clone();
+                let dial_stop = stop.child_token();
+                task::spawn(async move { dialer.run_sessions(origin, &sessions, dial_stop).await })
+            };
+            let dial_task = connect();
             let mut on_listener = accepted.recv().await.unwrap();
-            let on_dialer = connected.recv().await.unwrap();
+            let mut on_dialer = connected.recv().await.unwrap();
             assert_eq!(on_listener.peer.node, scope.initiator);
             assert_eq!(on_listener.peer.generation, dial_boot.generation);
             assert_eq!(on_listener.media_leaf, dial_boot.media_leaf);
@@ -1093,8 +1241,31 @@ mod tests {
             assert_eq!(on_dialer.session, on_listener.session);
             assert!(on_dialer.control.try_send(Box::from([4]), live).is_ok());
             assert_eq!(on_listener.control.recv().await.unwrap().as_ref(), [4]);
-            stop.cancel();
+            drop(on_listener.control);
             dial_task.await.unwrap().unwrap();
+            assert!(on_dialer.control.is_closed());
+            assert_eq!(on_dialer.control.recv().await, None);
+
+            let replacement = connect();
+            let mut next_on_listener = accepted.recv().await.unwrap();
+            let next_on_dialer = connected.recv().await.unwrap();
+            assert_eq!(next_on_listener.peer, on_listener.peer);
+            assert_eq!(next_on_listener.media_leaf, on_listener.media_leaf);
+            assert_eq!(next_on_dialer.peer, on_dialer.peer);
+            assert_eq!(next_on_dialer.media_leaf, on_dialer.media_leaf);
+            assert_eq!(next_on_listener.session, next_on_dialer.session);
+            assert_ne!(next_on_dialer.session, on_dialer.session);
+            assert_eq!(
+                on_dialer.control.try_send(Box::from([5]), live),
+                Err(SendErrorKind::Closed)
+            );
+            assert_eq!(
+                next_on_dialer.control.try_send(Box::from([6]), live),
+                Ok(())
+            );
+            assert_eq!(next_on_listener.control.recv().await.unwrap().as_ref(), [6]);
+            stop.cancel();
+            replacement.await.unwrap().unwrap();
             listener_task.await.unwrap().unwrap();
         })
         .await

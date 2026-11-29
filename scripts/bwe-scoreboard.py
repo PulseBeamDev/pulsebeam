@@ -26,10 +26,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SCOREBOARD = re.compile(r"\[scoreboard\] (.*)")
 RESULT = re.compile(r"^\[simulation-result\] (PASS|FAIL) (\S+)")
 
-# Randomised plans are excluded. They draw a fresh seed each run, so their numbers differ every
-# time by design - that is the point of them. Including them would make the baseline churn on
-# every run and drown the signal from the fixed matrix. Anything they find is captured in
-# proptest's own regressions file instead, and re-runs from there.
+# Generated property runs are not scoreboard inputs. Their failing scenarios
+# are retained and replayed as concrete simulation inputs.
 EXPLORATORY = re.compile(r"tests::properties::")
 
 # Volatile fields: real durations that vary with host speed even when the simulation itself is

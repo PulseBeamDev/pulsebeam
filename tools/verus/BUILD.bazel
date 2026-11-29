@@ -2,7 +2,7 @@ load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
 
-exports_files(["host_contract.py", "host_proof.rs"], visibility = ["//tools:__pkg__"])
+exports_files(["BUILD.bazel", "host_contract.py", "host_proof.rs"], visibility = ["//tools:__pkg__"])
 
 py_library(
     name = "checked_proof",

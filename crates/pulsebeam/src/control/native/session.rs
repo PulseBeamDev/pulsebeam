@@ -111,7 +111,10 @@ impl Preparation {
     }
 }
 
-pub(crate) struct ExecutionCommand(ExecutionAction);
+pub(crate) struct ExecutionCommand {
+    action: ExecutionAction,
+    prior_storage: Option<u64>,
+}
 
 pub(crate) enum ExecutionAction {
     Prepare {
@@ -124,7 +127,23 @@ pub(crate) enum ExecutionAction {
 
 impl ExecutionCommand {
     pub(crate) fn into_action(self) -> ExecutionAction {
-        self.0
+        self.action
+    }
+
+    fn restrictive(action: ExecutionAction) -> Self {
+        Self {
+            action,
+            prior_storage: None,
+        }
+    }
+
+    pub(super) fn storage_released(&mut self, binding: u64, sequence: u64) {
+        if let ExecutionAction::Prepare { work, .. } = &self.action
+            && work.reference == binding
+            && self.prior_storage == Some(sequence)
+        {
+            self.prior_storage = None;
+        }
     }
 }
 
@@ -764,9 +783,9 @@ impl NativeSession {
                 continue;
             }
             self.observe_receiver_failure(reference, Some(failure))?;
-            commands.push(ExecutionCommand(ExecutionAction::FailReceiver(
-                self.execution_scope(reference)?,
-            )));
+            commands.push(ExecutionCommand::restrictive(
+                ExecutionAction::FailReceiver(self.execution_scope(reference)?),
+            ));
         }
         Ok(commands)
     }
@@ -775,7 +794,7 @@ impl NativeSession {
         self.cancel_unsent(false)
     }
 
-    fn cancel_unsent(&mut self, invalidate_selectors: bool) -> Result<(), OutputError> {
+    fn cancel_unsent(&mut self, invalidate_projection: bool) -> Result<(), OutputError> {
         let Some(output) = self
             .pending
             .as_ref()
@@ -788,19 +807,9 @@ impl NativeSession {
             validation::BindingProfile::Quic => codec::decode_quic_server(&output.bytes),
         }
         .map_err(|_| OutputError::InvalidObservation)?;
-        if !batch.catalog_records.is_empty()
-            || invalidate_selectors
-                && batch.records.iter().any(|record| {
-                    matches!(
-                        record
-                            .confirmed
-                            .as_ref()
-                            .and_then(|state| state.value.as_ref()),
-                        Some(wire::confirmed_state::Value::SubscriptionSelector(_))
-                    )
-                })
-        {
-            // Locally retained output can be discarded without advancing any send cursor.
+        if invalidate_projection || !batch.catalog_records.is_empty() {
+            // Discard only locally owned output. An already handed-off batch keeps
+            // its original deadline and must finish before a replacement can drain.
             if let Some(pending) = self.pending.take() {
                 for selected in pending.selected {
                     self.requeue(&selected.key);
@@ -1332,7 +1341,7 @@ impl NativeSession {
         &mut self,
         reference: u64,
     ) -> Result<ExecutionCommand, OutputError> {
-        Ok(ExecutionCommand(ExecutionAction::Retire(
+        Ok(ExecutionCommand::restrictive(ExecutionAction::Retire(
             self.execution_scope(reference)?,
         )))
     }
@@ -1580,11 +1589,17 @@ impl NativeSession {
         source: impl FnOnce(&str, PublicationKey) -> Option<super::ResolvedSource<'a>>,
     ) -> Result<Option<ExecutionCommand>, OutputError> {
         match self.compile_execution_in_room(work, capabilities, source) {
-            Ok(ExecutionCommand(ExecutionAction::Prepare {
-                work,
-                resource:
-                    super::PreparedResource::Receiver(super::ReceiverPreparation::Waiting(source)),
-            })) => {
+            Ok(ExecutionCommand {
+                action:
+                    ExecutionAction::Prepare {
+                        work,
+                        resource:
+                            super::PreparedResource::Receiver(super::ReceiverPreparation::Waiting(
+                                source,
+                            )),
+                    },
+                ..
+            }) => {
                 let source_room = self
                     .preparation_spec(&work)
                     .and_then(|spec| match spec.declaration.as_ref() {
@@ -1633,6 +1648,12 @@ impl NativeSession {
         use crate::control::native::PreparedResource;
         self.preparation_spec(work)
             .ok_or_else(|| failure(wire::FailureCode::ResourceGone))?;
+        let prior_storage = self
+            .rows
+            .get(&Key::Owned(work.owned()))
+            .and_then(|row| row.owned.as_ref())
+            .map(|owned| owned.storage_sequence)
+            .filter(|&sequence| sequence != 0);
         if !self.owned_may_continue(work.owned()) {
             return Err(failure(wire::FailureCode::PermissionDenied));
         }
@@ -1649,10 +1670,13 @@ impl NativeSession {
         {
             owned.storage_sequence = work.scope().sequence;
         }
-        Ok(ExecutionCommand(ExecutionAction::Prepare {
-            work: *work,
-            resource,
-        }))
+        Ok(ExecutionCommand {
+            action: ExecutionAction::Prepare {
+                work: *work,
+                resource,
+            },
+            prior_storage,
+        })
     }
 
     fn prepare_publication(
@@ -1814,6 +1838,29 @@ impl NativeSession {
             self.reserve_execution(work.owned(), 0)?;
         }
         Ok(())
+    }
+
+    pub(super) fn command_current(
+        &mut self,
+        command: &ExecutionCommand,
+        unix_now: u64,
+    ) -> Result<bool, OutputError> {
+        let ExecutionAction::Prepare { work, .. } = &command.action else {
+            return Ok(true);
+        };
+        if self.authorization_current(unix_now)
+            && self.preparation_spec(work).is_some()
+            && self.owned_may_continue(work.owned())
+        {
+            return Ok(true);
+        }
+        // This command never reached the endpoint. A previous installation can
+        // still own its reservation; defer without releasing that charge.
+        self.observe_deferral(super::ExecutionDeferral {
+            work: *work,
+            retained_sequence: command.prior_storage,
+        })?;
+        Ok(false)
     }
 
     pub(crate) fn observe_deferral(
@@ -2388,7 +2435,12 @@ impl NativeSession {
             if self.discovery_reconciling
                 && matches!(key, Key::Participant(_) | Key::Publication(_))
                 || row.owned.as_ref().is_some_and(|owned| {
-                    owned.cutoff_pending || !owned.retired && row.value.evaluated_revision == 0
+                    owned.cutoff_pending
+                        || !owned.retired
+                            && (row.value.evaluated_revision == 0
+                                || matches!(key, Key::Owned(reference)
+                                    if self.permission_sweep.is_some()
+                                        && !self.owned_may_continue(reference)))
                 })
             {
                 self.requeue(&key);

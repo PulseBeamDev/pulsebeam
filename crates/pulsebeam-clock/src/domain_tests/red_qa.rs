@@ -246,9 +246,11 @@ fn projected_capture_bounds_compose_with_deadlines_through_holdover() {
     // boundary, and the sample can be 20,854 ns into that tick.
     // Applying the independent +1000 ppm source/global drift gives truth.
     let truth = 102_502_021_374_i64;
+    let mut previous = None::<[Projection; 2]>;
     for (now, expected_quality, zero_target_expiry) in [
         (2_600_000_000, Quality::Synchronized, Expiry::Definite),
         (3_100_000_000, Quality::Holdover, Expiry::Inconclusive),
+        (3_500_000_000, Quality::Holdover, Expiry::Inconclusive),
     ] {
         let rtp = clock.project_rtp(sample(audio, 24_000), at(now)).unwrap();
         let data = clock
@@ -268,7 +270,19 @@ fn projected_capture_bounds_compose_with_deadlines_through_holdover() {
             absolute_uncertainty_ns: Some(3_000),
             quality: Quality::Synchronized,
         };
-        for projected in [rtp, data] {
+        let current = [rtp, data];
+        if let Some(previous) = previous.replace(current) {
+            for (before, after) in previous.into_iter().zip(current) {
+                assert_eq!(after.global, before.global);
+                assert_eq!(after.rtp, before.rtp);
+                assert!(
+                    after.absolute_uncertainty_ns.unwrap()
+                        > before.absolute_uncertainty_ns.unwrap(),
+                    "aging without a new exchange must widen the bound for the same capture"
+                );
+            }
+        }
+        for projected in current {
             assert_eq!(projected.quality, expected_quality);
             assert!(
                 projected.global.as_nanos().abs_diff(truth)

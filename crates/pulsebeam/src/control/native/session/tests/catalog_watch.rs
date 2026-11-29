@@ -104,3 +104,86 @@ fn authorization_invalidates_serialized_unsent_pages_before_failure_exposure() {
     }
     assert_eq!(failures, 2);
 }
+
+#[test]
+fn renewal_mid_page_only_drains_the_handed_off_batch() {
+    use pulsebeam_proto::catalog::{CatalogPageMetadata, fragment_entry};
+
+    let mut session = watched_session();
+    session
+        .fail_catalog(2, wire::FailureCode::ResourceGone)
+        .unwrap();
+    drain(&mut session);
+    let metadata = CatalogPageMetadata {
+        watch_id: 1,
+        room: "room".into(),
+        revision: 2,
+        complete: false,
+        partial: false,
+        has_more: false,
+        next_cursor: Vec::new(),
+        cursor_expires_at_unix_seconds: 0,
+    };
+    let mut fragments = Vec::new();
+    for participant_index in 0..u32::try_from(codec::MAX_RECORDS / 2).unwrap() {
+        fragments.extend(
+            fragment_entry(
+                &metadata,
+                participant_index,
+                &wire::CatalogParticipantEntry {
+                    participant: Some(wire::Participant {
+                        participant_id: format!("member-{participant_index}"),
+                        room_id: "room".into(),
+                    }),
+                    tracks: Vec::new(),
+                },
+            )
+            .unwrap(),
+        );
+    }
+    fragments.push(wire::CatalogPageRecord {
+        watch_id: 1,
+        room: "room".into(),
+        revision: 2,
+        complete: true,
+        ..Default::default()
+    });
+    session.replace_catalog(1, 2, fragments).unwrap();
+    let offered = output(&mut session).unwrap();
+    assert_eq!(offered.catalog_records.len(), codec::MAX_RECORDS / 2);
+    assert!(offered.catalog_records.iter().all(|record| matches!(
+        &record.response,
+        Some(wire::catalog_server_record::Response::Page(page)) if !page.complete
+    )));
+    let in_writer = session.take_output().unwrap();
+    assert!(session.catalog.pending());
+
+    session
+        .authorization(20_000, 2, ResourcePermissions::Denied)
+        .unwrap();
+    assert!(!session.catalog.pending());
+    assert!(output(&mut session).is_none());
+    assert!(
+        session
+            .commit_sent(SignalingProgress {
+                sequence: in_writer.sequence,
+                cid: in_writer.cid,
+                at: pulsebeam_runtime::time::Instant::now(),
+            })
+            .unwrap()
+    );
+    session
+        .fail_catalog(1, wire::FailureCode::PermissionDenied)
+        .unwrap();
+    let next = drain(&mut session);
+    let responses = next
+        .iter()
+        .flat_map(|batch| &batch.catalog_records)
+        .collect::<Vec<_>>();
+    assert!(matches!(responses.as_slice(), [record] if matches!(
+        &record.response,
+        Some(wire::catalog_server_record::Response::Error(error))
+            if error.watch_id == 1 && error.failure.as_ref().is_some_and(
+                |failure| failure.code == wire::FailureCode::PermissionDenied as i32)
+    )));
+}

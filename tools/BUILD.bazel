@@ -1,4 +1,5 @@
 load("//tools:kani.bzl", "standalone_kani_test")
+load("//tools:rust-metadata.bzl", "CARGO_METADATA_INPUTS")
 load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_rust_wasm_bindgen//:defs.bzl", "rust_wasm_bindgen_toolchain")
@@ -211,6 +212,13 @@ py_test(
     name = "rust_pins_contract",
     srcs = ["tests/rust_pins_test.py", "update-rust-pins.py"],
     main = "tests/rust_pins_test.py",
+    data = [
+        "//:BUILD.bazel",
+        "//:cargo_metadata_inputs",
+        "//:MODULE.bazel",
+        "rust-pins.MODULE.bazel",
+        "wasm-deps.bzl",
+    ] + [owner.replace(":cargo_metadata_inputs", ":BUILD.bazel") for owner in CARGO_METADATA_INPUTS],
     env = {"PYTHONDONTWRITEBYTECODE": "1"},
 )
 

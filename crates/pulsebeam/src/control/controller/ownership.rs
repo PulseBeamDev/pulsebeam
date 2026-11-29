@@ -743,7 +743,6 @@ impl Authority {
             return Err(Error::ResultTooLarge);
         }
         let deadline = now.checked_add(RESULT_LIFETIME).ok_or(Error::Capacity)?;
-        let size = bytes.len();
         let reservation = self
             .ledger
             .work_data_mut(&ticket.principal, &ticket.key())
@@ -753,6 +752,11 @@ impl Authority {
             pulsebeam_runtime::fatal!("ownership commit lost pending ledger work");
         }
         let bytes = reservation.finish(bytes);
+        let Some(result_bytes) =
+            result::credit::consume_reservation(self.result_bytes, MAX_RESULT_BYTES, bytes.len())
+        else {
+            pulsebeam_runtime::fatal!("ownership result commit lost its reserved byte charge");
+        };
         let Some(record) = self.ledger.record_data_mut(&ticket.principal) else {
             pulsebeam_runtime::fatal!("ownership commit lost its ledger record");
         };
@@ -763,8 +767,7 @@ impl Authority {
             result: Some(CachedResult { bytes, deadline }),
             withdrawn: false,
         });
-        release_credit(&mut self.result_bytes, MAX_RESULT_BYTES);
-        add_credit(&mut self.result_bytes, size);
+        self.result_bytes = result_bytes;
         self.reschedule(&ticket.principal);
         Ok(())
     }
@@ -1701,6 +1704,72 @@ mod tests {
         check(&authority);
     }
 
+    fn check_result_credit(
+        authority: &Authority,
+        pending_and_cached: usize,
+        pending_and_live: usize,
+    ) {
+        assert_eq!(authority.result_bytes, pending_and_cached);
+        assert_eq!(
+            authority.result_budget.available_permits(),
+            authority.limits.result_bytes - pending_and_live,
+            "payload credit counts each live allocation once"
+        );
+    }
+
+    #[test]
+    fn oversized_result_preserves_the_reservation_for_an_exact_fill() {
+        let mut authority = Authority::new(Limits {
+            result_bytes: MAX_RESULT_BYTES,
+            ..Limits::default()
+        });
+        let mut entropy = StdRng::seed_from_u64(5);
+        let alice = principal("alice");
+        let now = Instant::now();
+        let proof = authority.issue(alice.clone(), now, &mut entropy).unwrap();
+        check_result_credit(&authority, 0, 0);
+        let ticket = start(&mut authority, &alice, proof, 1, now);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        assert_eq!(
+            authority.commit(&ticket, vec![0; MAX_RESULT_BYTES + 1], now),
+            Err(Error::ResultTooLarge)
+        );
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        assert!(
+            authority
+                .work(&ticket)
+                .unwrap()
+                .data
+                .result_reservation
+                .is_some()
+        );
+
+        authority
+            .commit(&ticket, vec![0; MAX_RESULT_BYTES], now)
+            .unwrap();
+        assert!(
+            authority
+                .work(&ticket)
+                .unwrap()
+                .data
+                .result_reservation
+                .is_none()
+        );
+        assert_eq!(
+            authority.result(&ticket, now).unwrap().len(),
+            MAX_RESULT_BYTES
+        );
+        // One byte of undercharging at this boundary is not an underflow.
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
+        assert_eq!(
+            authority.commit(&ticket, vec![], now),
+            Err(Error::InvalidTransition)
+        );
+        authority.retire(&ticket, now);
+        check_result_credit(&authority, 0, 0);
+        check(&authority);
+    }
+
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn budgets_expiry_and_principal_binding_do_not_reset_authority() {
         use futures_lite::StreamExt;
@@ -1727,6 +1796,7 @@ mod tests {
         );
         assert_eq!(authority.ledger.records().len(), 1);
         let old = start(&mut authority, &alice, a, 1, now);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         let b = authority.issue(bob.clone(), now, &mut entropy).unwrap();
         assert_eq!(
             authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
@@ -1742,7 +1812,7 @@ mod tests {
         let frame = delivery.next().await.unwrap().unwrap();
         let last_frame = frame.clone();
         drop(delivery);
-        assert_eq!(authority.result_bytes, b"answer".len());
+        check_result_credit(&authority, b"answer".len(), b"answer".len());
         assert_eq!(
             authority.begin(&bob, b, sequence(1), rtc_binding(1), now),
             Err(Error::Capacity),
@@ -1783,11 +1853,12 @@ mod tests {
         authority
             .commit(&new, b"final answer".to_vec(), now)
             .unwrap();
+        let held_result = authority.result(&new, now).unwrap();
         let mut delivery =
-            axum::body::Body::from(authority.result(&new, now).unwrap().into_bytes())
-                .into_data_stream();
+            axum::body::Body::from(held_result.clone().into_bytes()).into_data_stream();
         let held_frame = delivery.next().await.unwrap().unwrap();
         drop(delivery);
+        check_result_credit(&authority, b"final answer".len(), b"final answer".len());
         let later = now + FRESH_LIFETIME;
         assert_eq!(authority.expire(later, 0), 0);
         assert_eq!(authority.expire(later, 2), 2);
@@ -1797,6 +1868,14 @@ mod tests {
         );
         assert_eq!(authority.deadlines.len(), 0);
         assert!(authority.is_current(&new));
+        assert_eq!(
+            authority.result(&new, later).unwrap_err(),
+            Error::ReplayUnavailable
+        );
+        check_result_credit(&authority, 0, b"final answer".len());
+        drop(held_result);
+        check_result_credit(&authority, 0, b"final answer".len());
+        assert_eq!(held_frame.as_ref(), b"final answer");
         let fresh_b = authority.issue(bob.clone(), later, &mut entropy).unwrap();
         assert_eq!(
             authority.begin(&bob, fresh_b, sequence(1), rtc_binding(1), later),
@@ -1805,8 +1884,11 @@ mod tests {
         );
         assert_eq!(authority.ledger.records()[&bob].data.generation, None);
         drop(held_frame);
+        check_result_credit(&authority, 0, 0);
         let other = start(&mut authority, &bob, fresh_b, 1, later);
+        check_result_credit(&authority, MAX_RESULT_BYTES, MAX_RESULT_BYTES);
         authority.retire(&other, later);
+        check_result_credit(&authority, 0, 0);
         check(&authority);
     }
 

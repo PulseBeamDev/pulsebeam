@@ -588,15 +588,18 @@ mod tests {
 
     #[test]
     fn arbitrary_bytes_do_not_panic() {
-        proptest::proptest!(|(bytes: Vec<u8>)| {
-            if let Ok(packet) = RtpPacket::parse(&bytes) {
-                let _ = packet.extensions().unwrap().collect::<Vec<_>>();
-            }
-            if let Ok(compound) = RtcpCompound::parse(&bytes) {
-                for packet in compound.flatten() {
-                    let _ = packet.body();
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(256)
+            .for_each(|bytes| {
+                if let Ok(packet) = RtpPacket::parse(bytes) {
+                    let _ = packet.extensions().unwrap().collect::<Vec<_>>();
                 }
-            }
-        });
+                if let Ok(compound) = RtcpCompound::parse(bytes) {
+                    for packet in compound.flatten() {
+                        let _ = packet.body();
+                    }
+                }
+            });
     }
 }

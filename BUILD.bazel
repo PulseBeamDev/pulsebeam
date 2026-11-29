@@ -4,6 +4,7 @@ load("@bazel_skylib//rules:build_test.bzl", "build_test")
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["bazel", "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", "LICENSE", "README.md", "scripts/bwe-scoreboard.py", ".github/workflows/ci.yml"])
+exports_files(["MODULE.bazel"], visibility = ["//tools:__pkg__"])
 
 filegroup(
     name = "cargo_metadata_inputs",
@@ -49,6 +50,7 @@ test_suite(
     name = "fast",
     tests = ["//%s:unit_tests" % owner for owner in RUST_OWNERS] + [
         "//crates/pulsebeam:cluster_tests", "//crates/pulsebeam:cli_tests",
+        "//crates/pulsebeam-core:core_wire_values",
         "//crates/pulsebeam-rtc:integration_tests", "//crates/pulsebeam-rtc:negotiation_offer_boundary", "//crates/pulsebeam-rtc/simulation:scream_differential", "//crates/pulsebeam-transport:shared_port_test",
         "//crates/pulsebeam-transport:experiment_controls", "//crates/pulsebeam-transport:presentation_tests",
         "//crates/pulsebeam-runtime:steering_tests",
@@ -86,10 +88,13 @@ test_suite(
         "//crates/pulsebeam:admission_progress",
         "//crates/pulsebeam:mesh_lifecycle_transition_proof",
         "//crates/pulsebeam:mesh_path_proof",
+        "//crates/pulsebeam:protection_envelope_numeric_proof",
         "//crates/pulsebeam:reference_snapshot_numeric_proof",
         "//crates/pulsebeam:regional_boot_model",
         "//crates/pulsebeam:regional_floor_proof",
+        "//crates/pulsebeam:replacement_edge_view",
         "//crates/pulsebeam:replacement_invariant_proof",
+        "//crates/pulsebeam:result_credit_numeric_proof",
         "//crates/pulsebeam:ticket_ledger_proof",
         "//crates/pulsebeam-auth:grant_projection_proof",
         "//crates/pulsebeam-clock:affine_time_proof",

@@ -4,7 +4,7 @@ use std::{
     ops::{Index, IndexMut},
 };
 
-pub(super) const PACKETS_PER_FLOW: usize = 32;
+pub(in crate::link::wan_host) const PACKETS_PER_FLOW: usize = 32;
 const QUANTUM: usize = pulsebeam_link::wan::MAX_DATAGRAM_BYTES;
 const CYCLE: [Class; 3] = [Class::Live, Class::Live, Class::Repair];
 

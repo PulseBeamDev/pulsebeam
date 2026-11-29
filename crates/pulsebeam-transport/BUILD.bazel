@@ -51,6 +51,7 @@ rust_library(
 
 rust_test(
     name = "unit_tests",
+    data = [":packet_source", "src/wire_tests.rs"],
     crate_features = ["datagram", "dtls-srtp"],
     crate_name = "pulsebeam_transport",
     crate_root = "src/lib.rs",

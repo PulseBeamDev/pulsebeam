@@ -121,14 +121,21 @@ PROOFS = {
     "//crates/pulsebeam:regional_floor_proof": verus(
         "crates/pulsebeam/src/cluster/generation_floor_transition.rs",
         "PendingWrite::complete: monotone scoped floor and durability-gated admission"),
+    "//crates/pulsebeam:result_credit_numeric_proof": verus("crates/pulsebeam/src/control/controller/ownership/result/credit.rs",
+        "consume_reservation: exact substitution of one reservation by the materialized byte charge and conservation at the permit split"),
     "//crates/pulsebeam:ticket_ledger_proof": verus("crates/pulsebeam/src/control/controller/ownership/ticket_ledger.rs",
         "Ledger::conservation: arbitrary history conservation of fresh slots, pending work and principal-local pins"),
+    "//crates/pulsebeam:replacement_edge_view": verus(ADMISSION + "replacement_relation.rs",
+        "edge_next: exact labelled successors including disabled labels and self-loops; matching Init, unique state and label encodings"),
     "//crates/pulsebeam:replacement_invariant_proof": verus(ADMISSION + "replacement_relation.rs",
         "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
     "//crates/pulsebeam:mesh_lifecycle_transition_proof": verus("crates/pulsebeam/src/cluster/mesh/lifecycle.rs",
         "route_action: one-second live-route hold and disjoint nonduplicate standby paths"),
     "//crates/pulsebeam:mesh_path_proof": verus("crates/pulsebeam/src/cluster/mesh/search.rs",
         "shortest_paths: terminating exact minimum simple paths and reachability, including lexicographic ties"),
+    "//crates/pulsebeam:protection_envelope_numeric_proof": verus(
+        "crates/pulsebeam/src/link/wan_host/egress/protection.rs",
+        "Envelope::funding: exact complete IPv6 plus UDP plus protected payload debit, capped rate accrual and strict deadline"),
     "//crates/pulsebeam:reference_snapshot_numeric_proof": verus("crates/pulsebeam/src/clock/reference/projection.rs",
         "project: checked monotone wall projection, exact qualification, aged uncertainty and expiry"),
     "//crates/pulsebeam-runtime:migration_ownership_proof": verus(
@@ -147,12 +154,18 @@ PROOFS = {
 SIM_MANIFEST = r"simulations/run-[^/]+/manifest\.json"
 REGIONAL_MANIFEST = r"regional-replay-[^/]+/nominal/" + SIM_MANIFEST
 REQUIRED_CHECKS = {
+    "//crates/pulsebeam:cluster_tests",
     "//crates/pulsebeam:transport_conformance",
+    "//crates/pulsebeam:unit_tests",
+    "//crates/pulsebeam-clock:unit_tests",
+    "//crates/pulsebeam-core:core_wire_values",
     "//crates/pulsebeam-core:unit_tests",
+    "//crates/pulsebeam-link:unit_tests",
     "//crates/pulsebeam-membership:unit_tests",
     "//crates/pulsebeam-rtc:negotiation_offer_boundary",
     "//crates/pulsebeam-rtc:unit_tests",
     "//crates/pulsebeam-transport:unit_tests",
+    "//server/auth:contract",
     "//tools:qa_evidence_contract",
     "//tools:workflow_contract",
 }

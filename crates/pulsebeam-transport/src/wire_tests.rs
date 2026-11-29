@@ -10,6 +10,71 @@ use super::wire::*;
 use pulsebeam_feedback::{PacketId, ReceiverTime};
 
 #[test]
+fn transport_fields_keep_their_wire_order_and_widths() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_type::<([u8; 4], u32, u64, i64, i64, bool)>()
+        .for_each(|&(context, attempt, base, generation, micros, received)| {
+            data_fields(context, attempt);
+            feedback_fields(
+                PacketId(base),
+                generation & i64::MAX,
+                received.then_some(micros & i64::MAX),
+            );
+        });
+}
+
+fn data_fields(context: [u8; 4], attempt: u32) {
+    let payload = [0x89, 0xab];
+    let mut legacy = [0; DATA_HEADER + 2];
+    data_header(&mut legacy, context, attempt).unwrap();
+    legacy[DATA_HEADER..].copy_from_slice(&payload);
+    assert_eq!(legacy[2..6], context);
+    assert_eq!(legacy[6..10], attempt.to_be_bytes());
+    assert!(matches!(
+        decode(&legacy),
+        Ok(Frame::Data { context: Some(c), attempt: a, payload: p })
+            if (c, a, p) == (context, attempt, payload.as_slice())
+    ));
+
+    let mut fabric = [0; FABRIC_HEADER + 2];
+    fabric_header(&mut fabric, attempt, false).unwrap();
+    fabric[FABRIC_HEADER..].copy_from_slice(&payload);
+    assert_eq!(fabric[2..6], attempt.to_be_bytes());
+    assert!(matches!(
+        decode_for(&fabric, true),
+        Ok(Frame::Data { context: None, attempt: a, payload: p })
+            if (a, p) == (attempt, payload.as_slice())
+    ));
+}
+
+fn feedback_fields(base: PacketId, generation: i64, arrival: Option<i64>) {
+    let mut wire = [0; 29];
+    let length = feedback_header(&mut wire, base, generation, 1).unwrap();
+    assert_eq!(length, 20);
+    let status_len = encode_status(&mut wire[length..], arrival).unwrap();
+    assert_eq!(status_len, 9);
+    assert_eq!(wire[2..10], base.0.to_be_bytes());
+    assert_eq!(wire[10..18], generation.to_be_bytes());
+    assert_eq!(wire[18..21], [0, 1, u8::from(arrival.is_some())]);
+    assert_eq!(wire[21..29], arrival.unwrap_or(0).to_be_bytes());
+    let Ok(Frame::Feedback {
+        base: decoded_base,
+        generation: decoded_generation,
+        statuses,
+    }) = decode(&wire)
+    else {
+        panic!("expected feedback fields");
+    };
+    assert_eq!((decoded_base, decoded_generation), (base, generation));
+    let mut output = Vec::new();
+    decode_statuses(statuses, &mut output).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].received, arrival.is_some());
+    assert_eq!(output[0].arrival, arrival.map(ReceiverTime::Micros));
+}
+
+#[test]
 fn data_framing_preserves_opaque_payload_and_rejects_truncated_headers() {
     let mut bytes = [0u8; DATA_HEADER + 3];
     data_header(&mut bytes, [1, 2, 3, 4], u32::MAX).unwrap();

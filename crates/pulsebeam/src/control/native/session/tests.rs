@@ -1578,6 +1578,98 @@ fn execution_attempts_and_grants_fence_stale_work_and_expired_commits() {
 }
 
 #[test]
+fn queued_publication_is_rechecked_before_endpoint_handoff() {
+    let mut session = session();
+    assert!(session.service_revocations(0, |_| None).unwrap().is_empty());
+    assert!(!session.revocation_pending());
+    input(
+        &mut session,
+        vec![present(1, 1, publication("topic", true))],
+    )
+    .unwrap();
+    let work = session.take_preparation().unwrap().unwrap();
+    let command = session.compile_execution(&work, None, |_| None).unwrap();
+    assert!(session.command_current(&command, 100).unwrap());
+    let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
+    assert!(owned.execution_bytes > 0);
+    assert_eq!(owned.storage_sequence, work.scope().sequence);
+
+    session
+        .authorization(20_000, 2, ResourcePermissions::Denied)
+        .unwrap();
+    assert!(!session.command_current(&command, 100).unwrap());
+    let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
+    assert_eq!(owned.execution_bytes, 0);
+    assert!(owned.active.is_none());
+    let commands = session.service_revocations(1, |_| None).unwrap();
+    assert!(matches!(commands.as_slice(), [retire] if matches!(
+        retire.action, ExecutionAction::Retire(_)
+    )));
+}
+
+#[test]
+fn discarded_local_preparation_does_not_restore_released_storage() {
+    use crate::participant::policy::ResourceObservation;
+
+    for release_first in [false, true] {
+        let mut session = session();
+        input(
+            &mut session,
+            vec![present(1, 1, publication("topic", true))],
+        )
+        .unwrap();
+        let prior = session.take_preparation().unwrap().unwrap();
+        session.compile_execution(&prior, None, |_| None).unwrap();
+        let value = live(&session, &prior);
+        assert!(session.complete(prior, Ok(value), 100).unwrap());
+
+        input(
+            &mut session,
+            vec![present(1, 2, publication("topic", false))],
+        )
+        .unwrap();
+        let local = session.take_preparation().unwrap().unwrap();
+        let mut command = session.compile_execution(&local, None, |_| None).unwrap();
+        let storage = |session: &NativeSession| {
+            let owned = session.rows[&Key::Owned(1)].owned.as_ref().unwrap();
+            (owned.storage_sequence, owned.execution_bytes)
+        };
+        let (sequence, paid) = storage(&session);
+        assert_eq!(sequence, local.scope().sequence);
+        assert!(paid > 0);
+        let prior_sequence = prior.scope().sequence;
+        let release = ResourceObservation::StorageReleased {
+            binding: 1,
+            sequence: prior_sequence,
+        };
+        if release_first {
+            command.storage_released(1, prior_sequence);
+            session.observe_resource(release).unwrap();
+            assert_eq!(storage(&session), (sequence, paid));
+        }
+
+        session
+            .authorization(20_000, 2, ResourcePermissions::RoomBound)
+            .unwrap();
+        assert!(!session.command_current(&command, 100).unwrap());
+        if !release_first {
+            assert_eq!(storage(&session), (prior_sequence, paid));
+            session
+                .observe_resource(ResourceObservation::StorageReleased {
+                    binding: 1,
+                    sequence: prior_sequence,
+                })
+                .unwrap();
+        }
+        assert_eq!(storage(&session), (0, 0));
+        let retry = session.take_preparation().unwrap().unwrap();
+        assert_eq!(retry.scope().authorization, 2);
+        assert_eq!(retry.revision, local.revision);
+        assert!(session.take_preparation().unwrap().is_none());
+    }
+}
+
+#[test]
 fn terminal_lifetimes_release_rows_queues_and_byte_funding_without_history() {
     let mut session = session();
     drain(&mut session);

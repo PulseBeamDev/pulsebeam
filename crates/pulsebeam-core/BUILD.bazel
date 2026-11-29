@@ -1,5 +1,5 @@
 load("//tools:kani.bzl", "standalone_kani_test")
-load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
+load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_test", "rustfmt_test")
 
@@ -99,11 +99,38 @@ rust_library(
 rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-core",
+    data = ["src/dd/tests/generation.rs", "src/h264.rs"],
     crate_features = ["reqwest", "str0m", "test-utils"],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+)
+
+test_suite(
+    name = "property_contract",
+    tests = [":unit_tests"],
+)
+
+_WIRE_VALUE_CORPUS = glob(["qa/__fuzz__/core_values/corpus/*"])
+
+rust_test(
+    name = "core_wire_values",
+    crate_root = "qa/wire_value_contract.rs",
+    srcs = ["qa/wire_value_contract.rs", "src/dd/bits.rs", "src/vla/tests/native_fixture.rs"],
+    compile_data = _WIRE_VALUE_CORPUS,
+    data = ["qa/wire_value_contract.rs"] + _WIRE_VALUE_CORPUS,
+    size = "small",
+    edition = crate_edition(),
+    rustc_env_files = [":cargo_env"],
+    lint_config = ":lints",
+    tags = ["block-network"],
+    deps = [":pulsebeam-core", "//crates/pulsebeam-auth", "@crates//:bolero"] + crate_deps(["str0m", "uuid"]),
+)
+
+test_suite(
+    name = "wire_value_contract",
+    tests = [":core_wire_values", "//crates/pulsebeam-transport:unit_tests"],
 )
 
 standalone_kani_test(
@@ -133,5 +160,5 @@ test_suite(
     tests = [":fabric_projection_bits", ":unit_tests"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-core"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests"])
+rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests", ":core_wire_values"])

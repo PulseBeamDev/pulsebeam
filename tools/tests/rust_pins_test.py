@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -252,6 +253,67 @@ class RtcVisibilityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must resolve from the same Git source"):
             pins.rtc_visibility(self.root, [self.lock[0], self.lock[1] | {"source": self.source_id.replace("abc123", "different")}],
                                 deps | {"is": other}, self.metadata)
+
+
+DEPENDENCY_TABLES = {"dependencies", "dev-dependencies", "build-dependencies"}
+RUST_PROOF_IMPORT = re.compile(r"\bproptest\s*(?:::|!)|\b(?:extern\s+crate|use)\s+proptest\b")
+LEGACY_SEED_READER = re.compile(r"proptest-regressions|properties\.regressions")
+BAZEL_PROOF_LABEL = re.compile(r'''["'](?:[@:/][^"']*[:/]proptest(?:[-_.][^"']*)?|proptest)["']''')
+
+
+def proptest_manifest_references(document, prefix=()):
+    for name, value in document.items():
+        field = (*prefix, name)
+        if name in DEPENDENCY_TABLES:
+            for alias, declaration in value.items():
+                package = declaration.get("package", alias) if isinstance(declaration, dict) else alias
+                if package == "proptest":
+                    yield ".".join((*field, alias))
+        elif name == "features" and not prefix:
+            for feature, dependencies in value.items():
+                if feature == "proptest" or any(
+                    edge.removeprefix("dep:").split("/", 1)[0].removesuffix("?") == "proptest"
+                    for edge in dependencies
+                ):
+                    yield f"features.{feature}"
+        elif isinstance(value, dict):
+            yield from proptest_manifest_references(value, field)
+
+
+class FirstPartyDependencyTests(unittest.TestCase):
+    def test_renamed_target_and_feature_gated_dependency_are_detected(self):
+        manifest = tomllib.loads('''
+            [target.'cfg(unix)'.dev-dependencies]
+            old_properties = { package = "proptest", version = "1" }
+            [dependencies]
+            optional_properties = { package = "proptest", version = "1", optional = true }
+            [features]
+            old-properties = ["dep:optional_properties"]
+            legacy = ["proptest?/std"]
+        ''')
+        self.assertCountEqual(proptest_manifest_references(manifest), [
+            "target.cfg(unix).dev-dependencies.old_properties",
+            "dependencies.optional_properties",
+            "features.legacy",
+        ])
+
+    def test_workspace_has_no_proptest_edges_imports_or_seed_readers(self):
+        root = Path(__file__).parents[2]
+        workspace = tomllib.loads((root / "Cargo.toml").read_text())
+        owners = [root, *(root / member for member in workspace["workspace"]["members"])]
+        for owner in owners:
+            with self.subTest(owner=owner.relative_to(root)):
+                manifest = tomllib.loads((owner / "Cargo.toml").read_text())
+                self.assertEqual(list(proptest_manifest_references(manifest)), [])
+                self.assertNotRegex((owner / "BUILD.bazel").read_text(), BAZEL_PROOF_LABEL)
+                if owner != root:
+                    for source_dir in ("src", "tests", "benches", "examples"):
+                        for source in (owner / source_dir).rglob("*.rs"):
+                            content = source.read_text()
+                            self.assertNotRegex(content, RUST_PROOF_IMPORT, source)
+                            self.assertNotRegex(content, LEGACY_SEED_READER, source)
+        for path in ("MODULE.bazel", "tools/rust-pins.MODULE.bazel", "tools/wasm-deps.bzl"):
+            self.assertNotRegex((root / path).read_text(), BAZEL_PROOF_LABEL, path)
 
 
 if __name__ == "__main__":
