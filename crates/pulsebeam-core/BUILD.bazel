@@ -192,5 +192,21 @@ test_suite(
     tests = [":dd_eligibility_histories", ":unit_tests"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values", ":dd_eligibility_histories"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories"])
+rust_test(
+    name = "dd_projection_wire_owner",
+    crate_root = "qa/dd_projection_proof.rs",
+    srcs = ["qa/dd_projection_proof.rs"],
+    size = "small",
+    edition = crate_edition(),
+    lint_config = ":lints",
+    tags = ["block-network"],
+    deps = [":pulsebeam-core"],
+)
+
+test_suite(
+    name = "dd_projection_proof",
+    tests = [":dd_projection_wire_owner", "//crates/pulsebeam:dd_projection_sfu_owner"],
+)
+
+rustfmt_test(name = "format", targets = [":pulsebeam-core", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-core", ":unit_tests", ":core_wire_values", ":dd_eligibility_histories", ":dd_projection_wire_owner"])

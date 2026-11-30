@@ -51,7 +51,24 @@ impl Lease {
     }
 
     pub(super) fn restrict(&self, ladder: MeasuredTargetLadder) -> MeasuredTargetLadder {
-        restrict(ladder, self.bps)
+        let admitted = restrict(ladder, self.bps);
+        #[cfg(feature = "sim")]
+        if let Some(cost) = (0..MAX_LADDER_TARGETS)
+            .filter(|&index| {
+                let bit = 1 << index;
+                ladder.context.active_targets & bit != 0
+                    && admitted.context.active_targets & bit == 0
+            })
+            .filter_map(|index| ladder.target(index).map(|(_, _, rate)| rate))
+            .max()
+            .filter(|&cost| cost > self.bps)
+        {
+            use crate::sim_metrics::{record_routing_counter, record_routing_work};
+            record_routing_counter("fabric_wan_vp9_over_budget_ladder");
+            record_routing_work("fabric_wan_vp9_excluded_target_bps_sum", cost as usize);
+            record_routing_work("fabric_wan_vp9_applied_share_bps_sum", self.bps as usize);
+        }
+        admitted
     }
 }
 

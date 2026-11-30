@@ -160,6 +160,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sibling_samples_refresh_and_withdraw_without_accepting_stale_budget() {
+        use pulsebeam_core::dd::evidence::{ProjectionContext, TargetSet};
+
+        let mut tx = ProjectionTx {
+            selected: true,
+            ..Default::default()
+        };
+        let origin = Instant::now();
+        let context = ProjectionContext {
+            attachment: 100,
+            active_targets: 0b11,
+        };
+        let demand = |mask| Projection::targets(context, TargetSet::new(mask).unwrap());
+        let [base, upper, union] = [demand(0b01), demand(0b10), demand(0b11)];
+        let sample =
+            |tx: &mut ProjectionTx, n: u32, siblings: [Option<Projection>; 2], expected| {
+                let now = origin + SAMPLE_INTERVAL * (n - 1);
+                let receipts = siblings.map(|projection| {
+                    let (reply, receipt) = oneshot::channel();
+                    reply.send(projection).unwrap();
+                    receipt
+                });
+                tx.step(now, || Vec::from(receipts), |_, _| unreachable!());
+                let mut sent = None;
+                tx.step(
+                    now,
+                    || unreachable!(),
+                    |generation, projection| {
+                        assert!(sent.replace((generation.get(), projection)).is_none());
+                        true
+                    },
+                );
+                assert_eq!(sent, Some((u64::from(n), expected)));
+            };
+        let budget = |n| NonZeroU64::new(n).unwrap();
+
+        sample(&mut tx, 1, [base, upper], union);
+        sample(&mut tx, 2, [base, upper], union);
+        sample(&mut tx, 3, [base, None], base);
+        assert!(!tx.accepts_budget(budget(1)), "two samples behind");
+        assert!(tx.accepts_budget(budget(2)), "one sample behind");
+        assert!(!tx.accepts_budget(budget(2)), "replayed feedback");
+        assert!(tx.accepts_budget(budget(3)));
+        sample(&mut tx, 4, [None, None], None);
+        assert!(!tx.accepts_budget(budget(3)), "demand withdrawn");
+        sample(&mut tx, 5, [base, None], base);
+        assert!(!tx.accepts_budget(budget(4)), "preceding targeting run");
+        assert!(tx.accepts_budget(budget(5)));
+    }
+
+    #[test]
     fn completed_sample_wakes_early_but_backpressure_does_not_spin() {
         let now = Instant::now();
         let mut tx = ProjectionTx {

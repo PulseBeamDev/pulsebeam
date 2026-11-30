@@ -468,7 +468,7 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
                     .await
                     .context("Opus never started across the shared hop")?;
             }
-            receive(
+            let decode = receive(
                 (egress, 7070).into(),
                 host.clone(),
                 &publication,
@@ -479,8 +479,13 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
                     shared_hop: shared_hop.then_some(wan),
                 },
                 || Ok(()),
-            )
-            .await
+            );
+            if shared_hop {
+                tokio::try_join!(decode, observe_shared_hop_budget(wan))?;
+                Ok(())
+            } else {
+                decode.await
+            }
         };
         let audio = async {
             if !shared_hop {
@@ -515,6 +520,50 @@ fn prove_vp9_cold_start(path: Vp9Path) -> anyhow::Result<()> {
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(run_for + 5))
         .map_err(|error| anyhow::anyhow!("VP9 WAN scenario: {error:#}"))
+}
+
+async fn observe_shared_hop_budget((from, to): (SocketAddr, SocketAddr)) -> anyhow::Result<()> {
+    use pulsebeam_runtime::net::shaper::directed_stats;
+
+    let counters = || {
+        [
+            "fabric_wan_vp9_budget_published",
+            "fabric_wan_vp9_over_budget_ladder",
+            "fabric_wan_vp9_excluded_target_bps_sum",
+            "fabric_wan_vp9_applied_share_bps_sum",
+        ]
+        .map(pulsebeam::sim_metrics::routing_counter)
+    };
+    let mut start = None;
+    let mut last = directed_stats(from, to).admitted_udp_bytes;
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let bytes = directed_stats(from, to).admitted_udp_bytes;
+            if bytes > last {
+                let before = *start.get_or_insert_with(counters);
+                let current = counters();
+                let [published, restricted, excluded_bps, share_bps] =
+                    std::array::from_fn(|index| current[index] - before[index]);
+                if published > 0 && restricted > 0 {
+                    anyhow::ensure!(
+                        excluded_bps > share_bps && share_bps > 0,
+                        "WAN budget did not exclude a measured target above its payload share: \
+                         sum of target costs={excluded_bps}, sum of applied shares={share_bps}, \
+                         observations={restricted}"
+                    );
+                    tracing::debug!(published, restricted, excluded_bps, share_bps, bytes,
+                        "shared WAN squeeze published feedback and restricted over-budget VP9 targets");
+                    return Ok(());
+                }
+                last = bytes;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!("no oversubscribed VP9 target budget on the shaped WAN hop: {start:?} -> {:?}; link={:?}", counters(), directed_stats(from, to))
+    })?
 }
 
 #[derive(Default)]
@@ -1529,6 +1578,20 @@ fn install_nodes(
                 .and_then(|plan| plan.control.take()),
             _ => None,
         });
+        let enrolled = match &mut routing {
+            RoutingFixture::Regional(fixture, _) => fixture.enrollment.as_mut().map(|plan| {
+                let restart = (index == 0).then(|| plan.restart.take()).flatten();
+                (plan.reports.clone(), restart)
+            }),
+            _ => None,
+        };
+        let enrolled = std::cell::RefCell::new(enrolled);
+        let max_connections = match &routing {
+            RoutingFixture::Regional(fixture, _) if index == viewer_index => {
+                fixture.recipient_connection_limit
+            }
+            _ => None,
+        };
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
         sim.host(ip, move || {
@@ -1537,14 +1600,24 @@ fn install_nodes(
             let quic = quic.clone();
             let registry = registry.clone();
             let link_control = link_control.borrow_mut().take();
+            let enrolled = enrolled.borrow_mut().take();
             let ports = std::mem::take(&mut *ports.borrow_mut())
                 .into_iter()
                 .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
                 .collect::<Vec<_>>();
             async move {
-                let mut node =
-                    sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), shards)
-                        .with_cluster(options);
+                let builder =
+                    || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), shards);
+                if let Some((reports, restart)) = enrolled {
+                    return regional::run_enrolled_fixture_node(
+                        index, builder, options, ports, reports, restart,
+                    )
+                    .await
+                    .map_err(Into::into);
+                }
+                let mut node = builder()
+                    .with_cluster(options)
+                    .max_connections(max_connections);
                 if let Some(registry) = registry {
                     node = node.with_key_registry(registry);
                 }

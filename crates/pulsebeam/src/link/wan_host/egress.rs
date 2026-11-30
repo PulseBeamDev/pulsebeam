@@ -274,7 +274,7 @@ impl fmt::Debug for WanTx {
 
 #[cfg(test)]
 pub(crate) struct SendFixture {
-    _links: pulsebeam_link::LinkControl<ShardFrame>,
+    links: pulsebeam_link::LinkControl<ShardFrame>,
     receiver: pulsebeam_queue::Receiver<Media>,
 }
 
@@ -302,14 +302,14 @@ impl SendFixture {
             class: media_class(window, Purpose::Live, false),
             sender,
         };
-        (
-            Self {
-                _links: links,
-                receiver,
-            },
-            peer,
-            tx,
-        )
+        (Self { links, receiver }, peer, tx)
+    }
+
+    pub(crate) fn replacement(&mut self, peer: NetworkId, previous: &WanTx) -> WanTx {
+        WanTx {
+            cutoff: self.links.reserve_wan_send(peer).unwrap(),
+            ..previous.clone()
+        }
     }
 
     pub(crate) fn take(&mut self) -> Option<(u64, Option<OmissionRun>)> {
@@ -598,6 +598,10 @@ impl Egress {
                 expires: Instant::from_std(snapshot.valid_until),
             })
         });
+        #[cfg(feature = "sim")]
+        if budget.as_ref().is_some_and(|budget| budget.expires > now) {
+            crate::sim_metrics::record_routing_counter("fabric_wan_vp9_budget_published");
+        }
         inbox.budget.send_replace(budget);
     }
 

@@ -1176,6 +1176,143 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptHistory {
+    Backpressured,
+    MissingUnit,
+    ReceiptLost,
+    ReceiptArrived,
+}
+
+#[test]
+fn two_child_delivery_requires_an_observed_receipt_per_recipient() {
+    let histories = [
+        ReceiptHistory::Backpressured,
+        ReceiptHistory::MissingUnit,
+        ReceiptHistory::ReceiptLost,
+        ReceiptHistory::ReceiptArrived,
+    ];
+    for left in histories {
+        for right in histories {
+            check_two_child_receipts([left, right]);
+        }
+    }
+}
+
+fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
+    let data = Emission::new(Profile::Data, &[]).unwrap();
+    let mut fanout = SourceFanout::new(data);
+    let mut slots = SlotMap::with_key();
+    let receivers = [slots.insert(()), slots.insert(())];
+    let branches = receivers.map(|receiver| fanout.install_branch(receiver, data).unwrap());
+    let now = Instant::now();
+    let expiry = now.checked_add(reliable::LIFETIME).unwrap();
+    let unit = DataExpectation {
+        unit_seq: 17,
+        fragment_count: 2,
+    };
+    let incarnations = [NonZeroU64::MIN, NonZeroU64::MAX];
+    let recipients = || {
+        receivers
+            .into_iter()
+            .zip(branches)
+            .zip(incarnations)
+            .zip(histories)
+    };
+    assert_eq!(
+        fanout.accept_data_expectation_until(now, None, unit, |_, receiver| {
+            recipients().find_map(|(((handle, _), incarnation), _)| {
+                (handle == receiver).then_some(incarnation)
+            })
+        }),
+        Ok(ExpectationAdmission::First)
+    );
+    let mut attempted = std::collections::BTreeSet::new();
+    for _ in receivers {
+        assert_eq!(
+            fanout.tick_data_propagation(now, |branch, receiver, expected, incarnation| {
+                let history = recipients()
+                    .find_map(|((binding, emitted), history)| {
+                        (binding == (receiver, branch) && emitted == incarnation).then_some(history)
+                    })
+                    .unwrap();
+                assert_eq!(expected, unit);
+                assert!(attempted.insert(incarnation));
+                if history == ReceiptHistory::Backpressured {
+                    ExpectationWrite::Backpressured
+                } else {
+                    ExpectationWrite::Queued
+                }
+            }),
+            Some(PropagationStep::Attempted)
+        );
+    }
+    let mut reports = BTreeMap::new();
+    let mut write = |report: DeliveryReport| {
+        assert_eq!(report.unit, unit);
+        assert!(
+            reports
+                .insert(report.branch_incarnation, report.outcome)
+                .is_none()
+        );
+        ExpectationWrite::Queued
+    };
+    for (((receiver, branch), _), history) in recipients() {
+        assert_eq!(
+            fanout.settle_data_propagation(
+                now,
+                unit,
+                branch,
+                receiver,
+                PropagationOutcome::Confirmed
+            ),
+            history != ReceiptHistory::Backpressured
+        );
+    }
+    assert_eq!(fanout.tick_data_delivery(now, &mut write), None);
+    for (((receiver, branch), incarnation), history) in recipients() {
+        if history == ReceiptHistory::ReceiptArrived {
+            assert_eq!(
+                fanout.record_data_receipt(now, unit, branch, receiver, incarnation),
+                Some(ReceiptAcceptance::First)
+            );
+            assert_eq!(
+                fanout.record_data_receipt(now, unit, branch, receiver, incarnation),
+                Some(ReceiptAcceptance::Replay)
+            );
+            assert_eq!(fanout.tick_data_delivery(now, &mut write), Some(()));
+        }
+    }
+    assert_eq!(fanout.tick_data_delivery(now, &mut write), None);
+    for (((receiver, branch), incarnation), history) in recipients() {
+        if history == ReceiptHistory::ReceiptLost {
+            assert_eq!(
+                fanout.record_data_receipt(expiry, unit, branch, receiver, incarnation),
+                None
+            );
+        }
+        if history != ReceiptHistory::ReceiptArrived {
+            assert_eq!(fanout.tick_data_delivery(expiry, &mut write), Some(()));
+        }
+    }
+    assert_eq!(fanout.tick_data_delivery(expiry, &mut write), None);
+    let expected: BTreeMap<_, _> = incarnations
+        .into_iter()
+        .zip(histories)
+        .map(|(incarnation, history)| {
+            (
+                incarnation,
+                if history == ReceiptHistory::ReceiptArrived {
+                    DeliveryOutcome::Confirmed
+                } else {
+                    DeliveryOutcome::Unknown
+                },
+            )
+        })
+        .collect();
+    assert_eq!(reports, expected, "{histories:?}");
+}
+
 #[test]
 fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() {
     use pulsebeam_core::fabric::Extension;

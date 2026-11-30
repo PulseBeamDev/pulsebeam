@@ -3181,8 +3181,7 @@ impl Agent {
                 let revision = renewal.credential.revision;
                 self.snapshot.accepted_credential_revision = Some(revision);
                 active.credential = renewal.credential;
-                // Permission retirement ends the server reference, not the caller's collection.
-                active.state.retry_revoked_selectors();
+                active.state.accept_subscription_grant(revision);
                 self.bump_snapshot();
                 self.notifications.push_back(Notification::SnapshotChanged);
                 self.credential_accepted(revision);

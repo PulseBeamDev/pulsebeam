@@ -64,28 +64,6 @@ fn replay(tcp_only: bool) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("capacity replay (ICE-TCP only: {tcp_only}): {error:#}"))
 }
 
-struct CreationStatus {
-    http: Box<dyn AsyncHttpClient>,
-    observed: mpsc::Sender<StatusCode>,
-}
-
-impl AsyncHttpClient for CreationStatus {
-    fn execute(
-        &self,
-        request: pulsebeam_core::net::HttpRequest,
-    ) -> pulsebeam_core::net::HttpResult<'_> {
-        Box::pin(async move {
-            let create =
-                request.uri().path() == "/api/v1/native" && request.method() == http::Method::POST;
-            let response = self.http.execute(request).await?;
-            if create {
-                let _ = self.observed.try_send(response.status());
-            }
-            Ok(response)
-        })
-    }
-}
-
 fn token(id: &str, actions: &[&str]) -> anyhow::Result<String> {
     let expiry = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -116,7 +94,7 @@ fn join(
     config.media.video_input = VideoInput::EncodedH264;
     let http = create_http_client();
     let http: Box<dyn AsyncHttpClient> = match statuses {
-        Some(observed) => Box::new(CreationStatus { http, observed }),
+        Some(observed) => Box::new(ObserveCreationStatus { http, observed }),
         None => http,
     };
     let host = host.clone();

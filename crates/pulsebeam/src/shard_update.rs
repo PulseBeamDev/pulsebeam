@@ -65,6 +65,28 @@ impl TrackPlan {
         }
     }
 
+    pub(crate) fn has_exact_compilation(&self) -> bool {
+        let matches = |address, route: &CompiledRoute| {
+            address == route.address && route.targets_local_route()
+        };
+        self.remote.len() == self.compiled_remote.len()
+            && self
+                .remote
+                .iter()
+                .copied()
+                .zip(&self.compiled_remote)
+                .all(|(address, route)| matches(address, route))
+            && match (self.reverse_route, &self.compiled_reverse) {
+                (None, None) => true,
+                (Some(address), Some(route)) => matches(address, route),
+                _ => false,
+            }
+            && self
+                .compiled_network_reverse
+                .as_ref()
+                .is_none_or(|route| route.tx.local_delivery_tag().is_none())
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         fn distinct<K: Copy + Eq + std::hash::Hash>(values: &[K]) -> bool {
             let mut seen = HashSet::with_capacity(values.len());

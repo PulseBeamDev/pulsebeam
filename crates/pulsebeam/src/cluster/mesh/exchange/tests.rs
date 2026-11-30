@@ -21,6 +21,76 @@ async fn send(exchange: &Exchange, peer: &mut Outbound, now: Instant) -> Box<[u8
         .0
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
+    assert_eq!(MAX_MEMBERS, 64);
+    let now = Instant::now();
+    let local = member();
+    let known = member();
+    let extra = member();
+    let cost = default_link_cost();
+    let links = BTreeMap::from([(known, cost), (extra, cost)]);
+    let mut exchange = Exchange::new(local, Role::Router, now);
+    let mut known_exchange = Exchange::new(known, Role::Gateway, now);
+    let mut known_lane = Outbound::new(local, Role::Router);
+    let known_inbound = Outbound::new(known, Role::Gateway);
+    let back = BTreeMap::from([(local, cost)]);
+    known_exchange.reconcile(back.clone(), now);
+    assert!(exchange.receive(
+        &known_inbound,
+        &send(&known_exchange, &mut known_lane, now).await,
+        now
+    ));
+    exchange.reconcile(links.clone(), now);
+    assert_eq!(exchange.path(known), Some([known].as_slice()));
+
+    // Ordinary announcements fill the table. The local advertisement counts
+    // toward the limit even though the rest arrived over adjacent lanes.
+    let mut extra_exchange = Exchange::new(extra, Role::Gateway, now);
+    for admitted in 3..=MAX_MEMBERS {
+        let origin = member();
+        let mut sender = Exchange::new(origin, Role::Gateway, now);
+        sender.reconcile(BTreeMap::new(), now);
+        let frame = send(&sender, &mut Outbound::new(local, Role::Router), now).await;
+        assert!(exchange.receive(&Outbound::new(origin, Role::Gateway), &frame, now));
+        assert_eq!(exchange.records.len(), admitted);
+    }
+    extra_exchange.reconcile(back.clone(), now);
+    let frame = send(
+        &extra_exchange,
+        &mut Outbound::new(local, Role::Router),
+        now,
+    )
+    .await;
+    assert!(exchange.receive(&Outbound::new(extra, Role::Gateway), &frame, now));
+    exchange.reconcile(links.clone(), now);
+    assert_eq!(exchange.records.len(), MAX_MEMBERS);
+    assert!(!exchange.records.contains_key(&extra.node));
+    assert_eq!(exchange.path(extra), None);
+    assert_eq!(exchange.path(known), Some([known].as_slice()));
+
+    let later = now + FRESH;
+    exchange.reconcile(links.clone(), later);
+    assert_eq!(exchange.path(known), None);
+    known_exchange.reconcile(back, later);
+    assert!(exchange.receive(
+        &known_inbound,
+        &send(&known_exchange, &mut known_lane, later).await,
+        later
+    ));
+    exchange.reconcile(links, later);
+    assert_eq!(exchange.path(known), Some([known].as_slice()));
+    assert_eq!(exchange.records.len(), MAX_MEMBERS);
+    assert_eq!(
+        exchange
+            .records
+            .values()
+            .filter(|record| record.fresh_until > later)
+            .count(),
+        2
+    );
+}
+
 #[test]
 fn protection_does_not_use_an_expired_standby_between_reconciliations() {
     let (publisher, relay, edge) = (member(), member(), member());

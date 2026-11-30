@@ -69,6 +69,20 @@ struct NativeQuic {
     tls: pulsebeam_agent_quic::transport::ServerConfig,
 }
 
+/// The generation and media pin of an enrolled node on a simulated authenticated lane.
+#[cfg(feature = "sim")]
+#[derive(Clone, Copy)]
+pub struct SimRegionalBoot {
+    pub generation: std::num::NonZeroU64,
+    pub media_leaf: pulsebeam_link::PeerFingerprint,
+}
+
+#[cfg(feature = "sim")]
+type SimEnrolledPort = (
+    crate::cluster::SimLinkCost,
+    pulsebeam_runtime::sync::mpsc::Receiver<(SimRegionalBoot, pulsebeam_link::PeerControl)>,
+);
+
 pub struct NodeBuilder {
     #[cfg(test)]
     runtime_control:
@@ -79,6 +93,10 @@ pub struct NodeBuilder {
     sim_ownership_peer: Option<SimOwnershipPeer>,
     #[cfg(feature = "sim")]
     sim_regional_ports: BTreeMap<pulsebeam_core::identity::NodeId, crate::cluster::mesh::Port>,
+    #[cfg(feature = "sim")]
+    sim_enrolled_ports: BTreeMap<pulsebeam_core::identity::NodeId, SimEnrolledPort>,
+    #[cfg(feature = "sim")]
+    sim_regional_boot: Option<pulsebeam_runtime::sync::oneshot::Sender<SimRegionalBoot>>,
     #[cfg(feature = "sim")]
     sim_standby_control: Option<
         pulsebeam_runtime::sync::mpsc::Sender<crate::control::controller::SimStandbyControl>,
@@ -108,7 +126,6 @@ pub struct NodeBuilder {
     operator_socket: bool,
     operator_listener: Option<std::os::unix::net::UnixListener>,
     provisioned_peers: Vec<ProvisionedPeer>,
-    #[cfg(not(feature = "sim"))]
     enrolled_boot: Option<(
         crate::cluster::admission::LocalBoot,
         Vec<crate::cluster::EnrolledPeer>,
@@ -159,6 +176,10 @@ impl NodeBuilder {
             #[cfg(feature = "sim")]
             sim_regional_ports: BTreeMap::new(),
             #[cfg(feature = "sim")]
+            sim_enrolled_ports: BTreeMap::new(),
+            #[cfg(feature = "sim")]
+            sim_regional_boot: None,
+            #[cfg(feature = "sim")]
             sim_standby_control: None,
             data_threads: 1,
             shard_runtime: ExecutionConfig::default(),
@@ -183,7 +204,6 @@ impl NodeBuilder {
             operator_socket: false,
             operator_listener: None,
             provisioned_peers: Vec::new(),
-            #[cfg(not(feature = "sim"))]
             enrolled_boot: None,
             publisher_handoff_store: None,
             link_listen: None,
@@ -538,6 +558,38 @@ impl NodeBuilder {
         self
     }
 
+    /// Supply node-local UTC samples from virtual time. `None` models reference loss.
+    #[cfg(feature = "sim")]
+    pub fn sim_utc_reference(mut self, sample: fn() -> Option<i64>) -> Self {
+        self.time_source = crate::clock::reference::Source::VirtualReference { sample };
+        self
+    }
+
+    /// Attach the simulator's authenticated control carrier. Received boots are
+    /// still admitted by the production generation-floor owner before use.
+    #[cfg(feature = "sim")]
+    pub fn with_sim_enrolled_regional_port(
+        mut self,
+        peer: pulsebeam_core::identity::NodeId,
+        cost: crate::cluster::SimLinkCost,
+        sessions: pulsebeam_runtime::sync::mpsc::Receiver<(
+            SimRegionalBoot,
+            pulsebeam_link::PeerControl,
+        )>,
+    ) -> Self {
+        self.sim_enrolled_ports.insert(peer, (cost, sessions));
+        self
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn with_sim_regional_boot_report(
+        mut self,
+        report: pulsebeam_runtime::sync::oneshot::Sender<SimRegionalBoot>,
+    ) -> Self {
+        self.sim_regional_boot = Some(report);
+        self
+    }
+
     /// Consumes the builder and runs the node until `shutdown` is cancelled.
     pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {
         let Some(options) = self.cluster.take() else {
@@ -574,12 +626,8 @@ impl NodeBuilder {
             );
         }
         let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
-        #[cfg(not(feature = "sim"))]
         let enrolled = options.enrolled_peers.clone();
-        let membership = crate::cluster::Service::start(options).await?;
-        #[cfg(not(feature = "sim"))]
-        let mut membership = membership;
-        #[cfg(not(feature = "sim"))]
+        let mut membership = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
             self.region_tree
                 .as_mut()
@@ -781,7 +829,6 @@ impl NodeBuilder {
 
         let mut tcp_service = None;
         let mut link_results = Vec::new();
-        #[cfg(not(feature = "sim"))]
         let mut boot_results = Vec::new();
         let result: Result<()> = async {
         let mut tcp_rxs = Vec::with_capacity(shard_count);
@@ -876,7 +923,6 @@ impl NodeBuilder {
         let wall_anchor = WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now());
         let initial_global_clock = global_clock.snapshot();
         let mut clock_senders = Vec::with_capacity(shard_count);
-        #[cfg(not(feature = "sim"))]
         let discovery_clock = self.enrolled_boot.as_ref().map(|_| {
             let (tx, rx) = pulsebeam_queue::bounded(std::num::NonZeroUsize::MIN);
             clock_senders.push(tx);
@@ -1029,7 +1075,6 @@ impl NodeBuilder {
         let member = |(node, generation)| crate::cluster::mesh::Member { node, generation };
         if let Some(tree) = &self.region_tree {
             let identity = self.provisioned_peers.first().map(|local| (member(local.local), &local.receipt_key));
-            #[cfg(not(feature = "sim"))]
             let identity = identity.or_else(|| self.enrolled_boot.as_ref().and_then(|(boot, peers)| {
                 Some((boot.member, &peers.first()?.receipt_key))
             }));
@@ -1037,9 +1082,19 @@ impl NodeBuilder {
             controller.set_region_tree(local, tree.clone(), clock_origin, self.protected_base_stream_bps);
             controller.set_regional_media_key(key)?;
         }
-        #[cfg(not(feature = "sim"))]
+        #[cfg(feature = "sim")]
+        let mut sim_enrolled_ports = self.sim_enrolled_ports;
         if let Some((boot, enrolled)) = self.enrolled_boot {
-            use crate::cluster::{admission::{DiscoveryBroker, MediaCredentials}, mesh::LinkCost, regional::Adjacency};
+            use crate::cluster::admission::{DiscoveryBroker, MediaCredentials};
+            #[cfg(not(feature = "sim"))]
+            use crate::cluster::{mesh::LinkCost, regional::Adjacency};
+            #[cfg(feature = "sim")]
+            if let Some(report) = self.sim_regional_boot {
+                let _ = report.send(SimRegionalBoot {
+                    generation: boot.member.generation,
+                    media_leaf: boot.media.fingerprint(),
+                });
+            }
             let tree = self.region_tree.as_ref().context("boot admission requires a region tree")?;
             let (candidates, candidate_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
             let (admitted, admission_rx) = pulsebeam_runtime::sync::mpsc::channel(enrolled.len());
@@ -1052,10 +1107,23 @@ impl NodeBuilder {
             )?;
             for mut peer in enrolled {
                 let scope = tree.enrolled_adjacency(boot.member.node, peer.remote.0).context("missing enrolled adjacency")?;
-                let config = peer.regional_control.take().context("enrolled adjacency requires regional TLS")?;
-                let cost = LinkCost::Fixed(config.link_cost);
-                let adjacency = Adjacency::open_boot(config, boot.member, peer.remote.0, peer.authority_epoch, boot.media.fingerprint(), tree)
-                    .await.context("initializing enrolled regional control adjacency")?;
+                #[cfg(not(feature = "sim"))]
+                let (cost, adjacency) = {
+                    let config = peer.regional_control.take().context("enrolled adjacency requires regional TLS")?;
+                    let cost = LinkCost::Fixed(config.link_cost);
+                    let adjacency = Adjacency::open_boot(config, boot.member, peer.remote.0, peer.authority_epoch, boot.media.fingerprint(), tree)
+                        .await.context("initializing enrolled regional control adjacency")?;
+                    (cost, adjacency)
+                };
+                #[cfg(feature = "sim")]
+                let (cost, sessions) = {
+                    anyhow::ensure!(peer.regional_control.is_none(), "regional TLS sockets require native execution");
+                    let (cost, sessions) = sim_enrolled_ports.remove(&peer.remote.0)
+                        .context("missing enrolled simulated control port")?;
+                    (crate::cluster::mesh::LinkCost::Sim(cost), sessions)
+                };
+                #[cfg(feature = "sim")]
+                let remote = peer.remote.0;
                 let (host, provisioner) = crate::link::wan_host::Service::bind(peer.listen, clock_origin, peer.protected_egress_bps)
                     .await.context("binding enrolled Fabric WAN UDP")?;
                 hosts.push(SocketHost::Wan(host));
@@ -1071,7 +1139,10 @@ impl NodeBuilder {
                 let sender = candidates.clone();
                 let cancel = shutdown.clone();
                 control_tasks.spawn(async move {
+                    #[cfg(not(feature = "sim"))]
                     let result = adjacency.run_boot(clock_origin, sender, cancel.child_token()).await;
+                    #[cfg(feature = "sim")]
+                    let result = run_sim_enrolled_sessions(remote, sessions, sender, cancel.child_token()).await;
                     if result.is_err() { cancel.cancel(); }
                     let _ = report.send(result);
                 });
@@ -1137,7 +1208,7 @@ impl NodeBuilder {
             }
         }
         #[cfg(feature = "sim")]
-        anyhow::ensure!(sim_regional_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
+        anyhow::ensure!(sim_regional_ports.is_empty() && sim_enrolled_ports.is_empty(), "simulated regional port requires a provisioned adjacency");
         for host in hosts {
             let cancellation = shutdown.child_token();
             let node_shutdown = shutdown.clone();
@@ -1277,7 +1348,6 @@ impl NodeBuilder {
                 .context("Link host task stopped without reporting")?
                 .context("Link UDP host failed")?;
         }
-        #[cfg(not(feature = "sim"))]
         for result in boot_results {
             result
                 .await
@@ -1293,6 +1363,42 @@ impl NodeBuilder {
 
 pub struct NodeContext {
     pub rng: pulsebeam_runtime::rand::Rng,
+}
+
+#[cfg(feature = "sim")]
+async fn run_sim_enrolled_sessions(
+    remote: pulsebeam_core::identity::NodeId,
+    mut sessions: pulsebeam_runtime::sync::mpsc::Receiver<(
+        SimRegionalBoot,
+        pulsebeam_link::PeerControl,
+    )>,
+    sender: pulsebeam_runtime::sync::mpsc::Sender<crate::cluster::admission::BootSession>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    use crate::cluster::{admission::BootSession, mesh::Member};
+
+    loop {
+        let (boot, control) = pulsebeam_runtime::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            session = sessions.recv() => match session {
+                Some(session) => session,
+                None => return Ok(()),
+            }
+        };
+        let candidate = BootSession {
+            peer: Member {
+                node: remote,
+                generation: boot.generation,
+            },
+            media_leaf: boot.media_leaf,
+            session: boot.media_leaf.to_bytes(),
+            control,
+        };
+        pulsebeam_runtime::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            result = sender.send(candidate) => result.context("simulated regional admission closed")?,
+        }
+    }
 }
 
 async fn bind_udp_socket(

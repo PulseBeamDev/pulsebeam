@@ -363,10 +363,15 @@ impl FabricIngress {
                 let before = members.len();
                 members.retain(|member| authorized(*member));
                 if before != members.len() {
-                    for child in children {
-                        child.lifetime.fence();
+                    if members.is_empty() {
+                        for child in children {
+                            child.lifetime.fence();
+                        }
+                        repairs.clear();
+                    } else {
+                        // The receive children belong to the source, not any one viewer.
+                        repairs.retain(|repair| members.contains(&repair.target.destination));
                     }
-                    repairs.clear();
                 }
             }
             Self::Publisher { .. } => {}

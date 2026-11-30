@@ -451,6 +451,7 @@ impl Options {
                 }),
                 "regional boot keys must match the enrolled node receipt keys"
             );
+            #[cfg(not(feature = "sim"))]
             ensure!(
                 self.enrolled_peers
                     .iter()

@@ -12,8 +12,10 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.tom
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
+ROUTED_RECOVERY_CASE = "tests::native_runtime::provisioned::regional::recovery::routed_media_recovery"
 REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
 REGIONAL_DISCOVERY_CASE = "tests::native_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
+REGIONAL_SCALE_CASE = "tests::native_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity"
 
 # Compile the same external services module independently while migrating the
 # fixture consumers. This does not qualify the integrated SFU scenario.
@@ -117,6 +119,9 @@ py_test(
         "$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS),
         "--exclude-prefix", "tests::native_runtime::provisioned::regional::replay::",
         "--exclude-prefix", REGIONAL_DISCOVERY_CASE,
+        "--exclude-prefix", REGIONAL_SCALE_CASE,
+        "--exclude-prefix", ROUTED_RECOVERY_CASE,
+        "--exclude-prefix", "tests::native_runtime::application_profile::capacity::node_capacity_",
     ] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
@@ -125,6 +130,25 @@ py_test(
     size = "large",
     tags = ["cpu:%s" % SIMULATION_JOBS],
     exec_properties = {"cpu_count": str(SIMULATION_JOBS), "memory_kb": str(SIMULATION_JOBS * 1024 * 1024)},
+)
+
+py_test(
+    name = "regional_room_scale",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--exact", "--filter", REGIONAL_SCALE_CASE] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+test_suite(
+    name = "regional_scale_contract",
+    tests = [
+        ":node_capacity_replay",
+        ":regional_room_scale",
+        "//crates/pulsebeam:cluster_tests",
+        "//crates/pulsebeam:unit_tests",
+    ],
 )
 
 # media_fast already runs this case. Keep the exact replay available to the source proof suite.
@@ -150,6 +174,71 @@ py_test(
     args = [
         "$(rootpath :sim_binary)", "--exact", "--seed", "1",
         "--filter", "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//crates/pulsebeam:__pkg__"],
+)
+
+# Both exact worlds also run in media_fast.
+py_test(
+    name = "weighted_fanout_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
+        "--filter", "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+)
+
+test_suite(
+    name = "routed_fanout_contract",
+    tests = [":weighted_fanout_replay", ":branch_lifetime_replay"],
+)
+
+# These production-backed decoder witnesses also run in media_fast.
+py_test(
+    name = "shard_plan_delivery_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
+        "--filter", "tests::video::whole_source_fabric_h264_reaches_native_decoder",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//crates/pulsebeam:__pkg__"],
+)
+
+py_test(
+    name = "shard_plan_replay",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
+        "--filter", "tests::video::whole_source_fabric_h264_survives_local_plan_churn",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+    tags = ["manual"],
+    visibility = ["//crates/pulsebeam:__pkg__"],
+)
+
+# media_fast already runs the scenario; expose the exact seed for the WAN demand proof.
+py_test(
+    name = "wan_demand_shared_hop",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)",
+        "--exact",
+        "--seed", "1",
+        "--filter", "tests::native_runtime::provisioned::provisioned_wan_shared_hop_keeps_opus_and_vp9_base_playing",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
@@ -211,9 +300,54 @@ py_test(
     size = "small",
 )
 
+py_test(
+    name = "data_receipt_expiry",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)",
+        "--filter", "tests::native_runtime::provisioned::local_ordered_cross_shard_delivery_and_repair",
+        "--exact",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+py_test(
+    name = "routed_media_recovery",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--filter", ROUTED_RECOVERY_CASE, "--exact", "--seed", "1"] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+test_suite(
+    name = "regional_receipt_history",
+    tests = [":routed_media_recovery", "//agents/pulsebeam-agent-quic:data_receipt_contract"],
+)
+
 test_suite(
     name = "regional_discovery_histories",
     tests = [":regional_discovery_reconnect", "//crates/pulsebeam:catalog_watch_contract"],
+)
+
+py_test(
+    name = "regional_viewer_authorization_cutoff",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = [
+        "$(rootpath :sim_binary)",
+        "--filter", "tests::native_runtime::provisioned::regional::authorization::protected_viewer_loses_media_after_subscribe_authority_cutoff",
+        "--exact",
+    ] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
+test_suite(
+    name = "authorization_cutoff_contract",
+    tests = [":regional_viewer_authorization_cutoff", ":regional_discovery_reconnect"],
 )
 
 py_test(
@@ -407,7 +541,7 @@ test_suite(
     name = "fast",
     tests = [
         ":admission_refinement", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
-        ":regional_discovery_reconnect", "//agents/pulsebeam-agent-quic:data_receipt_contract",
+        ":regional_discovery_reconnect", ":regional_receipt_history", ":regional_room_scale",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

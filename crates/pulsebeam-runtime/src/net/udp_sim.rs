@@ -41,14 +41,14 @@ impl HostIo {
             member,
             mode,
             pending: None,
-            network: Network::new(socket, false),
+            network: Network::new(socket, None),
             local_addr,
         })
     }
 }
 
 impl Network {
-    fn new(socket: Arc<UdpSocket>, directed: bool) -> Rc<Self> {
+    fn new(socket: Arc<UdpSocket>, directed: Option<SocketAddr>) -> Rc<Self> {
         let network = Rc::new(Self {
             socket,
             shaper: shaper::Shaper::default(),
@@ -73,9 +73,10 @@ impl Network {
                 let Some(network) = weak.upgrade() else { break };
                 let mut shaper = network.shaper.clone();
                 for (destination, payload) in shaper.drain_due(tokio::time::Instant::now()) {
-                    // Preserve the host link's impairment stream: duplication is
-                    // sampled only for pass-through sends, not queued releases.
-                    if directed || !shaper.should_drop_packet(destination.ip()) {
+                    if let Some(source) = directed {
+                        let _ = send_directed(&network.socket, source, destination, &payload);
+                    } else if !shaper.should_drop_packet(destination.ip()) {
+                        // Host link duplication is sampled only for pass-through sends.
                         let _ = network.socket.try_send_to(&payload, destination);
                     }
                 }
@@ -105,7 +106,7 @@ pub async fn bind_directed_udp_socket(
     let socket = UdpSocket::bind(interface).await?;
     let local_addr = SocketAddr::new(options.local_addr.ip(), socket.local_addr()?.port());
     let direct = DirectedIo {
-        network: Network::new(Arc::new(socket), true),
+        network: Network::new(Arc::new(socket), Some(local_addr)),
         local_addr,
         readiness: RefCell::new(None),
     };
@@ -168,17 +169,29 @@ impl Io for DirectedIo {
             entry.destination,
             entry.payload,
         ) {
-            shaper::Shaped::PassThrough => self
-                .network
-                .socket
-                .try_send_to(entry.payload, entry.destination)
-                .map(|_| ()),
+            shaper::Shaped::PassThrough => send_directed(
+                &self.network.socket,
+                self.local_addr,
+                entry.destination,
+                entry.payload,
+            ),
             shaper::Shaped::Absorbed => {
                 self.network.wake.notify_one();
                 Ok(())
             }
         }
     }
+}
+
+fn send_directed(
+    socket: &UdpSocket,
+    source: SocketAddr,
+    destination: SocketAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    socket.try_send_to(payload, destination)?;
+    shaper::record_directed_udp(source, destination, payload);
+    Ok(())
 }
 
 fn offer(
@@ -459,6 +472,11 @@ mod tests {
             let mut other = bind().await?.activate()?;
             let (source, destination, sibling) =
                 (from.local_addr(), to.local_addr(), other.local_addr());
+            let observed = Rc::new(RefCell::new(Vec::new()));
+            let capture = observed.clone();
+            let _observation = shaper::observe_directed_udp(move |from, to, payload| {
+                capture.borrow_mut().push((from, to, payload.len()));
+            });
             let before = shaper::directed_stats(source, destination);
             shaper::set_directed_capacity(
                 source,
@@ -503,6 +521,16 @@ mod tests {
                 assert_eq!(packet.source, expected);
                 assert_eq!(packet.payload, b"1234567890");
             }
+            let mut sends = observed.take();
+            sends.sort_unstable();
+            let mut expected = [
+                (source, destination, 10),
+                (source, sibling, 10),
+                (destination, source, 10),
+                (destination, source, 10),
+            ];
+            expected.sort_unstable();
+            assert_eq!(sends, expected);
             shaper::remove_directed_link(source, destination);
             Ok(())
         });

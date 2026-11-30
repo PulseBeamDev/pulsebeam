@@ -646,6 +646,21 @@ test_suite(
     tests = [":protection_envelope_numeric_proof", ":protection_envelope_owner"],
 )
 
+py_test(
+    name = "protected_path_receiver_model",
+    srcs = ["qa/protected_path_model.py"],
+    main = "qa/protected_path_model.py",
+    size = "small",
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+test_suite(
+    name = "protected_path_model",
+    tests = [":protected_path_receiver_model", ":protection_envelope_owner"],
+)
+
 verus_proof_test(
     name = "media_permit_admission_proof",
     main = "qa/media_permit/permit_check_contract.py",
@@ -654,8 +669,8 @@ verus_proof_test(
 
 py_test(
     name = "media_permit_owner",
-    srcs = ["qa/media_permit/permit_check_owner.py"],
-    main = "qa/media_permit/permit_check_owner.py",
+    srcs = ["qa/exact_rust_witnesses.py"],
+    main = "qa/exact_rust_witnesses.py",
     args = [
         "$(rootpath :unit_tests)",
         "control::controller::regional_routing::media_permit::tests::media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry",
@@ -671,8 +686,8 @@ test_suite(
 
 py_test(
     name = "branch_transport_owner",
-    srcs = ["qa/media_permit/permit_check_owner.py"],
-    main = "qa/media_permit/permit_check_owner.py",
+    srcs = ["qa/exact_rust_witnesses.py"],
+    main = "qa/exact_rust_witnesses.py",
     args = [
         "$(rootpath :transport_conformance)",
         "control::link::wan::tests::wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_close",
@@ -689,6 +704,100 @@ test_suite(
         ":media_permit_proof",
         "//crates/pulsebeam-simulator:branch_lifetime_replay",
     ],
+)
+
+py_test(
+    name = "shard_plan_owner",
+    srcs = ["qa/shard_plan_contract.py"],
+    main = "qa/shard_plan_contract.py",
+    size = "small",
+    args = ["$(rootpath :unit_tests)"],
+    data = [":unit_tests"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+)
+
+test_suite(
+    name = "shard_plan_proof",
+    tests = [
+        ":shard_plan_owner",
+        "//crates/pulsebeam-simulator:shard_plan_delivery_replay",
+        "//crates/pulsebeam-simulator:shard_plan_replay",
+    ],
+)
+
+[
+    py_test(
+        name = name,
+        srcs = ["qa/exact_rust_witnesses.py"],
+        main = "qa/exact_rust_witnesses.py",
+        size = "small",
+        args = ["$(rootpath %s)" % owner] + witnesses,
+        data = [owner],
+        target_compatible_with = ["@platforms//os:linux"],
+        visibility = ["//visibility:private"],
+    )
+    for name, owner, witnesses in [
+        ("data_receipt_fanout_owner", ":unit_tests", [
+            "route::fabric::local::tests::reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff",
+            "route::fabric::local::tests::reliable_expectations_settle_wholly_missing_units_without_extending_retention",
+            "route::fabric::local::tests::reliable_propagation_retries_and_settles_only_the_current_exact_child",
+            "route::fabric::local::tests::two_child_delivery_requires_an_observed_receipt_per_recipient",
+            "route::fabric::hop_expectations::tests::replay_does_not_add_or_confirm_a_replacement_hop",
+            "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
+        ]),
+        ("data_receipt_wire_owner", "//crates/pulsebeam-proto:default_unit_tests", [
+            "data_control::tests::literal_expectation_preserves_zero_identity_and_matches_exact_lifetime",
+            "data_control::tests::repair_identity_and_publisher_admission_are_not_delivery_receipts",
+        ]),
+    ]
+]
+
+test_suite(
+    name = "data_receipt_model",
+    tests = [
+        ":data_receipt_fanout_owner",
+        ":data_receipt_wire_owner",
+        "//crates/pulsebeam-simulator:data_receipt_expiry",
+    ],
+)
+
+py_test(
+    name = "wan_demand_owner",
+    srcs = ["qa/exact_rust_witnesses.py"],
+    main = "qa/exact_rust_witnesses.py",
+    size = "small",
+    args = [
+        "$(rootpath :unit_tests)",
+        "control::link::wan::target_demand::tests::sibling_samples_refresh_and_withdraw_without_accepting_stale_budget",
+        "route::fabric::relay::tests::sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement",
+        "route::fabric::target_demand::tests::refresh_extends_only_the_current_generation_and_replay_cannot_change_it",
+        "track::wan_budget::tests::budget_filters_measured_cost_but_retains_base_by_geometry",
+    ],
+    data = [":unit_tests"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:private"],
+)
+
+test_suite(
+    name = "wan_demand_proof",
+    tests = [":wan_demand_owner", "//crates/pulsebeam-simulator:wan_demand_shared_hop"],
+)
+
+py_test(
+    name = "dd_projection_sfu_owner",
+    srcs = ["qa/exact_rust_witnesses.py"],
+    main = "qa/exact_rust_witnesses.py",
+    size = "small",
+    args = [
+        "$(rootpath :unit_tests)",
+        "route::fabric::local::tests::ordered_filter_compacts_only_qualified_omissions",
+        "route::fabric::local::tests::filtered_gap_suspends_without_holding_opaque_whole_source",
+        "route::fabric::local::tests::stale_filtered_head_fences_live_continuation_until_fresh_entry",
+    ],
+    data = [":unit_tests"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//crates/pulsebeam-core:__pkg__"],
 )
 
 filegroup(

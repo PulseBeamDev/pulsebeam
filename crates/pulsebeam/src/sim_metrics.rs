@@ -16,6 +16,7 @@
 //! Thread-local storage isolates parallel simulations driven on separate threads.
 //! Compiled only under the `sim` feature.
 
+pub mod regional_permit;
 pub mod wan_repair;
 
 use pulsebeam_runtime::{sync::oneshot, time::Instant};

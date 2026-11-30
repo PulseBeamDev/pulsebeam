@@ -128,7 +128,8 @@ impl Service {
         #[cfg(feature = "sim")]
         anyhow::ensure!(
             options.topology == Topology::SingleNode
-                || (!options.ownership_peers.is_empty() && options.seeds.is_empty()),
+                || ((!options.ownership_peers.is_empty() || !options.enrolled_peers.is_empty())
+                    && options.seeds.is_empty()),
             "multi-node simulation requires provisioned ownership and no gossip seeds"
         );
         let data_dir = options.data_dir.clone();

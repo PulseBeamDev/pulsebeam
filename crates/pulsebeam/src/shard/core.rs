@@ -2243,16 +2243,10 @@ impl ShardExecution {
         let cost = match &operation.plan {
             Some(plan) => {
                 debug_assert!(plan.is_valid());
-                debug_assert_eq!(
-                    plan.remote.len(),
-                    plan.compiled_remote.len(),
-                    "remote plans must be compiled by the controller"
-                );
-                debug_assert_eq!(
-                    plan.reverse_route.is_some(),
-                    plan.compiled_reverse.is_some(),
-                    "reverse plans must be compiled by the controller"
-                );
+                if !plan.has_exact_compilation() {
+                    tracing::warn!("ignored a plan whose compiled destinations do not match");
+                    return 0;
+                }
                 let local: Vec<_> = plan
                     .local
                     .iter()
@@ -5551,26 +5545,44 @@ mod wrong_owner_tests {
             .install_track(publication_id, None, None, None);
         let mut control =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
+        use pulsebeam_link::{Destination, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
         let (port, _rx) = control.create_port().unwrap();
-        // Plan installation treats compiled handles opaquely; transport behavior
-        // is covered by Link's two-association tests, not duplicated here.
-        let mut compiled = |slot| {
-            let address =
-                crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, slot), 1);
-            let (_, tx) = control
-                .bind_send(pulsebeam_link::Destination::Local {
-                    port,
-                    tag: crate::link::delivery_tag(address),
-                })
-                .unwrap();
-            crate::shard_update::CompiledRoute {
-                address,
-                tx,
-                clock_origin: origin,
-            }
+        let address = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 1), 1);
+        let (_, tx) = control
+            .bind_send(Destination::Local {
+                port,
+                tag: crate::link::delivery_tag(address),
+            })
+            .unwrap();
+        let local = crate::shard_update::CompiledRoute {
+            address,
+            tx,
+            clock_origin: origin,
         };
-        let local = compiled(1);
-        let reverse = compiled(2);
+        let credential = SecretCredential::generate().unwrap();
+        let peer = control
+            .open_network(
+                NetworkPeer {
+                    endpoint: "127.0.0.1:17001".parse().unwrap(),
+                    expected_peer: credential.fingerprint(),
+                    credential,
+                    role: PeerRole::Initiator,
+                    class: NetworkClass::Wan,
+                },
+                crate::link::ReverseCodec,
+            )
+            .unwrap();
+        let (_, tx) = control
+            .bind_send(Destination::Network {
+                peer,
+                address: pulsebeam_link::NodeRouteKey::from_bytes([1, 0, 0, 0]),
+            })
+            .unwrap();
+        let reverse = crate::shard_update::CompiledRoute {
+            address: crate::route::NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
+            tx,
+            clock_origin: origin,
+        };
         let plan = crate::shard_update::TrackPlan {
             remote: vec![local.address],
             reverse_route: Some(local.address),
@@ -5583,9 +5595,25 @@ mod wrong_owner_tests {
             core.execution
                 .apply_plan(&crate::shard_update::TrackPlanUpdate {
                     publication_id,
-                    plan: Some(plan)
+                    plan: Some(plan.clone())
                 }),
             2
+        );
+
+        // The candidate has a different epoch, but kept the previous Link
+        // binding. Matching cardinality must not let it replace the live plan.
+        let mut wrong = plan;
+        let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
+        wrong.remote[0] = wrong_address;
+        wrong.compiled_remote[0].address = wrong_address;
+        wrong.compiled_network_reverse = None;
+        assert_eq!(
+            core.execution
+                .apply_plan(&crate::shard_update::TrackPlanUpdate {
+                    publication_id,
+                    plan: Some(wrong),
+                }),
+            0
         );
         let installed = core.execution.plans.get(handle).unwrap();
         assert_eq!(installed.remote, vec![local]);
@@ -5669,12 +5697,23 @@ mod wrong_owner_tests {
             1,
             crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
         );
+        let mut retirement = writer.stage_cutoff(1);
         assert_eq!(writer.publish(), Some(1));
-        let mut cutoff = writer.stage_cutoff(2);
-        assert_eq!(writer.publish(), Some(2));
 
         assert_eq!(core.apply_updates(1), 0);
         assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(matches!(
+            retirement.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        // No later generation or packet is needed to drive the next slice.
+        assert_eq!(
+            futures_lite::future::poll_once(core.update_readable()).await,
+            Some(true)
+        );
+
+        let mut cutoff = writer.stage_cutoff(2);
+        assert_eq!(writer.publish(), Some(2));
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -5682,6 +5721,7 @@ mod wrong_owner_tests {
 
         assert_eq!(core.apply_updates(1), 1);
         assert!(core.execution.runtime.routes.resolve(route).is_none());
+        assert_eq!(retirement.try_recv(), Ok(()));
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)

@@ -10,71 +10,142 @@ fn cross_shard_video_room() -> super::common::Room {
 
 #[test]
 fn whole_source_fabric_h264_reaches_native_decoder() {
-    prove_whole_source_fabric_h264(2);
+    prove_whole_source_fabric_h264(2, false);
 }
 
 #[test]
 fn whole_source_fabric_h264_reaches_local_native_decoder() {
-    prove_whole_source_fabric_h264(1);
+    prove_whole_source_fabric_h264(1, false);
 }
 
-fn prove_whole_source_fabric_h264(shards: usize) {
+#[test]
+fn whole_source_fabric_h264_survives_local_plan_churn() {
+    prove_whole_source_fabric_h264(2, true);
+}
+
+fn prove_whole_source_fabric_h264(shards: usize, churn: bool) {
     let layer = QualityVideoLayer::P720;
     let dimensions = (1280, 720);
-    LocalNodeSim::new()
-        .with_shards(shards)
-        .with_room(
-            Room::new("fabric-h264")
-                .with_participant(
-                    Participant::quality_publisher_at("source", QualityVideoSource::One, layer)
-                        .marker_only()
-                        .suppress_natural_keyframe_repeats()
-                        .speaking_at(-30)
-                        .with_native_pcm_audio(),
-                )
-                .with_participant(
-                    Participant::subscriber("viewer")
-                        .starts_disconnected()
-                        .with_native_decoded_video()
-                        .hearing(1)
-                        .with_native_decoded_audio(),
-                ),
+    let viewer = Participant::subscriber("viewer")
+        .starts_disconnected()
+        .hearing(1)
+        .with_native_decoded_audio();
+    let viewer = if churn {
+        viewer.with_native_playback()
+    } else {
+        viewer.with_native_decoded_video()
+    };
+    let room = Room::new("fabric-h264")
+        .with_participant(
+            Participant::quality_publisher_at("source", QualityVideoSource::One, layer)
+                .marker_only()
+                .suppress_natural_keyframe_repeats()
+                .speaking_at(-30)
+                .with_native_pcm_audio(),
         )
-        .run(vec![
+        .with_participant(viewer);
+    let mut plan = vec![
+        Step::Run {
+            description: "Start the publisher before the viewer joins",
+            duration: Duration::from_secs(2),
+        },
+        Step::Reconnect {
+            description: "Join after the initial publisher keyframe",
+            participant: "viewer",
+        },
+        Step::Run {
+            description: "Request refresh and forward whole H264 through Fabric",
+            duration: Duration::from_secs(6),
+        },
+        Step::CheckKeyframeRequestsAtLeast {
+            description: "The publisher receives the constrained Fabric refresh",
+            participant: "source",
+            min: 1,
+        },
+        Step::CheckNativeDecodedVideo {
+            description: "Native decoder renders the authenticated DD-free whole-source stream",
+            participant: "viewer",
+            dimensions,
+            min_fresh_frames: 20,
+        },
+        Step::CheckNativeAudioDecoded {
+            description: "The same publisher's Opus encoding also reaches the Native decoder",
+            participant: "viewer",
+            min_samples: 4_800,
+            min_receivers: 1,
+            max_silence: None,
+        },
+    ];
+    let room = if churn {
+        plan.extend([
+            Step::BeginControllerStall {
+                duration: Duration::from_secs(3),
+            },
             Step::Run {
-                description: "Start the publisher before the viewer joins",
+                description: "Drive the installed cross-shard path while the controller is held",
                 duration: Duration::from_secs(2),
             },
+            Step::CheckNativeDecodedVideo {
+                description: "Cross-shard video advances without controller service",
+                participant: "viewer",
+                dimensions,
+                min_fresh_frames: 10,
+            },
+            Step::Disconnect {
+                description: "Request viewer removal before the controller resumes",
+                participant: "viewer",
+            },
+            Step::WaitForControllerStallEnd,
+            Step::Run {
+                description: "Allow the previous cross-shard plan to retire",
+                duration: Duration::from_secs(2),
+            },
+            Step::CheckParticipantsKnown {
+                description: "The old viewer is absent before readmission",
+                participant: "source",
+                expected: &[],
+            },
             Step::Reconnect {
-                description: "Join after the initial publisher keyframe",
+                description: "Fill the freed partition on shard one without subscribing",
+                participant: "bystander",
+            },
+            Step::Run {
+                description: "Settle the bystander's room placement",
+                duration: Duration::from_secs(2),
+            },
+            Step::CheckConnected {
+                description: "The bystander owns the earlier room partition",
+                participant: "bystander",
+            },
+            Step::Reconnect {
+                description: "Readmit the viewer onto the same shard as the source",
                 participant: "viewer",
             },
             Step::Run {
-                description: "Request refresh and forward whole H264 through Fabric",
+                description: "Install the new local plan and deliver fresh media",
                 duration: Duration::from_secs(6),
             },
-            Step::CheckKeyframeRequestsAtLeast {
-                description: "The publisher receives the constrained Fabric refresh",
-                participant: "source",
-                min: 1,
-            },
-            Step::CheckNativeDecodedVideo {
-                description: "Native decoder renders the authenticated DD-free whole-source stream",
+            Step::CheckNativeVideoDecodedFromInterval {
+                description: "The readmitted viewer decodes using the new local plan",
                 participant: "viewer",
-                dimensions,
-                min_fresh_frames: 20,
-            },
-            Step::CheckNativeAudioDecoded {
-                description: "The same publisher's Opus encoding also reaches the Native decoder",
-                participant: "viewer",
-                min_samples: 4_800,
-                min_receivers: 1,
-                max_silence: None,
+                publisher: "source",
+                min_resolution: dimensions,
+                min_frames: 20,
             },
         ]);
+        room.with_participant(Participant::data_participant("bystander").starts_disconnected())
+    } else {
+        room
+    };
+    LocalNodeSim::new()
+        .with_shards(shards)
+        .with_room(room)
+        .run(plan);
+
     let counter = pulsebeam::sim_metrics::routing_counter;
     assert!(counter("fabric_rtp_enqueued") > 0);
-    if shards > 1 {
+    // Run resets routing counters, so these describe only the final window.
+    if shards == 2 && !churn {
         assert!(counter("fabric_rtp_opus_shard_enqueued") > 0);
         assert!(counter("fabric_rtp_h264_shard_enqueued") > 0);
         assert!(counter("fabric_rtp_shard_refresh") > 0);

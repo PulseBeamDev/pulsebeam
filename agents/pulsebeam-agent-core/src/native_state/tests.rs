@@ -256,7 +256,7 @@ fn pending_resource_coalesces_without_blocking_other_resources_or_retirement() {
     assert_eq!(next(&mut client)[0].1.revision, 1);
     client.stage(resource(), Some(spec(false, 1))).unwrap();
     assert!(client.next_frame().unwrap().is_none());
-    client.retry(&resource());
+    client.accept_subscription_grant(2);
     assert!(client.next_frame().unwrap().is_none());
 
     let other = Resource::Publication {
@@ -631,7 +631,9 @@ fn ordered_session_and_latest_evaluation_gate_media_without_discarding_rejected_
     );
     client.stage(resource(), Some(spec(true, 1))).unwrap();
     assert!(client.next_frame().unwrap().is_none());
-    client.retry(&resource());
+    client.accept_subscription_grant(2);
+    assert!(client.next_frame().unwrap().is_none());
+    client.stage(resource(), Some(spec(false, 1))).unwrap();
     let retry = next(&mut client);
     assert_eq!((retry[0].0, retry[0].1.revision), (1, 4));
     assert!(client.confirmed(&resource()).unwrap().rejection.is_some());

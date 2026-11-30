@@ -12,7 +12,13 @@ use pulsebeam_runtime::sync::mpsc;
 
 use super::*;
 
+mod authorization;
+mod fanout;
+mod recovery;
 mod replay;
+mod scale;
+
+pub(super) use recovery::run_enrolled_fixture_node;
 
 pub(super) struct Fixture {
     roles: Vec<SimRegionalRole>,
@@ -21,6 +27,8 @@ pub(super) struct Fixture {
     hierarchy: Option<Hierarchy>,
     pub(super) protection: Option<ProtectionFixture>,
     pub(super) foreign_registry: Option<(usize, pulsebeam_core::auth::KeyRegistry)>,
+    pub(super) enrollment: Option<recovery::Enrollment>,
+    pub(super) recipient_connection_limit: Option<NonZeroUsize>,
 }
 
 pub(super) struct ProtectionFixture {
@@ -59,6 +67,35 @@ impl Fixture {
         root: &std::path::Path,
         tls: pulsebeam_agent_quic::transport::ServerConfig,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 3], Self)> {
+        let (sim, [publisher, _, _, viewer, client], fixture) =
+            Self::cold_path_with_enrollment(seed, root, tls, None)?;
+        Ok((sim, [publisher, viewer, client], fixture))
+    }
+
+    fn cold_path_with_enrollment(
+        seed: u64,
+        root: &std::path::Path,
+        tls: pulsebeam_agent_quic::transport::ServerConfig,
+        enrollment: Option<recovery::Enrollment>,
+    ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
+        Self::cold_path_configured(
+            seed,
+            root,
+            Some(tls),
+            enrollment,
+            None,
+            Duration::from_secs(24),
+        )
+    }
+
+    fn cold_path_configured(
+        seed: u64,
+        root: &std::path::Path,
+        tls: Option<pulsebeam_agent_quic::transport::ServerConfig>,
+        enrollment: Option<recovery::Enrollment>,
+        recipient_connection_limit: Option<NonZeroUsize>,
+        duration: Duration,
+    ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
         use SimRegionalRole::{Gateway, Router};
         let mut fixture = Self {
             roles: vec![Router, Gateway, Gateway, Router],
@@ -66,6 +103,8 @@ impl Fixture {
             streams: Vec::new(),
             protection: None,
             foreign_registry: None,
+            enrollment,
+            recipient_connection_limit,
             hierarchy: Some(Hierarchy {
                 regions: &[
                     ("parent", None, &[0, 1]),
@@ -82,7 +121,7 @@ impl Fixture {
         let mut sim = turmoil::Builder::new()
             .min_message_latency(latency)
             .max_message_latency(latency)
-            .simulation_duration(Duration::from_secs(24))
+            .simulation_duration(duration)
             .rng_seed(seed)
             .build();
         install_nodes(
@@ -92,9 +131,13 @@ impl Fixture {
             &[(0, 1), (1, 2), (2, 3)],
             seed,
             None,
-            RoutingFixture::Regional(&mut fixture, Some(tls)),
+            RoutingFixture::Regional(&mut fixture, tls),
         )?;
-        Ok((sim, [publisher, viewer, client], fixture))
+        Ok((
+            sim,
+            [publisher, border_a, border_b, viewer, client],
+            fixture,
+        ))
     }
 
     pub(super) fn connect(&mut self) {
@@ -114,7 +157,7 @@ impl Fixture {
             let members: Vec<_> = nodes.iter().map(|&index| {
                 let (node, generation, key) = identity(index);
                 let owner = hierarchy.owner == index;
-                json!({"node":node, "generation":generation, "role":self.roles[index], "catalog":owner, "media_key": owner.then_some(key) })
+                json!({"node":node, "generation":generation, "role":self.roles[index], "catalog":owner, "media_key": owner.then_some(key), "boot_key": self.enrollment.as_ref().map(|_| key) })
             }).collect();
             json!({"name":name, "parent":parent, "members":members})
         }).collect();
@@ -155,7 +198,13 @@ impl Fixture {
     }
 }
 
-type ControlCounts = Rc<Cell<[u64; 2]>>;
+type ControlCounts = Rc<Cell<[ControlTally; 2]>>;
+
+#[derive(Clone, Copy, Default)]
+struct ControlTally {
+    frames: u64,
+    bytes: u64,
+}
 
 struct ControlBridge {
     ports: [mpsc::Sender<PeerControl>; 2],
@@ -186,21 +235,24 @@ impl ControlBridge {
 }
 
 async fn bridge(mut left: StreamControl, mut right: StreamControl, counts: ControlCounts) {
-    let forwarded = |direction: usize| {
+    let forwarded = |direction: usize, bytes: usize| {
         let mut next = counts.get();
-        next[direction] += 1;
+        next[direction].frames += 1;
+        next[direction].bytes += bytes as u64;
         counts.set(next);
     };
     let (from_left, to_left) = left.directions();
     let (from_right, to_right) = right.directions();
     tokio::select! {
         () = async { while let Some((bytes, _)) = from_left.recv().await {
+            let size = bytes.len();
             if to_right.send(bytes).await.is_err() { break; }
-            forwarded(0);
+            forwarded(0, size);
         } } => {},
         () = async { while let Some((bytes, _)) = from_right.recv().await {
+            let size = bytes.len();
             if to_left.send(bytes).await.is_err() { break; }
-            forwarded(1);
+            forwarded(1, size);
         } } => {},
     }
 }
@@ -234,6 +286,8 @@ fn regional_weighted_routes_aggregate_child_demand() -> anyhow::Result<()> {
         streams: Vec::new(),
         protection: None,
         foreign_registry: None,
+        enrollment: None,
+        recipient_connection_limit: None,
         hierarchy: None,
     };
     install_nodes(
@@ -271,6 +325,8 @@ fn single_region() -> Fixture {
         }),
         protection: None,
         foreign_registry: None,
+        enrollment: None,
+        recipient_connection_limit: None,
     }
 }
 
@@ -511,6 +567,7 @@ fn regional_h264_protected_late_viewer_decodes_without_periodic_idr() -> anyhow:
 
 #[derive(Clone, Copy, Debug)]
 enum ProtectionCase {
+    AuthorizationCutoff,
     LateViewer,
     StandbyLoss,
     PrimaryLoss,
@@ -565,6 +622,8 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             owner: 0,
         }),
         foreign_registry: None,
+        enrollment: None,
+        recipient_connection_limit: None,
         protection: Some(ProtectionFixture {
             viewer: 3,
             wire_bps: NonZeroU64::new(2_000_000).unwrap(),
@@ -597,6 +656,15 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
     };
     let publisher_name = "video-publisher";
     let publish = token(publisher_name, &["join", "publish"])?;
+    let control_viewer = matches!(scenario, ProtectionCase::AuthorizationCutoff).then(|| {
+        authorization::ControlViewer::install(
+            &mut sim,
+            subnet_ip(subnet, 6),
+            ips[3],
+            publisher_name,
+            TRACK,
+        )
+    });
     sim.client(client, async move {
         fixture.connect();
         let inspect = inspect.await?;
@@ -630,6 +698,23 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     .await
                     .map_err(relay_error)?
             );
+            if let Some(control_viewer) = control_viewer {
+                return authorization::prove_cutoff(
+                    client,
+                    [ips[1], ips[2], ips[3]],
+                    publisher_name,
+                    TRACK,
+                    id,
+                    control_viewer,
+                    || async {
+                        inspect
+                            .media_protection(room, publication)
+                            .await
+                            .map_err(relay_error)
+                    },
+                )
+                .await;
+            }
             let (mut viewer, sink) = open_logical_h264(
                 (ips[3], 7070).into(),
                 NativeHost::bind(client)?,
@@ -686,7 +771,9 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 }
             });
             match scenario {
-                ProtectionCase::LateViewer => unreachable!("handled before warming the pair"),
+                ProtectionCase::AuthorizationCutoff | ProtectionCase::LateViewer => {
+                    unreachable!("handled before warming the pair")
+                }
                 ProtectionCase::InsufficientCapacity => {
                     anyhow::ensure!(
                         !inspect.drain_media_relay(room, publication, nodes[1]).await.map_err(relay_error)?,
@@ -875,6 +962,8 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
         streams: Vec::new(),
         protection: None,
         foreign_registry: None,
+        enrollment: None,
+        recipient_connection_limit: None,
         hierarchy: Some(Hierarchy {
             regions: &[
                 ("parent", None, &[2]),
@@ -909,17 +998,21 @@ async fn prove_siblings(
     ips: [IpAddr; 7],
     controls: &mut [ControlBridge],
 ) -> anyhow::Result<()> {
-    let counters = || {
-        SIBLING_EDGES.map(|(from, to)| pulsebeam::sim_metrics::wan_live_data(ips[from], ips[to]))
-    };
     let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
     let source = publish_feed(&publisher).await?;
-    probe(&source, &[], b"no-demand", counters, [0; 7]).await?;
+    let publisher_generation = publisher
+        .snapshot()
+        .generation
+        .context("live sibling publisher")?;
+    let world = fanout::World::new(&source, &ips, SIBLING_EDGES);
+    world.probe("no-demand", &[], [0; 7]).await?;
 
-    let (viewer_a, runtime_a) = regional_agent(client, ips[5], "viewer-a", &["subscribe"])?;
+    let (viewer_a, runtime_a) =
+        regional_agent(client, ips[5], "viewer-a", &["discover", "subscribe"])?;
     let (viewer_b, runtime_b) = regional_agent(client, ips[6], "viewer-b", &["subscribe"])?;
     let a = subscribe_feed(&viewer_a)?;
     let b = subscribe_feed(&viewer_b)?;
+    let watch = viewer_a.room(ROOM.into())?.watch(None)?;
     let empty = viewer_a
         .room(ROOM.into())?
         .video(Some(pulsebeam_agent_core::TrackFilter {
@@ -931,8 +1024,15 @@ async fn prove_siblings(
     let empty_updates = empty.updates()?;
     runtime_a.connect().await?;
     runtime_b.connect().await?;
-    warm(&source, &a, b"ready-a").await?;
-    warm(&source, &b, b"ready-b").await?;
+    let (_, publication) = catalog_feed(&watch, 0, |id| id.is_some()).await?;
+    let publication = publication.context("sibling source absent from catalog")?;
+    watch.close().await;
+    let receiver_a = fanout::Receiver::new("viewer-a", &a, &publication);
+    let receiver_b = fanout::Receiver::new("viewer-b", &b, &publication);
+    let both = [(&receiver_a, true), (&receiver_b, true)];
+    let receivers = [&receiver_a, &receiver_b];
+    world.warm("siblings-ready", &receivers).await?;
+
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(state) = empty_updates.next().await? {
             anyhow::ensure!(state.tracks.is_empty() && state.error.is_none());
@@ -946,64 +1046,87 @@ async fn prove_siblings(
     .context("confirm authorized empty regional scope")??;
     empty_updates.close();
     empty.close();
-    let before = counters();
-    let primary = match (before[2].0 > 0, before[3].0 > 0) {
-        (true, false) => 2,
-        (false, true) => 3,
-        _ => anyhow::bail!("expected just one active sibling border: {before:?}"),
-    };
+
     let pattern = |border, edge_viewer| {
         let mut sends = [1, 1, 0, 0, 0, 0, edge_viewer];
         sends[border] = 1;
         sends[border + 2] = 1;
         sends
     };
-    probe(
-        &source,
-        &[&a, &b],
-        b"shared-upstream",
-        counters,
-        pattern(primary, 1),
-    )
-    .await?;
+    // Equal link weights permit either complete route, not a mix of the two.
+    let shared = world.capture("shared-upstream", &both).await?;
+    let primary = if world
+        .require("shared-upstream", &shared, pattern(2, 1))
+        .is_ok()
+    {
+        2
+    } else {
+        world.require(
+            "shared-upstream on either equal-cost route",
+            &shared,
+            pattern(3, 1),
+        )?;
+        3
+    };
     let generations = (
-        viewer_a.snapshot().generation,
-        viewer_b.snapshot().generation,
+        viewer_a
+            .snapshot()
+            .generation
+            .context("live sibling viewer A")?,
+        viewer_b
+            .snapshot()
+            .generation
+            .context("live sibling viewer B")?,
     );
     let (local_viewer, local_runtime) =
         regional_agent(client, ips[0], "local-video-viewer", &["subscribe"])?;
     local_runtime.connect().await?;
     prove_video_recovery(&publisher, &local_viewer, &viewer_a, ips, controls, primary).await?;
-    warm(&source, &a, b"failover-a").await?;
-    warm(&source, &b, b"failover-b").await?;
+    world.warm("failover-ready", &receivers).await?;
     let alternate = 5 - primary;
-    probe(
-        &source,
-        &[&a, &b],
-        b"alternate-border",
-        counters,
-        pattern(alternate, 1),
-    )
-    .await?;
+    world
+        .probe("alternate-gateway", &both, pattern(alternate, 1))
+        .await?;
+
+    // Reopen both of the withdrawn gateway's adjacencies, then make it the
+    // only viable gateway. Either initial choice must support this round trip.
+    for link in [primary, primary + 2] {
+        let (from, to) = SIBLING_EDGES[link];
+        turmoil::repair(ips[from], ips[to]);
+        controls[link].connect();
+    }
+    withdraw_sibling_gateway(ips, controls, alternate).await;
+    world.warm("rejoin-ready", &receivers).await?;
+    world
+        .probe("rejoined-gateway", &both, pattern(primary, 1))
+        .await?;
     anyhow::ensure!(
-        (
-            viewer_a.snapshot().generation,
-            viewer_b.snapshot().generation
-        ) == generations
+        viewer_a.snapshot().generation == Some(generations.0)
+            && viewer_b.snapshot().generation == Some(generations.1)
+            && publisher.snapshot().generation == Some(publisher_generation)
     );
+
     b.close().await?;
     tokio::time::sleep(Duration::from_millis(1400)).await;
-    probe(
-        &source,
-        &[&a],
-        b"remaining-viewer",
-        counters,
-        pattern(alternate, 0),
-    )
-    .await?;
+    world
+        .probe(
+            "remaining-viewer",
+            &[(&receiver_a, true)],
+            pattern(primary, 0),
+        )
+        .await?;
     a.close().await?;
     tokio::time::sleep(Duration::from_millis(1400)).await;
-    probe(&source, &[], b"all-withdrawn", counters, [0; 7]).await
+    world.probe("all-withdrawn", &[], [0; 7]).await?;
+    Ok(())
+}
+
+async fn withdraw_sibling_gateway(ips: [IpAddr; 7], controls: &mut [ControlBridge], border: usize) {
+    for link in [border, border + 2] {
+        let (from, to) = SIBLING_EDGES[link];
+        turmoil::partition(ips[from], ips[to]);
+        controls[link].disconnect().await;
+    }
 }
 
 async fn prove_video_recovery(
@@ -1082,9 +1205,7 @@ async fn prove_video_recovery(
         let before = decode_standby_picture(|| frames.next(), generation, &pictures, 0)
             .await
             .context("decode before border failover")?;
-        let (from, to) = SIBLING_EDGES[cut];
-        turmoil::partition(ips[from], ips[to]);
-        controls[cut].disconnect().await;
+        withdraw_sibling_gateway(ips, controls, cut).await;
         // Only post-fault submissions contain this picture; buffered pre-fault output cannot pass.
         selected.set(1);
         let mut rebound: Option<Arc<pulsebeam_agent_native::ffi::VideoFrames>> = None;
@@ -1154,42 +1275,85 @@ fn regional_agent_with_key(
     allow: &[&str],
     key: &str,
 ) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    regional_agent_in(client, server, subject, allow, key, ROOM)
+}
+
+fn regional_agent_in(
+    client: IpAddr,
+    server: IpAddr,
+    subject: &str,
+    allow: &[&str],
+    key: &str,
+    room: &str,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    let token = regional_token(subject, allow, key, room, Duration::from_secs(60))?;
+    start_regional_agent(client, server, token, allow.contains(&"publish"))
+}
+
+fn regional_token(
+    subject: &str,
+    allow: &[&str],
+    key: &str,
+    room: &str,
+    lifetime: Duration,
+) -> anyhow::Result<String> {
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let signed = pulsebeam_server::sign_participant_token(
+    Ok(pulsebeam_server::sign_participant_token(
         key,
-        &serde_json::from_value(json!([{ "rooms": [ROOM], "allow": allow }]))?,
+        &serde_json::from_value(json!([{ "rooms": [room], "allow": allow }]))?,
         subject,
-        wall + 60,
-    )?;
+        wall + lifetime.as_secs(),
+    )?
+    .token)
+}
+
+fn start_regional_agent(
+    client: IpAddr,
+    server: IpAddr,
+    token: String,
+    publishes_h264: bool,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
+    start_regional_agent_with_http(client, server, token, publishes_h264, create_http_client())
+}
+
+fn start_regional_agent_with_http(
+    client: IpAddr,
+    server: IpAddr,
+    token: String,
+    publishes_h264: bool,
+    http: Box<dyn AsyncHttpClient>,
+) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
     let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
         endpoint: format!("http://{server}:7070"),
-        token: signed.token,
+        token,
         retry: Default::default(),
         log_level: Default::default(),
     });
-    if allow.contains(&"publish") {
+    if publishes_h264 {
         config.media.video_input = VideoInput::EncodedH264;
     }
     let host = NativeHost::bind(client)?;
     let (runtime, actor) =
-        RuntimeAgent::managed_with_services(config, Host::new(create_http_client()), move || {
-            host.runtime()
-        })?;
+        RuntimeAgent::managed_with_services(config, Host::new(http), move || host.runtime())?;
     tokio::task::spawn_local(actor);
     Ok((Agent::from_runtime(runtime.clone()), runtime))
 }
 
 async fn publish_feed(publisher: &Agent) -> anyhow::Result<Arc<DataPublication>> {
+    publish_feed_in(publisher, ROOM).await
+}
+
+async fn publish_feed_in(publisher: &Agent, room: &str) -> anyhow::Result<Arc<DataPublication>> {
     let source = publisher
         .data("feed".into())?
         .publish(Some(core_ffi::DataPublishOptions {
             delivery: Some(core_ffi::DataDelivery::Latest),
             ..Default::default()
         }))?;
-    publisher.join(ROOM.into())?;
-    wait_connected(&publisher, None).await?;
+    publisher.join(room.into())?;
+    wait_connected(publisher, None).await?;
     let updates = source.updates()?;
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(state) = updates.next().await? {
@@ -1205,8 +1369,12 @@ async fn publish_feed(publisher: &Agent) -> anyhow::Result<Arc<DataPublication>>
 }
 
 fn subscribe_feed(viewer: &Agent) -> anyhow::Result<Arc<DataSubscription>> {
+    subscribe_feed_in(viewer, ROOM)
+}
+
+fn subscribe_feed_in(viewer: &Agent, room: &str) -> anyhow::Result<Arc<DataSubscription>> {
     Ok(viewer
-        .room(ROOM.into())?
+        .room(room.into())?
         .participant("alice".into())?
         .data("feed".into())?
         .subscribe()?)
@@ -1222,22 +1390,31 @@ async fn prove_weighted(
         |index: usize, subject, allow| regional_agent(client, ips[index], subject, allow);
     let (publisher, _) = agent_for(0, "alice", &["join", "publish"][..])?;
     let source = publish_feed(&publisher).await?;
+    let publisher_generation = publisher.snapshot().generation.context("live publisher")?;
+    let world = fanout::World::new(&source, &ips, EDGES);
+    world.probe("metadata-only", &[], [0; 5]).await?;
+
+    let hop_delay = Duration::from_millis(35);
+    let _delay = world.delay([0, 2, 3], hop_delay);
+    let (a, a_runtime) = agent_for(2, "viewer-a", &["discover", "subscribe"])?;
+    let feed_a = subscribe_feed(&a)?;
+    let watch = a.room(ROOM.into())?.watch(None)?;
+    a_runtime.connect().await?;
+    let (_, publication) = catalog_feed(&watch, 0, |id| id.is_some()).await?;
+    let publication = publication.context("weighted source absent from catalog")?;
+    watch.close().await;
+    let receiver_a = fanout::Receiver::new("viewer-a", &feed_a, &publication);
+    world.warm("direct-ready", &[&receiver_a]).await?;
+    let direct_route = [1, 0, 0, 0, 0];
+    let direct = world
+        .probe("direct", &[(&receiver_a, true)], direct_route)
+        .await?;
+    world.calibrate(&direct, direct_route, 1)?;
+
+    // The production counter is retained only for the intentional transition
+    // overlap, not as the steady-state traffic witness.
     let counters =
         || EDGES.map(|(from, to)| pulsebeam::sim_metrics::wan_live_data(ips[from], ips[to]));
-    let idle = counters();
-    source.send(b"idle".to_vec(), None).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    anyhow::ensure!(
-        counters() == idle,
-        "metadata alone must not install a WAN branch"
-    );
-
-    let (a, a_runtime) = agent_for(2, "viewer-a", &["subscribe"])?;
-    let feed_a = subscribe_feed(&a)?;
-    a_runtime.connect().await?;
-    warm(&source, &feed_a, b"direct-ready").await?;
-    probe(&source, &[&feed_a], b"direct", counters, [1, 0, 0, 0, 0]).await?;
-
     for cost in costs.iter().skip(2).flatten() {
         cost.set(NonZeroU16::new(30).unwrap());
     }
@@ -1246,10 +1423,11 @@ async fn prove_weighted(
             let payload = [b'h', sequence];
             let before = counters();
             source.send(payload.to_vec(), None).await?;
-            tokio::time::timeout(Duration::from_millis(250), expect(&feed_a, &payload))
+            let (_, data) = tokio::time::timeout(Duration::from_millis(250), receiver_a.next())
                 .await
                 .context("viewer lost media during the same-source handoff")??;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            anyhow::ensure!(data == payload, "wrong handoff unit");
+            tokio::time::sleep(Duration::from_millis(110)).await;
             let after = counters();
             if after[3].0 > before[3].0 {
                 anyhow::ensure!(
@@ -1261,7 +1439,7 @@ async fn prove_weighted(
                     "overlap must carry the same source position"
                 );
                 anyhow::ensure!(
-                    tokio::time::timeout(Duration::from_millis(80), expect(&feed_a, &payload))
+                    tokio::time::timeout(Duration::from_millis(80), receiver_a.next())
                         .await
                         .is_err(),
                     "overlap decoded twice"
@@ -1275,71 +1453,93 @@ async fn prove_weighted(
     .context("replacement WAN path did not overlap the incumbent")??;
     // Let withdrawal reach the old sender before measuring steady-state fanout.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    warm(&source, &feed_a, b"relay-ready").await?;
-    probe(&source, &[&feed_a], b"relay-a", counters, [0, 0, 1, 1, 0]).await?;
+    world.warm("relay-ready", &[&receiver_a]).await?;
+    let relay = world
+        .probe("relay-a", &[(&receiver_a, true)], [0, 0, 1, 1, 0])
+        .await?;
+    let (direct_copies, direct_bytes) = direct.traffic();
+    anyhow::ensure!(relay.traffic() == (2 * direct_copies, 2 * direct_bytes));
+    let (direct_span, direct_arrival) = direct.timing()?;
+    let (relay_span, relay_arrival) = relay.timing()?;
+    anyhow::ensure!(
+        direct_span == Duration::ZERO
+            && relay_span >= hop_delay
+            && relay_arrival >= direct_arrival + hop_delay / 2,
+        "weighted timing with {hop_delay:?} per hop: direct span/arrival={direct_span:?}/{direct_arrival:?}, relay={relay_span:?}/{relay_arrival:?}"
+    );
+    eprintln!(
+        "weighted direct: {direct_copies} copies, {direct_bytes} UDP bytes, arrival {direct_arrival:?}; relay: {:?} copies/bytes, arrival {relay_arrival:?}, hop span {relay_span:?}",
+        relay.traffic()
+    );
 
     let (b, b_runtime) = agent_for(3, "viewer-b", &["subscribe"])?;
     let feed_b = subscribe_feed(&b)?;
     b_runtime.connect().await?;
-    warm(&source, &feed_b, b"second-ready").await?;
-    probe(
-        &source,
-        &[&feed_a, &feed_b],
-        b"both",
-        counters,
-        [0, 0, 1, 1, 1],
-    )
-    .await?;
+    let receiver_b = fanout::Receiver::new("viewer-b", &feed_b, &publication);
+    world
+        .warm("second-ready", &[&receiver_a, &receiver_b])
+        .await?;
+    let both = [(&receiver_a, true), (&receiver_b, true)];
+    world.probe("both", &both, [0, 0, 1, 1, 1]).await?;
+
+    // Stall just viewer B's last mile. Both WAN branches must still carry
+    // exactly one copy, and viewer A must receive before B's link is released.
+    turmoil::hold(ips[3], client);
+    let (impaired, released_at) = tokio::join!(
+        world.probe("viewer-b-held", &both, [0, 0, 1, 1, 1]),
+        async {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            turmoil::release(ips[3], client);
+            tokio::time::Instant::now()
+        },
+    );
+    let impaired = impaired?;
+    anyhow::ensure!(
+        impaired.arrival(0)? < released_at && impaired.arrival(1)? >= released_at,
+        "last-mile hold did not isolate viewer B"
+    );
 
     feed_a.close().await?;
+    let b_only = [(&receiver_b, true)];
+    let relay_b = [0, 0, 1, 0, 1];
     // Observe child withdrawal before the independently expiring WAN windows roll over.
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    probe(&source, &[&feed_b], b"relay-b", counters, [0, 0, 1, 0, 1]).await?;
+    world.probe("relay-b", &b_only, relay_b).await?;
 
     // Also verify forwarding recovers after the original upstream receive lease expires.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    warm(&source, &feed_b, b"refresh-ready").await?;
-    probe(&source, &[&feed_b], b"refreshed", counters, [0, 0, 1, 0, 1]).await?;
+    world.warm("refresh-ready", &[&receiver_b]).await?;
+    world.probe("refreshed", &b_only, relay_b).await?;
 
     let upstream_control = &control[2].counts;
     let control_before = upstream_control.get();
-    let viewer_generation = b.snapshot().generation;
+    let viewer_generation = b.snapshot().generation.context("live viewer B")?;
     turmoil::partition(ips[0], ips[1]);
     tokio::time::sleep(Duration::from_secs(7)).await;
-    probe(&source, &[], b"blackholed", counters, [0; 5]).await?;
+    world
+        .probe("blackholed", &[(&receiver_b, false)], [0; 5])
+        .await?;
     anyhow::ensure!(
         upstream_control
             .get()
             .into_iter()
             .zip(control_before)
-            .all(|(after, before)| after > before),
+            .all(|(after, before)| after.frames > before.frames),
         "the same regional streams must stay active when the media path is blackholed"
     );
     turmoil::repair(ips[0], ips[1]);
-    warm(&source, &feed_b, b"path-restored").await?;
-    probe(
-        &source,
-        &[&feed_b],
-        b"after-blackhole",
-        counters,
-        [0, 0, 1, 0, 1],
-    )
-    .await?;
-    anyhow::ensure!(b.snapshot().generation == viewer_generation);
+    world.warm("path-restored", &[&receiver_b]).await?;
+    world.probe("after-blackhole", &b_only, relay_b).await?;
+    anyhow::ensure!(b.snapshot().generation == Some(viewer_generation));
 
     // Close only the regional stream. Installed media can drain until its
     // existing deadline, but the stream must reconnect to renew authority.
     let downstream_control = &mut control[4];
     downstream_control.disconnect().await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    probe(
-        &source,
-        &[&feed_b],
-        b"control-disconnected",
-        counters,
-        [0, 0, 1, 0, 1],
-    )
-    .await?;
+    world
+        .probe("control-disconnected", &b_only, relay_b)
+        .await?;
     let control_before = downstream_control.counts.get();
     downstream_control.connect();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1349,22 +1549,19 @@ async fn prove_weighted(
             .get()
             .into_iter()
             .zip(control_before)
-            .all(|(after, before)| after > before)
+            .all(|(after, before)| after.frames > before.frames)
     );
-    warm(&source, &feed_b, b"control-reconnected").await?;
-    probe(
-        &source,
-        &[&feed_b],
-        b"control-restored",
-        counters,
-        [0, 0, 1, 0, 1],
-    )
-    .await?;
-    anyhow::ensure!(b.snapshot().generation == viewer_generation);
+    world.warm("control-reconnected", &[&receiver_b]).await?;
+    world.probe("control-restored", &b_only, relay_b).await?;
+    anyhow::ensure!(
+        b.snapshot().generation == Some(viewer_generation)
+            && publisher.snapshot().generation == Some(publisher_generation)
+    );
 
     feed_b.close().await?;
     tokio::time::sleep(Duration::from_secs(4)).await;
-    probe(&source, &[], b"retired", counters, [0; 5]).await
+    world.probe("retired", &[], [0; 5]).await?;
+    Ok(())
 }
 
 async fn expect(feed: &DataSubscription, payload: &[u8]) -> anyhow::Result<String> {

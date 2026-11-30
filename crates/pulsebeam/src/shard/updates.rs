@@ -53,21 +53,20 @@ impl ShardUpdateApplication {
                 let Ok(delta) = self.update_rx.try_recv() else {
                     break;
                 };
+                if !delta.validate_for(self.shard_id, self.generation) {
+                    debug_assert_eq!(delta.shard, self.shard_id);
+                    debug_assert!(
+                        delta.generation > self.generation,
+                        "update generations arrive strictly newer"
+                    );
+                    continue;
+                }
                 self.pending_update = Some(delta);
             }
             let Some(mut delta) = self.pending_update.take() else {
                 debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
-            if !delta.validate_for(self.shard_id, self.generation) {
-                debug_assert_eq!(delta.shard, self.shard_id);
-                debug_assert!(
-                    delta.generation > self.generation,
-                    "update generations arrive strictly newer"
-                );
-                self.reset_pending();
-                continue;
-            }
             if !self.pending_update_lifecycle {
                 self.apply_pending_participant_effects(execution);
                 for (connection, effect) in &delta.participant_effects {
@@ -196,7 +195,7 @@ impl ShardUpdateApplication {
     }
 
     pub(crate) async fn readable(&mut self) -> bool {
-        self.update_rx.readable().await
+        self.pending_update.is_some() || self.update_rx.readable().await
     }
 
     pub(crate) fn apply_pending_participant_effects(&mut self, execution: &mut ShardExecution) {

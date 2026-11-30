@@ -24,6 +24,7 @@ pub struct ProtectedReport {
     pub position: u64,
     pub timestamp: u32,
     pub dropped_live: [usize; 2],
+    pub independent_requested: bool,
     pub independent_offers: usize,
     pub repaired_timestamp: Option<u32>,
 }
@@ -58,6 +59,7 @@ pub(crate) fn select_protected_base(position: u64, timestamp: u32) {
                 position,
                 timestamp,
                 dropped_live: [0; 2],
+                independent_requested: false,
                 independent_offers: 0,
                 repaired_timestamp: None,
             });
@@ -94,12 +96,14 @@ pub(crate) fn protected_loss(edge: Edge, network: NetworkId, position: u64, repa
 pub(crate) fn selected_independent_repair(original: NetworkId, other: NetworkId, position: u64) {
     PROTECTED.with_borrow_mut(|probe| {
         if let Some(probe) = probe
-            && probe
-                .target
-                .is_some_and(|target| target.position == position)
             && probe.networks == [Some(original), Some(other)]
+            && let Some(target) = probe
+                .target
+                .as_mut()
+                .filter(|target| target.position == position)
         {
             probe.selected = Some((original, other));
+            target.independent_requested = true;
         }
     });
 }

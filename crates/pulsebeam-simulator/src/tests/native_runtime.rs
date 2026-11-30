@@ -27,6 +27,28 @@ use super::common::{
 
 const NATIVE_RUNTIME_SEED: u64 = 1;
 
+struct ObserveCreationStatus {
+    http: Box<dyn AsyncHttpClient>,
+    observed: tokio::sync::mpsc::Sender<http::StatusCode>,
+}
+
+impl AsyncHttpClient for ObserveCreationStatus {
+    fn execute(
+        &self,
+        request: pulsebeam_core::net::HttpRequest,
+    ) -> pulsebeam_core::net::HttpResult<'_> {
+        Box::pin(async move {
+            let create =
+                request.uri().path() == "/api/v1/native" && request.method() == http::Method::POST;
+            let response = self.http.execute(request).await?;
+            if create {
+                let _ = self.observed.try_send(response.status());
+            }
+            Ok(response)
+        })
+    }
+}
+
 #[derive(Default)]
 struct CreationEvidence {
     requests: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,

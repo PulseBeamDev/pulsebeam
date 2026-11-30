@@ -2254,6 +2254,11 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
     );
     let (publisher_id, _, publisher) = participant(&mut producer, 1, "publisher");
+    assert_eq!(
+        publisher, receiver,
+        "the two arenas reuse the same numeric handle"
+    );
+    assert_ne!(publisher_id, receiver_id);
     let publication = publisher_id.fixture_publication(TrackKind::Video, "remote-fabric");
     let source_track = producer
         .runtime
@@ -2289,6 +2294,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         publication_id: publication,
         plan: Some(TrackPlan::new([receiver_id], [], None)),
     });
+    assert_eq!(source_track, track);
     let address = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
     let binding = ShardBinding {
         destination: address,
@@ -2505,6 +2511,13 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         ..binding
     };
     let successor = install(&mut execution, new_binding, reconnected);
+    execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
+    execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
+        binding,
+        encoding: None,
+        emission,
+    });
+    assert!(execution.runtime.shard_fabric_source(binding).is_none());
     assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
     execution.on_shard_frames([frames.pop().unwrap().packet], retry_at, &Local);
     let mut stale = offer.clone();

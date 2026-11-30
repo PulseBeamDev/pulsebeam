@@ -36,6 +36,9 @@ use super::{
     media_read::Row,
 };
 
+#[cfg(test)]
+mod model;
+
 const RENEW: Duration = Duration::from_millis(250);
 const MEDIA_FRESH: Duration = Duration::from_millis(500);
 
@@ -72,7 +75,7 @@ impl<'a> From<&'a Demand> for Permit<'a> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Hop {
     upstream: Edge,
     path: ProtectionPath,
@@ -211,8 +214,13 @@ impl<T> Input<T> {
     fn matches(&self, permit: Permit<'_>, hop: &Hop) -> bool {
         self.hop == *hop
             && self.descriptor == *permit.descriptor
-            && self.source.same_window(permit.source)
-            && permit.source.matches_ack(self.ack)
+            && self.matches_source(permit.source)
+    }
+
+    fn matches_source(&self, source: WanSourceWindow) -> bool {
+        self.source.origin == source.origin
+            && self.source.same_window(source)
+            && source.matches_ack(self.ack)
     }
 
     fn announce(
@@ -411,6 +419,10 @@ impl Relay {
 
 pub(super) struct ReceiverPlan<'a> {
     pub(super) demand: &'a Demand,
+    route: RoutePlan<'a>,
+}
+
+struct RoutePlan<'a> {
     permit: Permit<'a>,
     hops: ArrayVec<Hop, 2>,
 }
@@ -448,20 +460,31 @@ impl<'a> ReceiverPlan<'a> {
         // unusable computed primary invalidate the exact, still-live standby.
         let standby = primary_path
             .and_then(|_| router.links.mesh?.protection_paths(origin, now))
-            .and_then(|(_, path)| hop(&path))
-            .filter(|standby| {
-                primary
-                    .as_ref()
-                    .is_none_or(|primary| standby.upstream.network != primary.upstream.network)
-            });
+            .and_then(|(_, path)| hop(&path));
+        Some(Self {
+            demand,
+            route: RoutePlan::new(permit, primary, standby),
+        })
+    }
+}
+
+impl<'a> RoutePlan<'a> {
+    // Mesh supplies relay-disjoint geometry; the two first hops must also be
+    // backed by distinct media associations.
+    fn new(permit: Permit<'a>, primary: Option<Hop>, standby: Option<Hop>) -> Self {
+        let standby = standby.filter(|standby| {
+            primary
+                .as_ref()
+                .is_none_or(|primary| standby.upstream.network != primary.upstream.network)
+        });
         let mut hops = ArrayVec::new();
         hops.extend(primary);
         hops.extend(standby);
-        Some(Self {
-            demand,
-            permit,
-            hops,
-        })
+        Self { permit, hops }
+    }
+
+    fn allows(&self, leg: &Input<()>, now: Instant) -> bool {
+        now < self.permit.expires && self.hops.iter().any(|hop| leg.matches(self.permit, hop))
     }
 }
 
@@ -489,7 +512,7 @@ pub(super) fn receiver_plans<'a>(
         .into_iter()
         .filter_map(|(key, demand)| {
             let plan = ReceiverPlan::new(router, demand?, wire_bps, now)?;
-            if plan.hops.is_empty() {
+            if plan.route.hops.is_empty() {
                 unavailable = unavailable.saturating_add(1);
                 return None;
             }
@@ -575,10 +598,10 @@ impl Input<()> {
     }
 
     fn fresh_media(&self, links: &MediaLinks, now: Instant) -> bool {
-        links
-            .protected_wan_last_media(self.hop.upstream.network, self.ack.window, now)
-            .and_then(|received| now.checked_duration_since(received))
-            .is_some_and(|age| age < MEDIA_FRESH)
+        media_is_fresh(
+            links.protected_wan_last_media(self.hop.upstream.network, self.ack.window, now),
+            now,
+        )
     }
 
     fn retire_routed(self, links: &mut MediaLinks, now: Instant, updates: &mut Vec<Update>) {
@@ -587,11 +610,185 @@ impl Input<()> {
     }
 }
 
+fn media_is_fresh(last_installed_media: Option<Instant>, now: Instant) -> bool {
+    last_installed_media
+        .and_then(|received| now.checked_duration_since(received))
+        .is_some_and(|age| age < MEDIA_FRESH)
+}
+
+// Effects belong to the routed WAN owner. Reconciliation consumes its results,
+// not inferred liveness from a route advertisement or a staged receive.
+trait ReceiveEffects {
+    fn retain(&mut self, leg: &mut Input<()>, permit: Permit<'_>) -> bool;
+    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>>;
+    fn retire(&mut self, leg: Input<()>);
+}
+
+struct RoutedReceiveEffects<'a> {
+    actor: &'a mut ControllerActor,
+    local: Member,
+    addresses: Vec<NodeRouteAddress>,
+    now: Instant,
+    updates: &'a mut Vec<Update>,
+}
+
+impl ReceiveEffects for RoutedReceiveEffects<'_> {
+    fn retain(&mut self, leg: &mut Input<()>, permit: Permit<'_>) -> bool {
+        match self
+            .actor
+            .links
+            .as_ref()
+            .and_then(|links| leg.refresh_routed(links, &self.addresses, permit.expires, self.now))
+        {
+            Some(true) => leg
+                .announce(permit, &[self.local], self.now, self.updates)
+                .is_some(),
+            Some(false) => true,
+            None => false,
+        }
+    }
+
+    fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>> {
+        Input::stage_routed(
+            self.actor,
+            permit,
+            hop,
+            canonical,
+            self.addresses.clone(),
+            self.now,
+        )
+    }
+
+    fn retire(&mut self, leg: Input<()>) {
+        if let Some(links) = self.actor.links.as_mut() {
+            leg.retire_routed(links, self.now, self.updates);
+        }
+    }
+}
+
 impl ReceiveLegs {
-    fn retire(self, actor: &mut ControllerActor, now: Instant, updates: &mut Vec<Update>) {
-        if let Some(links) = actor.links.as_mut() {
-            for input in self.legs {
-                input.retire_routed(links, now, updates);
+    fn reconcile(
+        old: Option<Self>,
+        plan: &RoutePlan<'_>,
+        canonical: NetworkId,
+        drained: Option<Member>,
+        now: Instant,
+        effects: &mut impl ReceiveEffects,
+    ) -> Self {
+        let mut legs = ArrayVec::new();
+        if let Some(old) = old {
+            for mut leg in old.legs {
+                if old.canonical == canonical
+                    && plan.allows(&leg, now)
+                    && drained.is_none_or(|relay| !leg.hop.path.includes_relay(relay))
+                    && effects.retain(&mut leg, plan.permit)
+                {
+                    legs.push(leg);
+                } else {
+                    effects.retire(leg);
+                }
+            }
+        }
+        // Never open protection on an initially unprotected single path.
+        // Once a pair exists, keep a matching, still-authorized survivor.
+        if now < plan.permit.expires && plan.hops.len() == 2 && drained.is_none() {
+            for hop in &plan.hops {
+                if !legs.iter().any(|leg| &leg.hop == hop)
+                    && let Some(leg) = effects.stage(plan.permit, hop.clone(), canonical)
+                {
+                    legs.push(leg);
+                }
+            }
+        }
+        Self { canonical, legs }
+    }
+
+    fn fresh_count(
+        &self,
+        plan: &RoutePlan<'_>,
+        now: Instant,
+        fresh: impl Fn(&Input<()>) -> bool,
+    ) -> usize {
+        plan.hops
+            .iter()
+            .filter(|hop| {
+                now < plan.permit.expires
+                    && self
+                        .legs
+                        .iter()
+                        .any(|leg| leg.matches(plan.permit, hop) && fresh(leg))
+            })
+            .count()
+    }
+
+    fn fresh_on(
+        &self,
+        source: WanSourceWindow,
+        edge: Edge,
+        fresh: impl Fn(&Input<()>) -> bool,
+    ) -> bool {
+        self.legs
+            .iter()
+            .any(|leg| leg.matches_source(source) && leg.hop.upstream == edge && fresh(leg))
+    }
+
+    fn drainable_primary(
+        &self,
+        plan: &RoutePlan<'_>,
+        relay: Member,
+        now: Instant,
+        fresh: impl Fn(&Input<()>) -> bool,
+    ) -> Option<Edge> {
+        let [primary, standby] = plan.hops.as_slice() else {
+            return None;
+        };
+        (primary.path.includes_relay(relay)
+            && !standby.path.includes_relay(relay)
+            && self.fresh_count(plan, now, fresh) == 2)
+            .then_some(primary.upstream)
+    }
+
+    fn alternate_repair_leg(
+        &self,
+        plan: &RoutePlan<'_>,
+        interest: crate::route::fabric::network_repair::MediaInterest,
+        now: Instant,
+        fresh: impl Fn(&Input<()>) -> bool,
+    ) -> Option<&Input<()>> {
+        if now >= interest.expires || self.fresh_count(plan, now, fresh) != 2 {
+            return None;
+        }
+        let [left, right] = self.legs.as_slice() else {
+            return None;
+        };
+        let matches = |leg: &Input<()>| {
+            leg.hop.upstream.network == interest.parent.ingress.association
+                && Some(leg.ack.window) == interest.parent.window
+        };
+        let other = match (matches(left), matches(right)) {
+            (true, false) => right,
+            (false, true) => left,
+            _ => return None,
+        };
+        other
+            .ack
+            .window
+            .contains(interest.position)
+            .then_some(other)
+    }
+
+    fn retire(self, retire: impl FnMut(Input<()>)) {
+        self.legs.into_iter().for_each(retire);
+    }
+
+    fn retire_relay(&mut self, relay: Member, mut retire: impl FnMut(Input<()>)) {
+        for index in (0..self.legs.len()).rev() {
+            if self
+                .legs
+                .get(index)
+                .is_some_and(|leg| leg.hop.path.includes_relay(relay))
+            {
+                retire(self.legs.remove(index));
             }
         }
     }
@@ -605,13 +802,8 @@ impl Receivers {
         relay: Member,
         now: Instant,
     ) -> Option<Edge> {
-        let [primary, standby] = plan.hops.as_slice() else {
-            return None;
-        };
-        (primary.path.includes_relay(relay)
-            && !standby.path.includes_relay(relay)
-            && self.protected(links, plan, now))
-        .then_some(primary.upstream)
+        let state = self.routes.get(&plan.route.permit.source.scope())?;
+        state.drainable_primary(&plan.route, relay, now, |leg| leg.fresh_media(links, now))
     }
 
     pub(super) fn retire_relay(
@@ -623,18 +815,7 @@ impl Receivers {
     ) -> Vec<Update> {
         let mut updates = Vec::new();
         if let Some(state) = self.routes.get_mut(&source.scope()) {
-            for index in (0..state.legs.len()).rev() {
-                if state
-                    .legs
-                    .get(index)
-                    .is_some_and(|leg| leg.hop.path.includes_relay(relay))
-                {
-                    state
-                        .legs
-                        .remove(index)
-                        .retire_routed(links, now, &mut updates);
-                }
-            }
+            state.retire_relay(relay, |leg| leg.retire_routed(links, now, &mut updates));
         }
         updates
     }
@@ -643,33 +824,17 @@ impl Receivers {
         &self,
         links: &MediaLinks,
         plan: &ReceiverPlan<'_>,
-        original: crate::route::fabric::LiveNetworkChild,
-        position: u64,
+        interest: crate::route::fabric::network_repair::MediaInterest,
         now: Instant,
     ) -> Option<crate::route::fabric::LiveNetworkChild> {
-        if !self.protected(links, plan, now) {
-            return None;
-        }
-        let state = self.routes.get(&plan.permit.source.scope())?;
-        let [left, right] = state.legs.as_slice() else {
-            return None;
-        };
-        let matches = |leg: &Input<()>| {
-            leg.hop.upstream.network == original.ingress.association
-                && Some(leg.ack.window) == original.window
-        };
-        let other = match (matches(left), matches(right)) {
-            (true, false) => right,
-            (false, true) => left,
-            _ => return None,
-        };
-        if !other.ack.window.contains(position) {
-            return None;
-        }
+        let state = self.routes.get(&plan.route.permit.source.scope())?;
+        let other = state.alternate_repair_leg(&plan.route, interest, now, |leg| {
+            leg.fresh_media(links, now)
+        })?;
         links.protected_wan_child(
             other.hop.upstream.network,
             other.ack,
-            original.destination,
+            interest.parent.destination,
             now,
         )
     }
@@ -681,14 +846,9 @@ impl Receivers {
         edge: Edge,
         now: Instant,
     ) -> bool {
-        self.routes.get(&source.scope()).is_some_and(|state| {
-            state.legs.iter().any(|leg| {
-                leg.source.origin == source.origin
-                    && leg.source.same_window(source)
-                    && leg.hop.upstream == edge
-                    && leg.fresh_media(links, now)
-            })
-        })
+        self.routes
+            .get(&source.scope())
+            .is_some_and(|state| state.fresh_on(source, edge, |leg| leg.fresh_media(links, now)))
     }
 
     pub(super) fn protected(
@@ -697,18 +857,11 @@ impl Receivers {
         plan: &ReceiverPlan<'_>,
         now: Instant,
     ) -> bool {
-        plan.hops.len() == 2
-            && self
-                .routes
-                .get(&plan.permit.source.scope())
-                .is_some_and(|state| {
-                    plan.hops.iter().all(|hop| {
-                        state
-                            .legs
-                            .iter()
-                            .any(|leg| leg.matches(plan.permit, hop) && leg.fresh_media(links, now))
-                    })
-                })
+        self.routes
+            .get(&plan.route.permit.source.scope())
+            .is_some_and(|state| {
+                state.fresh_count(&plan.route, now, |leg| leg.fresh_media(links, now)) == 2
+            })
     }
 
     pub(super) fn step(
@@ -722,12 +875,8 @@ impl Receivers {
         let mut updates = Vec::new();
         let mut next = BTreeMap::new();
         let mut observed = [plans.unavailable.saturating_add(plans.routes.len()), 0, 0];
-        for (key, mut plan) in plans.routes {
-            let permit = plan.permit;
+        for (key, plan) in plans.routes {
             let drained = primary.drained_relay(plan.demand);
-            if let Some(relay) = drained {
-                plan.hops.retain(|hop| !hop.path.includes_relay(relay));
-            }
             let Some(canonical) = primary.canonical_ingress(plan.demand) else {
                 continue;
             };
@@ -740,44 +889,23 @@ impl Receivers {
             else {
                 continue;
             };
-            let mut legs = ArrayVec::new();
-            if let Some(old) = self.routes.remove(&key) {
-                for mut leg in old.legs {
-                    let retained = old.canonical == canonical
-                        && plan.hops.iter().any(|hop| leg.matches(permit, hop))
-                        && match leg.refresh_routed(links, &addresses, permit.expires, now) {
-                            Some(true) => {
-                                leg.announce(permit, &[local], now, &mut updates).is_some()
-                            }
-                            Some(false) => true,
-                            None => false,
-                        };
-                    if retained {
-                        legs.push(leg);
-                    } else {
-                        leg.retire_routed(links, now, &mut updates);
-                    }
-                }
-            }
-            // Never open protection on an initially unprotected single path.
-            // Once a pair exists, keep a matching, still-authorized survivor.
-            if plan.hops.len() == 2 && drained.is_none() {
-                for hop in plan.hops {
-                    if legs.iter().any(|leg| leg.hop == hop) {
-                        continue;
-                    }
-                    if let Some(leg) =
-                        Input::stage_routed(actor, permit, hop, canonical, addresses.clone(), now)
-                    {
-                        legs.push(leg);
-                    }
-                }
-            }
-            if !legs.is_empty() {
+            let state = ReceiveLegs::reconcile(
+                self.routes.remove(&key),
+                &plan.route,
+                canonical,
+                drained,
+                now,
+                &mut RoutedReceiveEffects {
+                    actor,
+                    local,
+                    addresses,
+                    now,
+                    updates: &mut updates,
+                },
+            );
+            if !state.legs.is_empty() {
                 let fresh = actor.links.as_ref().map_or(0, |links| {
-                    legs.iter()
-                        .filter(|leg| leg.fresh_media(links, now))
-                        .count()
+                    state.fresh_count(&plan.route, now, |leg| leg.fresh_media(links, now))
                 });
                 let [unavailable, degraded, protected] = &mut observed;
                 match fresh {
@@ -791,11 +919,15 @@ impl Receivers {
                         *protected = protected.saturating_add(1);
                     }
                 }
-                next.insert(key, ReceiveLegs { canonical, legs });
+                next.insert(key, state);
             }
         }
-        for (_, old) in std::mem::replace(&mut self.routes, next) {
-            old.retire(actor, now, &mut updates);
+        if let Some(links) = actor.links.as_mut() {
+            for (_, old) in std::mem::replace(&mut self.routes, next) {
+                old.retire(|leg| leg.retire_routed(links, now, &mut updates));
+            }
+        } else {
+            self.routes.clear();
         }
         if self.observed != Some(observed) {
             self.observed = Some(observed);

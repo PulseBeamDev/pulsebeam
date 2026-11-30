@@ -121,7 +121,13 @@ struct Target {
     terminal_evaluation: Option<wire::ConfirmedState>,
     reference: Option<u64>,
     waiting_for: Option<u64>,
-    blocked: bool,
+    blocked: Option<Block>,
+}
+
+#[derive(Clone, Copy)]
+enum Block {
+    Other,
+    Permission { declared_grant: u64 },
 }
 
 impl Target {
@@ -148,6 +154,7 @@ pub(crate) struct Offer {
 struct Owned {
     resource: Resource,
     sent_revision: u64,
+    declared_grant: u64,
     sent: wire::ResourceSpec,
     confirmed: Option<wire::ConfirmedState>,
     selector_revision: u64,
@@ -252,6 +259,7 @@ impl ParticipantKey {
 pub(crate) struct NativeState {
     profile: validation::BindingProfile,
     revision: u64,
+    subscription_grant: u64,
     targets: BTreeMap<Resource, Target>,
     owned: BTreeMap<u64, Owned>,
     dirty: BTreeSet<Resource>,
@@ -304,6 +312,7 @@ impl NativeState {
         Ok(Self {
             profile,
             revision: 0,
+            subscription_grant: 0,
             targets: BTreeMap::new(),
             owned: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -394,7 +403,7 @@ impl NativeState {
             terminal_evaluation: None,
             reference: (!replace).then_some(previous_reference).flatten(),
             waiting_for,
-            blocked: false,
+            blocked: None,
         });
         let already_sent = next
             .as_ref()
@@ -408,9 +417,13 @@ impl NativeState {
                     .is_some_and(|target| specs_equal(&owned.sent, &target.spec))
             });
         if let (Some(next), Some(owned)) = (&mut next, already_sent) {
-            next.blocked = owned.confirmed.as_ref().is_some_and(|state| {
-                state.rejection.is_some() && state.evaluated_revision == owned.sent_revision
-            });
+            next.blocked = owned
+                .confirmed
+                .as_ref()
+                .is_some_and(|state| {
+                    state.rejection.is_some() && state.evaluated_revision == owned.sent_revision
+                })
+                .then_some(Block::Other);
         }
         let needs_send = already_sent.is_none();
         let old_bytes = old.map_or(0, |old| {
@@ -449,31 +462,38 @@ impl NativeState {
         Ok(())
     }
 
-    pub(crate) fn retry_revoked_selectors(&mut self) {
-        let revoked: Vec<_> = self.targets.iter().filter_map(|(resource, target)| {
-            if !matches!(resource, Resource::SubscriptionSelector(_)) {
-                return None;
-            }
-            let state = target.terminal_evaluation.as_ref()?;
-            let revoked = matches!(&state.value, Some(wire::confirmed_state::Value::Absent(absent))
-                if absent.reason() == wire::AbsenceReason::PermissionRevoked)
-                || state.rejection.as_ref().is_some_and(|error| error.code() == wire::FailureCode::PermissionDenied);
-            revoked.then(|| resource.clone())
-        }).collect();
-        for resource in revoked {
-            self.retry(&resource);
+    pub(crate) fn accept_subscription_grant(&mut self, grant: u64) {
+        if grant <= self.subscription_grant {
+            return;
+        }
+        self.subscription_grant = grant;
+        for (resource, target) in &mut self.targets {
+            Self::retry_permission(
+                &mut self.retained_bytes,
+                &mut self.dirty,
+                resource,
+                target,
+                grant,
+            );
         }
     }
 
-    fn retry(&mut self, resource: &Resource) {
-        if let Some(target) = self.targets.get_mut(resource) {
+    fn retry_permission(
+        retained_bytes: &mut usize,
+        dirty: &mut BTreeSet<Resource>,
+        resource: &Resource,
+        target: &mut Target,
+        grant: u64,
+    ) {
+        if matches!(target.blocked, Some(Block::Permission { declared_grant }) if declared_grant < grant)
+            && target.reference.is_none()
+            && target.waiting_for.is_none()
+        {
             if let Some(state) = target.terminal_evaluation.take() {
-                self.retained_bytes = self.retained_bytes.saturating_sub(state.encoded_len());
+                *retained_bytes = retained_bytes.saturating_sub(state.encoded_len());
             }
-            target.blocked = false;
-            if target.waiting_for.is_none() {
-                self.dirty.insert(resource.clone());
-            }
+            target.blocked = None;
+            dirty.insert(resource.clone());
         }
     }
 
@@ -751,7 +771,7 @@ impl NativeState {
                     self.dirty.remove(&resource);
                     continue;
                 };
-                if target.blocked
+                if target.blocked.is_some()
                     || target
                         .reference
                         .and_then(|reference| self.owned.get(&reference))
@@ -786,6 +806,8 @@ impl NativeState {
             let next = Owned {
                 resource: resource.clone(),
                 sent_revision: revision,
+                declared_grant: previous
+                    .map_or(self.subscription_grant, |owned| owned.declared_grant),
                 sent,
                 confirmed: previous.and_then(|owned| owned.confirmed.clone()),
                 selector_revision: previous.map_or(0, |owned| owned.selector_revision),
@@ -1195,7 +1217,23 @@ impl NativeState {
                     && specs_equal(&owned.sent, &target.spec)
             });
         let resource = owned.resource.clone();
-        let terminal = matches!(state.value, Some(wire::confirmed_state::Value::Absent(_)));
+        let absent = match &state.value {
+            Some(wire::confirmed_state::Value::Absent(absent)) => Some(absent.reason()),
+            _ => None,
+        };
+        let terminal = absent.is_some();
+        let permission_retired = matches!(
+            resource,
+            Resource::LogicalReception(_)
+                | Resource::LogicalData(_)
+                | Resource::SubscriptionSelector(_)
+        ) && (absent == Some(wire::AbsenceReason::PermissionRevoked)
+            || (absent == Some(wire::AbsenceReason::CreateRejected)
+                && state
+                    .rejection
+                    .as_ref()
+                    .is_some_and(|failure| failure.code() == wire::FailureCode::PermissionDenied)));
+        let declared_grant = owned.declared_grant;
         let retired_binding = if terminal {
             owned
                 .confirmed
@@ -1293,15 +1331,27 @@ impl NativeState {
                         target.terminal_evaluation = Some(state.clone());
                     }
                     target.reference = None;
-                    target.blocked = true;
+                    target.blocked = Some(if permission_retired {
+                        Block::Permission { declared_grant }
+                    } else {
+                        Block::Other
+                    });
                     self.dirty.remove(&resource);
+                    // Retirement can arrive after the response and Session grant that committed renewal.
+                    Self::retry_permission(
+                        &mut self.retained_bytes,
+                        &mut self.dirty,
+                        &resource,
+                        target,
+                        self.subscription_grant,
+                    );
                 } else if state.rejection.is_some()
                     && self.owned.get(&reference).is_some_and(|owned| {
                         state.evaluated_revision == owned.sent_revision
                             && specs_equal(&owned.sent, &target.spec)
                     })
                 {
-                    target.blocked = true;
+                    target.blocked = Some(Block::Other);
                     self.dirty.remove(&resource);
                 }
             }
@@ -1320,7 +1370,7 @@ impl NativeState {
                 && self.targets.get(&resource).is_some_and(|target| {
                     target.reference == Some(reference)
                         && target.waiting_for.is_none()
-                        && !target.blocked
+                        && target.blocked.is_none()
                         && !specs_equal(&owned.sent, &target.spec)
                 })
             {

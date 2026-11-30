@@ -126,6 +126,43 @@ mod tests {
     }
 
     #[test]
+    fn refresh_extends_only_the_current_generation_and_replay_cannot_change_it() {
+        let mut demand = Demand::default();
+        let now = Instant::now();
+        let refresh = now + MAX_LEASE / 2;
+        let route_expires = now + MAX_LEASE * 2;
+        let context = ProjectionContext {
+            attachment: 100,
+            active_targets: 0b11,
+        };
+        let base = Projection::targets(context, TargetSet::new(0b01).unwrap()).unwrap();
+        let lease = |projection, expires| Update::Lease {
+            projection,
+            expires,
+        };
+        let first = NonZeroU64::MIN;
+        let next = NonZeroU64::new(2).unwrap();
+
+        assert!(demand.apply(now, route_expires, first, lease(base, now + MAX_LEASE)));
+        assert!(demand.apply(
+            refresh,
+            route_expires,
+            next,
+            lease(base, refresh + MAX_LEASE)
+        ));
+        assert_eq!(demand.live(now + MAX_LEASE), Some(base));
+        assert!(!demand.apply(
+            refresh,
+            route_expires,
+            first,
+            lease(Projection::Whole, refresh + MAX_LEASE)
+        ));
+        assert!(!demand.apply(refresh, route_expires, next, Update::Withdraw));
+        assert_eq!(demand.live(refresh), Some(base));
+        assert_eq!(demand.live(refresh + MAX_LEASE), None);
+    }
+
+    #[test]
     fn expiration_and_withdrawal_do_not_reopen_an_old_generation() {
         let mut demand = Demand::default();
         let now = Instant::now();

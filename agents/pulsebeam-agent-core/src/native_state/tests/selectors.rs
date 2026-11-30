@@ -95,7 +95,7 @@ fn renewed_grant_reopens_revoked_selector_on_a_fresh_reference() {
         "unchanged intent does not retry a denial"
     );
 
-    client.retry_revoked_selectors();
+    client.accept_subscription_grant(2);
     let (fresh, declared) = next(&mut client).pop().unwrap();
     assert_ne!(fresh, first);
     assert!(declared.revision > desired.revision);
@@ -109,6 +109,100 @@ fn renewed_grant_reopens_revoked_selector_on_a_fresh_reference() {
         ))
         .unwrap();
     assert_eq!(client.selector_snapshot(17).unwrap().matches.len(), 1);
+}
+
+#[test]
+fn named_subscription_retries_once_on_a_newer_grant_in_either_order() {
+    let selector = TrackSelector {
+        room: "stage".into(),
+        participant_id: "publisher".into(),
+        track_id: "source".into(),
+    };
+    for (resource, kind) in [
+        (
+            Resource::LogicalReception(MediaSlot::RemoteVideo(1)),
+            wire::TrackKind::Video,
+        ),
+        (
+            Resource::LogicalData(selector.clone()),
+            wire::TrackKind::Data,
+        ),
+    ] {
+        for grant_first in [false, true] {
+            let mut client = NativeState::new(64 * 1024, participant()).unwrap();
+            client
+                .apply(&frame(alloc::vec![session(1, 2_000_000_000, None)], true))
+                .unwrap();
+            client.accept_subscription_grant(1);
+            let mut spec = wire::ResourceSpec {
+                settings: Some(wire::ResourceSettings {
+                    enabled: Some(true),
+                    receive:
+                        (kind == wire::TrackKind::Video).then(|| {
+                            wire::resource_settings::Receive::Video(
+                                wire::VideoReceiveOptions::default(),
+                            )
+                        }),
+                }),
+                declaration: Some(Declaration::LogicalSubscription(
+                    wire::LogicalSubscriptionSpec {
+                        source: Some(wire::LogicalSourceAddress {
+                            room: selector.room.clone(),
+                            participant_id: selector.participant_id.clone(),
+                            track_id: selector.track_id.clone(),
+                            kind: kind as i32,
+                        }),
+                    },
+                )),
+            };
+            client.stage(resource.clone(), Some(spec.clone())).unwrap();
+            let (old, sent) = next(&mut client).pop().unwrap();
+            if grant_first {
+                client.accept_subscription_grant(2);
+                assert!(client.next_frame().unwrap().is_none());
+                // No terminal evaluation is cached for the old settings, but the intent remains.
+                spec.settings.as_mut().unwrap().enabled = Some(false);
+                client.stage(resource.clone(), Some(spec.clone())).unwrap();
+                assert!(client.next_frame().unwrap().is_none());
+            }
+            let deny = |revision| wire::ConfirmedState {
+                evaluated_revision: revision,
+                rejection: Some(wire::Failure {
+                    code: wire::FailureCode::PermissionDenied as i32,
+                    diagnostic: String::new(),
+                }),
+                value: Some(Value::Absent(wire::AbsentState {
+                    reason: wire::AbsenceReason::CreateRejected as i32,
+                })),
+            };
+            client
+                .apply(&frame(alloc::vec![record(old, deny(sent.revision))], false))
+                .unwrap();
+            if !grant_first {
+                assert!(client.next_frame().unwrap().is_none());
+                client.accept_subscription_grant(2);
+            }
+            let (fresh, declaration) = next(&mut client).pop().unwrap();
+            assert_ne!(fresh, old);
+            assert!(declaration.revision > sent.revision);
+            assert_eq!(
+                declaration.value,
+                Some(wire::desired_state::Value::Present(Box::new(spec)))
+            );
+            client
+                .apply(&frame(
+                    alloc::vec![record(fresh, deny(declaration.revision))],
+                    false,
+                ))
+                .unwrap();
+            client.accept_subscription_grant(2);
+            assert!(client.next_frame().unwrap().is_none());
+
+            client.stage(resource.clone(), None).unwrap();
+            client.accept_subscription_grant(3);
+            assert!(client.next_frame().unwrap().is_none());
+        }
+    }
 }
 
 #[test]

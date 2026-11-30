@@ -406,11 +406,34 @@ pub(crate) enum Source {
     Virtual {
         unix_nanos: fn() -> i64,
     },
+    #[cfg(feature = "sim")]
+    VirtualReference {
+        sample: fn() -> Option<i64>,
+    },
 }
 
 impl Source {
     pub(crate) fn host(path: PathBuf, unsmeared: bool) -> Self {
         Self::Host { path, unsmeared }
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    fn virtual_policy() -> anyhow::Result<Policy> {
+        Policy::new(
+            UtcSecond(1_483_228_800),
+            UtcSecond(4_102_444_800),
+            37,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    fn virtual_sample(policy: &Policy, unix_nanos: i64) -> Option<Sample> {
+        Some(Sample {
+            at: Instant::now(),
+            global: policy.rules()?.decode_unix_nanos(unix_nanos).ok()?,
+            error_ns: Some(0),
+        })
     }
 
     async fn load_policy(&self) -> anyhow::Result<Policy> {
@@ -430,12 +453,9 @@ impl Source {
                 .await?
             }
             #[cfg(any(test, feature = "sim"))]
-            Self::Virtual { .. } => Policy::new(
-                UtcSecond(1_483_228_800),
-                UtcSecond(4_102_444_800),
-                37,
-                Vec::new(),
-            ),
+            Self::Virtual { .. } => Self::virtual_policy(),
+            #[cfg(feature = "sim")]
+            Self::VirtualReference { .. } => Self::virtual_policy(),
         }
     }
 
@@ -443,11 +463,9 @@ impl Source {
         match self {
             Self::Host { unsmeared, .. } => Sample::host(read_host_clocks()?, policy, *unsmeared),
             #[cfg(any(test, feature = "sim"))]
-            Self::Virtual { unix_nanos } => Some(Sample {
-                at: Instant::now(),
-                global: policy.rules()?.decode_unix_nanos(unix_nanos()).ok()?,
-                error_ns: Some(0),
-            }),
+            Self::Virtual { unix_nanos } => Self::virtual_sample(policy, unix_nanos()),
+            #[cfg(feature = "sim")]
+            Self::VirtualReference { sample } => Self::virtual_sample(policy, sample()?),
         }
     }
 }

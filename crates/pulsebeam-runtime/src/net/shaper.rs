@@ -31,8 +31,11 @@
 //! bytes". The latter silently encodes link rate, codec, fixture length and current behaviour all
 //! at once, and stops meaning anything the moment any of them changes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
 use std::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
@@ -418,6 +421,46 @@ pub fn remove_directed_link(from: SocketAddr, to: SocketAddr) {
         .lock()
         .expect("directed shaper limits poisoned")
         .remove(&Bottleneck::Directed(from, to));
+}
+
+type DirectedUdpObserver = Box<dyn FnMut(SocketAddr, SocketAddr, &[u8])>;
+
+thread_local! {
+    static DIRECTED_UDP_OBSERVER: RefCell<Option<DirectedUdpObserver>> = const { RefCell::new(None) };
+}
+
+/// Keeps the directed UDP send observer installed on the current simulation thread.
+#[must_use]
+pub struct DirectedUdpObservation(PhantomData<Rc<()>>);
+
+impl Drop for DirectedUdpObservation {
+    fn drop(&mut self) {
+        DIRECTED_UDP_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// Observe directed socket sends accepted by Turmoil, after any shaper queue
+/// or loss decision. Acceptance at this boundary does not imply delivery by
+/// Turmoil or admission by the receiving protocol.
+pub fn observe_directed_udp(
+    observe: impl FnMut(SocketAddr, SocketAddr, &[u8]) + 'static,
+) -> DirectedUdpObservation {
+    DIRECTED_UDP_OBSERVER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(slot.is_none(), "directed UDP observation already active");
+        *slot = Some(Box::new(observe));
+    });
+    DirectedUdpObservation(PhantomData)
+}
+
+pub(super) fn record_directed_udp(from: SocketAddr, to: SocketAddr, bytes: &[u8]) {
+    DIRECTED_UDP_OBSERVER.with(|slot| {
+        if let Some(observe) = slot.borrow_mut().as_mut() {
+            observe(from, to, bytes);
+        }
+    });
 }
 
 pub fn directed_stats(from: SocketAddr, to: SocketAddr) -> Stats {

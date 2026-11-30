@@ -401,6 +401,15 @@ impl SlotAllocator {
         (slot, 0)
     }
 
+    /// An asynchronous release can outlive its placement. Only the live
+    /// incarnation owns the right to return the slot to quarantine.
+    pub(crate) fn retire_placement(&mut self, slot: u32, epoch: u16, now: Instant) {
+        let index = slot as usize;
+        if self.epochs.get(index) == Some(&epoch) && self.quarantined.get(index) == Some(&false) {
+            self.retire(slot, now);
+        }
+    }
+
     /// Quarantines a slot. Takes the *slot*, never the packed route: the
     /// quarantine queue indexes this shard's namespace, and a packed route
     /// carries shard bits that would land it far outside it on any shard but 0.
@@ -509,6 +518,9 @@ impl RouteRuntime {
     /// Idempotent, and epoch-checked: a redelivered teardown must not drop the
     /// accounting of the incarnation that replaced the one it names.
     pub fn retire(&mut self, address: NodeRouteAddress) -> bool {
+        if address.shard() != self.shard_id {
+            return false;
+        }
         let Some(slot) = self.slots.get_mut(address.route.index()) else {
             return false;
         };
@@ -745,6 +757,8 @@ mod tests {
         );
 
         assert!(runtime.entry_mut(address(0, 0, 1)).is_some());
+        assert!(!runtime.retire(address(1, 0, 1)));
+        assert!(runtime.resolve(address(0, 0, 1)).is_some());
         assert!(
             runtime.entry_mut(address(0, 0, 2)).is_none(),
             "a different epoch is a different route"

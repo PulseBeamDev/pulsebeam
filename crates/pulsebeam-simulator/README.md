@@ -121,6 +121,35 @@ playout slack for the qualified impairment. Never infer protection from
 control reachability or eventual rebinding. Loss of both routes, a source stop,
 or overload beyond the measured envelope must report degraded or unavailable.
 
+## Regional room scale
+
+Run `./bazel test //crates/pulsebeam-simulator:regional_scale_contract` for the
+bounded checks. They exercise 63, 64 and 65 offered mesh members; 15, 16 and 17
+remote catalog responders; and 31, 32 and 33 declaration interests per lane.
+The small room profile checks admission below, at and above a configured quota,
+with an established viewer receiving the same source across two gateways.
+
+Use the same workload for larger profiles on Linux:
+
+```sh
+PULSEBEAM_REGIONAL_SCALE_ROOMS=512 ./bazel run --config=local //:replay -- \
+  --filter sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity \
+  --seed 1 --jobs 1 --show-output --artifacts-dir /var/tmp/pulsebeam-regional-scale
+```
+
+The report distinguishes offered, admitted and refused rooms, and records WAN
+control frames and bytes, simulated elapsed time, and process peak RSS. Counts
+are cumulative across churn waves. The default quota is 16 concurrent tiny
+rooms in addition to the established viewer. The scenario verifies that all
+slots reopen at the end. Declaration-owner tests report logical entry and item
+bytes separately from wire traffic; logical bytes exclude allocator overhead.
+
+For the one-million-room workload, use `PULSEBEAM_REGIONAL_SCALE_ROOMS=1000000`
+on a separately provisioned runner with sufficient time and artifact storage,
+and set `--case-timeout` for that run. It is not part of `//:test`. This workload
+offers one million distinct rooms; it does not promise one million concurrent
+admissions or establish a fleet capacity or latency SLO.
+
 ## Observation boundaries
 
 System fidelity claims use documented SDK/API behavior and end-user media/data

@@ -965,7 +965,7 @@ impl TrackPlacementAllocator {
             debug_assert!(false, "track release targeted an unknown shard");
             return;
         };
-        allocator.retire(placement.route.route.slot(), now);
+        allocator.retire_placement(placement.route.route.slot(), placement.route.epoch, now);
     }
 }
 
@@ -1458,12 +1458,33 @@ mod tests {
     fn a_retired_destination_gets_a_fresh_track_route() {
         let mut allocator = TrackPlacementAllocator::new(2);
         let track = TrackAncestry::from_track(&track(TrackKind::Audio, 1, 1, "audio"));
-        let first = allocator.allocate(ShardId::new(1), track, Instant::now());
-        allocator.release(first, Instant::now());
-        let replacement = allocator.allocate(ShardId::new(1), track, Instant::now());
+        let now = Instant::now();
+        let after_quarantine =
+            |now: Instant| now.checked_add(crate::route::ROUTE_QUARANTINE).unwrap();
+        let shard = ShardId::new(1);
+        let first = allocator.allocate(shard, track, now);
+        let sibling = allocator.allocate(ShardId::new(0), track, now);
+        assert_eq!(first.route.route.slot(), sibling.route.route.slot());
+        assert_eq!(first.route.epoch, sibling.route.epoch);
+        assert_ne!(first.route, sibling.route);
 
+        allocator.release(first, now);
+        let now = after_quarantine(now);
+        let replacement = allocator.allocate(shard, track, now);
         assert_eq!(first.publication_id, replacement.publication_id);
-        assert_ne!(first.route, replacement.route);
+        assert_eq!(first.route.route, replacement.route.route);
+        assert_ne!(first.route.epoch, replacement.route.epoch);
+
+        // A delayed duplicate release cannot quarantine the replacement.
+        allocator.release(first, now);
+        let now = after_quarantine(now);
+        let next = allocator.allocate(shard, track, now);
+        assert_ne!(replacement.route.route, next.route.route);
+
+        allocator.release(replacement, now);
+        let current = allocator.allocate(shard, track, after_quarantine(now));
+        assert_eq!(replacement.route.route, current.route.route);
+        assert_ne!(replacement.route.epoch, current.route.epoch);
     }
 
     #[test]

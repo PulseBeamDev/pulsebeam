@@ -396,17 +396,69 @@ fn configured_cut_requires_current_evidence_from_each_owner() {
 }
 
 #[test]
-fn maximum_configured_adjacencies_without_coverage_still_serve_local_rows() {
+fn catalog_responder_limit_refuses_overload_and_recovers_a_complete_cut() {
+    assert_eq!(MAX_CATALOG_MEMBERS, 16);
     let local = view(&["local"]);
-    let cut = Responders::at_cut(
-        &local,
-        (0..MAX_CATALOG_MEMBERS).map(|_| (NodeId::new(), NonZeroU64::MIN)),
-        [],
-        Instant::now(),
-    )
-    .unwrap();
-    assert!(cut.cut().partial());
-    assert!(matches!(cut.next(None).unwrap(), ReadStep::Row(row) if row.canonical == "local"));
+    let remote = View {
+        participants: &["remote"],
+        ..local
+    };
+    let peers: Vec<_> = (0..=MAX_CATALOG_MEMBERS)
+        .map(|_| (NodeId::new(), NonZeroU64::MIN))
+        .collect();
+    let now = Instant::now();
+    let until = now + Duration::from_secs(1);
+    let observations = |count: usize, deadline| {
+        let (remote, scope) = (&remote, local.scope);
+        peers[..count]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(move |(i, peer)| {
+                if i == 0 {
+                    Observation::Ready(Reply {
+                        peer,
+                        declaration: declaration(1),
+                        fresh_until: deadline,
+                        view: remote,
+                    })
+                } else {
+                    Observation::Empty {
+                        peer,
+                        scope,
+                        stream: NonZeroU64::MIN,
+                        interest: NonZeroU64::MIN,
+                        changed_at: NonZeroU64::MIN,
+                        fresh_until: deadline,
+                    }
+                }
+            })
+    };
+    let partial = Responders::at_cut(&local, peers[..16].iter().copied(), [], now).unwrap();
+    assert!(partial.cut().partial());
+    assert!(matches!(partial.next(None).unwrap(), ReadStep::Row(row) if row.canonical == "local"));
+    for count in [15, 16, 17, 16] {
+        let cut = Responders::at_cut(
+            &local,
+            peers[..count].iter().copied(),
+            observations(count, until),
+            now,
+        );
+        if count == 17 {
+            assert!(matches!(cut, Err(wire::FailureCode::CapacityExceeded)));
+        } else {
+            let cut = cut.unwrap();
+            assert!(!cut.cut().partial());
+            assert_eq!(cut.scan_cost(), 2);
+            assert!(
+                matches!(cut.next(Some("local")).unwrap(), ReadStep::Row(row) if row.canonical == "remote")
+            );
+            assert!(matches!(
+                cut.next(Some("remote")).unwrap(),
+                ReadStep::Exhausted
+            ));
+        }
+    }
 }
 
 #[test]
