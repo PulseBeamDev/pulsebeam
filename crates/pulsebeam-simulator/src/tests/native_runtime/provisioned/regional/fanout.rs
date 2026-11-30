@@ -15,6 +15,13 @@ const BODY_BYTES: usize = 256;
 // base RTP and the WAN SRTP authentication tag. Excludes the UDP/IP headers.
 const UDP_BYTES: usize = BODY_BYTES + pulsebeam_proto::data_record::BASE_BYTES + 12 + 16;
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Required,
+    Forbidden,
+    MayBeAbsent,
+}
+
 pub(super) struct Receiver<'a> {
     name: &'a str,
     feed: &'a DataSubscription,
@@ -68,17 +75,20 @@ impl<'a> Receiver<'a> {
 
     async fn observe(
         &self,
-        wanted: bool,
+        delivery: Delivery,
         payload: &[u8],
         deadline: Instant,
     ) -> anyhow::Result<Option<(u64, Instant)>> {
         let first = timeout_at(deadline, self.next()).await;
-        if !wanted {
+        if matches!(delivery, Delivery::Forbidden) {
             anyhow::ensure!(
                 first.is_err(),
                 "{} unexpectedly received {first:?}",
                 self.name
             );
+            return Ok(None);
+        }
+        if matches!(delivery, Delivery::MayBeAbsent) && first.is_err() {
             return Ok(None);
         }
         let (sequence, data) = first.with_context(|| format!("{} missing unit", self.name))??;
@@ -185,6 +195,43 @@ impl<'a, const N: usize> World<'a, N> {
         phase: &str,
         receivers: &[(&Receiver<'_>, bool)],
     ) -> anyhow::Result<Observation> {
+        self.capture_delivery(
+            phase,
+            receivers.iter().map(|&(receiver, wanted)| {
+                (
+                    receiver,
+                    if wanted {
+                        Delivery::Required
+                    } else {
+                        Delivery::Forbidden
+                    },
+                )
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn capture_during_handoff(
+        &self,
+        phase: &str,
+        unaffected: &Receiver<'_>,
+        affected: &Receiver<'_>,
+    ) -> anyhow::Result<Observation> {
+        self.capture_delivery(
+            phase,
+            [
+                (unaffected, Delivery::Required),
+                (affected, Delivery::MayBeAbsent),
+            ],
+        )
+        .await
+    }
+
+    async fn capture_delivery<'receiver>(
+        &self,
+        phase: &str,
+        receivers: impl IntoIterator<Item = (&'receiver Receiver<'receiver>, Delivery)>,
+    ) -> anyhow::Result<Observation> {
         let mut payload = vec![0xa5; BODY_BYTES];
         payload
             .get_mut(..phase.len())
@@ -215,8 +262,8 @@ impl<'a, const N: usize> World<'a, N> {
         self.source.send(payload.clone(), None).await?;
         let received = try_join_all(
             receivers
-                .iter()
-                .map(|(receiver, wanted)| receiver.observe(*wanted, &payload, deadline)),
+                .into_iter()
+                .map(|(receiver, delivery)| receiver.observe(delivery, &payload, deadline)),
         )
         .await
         .with_context(|| format!("{phase}: exact receiver content"))?;

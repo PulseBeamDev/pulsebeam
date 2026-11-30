@@ -68,7 +68,8 @@ async fn join_tiny_room(
         observed,
     });
     let token = regional_token("member", &["join"], key, &room, Duration::from_secs(60))?;
-    let (agent, _) = start_regional_agent_with_http(client, edge, token, false, http)?;
+    let (agent, _) =
+        start_regional_agent_with_config(NativeHost::bind(client)?, edge, token, http, |_| {})?;
     agent.join(room.clone())?;
     let status = tokio::time::timeout(WAIT, statuses.recv())
         .await

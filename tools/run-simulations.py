@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import shlex
 import shutil
@@ -24,6 +25,8 @@ SETTINGS = ("RUST_LOG", "PULSEBEAM_AUTHOR_DATA_V1", "PULSEBEAM_QUIC_PROFILE",
 PROPERTY_INPUT = "PULSEBEAM_SIM_PROPERTY_INCIDENT"
 PROPERTY_FILE = "property-incident.scenario.json"
 REPLAY_RECEIPT = "concrete-replay.receipt"
+REGIONAL_PREMISE = "[simulation-premise] regional-path "
+REACHED_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", re.ASCII)
 SELECTION = ("filter", "exact", "exclude_prefix", "skip", "run_skipped", "seeds", "from_seed",
              "jobs", "discovery_timeout", "case_timeout", "history_search")
 REPLAY_LIMITS = ("Requires the same owner and replay runtime contents. "
@@ -88,6 +91,12 @@ MEDIA_CLAIM_ENUMS = {
     "fault": {"none", "corrupt_h264_payload"},
 }
 MEDIA_CLAIM_COUNTS = {"source_slot", "receiver_slot", "source_generation", "receiver_generation", "sample_min_frames"}
+QUALIFICATION_TOKENS = {
+    "predicate", "source_endpoint", "receiver_endpoint", "direction", "path", "grade",
+    "codec", "structure", "admission", "startup", "protection", "fault",
+}
+QUALIFICATION_CLAIM = QUALIFICATION_TOKENS | {"sample_min_frames"}
+QUALIFICATION_GRADES = {"encoded", "decoded", "displayed"}
 
 
 def read_media_receipt(path, runtime_sha256):
@@ -109,7 +118,20 @@ def read_media_receipt(path, runtime_sha256):
     if not isinstance(claims, list) or not 1 <= len(claims) <= 16:
         raise ValueError("expected 1 to 16 reached claims")
     for claim in claims:
-        if type(claim) is not dict or claim.keys() != MEDIA_CLAIM_ENUMS.keys() | MEDIA_CLAIM_COUNTS:
+        if type(claim) is not dict:
+            raise ValueError("unexpected claim fields")
+        if claim.keys() == QUALIFICATION_CLAIM:
+            for field in QUALIFICATION_TOKENS:
+                token = claim[field]
+                if type(token) is not str or len(token) > 80 or not REACHED_ID.fullmatch(token):
+                    raise ValueError(f"invalid qualification claim {field}")
+            if claim["grade"] not in QUALIFICATION_GRADES:
+                raise ValueError("invalid qualification output grade")
+            count = claim["sample_min_frames"]
+            if type(count) is not int or not 1 <= count < 2**64:
+                raise ValueError("invalid qualification sample_min_frames")
+            continue
+        if claim.keys() != MEDIA_CLAIM_ENUMS.keys() | MEDIA_CLAIM_COUNTS:
             raise ValueError("unexpected claim fields")
         for field, allowed in MEDIA_CLAIM_ENUMS.items():
             if type(claim[field]) is not str or claim[field] not in allowed:
@@ -437,10 +459,27 @@ def execute(args, bundle, assess=None):
             report_started = time.perf_counter()
             bundle.manifest["cases"][index] = record
             # Only this thread emits traces, so metrics stay adjacent to results.
+            reached = set()
+            invalid_reached = False
             with log.open(errors="replace") as trace:
                 for line in trace:
                     if args.show_output or line.startswith(("[simulation-generated]", "[simulation-premise]")):
                         sys.stdout.write(line)
+                    if record["status"] == "passed" and line.startswith(REGIONAL_PREMISE):
+                        claim = line.removeprefix(REGIONAL_PREMISE).removesuffix("\n")
+                        if len(reached) >= 16 or len(claim) > 80 or not REACHED_ID.fullmatch(claim) or claim in reached:
+                            invalid_reached = True
+                        else:
+                            reached.add(claim)
+            if invalid_reached:
+                record["status"] = "failed"
+                record["evidence_error"] = "invalid or repeated regional history premise"
+                record.pop("replay", None)
+                (log.parent / "replay.json").unlink(missing_ok=True)
+            elif reached:
+                record["reached"] = sorted(reached)
+            if reached or invalid_reached:
+                write_json(log.parent / "result.json", record)
             seed_label = "committed" if record["seed"] is None else str(record["seed"])
             outcome = "FAIL" if record["failure"] or record.get("evidence_error") else "PASS"
             print(f"[simulation-result] {outcome} {record['case']} seed={seed_label} wall_seconds={record['wall_seconds']:.3f}", flush=True)

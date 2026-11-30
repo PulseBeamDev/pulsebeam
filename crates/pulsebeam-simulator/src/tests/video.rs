@@ -1,4 +1,6 @@
-use super::common::{LinkProfile, LocalNodeSim, Participant, Room, Step, VideoQuality};
+use super::common::{
+    LinkProfile, LocalNodeSim, Participant, Playback, PlaybackExpectation, Room, Step, VideoQuality,
+};
 use pulsebeam_testdata::{QualityVideoLayer, QualityVideoSource};
 use std::time::Duration;
 
@@ -479,6 +481,114 @@ fn each_viewer_must_report_decoded_selected_source_independently_test() {
 }
 
 #[test]
+fn audio_and_video_selections_keep_independent_source_scopes_test() {
+    let expected = PlaybackExpectation {
+        content: Playback::Camera,
+        min_frames: 10,
+        min_resolution: (320, 180),
+    };
+    let video = |participant, targets| Step::SubscribeTo {
+        description: "Change only one viewer's video source",
+        participant,
+        targets,
+    };
+    let audio = |pinned| Step::SetAudioIntent {
+        description: "Change only the listener's audio source",
+        participant: "listener",
+        pinned,
+        auto: false,
+    };
+    let mut plan: Vec<_> = ["source-a", "source-b"]
+        .into_iter()
+        .map(|publisher| Step::WaitForPublication {
+            description: "Discover the source's audio and video publications",
+            publisher,
+            timeout: Duration::from_secs(5),
+        })
+        .collect();
+    plan.extend([
+        video("listener", &[("source-a", 180)]),
+        video("viewer", &[("source-a", 180)]),
+        audio(&["source-b"]),
+    ]);
+    for (change, video_source, audio_sources, switched_video) in [
+        (None, "source-a", &["source-b"][..], false),
+        (
+            Some(video("listener", &[("source-b", 180)])),
+            "source-b",
+            &["source-b"],
+            true,
+        ),
+        (Some(audio(&["source-a"])), "source-b", &["source-a"], false),
+    ] {
+        plan.extend(change);
+        let viewers = [
+            ("listener", video_source, switched_video),
+            ("viewer", "source-a", false),
+        ];
+        for (participant, publisher, _) in viewers {
+            plan.extend([
+                Step::WaitForNativeVideo {
+                    description: "Require bounded source-authenticated visibility per viewer",
+                    participant,
+                    publisher,
+                    min_resolution: expected.min_resolution,
+                    timeout: Duration::from_secs(5),
+                },
+                Step::BeginNativePlayback {
+                    description: "Measure steady pictures separately from first visibility",
+                    participant,
+                    after_pause: false,
+                },
+            ]);
+        }
+        plan.push(Step::Run {
+            description: "Measure both independent native playbacks with audio active",
+            duration: Duration::from_secs(2),
+        });
+        for (participant, publisher, fresh_receiver) in viewers {
+            plan.push(Step::CheckNativePlayback {
+                description: "Only the selected camera keeps playing with bounded gaps",
+                participant,
+                publisher,
+                expected,
+                fresh_receiver,
+            });
+        }
+        plan.extend([
+            Step::CheckAudioCatalogFrom {
+                description: "The audio assignment follows audio intent, not the video selection",
+                participant: "listener",
+                expected: audio_sources,
+            },
+            Step::CheckNativeAudioDecoded {
+                description: "Actual PCM advances in the current audio scope",
+                participant: "listener",
+                min_samples: 4_800,
+                min_receivers: 1,
+                max_silence: None,
+            },
+        ]);
+    }
+
+    LocalNodeSim::new()
+        .with_room(
+            Room::new("independent-media-scopes")
+                .with_participant(Participant::publisher("source-a", &["q"]).speaking_at(-25))
+                .with_participant(Participant::publisher("source-b", &["q"]).speaking_at(-25))
+                .with_participant(
+                    Participant::manual_subscriber("listener", 1)
+                        .hearing(1)
+                        .with_native_playback(),
+                )
+                .with_participant(
+                    Participant::manual_subscriber("viewer", 1).with_native_playback(),
+                ),
+        )
+        .run(plan);
+}
+
+#[test]
 fn decoded_structurally_complete_corrupt_h264_must_not_count_as_rendered_test() {
     LocalNodeSim::new()
         .with_media_receipt()
@@ -706,7 +816,7 @@ fn stable_receiver_decodes_after_the_first_pli_response_is_lost_test() {
                 .with_participant(
                     Participant::publisher("source", &["q"]).suppress_natural_keyframe_repeats(),
                 )
-                .with_participant(Participant::subscriber("viewer")),
+                .with_participant(Participant::subscriber("viewer").with_encoded_and_native_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -737,6 +847,13 @@ fn stable_receiver_decodes_after_the_first_pli_response_is_lost_test() {
                 description: "Observe server retry and the returned usable keyframe",
                 duration: Duration::from_secs(5),
             },
+            Step::CheckNativeVideoDecodedFromInterval {
+                description: "Native I420 advances on the actual source after repair, not just at the encoded tap",
+                participant: "viewer",
+                publisher: "source",
+                min_frames: 10,
+                min_resolution: (320, 180),
+            },
             Step::CheckKeyframeRecovery {
                 description: "Both the lost response and retry address the current local slot and RID",
                 publisher: "source",
@@ -761,7 +878,7 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
                         .starts_disconnected()
                         .suppress_natural_keyframe_repeats(),
                 )
-                .with_participant(Participant::manual_subscriber("viewer", 1)),
+                .with_participant(Participant::manual_subscriber("viewer", 1).with_encoded_and_native_decoded_video()),
         )
         .run(vec![
             Step::Run {
@@ -781,12 +898,26 @@ fn a_pli_starts_late_subscription_without_natural_keyframe_repeats_test() {
                 participant: "viewer",
                 targets: &[("source", 180)],
             },
-            Step::Run {
-                description: "Render the recovered keyframe promptly",
-                duration: Duration::from_secs(5),
+            Step::WaitForNativeVideo {
+                description: "Bound the late viewer's first current-source native picture",
+                participant: "viewer",
+                publisher: "source",
+                min_resolution: (320, 180),
+                timeout: Duration::from_secs(5),
             },
-            Step::CheckVideoQualityInterval {
-                description: "The receiver decodes continued progress after PLI recovery",
+            Step::Run {
+                description: "Measure continued decode after first visibility",
+                duration: Duration::from_secs(2),
+            },
+            Step::CheckNativeVideoDecodedFromInterval {
+                description: "The late viewer receives continuing native pictures from the selected source",
+                participant: "viewer",
+                publisher: "source",
+                min_frames: 10,
+                min_resolution: (320, 180),
+            },
+            Step::CheckVideoQuality {
+                description: "The late receiver got a decodable encoded keyframe as well as native output",
                 participant: "viewer",
                 quality: VideoQuality::min_frames(1).min_keyframes(1).allow_gaps(5),
             },

@@ -22,7 +22,7 @@ use super::common::{
 
 mod audio;
 pub(super) mod av1;
-mod sdp;
+pub(in crate::tests) mod sdp;
 pub(super) mod spatial_vp9;
 
 pub(in crate::tests) struct WirePeer {
@@ -37,7 +37,7 @@ pub(in crate::tests) struct WirePeer {
     _host: NativeHost,
 }
 
-const DATA_ROOM: &str = "native-state-wire";
+pub(in crate::tests) const DATA_ROOM: &str = "native-state-wire";
 
 enum VideoBootstrap<'a> {
     External {
@@ -326,6 +326,7 @@ impl WirePeer {
                 sdp: answer,
             })?)
             .await?;
+        sdp::require_applied_answer(&result.peer).context("public native bootstrap")?;
         while result.control.state() != DataChannelState::Open {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -798,12 +799,6 @@ async fn run_publisher(
     peer.prove_audio_publication(server, &participant, cross_shard)
         .await
         .context("real Native RTP source lifecycle")?;
-    peer.prove_whip_whep_opus(server, cross_shard)
-        .await
-        .context("real WHIP-to-WHEP Opus over Fabric")?;
-    peer.prove_whip_whep_h264(server)
-        .await
-        .context("real WHIP-to-WHEP H.264 over Fabric")?;
     peer.peer.close()?;
     Ok(())
 }
@@ -936,5 +931,4 @@ fn prove_native_state_data_lifetimes(shards: usize) {
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(30))
         .expect("native StateBatch/SCTP proof failed");
-    assert!(pulsebeam::sim_metrics::routing_counter("fabric_whep_rtp_enqueued") > 0);
 }

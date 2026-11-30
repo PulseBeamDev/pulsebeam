@@ -1,19 +1,21 @@
-"""Check the complete CI test invocation and index its retained evidence."""
+"""Check CI and local qualification invocations and their retained evidence."""
 
 import argparse
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 from zipfile import BadZipFile, ZipFile
 
-from proof_receipt import check_receipt, proof_identity, require
+from proof_receipt import ReceiptError, check_receipt, proof_identity, require
 
 
 SUITE = "//:test"
@@ -408,6 +410,58 @@ WITNESSES = {
     "//agents/pulsebeam-agent-web:meet_product_browser": ("browser", ()),
 }
 
+REGIONAL_STAGE = "regional-histories"
+MEDIA_STAGE = "media-qualification"
+MEDIA_PACKAGE = "//crates/pulsebeam-simulator:"
+MEDIA_SUITE = MEDIA_PACKAGE + "media_qualification_stage"
+MEDIA_LINT = MEDIA_PACKAGE + "media_qualification"
+REGIONAL_PACKAGE = "//crates/pulsebeam-simulator:"
+REGIONAL_SUITE = REGIONAL_PACKAGE + "regional_contract_histories"
+REGIONAL_CASE = "tests::native_runtime::provisioned::regional::"
+CATALOG_OWNER = "//crates/pulsebeam:catalog_watch_contract"
+RECEIPTS_OWNER = "//agents/pulsebeam-agent-quic:data_receipt_contract"
+DIRECTED_REPLAY_OWNER = REGIONAL_PACKAGE + "regional_replay_contract"
+MISSING_CLAIM_OWNER = REGIONAL_PACKAGE + "weighted_fanout_replay"
+MISSING_CLAIM_TOKEN = "control-loss-media-lease-drain"
+
+
+@dataclass(frozen=True)
+class RegionalSimulation:
+    case: str
+    claims: tuple[str, ...] = ()
+    case_prefix: str = ""
+    member: str = SIM_MANIFEST
+
+
+REGIONAL_SIMULATIONS = {
+    REGIONAL_PACKAGE + "branch_lifetime_replay": RegionalSimulation(
+        REGIONAL_CASE + "sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
+        ("cost-flip-gateway-loss-withdraw",)),
+    MISSING_CLAIM_OWNER: RegionalSimulation(
+        REGIONAL_CASE + "regional_weighted_routes_aggregate_child_demand",
+        ("media-blackhole-control-progress", MISSING_CLAIM_TOKEN)),
+    REGIONAL_PACKAGE + "production_soak": RegionalSimulation(
+        REGIONAL_CASE + "regional_h264_protected_pair_reports_isolation_and_recovers_degraded",
+        ("both-arms-lost-stable-repair",), case_prefix=REGIONAL_CASE + "regional_h264_protected_"),
+    REGIONAL_PACKAGE + "regional_discovery_reconnect": RegionalSimulation(
+        REGIONAL_CASE + "regional_wan_does_not_route_foreign_project_demand_for_the_same_names",
+        ("cross-tenant-reconnect",)),
+    REGIONAL_PACKAGE + "routed_media_recovery": RegionalSimulation(
+        REGIONAL_CASE + "recovery::routed_media_recovery",
+        ("live-routed-clock-loss-recovery", "stale-old-boot-reply-retired")),
+    DIRECTED_REPLAY_OWNER: RegionalSimulation(REGIONAL_CASE + "replay::directed_cut_and_repair",
+                                              member=REGIONAL_MANIFEST),
+}
+REGIONAL_OWNERS = REGIONAL_SIMULATIONS.keys() | {CATALOG_OWNER, RECEIPTS_OWNER}
+CATALOG_WIRE = ("open.frame", "initial_page_2.frame", "query_page_2.frame")
+
+
+class MissingRegionalClaim(ReceiptError):
+    def __init__(self, label, case, claim):
+        super().__init__(f"{label}: {case}: missing reached claim {claim}")
+        self.claim = claim
+
+
 SINGLETONS = {
     "started": "started", "buildMetadata": "buildMetadata", "workspaceStatus": "workspaceStatus",
     "optionsParsed": "optionsParsed", "pattern": "expanded", "buildFinished": "finished",
@@ -472,21 +526,53 @@ def invocation(events, candidate, invocation_id, workspace):
     for name in ("remote_executor", "remote_cache"):
         require([arg for arg in options if arg.startswith(f"--{name}=")] == [f"--{name}={NATIVELINK_ENDPOINT}"],
                 f"wrong effective {CONFIG} {name}")
+    require_unfiltered(options)
+    labels = suite_selection(events, SUITE)
+    return labels, *invocation_interval(started, finished), fingerprint
+
+
+def require_unfiltered(options):
     require(not any(arg.startswith(("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=",
                                     "--test_lang_filters=", "--test_filter=")) and arg.split("=", 1)[1]
                     for arg in options), "BEP used an excluded-test filter")
+
+
+def suite_selection(events, suite):
     pattern = one(events["pattern"], "test selection")
-    require(pattern["id"]["pattern"]["pattern"] == [SUITE], f"expected only {SUITE}")
-    expansion = one(info["pattern"]["testSuiteExpansions"], "root test suite expansion")
+    require(pattern["id"]["pattern"]["pattern"] == [suite], f"expected only {suite}")
+    expansion = one(pattern["expanded"]["testSuiteExpansions"], "root test suite expansion")
     labels = expansion["testLabels"]
-    require(expansion["suiteLabel"] == SUITE and labels and len(labels) == len(set(labels)),
+    require(expansion["suiteLabel"] == suite and labels and len(labels) == len(set(labels)),
             "missing, empty or duplicate root test suite expansion")
     selected = [child["targetConfigured"]["label"] for child in pattern["children"] if "targetConfigured" in child]
     require(len(selected) == len(set(selected)), "duplicate target in test pattern")
     same_keys(labels, selected, "announced configurations vs suite expansion")
+    return labels
+
+
+def invocation_interval(started, finished):
     start, finish = int(started["startTimeMillis"]), int(finished["finishTimeMillis"])
     require(0 < start <= finish, "invalid BEP invocation interval")
-    return labels, start, finish, fingerprint
+    return start, finish
+
+
+def local_stage_invocation(events, workspace, suite, owners):
+    started = one(events["started"], "started")["started"]
+    invocation_id = started["uuid"]
+    require(str(UUID(invocation_id)) == invocation_id and started["command"] == "test"
+            and Path(started["workspaceDirectory"]).resolve() == workspace,
+            "BEP is not from a test invocation in this workspace")
+    finished = one(events["buildFinished"], "buildFinished")["finished"]
+    require(finished["exitCode"]["name"] == "SUCCESS" and finished["overallSuccess"] is True,
+            "Bazel test invocation did not succeed")
+    options = one(events["optionsParsed"], "optionsParsed")["optionsParsed"]["cmdLine"]
+    require(f"--config={CONFIG}" not in options
+            and not any(arg.startswith(("--remote_executor=", "--remote_cache=")) and arg.split("=", 1)[1]
+                        for arg in options), "BEP did not use local execution")
+    require_unfiltered(options)
+    labels = suite_selection(events, suite)
+    same_keys(owners, labels, f"{suite} evidence owners")
+    return invocation_id, labels, *invocation_interval(started, finished)
 
 
 def configured_id(identifier):
@@ -590,19 +676,22 @@ def read_witness(archive, pattern, label, workspace):
     require(isinstance(witness, (dict, list)) and witness, f"empty witness: {name}")
     evidence = {"member": name, "sha256": hashlib.sha256(raw).hexdigest()}
     if label in SIM_REPLAY_TARGETS:
-        proof = witness["proof"]
-        owner = SIM_REPLAY_TARGETS[label]
-        inputs = proof["inputs"]
-        identity = json.dumps({"owner": owner, "inputs": inputs}, sort_keys=True).encode()
-        require(witness["status"] == "passed" and witness["cases"] and witness["replay_target"] == owner
-                and inputs["runner"] == sha256(workspace / "tools/run-simulations.py")
-                and proof["sha256"] == hashlib.sha256(identity).hexdigest(),
-                f"stale or incomplete simulation result: {name}")
-        evidence["runtime_sha256"] = proof["sha256"]
+        evidence["runtime_sha256"] = simulation_runtime(witness, SIM_REPLAY_TARGETS[label], workspace, name)
     return evidence
 
 
-def test_evidence(label, outputs, workspace, proofs, witnesses):
+def simulation_runtime(manifest, owner, workspace, name):
+    proof = manifest["proof"]
+    inputs = proof["inputs"]
+    identity = json.dumps({"owner": owner, "inputs": inputs}, sort_keys=True).encode()
+    require(manifest["status"] == "passed" and manifest["cases"] and manifest["replay_target"] == owner
+            and inputs["runner"] == sha256(workspace / "tools/run-simulations.py")
+            and proof["sha256"] == hashlib.sha256(identity).hexdigest(),
+            f"stale or incomplete simulation result: {name}")
+    return proof["sha256"]
+
+
+def archive_path(label, outputs, workspace):
     uri = outputs.get(ZIP_OUTPUT)
     require(bool(uri), f"{label}: missing archived output URI")
     package, target = label.removeprefix("//").split(":", 1)
@@ -610,10 +699,19 @@ def test_evidence(label, outputs, workspace, proofs, witnesses):
     local = workspace / relative
     require(file_path(uri).resolve() == local.resolve() and local.is_file(),
             f"{label}: archive URI does not identify its retained test output: {uri}")
+    return uri, relative, local
+
+
+def require_archive_members(archive, label):
+    names = archive.namelist()
+    require(len(set(names)) == len(names), f"{label}: duplicate archive members")
+    require(any(not item.is_dir() and item.file_size for item in archive.infolist()), f"{label}: empty archive")
+
+
+def test_evidence(label, outputs, workspace, proofs, witnesses):
+    uri, relative, local = archive_path(label, outputs, workspace)
     with ZipFile(local) as archive:
-        names = archive.namelist()
-        require(len(set(names)) == len(names), f"{label}: duplicate archive members")
-        require(any(not item.is_dir() and item.file_size for item in archive.infolist()), f"{label}: empty archive")
+        require_archive_members(archive, label)
         if label in proofs:
             engine = proofs[label].engine
             members = [read_proof(archive, label, proofs[label], workspace)]
@@ -634,19 +732,10 @@ def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses
     required = proofs.keys() | witnesses.keys()
     excluded = (required | required_checks) - set(labels)
     require(not excluded, f"excluded required evidence owners: {sorted(excluded)}")
-    completed = configuration_graph(events, labels)
-    results = results_by_configuration(events, completed, "testResult")
-    summaries = results_by_configuration(events, completed, "testSummary")
     tests = []
     evidence_uris = set()
-    for label, config in sorted(completed):
-        result, summary = results[label, config], summaries[label, config]
-        mode = execution_mode(result, summary, start, finish, label)
-        outputs = unique_object((entry["name"], entry.get("uri")) for entry in result["testActionOutput"])
-        log = outputs.get("test.log")
-        require(log and [entry.get("uri") for entry in summary["passed"]] == [log],
-                f"{label}: result and summary test logs do not agree")
-        entry = {"label": label, "configuration": config, "mode": mode, "log_uri": log}
+    for entry, outputs in test_runs(events, labels, start, finish):
+        label = entry["label"]
         if label in required:
             evidence = test_evidence(label, outputs, workspace, proofs, witnesses)
             require(evidence["uri"] not in evidence_uris, f"{label}: duplicate evidence archive URI")
@@ -657,23 +746,251 @@ def check(path, candidate, invocation_id, workspace, *, proofs=PROOFS, witnesses
             "invocation_id": invocation_id, "config": CONFIG, "tests": tests}
 
 
+def test_runs(events, labels, start, finish, *, fresh_local=False):
+    completed = configuration_graph(events, labels)
+    if fresh_local:
+        require(len(completed) == len(labels), "expected one configuration per local evidence owner")
+    results = results_by_configuration(events, completed, "testResult")
+    summaries = results_by_configuration(events, completed, "testSummary")
+    for label, config in sorted(completed):
+        result, summary = results[label, config], summaries[label, config]
+        mode = execution_mode(result, summary, start, finish, label)
+        if fresh_local:
+            require(mode == "executed" and result.get("executionInfo", {}).get("strategy") != "remote",
+                    f"{label}: expected a fresh local test result")
+        outputs = unique_object((entry["name"], entry.get("uri")) for entry in result["testActionOutput"])
+        log = outputs.get("test.log")
+        require(log and [entry.get("uri") for entry in summary["passed"]] == [log],
+                f"{label}: result and summary test logs do not agree")
+        yield {"label": label, "configuration": config, "mode": mode, "log_uri": log}, outputs
+
+
+def catalog_projection(archive, witness):
+    projection = witness["projection"]
+    initial, current = projection["initial_revision"], projection["current_revision"]
+    publication = projection["publication_id"]
+    require(type(witness["schema"]) is int and witness["schema"] == 1
+            and type(initial) is int and type(current) is int and 0 < initial < current
+            and isinstance(publication, str) and publication.strip(),
+            "invalid catalog first-publication projection")
+    schedule = witness["schedule"]
+    actions = [step["action"] for step in schedule]
+    order = ("initial_page_1", "publish_first", "initial_page_2", "periodic_requery", "query_page_1", "query_page_2")
+    require(all(actions.count(action) == 1 for action in order), "missing or duplicate catalog first-publication action")
+    positions = [actions.index(action) for action in order]
+    lost = [i for i, action in enumerate(actions) if action in {"lose_wake", "coalesce_wake"}]
+    require(actions[0] == "init" and positions == sorted(positions) and positions[-1] == len(actions) - 1
+            and len(lost) == 1 and positions[1] < lost[0] < positions[3] and "deliver_wake" not in actions,
+            "catalog schedule did not recover the missed first publication")
+    for index, rows in ((positions[2], []), (positions[-1], ["publisher"])):
+        live = schedule[index]["state"]["live"]
+        require(len(live) == 2 and live[0]["rows"] == [] and live[1]["rows"] == rows,
+                "catalog first-publication visibility does not match the completed cut")
+    wire = {name: hashlib.sha256(read_member(archive, re.escape(name))[1]).hexdigest() for name in CATALOG_WIRE}
+    require(projection["wire"] == wire, "catalog first-publication wire digests do not match retained frames")
+    return projection
+
+
+def check_regional_manifest(label, manifest, workspace, name):
+    contract = REGIONAL_SIMULATIONS[label]
+    runtime = simulation_runtime(manifest, "//:replay", workspace, name)
+    records = manifest["cases"]
+    require(isinstance(records, list), f"{label}: invalid case records")
+    cases = unique_object((case["case"], case) for case in records)
+    require(contract.case in cases and (all(case.startswith(contract.case_prefix) for case in cases)
+                                       if contract.case_prefix else len(cases) == 1),
+            f"{label}: expected regional case {contract.case}")
+    for case, record in cases.items():
+        require(record["status"] == "passed" and record["failure"] is None and "evidence_error" not in record,
+                f"{label}: {case}: expected a passing simulation case")
+    if label == DIRECTED_REPLAY_OWNER:
+        require(manifest["history"] is None and manifest["input"] is None and cases[contract.case]["seed"] is None,
+                f"{label}: expected the authored nominal directed-cut replay")
+    reached = cases[contract.case].get("reached", [])
+    require(isinstance(reached, list) and all(isinstance(claim, str) and claim for claim in reached)
+            and len(reached) == len(set(reached)), f"{label}: {contract.case}: invalid reached token array")
+    for claim in contract.claims:
+        if claim not in reached:
+            raise MissingRegionalClaim(label, contract.case, claim)
+    return {"case": contract.case, "reached": reached, "runtime_sha256": runtime}
+
+
+def missing_claim_control(manifest, workspace, name):
+    derived = deepcopy(manifest)
+    case_name = REGIONAL_SIMULATIONS[MISSING_CLAIM_OWNER].case
+    record = next(record for record in derived["cases"] if record["case"] == case_name)
+    record["reached"].remove(MISSING_CLAIM_TOKEN)
+    try:
+        check_regional_manifest(MISSING_CLAIM_OWNER, derived, workspace, name)
+    except MissingRegionalClaim as error:
+        require(error.claim == MISSING_CLAIM_TOKEN, f"wrong missing-claim control rejection: {error}")
+        return str(error)
+    raise ReceiptError(f"missing-claim control accepted removal of {MISSING_CLAIM_TOKEN}")
+
+
+def check_regional(path, workspace, *, exercise_missing_claim_control=False):
+    workspace = workspace.resolve()
+    events = read_events(path)
+    invocation_id, labels, start, finish = local_stage_invocation(events, workspace, REGIONAL_SUITE, REGIONAL_OWNERS)
+    tests = []
+    archive_paths = set()
+    control = None
+    for entry, outputs in test_runs(events, labels, start, finish, fresh_local=True):
+        label = entry["label"]
+        uri, relative, local = archive_path(label, outputs, workspace)
+        resolved = local.resolve()
+        require(resolved not in archive_paths, f"{label}: duplicate evidence archive path")
+        archive_paths.add(resolved)
+        with ZipFile(local) as archive:
+            require_archive_members(archive, label)
+            simulation = REGIONAL_SIMULATIONS.get(label)
+            pattern = (simulation.member if simulation else r"catalog_watch_replay\.json" if label == CATALOG_OWNER
+                       else r"data-receipts\.json")
+            name, raw = read_member(archive, pattern)
+            witness = json.loads(raw, object_pairs_hook=unique_object)
+            if simulation:
+                detail = check_regional_manifest(label, witness, workspace, name)
+                if label == MISSING_CLAIM_OWNER and exercise_missing_claim_control:
+                    control = missing_claim_control(witness, workspace, name)
+            elif label == CATALOG_OWNER:
+                detail = {"projection": catalog_projection(archive, witness)}
+            else:
+                require(type(witness["version"]) is int and witness["version"] == 1
+                        and isinstance(witness["cases"], list) and witness["cases"], "missing data receipt cases")
+                detail = {}
+        entry["evidence"] = {"uri": uri, "artifact_path": relative.as_posix(), "sha256": sha256(local),
+                             "member": name, "member_sha256": hashlib.sha256(raw).hexdigest(), **detail}
+        tests.append(entry)
+    report = {"schema": 1, "stage": REGIONAL_STAGE, "invocation_id": invocation_id, "tests": tests}
+    if exercise_missing_claim_control:
+        require(control is not None, "missing regional negative control")
+        report["missing_claim_control"] = control
+    return report
+
+
+class MissingMediaClaim(ReceiptError):
+    def __init__(self, label, case, selector):
+        super().__init__(f"{label}: {case}: missing media claim {selector['predicate']} "
+                         f"({selector['direction']}/{selector['path']}/{selector['grade']})")
+        self.selector = selector
+
+
+def media_matches(label, manifest, selectors, runtime):
+    records = unique_object((record["case"], record) for record in manifest["cases"])
+    matched = []
+    for case, selector, minimum in selectors:
+        record = records.get(case, {})
+        receipt = record.get("media_receipt", {})
+        if not (record.get("status") == "passed" and record.get("failure") is None
+                and "evidence_error" not in record and receipt.get("version") == 1
+                and receipt.get("runtime_sha256") == runtime):
+            raise MissingMediaClaim(label, case, selector)
+        matches = [claim for claim in receipt.get("claims", [])
+                   if type(claim) is dict and claim.keys() == selector.keys() | {"sample_min_frames"}
+                   and all(claim[key] == value for key, value in selector.items())
+                   and type(claim["sample_min_frames"]) is int and claim["sample_min_frames"] >= minimum]
+        if not matches:
+            raise MissingMediaClaim(label, case, selector)
+        matched.append((case, one(matches, f"{label}: {case}: {selector['predicate']} witness")))
+    return matched
+
+
+def media_missing_claim_control(label, manifest, selectors, runtime, case, claim):
+    derived = deepcopy(manifest)
+    record = next(record for record in derived["cases"] if record["case"] == case)
+    record["media_receipt"]["claims"].remove(claim)
+    try:
+        media_matches(label, derived, selectors, runtime)
+    except MissingMediaClaim as error:
+        require(error.selector == {key: value for key, value in claim.items() if key != "sample_min_frames"},
+                f"wrong media control rejection: {error}")
+        return str(error)
+    raise ReceiptError(f"missing-claim control accepted removal of {claim['predicate']}")
+
+
+def check_media(path, workspace, *, exercise_missing_claim_control=False):
+    from media_qualification import required_witnesses
+
+    workspace = workspace.resolve()
+    selectors = required_witnesses(workspace / "crates/pulsebeam-simulator/qualification.tsv")
+    require(selectors and any(selector["grade"] == "decoded" for specs in selectors.values()
+                              for _, selector, _ in specs), "missing decoded qualification requirements")
+    events = read_events(path)
+    invocation_id, labels, start, finish = local_stage_invocation(
+        events, workspace, MEDIA_SUITE, selectors.keys() | {MEDIA_LINT},
+    )
+    tests = []
+    control = None
+    for entry, outputs in test_runs(events, labels, start, finish, fresh_local=True):
+        label = entry["label"]
+        if label != MEDIA_LINT:
+            uri, relative, local = archive_path(label, outputs, workspace)
+            with ZipFile(local) as archive:
+                require_archive_members(archive, label)
+                name, raw = read_member(archive, SIM_MANIFEST)
+            manifest = json.loads(raw, object_pairs_hook=unique_object)
+            runtime = simulation_runtime(manifest, "//:replay", workspace, name)
+            matched = media_matches(label, manifest, selectors[label], runtime)
+            if exercise_missing_claim_control and control is None:
+                decoded = next(((case, item) for case, item in matched if item["grade"] == "decoded"), None)
+                if decoded:
+                    control = media_missing_claim_control(label, manifest, selectors[label], runtime, *decoded)
+            entry["evidence"] = {"uri": uri, "artifact_path": relative.as_posix(), "sha256": sha256(local),
+                                 "member": name, "member_sha256": hashlib.sha256(raw).hexdigest(),
+                                 "runtime_sha256": runtime, "reached": matched}
+        tests.append(entry)
+    report = {"schema": 1, "stage": MEDIA_STAGE, "invocation_id": invocation_id, "tests": tests}
+    if exercise_missing_claim_control:
+        require(control is not None, "missing decoded media negative control")
+        report["missing_claim_control"] = control
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bep", required=True, type=Path)
-    parser.add_argument("--candidate", required=True)
-    parser.add_argument("--invocation-id", required=True)
+    parser.add_argument("--stage", choices=("ci", REGIONAL_STAGE, MEDIA_STAGE, "native-release"), default="ci")
+    parser.add_argument("--bep", type=Path)
+    parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--candidate")
+    parser.add_argument("--invocation-id")
     parser.add_argument("--workspace", type=Path, default=Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path.cwd())))
-    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--exercise-missing-claim-control", action="store_true")
     args = parser.parse_args()
+    if args.stage == "native-release":
+        if args.artifacts is None or args.bep is not None:
+            parser.error("native-release requires --artifacts instead of --bep")
+    elif args.bep is None or args.artifacts is not None:
+        parser.error("this stage requires --bep instead of --artifacts")
+    if args.stage == "ci":
+        if not (args.candidate and args.invocation_id and args.report):
+            parser.error("CI requires --candidate, --invocation-id and --report")
+    elif args.candidate is not None or args.invocation_id is not None:
+        parser.error("--candidate and --invocation-id apply only to CI")
+    if args.exercise_missing_claim_control and args.stage not in {REGIONAL_STAGE, MEDIA_STAGE}:
+        parser.error("--exercise-missing-claim-control requires a local histories or media stage")
     try:
-        report = check(args.bep, args.candidate, args.invocation_id, args.workspace)
-        with args.report.open("x") as stream:
-            json.dump(report, stream, sort_keys=True, indent=2)
-            stream.write("\n")
-    except (BadZipFile, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        if args.stage == "native-release":
+            from release_qa_evidence import check_release
+
+            report = check_release(args.artifacts, args.workspace)
+        elif args.stage == "ci":
+            report = check(args.bep, args.candidate, args.invocation_id, args.workspace)
+        else:
+            checker = check_regional if args.stage == REGIONAL_STAGE else check_media
+            report = checker(args.bep, args.workspace,
+                             exercise_missing_claim_control=args.exercise_missing_claim_control)
+        if args.report is not None:
+            with args.report.open("x") as stream:
+                json.dump(report, stream, sort_keys=True, indent=2)
+                stream.write("\n")
+    except (BadZipFile, KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"QA evidence rejected: {error}", file=sys.stderr)
         return 1
-    print(f"QA evidence checked for {len(report['tests'])} configured tests: {args.report}")
+    if args.exercise_missing_claim_control:
+        print(f"Missing-claim control rejected: {report['missing_claim_control']}")
+    suffix = f": {args.report}" if args.report is not None else ""
+    print(f"QA evidence checked for {len(report['tests'])} configured tests{suffix}")
     return 0
 
 

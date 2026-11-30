@@ -15,7 +15,7 @@ use crate::{
     control::{
         controller::{
             ControllerActor,
-            ownership::receipt::Authority,
+            ownership::{ClaimRank, receipt::Authority},
             peer_ownership::relay::wan_source::{WanSourceWindow, WireWanSourceWindow},
         },
         native::track_descriptor,
@@ -101,15 +101,19 @@ fn matches_descriptor(
         )
 }
 
-pub(super) fn current_publisher(
+pub(super) struct LivePublisher<'a> {
+    pub(super) track: &'a crate::track::Track,
+    pub(super) endpoint: EndpointKey,
+    pub(super) claim: ClaimRank,
+    pub(super) expires_ms: u64,
+}
+
+pub(super) fn live_publisher(
     actor: &ControllerActor,
     source: WanSourceWindow,
     now: SystemTime,
-) -> Option<(&crate::track::Track, u64)> {
-    actor
-        .receipt_trust
-        .as_ref()
-        .filter(|authority| Authority::ready(authority))?;
+) -> Option<LivePublisher<'_>> {
+    actor.receipt_trust.as_ref()?;
     let track = actor
         .lifecycle
         .source_exact(source.room, source.publisher.publication)?;
@@ -121,6 +125,7 @@ pub(super) fn current_publisher(
     let claim = current.claim?;
     let lease = current.authorization.as_ref()?;
     if current.connection_id != source.publisher.connection
+        || claim.connection() != current.connection_id
         || lease.is_expired_at(now)
         || !lease.allows_current_room()
         || actor.peer_lineage_retired(endpoint, claim)
@@ -136,7 +141,12 @@ pub(super) fn current_publisher(
     {
         return None;
     }
-    Some((track, lease.expiry().unix_seconds().saturating_mul(1_000)))
+    Some(LivePublisher {
+        track,
+        endpoint,
+        claim,
+        expires_ms: lease.expiry().unix_seconds().saturating_mul(1_000),
+    })
 }
 
 pub(super) fn issue(
@@ -147,15 +157,20 @@ pub(super) fn issue(
     mut source: WanSourceWindow,
     now: SystemTime,
 ) -> Option<(Track, Box<[u8]>)> {
-    let (track, expires_ms) = current_publisher(actor, source, now)?;
+    if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+        return None;
+    }
+    let LivePublisher {
+        track,
+        endpoint,
+        expires_ms,
+        ..
+    } = live_publisher(actor, source, now)?;
     source.origin = Some(origin);
     source.offer_cut = None;
     let descriptor = track_descriptor(track)?;
     let assertion = SourceAssertion {
-        endpoint: EndpointKey {
-            room: source.room,
-            participant: track.meta().origin,
-        },
+        endpoint,
         track: track.meta().track_id?,
         descriptor: &descriptor,
         source,

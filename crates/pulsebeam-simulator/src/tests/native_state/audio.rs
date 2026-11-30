@@ -2,10 +2,12 @@ use super::{
     sdp::{connect_sdp_peer, wait_sdp_dtls},
     *,
 };
+use crate::tests::common::media_claims::{self, MediaClaim};
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    EncodedAudioSource, OpusAudioLevel, OpusInputFrame, RtpTransceiverDirection,
+    AudioSink, EncodedAudioSource, OpusAudioLevel, OpusInputFrame, RtpTransceiverDirection,
 };
+use pulsebeam_testdata::{QualityAudioSource, quality_corpus_audio};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod receiver;
@@ -157,6 +159,103 @@ async fn push_payload(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(60)).await;
+    Ok(())
+}
+
+// The corpus generator gives each source two alternating, disjoint tone frequencies.
+const SOURCE_TONES: [[f64; 2]; 2] = [[697.0, 770.0], [941.0, 1209.0]];
+
+fn tone_energy(samples: &[i16], rate: u32, hz: f64) -> f64 {
+    let coefficient = 2.0 * (std::f64::consts::TAU * hz / f64::from(rate)).cos();
+    let (last, previous) = samples
+        .iter()
+        .fold((0.0, 0.0), |(last, previous), &sample| {
+            (f64::from(sample) + coefficient * last - previous, last)
+        });
+    last * last + previous * previous - coefficient * last * previous
+}
+
+const MEASURED_PCM_BLOCKS: usize = 40;
+const MIN_MATCHING_PCM_BLOCKS: usize = MEASURED_PCM_BLOCKS - 4;
+
+async fn prove_source_pcm(
+    source: &EncodedAudioSource,
+    sink: &AudioSink,
+    receiver_id: &str,
+) -> anyhow::Result<()> {
+    const BLOCK: Duration = Duration::from_millis(10);
+    // Poll at the declared playout block size, feed one 20 ms Opus packet every two blocks.
+    // Allow 240 ms of receive buffering before judging a source's new signature.
+    const WARMUP_BLOCKS: usize = 24;
+    let mut clock = tokio::time::interval(BLOCK);
+    for (expected, corpus) in [QualityAudioSource::Zero, QualityAudioSource::One]
+        .into_iter()
+        .enumerate()
+    {
+        let corpus = quality_corpus_audio(corpus);
+        let mut matching = 0;
+        let mut last_match = WARMUP_BLOCKS - 1;
+        for tick in 0..WARMUP_BLOCKS + MEASURED_PCM_BLOCKS {
+            clock.tick().await;
+            if tick % 2 == 0 {
+                send_frame(
+                    source,
+                    corpus
+                        .frame(tick / 2)
+                        .context("active Opus fixture")?
+                        .opus_packet,
+                )?;
+            }
+            let Some(received) = sink.try_next_received_frame() else {
+                continue;
+            };
+            anyhow::ensure!(
+                received.receiver_id == receiver_id,
+                "decoded PCM changed receiver"
+            );
+            let frame = received.frame;
+            let block_size = usize::try_from(frame.sample_rate_hz / 100)?;
+            anyhow::ensure!(
+                frame.sample_rate_hz == 48_000
+                    && frame.channels == 1
+                    && frame.samples_per_channel == 480
+                    && frame.samples.len() == block_size,
+                "native output is not a complete 10 ms Opus playout block"
+            );
+            if tick < WARMUP_BLOCKS {
+                continue;
+            }
+            let energy = |index: usize| {
+                SOURCE_TONES[index]
+                    .into_iter()
+                    .map(|hz| tone_energy(&frame.samples, frame.sample_rate_hz, hz))
+                    .fold(0.0, f64::max)
+            };
+            let expected_energy = energy(expected);
+            let other_energy = energy(1 - expected);
+            anyhow::ensure!(
+                expected_energy >= other_energy * 2.0 || other_energy < 1.0e9,
+                "wrong source signature in native PCM at block {tick}: {expected_energy} vs {other_energy}"
+            );
+            if expected_energy >= 1.0e9 && expected_energy >= other_energy * 2.0 {
+                anyhow::ensure!(
+                    tick - last_match <= 4,
+                    "native source PCM cadence missed four blocks"
+                );
+                last_match = tick;
+                matching += 1;
+            }
+        }
+        anyhow::ensure!(
+            matching >= MIN_MATCHING_PCM_BLOCKS
+                && WARMUP_BLOCKS + MEASURED_PCM_BLOCKS - last_match <= 4,
+            "native receiver produced only {matching}/{MEASURED_PCM_BLOCKS} source-matching PCM blocks"
+        );
+    }
+    anyhow::ensure!(
+        sink.dropped_frames() == 0,
+        "native PCM collector lost output"
+    );
     Ok(())
 }
 
@@ -428,7 +527,8 @@ impl WirePeer {
             &["subscribe"],
         )
         .await?;
-        let sink = receive.receiver().attach_encoded_audio_sink()?;
+        let rtp_receiver = receive.receiver();
+        let mut sink = rtp_receiver.attach_encoded_audio_sink()?;
         // The explicit WHEP binding selects an already-active source.
         push(&source, 20).await?;
         let mut frames = 0;
@@ -451,6 +551,26 @@ impl WirePeer {
         );
 
         native.frames(5)?;
+        sink.close()?;
+        let pcm = rtp_receiver.attach_audio_sink()?;
+        prove_source_pcm(&source, &pcm, &rtp_receiver.id()).await?;
+        media_claims::emit(MediaClaim {
+            predicate: "source-pcm-identified",
+            source_endpoint: "rtc-wire",
+            receiver_endpoint: "whep",
+            direction: "publish-to-subscribe",
+            path: media_claims::local_path(cross_shard),
+            grade: "decoded",
+            codec: "opus",
+            structure: "mono",
+            admission: "admitted",
+            startup: "warm",
+            protection: "none",
+            fault: "none",
+            sample_min_frames: MIN_MATCHING_PCM_BLOCKS,
+        })?;
+        drop(pcm);
+        let sink = rtp_receiver.attach_encoded_audio_sink()?;
         native.enabled(33, false).await?;
         drain_in_flight(|| {
             sink.try_next_frame().is_some() || native.sink.try_next_frame().is_some()
@@ -533,124 +653,160 @@ impl WirePeer {
         receiver.close()?;
         Ok(())
     }
+}
 
-    pub(super) async fn prove_whip_whep_opus(
-        &self,
-        server: IpAddr,
-        cross_shard: bool,
-    ) -> anyhow::Result<()> {
-        use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
+pub(super) async fn prove_whip_whep_opus(
+    host: &NativeHost,
+    server: IpAddr,
+    cross_shard: bool,
+) -> anyhow::Result<()> {
+    use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
+    let factory = host.raw_peer_factory(None)?;
 
-        let peer_config = || {
-            let mut config: RtcConfiguration = PeerConfiguration::default().into();
-            config.options.crypto_options = CryptoOptions::prefer_gcm();
-            config
-        };
-        let mut publisher = self
-            ._factory
-            .create_peer_connection_with_configuration(peer_config())?;
-        let source = self._factory.create_encoded_audio_source(1)?;
-        let track = self
-            ._factory
-            .create_encoded_audio_track("whip-opus", &source)?;
-        let sender = publisher.add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
-        let opus = publisher
-            .audio_sender_capabilities()?
+    let peer_config = || {
+        let mut config: RtcConfiguration = PeerConfiguration::default().into();
+        config.options.crypto_options = CryptoOptions::prefer_gcm();
+        config
+    };
+    let mut publisher = factory.create_peer_connection_with_configuration(peer_config())?;
+    let source = factory.create_encoded_audio_source(1)?;
+    let track = factory.create_encoded_audio_track("whip-opus", &source)?;
+    let sender = publisher.add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
+    let opus = publisher
+        .audio_sender_capabilities()?
+        .into_iter()
+        .find(|codec| {
+            codec.name().eq_ignore_ascii_case("opus")
+                && codec
+                    .parameters()
+                    .iter()
+                    .any(|param| param.key == "stereo" && param.value == "0")
+        })
+        .context("WHIP Opus capability")?;
+    sender.set_audio_codec_preferences(&[opus])?;
+    let whip = connect_sdp_peer(
+        &publisher,
+        server,
+        "whip?room=native-state-wire&track=audio.whip-opus",
+        "whip-speaker",
+        &["join", "publish"],
+    )
+    .await?;
+    wait_sdp_dtls(
+        &publisher,
+        sender.mid().context("WHIP negotiated MID")?.as_bytes(),
+    )
+    .await?;
+    push(&source, 20).await?;
+
+    let mut receiver = factory.create_peer_connection_with_configuration(peer_config())?;
+    let receiver_source = factory.create_encoded_audio_source(1)?;
+    let receiver_track = factory.create_encoded_audio_track("whep-opus", &receiver_source)?;
+    let receive =
+        receiver.add_audio_transceiver(&receiver_track, RtpTransceiverDirection::ReceiveOnly)?;
+    let counter = pulsebeam::sim_metrics::routing_counter;
+    let route = if cross_shard {
+        "fabric_rtp_opus_shard_enqueued"
+    } else {
+        "fabric_rtp_opus_local_enqueued"
+    };
+    let before = counter("fabric_whep_rtp_enqueued");
+    let before_route = counter(route);
+    let whep = connect_sdp_peer(
+        &receiver,
+        server,
+        "whep?track=native-state-wire.whip-speaker.audio.whip-opus",
+        "whep-whip-listener",
+        &["subscribe"],
+    )
+    .await?;
+    let sink = receive.receiver().attach_encoded_audio_sink()?;
+    wait_sdp_dtls(
+        &receiver,
+        receive.mid().context("WHEP negotiated MID")?.as_bytes(),
+    )
+    .await?;
+    for (peer, media, resource, direction) in [
+        (
+            &publisher,
+            &sender,
+            &whip,
+            RtpTransceiverDirection::SendOnly,
+        ),
+        (
+            &receiver,
+            &receive,
+            &whep,
+            RtpTransceiverDirection::ReceiveOnly,
+        ),
+    ] {
+        let mid = media.mid().context("WHIP/WHEP negotiated MID")?;
+        anyhow::ensure!(media.current_direction() == Some(direction));
+        let section = client::inspect(&resource.answer)?
             .into_iter()
-            .find(|codec| {
-                codec.name().eq_ignore_ascii_case("opus")
-                    && codec
-                        .parameters()
-                        .iter()
-                        .any(|param| param.key == "stereo" && param.value == "0")
-            })
-            .context("WHIP Opus capability")?;
-        sender.set_audio_codec_preferences(&[opus])?;
-        connect_sdp_peer(
-            &publisher,
-            server,
-            "whip?room=native-state-wire&track=audio.whip-opus",
-            "whip-speaker",
-            &["join", "publish"],
-        )
-        .await?;
-        wait_sdp_dtls(
-            &publisher,
-            sender.mid().context("WHIP negotiated MID")?.as_bytes(),
-        )
-        .await?;
-        push(&source, 20).await?;
-
-        let mut receiver = self
-            ._factory
-            .create_peer_connection_with_configuration(peer_config())?;
-        let receiver_source = self._factory.create_encoded_audio_source(1)?;
-        let receiver_track = self
-            ._factory
-            .create_encoded_audio_track("whep-opus", &receiver_source)?;
-        let receive = receiver
-            .add_audio_transceiver(&receiver_track, RtpTransceiverDirection::ReceiveOnly)?;
-        let counter = || pulsebeam::sim_metrics::routing_counter("fabric_whep_rtp_enqueued");
-        let before = counter();
-        connect_sdp_peer(
-            &receiver,
-            server,
-            "whep?track=native-state-wire.whip-speaker.audio.whip-opus",
-            "whep-whip-listener",
-            &["subscribe"],
-        )
-        .await?;
-        let sink = receive.receiver().attach_encoded_audio_sink()?;
-        wait_sdp_dtls(
-            &receiver,
-            receive.mid().context("WHEP negotiated MID")?.as_bytes(),
-        )
-        .await?;
-        let udp = self._host.observe_udp_rtp(server);
-        push(&source, 20).await?;
-        let udp = udp.peaks();
-        for (peer, mid) in [(&publisher, sender.mid()), (&receiver, receive.mid())] {
-            let mid = mid.context("WHIP/WHEP negotiated MID")?;
-            let info = peer
-                .dtls_transport_by_mid(mid.as_bytes())
-                .context("WHIP/WHEP media transport")?
-                .information();
-            anyhow::ensure!(
-                matches!(info.srtp_cipher_suite(), Some(0x0007 | 0x0008)),
-                "WHIP/WHEP did not negotiate full-tag GCM"
-            );
-        }
-        let mut first = None;
-        let mut frames = 0;
-        while let Some(frame) = sink.try_next_frame() {
-            anyhow::ensure!(
-                frame.data == [0xf8, 0xff, 0xfe] && frame.samples_per_channel == 960,
-                "WHIP-to-WHEP Opus contents"
-            );
-            anyhow::ensure!(
-                frame.audio_level_dbov == Some(127) && frame.voice_activity == Some(false),
-                "WHIP-to-WHEP Opus audio level"
-            );
-            first.get_or_insert(frame);
-            frames += 1;
-        }
+            .find(|section| section.mid == mid && section.kind == client::Kind::Audio)
+            .context("applied Opus media section")?;
         anyhow::ensure!(
-            frames >= 5 && counter() > before,
-            "WHIP-to-WHEP Fabric route (cross_shard={cross_shard}): {frames} frames, {} Fabric enqueues, UDP {udp:?}",
-            counter().saturating_sub(before)
+            matches!(section.codecs.as_slice(), [codec] if codec.parameters.name == "opus" && codec.parameters.clock_rate == 48_000),
+            "wrong Opus answer: {section:?}"
         );
-        anyhow::ensure!(
-            [udp.sent, udp.received]
-                .into_iter()
-                .all(|bytes| (31..=1_232).contains(&bytes)),
-            "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
-        );
-
-        assert_decoded_opus(first.context("first authenticated WHEP Opus frame")?)?;
-        receiver.close()?;
-        publisher.close()?;
-        Ok(())
+        assert_opus_gcm(peer, &mid)?;
     }
+    let udp = host.observe_udp_rtp(server);
+    let corpus = quality_corpus_audio(QualityAudioSource::One);
+    const MIN_ENCODED_FRAMES: usize = 5;
+    let expected = corpus.frame(0).context("current Opus fixture")?.opus_packet;
+    push_payload(&source, 20, expected).await?;
+    let udp = udp.peaks();
+    let mut first = None;
+    let mut frames = 0;
+    while let Some(frame) = sink.try_next_frame() {
+        anyhow::ensure!(
+            frame.data == expected && frame.samples_per_channel == 960,
+            "WHIP-to-WHEP Opus contents"
+        );
+        anyhow::ensure!(
+            frame.audio_level_dbov == Some(127) && frame.voice_activity == Some(false),
+            "WHIP-to-WHEP Opus audio level"
+        );
+        first.get_or_insert(frame);
+        frames += 1;
+    }
+    anyhow::ensure!(
+        frames >= MIN_ENCODED_FRAMES
+            && counter("fabric_whep_rtp_enqueued") > before
+            && counter(route) > before_route,
+        "WHIP-to-WHEP Fabric route {route}: {frames} frames, {} Fabric enqueues, UDP {udp:?}",
+        counter("fabric_whep_rtp_enqueued").saturating_sub(before)
+    );
+    anyhow::ensure!(
+        [udp.sent, udp.received]
+            .into_iter()
+            .all(|bytes| (31..=1_232).contains(&bytes)),
+        "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
+    );
+
+    assert_decoded_opus(first.context("first authenticated WHEP Opus frame")?)?;
+    media_claims::emit(MediaClaim {
+        predicate: "source-frames-received",
+        source_endpoint: "whip",
+        receiver_endpoint: "whep",
+        direction: "publish-to-subscribe",
+        path: media_claims::local_path(cross_shard),
+        grade: "encoded",
+        codec: "opus",
+        structure: "mono",
+        admission: "admitted",
+        startup: "warm",
+        protection: "none",
+        fault: "none",
+        sample_min_frames: MIN_ENCODED_FRAMES,
+    })?;
+    whep.delete().await?;
+    whip.delete().await?;
+    receiver.close()?;
+    publisher.close()?;
+    Ok(())
 }
 
 fn assert_opus_gcm(peer: &PeerConnection, mid: &str) -> anyhow::Result<()> {

@@ -219,8 +219,6 @@ export async function playbackLifetimes() {
     await flush(() => root.render(tile(2)));
     assert.equal(host.querySelector("video"), retainedTile);
     assert.equal(requests[initial]!.signal?.aborted, true);
-    const revived = complete(requests[initial + 1]!, "video");
-    await flush();
     const obsolete = complete(requests[initial]!, "video");
     await flush();
     assert.equal(
@@ -228,6 +226,13 @@ export async function playbackLifetimes() {
       1,
       "late completion cannot resurrect the old admission",
     );
+    assert.equal(
+      (retainedTile.srcObject as MediaStream | null)?.getTracks().length ?? 0,
+      0,
+      "the reused tile stays empty until the replacement admission completes",
+    );
+    const revived = complete(requests[initial + 1]!, "video");
+    await flush();
     assert.deepEqual((retainedTile.srcObject as MediaStream).getTracks(), [
       revived.track,
     ]);

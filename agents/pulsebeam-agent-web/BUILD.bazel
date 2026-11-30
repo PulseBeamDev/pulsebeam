@@ -246,7 +246,7 @@ js_test(
     name = "node_runtime_tests",
     entry_point = "tests/node/runtime.mjs",
     chdir = package_name(),
-    data = [":node_sdk", "tests/node/platform.mjs"],
+    data = [":node_sdk", "tests/node/platform.mjs", "tests/node/retired-peer.mjs"],
 )
 
 copy_to_directory(
@@ -306,6 +306,17 @@ browser_test(
         "PULSEBEAM_TEST_UTC_POLICY": "$(rootpath :test_utc_policy)",
     },
     live = True,
+)
+
+test_suite(
+    name = "client_boundary_contract",
+    tests = [
+        ":node_runtime_tests",
+        "//agents/react:component_tests",
+        "//apps/meet:component_tests",
+        ":browser",
+        ":meet_product_browser",
+    ],
 )
 
 copy_to_directory(

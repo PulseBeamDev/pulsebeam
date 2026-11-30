@@ -3,6 +3,7 @@ pub mod decoder;
 pub mod harness;
 mod install_witness;
 pub mod media;
+pub(in crate::tests) mod media_claims;
 pub mod native;
 pub mod native_audio;
 pub mod native_origin;

@@ -152,15 +152,23 @@ py_test(
 
 py_binary(
     name = "check_qa_evidence",
-    srcs = ["qa_evidence.py"],
+    srcs = ["qa_evidence.py", "release_qa_evidence.py"],
     main = "qa_evidence.py",
-    deps = [":proof_receipt"],
+    deps = [":proof_receipt", "//crates/pulsebeam-simulator:media_qualification_lib"],
 )
 
 py_test(
     name = "qa_evidence_contract",
     srcs = ["qa_evidence_contract.py", "qa_evidence.py"],
     main = "qa_evidence_contract.py",
+    size = "small",
+    deps = [":proof_receipt"],
+)
+
+py_test(
+    name = "release_qa_evidence_contract",
+    srcs = ["qa_evidence.py", "release_qa_evidence.py", "release_qa_evidence_contract.py"],
+    main = "release_qa_evidence_contract.py",
     size = "small",
     deps = [":proof_receipt"],
 )

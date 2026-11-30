@@ -1243,7 +1243,7 @@ impl Association {
             .regional_routing
             .as_ref()
             .map_or([None, None], |routing| {
-                routing.target_demand_grants(self.network, demand, now)
+                routing.target_demand_grants(actor, self.network, demand, now)
             });
         let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
         if let (Some(grant), None) = (grants.next(), grants.next()) {
@@ -1278,7 +1278,7 @@ impl Association {
             .regional_routing
             .as_ref()
             .map_or([None, None, None], |routing| {
-                routing.media_repair_grants(self.network, demand, now)
+                routing.media_repair_grants(actor, self.network, demand, now)
             });
         let mut grants = [publisher, relay].into_iter().chain(regional).flatten();
         let (Some(grant), None) = (grants.next(), grants.next()) else {

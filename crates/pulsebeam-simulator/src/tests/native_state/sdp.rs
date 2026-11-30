@@ -1,8 +1,10 @@
 use super::*;
+use crate::tests::common::media_claims::{self, MediaClaim};
+use http::StatusCode;
 use pulsebeam_agent_core::client_sdp as client;
 use pulsebeam_rtc_simulation::{
-    CryptoOptions, MediaType, RtcConfiguration, RtpHeaderExtensionDirection,
-    RtpTransceiverDirection, VideoEncoderFactoryHandle, VideoFrame,
+    CryptoOptions, MediaType, RtcConfiguration, RtpHeaderExtensionDirection, RtpTransceiver,
+    RtpTransceiverDirection, VideoEncoderFactoryHandle, VideoFrame, VideoSource,
 };
 
 async fn operation(
@@ -16,7 +18,7 @@ async fn operation(
                 PeerConnectionEvent::OperationComplete(completion) => {
                     anyhow::ensure!(
                         completion.operation_id == operation,
-                        "unexpected receiver operation"
+                        "unexpected SDP operation"
                     );
                     return Ok(completion.result?);
                 }
@@ -30,77 +32,192 @@ async fn operation(
     }
 }
 
-pub(super) async fn connect_sdp_peer(
+pub(in crate::tests) async fn connect_sdp_peer(
     peer: &PeerConnection,
     server: IpAddr,
     endpoint: &str,
     identity: &str,
     permissions: &[&str],
-) -> anyhow::Result<()> {
-    let expiry = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        + 60;
-    let token = pulsebeam_server::sign_participant_token(
-        &pulsebeam_server::insecure_dev_api_key()?,
-        &serde_json::from_value(
-            serde_json::json!([{"rooms":["native-state-wire"],"allow":permissions}]),
-        )?,
-        identity,
-        expiry,
-    )?
-    .token;
-    let mut gathered = false;
-    let offer = operation(peer, peer.create_offer()?, &mut gathered)
-        .await?
-        .context("RTP offer")?;
-    operation(peer, peer.set_local_description(offer)?, &mut gathered).await?;
-    while !gathered {
-        while let Some(event) = peer.try_next_event() {
-            if matches!(
-                event,
-                PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
-            ) {
-                gathered = true;
+) -> anyhow::Result<SdpResource> {
+    let request = SdpRequest::gather(peer, server, endpoint, identity, permissions, 60).await?;
+    let response = request.post().await?;
+    request.apply(peer, response).await
+}
+
+pub(super) fn require_applied_answer(peer: &PeerConnection) -> anyhow::Result<String> {
+    let descriptions = peer.descriptions()?;
+    anyhow::ensure!(
+        descriptions.pending_local.is_none()
+            && descriptions.pending_remote.is_none()
+            && descriptions
+                .current_local
+                .is_some_and(|sdp| sdp.kind == SessionDescriptionType::Offer),
+        "offer/answer did not become current"
+    );
+    let answer = descriptions
+        .current_remote
+        .context("current remote answer")?;
+    anyhow::ensure!(answer.kind == SessionDescriptionType::Answer);
+    Ok(answer.sdp)
+}
+
+struct SdpRequest {
+    endpoint: String,
+    token: String,
+    offer: String,
+}
+
+type HttpResponse = http::Response<Vec<u8>>;
+
+pub(in crate::tests) struct SdpResource {
+    location: String,
+    token: String,
+    pub(super) answer: String,
+}
+
+impl SdpRequest {
+    async fn gather(
+        peer: &PeerConnection,
+        server: IpAddr,
+        endpoint: &str,
+        identity: &str,
+        permissions: &[&str],
+        ttl: u64,
+    ) -> anyhow::Result<Self> {
+        let mut gathered = false;
+        let offer = operation(peer, peer.create_offer()?, &mut gathered)
+            .await?
+            .context("RTP offer")?;
+        operation(peer, peer.set_local_description(offer)?, &mut gathered).await?;
+        while !gathered {
+            while let Some(event) = peer.try_next_event() {
+                if matches!(
+                    event,
+                    PeerConnectionEvent::IceGatheringStateChanged(IceGatheringState::Complete)
+                ) {
+                    gathered = true;
+                }
+            }
+            if !gathered {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        if !gathered {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let offer = peer
+            .descriptions()?
+            .pending_local
+            .context("gathered RTP offer")?
+            .sdp;
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + ttl;
+        let token = pulsebeam_server::sign_participant_token(
+            &pulsebeam_server::insecure_dev_api_key()?,
+            &serde_json::from_value(
+                serde_json::json!([{"rooms":[DATA_ROOM],"allow":permissions}]),
+            )?,
+            identity,
+            expiry,
+        )?
+        .token;
+        Ok(Self {
+            endpoint: format!("http://{server}:7070/api/v1/{endpoint}"),
+            token,
+            offer,
+        })
     }
-    let offer = peer
-        .descriptions()?
-        .pending_local
-        .context("gathered RTP offer")?;
-    let request = http::Request::builder()
-        .method("POST")
-        .uri(format!("http://{server}:7070/api/v1/{endpoint}"))
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/sdp")
-        .body(offer.sdp.into_bytes())?;
-    let response = create_http_client()
-        .execute(request)
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+
+    async fn post(&self) -> anyhow::Result<HttpResponse> {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(self.endpoint.as_str())
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Content-Type", "application/sdp")
+            .body(self.offer.as_bytes().to_vec())?;
+        create_http_client()
+            .execute(request)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+    }
+
+    async fn apply(
+        &self,
+        peer: &PeerConnection,
+        response: HttpResponse,
+    ) -> anyhow::Result<SdpResource> {
+        require_status(&response, StatusCode::CREATED, "")?;
+        anyhow::ensure!(
+            response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .is_some_and(|value| value == "application/sdp")
+        );
+        let location = response
+            .headers()
+            .get(http::header::LOCATION)
+            .context("SDP resource Location")?
+            .to_str()?
+            .to_owned();
+        let endpoint: http::Uri = self.endpoint.parse()?;
+        let resource: http::Uri = location.parse()?;
+        anyhow::ensure!(
+            resource.scheme() == endpoint.scheme() && resource.authority() == endpoint.authority(),
+            "SDP Location left the admitting origin"
+        );
+        let mut gathered = true;
+        operation(
+            peer,
+            peer.set_remote_description(SessionDescription {
+                kind: SessionDescriptionType::Answer,
+                sdp: String::from_utf8(response.into_body())?,
+            })?,
+            &mut gathered,
+        )
+        .await?;
+        let answer = require_applied_answer(peer)?;
+        Ok(SdpResource {
+            location,
+            token: self.token.clone(),
+            answer,
+        })
+    }
+}
+
+fn require_status(response: &HttpResponse, status: StatusCode, detail: &str) -> anyhow::Result<()> {
+    let body = String::from_utf8_lossy(response.body());
     anyhow::ensure!(
-        response.status() == http::StatusCode::CREATED,
-        "{endpoint} bootstrap {} {}",
-        response.status(),
-        String::from_utf8_lossy(response.body())
+        response.status() == status && body.contains(detail),
+        "expected {status} ({detail}), got {} {body}",
+        response.status()
     );
-    operation(
-        peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: String::from_utf8(response.body().to_vec())?,
-        })?,
-        &mut gathered,
-    )
-    .await?;
+    if !status.is_success() {
+        anyhow::ensure!(
+            !response.headers().contains_key(http::header::LOCATION),
+            "rejected creation returned a resource"
+        );
+    }
     Ok(())
 }
 
-pub(super) async fn wait_sdp_dtls(peer: &PeerConnection, mid: &[u8]) -> anyhow::Result<()> {
+impl SdpResource {
+    pub(in crate::tests) async fn delete(&self) -> anyhow::Result<()> {
+        let request = http::Request::builder()
+            .method("DELETE")
+            .uri(self.location.as_str())
+            .header("Authorization", format!("Bearer {}", self.token))
+            .body(Vec::new())?;
+        let response = create_http_client()
+            .execute(request)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        require_status(&response, StatusCode::NO_CONTENT, "")
+    }
+}
+
+pub(in crate::tests) async fn wait_sdp_dtls(
+    peer: &PeerConnection,
+    mid: &[u8],
+) -> anyhow::Result<()> {
     let transport = peer
         .dtls_transport_by_mid(mid)
         .context("SDP media transport")?;
@@ -115,142 +232,307 @@ pub(super) async fn wait_sdp_dtls(peer: &PeerConnection, mid: &[u8]) -> anyhow::
     .context("SDP DTLS connection deadline")
 }
 
-impl WirePeer {
-    pub(super) async fn prove_whip_whep_h264(&self, server: IpAddr) -> anyhow::Result<()> {
-        const WIDTH: u32 = 160;
-        const HEIGHT: u32 = 96;
-        let factory = self
-            ._host
-            .raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
-        let codecs = factory
-            .get_rtp_sender_capabilities(MediaType::Video)
-            .codecs()
-            .into_iter()
-            .find(|codec| {
-                let base = codec.base_codec();
-                base.name_bytes().eq_ignore_ascii_case(b"h264")
-                    && base
-                        .parameters()
-                        .iter()
-                        .any(|p| p.key == b"packetization-mode" && p.value == b"1")
-            })
-            .context("stock H.264 packetization-mode 1 capability")?;
-        let codecs = [codecs];
-        let make_peer = |direction| -> anyhow::Result<_> {
-            let mut config: RtcConfiguration = PeerConfiguration::default().into();
-            config.options.crypto_options = CryptoOptions::prefer_gcm();
-            let peer = factory.create_peer_connection_with_configuration(config)?;
-            let source = factory.create_video_source()?;
-            let track = factory.create_video_track("whip-h264", &source)?;
-            let transceiver = peer.add_video_transceiver(&track, direction)?;
-            transceiver.set_rtp_codec_preferences(&codecs)?;
-            let mut extensions = transceiver.header_extensions_to_negotiate()?;
-            for extension in &mut extensions {
-                if extension.uri() == pulsebeam_core::dd::URI {
-                    extension.direction = RtpHeaderExtensionDirection::Stopped;
-                }
-            }
-            transceiver.set_header_extensions_to_negotiate(&extensions)?;
-            Ok((peer, source, transceiver))
-        };
-        let (mut publisher, source, sender) = make_peer(RtpTransceiverDirection::SendOnly)?;
-        connect_sdp_peer(
-            &publisher,
-            server,
-            "whip?room=native-state-wire&track=video.whip-h264",
-            "whip-camera",
-            &["join", "publish"],
-        )
-        .await?;
-        wait_sdp_dtls(
-            &publisher,
-            sender.mid().context("WHIP video MID")?.as_bytes(),
-        )
-        .await?;
-        let push = |frame: u32| -> anyhow::Result<()> {
-            let area = usize::try_from(WIDTH * HEIGHT)?;
-            let mut pixels = vec![128; area * 3 / 2];
-            pixels[..area].fill(70 + u8::try_from(frame)?);
-            source.push_frame(&VideoFrame::i420(
-                WIDTH,
-                HEIGHT,
-                pixels,
-                super::super::common::native::now_us()?,
-                frame * 3000,
-            )?)?;
-            Ok(())
-        };
-        for frame in 1..=8 {
-            push(frame)?;
-            tokio::time::sleep(Duration::from_millis(34)).await;
-        }
+pub(in crate::tests) const WIDTH: u32 = 160;
+pub(in crate::tests) const HEIGHT: u32 = 96;
+pub(in crate::tests) const WHIP_CAMERA: &str = "whip?room=native-state-wire&track=video.whip-h264";
+pub(in crate::tests) const CAMERA_OWNER: &str = "whip-camera";
+const WHEP_CAMERA: &str = "whep?track=native-state-wire.whip-camera.video.whip-h264";
+const SOURCE_UNAVAILABLE: &str = "requested receive source is unavailable";
+const NODE_CAPACITY: &str = "node connection limit reached";
 
-        let (mut receiver, _, receive) = make_peer(RtpTransceiverDirection::ReceiveOnly)?;
-        connect_sdp_peer(
-            &receiver,
+pub(in crate::tests) fn camera(
+    factory: &PeerConnectionFactory,
+    direction: RtpTransceiverDirection,
+    mode: &[u8],
+    profile_level: &[u8],
+) -> anyhow::Result<(PeerConnection, VideoSource, RtpTransceiver)> {
+    let capability = factory
+        .get_rtp_sender_capabilities(MediaType::Video)
+        .codecs()
+        .into_iter()
+        .find(|codec| {
+            let base = codec.base_codec();
+            let parameters = base.parameters();
+            base.name_bytes().eq_ignore_ascii_case(b"h264")
+                && parameters
+                    .iter()
+                    .any(|p| p.key == b"packetization-mode" && p.value == mode)
+                && parameters
+                    .iter()
+                    .any(|p| p.key == b"profile-level-id" && p.value == profile_level)
+        })
+        .context("stock H.264 packetization capability")?;
+    let mut config: RtcConfiguration = PeerConfiguration::default().into();
+    config.options.crypto_options = CryptoOptions::prefer_gcm();
+    let peer = factory.create_peer_connection_with_configuration(config)?;
+    let source = factory.create_video_source()?;
+    let track = factory.create_video_track("whip-h264", &source)?;
+    let transceiver = peer.add_video_transceiver(&track, direction)?;
+    transceiver.set_rtp_codec_preferences(&[capability])?;
+    let mut extensions = transceiver.header_extensions_to_negotiate()?;
+    for extension in &mut extensions {
+        if extension.uri() == pulsebeam_core::dd::URI {
+            extension.direction = RtpHeaderExtensionDirection::Stopped;
+        }
+    }
+    transceiver.set_header_extensions_to_negotiate(&extensions)?;
+    Ok((peer, source, transceiver))
+}
+
+pub(in crate::tests) fn push_camera(
+    source: &VideoSource,
+    frame: u32,
+    luma: u8,
+) -> anyhow::Result<()> {
+    let area = usize::try_from(WIDTH * HEIGHT)?;
+    let mut pixels = vec![128; area * 3 / 2];
+    pixels[..area].fill(luma);
+    source.push_frame(&VideoFrame::i420(
+        WIDTH,
+        HEIGHT,
+        pixels,
+        super::super::common::native::now_us()?,
+        frame * 3000,
+    )?)?;
+    Ok(())
+}
+
+pub(in crate::tests) async fn require_camera_sdp(
+    peer: &PeerConnection,
+    media: &RtpTransceiver,
+    resource: &SdpResource,
+    direction: RtpTransceiverDirection,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        media.current_direction() == Some(direction),
+        "wrong applied H.264 media direction"
+    );
+    let mid = media.mid().context("negotiated video MID")?;
+    let section = client::inspect(&resource.answer)?
+        .into_iter()
+        .find(|section| section.mid == mid && section.kind == client::Kind::Video)
+        .context("applied H.264 media section")?;
+    anyhow::ensure!(
+        matches!(section.codecs.as_slice(), [codec] if codec.parameters.name == "h264"
+            && codec.parameters.fmtp.get("packetization-mode").is_some_and(|mode| mode == "1"))
+            && !resource.answer.contains(pulsebeam_core::dd::URI),
+        "WHIP/WHEP must negotiate one ordinary H.264 codec without DD: {section:?}",
+    );
+    wait_sdp_dtls(peer, mid.as_bytes()).await
+}
+
+async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> anyhow::Result<()> {
+    use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
+
+    let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
+    let (mut receiver, _, receive) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
+    let request = SdpRequest::gather(
+        &receiver,
+        server,
+        WHEP_CAMERA,
+        "whep-camera-viewer",
+        &["subscribe"],
+        60,
+    )
+    .await?;
+    require_status(
+        &request.post().await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        SOURCE_UNAVAILABLE,
+    )?;
+    anyhow::ensure!(receiver.descriptions()?.current_remote.is_none());
+    let (mut publisher, source, sender) = camera(&factory, SendOnly, b"1", b"42001f")?;
+    let whip = connect_sdp_peer(
+        &publisher,
+        server,
+        WHIP_CAMERA,
+        CAMERA_OWNER,
+        &["join", "publish"],
+    )
+    .await?;
+    require_camera_sdp(&publisher, &sender, &whip, SendOnly).await?;
+    for frame in 1..=8 {
+        push_camera(&source, frame, 40)?;
+        tokio::time::sleep(Duration::from_millis(34)).await;
+    }
+
+    if !cross_shard {
+        let (mut incompatible, _, _) = camera(&factory, ReceiveOnly, b"0", b"42001f")?;
+        let rejected = SdpRequest::gather(
+            &incompatible,
             server,
-            "whep?track=native-state-wire.whip-camera.video.whip-h264",
-            "whep-camera-viewer",
+            WHEP_CAMERA,
+            "whep-mode-zero-viewer",
             &["subscribe"],
+            60,
         )
         .await?;
-        for (peer, mid) in [(&publisher, sender.mid()), (&receiver, receive.mid())] {
-            let mid = mid.context("negotiated video MID")?;
-            wait_sdp_dtls(peer, mid.as_bytes()).await?;
-            let answer = peer
-                .descriptions()?
-                .current_remote
-                .context("applied SDP answer")?;
-            let section = client::inspect(&answer.sdp)?
-                .into_iter()
-                .find(|section| section.kind == client::Kind::Video)
-                .context("H.264 media section")?;
-            anyhow::ensure!(
-                matches!(section.codecs.as_slice(), [codec] if codec.parameters.name == "h264"
-                    && codec.parameters.fmtp.get("packetization-mode").is_some_and(|mode| mode == "1"))
-                    && !answer.sdp.contains(pulsebeam_core::dd::URI),
-                "WHIP/WHEP must negotiate one ordinary H.264 codec without DD: {section:?}",
-            );
-        }
-        let remote = receive
-            .receiver()
-            .track()
-            .context("WHEP H.264 video track")?;
-        let sink = remote.attach_sink()?;
-        let udp = self._host.observe_udp_rtp(server);
-        let counter = pulsebeam::sim_metrics::routing_counter;
-        let before_whep = counter("fabric_whep_rtp_enqueued");
-        let h264_enqueued = || {
-            counter("fabric_rtp_h264_local_enqueued") + counter("fabric_rtp_h264_shard_enqueued")
-        };
-        let before_h264 = h264_enqueued();
-        let mut decoded = std::collections::BTreeSet::new();
-        for frame in 9..=28 {
-            push(frame)?;
-            tokio::time::sleep(Duration::from_millis(34)).await;
-            while let Some(picture) = sink.try_next_frame() {
-                assert_eq!((picture.width, picture.height), (WIDTH, HEIGHT));
-                decoded.insert(picture.rtp_timestamp);
-            }
-            if decoded.len() >= 3 {
-                break;
-            }
-        }
-        let peaks = udp.peaks();
-        anyhow::ensure!(
-            decoded.len() >= 3
-                && counter("fabric_whep_rtp_enqueued") > before_whep
-                && h264_enqueued() > before_h264,
-            "WHEP did not decode fresh Fabric H.264: {decoded:?}, UDP {peaks:?}, WHEP admissions {}, H.264 admissions {}",
-            counter("fabric_whep_rtp_enqueued") - before_whep,
-            h264_enqueued() - before_h264,
-        );
-        anyhow::ensure!(
-            peaks.sent_count > 0 && peaks.received_count > 0 && peaks.received <= 1_216,
-            "H.264 protected WHEP datagrams exceeded the route budget: {peaks:?}",
-        );
-        receiver.close()?;
-        publisher.close()?;
-        Ok(())
+        require_status(
+            &rejected.post().await?,
+            StatusCode::NOT_ACCEPTABLE,
+            "requested receive source is incompatible with the offer",
+        )?;
+        anyhow::ensure!(incompatible.descriptions()?.current_remote.is_none());
+        incompatible.close()?;
+        let (mut abandoned, _, _) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
+        let abandoned_request = SdpRequest::gather(
+            &abandoned,
+            server,
+            WHEP_CAMERA,
+            "whep-abandoned",
+            &["subscribe"],
+            3,
+        )
+        .await?;
+        require_status(&abandoned_request.post().await?, StatusCode::CREATED, "")?;
+        require_status(
+            &request.post().await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            NODE_CAPACITY,
+        )?;
+        anyhow::ensure!(abandoned.descriptions()?.current_remote.is_none());
+        abandoned.close()?;
     }
+
+    // The first request could not resolve the source. On the capped path the
+    // next retry must also wait for the unapplied session's grant to expire.
+    let accepted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = request.post().await?;
+            if response.status() == StatusCode::CREATED {
+                break Ok::<_, anyhow::Error>(response);
+            }
+            require_status(&response, StatusCode::SERVICE_UNAVAILABLE, NODE_CAPACITY)?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("waiting for the available WHEP slot")??;
+    let whep = request.apply(&receiver, accepted).await?;
+    require_camera_sdp(&receiver, &receive, &whep, ReceiveOnly).await?;
+    if !cross_shard {
+        require_status(
+            &request.post().await?,
+            StatusCode::SERVICE_UNAVAILABLE,
+            NODE_CAPACITY,
+        )?;
+    }
+
+    let remote = receive
+        .receiver()
+        .track()
+        .context("WHEP H.264 video track")?;
+    let sink = remote.attach_sink()?;
+    let udp = host.observe_udp_rtp(server);
+    let counter = pulsebeam::sim_metrics::routing_counter;
+    let before_whep = counter("fabric_whep_rtp_enqueued");
+    let h264_enqueued = || {
+        counter(if cross_shard {
+            "fabric_rtp_h264_shard_enqueued"
+        } else {
+            "fabric_rtp_h264_local_enqueued"
+        })
+    };
+    let before_h264 = h264_enqueued();
+    const MIN_DECODED_FRAMES: usize = 3;
+    let mut decoded = std::collections::BTreeSet::new();
+    for frame in 9..=48 {
+        push_camera(&source, frame, 140)?;
+        tokio::time::sleep(Duration::from_millis(34)).await;
+        while let Some(picture) = sink.try_next_frame() {
+            assert_eq!((picture.width, picture.height), (WIDTH, HEIGHT));
+            anyhow::ensure!(
+                picture.buffer.as_bytes()[0].abs_diff(140) <= 8,
+                "WHEP output was not from the post-answer source window"
+            );
+            decoded.insert(picture.rtp_timestamp);
+        }
+        if decoded.len() >= MIN_DECODED_FRAMES {
+            break;
+        }
+    }
+    let peaks = udp.peaks();
+    anyhow::ensure!(
+        decoded.len() >= MIN_DECODED_FRAMES
+            && counter("fabric_whep_rtp_enqueued") > before_whep
+            && h264_enqueued() > before_h264,
+        "WHEP did not decode fresh Fabric H.264 (cross_shard={cross_shard}): {decoded:?}, UDP {peaks:?}, WHEP admissions {}, H.264 admissions {}",
+        counter("fabric_whep_rtp_enqueued") - before_whep,
+        h264_enqueued() - before_h264,
+    );
+    anyhow::ensure!(
+        peaks.sent_count > 0 && peaks.received_count > 0 && peaks.received <= 1_216,
+        "H.264 protected WHEP datagrams exceeded the route budget: {peaks:?}",
+    );
+    media_claims::emit(MediaClaim {
+        predicate: "source-frames-decoded",
+        source_endpoint: "whip",
+        receiver_endpoint: "whep",
+        direction: "publish-to-subscribe",
+        path: media_claims::local_path(cross_shard),
+        grade: "decoded",
+        codec: "h264",
+        structure: "l1t1",
+        admission: "admitted",
+        startup: "warm",
+        protection: "none",
+        fault: "none",
+        sample_min_frames: MIN_DECODED_FRAMES,
+    })?;
+    whep.delete().await?;
+    if !cross_shard {
+        whep.delete().await?;
+    }
+    whip.delete().await?;
+    receiver.close()?;
+    publisher.close()?;
+    require_status(
+        &request.post().await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        SOURCE_UNAVAILABLE,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn public_rtc_same_shard() -> anyhow::Result<()> {
+    prove_public_rtc(1)
+}
+
+#[test]
+fn public_rtc_cross_shard() -> anyhow::Result<()> {
+    prove_public_rtc(2)
+}
+
+fn prove_public_rtc(shards: usize) -> anyhow::Result<()> {
+    let seed = super::super::common::sim_seed();
+    let _clocks = crate::sim_clock::SimClocksGuard::init();
+    crate::sim_rand::set_thread_rng(seed);
+    fastrand::seed(seed);
+    let subnet = reserve_subnet();
+    let (server, client) = (subnet_ip(subnet, 1), subnet_ip(subnet, 2));
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(15))
+        .rng_seed(seed)
+        .build();
+    sim.host(server, move || async move {
+        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+            .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
+            .run(tokio_util::sync::CancellationToken::new())
+            .await
+            .map_err(Into::into)
+    });
+    sim.client(client, async move {
+        let host = NativeHost::bind(client)?;
+        let (_, _lease) = host.runtime()?;
+        prove_h264(&host, server, shards > 1)
+            .await
+            .context("WHIP/WHEP H.264")?;
+        audio::prove_whip_whep_opus(&host, server, shards > 1)
+            .await
+            .context("WHIP/WHEP Opus")?;
+        Ok(())
+    });
+    run_sim_or_timeout(&mut sim, Duration::from_secs(20))
+        .map_err(|error| anyhow::anyhow!("public RTC ({shards} shards): {error:#}"))
 }

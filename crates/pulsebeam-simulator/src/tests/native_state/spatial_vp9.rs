@@ -6,6 +6,7 @@ use pulsebeam_rtc_simulation::{
 };
 
 use super::*;
+use crate::tests::common::media_claims::{self, MediaClaim};
 
 pub(in crate::tests) enum Check {
     WanRepair {
@@ -234,6 +235,8 @@ async fn prove_wan_impairment(
     .await
 }
 
+const SUSTAINED_HEIGHT_MIN_FRAMES: usize = 10;
+
 pub(in crate::tests) async fn expect_height(
     sink: &VideoSink,
     label: &str,
@@ -265,7 +268,7 @@ pub(in crate::tests) async fn expect_height(
                 run = 0;
             }
         }
-        if run >= 10 {
+        if run >= SUSTAINED_HEIGHT_MIN_FRAMES {
             tracing::debug!(label, height, ?heights, "VP9 decoded height sustained");
             return Ok(());
         }
@@ -503,6 +506,25 @@ pub(in crate::tests) async fn receive(
                 false,
             )
             .await?;
+            if prove_relay_projection {
+                for startup in ["cold-180p", "cold-180p-promoted-720p"] {
+                    media_claims::emit(MediaClaim {
+                        predicate: "source-frames-decoded",
+                        source_endpoint: "linux-quic",
+                        receiver_endpoint: "rtc-wire",
+                        direction: "publish-to-subscribe",
+                        path: "regional",
+                        grade: "decoded",
+                        codec: "vp9",
+                        structure: "l3t1-dd",
+                        admission: "admitted",
+                        startup,
+                        protection: "none",
+                        fault: "none",
+                        sample_min_frames: SUSTAINED_HEIGHT_MIN_FRAMES,
+                    })?;
+                }
+            }
             if let Some(edge) = shared_hop {
                 let worst_gap = check_shared_hop_squeeze(&sink, edge).await?;
                 expect_height(

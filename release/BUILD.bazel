@@ -118,7 +118,8 @@ rust_binary(
     edition = "2024",
     testonly = True,
     deps = [
-        "//agents/pulsebeam-agent-native",
+        "//agents/pulsebeam-agent-native:pulsebeam-agent-native-transport",
+        "//crates/pulsebeam-auth",
         "@crates//:anyhow",
         "@crates//:reqwest",
         "@crates//:serde",
@@ -151,8 +152,38 @@ py_test(
         "--media-witness", "$(rootpath :media_witness)",
     ],
     data = [":local", ":auth_fixture", ":media_witness"],
+    tags = ["block-network", "no-remote-exec"],
     target_compatible_with = NATIVE_MEDIA_HOST,
     timeout = "long",
+)
+
+py_test(
+    name = "regional_stage_contract",
+    srcs = ["regional_stage.py", "regional_stage_contract.py"],
+    main = "regional_stage_contract.py",
+    imports = ["."],
+    size = "small",
+    tags = ["block-network"],
+)
+
+py_binary(
+    name = "regional_qualification",
+    srcs = ["regional_qualification.py", "regional_stage.py"],
+    imports = ["."],
+)
+
+py_test(
+    name = "regional_qualification_contract",
+    srcs = [
+        "regional_qualification.py",
+        "regional_qualification_contract.py",
+        "regional_stage.py",
+        "regional_stage_contract.py",
+    ],
+    main = "regional_qualification_contract.py",
+    imports = ["."],
+    size = "small",
+    tags = ["block-network"],
 )
 
 py_test(
@@ -168,6 +199,14 @@ py_test(
     target_compatible_with = NATIVE_MEDIA_HOST,
 )
 
-test_suite(name = "contract", tests = [":install_contract", ":regional_media_contract"])
+test_suite(
+    name = "contract",
+    tests = [
+        ":install_contract",
+        ":regional_media_contract",
+        ":regional_qualification_contract",
+        ":regional_stage_contract",
+    ],
+)
 
 filegroup(name = "all", srcs = [":local", ":global", ":image"])

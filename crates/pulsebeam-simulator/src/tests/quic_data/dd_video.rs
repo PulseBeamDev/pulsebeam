@@ -19,6 +19,8 @@ use pulsebeam_core::dd::DependencyDescriptorReader;
 use pulsebeam_runtime::time::{Instant, sleep_until, timeout};
 use pulsebeam_testdata::wire_capture::{Cursor, PacketKind, descriptor_rtp};
 
+use crate::tests::common::provenance::{SourceEvent, stamp_event};
+
 use super::{
     DatagramAdmission, RootCertStore, pinned_video, sim_placement, sim_quic_agent,
     sim_quic_agent_with_placement, stage_rtp_source,
@@ -507,6 +509,7 @@ pub(in crate::tests) async fn replay(
         repeat,
         Refresh::Periodic,
         Graph::InterLayer,
+        None,
     )
     .await
 }
@@ -523,6 +526,37 @@ pub(in crate::tests) async fn replay_graph(
         true,
         Refresh::Periodic,
         graph,
+        None,
+    )
+    .await
+}
+
+pub(in crate::tests) const PROTECTED_H264_MARKER: &str = "protected-h264-base";
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tests) struct H264BasePicture {
+    pub number: u16,
+    pub timestamp: u32,
+    pub generated: Duration,
+}
+
+/// Observe temporal-base generation on the capture timeline, independently of
+/// transport and decoder progress. The observer may hold a generated picture.
+pub(in crate::tests) async fn replay_observed_h264(
+    publisher: &mut Agent,
+    source: &Publication,
+    observe: &mut dyn FnMut(H264BasePicture) -> Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    let elapsed = turmoil::sim_elapsed().context("stamp H264 source in simulation")?;
+    replay_capture(
+        publisher,
+        source,
+        start,
+        true,
+        Refresh::Periodic,
+        Graph::H264Temporal,
+        Some((elapsed, observe)),
     )
     .await
 }
@@ -546,6 +580,7 @@ pub(in crate::tests) async fn replay_graph_on_feedback(
         true,
         Refresh::Wait,
         graph,
+        None,
     )
     .await
 }
@@ -561,6 +596,7 @@ pub(in crate::tests) async fn replay_with_refresh(
         true,
         Refresh::Interrupt,
         Graph::InterLayer,
+        None,
     )
     .await
 }
@@ -572,6 +608,8 @@ enum Refresh {
     Interrupt,
 }
 
+type CaptureObserver<'a> = (Duration, &'a mut dyn FnMut(H264BasePicture) -> Duration);
+
 async fn replay_capture(
     publisher: &mut Agent,
     source: &Publication,
@@ -579,6 +617,7 @@ async fn replay_capture(
     repeat: bool,
     refresh: Refresh,
     graph: Graph,
+    mut observation: Option<CaptureObserver<'_>>,
 ) -> Result<()> {
     let mut next = None;
     let mut next_packet_at = start;
@@ -599,6 +638,7 @@ async fn replay_capture(
         let mut captured_next = None;
         let mut last_picture = None;
         let mut pictures_sent = 0;
+        let mut capture_dd = DependencyDescriptorReader::new();
         let (wire, index, layers) = graph.capture(picture_offset);
         let mut capture =
             Cursor::new(wire, index).map_err(|_| anyhow::anyhow!("VP9 capture index"))?;
@@ -608,14 +648,14 @@ async fn replay_capture(
             }
             // Capture timestamps group whole packet bursts. Pace packets within
             // each burst so the relay proof does not start with a QUIC queue test.
-            let at = (cycle_start + record.send_after).max(next_packet_at);
-            while Instant::now() < at {
-                pulsebeam_runtime::select! {
-                    () = sleep_until(at) => break,
-                    result = publisher.turn() => result.map_err(|e| anyhow::anyhow!("VP9 pacing: {e:?}"))?,
-                }
-            }
-            let rtp = descriptor_rtp(record.bytes).context("VP9 capture RTP/DD")?;
+            let generated = cycle_start + record.send_after;
+            let at = generated.max(next_packet_at);
+            pace_until(publisher, at).await?;
+            let rtp = descriptor_rtp(record.bytes).context("capture RTP/DD")?;
+            let timestamp = rtp
+                .timestamp
+                .wrapping_add(picture_offset.wrapping_mul(3000));
+            let mut mark_base = false;
             if last_picture != Some(rtp.timestamp) {
                 // Finish the current picture before answering a real refresh.
                 // Start the next capture at its keyframe without resetting RTP.
@@ -629,19 +669,33 @@ async fn replay_capture(
                 }
                 last_picture = Some(rtp.timestamp);
                 pictures_sent += 1;
+                if let Some((origin, observe)) = &mut observation {
+                    let dd = capture_dd.read(rtp.descriptor).context("H264 capture DD")?;
+                    ensure!(
+                        dd.start_of_frame,
+                        "missing start of H264 picture {timestamp}"
+                    );
+                    if dd.temporal_id() == 0 {
+                        let hold = observe(H264BasePicture {
+                            number: dd.frame_number.wrapping_add(low16(picture_offset)),
+                            timestamp,
+                            generated: *origin + (generated - start),
+                        });
+                        pace_until(publisher, generated + hold).await?;
+                        mark_base = true;
+                    }
+                }
             }
-            let sequence = next.unwrap_or_else(|| u32::from(rtp.sequence));
+            let mut sequence = next.unwrap_or_else(|| u32::from(rtp.sequence));
             ensure!(
                 captured_next.is_none_or(|expected| expected == rtp.sequence),
                 "capture sequence discontinuity"
             );
             captured_next = Some(rtp.sequence.wrapping_add(1));
-            next = Some(sequence.wrapping_add(1));
             let mut dd = rtp.descriptor.to_vec();
             let mut payload = rtp.payload.to_vec();
             if picture_offset != 0 {
-                let [low, high, ..] = picture_offset.to_le_bytes();
-                let picture_shift = u16::from_le_bytes([low, high]);
+                let picture_shift = low16(picture_offset);
                 let frame = u16::from_be_bytes([dd[1], dd[2]]);
                 dd[1..3].copy_from_slice(
                     &frame
@@ -652,34 +706,39 @@ async fn replay_capture(
                     shift_picture_id(&mut payload, picture_shift)?;
                 }
             }
-            let extensions = [Extension {
-                kind: ExtensionKind::DependencyDescriptor,
-                value: &dd,
-            }];
-            loop {
-                match publisher.send_rtp(
-                    source,
-                    SendPacket {
-                        sequence,
-                        timestamp: rtp
-                            .timestamp
-                            .wrapping_add(picture_offset.wrapping_mul(3000)),
-                        marker: rtp.marker,
-                        extensions: &extensions,
-                        payload: &payload,
+            if mark_base {
+                // The WAN preserves the DD picture number; the native RTP
+                // egress has its own timestamp space. Carry the same identity
+                // in a non-VCL NAL to join actual receiver callbacks.
+                let marker = stamp_event(
+                    &[],
+                    &SourceEvent {
+                        source: PROTECTED_H264_MARKER.into(),
+                        capture: u64::from(u16::from_be_bytes([dd[1], dd[2]])),
+                        encoding: "L1T3/T0".into(),
                     },
-                ) {
-                    Ok(()) => break,
-                    Err(SendPacketError::Datagram(
-                        DatagramAdmission::ControlTurn | DatagramAdmission::Full,
-                    )) => {}
-                    Err(e) => anyhow::bail!("VP9 captured packet send: {e:?}"),
-                }
-                publisher
-                    .turn()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("VP9 send progress: {e:?}"))?;
+                );
+                let mut first_dd = dd.clone();
+                first_dd[0] &= !0x40; // The original last packet still owns frame end.
+                send_capture_packet(
+                    publisher,
+                    source,
+                    sequence,
+                    timestamp,
+                    false,
+                    &first_dd,
+                    &marker[4..],
+                )
+                .await?;
+                sequence = sequence.wrapping_add(1);
+                dd[0] &= !0x80;
+                pace_until(publisher, Instant::now() + Duration::from_millis(1)).await?;
             }
+            send_capture_packet(
+                publisher, source, sequence, timestamp, rtp.marker, &dd, &payload,
+            )
+            .await?;
+            next = Some(sequence.wrapping_add(1));
             next_packet_at = Instant::now() + Duration::from_millis(1);
         }
         if !repeat {
@@ -697,6 +756,58 @@ async fn replay_capture(
             .turn()
             .await
             .map_err(|e| anyhow::anyhow!("VP9 publisher flush: {e:?}"))?;
+    }
+}
+
+fn low16(value: u32) -> u16 {
+    let [low, high, ..] = value.to_le_bytes();
+    u16::from_le_bytes([low, high])
+}
+
+async fn pace_until(publisher: &mut Agent, at: Instant) -> Result<()> {
+    while Instant::now() < at {
+        pulsebeam_runtime::select! {
+            () = sleep_until(at) => break,
+            result = publisher.turn() => result.map_err(|e| anyhow::anyhow!("capture pacing: {e:?}"))?,
+        }
+    }
+    Ok(())
+}
+
+async fn send_capture_packet(
+    publisher: &mut Agent,
+    source: &Publication,
+    sequence: u32,
+    timestamp: u32,
+    marker: bool,
+    dd: &[u8],
+    payload: &[u8],
+) -> Result<()> {
+    let extensions = [Extension {
+        kind: ExtensionKind::DependencyDescriptor,
+        value: dd,
+    }];
+    loop {
+        match publisher.send_rtp(
+            source,
+            SendPacket {
+                sequence,
+                timestamp,
+                marker,
+                extensions: &extensions,
+                payload,
+            },
+        ) {
+            Ok(()) => return Ok(()),
+            Err(SendPacketError::Datagram(
+                DatagramAdmission::ControlTurn | DatagramAdmission::Full,
+            )) => {}
+            Err(e) => anyhow::bail!("captured packet send: {e:?}"),
+        }
+        publisher
+            .turn()
+            .await
+            .map_err(|e| anyhow::anyhow!("capture send progress: {e:?}"))?;
     }
 }
 

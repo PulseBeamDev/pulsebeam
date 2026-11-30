@@ -1,15 +1,22 @@
-use std::{io, time::Duration};
+use std::{
+    cell::RefCell,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, LogLevel, VideoObservation,
 };
 use pulsebeam_agent_native::{
-    Agent, Config, Host, I420Frame, InputFrame, MediaStreamUpdate, OutputFrame, ReceiveMode,
-    RemoteMedia,
+    Agent, Config, DecodedVideoObserver, Host, I420Frame, InputFrame, MediaStreamUpdate,
+    OutputFrame, ReceiveMode, RemoteMedia, Subscription,
 };
+use pulsebeam_auth::keys::ApiSigningKey;
 use serde_json::{Value, json};
-use tokio::{task::JoinSet, time::Instant};
+use tokio::{sync::mpsc, task::JoinSet, time::Instant};
 
 const ROOM: &str = "release-roster";
 const CAMERA: &str = "camera";
@@ -23,15 +30,35 @@ const FIRST_DECODE_BUDGET: Duration = Duration::from_secs(35);
 struct Clients {
     tokens: Vec<String>,
     capacity_probe_token: Option<String>,
+    recovery: Option<Recovery>,
+}
+
+#[derive(serde::Deserialize)]
+struct Recovery {
+    direct: String,
+    coordination: std::path::PathBuf,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let [source, destination, metrics, seconds, publisher_id]: [String; 5] = std::env::args()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .try_into()
-        .map_err(|_| {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, directory] = args.as_slice()
+        && mode == "--relay-fixture-keys"
+    {
+        let mut receipts = Vec::new();
+        for index in 0..2 {
+            let key = ApiSigningKey::from_seed([71 + index; 32]);
+            fs::write(
+                Path::new(directory).join(format!("node-{index}/receipt.pkcs8")),
+                key.to_secret_string(),
+            )?;
+            receipts.push(key.public_key());
+        }
+        println!("{}", json!(receipts));
+        return Ok(());
+    }
+    let [source, destination, metrics, seconds, publisher_id]: [String; 5] =
+        args.try_into().map_err(|_| {
             anyhow::anyhow!("expected three endpoints, sample seconds, and a publisher ID")
         })?;
     ensure!(source != destination, "expected distinct server endpoints");
@@ -43,6 +70,37 @@ async fn main() -> Result<()> {
         .map(|token| (destination.as_str(), token));
     let mut tokens = clients.tokens.into_iter();
     let publisher = agent(&source, tokens.next().context("missing publisher token")?).await?;
+    if let Some(recovery) = clients.recovery {
+        let [affected, direct]: [String; 2] = tokens
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("recovery needs exactly two viewers"))?;
+        ensure!(
+            sample.is_zero(),
+            "recovery and fanout profiling are separate"
+        );
+        let timing = RecoveryTiming::new();
+        let viewers = [
+            agent_with_observer(&destination, affected, Some(timing.observer(0))).await?,
+            agent_with_observer(&recovery.direct, direct, Some(timing.observer(1))).await?,
+        ];
+        let report = tokio::time::timeout(
+            Duration::from_secs(100),
+            installed_recovery(
+                &publisher,
+                &viewers,
+                &publisher_id,
+                &recovery.coordination,
+                probe.context("missing recovery capacity probe")?,
+                &timing,
+            ),
+        )
+        .await
+        .context("installed recovery deadline")??;
+        disconnect(viewers.into_iter().chain([publisher])).await?;
+        println!("{report}");
+        return Ok(());
+    }
     let mut viewers = Vec::new();
     for token in tokens {
         viewers.push(agent(&destination, token).await?);
@@ -54,18 +112,7 @@ async fn main() -> Result<()> {
     )
     .await
     .context("cross-node decode deadline")??;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut disconnects = JoinSet::new();
-        for agent in viewers.into_iter().chain([publisher]) {
-            disconnects.spawn(async move { agent.disconnect().await });
-        }
-        while let Some(result) = disconnects.join_next().await {
-            result??;
-        }
-        anyhow::Ok(())
-    })
-    .await
-    .context("clients did not disconnect")??;
+    disconnect(viewers.into_iter().chain([publisher])).await?;
     let successful = report.iter().all(|viewer| viewer["outcome"] == "decoded");
     println!(
         "{}",
@@ -78,13 +125,37 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn disconnect(agents: impl IntoIterator<Item = Agent>) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut disconnects = JoinSet::new();
+        for agent in agents {
+            disconnects.spawn(async move { agent.disconnect().await });
+        }
+        while let Some(result) = disconnects.join_next().await {
+            result??;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("clients did not disconnect")?
+}
+
 async fn agent(endpoint: &str, token: String) -> Result<Agent> {
-    let config = Config::new(AgentConfig {
+    agent_with_observer(endpoint, token, None).await
+}
+
+async fn agent_with_observer(
+    endpoint: &str,
+    token: String,
+    observer: Option<DecodedVideoObserver>,
+) -> Result<Agent> {
+    let mut config = Config::new(AgentConfig {
         endpoint: endpoint.into(),
         token,
         retry: Default::default(),
         log_level: LogLevel::Warn,
     });
+    config.decoded_video_observer = observer;
     let http = reqwest::Client::builder().no_proxy().build()?;
     Ok(Agent::spawn(config, Host::new(Box::new(http))).await?)
 }
@@ -127,16 +198,7 @@ async fn decoded(
     publisher.join(ROOM.into())?;
     let mut playback = JoinSet::new();
     for (index, viewer) in viewers.iter().enumerate() {
-        let subscription = viewer
-            .room(ROOM.into())?
-            .participant(publisher_id.into())?
-            .video(CAMERA.into())?
-            .subscribe(VideoObservation {
-                visible: true,
-                priority: 1,
-                ..Default::default()
-            })?;
-        viewer.join(ROOM.into())?;
+        let subscription = subscribe(viewer, publisher_id)?;
         let snapshots = viewer.snapshots();
         playback.spawn(async move {
             let attach = async {
@@ -210,6 +272,445 @@ async fn decoded(
         result = frames => result,
         result = async { Ok(tokio::try_join!(collect, reject_excess)?.0) } => result,
     }
+}
+
+fn subscribe(viewer: &Agent, publisher_id: &str) -> Result<Subscription> {
+    let subscription = viewer
+        .room(ROOM.into())?
+        .participant(publisher_id.into())?
+        .video(CAMERA.into())?
+        .subscribe(VideoObservation {
+            visible: true,
+            priority: 1,
+            ..Default::default()
+        })?;
+    viewer.join(ROOM.into())?;
+    Ok(subscription)
+}
+
+const PRELIVE: Duration = Duration::from_millis(400);
+const INTERRUPTED: Duration = Duration::from_secs(1);
+const DIRECT_GAP: Duration = Duration::from_millis(750);
+const RESTART_BUDGET: Duration = Duration::from_secs(35);
+const RESTORED_STAMP: u32 = 1 << 15;
+const STAMP_TAG: u32 = 0xa7;
+
+// 24 luma bits in block interiors, with an origin tag and a changing frame number.
+// Broad contrast survives the native lossy encoder; validate the decoded pixels,
+// not just RTP arrival or an advancing receiver timestamp.
+fn stamp_frame(stamp: u32, timestamp_us: i64) -> InputFrame {
+    let word = STAMP_TAG << 16 | stamp;
+    let mut data = vec![128; LUMA * 3 / 2];
+    for bit in 0..24 {
+        let (x, y) = (bit % 8 * 20, bit / 8 * 24);
+        let level = if word & (1 << bit) == 0 { 48 } else { 208 };
+        for row in y..y + 24 {
+            data[row * WIDTH as usize + x..row * WIDTH as usize + x + 20].fill(level);
+        }
+    }
+    InputFrame::I420 {
+        frame: I420Frame {
+            width: WIDTH,
+            height: HEIGHT,
+            timestamp_us,
+            data,
+            rotation_degrees: 0,
+        },
+    }
+}
+
+fn read_stamp(frame: &I420Frame) -> Result<u32> {
+    ensure!(
+        (frame.width, frame.height) == (WIDTH, HEIGHT),
+        "wrong stamped decode size"
+    );
+    ensure!(frame.data.len() == LUMA * 3 / 2, "bad stamped I420 layout");
+    let mut word = 0;
+    for bit in 0..24 {
+        let (x, y) = (bit % 8 * 20 + 6, bit / 8 * 24 + 8);
+        let sum: u32 = (y..y + 8)
+            .flat_map(|row| {
+                let offset = row * WIDTH as usize + x;
+                &frame.data[offset..offset + 8]
+            })
+            .copied()
+            .map(u32::from)
+            .sum();
+        match sum / 64 {
+            0..=96 => {}
+            160..=255 => word |= 1 << bit,
+            _ => bail!("ambiguous luma in decoded stamp bit {bit}"),
+        }
+    }
+    ensure!(
+        word >> 16 == STAMP_TAG,
+        "decoded wrong stamp origin: {word:#x}"
+    );
+    Ok(word & 0xffff)
+}
+
+#[derive(serde::Serialize)]
+struct Decode {
+    stamp: u32,
+    at_ms: u128,
+    collected_ms: u128,
+    connection: String,
+    source_track: String,
+    receiver: u64,
+    generation: u64,
+}
+
+async fn watch_decode(
+    viewer: Agent,
+    subscription: Subscription,
+    index: usize,
+    start: Instant,
+    tx: mpsc::Sender<(usize, Decode)>,
+) -> Result<()> {
+    loop {
+        let remote = subscription.observe(ReceiveMode::Decoded).await?;
+        loop {
+            let update = remote.next().await;
+            let at_ms = start.elapsed().as_millis();
+            match update {
+                MediaStreamUpdate::Frame { frame } => {
+                    let OutputFrame::I420 { frame } = frame.frame else {
+                        bail!("expected stamped decoded I420");
+                    };
+                    let sample = Decode {
+                        stamp: read_stamp(&frame)?,
+                        at_ms,
+                        collected_ms: 0,
+                        connection: viewer
+                            .snapshots()
+                            .borrow()
+                            .connection_id
+                            .as_ref()
+                            .context("decode without a connection")?
+                            .as_str()
+                            .to_owned(),
+                        source_track: remote
+                            .source_track_id()
+                            .context("decode without a source")?
+                            .to_owned(),
+                        receiver: remote.receiver(),
+                        generation: remote.generation(),
+                    };
+                    tx.send((index, sample))
+                        .await
+                        .context("decode collector closed")?;
+                }
+                MediaStreamUpdate::Closed if index == 0 => break,
+                MediaStreamUpdate::Closed => bail!("direct control observation closed"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Pump {
+    stamp: u32,
+    tick_ms: u128,
+    capture_ready_ms: Option<u128>,
+    submit_complete_ms: Option<u128>,
+}
+
+#[derive(serde::Serialize)]
+struct Callback {
+    at_ms: u128,
+    stamp: Option<u32>,
+    receiver: u64,
+    generation: u64,
+}
+
+struct RecoveryTiming {
+    start: Instant,
+    callbacks: [Arc<Mutex<Vec<Callback>>>; 2],
+}
+
+impl RecoveryTiming {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            callbacks: Default::default(),
+        }
+    }
+
+    fn observer(&self, index: usize) -> DecodedVideoObserver {
+        let start = self.start.into_std();
+        let callbacks = Arc::clone(&self.callbacks[index]);
+        DecodedVideoObserver::new(move |event| {
+            let stamp = event.frame.ok().and_then(|frame| match frame.frame {
+                OutputFrame::I420 { frame } => read_stamp(&frame).ok(),
+                _ => None,
+            });
+            if let Ok(mut callbacks) = callbacks.try_lock() {
+                callbacks.push(Callback {
+                    at_ms: event
+                        .observed_at
+                        .saturating_duration_since(start)
+                        .as_millis(),
+                    stamp,
+                    receiver: event.track.receiver,
+                    generation: event.track.generation,
+                });
+            }
+        })
+    }
+
+    fn callback_report(&self, limit: usize) -> [Value; 2] {
+        self.callbacks.each_ref().map(|entries| {
+            let entries = entries.lock().unwrap();
+            json!(&entries[entries.len().saturating_sub(limit)..])
+        })
+    }
+}
+
+struct Trace {
+    start: Instant,
+    rx: mpsc::Receiver<(usize, Decode)>,
+    samples: [Vec<Decode>; 2],
+    direct_peak_gap_ms: u128,
+    armed: bool,
+}
+
+impl Trace {
+    fn elapsed(&self) -> u128 {
+        self.start.elapsed().as_millis()
+    }
+
+    async fn until(
+        &mut self,
+        budget: Duration,
+        mut ready: impl FnMut(&Self) -> bool,
+    ) -> Result<()> {
+        let mut ticker = tokio::time::interval(Duration::from_millis(25));
+        tokio::time::timeout(budget, async {
+            loop {
+                tokio::select! {
+                    sample = self.rx.recv() => {
+                        let (index, mut sample) = sample.context("all decode observers closed")?;
+                        sample.collected_ms = self.elapsed();
+                        let samples = &mut self.samples[index];
+                        if let Some(last) = samples.last() {
+                            ensure!(sample.stamp > last.stamp, "viewer {index} replayed or regressed a stamp");
+                            if index == 1 && self.armed {
+                                ensure!(sample.connection == last.connection && sample.source_track == last.source_track
+                                        && sample.receiver == last.receiver && sample.generation == last.generation,
+                                    "direct control replaced its connection or receiver");
+                                self.direct_peak_gap_ms = self.direct_peak_gap_ms.max(sample.at_ms - last.at_ms);
+                            }
+                        }
+                        samples.push(sample);
+                    }
+                    _ = ticker.tick() => {}
+                }
+                if self.armed {
+                    let now = self.elapsed();
+                    let last = self.samples[1].last().unwrap();
+                    let age = now - last.at_ms;
+                    ensure!(self.direct_peak_gap_ms <= DIRECT_GAP.as_millis() && age <= DIRECT_GAP.as_millis(),
+                        "direct control missed its decode gap bound: t={now} ms, SDK delivery age={age} ms, peak gap={} ms, last stamp={}, collector delay={} ms",
+                        self.direct_peak_gap_ms, last.stamp, last.collected_ms - last.at_ms);
+                }
+                if ready(self) {
+                    return Ok(());
+                }
+            }
+        }).await.context("timed out collecting stamped media")?
+    }
+
+    fn sustained_pair(&self, from_ms: u128, stamp_floor: u32) -> bool {
+        let [relay, direct] = self.samples.each_ref().map(|samples| {
+            samples
+                .iter()
+                .filter(|sample| sample.at_ms >= from_ms && sample.stamp >= stamp_floor)
+                .collect::<Vec<_>>()
+        });
+        let paired: Vec<_> = relay
+            .into_iter()
+            .filter(|sample| {
+                direct.iter().any(|control| {
+                    control.stamp == sample.stamp && control.source_track == sample.source_track
+                })
+            })
+            .collect();
+        paired.len() >= 5 && paired.last().unwrap().at_ms - paired[0].at_ms >= PRELIVE.as_millis()
+    }
+}
+
+async fn installed_recovery(
+    publisher: &Agent,
+    viewers: &[Agent; 2],
+    publisher_id: &str,
+    coordination: &Path,
+    capacity_probe: (&str, &str),
+    timing: &RecoveryTiming,
+) -> Result<Value> {
+    let camera = publisher.create_video_input(Default::default()).await?;
+    let publication = publisher
+        .video(CAMERA.into())?
+        .publish(Default::default())?;
+    let _pipe = camera.pipe_to(&publication)?;
+    let start = timing.start;
+    publisher.join(ROOM.into())?;
+    let (tx, rx) = mpsc::channel(128);
+    let mut watchers = JoinSet::new();
+    for (index, viewer) in viewers.iter().enumerate() {
+        let subscription = subscribe(viewer, publisher_id)?;
+        watchers.spawn(watch_decode(
+            viewer.clone(),
+            subscription,
+            index,
+            start,
+            tx.clone(),
+        ));
+    }
+    drop(tx);
+    let pump = RefCell::new(Vec::<Pump>::new());
+    let mut trace = Trace {
+        start,
+        rx,
+        samples: Default::default(),
+        direct_peak_gap_ms: 0,
+        armed: false,
+    };
+    let frames = async {
+        joined(publisher).await?;
+        publication.ready().await?;
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        for sequence in 1..RESTORED_STAMP {
+            ticker.tick().await;
+            let restored = coordination.join("restored").exists();
+            let stamp = sequence | if restored { RESTORED_STAMP } else { 0 };
+            pump.borrow_mut().push(Pump {
+                stamp,
+                tick_ms: start.elapsed().as_millis(),
+                capture_ready_ms: None,
+                submit_complete_ms: None,
+            });
+            let capture = camera.capture_time_us().await?;
+            pump.borrow_mut().last_mut().unwrap().capture_ready_ms =
+                Some(start.elapsed().as_millis());
+            camera.submit(stamp_frame(stamp, capture)).await?;
+            pump.borrow_mut().last_mut().unwrap().submit_complete_ms =
+                Some(start.elapsed().as_millis());
+        }
+        bail!("stamp range exhausted");
+    };
+    let collect = async {
+        trace
+            .until(FIRST_DECODE_BUDGET, |trace| trace.sustained_pair(0, 0))
+            .await
+            .context("both paths must decode the same changing source before overload")?;
+        let capacity = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            check_capacity(capacity_probe.0, capacity_probe.1),
+        )
+        .await
+        .context("overload refusal exceeded its deadline")??;
+        let capacity_ms = capacity.elapsed().as_millis();
+        let after_probe_ms = trace.elapsed();
+        trace
+            .until(Duration::from_secs(5), |trace| {
+                trace.sustained_pair(after_probe_ms, 0)
+            })
+            .await
+            .context("both paths must remain live after overload refusal")?;
+        trace.armed = true;
+        let armed_ms = trace.elapsed();
+        fs::write(coordination.join("armed"), [])?;
+        trace
+            .until(Duration::from_secs(8), |_| {
+                coordination.join("cut").exists()
+            })
+            .await
+            .context("active relay cut was not acknowledged")?;
+        let cut_ms = trace.elapsed();
+        trace
+            .until(Duration::from_secs(8), |trace| {
+                let last_relay = trace.samples[0].last().unwrap().at_ms;
+                let post_cut_direct = trace.samples[1]
+                    .iter()
+                    .rev()
+                    .take_while(|frame| frame.at_ms >= cut_ms)
+                    .count();
+                trace.elapsed() - cut_ms.max(last_relay) >= INTERRUPTED.as_millis()
+                    && post_cut_direct >= 5
+            })
+            .await
+            .context("no relay interruption with the direct recipient still decoding")?;
+        let interrupted_ms = trace.elapsed();
+        let before_outage = trace.samples[0].last().unwrap().stamp;
+        fs::write(coordination.join("interrupted"), [])?;
+        trace
+            .until(RESTART_BUDGET, |trace| {
+                trace.sustained_pair(interrupted_ms, RESTORED_STAMP)
+            })
+            .await
+            .context(
+                "both paths must decode changing frames produced after qualified restoration",
+            )?;
+        let relay = &trace.samples[0];
+        let last_before = relay
+            .iter()
+            .find(|frame| frame.stamp == before_outage)
+            .unwrap();
+        let next = relay
+            .iter()
+            .find(|frame| frame.stamp > before_outage)
+            .unwrap();
+        let fresh = relay
+            .iter()
+            .find(|frame| frame.stamp >= RESTORED_STAMP)
+            .unwrap();
+        ensure!(
+            fresh.source_track == last_before.source_track,
+            "recovery did not return to the same source"
+        );
+        Ok(json!({
+            "room": ROOM, "publisher": publisher_id, "track": CAMERA,
+            "clock": "witness monotonic milliseconds since recovery clients were created",
+            "stamp": {"origin_tag": STAMP_TAG, "restored_bit": RESTORED_STAMP},
+            "capacity": {"http_status": 503, "elapsed_ms": capacity_ms, "deadline_ms": 5000},
+            "armed_ms": armed_ms, "cut_observed_ms": cut_ms, "interruption_observed_ms": interrupted_ms,
+            "first_routed_return_ms": next.at_ms, "first_routed_fresh_ms": fresh.at_ms,
+            "routed_decode_gap_ms": next.at_ms - last_before.at_ms,
+            "direct_peak_gap_ms": trace.direct_peak_gap_ms,
+            "routed": trace.samples[0], "direct": trace.samples[1],
+            "publisher_pump": *pump.borrow(),
+            "native_callbacks": timing.callback_report(usize::MAX),
+        }))
+    };
+    let result = tokio::select! {
+        result = frames => result,
+        result = collect => result,
+        result = watchers.join_next() => (|| {
+            result.context("no decode watchers")???;
+            bail!("decode watcher exited")
+        })(),
+    };
+    if result.is_err() {
+        fn tail<T>(items: &[T]) -> &[T] {
+            &items[items.len().saturating_sub(12)..]
+        }
+        let connections = [publisher, &viewers[0], &viewers[1]]
+            .map(|agent| format!("{:?}", agent.snapshots().borrow().connection));
+        eprintln!(
+            "recovery timing: {}",
+            json!({
+                "at_ms": trace.elapsed(), "armed": trace.armed,
+                "publisher_pump": tail(&pump.borrow()),
+                "native_callbacks": timing.callback_report(12),
+                "connections": connections,
+                "routed": tail(&trace.samples[0]), "direct": tail(&trace.samples[1]),
+            })
+        );
+    }
+    result
 }
 
 async fn check_capacity(endpoint: &str, token: &str) -> Result<()> {

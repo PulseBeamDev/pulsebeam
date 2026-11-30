@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::control::{
     controller::{
         ControllerActor,
+        ownership::receipt::{Authority, PeerTrust},
         peer_ownership::relay::{
             self,
             fabric::{WanLiveRouteAck, WireWanLiveRouteAck},
-            wan_publisher::PublisherSends,
+            wan_publisher::{Admission, PublisherSends, RegionalGrant, SendPermit},
             wan_source::WanSourceWindow,
         },
     },
@@ -35,6 +36,9 @@ use super::{
 };
 
 mod protection;
+#[cfg(test)]
+mod tests;
+
 pub(super) use protection::ProtectionPath;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -317,10 +321,14 @@ pub(super) struct OriginSends {
 impl OriginSends {
     pub(super) fn live_media_grant(
         &self,
+        actor: &ControllerActor,
         peer: NetworkId,
         demand: super::super::peer_ownership::target_demand::Demand,
         now: Instant,
     ) -> Option<super::super::peer_ownership::media_repair::Grant> {
+        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+            return None;
+        }
         self.peers
             .get(&peer)?
             .live_media_grant(peer, demand.label, demand.incarnation, now)
@@ -328,10 +336,14 @@ impl OriginSends {
 
     pub(super) fn media_repair_grant(
         &self,
+        actor: &ControllerActor,
         peer: NetworkId,
         demand: crate::control::controller::peer_ownership::media_repair::Demand,
         now: Instant,
     ) -> Option<crate::control::controller::peer_ownership::media_repair::Grant> {
+        if !actor.receipt_trust.as_ref().is_some_and(Authority::ready) {
+            return None;
+        }
         self.peers.get(&peer)?.media_repair_grant(peer, demand, now)
     }
 
@@ -343,54 +355,84 @@ impl OriginSends {
         now: Instant,
         wall: SystemTime,
     ) {
-        let Some(wall_ms) = media_permit::unix_millis(wall) else {
-            return;
-        };
+        let authority = actor.receipt_trust.as_ref();
+        let wall_ms = media_permit::unix_millis(wall);
+        let admitting = wall_ms.is_some() && authority.is_some_and(Authority::ready);
         let mut desired = HashMap::<_, Vec<_>>::new();
-        for lease in leases
-            .iter()
-            .chain(leases.protected())
-            .filter(|lease| lease.source.origin == Some(local))
-        {
-            let Some((track, valid_until)) =
-                media_permit::current_publisher(actor, lease.source, wall)
-            else {
-                continue;
-            };
-            if track_descriptor(track).as_ref() != Some(&lease.descriptor) {
-                continue;
+        if let (Some(authority), Some(wall_ms)) = (authority, wall_ms) {
+            for lease in leases
+                .iter()
+                .chain(leases.protected())
+                .filter(|lease| lease.source.origin == Some(local))
+            {
+                let Some(publisher) = media_permit::live_publisher(actor, lease.source, wall)
+                else {
+                    continue;
+                };
+                if track_descriptor(publisher.track).as_ref() != Some(&lease.descriptor) {
+                    continue;
+                }
+                // Local receipt coverage can outlive a peer's view, but cannot
+                // override a known retirement or a blocked authority epoch.
+                if !admitting
+                    && !matches!(authority, Authority::Provisioned(trust) if {
+                        let unix_now = wall_ms / 1_000;
+                        authority.check_recovery(
+                            trust.issuer(), publisher.endpoint, publisher.claim, unix_now, unix_now,
+                        ).is_ok()
+                    })
+                {
+                    continue;
+                }
+                let Some(until) = now.checked_add(Duration::from_millis(
+                    publisher.expires_ms.saturating_sub(wall_ms),
+                )) else {
+                    continue;
+                };
+                let protected_wire_bps = lease.protection.as_ref().map(ProtectionPath::wire_bps);
+                let expires = if protected_wire_bps.is_some() {
+                    lease.expires
+                } else {
+                    lease.permit_deadline
+                }
+                .min(until);
+                let permit = SendPermit {
+                    source: lease.source,
+                    ack: lease.ack,
+                    protected_wire_bps,
+                    regional: Some(RegionalGrant {
+                        claim: publisher.claim,
+                        downstream: lease.downstream.link.member,
+                        stream: lease.downstream.link.stream,
+                    }),
+                };
+                desired
+                    .entry(lease.downstream.network)
+                    .or_default()
+                    .push((permit, expires));
             }
-            let Some(until) =
-                now.checked_add(Duration::from_millis(valid_until.saturating_sub(wall_ms)))
-            else {
-                continue;
-            };
-            let wire_bps = lease.protection.as_ref().map(ProtectionPath::wire_bps);
-            let expires = if wire_bps.is_some() {
-                lease.expires
-            } else {
-                lease.permit_deadline
-            }
-            .min(until);
-            desired.entry(lease.downstream.network).or_default().push((
-                lease.source,
-                lease.ack,
-                expires,
-                wire_bps,
-            ));
         }
+        let admission = if admitting {
+            Admission::Ready
+        } else {
+            Admission::RetainInstalled
+        };
         for (network, sends) in &mut self.peers {
             sends.reconcile(
                 actor,
                 *network,
                 desired.remove(network).unwrap_or_default(),
                 now,
+                admission,
             );
         }
         self.peers.retain(|_, sends| !sends.is_empty());
+        if !admitting {
+            return;
+        }
         for (network, permits) in desired {
             let mut sends = PublisherSends::default();
-            sends.reconcile(actor, network, permits, now);
+            sends.reconcile(actor, network, permits, now, admission);
             if !sends.is_empty() {
                 self.peers.insert(network, sends);
             }

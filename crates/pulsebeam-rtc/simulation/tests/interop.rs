@@ -29,6 +29,28 @@ fn complete(
     panic!("signaling operation stalled: {operation:?}");
 }
 
+fn apply_answer(world: &ControlledWorld, peer: &PeerConnection, sdp: &str) {
+    complete(
+        world,
+        peer,
+        peer.set_remote_description(SessionDescription {
+            kind: SessionDescriptionType::Answer,
+            sdp: sdp.to_owned(),
+        })
+        .unwrap(),
+    );
+    let descriptions = peer.descriptions().unwrap();
+    assert!(descriptions.pending_local.is_none() && descriptions.pending_remote.is_none());
+    assert_eq!(
+        descriptions.current_local.unwrap().kind,
+        SessionDescriptionType::Offer
+    );
+    assert_eq!(
+        descriptions.current_remote.unwrap().kind,
+        SessionDescriptionType::Answer
+    );
+}
+
 fn is_twcc(payload: &[u8]) -> bool {
     // DTLS 1.3 ciphertext can match the PT/FMT bytes, but not RTP version 2.
     payload
@@ -145,14 +167,10 @@ fn exercise(seed: u64, start: Instant) -> (u64, u64, usize) {
         accepted.session.feedback,
         Some(pulsebeam_rtc::PacketFeedbackKind::TransportWide)
     );
-    complete(
-        &world,
-        &peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: accepted.answer.as_str().to_owned(),
-        })
-        .unwrap(),
+    apply_answer(&world, &peer, accepted.answer.as_str());
+    assert_eq!(
+        transceiver.current_direction(),
+        Some(RtpTransceiverDirection::SendReceive)
     );
     let mut connection = accepted.connection;
 
@@ -453,14 +471,10 @@ fn controlled_libwebrtc_acknowledges_rtx_padding_before_primary_media() {
                 .then(|| payload_type.parse::<u8>().unwrap())
         })
         .expect("negotiated RTX payload type");
-    complete(
-        &world,
-        &peer,
-        peer.set_remote_description(SessionDescription {
-            kind: SessionDescriptionType::Answer,
-            sdp: accepted.answer.as_str().to_owned(),
-        })
-        .unwrap(),
+    apply_answer(&world, &peer, accepted.answer.as_str());
+    assert_eq!(
+        transceiver.current_direction(),
+        Some(RtpTransceiverDirection::SendReceive)
     );
     let mut connection = accepted.connection;
     connection.set_desired_bitrate(Some(MediaPayloadBitrate::from_bps(1_000_000)));

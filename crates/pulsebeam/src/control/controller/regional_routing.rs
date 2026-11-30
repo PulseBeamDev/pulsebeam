@@ -330,12 +330,14 @@ impl Routing {
 
     pub(super) fn media_repair_grants(
         &self,
+        actor: &ControllerActor,
         peer: NetworkId,
         demand: super::peer_ownership::media_repair::Demand,
         now: Instant,
     ) -> [Option<super::peer_ownership::media_repair::Grant>; 3] {
         [
-            self.media_sends.media_repair_grant(peer, demand, now),
+            self.media_sends
+                .media_repair_grant(actor, peer, demand, now),
             self.media_receives.media_repair_grant(peer, demand, now),
             self.protected_transit.media_repair_grant(peer, demand, now),
         ]
@@ -343,12 +345,13 @@ impl Routing {
 
     pub(super) fn target_demand_grants(
         &self,
+        actor: &ControllerActor,
         peer: NetworkId,
         demand: super::peer_ownership::target_demand::Demand,
         now: Instant,
     ) -> [Option<super::peer_ownership::media_repair::Grant>; 2] {
         [
-            self.media_sends.live_media_grant(peer, demand, now),
+            self.media_sends.live_media_grant(actor, peer, demand, now),
             self.media_receives.live_media_grant(peer, demand, now),
         ]
     }
@@ -489,7 +492,7 @@ impl Routing {
         let refreshes = refreshes
             .into_iter()
             .filter_map(|(network, demand)| {
-                let [origin, relay, _] = self.media_repair_grants(network, demand, now);
+                let [origin, relay, _] = self.media_repair_grants(actor, network, demand, now);
                 let ((Some(grant), None) | (None, Some(grant))) = (origin, relay) else {
                     return None;
                 };
@@ -511,7 +514,7 @@ impl Routing {
                 actor.receive_wan_video_budget(network, budget, now);
             }
             for (member, network, demand) in target_updates {
-                let [origin, relay] = self.target_demand_grants(network, demand, now);
+                let [origin, relay] = self.target_demand_grants(actor, network, demand, now);
                 if let (Some(grant), None) | (None, Some(grant)) = (origin, relay) {
                     if let Some((_, lane)) = self.borders.get(&member).and_then(Border::live) {
                         super::peer_ownership::target_demand::reply_with_budget(

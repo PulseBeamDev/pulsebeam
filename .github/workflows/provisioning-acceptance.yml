@@ -18,16 +18,15 @@ jobs:
       - uses: ./.github/actions/setup-ci
       - name: Validate native x86_64 GNU release artifacts
         run: |
-          ./bazel test --config=local --config=release //release:install_contract //release:elf_contract //release:plan_contract --nocache_test_results --build_event_json_file="$RUNNER_TEMP/release-portable.bep.jsonl"
-          ./bazel test --config=local --config=release //release:regional_media_contract //release:oci_artifact_contract --nocache_test_results --build_event_json_file="$RUNNER_TEMP/release-x86.bep.jsonl"
+          python3 -B tools/release_qa_evidence.py --candidate="$GITHUB_SHA" --architecture=x86_64 \
+            --artifacts="$RUNNER_TEMP/acceptance-release-x86_64"
       - name: Retain x86_64 release proof
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-release-x86_64
-          path: |
-            ${{ runner.temp }}/release-*.bep.jsonl
-            bazel-testlogs/release/*/test.outputs/*-receipt.json
+          path: ${{ runner.temp }}/acceptance-release-x86_64
+          if-no-files-found: error
       - name: Validate profiling ELF
         run: ./bazel test --config=profile //release:elf_contract --test_output=errors
       - name: Build and load the non-publishing amd64 image
@@ -44,22 +43,15 @@ jobs:
       - uses: ./.github/actions/setup-ci
       - name: Validate native aarch64 GNU release contracts
         run: |
-          test "$(uname -m)" = aarch64
-          ./bazel test --config=local --config=release //release:install_contract //release:elf_contract //release:plan_contract --nocache_test_results --build_event_json_file="$RUNNER_TEMP/release-portable.bep.jsonl"
-          ./bazel cquery --config=local --config=release 'deps(set(//release:install_contract //release:elf_contract //release:plan_contract))' --output=label > "$RUNNER_TEMP/release-deps.txt"
-          if grep -E '//(agents/pulsebeam-agent-native|crates/pulsebeam-libwebrtc-sys)(/|:)' "$RUNNER_TEMP/release-deps.txt"; then
-            echo 'Native client SDK leaked into the portable release targets' >&2
-            exit 1
-          fi
+          python3 -B tools/release_qa_evidence.py --candidate="$GITHUB_SHA" --architecture=aarch64 \
+            --artifacts="$RUNNER_TEMP/acceptance-release-aarch64"
       - name: Retain aarch64 release proof
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: acceptance-release-aarch64
-          path: |
-            ${{ runner.temp }}/release-*.bep.jsonl
-            ${{ runner.temp }}/release-deps.txt
-            bazel-testlogs/release/*/test.outputs/*-receipt.json
+          path: ${{ runner.temp }}/acceptance-release-aarch64
+          if-no-files-found: error
   meet:
     runs-on: ubuntu-24.04
     steps:

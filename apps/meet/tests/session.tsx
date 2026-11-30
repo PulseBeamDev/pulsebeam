@@ -594,15 +594,10 @@ assert.ok(
   "screen capture stops on release",
 );
 await click("Share screen");
-const sharedOnLeave = stream();
-await flush(() => displays.at(-1)!.resolve(sharedOnLeave));
+const retiredDisplay = displays.at(-1)!;
 
 await click("Leave");
 assert.equal(agent.state().status, AgentStatus.Closed);
-assert.ok(
-  sharedOnLeave.getTracks().every((track) => track.readyState === "ended"),
-  "Leave also releases display capture",
-);
 assert.ok(
   owned.getTracks().every((track) => track.readyState === "ended"),
   "Leave releases capture ownership",
@@ -621,7 +616,27 @@ await input(
   "selected-room",
 );
 await click("Join room");
+await click("Share screen");
+assert.notEqual(displays.at(-1), retiredDisplay);
+const sharedOnLeave = stream();
+await flush(() => displays.at(-1)!.resolve(sharedOnLeave));
+assert.ok(button("Stop sharing"));
+const obsoleteShare = stream();
+await flush(() => retiredDisplay.resolve(obsoleteShare));
+assert.ok(
+  obsoleteShare.getTracks().every((track) => track.readyState === "ended"),
+  "late display capture from the old room owner is retired",
+);
+assert.ok(
+  sharedOnLeave.getTracks().every((track) => track.readyState === "live"),
+  "late capture cannot replace the new room owner's screen",
+);
+assert.ok(button("Stop sharing"));
 await click("Leave");
+assert.ok(
+  sharedOnLeave.getTracks().every((track) => track.readyState === "ended"),
+  "Leave also releases display capture",
+);
 assert.ok(
   nextCapture.getTracks().every((track) => track.readyState === "ended"),
 );

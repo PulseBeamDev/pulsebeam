@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     num::{NonZeroU16, NonZeroUsize},
     rc::Rc,
 };
@@ -14,6 +14,7 @@ use super::*;
 
 mod authorization;
 mod fanout;
+mod playout;
 mod recovery;
 mod replay;
 mod scale;
@@ -480,6 +481,7 @@ fn regional_wan_does_not_route_foreign_project_demand_for_the_same_names() -> an
                 neighbor_id == foreign_id && id.as_deref() == Some(foreign_id.as_str())
             );
             anyhow::ensure!(foreign.snapshot().generation == neighbor.generation);
+            println!("[simulation-premise] regional-path cross-tenant-reconnect");
             Ok(())
         };
         observe.await.map_err(Into::into)
@@ -537,12 +539,17 @@ fn regional_h264_protected_pair_withdraws_on_standby_loss() -> anyhow::Result<()
 
 #[test]
 fn regional_h264_protected_playback_survives_abrupt_primary_loss() -> anyhow::Result<()> {
-    prove_h264_protection(ProtectionCase::PrimaryLoss)
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::PrimaryLoss))
 }
 
 #[test]
 fn regional_h264_protected_playback_survives_planned_primary_drain() -> anyhow::Result<()> {
-    prove_h264_protection(ProtectionCase::PlannedDrain)
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::PlannedDrain))
+}
+
+#[test]
+fn regional_h264_protected_oracle_rejects_a_late_base_picture() -> anyhow::Result<()> {
+    prove_h264_protection(ProtectionCase::Playout(playout::Case::LatePicture))
 }
 
 #[test]
@@ -570,8 +577,7 @@ enum ProtectionCase {
     AuthorizationCutoff,
     LateViewer,
     StandbyLoss,
-    PrimaryLoss,
-    PlannedDrain,
+    Playout(playout::Case),
     IndependentRepair,
     TotalIsolation,
     InsufficientCapacity,
@@ -583,6 +589,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         quic_data::{
             dd_video::{
                 Graph, TRACK, connect_dd_publisher, replay_graph, replay_graph_on_feedback,
+                replay_observed_h264,
             },
             sim_quic_tls,
         },
@@ -646,7 +653,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         + 60;
-    let token = |subject, allow: &[&str]| {
+    let token = move |subject, allow: &[&str]| {
         pulsebeam_server::sign_participant_token(
             &key,
             &serde_json::from_value(json!([{"rooms":["stage"],"allow":allow}]))?,
@@ -683,12 +690,19 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             room: RoomId::new("stage")?,
         };
         let publication = PublicationKey::new(TrackKind::Video, id.parse()?);
-        let graph = Graph::H264Temporal;
+        let source_log = RefCell::new(playout::SourcePictures::default());
         let send = async {
-            if matches!(scenario, ProtectionCase::LateViewer) {
-                replay_graph_on_feedback(&mut publisher, &source, graph).await
-            } else {
-                replay_graph(&mut publisher, &source, graph).await
+            match scenario {
+                ProtectionCase::Playout(_) => {
+                    replay_observed_h264(&mut publisher, &source, &mut |picture| {
+                        source_log.borrow_mut().record(picture)
+                    })
+                    .await
+                }
+                ProtectionCase::LateViewer => {
+                    replay_graph_on_feedback(&mut publisher, &source, Graph::H264Temporal).await
+                }
+                _ => replay_graph(&mut publisher, &source, Graph::H264Temporal).await,
             }
         };
         let observe = async {
@@ -711,6 +725,30 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                             .media_protection(room, publication)
                             .await
                             .map_err(relay_error)
+                    },
+                )
+                .await;
+            }
+            if let ProtectionCase::Playout(case) = scenario {
+                let viewer = token("video-viewer", &["join", "subscribe"])?;
+                return playout::prove(
+                    case,
+                    &source_log,
+                    playout::Route {
+                        room,
+                        publication,
+                        primary: nodes[1],
+                        relays: [ips[1], ips[2]],
+                        edge: ips[3],
+                        inspect: &inspect,
+                        primary_control: &mut fixture.streams[2],
+                    },
+                    playout::Viewer {
+                        client,
+                        token: viewer.token,
+                        publisher: publisher_name,
+                        track: TRACK,
+                        publication: id,
                     },
                 )
                 .await;
@@ -771,9 +809,9 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                 }
             });
             match scenario {
-                ProtectionCase::AuthorizationCutoff | ProtectionCase::LateViewer => {
-                    unreachable!("handled before warming the pair")
-                }
+                ProtectionCase::AuthorizationCutoff
+                | ProtectionCase::LateViewer
+                | ProtectionCase::Playout(_) => unreachable!("handled before warming the pair"),
                 ProtectionCase::InsufficientCapacity => {
                     anyhow::ensure!(
                         !inspect.drain_media_relay(room, publication, nodes[1]).await.map_err(relay_error)?,
@@ -814,6 +852,19 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     })?;
                 }
                 ProtectionCase::TotalIsolation => {
+                    let fresh_picture = async |previous: u32| {
+                        timeout(Duration::from_secs(4), async {
+                            loop {
+                                if let Ok(picture) = frame().await {
+                                    let delta = picture.rtp_timestamp.wrapping_sub(previous);
+                                    if picture.height == 720 && delta > 0 && delta < (1 << 31) {
+                                        return picture.rtp_timestamp;
+                                    }
+                                }
+                            }
+                        }).await.context("no newer 720p decode after restoring the WAN path")
+                    };
+                    let before = frame().await.context("no picture before losing both WAN arms")?;
                     for relay in [ips[1], ips[2]] {
                         turmoil::partition(relay, ips[3]);
                     }
@@ -825,6 +876,17 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                     // Restore only the primary. Playback may recover, but the
                     // still-isolated standby cannot justify protection again.
                     turmoil::repair(ips[1], ips[3]);
+                    let degraded = fresh_picture(before.rtp_timestamp).await?;
+                    anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
+                        "a single restored path readmitted protection");
+                    let mut watermark = degraded;
+                    while let Some(picture) = sink.try_next_frame() {
+                        watermark = picture.rtp_timestamp;
+                    }
+                    // Packet delivery can return even when feedback timeout has
+                    // closed the old standby association.
+                    turmoil::repair(ips[2], ips[3]);
+                    fresh_picture(watermark).await?;
                 }
                 ProtectionCase::StandbyLoss => {
                     while sink.try_next_frame().is_some() {}
@@ -859,37 +921,6 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
                         pulsebeam_runtime::select! { result = transition => result, result = playback => result }?;
                     }
                 }
-                ProtectionCase::PrimaryLoss | ProtectionCase::PlannedDrain => {
-                        while sink.try_next_frame().is_some() {}
-                        let mut timestamp = frame().await.context("no H264 picture before primary loss")?.rtp_timestamp;
-                        let cut = Instant::now();
-                        if matches!(scenario, ProtectionCase::PlannedDrain) {
-                            anyhow::ensure!(inspect.drain_media_relay(room, publication, nodes[1]).await.map_err(relay_error)?,
-                                "refused to drain a primary with a qualified replacement");
-                            anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
-                                "drained leg was still admitted");
-                            timestamp = frame().await.context("H264 playback stalled while the primary relay was draining")?.rtp_timestamp;
-                        }
-                        tracing::debug!(target: "pulsebeam_protection", timestamp, "cutting primary WAN path");
-                        turmoil::partition(ips[1], ips[3]);
-                        let mut control_disconnected = false;
-                        while Instant::now() - cut < Duration::from_secs(2) {
-                            // Hold the ordinary route on the failed relay long
-                            // enough that only the preinstalled copy can bridge it.
-                            if !control_disconnected && Instant::now() - cut >= Duration::from_millis(500) {
-                                fixture.streams[2].disconnect().await;
-                                control_disconnected = true;
-                            }
-                            let picture = frame().await.context("H264 playback stalled after primary loss")?;
-                            let delta = picture.rtp_timestamp.wrapping_sub(timestamp);
-                            tracing::debug!(target: "pulsebeam_protection", timestamp = picture.rtp_timestamp, delta, "decoded picture after the cut");
-                            anyhow::ensure!(picture.height == 720 && matches!(delta, 3000 | 6000 | 9000 | 12000),
-                                "H264 playback skipped a base interval, duplicated or rewound: delta={delta}");
-                            timestamp = picture.rtp_timestamp;
-                        }
-                    timeout(Duration::from_secs(2), wait(false))
-                        .await.context("protection remained admitted after path loss")??;
-                }
             }
             while sink.try_next_frame().is_some() {}
             expect_height(
@@ -901,8 +932,7 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
             )
             .await?;
             if matches!(scenario, ProtectionCase::TotalIsolation) {
-                anyhow::ensure!(!inspect.media_protection(room, publication).await.map_err(relay_error)?,
-                    "a single restored path readmitted protection");
+                println!("[simulation-premise] regional-path both-arms-lost-stable-repair");
             }
             if matches!(scenario, ProtectionCase::StandbyLoss) {
                 let traffic = || pulsebeam::sim_metrics::routing_counter("fabric_wan_protected_sent");
@@ -933,7 +963,17 @@ fn prove_h264_protection(scenario: ProtectionCase) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("regional H264 protection ({scenario:?}): {error:#}"))
 }
 
-const SIBLING_EDGES: [(usize, usize); 7] = [(0, 1), (1, 2), (2, 3), (2, 4), (3, 5), (4, 5), (5, 6)];
+const SIBLING_EDGES: [(usize, usize); 9] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (2, 4),
+    (3, 5),
+    (4, 5),
+    (5, 6),
+    (5, 7),
+    (7, 6),
+];
 
 #[test]
 fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
@@ -947,15 +987,17 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
     crate::sim_rand::set_thread_rng(seed);
     fastrand::seed(seed);
     let subnet = reserve_subnet();
-    let ips = [1, 2, 3, 4, 5, 6, 7].map(|host| subnet_ip(subnet, host));
-    let client = subnet_ip(subnet, 8);
+    let ips = [1, 2, 3, 4, 5, 6, 7, 8].map(|host| subnet_ip(subnet, host));
+    let client = subnet_ip(subnet, 9);
     let mut sim = turmoil::Builder::new()
         .simulation_duration(Duration::from_secs(48))
         .rng_seed(seed)
         .build();
     let root = tempfile::tempdir()?;
     let mut fixture = Fixture {
-        roles: vec![Router, Gateway, Gateway, Gateway, Gateway, Router, Edge],
+        roles: vec![
+            Router, Gateway, Gateway, Gateway, Gateway, Router, Edge, Router,
+        ],
         costs: (0..SIBLING_EDGES.len())
             .map(|_| std::array::from_fn(|_| SimLinkCost::new(NonZeroU16::MIN)))
             .collect(),
@@ -968,7 +1010,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
             regions: &[
                 ("parent", None, &[2]),
                 ("left", Some("parent"), &[0, 1]),
-                ("right", Some("parent"), &[3, 4, 5, 6]),
+                ("right", Some("parent"), &[3, 4, 5, 6, 7]),
             ],
             borders: &[(1, 2), (3, 2), (4, 2)],
             owner: 0,
@@ -985,7 +1027,7 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
     )?;
     sim.client(client, async move {
         fixture.connect();
-        prove_siblings(client, ips, &mut fixture.streams)
+        prove_siblings(client, ips, &fixture.costs[6], &mut fixture.streams)
             .await
             .map_err(|error| anyhow::anyhow!("{error:#}").into())
     });
@@ -995,7 +1037,8 @@ fn sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source()
 
 async fn prove_siblings(
     client: IpAddr,
-    ips: [IpAddr; 7],
+    ips: [IpAddr; 8],
+    direct_cost: &[SimLinkCost; 2],
     controls: &mut [ControlBridge],
 ) -> anyhow::Result<()> {
     let (publisher, _) = regional_agent(client, ips[0], "alice", &["join", "publish"])?;
@@ -1005,7 +1048,7 @@ async fn prove_siblings(
         .generation
         .context("live sibling publisher")?;
     let world = fanout::World::new(&source, &ips, SIBLING_EDGES);
-    world.probe("no-demand", &[], [0; 7]).await?;
+    world.probe("no-demand", &[], [0; 9]).await?;
 
     let (viewer_a, runtime_a) =
         regional_agent(client, ips[5], "viewer-a", &["discover", "subscribe"])?;
@@ -1047,16 +1090,28 @@ async fn prove_siblings(
     empty_updates.close();
     empty.close();
 
-    let pattern = |border, edge_viewer| {
-        let mut sends = [1, 1, 0, 0, 0, 0, edge_viewer];
+    let pattern = |border, viewer_hops: [usize; 3]| {
+        let mut sends = [
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            viewer_hops[0],
+            viewer_hops[1],
+            viewer_hops[2],
+        ];
         sends[border] = 1;
         sends[border + 2] = 1;
         sends
     };
+    let direct = [1, 0, 0];
+    let relayed = [0, 1, 1];
     // Equal link weights permit either complete route, not a mix of the two.
     let shared = world.capture("shared-upstream", &both).await?;
     let primary = if world
-        .require("shared-upstream", &shared, pattern(2, 1))
+        .require("shared-upstream", &shared, pattern(2, direct))
         .is_ok()
     {
         2
@@ -1064,10 +1119,33 @@ async fn prove_siblings(
         world.require(
             "shared-upstream on either equal-cost route",
             &shared,
-            pattern(3, 1),
+            pattern(3, direct),
         )?;
         3
     };
+    for cost in direct_cost {
+        cost.set(NonZeroU16::new(30).unwrap());
+    }
+    let primary = tokio::time::timeout(Duration::from_secs(5), async {
+        for attempt in 0.. {
+            let phase = format!("sibling-cost-flip-{attempt}");
+            let observation = world
+                .capture_during_handoff(&phase, &receiver_a, &receiver_b)
+                .await?;
+            if observation.arrival(1).is_ok()
+                && let Some(active) = [primary, 5 - primary].into_iter().find(|&border| {
+                    world
+                        .require(&phase, &observation, pattern(border, relayed))
+                        .is_ok()
+                })
+            {
+                return anyhow::Ok(active);
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .context("sibling cost flip never moved the established viewer to the cheaper route")??;
     let generations = (
         viewer_a
             .snapshot()
@@ -1085,10 +1163,21 @@ async fn prove_siblings(
     world.warm("failover-ready", &receivers).await?;
     let alternate = 5 - primary;
     world
-        .probe("alternate-gateway", &both, pattern(alternate, 1))
+        .probe("alternate-gateway", &both, pattern(alternate, relayed))
         .await?;
 
-    // Reopen both of the withdrawn gateway's adjacencies, then make it the
+    b.close().await?;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let remaining = [(&receiver_a, true)];
+    world
+        .probe(
+            "withdraw-while-gateway-down",
+            &remaining,
+            pattern(alternate, [0; 3]),
+        )
+        .await?;
+
+    // Reopen both of the failed gateway's adjacencies, then make it the
     // only viable gateway. Either initial choice must support this round trip.
     for link in [primary, primary + 2] {
         let (from, to) = SIBLING_EDGES[link];
@@ -1096,9 +1185,9 @@ async fn prove_siblings(
         controls[link].connect();
     }
     withdraw_sibling_gateway(ips, controls, alternate).await;
-    world.warm("rejoin-ready", &receivers).await?;
+    world.warm("rejoin-ready", &[&receiver_a]).await?;
     world
-        .probe("rejoined-gateway", &both, pattern(primary, 1))
+        .probe("rejoined-gateway", &remaining, pattern(primary, [0; 3]))
         .await?;
     anyhow::ensure!(
         viewer_a.snapshot().generation == Some(generations.0)
@@ -1106,22 +1195,14 @@ async fn prove_siblings(
             && publisher.snapshot().generation == Some(publisher_generation)
     );
 
-    b.close().await?;
-    tokio::time::sleep(Duration::from_millis(1400)).await;
-    world
-        .probe(
-            "remaining-viewer",
-            &[(&receiver_a, true)],
-            pattern(primary, 0),
-        )
-        .await?;
     a.close().await?;
     tokio::time::sleep(Duration::from_millis(1400)).await;
-    world.probe("all-withdrawn", &[], [0; 7]).await?;
+    world.probe("all-withdrawn", &[], [0; 9]).await?;
+    println!("[simulation-premise] regional-path cost-flip-gateway-loss-withdraw");
     Ok(())
 }
 
-async fn withdraw_sibling_gateway(ips: [IpAddr; 7], controls: &mut [ControlBridge], border: usize) {
+async fn withdraw_sibling_gateway(ips: [IpAddr; 8], controls: &mut [ControlBridge], border: usize) {
     for link in [border, border + 2] {
         let (from, to) = SIBLING_EDGES[link];
         turmoil::partition(ips[from], ips[to]);
@@ -1133,7 +1214,7 @@ async fn prove_video_recovery(
     publisher: &Agent,
     local_viewer: &Agent,
     viewer: &Agent,
-    ips: [IpAddr; 7],
+    ips: [IpAddr; 8],
     controls: &mut [ControlBridge],
     cut: usize,
 ) -> anyhow::Result<()> {
@@ -1208,6 +1289,9 @@ async fn prove_video_recovery(
         withdraw_sibling_gateway(ips, controls, cut).await;
         // Only post-fault submissions contain this picture; buffered pre-fault output cannot pass.
         selected.set(1);
+        decode_standby_picture(|| local_frames.next(), local_generation, &pictures, 1)
+            .await
+            .context("unaffected local viewer did not decode post-cut content")?;
         let mut rebound: Option<Arc<pulsebeam_agent_native::ffi::VideoFrames>> = None;
         let after = decode_picture_within(
             async || {
@@ -1315,15 +1399,25 @@ fn start_regional_agent(
     token: String,
     publishes_h264: bool,
 ) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
-    start_regional_agent_with_http(client, server, token, publishes_h264, create_http_client())
+    start_regional_agent_with_config(
+        NativeHost::bind(client)?,
+        server,
+        token,
+        create_http_client(),
+        |config| {
+            if publishes_h264 {
+                config.media.video_input = VideoInput::EncodedH264;
+            }
+        },
+    )
 }
 
-fn start_regional_agent_with_http(
-    client: IpAddr,
+fn start_regional_agent_with_config(
+    host: NativeHost,
     server: IpAddr,
     token: String,
-    publishes_h264: bool,
     http: Box<dyn AsyncHttpClient>,
+    configure: impl FnOnce(&mut Config),
 ) -> anyhow::Result<(Arc<Agent>, RuntimeAgent)> {
     let mut config = Config::new(pulsebeam_agent_core::AgentConfig {
         endpoint: format!("http://{server}:7070"),
@@ -1331,10 +1425,7 @@ fn start_regional_agent_with_http(
         retry: Default::default(),
         log_level: Default::default(),
     });
-    if publishes_h264 {
-        config.media.video_input = VideoInput::EncodedH264;
-    }
-    let host = NativeHost::bind(client)?;
+    configure(&mut config);
     let (runtime, actor) =
         RuntimeAgent::managed_with_services(config, Host::new(http), move || host.runtime())?;
     tokio::task::spawn_local(actor);
@@ -1530,29 +1621,46 @@ async fn prove_weighted(
     turmoil::repair(ips[0], ips[1]);
     world.warm("path-restored", &[&receiver_b]).await?;
     world.probe("after-blackhole", &b_only, relay_b).await?;
+    println!("[simulation-premise] regional-path media-blackhole-control-progress");
     anyhow::ensure!(b.snapshot().generation == Some(viewer_generation));
 
-    // Close only the regional stream. Installed media can drain until its
-    // existing deadline, but the stream must reconnect to renew authority.
-    let downstream_control = &mut control[4];
-    downstream_control.disconnect().await;
+    // Isolate viewer B's control plane on both the active relay and the
+    // direct fallback, without interrupting any UDP link.
+    control[1].disconnect().await;
+    control[4].disconnect().await;
+    let lease_drain = tokio::time::Instant::now() + Duration::from_secs(12);
     tokio::time::sleep(Duration::from_millis(400)).await;
     world
         .probe("control-disconnected", &b_only, relay_b)
         .await?;
+    // Outstanding declaration images live at most 10 seconds. Allow time
+    // for upstream reconciliation as well before checking wire silence.
+    tokio::time::sleep_until(lease_drain).await;
+    world
+        .probe("control-lease-expired", &[(&receiver_b, false)], [0; 5])
+        .await?;
+    let downstream_control = &mut control[4];
     let control_before = downstream_control.counts.get();
     downstream_control.connect();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    anyhow::ensure!(
-        downstream_control
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !downstream_control
             .counts
             .get()
             .into_iter()
             .zip(control_before)
             .all(|(after, before)| after.frames > before.frames)
-    );
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("relay control did not resume in both directions")?;
+    // Relay control carries the offer; the pinned issuer lane must also
+    // refresh its ownership view before the viewer can resume delivery.
+    control[1].connect();
     world.warm("control-reconnected", &[&receiver_b]).await?;
     world.probe("control-restored", &b_only, relay_b).await?;
+    println!("[simulation-premise] regional-path control-loss-media-lease-drain");
     anyhow::ensure!(
         b.snapshot().generation == Some(viewer_generation)
             && publisher.snapshot().generation == Some(publisher_generation)

@@ -56,6 +56,7 @@ impl Services {
             let callback_clock = NativeCallbackClock {
                 native_origin_us: i64::try_from(native_origin.as_micros())?,
                 sim_origin: Instant::now(),
+                sim_elapsed_origin: sim_origin,
             };
             let services = Rc::new(RefCell::new(Self {
                 bridge: PacketBridge::new(world)?,
@@ -149,15 +150,27 @@ pub fn now_us() -> anyhow::Result<i64> {
 pub struct NativeCallbackClock {
     native_origin_us: i64,
     sim_origin: Instant,
+    sim_elapsed_origin: Duration,
 }
 impl NativeCallbackClock {
-    pub fn project(self, native_observed_at_us: i64) -> anyhow::Result<Instant> {
-        let delta = native_observed_at_us
+    fn offset(self, native_observed_at_us: i64) -> anyhow::Result<Duration> {
+        native_observed_at_us
             .checked_sub(self.native_origin_us)
             .and_then(|value| u64::try_from(value).ok())
-            .ok_or_else(|| anyhow::anyhow!("native callback precedes its actual clock anchor"))?;
+            .map(Duration::from_micros)
+            .ok_or_else(|| anyhow::anyhow!("native callback precedes its actual clock anchor"))
+    }
+
+    pub fn project(self, native_observed_at_us: i64) -> anyhow::Result<Instant> {
         self.sim_origin
-            .checked_add(Duration::from_micros(delta))
+            .checked_add(self.offset(native_observed_at_us)?)
+            .ok_or_else(|| anyhow::anyhow!("native callback clock projection overflow"))
+    }
+
+    /// Project onto the shared simulation timeline, including across hosts.
+    pub fn elapsed_at(self, native_observed_at_us: i64) -> anyhow::Result<Duration> {
+        self.sim_elapsed_origin
+            .checked_add(self.offset(native_observed_at_us)?)
             .ok_or_else(|| anyhow::anyhow!("native callback clock projection overflow"))
     }
 }
@@ -766,7 +779,12 @@ mod tests {
         let clock = NativeCallbackClock {
             native_origin_us: 7_000_000,
             sim_origin: origin,
+            sim_elapsed_origin: Duration::from_secs(2),
         };
+        assert_eq!(
+            clock.elapsed_at(7_123_456).unwrap(),
+            Duration::from_micros(2_123_456)
+        );
         assert_eq!(clock.project(7_000_000).unwrap(), origin);
         assert_eq!(
             clock.project(7_123_456).unwrap(),

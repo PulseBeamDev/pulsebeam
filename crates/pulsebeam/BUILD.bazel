@@ -674,6 +674,8 @@ py_test(
     args = [
         "$(rootpath :unit_tests)",
         "control::controller::regional_routing::media_permit::tests::media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry",
+        "control::controller::regional_routing::media_branch::tests::regional_origin_retains_only_installed_authority_during_view_refresh",
+        "control::controller::regional_routing::media_branch::tests::regional_origin_fences_ineligible_and_changed_grants_during_view_refresh",
     ],
     data = [":unit_tests"],
     size = "small",

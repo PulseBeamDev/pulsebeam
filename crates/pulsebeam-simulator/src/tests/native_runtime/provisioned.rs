@@ -21,8 +21,12 @@ use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole, SecretCredential};
 use serde_json::{Value, json};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
-use crate::tests::quic_data::{dd_video::Graph, whole_video::Capture};
+use crate::tests::{
+    common::media_claims::{self, MediaClaim},
+    quic_data::{dd_video::Graph, whole_video::Capture},
+};
 
+mod public_rtc;
 mod regional;
 
 enum RoutingFixture<'a> {
@@ -3055,6 +3059,21 @@ async fn prove_wan_opus_repair(
             .all(|bytes| (31..=UDP_CAP).contains(&bytes)),
         "expected protected Native Opus within the stock endpoint envelope during WAN repair: {wire:?}"
     );
+    media_claims::emit(MediaClaim {
+        predicate: "exact-source-position-repaired",
+        source_endpoint: "native-rtc",
+        receiver_endpoint: "native-rtc",
+        direction: "publish-to-subscribe",
+        path: "provisioned-wan",
+        grade: "encoded",
+        codec: "opus",
+        structure: "stereo",
+        admission: "admitted",
+        startup: "warm",
+        protection: "none",
+        fault: "delayed-original-and-first-repair-loss",
+        sample_min_frames: 1,
+    })?;
     publication.close().await?;
     source.close().await?;
     Ok(())

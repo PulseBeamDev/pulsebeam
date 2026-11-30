@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Track } from "./platform.mjs";
+import { retiredPeer } from "./retired-peer.mjs";
 
 // Use the packaged entrypoint through a browser-targeted bundle. Only the
 // external media input is modeled; ownership and cursors execute in real WASM.
@@ -214,3 +215,5 @@ assert.equal((await closing).status, AgentStatus.Closed);
 assert.equal(await second.next(), undefined);
 assert.throws(() => agent.join("after-close"), rejectedWith(ErrorCode.Closed));
 await agent.close();
+
+await retiredPeer(sdk, config);

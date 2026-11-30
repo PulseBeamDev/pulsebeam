@@ -8,8 +8,11 @@ use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
+    cluster::mesh::Member,
     control::controller::{
-        ControllerActor, ownership::receipt::Authority, peer_ownership::fabric_data,
+        ControllerActor,
+        ownership::{ClaimRank, receipt::Authority},
+        peer_ownership::fabric_data,
     },
     id::ShardId,
     link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
@@ -29,20 +32,39 @@ pub(in crate::control) struct PublisherSends {
     used: BTreeSet<NonZeroU32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::control::controller) struct RegionalGrant {
+    pub claim: ClaimRank,
+    pub downstream: Member,
+    pub stream: NonZeroU64,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::control::controller) struct SendPermit {
+    pub source: WanSourceWindow,
+    pub ack: WanLiveRouteAck,
+    pub protected_wire_bps: Option<NonZeroU64>,
+    pub regional: Option<RegionalGrant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::control::controller) enum Admission {
+    Ready,
+    RetainInstalled,
+}
+
 #[derive(Clone, Copy)]
 struct Permit {
-    source: WanSourceWindow,
-    ack: WanLiveRouteAck,
+    send: SendPermit,
     shard: ShardId,
-    protected_wire_bps: Option<NonZeroU64>,
 }
 
 impl Permit {
     fn same_route(self, other: Self) -> bool {
         self.shard == other.shard
-            && self.ack == other.ack
-            && self.protected_wire_bps == other.protected_wire_bps
-            && self.source.same_window(other.source)
+            && self.send.ack == other.send.ack
+            && self.send.protected_wire_bps == other.send.protected_wire_bps
+            && self.send.source.same_window(other.send.source)
     }
 }
 
@@ -90,8 +112,8 @@ impl PublisherSends {
         let Phase::Installed(route) = &entry.phase else {
             return None;
         };
-        let window = entry.permit.ack.window;
-        if entry.permit.protected_wire_bps.is_some()
+        let window = entry.permit.send.ack.window;
+        if entry.permit.send.protected_wire_bps.is_some()
             || route.next.peer != peer
             || route.publisher.incarnation != incarnation
             || window.profile() == pulsebeam_core::fabric::Profile::Data
@@ -157,7 +179,7 @@ impl PublisherSends {
             route,
             ParentSend {
                 cutoff: entry.cutoff.clone(),
-                window: entry.permit.ack.window,
+                window: entry.permit.send.ack.window,
             },
         ))
     }
@@ -215,9 +237,18 @@ impl PublisherSends {
             peer,
             acknowledged.iter().filter_map(|&ack| {
                 let &source = sources.iter().find(|source| source.matches_ack(ack))?;
-                Some((source, ack, expires, None))
+                Some((
+                    SendPermit {
+                        source,
+                        ack,
+                        protected_wire_bps: None,
+                        regional: None,
+                    },
+                    expires,
+                ))
             }),
             now,
+            Admission::Ready,
         );
     }
 
@@ -225,22 +256,17 @@ impl PublisherSends {
         self.entries.is_empty()
     }
 
-    pub(in crate::control) fn reconcile(
+    pub(in crate::control::controller) fn reconcile(
         &mut self,
         actor: &mut ControllerActor,
         peer: NetworkId,
-        permits: impl IntoIterator<
-            Item = (
-                WanSourceWindow,
-                WanLiveRouteAck,
-                Instant,
-                Option<NonZeroU64>,
-            ),
-        >,
+        permits: impl IntoIterator<Item = (SendPermit, Instant)>,
         now: Instant,
+        admission: Admission,
     ) {
         let mut desired = BTreeMap::new();
-        for (source, ack, expires, protected_wire_bps) in permits {
+        for (send, expires) in permits {
+            let SendPermit { source, ack, .. } = send;
             if now >= expires || !source.matches_ack(ack) {
                 continue;
             }
@@ -252,33 +278,38 @@ impl PublisherSends {
                 continue;
             };
             if publisher == source.publisher {
-                desired.insert(
-                    ack.window.ssrc(),
-                    (
-                        Permit {
-                            source,
-                            ack,
-                            shard,
-                            protected_wire_bps,
-                        },
-                        expires,
-                    ),
-                );
+                desired.insert(ack.window.ssrc(), (Permit { send, shard }, expires));
             }
         }
         self.entries.retain(|ssrc, entry| {
             let retained = desired.remove(ssrc).is_some_and(|(permit, expires)| {
-                permit.same_route(entry.permit)
-                    && now < expires.min(entry.expires)
-                    && entry.cutoff.is_live()
-                    && entry.advance(actor, peer)
-                    && entry.renew(now, expires)
+                if !permit.same_route(entry.permit)
+                    || now >= expires.min(entry.expires)
+                    || !entry.cutoff.is_live()
+                {
+                    return false;
+                }
+                match admission {
+                    Admission::Ready => {
+                        if !entry.advance(actor, peer) || !entry.renew(now, expires) {
+                            return false;
+                        }
+                        entry.permit = permit;
+                        true
+                    }
+                    Admission::RetainInstalled => {
+                        entry.retain_installed(peer, permit, now, expires)
+                    }
+                }
             });
             if !retained {
                 entry.retire(actor);
             }
             retained
         });
+        if admission == Admission::RetainInstalled {
+            return;
+        }
         let Some(links) = &mut actor.links else {
             return;
         };
@@ -289,13 +320,19 @@ impl PublisherSends {
             if self.used.contains(&ssrc) {
                 continue;
             }
+            let SendPermit {
+                source,
+                ack,
+                protected_wire_bps,
+                ..
+            } = permit.send;
             if let Ok((cutoff, pending)) = links.stage_wan_publisher_transport(
                 peer,
-                permit.source,
-                permit.ack,
+                source,
+                ack,
                 expires,
                 now,
-                permit.protected_wire_bps,
+                protected_wire_bps,
             ) {
                 self.used.insert(ssrc);
                 self.entries.insert(
@@ -312,6 +349,52 @@ impl PublisherSends {
     }
 }
 
+#[cfg(test)]
+impl PublisherSends {
+    pub(in crate::control::controller) fn insert_test_route(
+        &mut self,
+        peer: NetworkId,
+        send: SendPermit,
+        expires: Instant,
+        tx: crate::link::wan_host::WanTx,
+        installing: bool,
+    ) -> Option<oneshot::Sender<bool>> {
+        let shard = ShardId::new(0);
+        let window = send.ack.window;
+        let cutoff = tx.cutoff();
+        let route = CompiledPublisherSend {
+            publisher: send.source.publisher,
+            shard,
+            next: LiveNextHop {
+                peer,
+                key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
+            },
+            tx,
+        };
+        let (phase, installed) = if installing {
+            let (sender, receipt) = oneshot::channel();
+            (Phase::Installing { route, receipt }, Some(sender))
+        } else {
+            (Phase::Installed(route), None)
+        };
+        assert!(self.used.insert(window.ssrc()));
+        assert!(
+            self.entries
+                .insert(
+                    window.ssrc(),
+                    Entry {
+                        permit: Permit { send, shard },
+                        expires,
+                        cutoff,
+                        phase,
+                    }
+                )
+                .is_none()
+        );
+        installed
+    }
+}
+
 impl Drop for Entry {
     fn drop(&mut self) {
         self.cutoff.fence();
@@ -319,6 +402,32 @@ impl Drop for Entry {
 }
 
 impl Entry {
+    fn retain_installed(
+        &mut self,
+        peer: NetworkId,
+        permit: Permit,
+        now: Instant,
+        expires: Instant,
+    ) -> bool {
+        let Phase::Installed(route) = &self.phase else {
+            return false;
+        };
+        if permit.send.regional.is_none()
+            || permit.send.regional != self.permit.send.regional
+            || route.next.peer != peer
+            || !route.tx.is_live()
+        {
+            return false;
+        }
+        let current = route.tx.expires();
+        let limit = expires.min(self.expires).min(current);
+        if now >= limit || (limit < current && !route.tx.renew(now, limit)) {
+            return false;
+        }
+        self.expires = limit;
+        true
+    }
+
     fn renew(&mut self, now: Instant, expires: Instant) -> bool {
         match &self.phase {
             Phase::Host(_) => return expires >= self.expires,
@@ -339,12 +448,12 @@ impl Entry {
                 Poll::Ready(None) => false,
                 Poll::Ready(Some(tx)) => {
                     let route = CompiledPublisherSend {
-                        publisher: self.permit.source.publisher,
+                        publisher: self.permit.send.source.publisher,
                         shard: self.permit.shard,
                         next: LiveNextHop {
                             peer,
                             key: NodeRouteKey::from_bytes(
-                                self.permit.ack.window.ssrc().get().to_be_bytes(),
+                                self.permit.send.ack.window.ssrc().get().to_be_bytes(),
                             ),
                         },
                         tx,

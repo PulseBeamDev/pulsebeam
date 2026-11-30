@@ -2,7 +2,7 @@ load("//tools:calibration.bzl", "VARIANTS")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 
 package(default_visibility = ["//visibility:public"])
@@ -16,6 +16,9 @@ ROUTED_RECOVERY_CASE = "tests::native_runtime::provisioned::regional::recovery::
 REGIONAL_PROGRAM = "src/tests/native_runtime/provisioned/regional/replay-v1.json"
 REGIONAL_DISCOVERY_CASE = "tests::native_runtime::provisioned::regional::regional_wan_does_not_route_foreign_project_demand_for_the_same_names"
 REGIONAL_SCALE_CASE = "tests::native_runtime::provisioned::regional::scale::sparse_regional_rooms_isolate_catalog_and_delivery_at_capacity"
+REGIONAL_PROTECTED_CASE_PREFIX = "tests::native_runtime::provisioned::regional::regional_h264_protected_"
+REGIONAL_SIBLING_CASE = "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
+REGIONAL_WEIGHTED_CASE = "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
 
 # Compile the same external services module independently while migrating the
 # fixture consumers. This does not qualify the integrated SFU scenario.
@@ -106,6 +109,52 @@ SIMULATION_JOBS = 4
 INCIDENT_CLI = "//crates/pulsebeam-cli:pulsebeam-cli"
 INCIDENT_ARGS = ["--incident-cli", "$(rootpath %s)" % INCIDENT_CLI]
 INCIDENT_DATA = [INCIDENT_CLI]
+
+ENDPOINT_MEDIA_CASES = {
+    "taking_turns": "tests::audio::taking_turns_keeps_native_audio_receivers_source_bound_test",
+    "quiet_named": "tests::audio::automatic_audio_keeps_quiet_named_sources_test",
+    "dtx": "tests::audio::native_pcm_recovers_after_encoder_dtx_test",
+    "selected_decode": "tests::video::each_viewer_must_report_decoded_selected_source_independently_test",
+    "media_scopes": "tests::video::audio_and_video_selections_keep_independent_source_scopes_test",
+    "temporal_switch": "tests::video::selected_fabric_temporal_dd_reaches_local_native_decoder",
+    "pli_loss": "tests::video::stable_receiver_decodes_after_the_first_pli_response_is_lost_test",
+    "late_join": "tests::video::a_pli_starts_late_subscription_without_natural_keyframe_repeats_test",
+    "opus_lifetime": "tests::native_state::native_state_data_lifetimes_route_and_retire_exact_receivers",
+}
+
+[py_test(
+    name = "endpoint_media_" + name,
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--exact", "--filter", case] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+) for name, case in ENDPOINT_MEDIA_CASES.items()]
+
+test_suite(
+    name = "endpoint_media_contract",
+    tests = [":endpoint_media_" + name for name in ENDPOINT_MEDIA_CASES],
+)
+PUBLIC_RTC_CASES = {
+    "same_shard": "tests::native_state::sdp::public_rtc_same_shard",
+    "cross_shard": "tests::native_state::sdp::public_rtc_cross_shard",
+    "regional": "tests::native_runtime::provisioned::public_rtc::public_rtc_regional",
+}
+
+[py_test(
+    name = "public_rtc_" + name,
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--exact", "--filter", case],
+    data = [":sim_binary"],
+    size = "small",
+) for name, case in PUBLIC_RTC_CASES.items()]
+
+test_suite(
+    name = "public_rtc_contract",
+    tests = [":public_rtc_" + name for name in PUBLIC_RTC_CASES] + [":endpoint_media_opus_lifetime"],
+)
+
 WORKSPACE_STATUS = "//tools:simulation-status.sh"
 WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STATUS]
 
@@ -119,10 +168,13 @@ py_test(
         "$(rootpath :sim_binary)", "--jobs", str(SIMULATION_JOBS),
         "--exclude-prefix", "tests::native_runtime::provisioned::regional::replay::",
         "--exclude-prefix", REGIONAL_DISCOVERY_CASE,
+        "--exclude-prefix", REGIONAL_PROTECTED_CASE_PREFIX,
         "--exclude-prefix", REGIONAL_SCALE_CASE,
+        "--exclude-prefix", REGIONAL_SIBLING_CASE,
+        "--exclude-prefix", REGIONAL_WEIGHTED_CASE,
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
         "--exclude-prefix", "tests::native_runtime::application_profile::capacity::node_capacity_",
-    ] + INCIDENT_ARGS + select({
+    ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
     }),
@@ -166,38 +218,33 @@ py_test(
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
-# Reuse the media_fast case when checking the branch lease projection in isolation.
 py_test(
     name = "branch_lifetime_replay",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = [
-        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
-        "--filter", "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source",
-    ] + INCIDENT_ARGS,
+    args = ["$(rootpath :sim_binary)", "--exact", "--seed", "1", "--filter", REGIONAL_SIBLING_CASE] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
-    tags = ["manual"],
     visibility = ["//crates/pulsebeam:__pkg__"],
 )
 
-# Both exact worlds also run in media_fast.
 py_test(
     name = "weighted_fanout_replay",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = [
-        "$(rootpath :sim_binary)", "--exact", "--seed", "1",
-        "--filter", "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand",
-    ] + INCIDENT_ARGS,
+    args = ["$(rootpath :sim_binary)", "--exact", "--seed", "1", "--filter", REGIONAL_WEIGHTED_CASE] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "small",
-    tags = ["manual"],
 )
 
 test_suite(
     name = "routed_fanout_contract",
     tests = [":weighted_fanout_replay", ":branch_lifetime_replay"],
+)
+
+test_suite(
+    name = "regional_path_histories",
+    tests = [":routed_fanout_contract", ":protected_picture_contract"],
 )
 
 # These production-backed decoder witnesses also run in media_fast.
@@ -332,6 +379,16 @@ test_suite(
     tests = [":regional_discovery_reconnect", "//crates/pulsebeam:catalog_watch_contract"],
 )
 
+test_suite(
+    name = "regional_contract_histories",
+    tests = [
+        ":regional_discovery_histories",
+        ":regional_path_histories",
+        ":regional_receipt_history",
+        ":regional_replay_contract",
+    ],
+)
+
 py_test(
     name = "regional_viewer_authorization_cutoff",
     srcs = ["//tools:run-simulations.py"],
@@ -376,9 +433,14 @@ py_test(
     name = "production_soak",
     srcs = ["//tools:run-simulations.py"],
     main = "//tools:run-simulations.py",
-    args = ["$(rootpath :sim_binary)", "--filter", "regional_h264_protected_"] + INCIDENT_ARGS,
+    args = ["$(rootpath :sim_binary)", "--filter", REGIONAL_PROTECTED_CASE_PREFIX] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,
     size = "medium",
+)
+
+test_suite(
+    name = "protected_picture_contract",
+    tests = [":production_soak"],
 )
 
 REPLAY_ARGS = ["$(rootpath :sim_binary)"] + INCIDENT_ARGS
@@ -528,6 +590,13 @@ QUALIFICATION_INPUTS = [
     "//crates/pulsebeam-testdata:fixtures/codec-inventory-v1.tsv",
 ]
 
+py_library(
+    name = "media_qualification_lib",
+    srcs = ["scripts/media_qualification.py"],
+    imports = ["scripts"],
+    visibility = ["//tools:__pkg__"],
+)
+
 py_test(
     name = "media_qualification",
     srcs = ["scripts/media_qualification.py"],
@@ -536,12 +605,22 @@ py_test(
     size = "small",
 )
 
+test_suite(
+    name = "media_qualification_stage",
+    tests = [
+        ":media_fast",
+        ":media_qualification",
+        ":protected_picture_contract",
+        ":public_rtc_contract",
+    ],
+)
+
 test_suite(name = "provenance_contract", tests = ["//tools:simulation_provenance_contract"])
 test_suite(
     name = "fast",
     tests = [
-        ":admission_refinement", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
-        ":regional_discovery_reconnect", ":regional_receipt_history", ":regional_room_scale",
+        ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
+        ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

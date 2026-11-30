@@ -5125,6 +5125,84 @@ mod replacement_tests {
         actor_with_shards(1)
     }
 
+    pub(super) fn regional_origin_publisher(
+        now: pulsebeam_runtime::time::Instant,
+        wall: SystemTime,
+        expiry: u64,
+    ) -> (
+        ControllerActor,
+        ProjectRoomKey,
+        crate::shard_update::PublisherAnchor,
+    ) {
+        use crate::{
+            entity::TrackKind,
+            route::fabric::{RtpSourceEncoding, local::Emission},
+        };
+
+        let (mut actor, _receivers) = actor_with_receivers(1);
+        let room = RoomId::new("stage").unwrap();
+        let scope = ProjectRoomKey::fixture(room);
+        let participant = ParticipantId::new("publisher").unwrap();
+        let connection = connection_id(1);
+        let shard = ShardId::new(0);
+        let transport = actor.core.reserve_transport(shard, now);
+        actor
+            .commit_reserved_candidate(
+                participant,
+                room,
+                shard,
+                0,
+                transport,
+                connection,
+                Some(authorization_lease(
+                    expiry,
+                    wall,
+                    now,
+                    "stage",
+                    room,
+                    participant,
+                )),
+                SignalingProtocol::State,
+                wall,
+            )
+            .unwrap();
+        actor.core.registry.mark_materialized(&participant);
+        let meta = crate::track::TrackMeta {
+            room: scope,
+            id: connection.fixture_publication(TrackKind::Audio, "feed"),
+            origin: participant,
+            connection_id: connection,
+            track_id: Some(crate::entity::TrackId::new("feed").unwrap()),
+        };
+        let publication = meta.id;
+        actor.handle_shard_event((
+            shard,
+            ShardEvent::TrackPublished(crate::control::native::fixture::audio_track(meta.clone())),
+        ));
+        assert!(
+            actor
+                .lifecycle
+                .set_local_rtp_source(
+                    &meta,
+                    RtpSourceEncoding {
+                        primary: 73_u32.into(),
+                        rid: None,
+                        payload_type: 111_u8.into(),
+                    },
+                    std::num::NonZeroU64::MIN,
+                    Emission::new(pulsebeam_core::fabric::Profile::Opus, &[]).unwrap(),
+                    &actor.core.registry,
+                    now,
+                )
+                .is_some()
+        );
+        let (_, publisher) = actor
+            .lifecycle
+            .network_publisher_anchor(scope, publication, &actor.core.registry)
+            .unwrap();
+        (actor, scope, publisher)
+    }
+
     #[test]
     fn quic_issuance_pins_placement_without_committing_presence() {
         let (mut actor, mut shards) = actor_with_receivers(1);
@@ -6515,7 +6593,7 @@ mod replacement_tests {
         serde_json::from_value(serde_json::json!([{"rooms":[room_pattern],"allow":["join","publish","discover","subscribe"]}])).unwrap()
     }
 
-    fn authorization_lease(
+    pub(super) fn authorization_lease(
         expiry: u64,
         wall_now: SystemTime,
         runtime_now: pulsebeam_runtime::time::Instant,

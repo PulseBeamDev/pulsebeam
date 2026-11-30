@@ -291,6 +291,8 @@ async fn observe_recovery(
         viewer.snapshot().generation == viewer_generation
             && direct_viewer.snapshot().generation == direct_generation
     );
+    println!("[simulation-premise] regional-path live-routed-clock-loss-recovery");
+    println!("[simulation-premise] regional-path stale-old-boot-reply-retired");
     Ok(())
 }
 

@@ -9,10 +9,15 @@ from pathlib import Path
 PATHS = ("same-shard", "cross-shard", "direct-lan", "direct-wan", "regional")
 PROTECTION = "protected-base"
 KEY = ("endpoint", "direction", "codec", "structure", "capability")
-ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "linux-quic", "rtc-wire"}
+ENDPOINTS = {"native-rtc", "native-rtc-encoded-h264", "web-rtc", "linux-quic", "rtc-wire", "whip", "whep"}
 VIDEO = {"AV1", "H264", "VP8", "VP9"}
 CORPUS_SELECTORS = {"other-corpus", "other-corpus+DD"}
-STATUSES = {"-", "observed", "encoded", "warm", "partial", "gap", "blocked", "candidate", "rejected", "legacy"}
+QUALIFIED = {"qualified-encoded", "qualified-decoded", "qualified-displayed"}
+STATUSES = {"-", "observed", "encoded", "warm", "partial", "gap", "blocked", "candidate", "rejected", "legacy"} | QUALIFIED
+WITNESS_FIELDS = (
+    "predicate", "source_endpoint", "receiver_endpoint", "direction", "path", "grade",
+    "codec", "structure", "admission", "startup", "protection", "fault",
+)
 SIM = "//crates/pulsebeam-simulator:media_fast"
 CORPUS = "//crates/pulsebeam-testdata:corpus_inventory"
 REPLAY = "//agents/pulsebeam-agent-quic:codec_matrix"
@@ -51,6 +56,72 @@ PROOFS = {
 }
 
 
+SIM_PACKAGE = "//crates/pulsebeam-simulator:"
+REGIONAL_CASE = "tests::native_runtime::provisioned::"
+NATIVE_CASE = "tests::native_state::"
+
+
+def witness(cell, owner, case, minimum, *, source, receiver, codec, structure,
+            predicate="source-frames-decoded", grade="decoded", startup="warm",
+            protection="none", fault="none"):
+    path = {"direct-wan": "provisioned-wan", "protected-base": "regional"}.get(cell, cell)
+    values = (predicate, source, receiver, "publish-to-subscribe", path, grade,
+              codec, structure, "admitted", startup, protection, fault)
+    return cell, SIM_PACKAGE + owner, case, minimum, values
+
+
+COLD_VP9 = tuple(
+    witness("regional", "media_fast", REGIONAL_CASE + "regional_wan_vp9_remote_only_cold_start", 10,
+            source="linux-quic", receiver="rtc-wire", codec="vp9", structure="l3t1-dd", startup=startup)
+    for startup in ("cold-180p", "cold-180p-promoted-720p")
+)
+PROTECTED_H264 = tuple(
+    witness("protected-base", "production_soak", REGIONAL_CASE + "regional::regional_h264_protected_" + name, 14,
+            source="linux-quic", receiver="native-rtc", codec="h264", structure="l1t3-dd",
+            predicate="source-base-pictures-decoded-on-time", protection="protected-base", fault=fault)
+    for name, fault in (("playback_survives_abrupt_primary_loss", "abrupt-primary-loss"),
+                        ("playback_survives_planned_primary_drain", "planned-primary-drain"))
+)
+LOCAL_H264 = tuple(
+    witness(path, owner, NATIVE_CASE + "sdp::" + owner, 3,
+            source="whip", receiver="whep", codec="h264", structure="l1t1")
+    for path, owner in (("same-shard", "public_rtc_same_shard"), ("cross-shard", "public_rtc_cross_shard"))
+)
+REGIONAL_H264 = (
+    witness("regional", "public_rtc_regional", REGIONAL_CASE + "public_rtc::public_rtc_regional", 1,
+            source="whip", receiver="native-rtc", codec="h264", structure="l1t1"),
+)
+EXECUTED_WITNESSES = {
+    "cold-regional-vp9": COLD_VP9,
+    "protected-regional-h264": PROTECTED_H264,
+    "wan-opus-exact-repair": (
+        witness("direct-wan", "media_fast", REGIONAL_CASE + "provisioned_wan_opus_repairs_exact_position_on_fresh_window", 1,
+                source="native-rtc", receiver="native-rtc", codec="opus", structure="stereo",
+                predicate="exact-source-position-repaired", grade="encoded", fault="delayed-original-and-first-repair-loss"),
+    ),
+    "whep-opus-identified-pcm": tuple(
+        witness(path, owner, NATIVE_CASE + "native_state_data_lifetimes_route_and_retire_exact_receivers" + suffix, 36,
+                source="rtc-wire", receiver="whep", codec="opus", structure="mono", predicate="source-pcm-identified")
+        for path, owner, suffix in (("same-shard", "media_fast", "_same_shard"),
+                                     ("cross-shard", "endpoint_media_opus_lifetime", ""))
+    ),
+    "whip-opus-encoded": tuple(
+        witness(path, owner, NATIVE_CASE + "sdp::" + owner, 5,
+                source="whip", receiver="whep", codec="opus", structure="mono",
+                predicate="source-frames-received", grade="encoded")
+        for path, owner in (("same-shard", "public_rtc_same_shard"), ("cross-shard", "public_rtc_cross_shard"))
+    ),
+    "whip-h264": LOCAL_H264 + REGIONAL_H264,
+    "whep-h264": LOCAL_H264,
+    "regional-whip-h264": REGIONAL_H264,
+}
+
+INVENTORY_EVIDENCE = {
+    "cold-regional-vp9": "vp9",
+    "regional-whip-h264": "local-h264",
+}
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -79,6 +150,47 @@ def explicit_structures(contract_rows):
     return explicit
 
 
+def required_witnesses(contract):
+    """Project executed claims only; inventory and rejected cells do not certify output."""
+    required = {}
+    used = set()
+    for row in rows(contract):
+        cells = {path: row[path] for path in (*PATHS, PROTECTION) if row[path] in QUALIFIED}
+        witnesses = EXECUTED_WITNESSES.get(row["evidence"], ())
+        require(bool(cells) == bool(witnesses), f"qualified cell/receipt mismatch: {row['evidence']}")
+        if not witnesses:
+            continue
+        covered = set()
+        for path, owner, case, minimum, values in witnesses:
+            selector = dict(zip(WITNESS_FIELDS, values, strict=True))
+            require(path in cells and cells[path] == f"qualified-{selector['grade']}",
+                    f"wrong qualification grade or path for {row['evidence']}: {path}")
+            endpoint = {"publish": "source_endpoint", "receive": "receiver_endpoint"}.get(row["direction"])
+            require(endpoint and selector[endpoint] == row["endpoint"]
+                    and selector["codec"].upper() == row["codec"]
+                    and selector["structure"] == row["structure"].lower().replace("+", "-"),
+                    f"mismatched qualification cell: {row['evidence']} {row['endpoint']}/{row['direction']}")
+            requirement = (case, selector, minimum)
+            if requirement not in required.setdefault(owner, []):
+                required[owner].append(requirement)
+            covered.add(path)
+        require(covered == cells.keys(), f"qualified cell lacks an executed witness: {row['evidence']}")
+        used.add(row["evidence"])
+    require(used == EXECUTED_WITNESSES.keys(), "unused executed media witness definition")
+    return required
+
+
+def describe_witnesses(witnesses, path):
+    descriptions = []
+    for cell, owner, case, _, values in witnesses:
+        if cell != path:
+            continue
+        witness = dict(zip(WITNESS_FIELDS, values, strict=True))
+        descriptions.append(f"{owner} {case} ({witness['source_endpoint']} to {witness['receiver_endpoint']}; "
+                            f"{witness['startup']}; {witness['fault']})")
+    return "; ".join(descriptions)
+
+
 def matrix(contract, corpus):
     fixtures = {}
     for row in rows(corpus):
@@ -92,7 +204,12 @@ def matrix(contract, corpus):
     explicit = explicit_structures(contract_rows)
     cells = {}
     for row in contract_rows:
-        evidence = PROOFS[row["evidence"]]
+        evidence_key = row["evidence"]
+        witnesses = EXECUTED_WITNESSES.get(evidence_key, ())
+        inventory_key = INVENTORY_EVIDENCE.get(evidence_key, evidence_key)
+        if evidence_key == "protected-regional-h264":
+            inventory_key = "native-h264-selectable" if row["endpoint"] == "native-rtc" else "quic-h264-temporal"
+        inventory = PROOFS.get(inventory_key, "unqualified inventory") if witnesses else PROOFS[inventory_key]
         for endpoint in row["endpoint"].split(","):
             require(endpoint in ENDPOINTS, f"unknown endpoint: {endpoint}")
             for codec in row["codec"].split(","):
@@ -122,18 +239,21 @@ def matrix(contract, corpus):
                             require(status in STATUSES, f"unknown disposition: {status}")
                             if status == "-":
                                 continue
-                            owner = evidence
+                            owner = describe_witnesses(witnesses, path) if status in QUALIFIED else inventory
                             if status in {"gap", "blocked", "candidate"}:
-                                owner = f"codecs: {SIM}; add path/endpoint evidence (related proof: {evidence})"
+                                owner = f"codecs: {SIM}; add path/endpoint evidence (related proof: {inventory})"
                             key = (*subject, capability, path)
                             require(key not in cells, f"overlapping dispositions: {key}")
                             cells[key] = (status, owner)
                         if row[PROTECTION] != "-":
-                            require(codec in VIDEO and row[PROTECTION] == "gap",
-                                    "protected base requires a continuity witness")
-                            cells[(*subject, PROTECTION, "regional-diamond")] = (
-                                "gap", "continuity: fresh base decode across loss/drain with N-1 capacity",
-                            )
+                            protected = row[PROTECTION]
+                            require(codec in VIDEO and protected in {"gap", "qualified-decoded"},
+                                    "protected base requires a decoded continuity witness")
+                            key = (*subject, PROTECTION, "regional-diamond")
+                            require(key not in cells or cells[key][0] == protected == "gap",
+                                    f"overlapping dispositions: {key}")
+                            cells[key] = (protected, describe_witnesses(witnesses, PROTECTION) if protected != "gap" else
+                                          "continuity: fresh base decode across loss/drain with N-1 capacity")
     require({cell[0] for cell in cells} == ENDPOINTS, "endpoint missing from contract")
     for (codec, mode), row in fixtures.items():
         gap = row["sender"] == "missing"
@@ -152,6 +272,7 @@ def main():
     parser.add_argument("--show", action="store_true", help="print expanded cells as TSV")
     args = parser.parse_args()
     cells = matrix(args.contract, args.corpus)
+    required_witnesses(args.contract)
     if args.show:
         print("\t".join((*KEY, "path", "disposition", "proof")))
         for key, value in sorted(cells.items()):

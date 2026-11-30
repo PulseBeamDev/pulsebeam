@@ -1,0 +1,43 @@
+use std::{fs, io::ErrorKind};
+
+use anyhow::Context;
+
+#[derive(serde::Serialize)]
+pub(in crate::tests) struct MediaClaim {
+    pub predicate: &'static str,
+    pub source_endpoint: &'static str,
+    pub receiver_endpoint: &'static str,
+    pub direction: &'static str,
+    pub path: &'static str,
+    pub grade: &'static str,
+    pub codec: &'static str,
+    pub structure: &'static str,
+    pub admission: &'static str,
+    pub startup: &'static str,
+    pub protection: &'static str,
+    pub fault: &'static str,
+    pub sample_min_frames: usize,
+}
+
+pub(in crate::tests) const fn local_path(cross_shard: bool) -> &'static str {
+    if cross_shard {
+        "cross-shard"
+    } else {
+        "same-shard"
+    }
+}
+
+pub(in crate::tests) fn emit(claim: MediaClaim) -> anyhow::Result<()> {
+    // The runner supplies a private output path to each isolated libtest case.
+    let Some(path) = std::env::var_os("PULSEBEAM_SIM_MEDIA_CLAIMS") else {
+        return Ok(());
+    };
+    let mut claims: Vec<serde_json::Value> = match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data).context("read reached media claim list")?,
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("open reached media claim list"),
+    };
+    anyhow::ensure!(claim.sample_min_frames > 0, "empty media claim sample");
+    claims.push(serde_json::to_value(claim)?);
+    fs::write(path, serde_json::to_vec(&claims)?).context("write reached media claim list")
+}
