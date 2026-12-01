@@ -38,8 +38,8 @@ completion/failure results remain ordered operations.
 
 ## Receive policy support
 
-WebRTC receivers use their runtime's default buffering. Configure video
-quality and audio source selection independently of buffering.
+Core does not configure WebRTC buffering. Video quality and audio source
+selection are independent of runtime buffering preferences.
 
 Native signaling evaluates each resource independently. At most one sent
 ordinary proposal per resource may remain unevaluated; newer unsent desire is
