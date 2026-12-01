@@ -30,6 +30,8 @@ def standalone_kani_test(name, main, sources, deps = [], args = []):
         args = input_args + args,
         data = _TOOLS.values() + sources.values() + _RUNTIME,
         size = "small",
+        # The shipping and negative-control solver runs share this watchdog.
+        timeout = "moderate",
         target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
         tags = ["block-network"],
         deps = deps + ["//tools:proof_receipt"],

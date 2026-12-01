@@ -280,8 +280,8 @@ rust_test(
 rust_library(
     name = "packet_leaf_native",
     crate_name = "packet_leaf",
-    crate_root = "src/dtls_srtp/packet.rs",
-    srcs = [":packet_source"],
+    crate_root = "tests/fuzz/packet_leaf.rs",
+    srcs = [":packet_source", "tests/fuzz/packet_leaf.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     testonly = True,
@@ -291,8 +291,8 @@ rust_library(
 rust_library(
     name = "packet_leaf_instrumented",
     crate_name = "packet_leaf",
-    crate_root = "src/dtls_srtp/packet.rs",
-    srcs = [":packet_source"],
+    crate_root = "tests/fuzz/packet_leaf.rs",
+    srcs = [":packet_source", "tests/fuzz/packet_leaf.rs"],
     edition = crate_edition(),
     lint_config = ":lints",
     rustc_flags = [

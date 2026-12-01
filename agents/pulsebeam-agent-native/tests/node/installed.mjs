@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Agent, InputFrame, NativeError, PublicationUpdates, ReceiveMode } from "@pulsebeam/agent/native";
-import { AgentStatus, ErrorCode, LogLevel, PublicationAdmissionStatus, PublicationDemand } from "@pulsebeam/agent/core";
+import { AgentStatus, ErrorCode, LogLevel, PublicationAdmissionStatus, PublicationDemand, PublicationExecution } from "@pulsebeam/agent/core";
 
 const room = process.argv[4];
 assert.ok(room, "an explicit room is required");
@@ -61,6 +61,17 @@ try {
   data.fill(90, 160 * 96, 160 * 96 + 80 * 48);
   data.fill(180, 160 * 96 + 80 * 48);
   await camera.submit(new InputFrame.I420({ frame: { width: 160, height: 96, timestampUs, data, rotationDegrees: 0 } }));
+
+  const dataUpdates = exchange.updates();
+  try {
+    while (true) {
+      const state = await dataUpdates.next();
+      assert(state && !state.closed, "data publication observation ended before installation");
+      if (state.execution === PublicationExecution.Installed) break;
+    }
+  } finally {
+    dataUpdates.close();
+  }
 
   const sent = Uint8Array.from([...Buffer.from("node-bytes-"), 0, 255]);
   let replied = false;

@@ -104,6 +104,16 @@ def exercised(actions):
     return actions == [INVALID, CORRECTED, RECOVERY]
 
 
+def require_inverted_violation(evidence):
+    replay = evidence["replay"]
+    invalid = {"action": INVALID, "variant": 0, "violations": []}
+    # Bombadil can record a clean observation of this action before the failing one.
+    require(evidence["exit"] == 2 and replay
+            and all(step == invalid for step in replay[:-1])
+            and replay[-1] == {**invalid, "violations": [INVERTED]},
+            f"inverted property did not fail on the observed invalid input: {evidence}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("export", "bombadil", "chromium", "spec"):
@@ -123,9 +133,7 @@ def main():
         require(exercised(completed_actions(positive)), "did not exercise invalid input and recovery")
         print("lobby: invalid feedback and recovery exercised")
         negative = run(args, origin, case="inverted", strategy="driveLobby", property_name=INVERTED)
-        require(negative["exit"] == 2 and negative["replay"] == [
-            {"action": INVALID, "variant": 0, "violations": [INVERTED]},
-        ], "inverted property did not fail on the observed invalid input")
+        require_inverted_violation(negative)
         print("inverted: Bombadil reported the expected property violation")
         missing = run(args, origin, case="missing-premise", strategy="keepEndpoint", property_name=PROPERTY,
                       stop_on_completion=True)

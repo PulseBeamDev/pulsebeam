@@ -5,14 +5,15 @@ load("@rules_nixpkgs_core//:nixpkgs.bzl", "nixpkgs_package")
 
 def _browsers_impl(ctx):
     for package in ["chromium", "chromedriver"]:
+        source = {"nix_file": Label("//tools/host:chromium.nix")} if package == "chromium" else {"attribute_path": package}
         nixpkgs_package(
             name = "browser_" + package,
-            attribute_path = package,
             repository = Label("@nixpkgs//:nixpkgs"),
-            # The Nix launchers address their helpers and libraries in the store.
+            # The Nix launchers address their runtime inputs in the store.
             build_file_content = '''package(default_visibility = ["//visibility:public"])
 filegroup(name = "executable", srcs = [%s])
 ''' % repr("bin/" + package),
+            **source
         )
 
     matrix = json.decode(ctx.read(Label("//tools:browser-matrix.json")))

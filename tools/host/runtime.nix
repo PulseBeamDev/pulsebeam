@@ -1,7 +1,8 @@
 { pkgs ? import <nixpkgs> {} }:
 pkgs.buildEnv {
   name = "pulsebeam-worker-runtime";
-  paths = with pkgs; [ coreutils curl file gnutar iproute2 xz ];
+  # Bazel's test wrapper uses zip to package undeclared outputs for CI evidence.
+  paths = with pkgs; [ coreutils curl file gnutar iproute2 xz zip ];
   pathsToLink = [ "/bin" ];
   postBuild = ''
     mkdir -p "$out/etc/ssl/certs"
