@@ -558,7 +558,10 @@
       .room(receiver.state().room)
       .participant("web-sender");
     const remoteVideo = pinnedPublisher.video("camera");
-    videoSubscription = remoteVideo.subscribe(videoOptions());
+    videoSubscription = remoteVideo.subscribe({
+      ...videoOptions(),
+      jitterBufferTarget: 100,
+    });
     attachment = present(videoSubscription, video);
     await until(
       () => presentedTrack()?.readyState === "live",
@@ -569,6 +572,20 @@
     const fixedReceiver = fixedPeer
       .getReceivers()
       .find((r) => r.track === fixedTrack);
+    assert(
+      fixedReceiver && "jitterBufferTarget" in fixedReceiver,
+      "pinned Chromium exposes jitterBufferTarget on the selected video receiver",
+    );
+    const witnessJitterTarget = (expected) =>
+      until(
+        () =>
+          fixedReceiver.jitterBufferTarget === expected &&
+          fixedReceiver.track === fixedTrack &&
+          fixedTrack.readyState === "live" &&
+          fixedPeer.getReceivers().includes(fixedReceiver),
+        `same live video receiver has jitterBufferTarget ${expected}`,
+      );
+    await witnessJitterTarget(100);
     const decoded = async (rtpReceiver) =>
       [...(await rtpReceiver.getStats()).values()]
         .filter((r) => r.type === "inbound-rtp" && r.kind === "video")
@@ -656,7 +673,9 @@
     videoSubscription.configure({
       ...videoOptions(90, 2),
       height: 320,
+      jitterBufferTarget: 150,
     });
+    await witnessJitterTarget(150);
     await deliverDuringView(5);
     await witnessView(video, "moved and resized view");
 
@@ -718,6 +737,7 @@
     await until(audible, "explicit audio output plays the real decoded tone");
     const previousAudioOutput = currentAudio();
     videoSubscription.configure(videoOptions());
+    await witnessJitterTarget(null);
     assert(
       presentedTrack() === fixedTrack && fixedTrack.readyState === "live",
       "mutable video settings preserve the installed receiver",
