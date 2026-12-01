@@ -92,4 +92,4 @@ test_suite(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-core"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-core", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-core", ":pulsebeam-agent-core-sim", ":native_library", ":unit_tests"])

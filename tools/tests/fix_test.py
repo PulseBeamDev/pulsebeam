@@ -1,6 +1,7 @@
 """Exercise workspace formatting with the provisioned tools and their runfiles."""
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,6 +15,45 @@ spec.loader.exec_module(fixer)
 
 
 class WorkspaceFixTests(unittest.TestCase):
+    def test_collects_diagnostics_from_clippy_suite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            diagnostic = root / "crate name.clippy.diagnostics"
+            diagnostic.write_bytes(b"blessed diagnostic\n")
+            ignored = root / "stale.clippy.diagnostics"
+
+            def build(args, *, cwd, check):
+                self.assertEqual(cwd, root)
+                self.assertTrue(check)
+                self.assertEqual(args[:3], [str(root / "bazel"), "--batch", "build"])
+                self.assertIn("--build_tests_only", args)
+                self.assertIn("--output_groups=clippy_output", args)
+                self.assertIn("--@rules_rust//rust/settings:clippy_output_diagnostics", args)
+                self.assertEqual(args[-1], "//:rust_clippy")
+                bep = Path(next(arg.split("=", 1)[1] for arg in args
+                                if arg.startswith("--build_event_json_file=")))
+                events = [
+                    {"completed": {"outputGroup": [
+                        {"name": "clippy_output", "fileSets": [{"id": "outer"}]},
+                        {"name": "default", "fileSets": [{"id": "unrelated"}]},
+                    ]}},
+                    {"id": {"namedSet": {"id": "outer"}}, "namedSetOfFiles": {
+                        "fileSets": [{"id": "inner"}, {"id": "inner"}],
+                    }},
+                    {"id": {"namedSet": {"id": "unrelated"}}, "namedSetOfFiles": {
+                        "files": [{"uri": ignored.as_uri()}],
+                    }},
+                    {"id": {"namedSet": {"id": "inner"}}, "namedSetOfFiles": {
+                        "files": [{"uri": diagnostic.as_uri()}],
+                    }},
+                ]
+                bep.write_text("\n".join(map(json.dumps, events)))
+
+            with patch.object(fixer.subprocess, "run", side_effect=build):
+                output = fixer.clippy_diagnostics(root)
+            diagnostic.unlink()
+            self.assertEqual(output, [(diagnostic, b"blessed diagnostic\n")])
+
     def test_formats_workspace_outside_runfiles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

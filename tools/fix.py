@@ -11,17 +11,17 @@ from urllib.parse import unquote, urlparse
 import tomllib
 
 
-def clippy_diagnostics(root: Path) -> list[Path]:
-    """Collect only outputs of this Bazel invocation, never stale bazel-bin files."""
+def clippy_diagnostics(root: Path) -> list[tuple[Path, bytes]]:
+    """Snapshot diagnostics from the configured owner checks without running tests."""
     with tempfile.TemporaryDirectory(prefix="pulsebeam-clippy-") as directory:
         bep = Path(directory) / "events.json"
         subprocess.run([
-            str(root / "bazel"), "build",
-            "--aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect",
+            str(root / "bazel"), "--batch", "build",
+            "--build_tests_only",
             "--output_groups=clippy_output",
             "--@rules_rust//rust/settings:clippy_output_diagnostics",
             f"--build_event_json_file={bep}",
-            "//...",
+            "//:rust_clippy",
         ], cwd=root, check=True)
         sets = {}
         roots = []
@@ -51,8 +51,8 @@ def clippy_diagnostics(root: Path) -> list[Path]:
 
         for key in roots:
             visit(key)
-        # The caller must consume the output before Bazel starts another build.
-        # Return the output content snapshot rather than relying on future Bazel state.
+        if not paths:
+            raise RuntimeError("No Clippy diagnostic files reported by //:rust_clippy")
         return [(path, path.read_bytes()) for path in sorted(paths)]
 
 

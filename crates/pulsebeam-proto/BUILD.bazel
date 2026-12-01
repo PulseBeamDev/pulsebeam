@@ -74,4 +74,5 @@ rust_test(
 test_suite(name = "unit_tests", tests = [":default_unit_tests", ":wire_contract"])
 
 rustfmt_test(name = "format", targets = [":pulsebeam-proto", ":wire_contract"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-proto", ":default_unit_tests", ":pulsebeam-proto-json", ":wire_contract"])
+# The cargo_build_script macro names its Rust binary with a trailing underscore.
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-proto", ":default_unit_tests", ":pulsebeam-proto-json", ":wire_contract", ":build_script_"])

@@ -71,4 +71,4 @@ rust_test(
 
 
 rustfmt_test(name = "format", targets = [":pulsebeam-runtime"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-runtime", ":unit_tests", ":steering_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-runtime", ":pulsebeam-runtime-sim", ":unit_tests", ":steering_tests"])

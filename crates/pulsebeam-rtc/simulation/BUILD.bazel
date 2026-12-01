@@ -1,4 +1,4 @@
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml"])
@@ -50,3 +50,5 @@ rust_test(
     edition = "2024",
     deps = ["//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys", "@crates//:bytes", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
 )
+
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-rtc-simulation", ":h264_fixture", ":packet_bridge", ":scream_differential", ":interop"])

@@ -116,5 +116,5 @@ rust_test(
 
 rust_doc_test(name = "compiler_contract", crate = ":packaged_server")
 rustfmt_test(name = "format", targets = [":pulsebeam-server", ":consumer"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-server"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-server", ":packaged_auth", ":packaged_server", ":consumer"])
 test_suite(name = "fast", tests = [":consumer", ":compiler_contract", ":format", ":clippy"])

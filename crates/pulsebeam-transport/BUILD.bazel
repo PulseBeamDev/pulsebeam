@@ -410,4 +410,11 @@ test_suite(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":unit_tests", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":ice_ownership_table"])
+rust_clippy_test(
+    name = "clippy",
+    targets = [
+        ":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":test_utils",
+        ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation", ":presentation_tests",
+        ":ice_ownership_table", ":packet_leaf_native", ":packet_leaf_instrumented", ":fuzz_driver_native", ":fuzz_driver_libfuzzer",
+    ],
+)

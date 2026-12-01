@@ -315,4 +315,4 @@ rust_test(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-testdata", ":wire_capture"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-testdata", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-testdata", ":unit_tests", ":wire_capture"])

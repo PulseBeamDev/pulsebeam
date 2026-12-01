@@ -1,6 +1,6 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_python//python:defs.bzl", "py_library")
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test")
 
 exports_files(["BUILD.bazel", "host_contract.py", "host_proof.rs"], visibility = ["//tools:__pkg__"])
 
@@ -36,3 +36,5 @@ rust_binary(
     deps = all_crate_deps(normal = True),
     visibility = ["//tools:__pkg__"],
 )
+
+rust_clippy_test(name = "clippy", targets = [":host_erasure"], visibility = ["//:__pkg__"])

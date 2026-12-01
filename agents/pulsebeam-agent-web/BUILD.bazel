@@ -161,6 +161,7 @@ rust_shared_library(
     srcs = ["generated/wasm/src/lib.rs", "generated/wasm/src/pulsebeam_agent_web_module.rs", "generated/wasm/src/pulsebeam_agent_core_module.rs"],
     # Pinned UBRN emits Rust 2021 extern blocks; do not patch generated output.
     edition = "2021",
+    tags = ["no_clippy"],  # Generated UBRN Rust is compiler-only.
     deps = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core", "@wasm_crates//:uniffi-runtime-javascript", "@wasm_crates//:wasm-bindgen"],
 )
 
@@ -339,4 +340,13 @@ prettier.prettier_binary(name = "prettier")
 alias(name = "fix", actual = "//tools:fix")
 
 rustfmt_test(name = "format", targets = [":pulsebeam-agent-web", ":web_runtime_browser"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-agent-web", ":unit_tests"])
+rust_clippy_test(
+    name = "host_clippy",
+    targets = [":pulsebeam-agent-web", ":unit_tests", ":uniffi_metadata", ":uniffi_library", ":web_runtime_browser", ":meet_product_browser"],
+)
+rust_clippy_test(
+    name = "wasm_clippy",
+    platform = "@rules_rust//rust/platform:wasm32",
+    targets = [":uniffi_library", "//agents/pulsebeam-agent-core:pulsebeam-agent-core"],
+)
+test_suite(name = "clippy", tests = [":host_clippy", ":wasm_clippy"])

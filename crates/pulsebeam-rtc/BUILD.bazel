@@ -178,9 +178,13 @@ test_suite(
     ],
 )
 
-CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", ":negotiation_offer_boundary", "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation", "//crates/pulsebeam-rtc/simulation:interop", "//crates/pulsebeam-rtc/simulation:scream_differential"] + INTEGRATION_TARGETS
-rustfmt_test(name = "format", targets = CHECK_TARGETS)
-rust_clippy_test(name = "clippy", targets = CHECK_TARGETS)
+CHECK_TARGETS = [":pulsebeam-rtc", ":unit_tests", ":scaling", ":negotiation_offer_boundary"] + INTEGRATION_TARGETS
+rustfmt_test(name = "format", targets = CHECK_TARGETS + [
+    "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
+    "//crates/pulsebeam-rtc/simulation:interop",
+    "//crates/pulsebeam-rtc/simulation:scream_differential",
+])
+rust_clippy_test(name = "clippy", targets = CHECK_TARGETS + [":benchmark"])
 
 rust_test_suite(
     name = "integration_tests",

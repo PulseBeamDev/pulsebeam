@@ -79,4 +79,4 @@ py_binary(
 ]
 
 rustfmt_test(name = "format", targets = [":pulsebeam-cli", ":production_native"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-cli", ":unit_tests", ":production_native"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-cli", ":unit_tests", ":production_native", ":installed_foreign"])

@@ -86,7 +86,7 @@ rust_test(
     compile_data = select({":asan_selected": ["@webrtc_upstream//:clang_tools", "@webrtc_upstream//:clang++"], "//conditions:default": []}),
 )
 
-runtime_tests(
+RUNTIME_TARGETS = runtime_tests(
     sources = glob(["tests/*.rs"], exclude = ["tests/device_smoke.rs", "tests/camera_callbacks.rs", "tests/desktop_callbacks.rs"]),
     support = glob(["tests/common/**/*.rs", "tests/support/**/*.rs", "tests/installed_packet_socket/**/*.rs", "tests/production_sdk_wake_drop/**/*.rs"]),
     fixtures = glob(["tests/fixtures/*.opus", "tests/fixtures/*.vp8"]),
@@ -107,7 +107,7 @@ py_test(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-webrtc-sys"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-webrtc-sys"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-webrtc-sys", ":unit_tests", ":native_dynamic"] + RUNTIME_TARGETS)
 test_suite(
     name = "fast",
     tests = [":native_build_test", ":unit_tests", ":lifetime", ":managed_h264", ":managed_vp8", ":managed_vp9", ":managed_av1", ":event_log_codec", ":audio_processing", ":shared_smoke"],

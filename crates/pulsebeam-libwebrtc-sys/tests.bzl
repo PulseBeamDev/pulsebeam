@@ -28,12 +28,9 @@ ASAN_FLAGS = [
 
 
 def runtime_tests(sources, support, fixtures):
-    names = []
-    for source in sources:
-        name = source[len("tests/"):-len(".rs")]
+    names = [source[len("tests/"):-len(".rs")] for source in sources]
+    for source, name in zip(sources, names):
         is_fixture = name == "turn"
-        if not is_fixture:
-            names.append(":" + name)
         tools = name in ["turn", "controlled_turn_tls", "installed_packet_socket"]
         rust_test(
             name = name,
@@ -49,6 +46,7 @@ def runtime_tests(sources, support, fixtures):
             crate_features = select({":native_selected": ["native"], "//conditions:default": []}),
             deps = [":pulsebeam-webrtc-sys", "@crates//:serde", "@crates//:serde_json", "@crates//:rustls", "@crates//:oxitls-rustcrypto-provider"],
         )
-    native.test_suite(name = "runtime_tests", tests = names)
+    native.test_suite(name = "runtime_tests", tests = [":" + name for name in names if name != "turn"])
     native.test_suite(name = "lifetime", tests = [":" + name for name in LIFETIME_TESTS])
     native.test_suite(name = "network_fixtures", tests = [":turn", ":controlled_turn_tls"], tags = ["manual"])
+    return [":" + name for name in names]

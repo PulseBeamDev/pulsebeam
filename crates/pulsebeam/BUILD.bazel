@@ -811,8 +811,10 @@ filegroup(
 )
 sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
 
+SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + variant for variant in VARIANTS}
+
 [rust_library(
-    name = "pulsebeam-sim" if variant == "control" else "pulsebeam-sim-" + variant,
+    name = target,
     testonly = variant != "control",
     tags = [] if variant == "control" else ["manual"],
     crate_name = "pulsebeam",
@@ -827,7 +829,7 @@ sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
     aliases = aliases(),
     deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim", "//crates/pulsebeam-membership:pulsebeam-membership-sim", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
-) for variant in ["control"] + VARIANTS]
+) for variant, target in SIM_LIBRARIES.items()]
 
 rust_test(
     name = "unit_tests",
@@ -970,6 +972,8 @@ test_suite(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam", ":transport_conformance", ":cluster_tests"])
-rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":transport_conformance"])
+# The cargo_build_script macro names its Rust binary with a trailing underscore.
+rust_clippy_test(name = "server_clippy", targets = [":pulsebeam", ":unit_tests", ":server", ":cli_tests", ":transport_conformance", ":regional_proto_", ":replacement_edge_export"])
 rust_clippy_test(name = "cluster_clippy", targets = [":cluster_tests"])
-test_suite(name = "clippy", tests = [":server_clippy", ":cluster_clippy"])
+rust_clippy_test(name = "sim_clippy", targets = [":" + target for target in SIM_LIBRARIES.values()])
+test_suite(name = "clippy", tests = [":server_clippy", ":cluster_clippy", ":sim_clippy"])

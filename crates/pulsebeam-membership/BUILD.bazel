@@ -34,4 +34,4 @@ rust_test(
 
 test_suite(name = "observation_proof", tests = [":unit_tests"])
 rustfmt_test(name = "format", targets = [":pulsebeam-membership"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-membership", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-membership", ":pulsebeam-membership-sim", ":unit_tests"])

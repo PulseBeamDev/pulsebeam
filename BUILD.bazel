@@ -33,8 +33,17 @@ build_test(
 )
 
 test_suite(
+    name = "rust_clippy",
+    tests = ["//%s:clippy" % owner for owner in RUST_OWNERS + [
+        "crates/pulsebeam-simulator", "crates/pulsebeam-rtc/simulation",
+        "server/auth", "server/rust", "release", "tools/verus",
+    ]],
+)
+
+test_suite(
     name = "check",
-    tests = ["//%s:%s" % (owner, check) for owner in RUST_OWNERS + ["crates/pulsebeam-simulator"] for check in ["format", "clippy"]] + [
+    tests = ["//%s:format" % owner for owner in RUST_OWNERS + ["crates/pulsebeam-simulator"]] + [
+        ":rust_clippy",
         "//crates/pulsebeam:transport_conformance", "//crates/pulsebeam-udp:transport_conformance",
         "//crates/pulsebeam-simulator:scenario_driver_contract",
         ":artifacts", "//agents/pulsebeam-agent-web:js_format", "//agents/pulsebeam-agent-web:js_unit_tests", "//agents/pulsebeam-agent-web:public_contract",

@@ -1,7 +1,7 @@
 load("//tools:calibration.bzl", "VARIANTS")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
-load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_test", "rustfmt_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 
@@ -20,28 +20,13 @@ REGIONAL_PROTECTED_CASE_PREFIX = "tests::native_runtime::provisioned::regional::
 REGIONAL_SIBLING_CASE = "tests::native_runtime::provisioned::regional::sibling_regions_share_a_wan_branch_and_reroute_without_replacing_the_source"
 REGIONAL_WEIGHTED_CASE = "tests::native_runtime::provisioned::regional::regional_weighted_routes_aggregate_child_demand"
 
-# Compile the same external services module independently while migrating the
-# fixture consumers. This does not qualify the integrated SFU scenario.
-rust_library(
-    name = "native_runtime_services",
-    testonly = True,
-    crate_root = "src/tests/common/native.rs",
-    srcs = ["src/tests/common/native.rs"],
-    edition = crate_edition(),
-    lint_config = ":lints",
-    deps = [
-        "@crates//:anyhow",
-        "@crates//:tokio",
-        "@crates//:tokio-util",
-        "@crates//:turmoil",
-        "//crates/pulsebeam-core:pulsebeam-core-sim",
-        "//crates/pulsebeam-rtc/simulation:pulsebeam-rtc-simulation",
-        "//agents/pulsebeam-agent-native:pulsebeam-agent-native-sim",
-    ],
-)
+# Native services use crate::tests visibility and must compile in the simulator test root.
+alias(name = "native_runtime_services", actual = ":sim_binary", testonly = True, tags = ["manual"])
+
+MEDIA_TEST_BINARIES = {"control": "test_binary"} | {variant: "test_binary_" + variant for variant in VARIANTS}
 
 [rust_test(
-    name = "test_binary" if variant == "control" else "test_binary_" + variant,
+    name = target,
     crate_name = "pulsebeam_simulator",
     crate_root = "src/main.rs",
     srcs = glob(["src/**/*.rs"]),
@@ -76,7 +61,7 @@ rust_library(
     ],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = ["manual"],
-) for variant in ["control"] + VARIANTS]
+) for variant, target in MEDIA_TEST_BINARIES.items()]
 
 # Target-local rustc_flags do not optimize dependencies. Apply the simulation
 # profile to the complete dependency closure without changing other owners.
@@ -97,11 +82,11 @@ platform(
 [platform_transition_filegroup(
     name = "sim_binary" if variant == "control" else "sim_binary_" + variant,
     testonly = True,
-    srcs = [":test_binary" if variant == "control" else ":test_binary_" + variant],
+    srcs = [":" + target],
     target_platform = ":sim_platform",
     tags = ["manual"],
     visibility = ["//agents/pulsebeam-agent-quic:__pkg__"] if variant == "control" else None,
-) for variant in ["control"] + VARIANTS]
+) for variant, target in MEDIA_TEST_BINARIES.items()]
 
 # Reserve one CPU per isolated child, from the same budget used by the runner.
 SIMULATION_JOBS = 4
@@ -623,6 +608,10 @@ test_suite(
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])
-rust_clippy_test(name = "media_clippy", targets = [":test_binary"])
-rust_clippy_test(name = "membership_clippy", targets = [":membership_binary"])
+rust_clippy_test(
+    name = "media_clippy",
+    platform = ":sim_platform",
+    targets = [":" + target for target in MEDIA_TEST_BINARIES.values()],
+)
+rust_clippy_test(name = "membership_clippy", platform = ":sim_platform", targets = [":membership_binary"])
 test_suite(name = "clippy", tests = [":media_clippy", ":membership_clippy"])

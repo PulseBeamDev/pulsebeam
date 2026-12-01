@@ -55,4 +55,4 @@ standalone_kani_test(
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-dtls"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-dtls", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-dtls", ":unit_tests", ":test_utils"])

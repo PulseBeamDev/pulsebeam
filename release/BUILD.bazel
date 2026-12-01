@@ -1,6 +1,6 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load")
@@ -208,5 +208,7 @@ test_suite(
         ":regional_stage_contract",
     ],
 )
+
+rust_clippy_test(name = "clippy", targets = [":auth_fixture", ":media_witness"])
 
 filegroup(name = "all", srcs = [":local", ":global", ":image"])
