@@ -7,9 +7,11 @@ import {
   VideoSource,
   WatchStatus,
   type AgentConfig,
+  type AudioSubscriptionOptions,
   type DataSendOptions,
   type VideoCollectionEntry,
   type VideoObservation,
+  type VideoSubscriptionOptions,
 } from "@pulsebeam/web";
 
 const config: AgentConfig = {
@@ -60,6 +62,17 @@ const videoOptions: VideoObservation = {
   priority: 10,
 };
 const reception = remote.video("camera").subscribe(videoOptions);
+reception.configure(videoOptions);
+const videoHint: VideoSubscriptionOptions = { jitterBufferTarget: 100 };
+reception.configure(videoHint);
+reception.configure();
+await remote.video("camera").subscribe(videoHint).close();
+const audioHint: AudioSubscriptionOptions = { jitterBufferTarget: 0 };
+const audioReception = remote.audio("microphone").subscribe(audioHint);
+audioReception.configure({ jitterBufferTarget: 25.5 });
+audioReception.configure({});
+await audioReception.close();
+await remote.audio("microphone").subscribe().close();
 const output = await reception.playbackOutput();
 const received: MediaStreamTrack | undefined = output.track();
 const dataSet = room.data({ trackId: "data" }).subscribe();

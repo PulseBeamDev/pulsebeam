@@ -1,6 +1,52 @@
 use super::{Agent, Arc, ErrorCode, ErrorInfo, WebAgentError};
 use agent_core::ffi;
 
+use crate::receiver_preference::JitterBufferTarget;
+
+#[derive(Default, uniffi::Record)]
+pub struct AudioSubscriptionOptions {
+    #[uniffi(default = None)]
+    pub jitter_buffer_target: Option<f64>,
+}
+
+impl AudioSubscriptionOptions {
+    fn resolve(self) -> Result<Option<JitterBufferTarget>, ErrorInfo> {
+        JitterBufferTarget::validate(self.jitter_buffer_target)
+    }
+}
+
+#[derive(Default, uniffi::Record)]
+pub struct VideoSubscriptionOptions {
+    #[uniffi(default = None)]
+    pub visible: Option<bool>,
+    #[uniffi(default = None)]
+    pub height: Option<u32>,
+    #[uniffi(default = None)]
+    pub min_height: Option<u32>,
+    #[uniffi(default = None)]
+    pub min_fps: Option<u32>,
+    #[uniffi(default = None)]
+    pub priority: Option<u32>,
+    #[uniffi(default = None)]
+    pub jitter_buffer_target: Option<f64>,
+}
+
+impl VideoSubscriptionOptions {
+    fn resolve(
+        self,
+    ) -> Result<(agent_core::VideoObservation, Option<JitterBufferTarget>), ErrorInfo> {
+        let target = JitterBufferTarget::validate(self.jitter_buffer_target)?;
+        let observation = ffi::VideoObservation {
+            visible: self.visible.unwrap_or(true),
+            height: self.height.unwrap_or_default(),
+            min_height: self.min_height.unwrap_or_default(),
+            min_fps: self.min_fps.unwrap_or_default(),
+            priority: self.priority.unwrap_or_default(),
+        };
+        Ok((observation.into(), target))
+    }
+}
+
 fn invalid_address() -> ErrorInfo {
     ErrorInfo::new(ErrorCode::InvalidArgument, "Invalid remote source address")
 }
@@ -73,7 +119,7 @@ impl Participant {
 
 macro_rules! subscription {
     ($track:ident, $subscription:ident, $state:ident, $observer:ident, $cursor:ident,
-     $claim:ident $(, $options:ident, $configure:ident, $configuration:expr, $arg:ident)?) => {
+     $claim:ident, $options:ident, $configure:ident) => {
         #[derive(uniffi::Object)]
         pub struct $track {
             #[cfg(target_arch = "wasm32")]
@@ -98,14 +144,16 @@ macro_rules! subscription {
                 self.selector.clone().into()
             }
 
-            $(#[uniffi::method(default($arg = None))])?
-            pub fn subscribe(&self $(, $arg: Option<ffi::$options>)?) -> Result<Arc<$subscription>, WebAgentError> {
+            #[uniffi::method(default(options = None))]
+            pub fn subscribe(
+                &self,
+                options: Option<$options>,
+            ) -> Result<Arc<$subscription>, WebAgentError> {
+                let options = options.unwrap_or_default().resolve()?;
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let (owner, observer) = self
-                        .agent
-                        .runtime
-                        .$claim(self.selector.clone() $(, ($configuration)($arg))?)?;
+                    let (owner, observer) =
+                        self.agent.runtime.$claim(self.selector.clone(), options)?;
                     Ok(Arc::new($subscription {
                         agent: self.agent.clone(),
                         owner,
@@ -114,7 +162,7 @@ macro_rules! subscription {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    $(let _ = $arg;)?
+                    let _ = options;
                     Err(super::browser_required())
                 }
             }
@@ -132,23 +180,20 @@ macro_rules! subscription {
 
         #[uniffi::export]
         impl $subscription {
-            $(
-            #[uniffi::method(default($arg = None))]
-            pub fn configure(&self, $arg: Option<ffi::$options>) -> Result<(), WebAgentError> {
+            #[uniffi::method(default(options = None))]
+            pub fn configure(&self, options: Option<$options>) -> Result<(), WebAgentError> {
+                let options = options.unwrap_or_default().resolve()?;
                 #[cfg(target_arch = "wasm32")]
                 {
-                    self.agent
-                        .runtime
-                        .$configure(self.owner, ($configuration)($arg))?;
+                    self.agent.runtime.$configure(self.owner, options)?;
                     Ok(())
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let _ = $arg;
+                    let _ = options;
                     Err(super::browser_required())
                 }
             }
-            )?
 
             pub fn state(&self) -> Result<ffi::$state, WebAgentError> {
                 #[cfg(target_arch = "wasm32")]
@@ -191,15 +236,8 @@ subscription!(
     VideoSubscriptionStateObserver,
     VideoSubscriptionUpdates,
     claim_video,
-    VideoObservation,
-    configure_owned_video,
-    |options: Option<ffi::VideoObservation>| options
-        .unwrap_or_else(|| ffi::VideoObservation {
-            visible: true,
-            ..Default::default()
-        })
-        .into(),
-    options
+    VideoSubscriptionOptions,
+    configure_owned_video
 );
 subscription!(
     RemoteAudioTrack,
@@ -207,7 +245,9 @@ subscription!(
     AudioSubscriptionState,
     AudioSubscriptionStateObserver,
     AudioSubscriptionUpdates,
-    claim_audio
+    claim_audio,
+    AudioSubscriptionOptions,
+    configure_owned_audio
 );
 
 #[cfg(target_arch = "wasm32")]

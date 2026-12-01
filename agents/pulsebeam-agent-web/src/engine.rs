@@ -341,6 +341,7 @@ pub(crate) trait Host {
     }
     fn publication_input_state(&self, _state: &agent_core::PublicationInputState) {}
     fn notify_prepared_pipe_states(&self) {}
+    fn progress_receiver_preferences(&self) {}
 }
 
 pub(crate) enum PublicCommand {
@@ -485,6 +486,27 @@ impl ActorHandle {
             .agent
             .borrow()
             .admitted_media_current(admission)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "uniffi"))]
+    pub(crate) fn exact_subscription_receiver(
+        &self,
+        owner: u64,
+    ) -> Option<agent_core::MediaObservationTarget> {
+        self.control
+            .agent
+            .borrow()
+            .exact_subscription_receiver(owner)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "uniffi"))]
+    pub(crate) fn prepare_audio_receiver_preference(&self, owner: u64) -> Result<(), ErrorInfo> {
+        self.control
+            .agent
+            .borrow()
+            .audio_subscription_state(owner)
+            .map_err(|error| ErrorInfo::from(&error))?;
+        self.schedule_core_change()
     }
 
     pub(crate) fn resource_states(&self) -> Vec<(u64, ResourceState)> {
@@ -864,6 +886,7 @@ impl<H: Host> Actor<H> {
             }
         }
 
+        self.host.progress_receiver_preferences();
         if !turn.notifications.is_empty() || turn.error.is_some() {
             self.host.publish_turn(&turn);
         }

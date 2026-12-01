@@ -25,12 +25,15 @@ use web_sys::{
 use crate::engine::{ActorHandle, Host, PublicCommand, Turn, TurnErrorSource, spawn_actor};
 use crate::local_operation::LocalOperationGate;
 use crate::logger::{BrowserLogger, LogLevel};
+#[cfg(feature = "uniffi")]
+use crate::receiver_preference::{JitterBufferTarget, ReceiverPreferences};
 use crate::sender_config::{SenderConfig, media_kind_name, normalize_sender_config};
 
 pub(crate) mod catalog;
 pub(crate) mod media_observation;
 mod preparation;
 pub(crate) mod publication;
+mod receiver;
 mod resource_state;
 use publication::BrowserPipe;
 use resource_state::ResourceObserver;
@@ -395,6 +398,13 @@ impl Host for BrowserHost {
             inner.notify_prepared_pipe_states();
         }
     }
+
+    #[cfg(feature = "uniffi")]
+    fn progress_receiver_preferences(&self) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.reconcile_receiver_preferences();
+        }
+    }
 }
 
 struct RuntimeInner {
@@ -417,6 +427,10 @@ struct RuntimeInner {
     local_tracks: RefCell<BTreeMap<String, LocalTrackState>>,
     publication_slots: RefCell<BTreeMap<u64, PublicationSlot>>,
     observations: RefCell<media_observation::Observations>,
+    #[cfg(feature = "uniffi")]
+    receiver_intents: RefCell<BTreeMap<u64, JitterBufferTarget>>,
+    #[cfg(feature = "uniffi")]
+    receiver_preferences: RefCell<ReceiverPreferences<receiver::LiveReceiver>>,
     #[cfg(feature = "uniffi")]
     data_reads: RefCell<std::collections::HashMap<u64, Option<std::task::Waker>>>,
     peers: RefCell<BTreeMap<u64, Peer>>,
@@ -459,6 +473,10 @@ impl BrowserRuntime {
             publication_slots: RefCell::new(BTreeMap::new()),
             observations: RefCell::new(media_observation::Observations::default()),
             #[cfg(feature = "uniffi")]
+            receiver_intents: RefCell::default(),
+            #[cfg(feature = "uniffi")]
+            receiver_preferences: RefCell::default(),
+            #[cfg(feature = "uniffi")]
             data_reads: RefCell::default(),
             peers: RefCell::new(BTreeMap::new()),
             requests: RefCell::new(BTreeMap::new()),
@@ -499,7 +517,7 @@ impl BrowserRuntime {
     pub(crate) fn claim_video(
         &self,
         selector: agent_core::TrackSelector,
-        observation: agent_core::VideoObservation,
+        options: (agent_core::VideoObservation, Option<JitterBufferTarget>),
     ) -> Result<
         (
             u64,
@@ -509,7 +527,7 @@ impl BrowserRuntime {
     > {
         use agent_core::ResourceCommand;
         self.claim_observed_resource(ResourceCommand::ClaimVideo { selector }, |owner| {
-            self.configure_owned_video(owner, observation)?;
+            self.configure_owned_video(owner, options)?;
             self.video_state_observer(owner)
         })
     }
@@ -518,6 +536,7 @@ impl BrowserRuntime {
     pub(crate) fn claim_audio(
         &self,
         selector: agent_core::TrackSelector,
+        target: Option<JitterBufferTarget>,
     ) -> Result<
         (
             u64,
@@ -528,7 +547,11 @@ impl BrowserRuntime {
         use agent_core::ResourceCommand;
         self.claim_observed_resource(
             ResourceCommand::ClaimAudioSubscription { selector },
-            |owner| self.audio_state_observer(owner),
+            |owner| {
+                let observer = self.audio_state_observer(owner)?;
+                self.set_receiver_intent(owner, target);
+                Ok(observer)
+            },
         )
     }
 
@@ -536,10 +559,34 @@ impl BrowserRuntime {
     pub(crate) fn configure_owned_video(
         &self,
         owner: u64,
-        observation: agent_core::VideoObservation,
+        (observation, target): (agent_core::VideoObservation, Option<JitterBufferTarget>),
     ) -> Result<(), agent_core::ffi::ErrorInfo> {
         self.apply_resource(agent_core::ResourceCommand::ObserveVideo { owner, observation })?;
+        self.set_receiver_intent(owner, target);
         Ok(())
+    }
+
+    #[cfg(feature = "uniffi")]
+    pub(crate) fn configure_owned_audio(
+        &self,
+        owner: u64,
+        target: Option<JitterBufferTarget>,
+    ) -> Result<(), agent_core::ffi::ErrorInfo> {
+        self.inner
+            .intent_actor()?
+            .prepare_audio_receiver_preference(owner)?;
+        self.set_receiver_intent(owner, target);
+        Ok(())
+    }
+
+    #[cfg(feature = "uniffi")]
+    fn set_receiver_intent(&self, owner: u64, target: Option<JitterBufferTarget>) {
+        let mut intents = self.inner.receiver_intents.borrow_mut();
+        if let Some(target) = target {
+            intents.insert(owner, target);
+        } else {
+            intents.remove(&owner);
+        }
     }
 
     #[cfg(feature = "uniffi")]
@@ -1398,6 +1445,7 @@ impl RuntimeInner {
     fn release_resource(self: &Rc<Self>, owner: u64) {
         #[cfg(feature = "uniffi")]
         {
+            self.receiver_intents.borrow_mut().remove(&owner);
             let wake = self
                 .data_reads
                 .borrow_mut()
@@ -2370,6 +2418,11 @@ impl RuntimeInner {
         }
         self.close_publication_observers();
         self.close_observations();
+        #[cfg(feature = "uniffi")]
+        {
+            self.receiver_intents.borrow_mut().clear();
+            self.receiver_preferences.take();
+        }
         self.stop_local_sources();
         for (_, peer) in std::mem::take(&mut *self.peers.borrow_mut()) {
             peer.close();

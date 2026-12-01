@@ -154,6 +154,33 @@ their respective owners end.
 Clear the element’s `srcObject` when detaching playback. If the browser blocks
 `play()`, offer a user gesture to retry.
 
+### Set a receive buffering preference
+
+Pass `jitterBufferTarget` to an exact audio or video subscription. For example,
+using the `participant` and `remoteCamera` handles above:
+
+```ts
+const cameraSubscription = remoteCamera.subscribe({ jitterBufferTarget: 100 });
+const microphoneSubscription = participant.audio("microphone").subscribe({
+  jitterBufferTarget: 50.5,
+});
+cameraSubscription.configure({ jitterBufferTarget: 150 });
+microphoneSubscription.configure(); // Clear this subscription's preference.
+
+// When finished receiving:
+await Promise.all([cameraSubscription.close(), microphoneSubscription.close()]);
+```
+
+The value is in milliseconds and must be a finite number from 0 through 4000.
+Zero and fractions are valid. `configure` replaces the options, so include any
+video settings you want to keep. Omitting the hint clears that subscription's
+preference. If exact subscriptions share a receiver, the largest explicit target
+from a live subscription using that receiver wins. With no explicit target,
+the receiver uses the browser default.
+
+This is a best-effort hint, not a guarantee of playout latency. Unsupported
+browsers can ignore it without affecting playback. It is not a collection option.
+
 ## Send and receive bytes
 
 Applications own codecs, schema validation, versioning, and malformed-payload

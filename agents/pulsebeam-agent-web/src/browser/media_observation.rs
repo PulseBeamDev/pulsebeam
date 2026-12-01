@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
 #[cfg(feature = "uniffi")]
 use web_sys::AbortController;
-use web_sys::{AbortSignal, MediaStreamTrack, RtcPeerConnectionState};
+use web_sys::{AbortSignal, MediaStreamTrack};
 
 use super::{LocalOperationError, RuntimeInner, input_is_live, same_js_object};
 
@@ -301,43 +301,8 @@ impl RuntimeInner {
 
     fn observation_track(&self, control: &MediaObservationControl) -> Option<MediaStreamTrack> {
         let target = control.target.as_ref()?;
-        let (connection, mid, transceivers, track) = {
-            let peers = self.peers.borrow();
-            let peer = peers.get(&target.generation.get())?;
-            let mid = peer.receiver_mids.get(&target.binding.media_index)?.clone();
-            let track = Clone::clone(&peer.remote_tracks.get(&mid)?.track);
-            let transceivers: Vec<_> = peer
-                .transceivers
-                .iter()
-                .filter(|(slot, _)| slot == &target.binding.slot)
-                .map(|(_, transceiver)| transceiver.clone())
-                .collect();
-            (peer.connection.clone(), mid, transceivers, track)
-        };
-        if matches!(
-            connection.connection_state(),
-            RtcPeerConnectionState::Closed | RtcPeerConnectionState::Failed
-        ) || mid != target.binding.mid
-            || !transceivers
-                .iter()
-                .any(|transceiver| transceiver.mid().as_deref() == Some(mid.as_str()))
-            || !input_is_live(&track)
-        {
-            return None;
-        }
-        let (current_connection, current_track) = {
-            let peers = self.peers.borrow();
-            let peer = peers.get(&target.generation.get())?;
-            if peer.receiver_mids.get(&target.binding.media_index) != Some(&mid) {
-                return None;
-            }
-            (
-                peer.connection.clone(),
-                Clone::clone(&peer.remote_tracks.get(&mid)?.track),
-            )
-        };
-        (same_js_object(&connection, &current_connection) && same_js_object(&track, &current_track))
-            .then_some(track)
+        self.live_receiver(target.generation.get(), &target.binding)
+            .map(|current| current.track)
     }
 
     fn observation_matches(
@@ -558,6 +523,10 @@ impl RuntimeInner {
     }
 
     pub(super) fn retire_observation_tracks(self: &Rc<Self>) {
+        #[cfg(feature = "uniffi")]
+        if let Ok(actor) = self.intent_actor() {
+            let _ = actor.schedule_core_change();
+        }
         let leases: Vec<_> = self
             .observations
             .borrow()

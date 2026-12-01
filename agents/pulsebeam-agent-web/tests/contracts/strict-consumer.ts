@@ -72,6 +72,20 @@ export type StrictBoundaries = [
   Assert<Equal<ErrorInfo["code"], ErrorCode>>,
   Assert<Equal<ErrorInfo["message"], string>>,
   Assert<NoAny<AgentConfig>>,
+  Assert<NoAny<GeneratedWeb.AudioSubscriptionOptions>>,
+  Assert<NoAny<GeneratedWeb.VideoSubscriptionOptions>>,
+  Assert<
+    Equal<
+      GeneratedWeb.AudioSubscriptionOptions["jitterBufferTarget"],
+      number | undefined
+    >
+  >,
+  Assert<
+    Equal<
+      GeneratedWeb.VideoSubscriptionOptions["jitterBufferTarget"],
+      number | undefined
+    >
+  >,
   Assert<NoAny<DesiredState>>,
   Assert<NoAny<Snapshot>>,
   Assert<NoAny<Notification>>,

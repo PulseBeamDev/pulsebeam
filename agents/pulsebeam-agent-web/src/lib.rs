@@ -18,6 +18,9 @@ mod channel;
 #[cfg(any(target_arch = "wasm32", test))]
 mod local_operation;
 
+#[cfg(any(test, feature = "uniffi"))]
+mod receiver_preference;
+
 #[cfg(any(target_arch = "wasm32", test))]
 mod sender_config;
 

@@ -97,6 +97,37 @@ assert.equal(
   "lookup never selects a room",
 );
 
+const remoteVideo = peer.video("camera");
+const remoteAudio = peer.audio("microphone");
+for (const remote of [remoteVideo, remoteAudio]) {
+  assert.throws(
+    () => remote.subscribe({ jitterBufferTarget: Number.NaN }),
+    rejectedWith(ErrorCode.InvalidArgument),
+  );
+}
+const videoSubscription = remoteVideo.subscribe({ jitterBufferTarget: 0 });
+const audioSubscription = remoteAudio.subscribe({ jitterBufferTarget: 25.5 });
+const videoBeforeInvalid = videoSubscription.state();
+assert.equal(videoBeforeInvalid.localEnabled, true);
+assert.throws(
+  () => videoSubscription.configure({ visible: false, jitterBufferTarget: -1 }),
+  rejectedWith(ErrorCode.InvalidArgument),
+);
+assert.deepEqual(videoSubscription.state(), videoBeforeInvalid);
+assert.throws(
+  () => audioSubscription.configure({ jitterBufferTarget: Infinity }),
+  rejectedWith(ErrorCode.InvalidArgument),
+);
+videoSubscription.configure({ visible: false, jitterBufferTarget: 4000 });
+assert.equal(videoSubscription.state().localEnabled, false);
+videoSubscription.configure({});
+assert.equal(videoSubscription.state().localEnabled, true);
+audioSubscription.configure({ jitterBufferTarget: 0 });
+audioSubscription.configure();
+await videoSubscription.close();
+await audioSubscription.close();
+assert.equal(audioSubscription.state().closed, true);
+
 const videos = room.video({ trackId: "camera" }).subscribe();
 const audio = room.audio().subscribe();
 assert.equal(audio.state().status, CollectionStatus.Waiting);
