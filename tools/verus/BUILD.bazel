@@ -8,7 +8,8 @@ py_library(
     name = "checked_proof",
     srcs = ["checked_proof.py"],
     imports = ["."],
-    deps = ["//tools:proof_receipt"],
+    testonly = True,
+    deps = ["//tools:proof_receipt", "//tools:proof_resources"],
     visibility = [
         "//agents/pulsebeam-agent-core:__pkg__",
         "//crates/pulsebeam:__pkg__",

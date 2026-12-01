@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, allocated_pointer_guard, check_report,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 BASE = (
     "exact acceptance and error partition",
@@ -98,7 +99,10 @@ def main():
     binding = Binding(source, leaf, *digests)
     output = receipts / f"{harness}.json"
     require(not output.exists() and binding.matches(), f"{harness}: proof inputs are not fresh")
-    result = run([bin_dir / "kani", source, *flags, "--export-json", output], cwd, env)
+    result = measure(
+        [bin_dir / "kani", source, *flags, "--export-json", output],
+        role=harness, cwd=cwd, env=env,
+    )
     record(receipts, harness, result)
     cost = qualify(result, output, binding, harness, assertions, covers)
     rtcp = harness == "compound_iteration"

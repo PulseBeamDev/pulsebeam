@@ -12,6 +12,7 @@ import shutil
 import subprocess
 
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 HARNESS = "extend_across_wrap"
@@ -301,7 +302,10 @@ def main():
         require(binding.matches(), f"{name}: could not stage the declared proof inputs")
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse an existing report")
-        result = run([bin_dir / "kani", source, *flags, "--unwind", str(bound), "--export-json", output], cwd, env)
+        result = measure(
+            [bin_dir / "kani", source, *flags, "--unwind", str(bound), "--export-json", output],
+            role=name, cwd=cwd, env=env,
+        )
         record(receipts, name, result)
         require(output.is_file(), f"{name}: Kani did not export a verification result")
         report = json.loads(output.read_text())

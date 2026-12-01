@@ -143,16 +143,15 @@ py_test(
     srcs = ["workflow-contract.py"],
     main = "workflow-contract.py",
     args = [
-        "--unrouted-formal-members", "$(rootpath //:unrouted_formal_members)",
         "--ci-workflow", "$(rootpath //:.github/workflows/ci.yml)",
         "$(rootpaths //:workflow_inputs)",
     ],
-    data = ["//:unrouted_formal_members", "//:.github/workflows/ci.yml", "//:workflow_inputs"],
+    data = ["//:.github/workflows/ci.yml", "//:workflow_inputs"],
 )
 
 py_binary(
     name = "check_qa_evidence",
-    srcs = ["qa_evidence.py", "release_qa_evidence.py"],
+    srcs = ["qa_cost.py", "qa_evidence.py", "release_qa_evidence.py"],
     main = "qa_evidence.py",
     deps = [":proof_receipt", "//crates/pulsebeam-simulator:media_qualification_lib"],
 )
@@ -161,6 +160,14 @@ py_test(
     name = "qa_evidence_contract",
     srcs = ["qa_evidence_contract.py", "qa_evidence.py"],
     main = "qa_evidence_contract.py",
+    size = "small",
+    deps = [":proof_receipt"],
+)
+
+py_test(
+    name = "qa_cost_contract",
+    srcs = ["qa_cost.py", "qa_cost_contract.py", "qa_evidence.py"],
+    main = "qa_cost_contract.py",
     size = "small",
     deps = [":proof_receipt"],
 )
@@ -236,11 +243,19 @@ py_library(
     imports = ["."],
 )
 
+py_library(
+    name = "proof_resources",
+    srcs = ["proof_resources.py"],
+    imports = ["."],
+    testonly = True,
+    visibility = ["//crates/pulsebeam:__pkg__", "//crates/pulsebeam-clock:__pkg__", "//tools/verus:__pkg__"],
+)
+
 py_test(
     name = "proof_receipt_contract",
     srcs = ["tests/proof_receipt_test.py"],
     main = "tests/proof_receipt_test.py",
-    deps = [":proof_receipt"],
+    deps = [":proof_receipt", ":proof_resources"],
 )
 
 test_suite(
@@ -268,7 +283,8 @@ py_library(
     name = "kani_runner",
     srcs = ["kani/host_contract.py"],
     imports = ["kani"],
-    deps = [":proof_receipt"],
+    testonly = True,
+    deps = [":proof_receipt", ":proof_resources"],
 )
 
 standalone_kani_test(

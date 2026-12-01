@@ -7,9 +7,10 @@ from pathlib import Path
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 OWNER = "//crates/pulsebeam-feedback:flight_conservation_proof"
 HARNESS = "retire_flight_charge"
@@ -53,7 +54,7 @@ def main():
                           tuple((file, digests[path]) for path, file in bound.items() if file in (args.sender, args.feedback)))
         exported = outputs / f"{case}.json"
         require(binding.matches() and not exported.exists(), "stale proof input or output")
-        result = run([bin_dir / "kani", harness, *FLAGS, "--export-json", exported], work, env)
+        result = measure([bin_dir / "kani", harness, *FLAGS, "--export-json", exported], case, cwd=work, env=env)
         record(outputs, case, result)
         require(result.returncode == int(control) and exported.is_file(), f"{case}: wrong proof result")
         checks, resources = check_report(json.loads(exported.read_text()), binding, HARNESS,

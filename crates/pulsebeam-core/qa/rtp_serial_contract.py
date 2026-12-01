@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, internal_infeasible,
-    named_checks, record, require, run, sha256, stage_toolchain,
+    named_checks, record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 HARNESSES = ("exact_u16", "exact_u32")
@@ -70,7 +71,8 @@ def main():
             report = receipts / f"{name}.json"
             require(not report.exists(), f"{name}: refusing to reuse a report")
             proof_env = env | ({"RUSTFLAGS": f"{env['RUSTFLAGS']} --cfg rtp_wrong_half"} if wrong_half else {})
-            result = run([bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", report], cwd, proof_env)
+            result = measure([bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", report],
+                             name, cwd=cwd, env=proof_env)
             record(receipts, name, result)
             require(report.is_file(), f"{name}: Kani did not export a verification report")
             measured = check_obligations(json.loads(report.read_text()), result, binding, harness, wrong_half=wrong_half)

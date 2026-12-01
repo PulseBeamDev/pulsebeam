@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 CLAIMS = {
     "required_bits": (
@@ -53,8 +54,10 @@ def stage(cwd, inputs, digests, *, missing_high_bit=False):
 def evaluate(bin_dir, env, receipts, name, harness, binding, *, negative=False):
     report = receipts / f"{name}.json"
     require(binding.matches() and not report.exists(), f"{name}: wrong proof inputs")
-    result = run([bin_dir / "kani", binding.source, "--harness", harness, *FLAGS,
-                  "--export-json", report], binding.source.parent, env)
+    result = measure(
+        [bin_dir / "kani", binding.source, "--harness", harness, *FLAGS, "--export-json", report],
+        role=name, cwd=binding.source.parent, env=env,
+    )
     record(receipts, name, result)
     require(result.returncode == int(negative) and report.is_file(), f"{name}: wrong Kani outcome")
     return check_report(json.loads(report.read_text()), binding, harness,

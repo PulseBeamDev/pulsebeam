@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 COMPLETION = "only an exact live assembly moves bytes and creates the matching receipt"
@@ -132,7 +133,10 @@ def main():
         binding = Binding(source, leaf, digests[0], sha256(leaf) if early else digests[1], ((args.adapter, digests[2]),))
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
-        result = run([bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output], cwd, env)
+        result = measure(
+            [bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output],
+            role=name, cwd=cwd, env=env,
+        )
         record(receipts, name, result)
         require(output.is_file(), f"{name}: Kani did not export a verification report")
         measured = check_obligations(result, json.loads(output.read_text()), binding, harness, early=early)

@@ -259,6 +259,45 @@ place; test counts are not an achievement. These are design and review duties,
 not flaky wall-clock assertions. Existing required gates still apply until an
 explicit migration removes their obsolete proof.
 
+### Compare QA costs
+
+Pin the clean before-image and candidate, exact owner selections, reached
+workload, host, and concurrency before comparing cost. Keep a separate reviewed
+scope file outside the evidence bundle. Match existing workloads and record
+truly new obligations separately. Prefer retained pre-change measurements. If
+an approved comparison permits a missing sample to be rerun, use the untouched
+before-image and record its actual collection time as retrospective.
+
+Run at least three uncached tests per side with the build warmed. Record cold
+construction, cache hits, and the same edit invalidation separately. Pin a
+Rust crate that is built by both revisions. For the invalidation sample only,
+set its `per_crate_rustc_flag` to `-Cdebuginfo=limited` and pin the owners
+expected to rerun. Confirm that the crate compiled locally rather than being
+fetched from cache and that unaffected owners reused their original attempts.
+Use `--test_env=GO_TEST_WRAP_TESTV=1` for both sides when the suite includes Go
+conformance tests so their XML records the test cases. Keep the same-run Bazel
+event stream, profile, test outputs, elapsed time, and peak RSS.
+On Linux, formal owners write per-command elapsed time, exit status, and peak
+RSS under `proof-resources/` in the same test output archive as the proof.
+Retain those archives and pin the expected roles and exit statuses in the
+scope, including nonzero negative controls. Keep runs serial on the same
+reference host. The checker reports the formal tier's added median
+critical-path time without a fixed cutoff. Peak RSS remains capped at 4 GiB
+per proof process.
+
+Check the retained bundle from the clean candidate checkout:
+
+```sh
+PB_QA_COST_SCOPE=/path/to/reviewed-scope.json \
+  ./bazel run --config=local //tools:check_qa_evidence -- \
+  --stage=cost --artifacts=/path/to/measured-cost-bundle
+```
+
+The checker compares reached coverage, warm medians, and edit invalidation.
+It reports its own elapsed time and peak RSS separately. A passing checker
+unit test is not a cost comparison; missing or incomparable measurements leave
+the comparison incomplete.
+
 ### Client QA boundaries
 
 | Behavior | Authoritative proof | Fidelity limit |

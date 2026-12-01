@@ -49,7 +49,7 @@ py_test(
     main = AFFINE_PROOF,
     args = ["$(rootpath :unit_tests)"] + ["$(rootpath :%s)" % path for path in AFFINE_PROOF_INPUTS],
     data = [":unit_tests"] + AFFINE_PROOF_INPUTS,
-    deps = ["//tools:proof_receipt"],
+    deps = ["//tools:proof_receipt", "//tools:proof_resources"],
 )
 
 # The caller-clocked lifecycle gate reuses the production crate's owner tests.

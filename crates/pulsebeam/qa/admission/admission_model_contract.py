@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 DOMAIN = """\
@@ -203,10 +204,10 @@ def run(tlc, model, output, check, imports=(), *, user_file=None):
         if user_file is not None:
             command.extend(["-userFile", str(user_file)])
         command.append(source.stem)
+        role = f"tlc-{check.module}-{check.name}".lower().replace("_", "-")
         start = time.monotonic_ns()
         try:
-            result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=45)
+            result = measure(command, role, cwd=root, timeout=45, merge_stderr=True)
             log, exit_code = result.stdout, result.returncode
         except subprocess.TimeoutExpired as error:
             log = (error.stdout or b"").decode(errors="replace")

@@ -5,9 +5,9 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
 from admission_model_contract import Check, parse, publish, require, run
+from proof_resources import measure
 
 
 EXCHANGE = "cluster::mesh::exchange::refinement::exchange_owner_edges"
@@ -15,8 +15,8 @@ ADAPTER = "control::controller::peer_ownership::provisioned::mesh_refinement::re
 
 
 def owner_rows(binary, test, output, prefix):
-    result = subprocess.run([binary, "--exact", test, "--nocapture"], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    role = "rust-" + prefix.lower().replace("_", "-")
+    result = measure([binary, "--exact", test, "--nocapture"], role, timeout=20, merge_stderr=True)
     (output / f"{prefix}.log").write_text(result.stdout)
     require(result.returncode == 0 and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.M),
             f"{test}: expected exactly one passing test; see {prefix}.log\n{result.stdout[-3000:]}")

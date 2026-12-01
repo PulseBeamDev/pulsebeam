@@ -7,9 +7,10 @@ from pathlib import Path
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 PACKAGE = "crates/pulsebeam-core"
 OWNER = "//crates/pulsebeam-core:media_identity_window_proof"
@@ -70,7 +71,7 @@ def main():
         require(binding.matches(), "staged proof inputs do not match")
         output = receipts / f"{name}.json"
         require(not output.exists(), "unexpected stale proof output")
-        result = run([bin_dir / "kani", harness, *FLAGS, "--export-json", output], work, env)
+        result = measure([bin_dir / "kani", harness, *FLAGS, "--export-json", output], name, cwd=work, env=env)
         record(receipts, name, result)
         require(result.returncode == int(control) and output.is_file(), f"{name}: proof did not run as expected")
         checked = check_case(json.loads(output.read_text()), binding, control)

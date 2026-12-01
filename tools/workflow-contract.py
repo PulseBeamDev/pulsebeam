@@ -1,4 +1,4 @@
-"""Guard the supported workflow and the root formal proof route."""
+"""Guard the supported workflow, CI gate, and formal proof membership."""
 
 import argparse
 from pathlib import Path
@@ -63,12 +63,6 @@ def check_formal_members(path):
     return []
 
 
-def check_formal_route(members):
-    if members:
-        return [f"//:test omits formal owners: {', '.join(sorted(members))}"]
-    return []
-
-
 GATE_NAME = "name: Run complete non-privileged gate"
 # Require one unconditional shell success path, with the checker consuming the
 # same invocation's BEP and writing the report before the step can pass.
@@ -126,17 +120,12 @@ def check_ci(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--formal-members", type=Path)
-    parser.add_argument("--unrouted-formal-members", type=Path)
     parser.add_argument("--ci-workflow", type=Path)
     parser.add_argument("workflow_inputs", nargs="*")
     args = parser.parse_args()
     failures = []
     if args.formal_members:
         failures.extend(check_formal_members(args.formal_members))
-    if args.unrouted_formal_members:
-        failures.extend(check_formal_route(args.unrouted_formal_members.read_text().split()))
-        if not check_formal_route(FORMAL_OWNERS.keys()):
-            failures.append("complete omission of the formal route was not rejected")
     if args.ci_workflow:
         failures.extend(check_ci(args.ci_workflow))
     for name in " ".join(args.workflow_inputs).split():

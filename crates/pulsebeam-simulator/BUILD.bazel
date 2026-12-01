@@ -302,7 +302,6 @@ py_test(
     args = ["$(rootpath :sim_binary)", "$(rootpath src/tests/locked-corpus.json)"],
     data = [":sim_binary", "src/tests/locked-corpus.json"],
     size = "small",
-    tags = ["manual"],
 )
 
 # Focused receipt qualification only. media_fast already runs both scenarios.

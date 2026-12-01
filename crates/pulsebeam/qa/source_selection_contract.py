@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 OWNER = "//crates/pulsebeam:source_selection_kernel_proof"
@@ -68,7 +69,10 @@ def main():
         binding = Binding(harness, leaf, harness_sha, sha256(leaf), ((args.adapter, adapter_sha),))
         output = receipts / f"{label}.json"
         require(binding.matches() and not output.exists(), "proof inputs changed or stale report exists")
-        result = run([bin_dir / "kani", harness, *FLAGS, "--export-json", output], work, env)
+        result = measure(
+            [bin_dir / "kani", harness, *FLAGS, "--export-json", output],
+            role=label, cwd=work, env=env,
+        )
         record(receipts, label, result)
         require(result.returncode == int(negative) and output.is_file(), "selection proof did not run")
         measured = obligations(json.loads(output.read_text()), binding, negative)

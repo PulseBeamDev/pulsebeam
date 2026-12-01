@@ -2,12 +2,13 @@
 
 import argparse
 from dataclasses import replace
+import hashlib
 import os
 from pathlib import Path
 import re
-import subprocess
 
 from admission_model_contract import Check, publish, require, run
+from proof_resources import measure
 
 
 SAFETY = ("TypeOK", "OwnerAgreement", "DurablePublication", "MonotoneAuthority")
@@ -18,8 +19,11 @@ HANDOFF = "cluster::admission::handoff_tests::regional_boot_delayed_delivery_sur
 
 
 def exact_test(binary, test):
-    result = subprocess.run([binary, "--exact", test, "--nocapture"], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+    # Keep roles within the helper's 64-character limit without losing the full path's identity.
+    leaf = test.rsplit("::", 1)[-1].replace("_", "-")
+    suffix = hashlib.sha256(test.encode()).hexdigest()[:12]
+    role = f"rust-{leaf[:46]}-{suffix}"
+    result = measure([binary, "--exact", test, "--nocapture"], role, timeout=20, merge_stderr=True)
     print(result.stdout)
     require(result.returncode == 0 and re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", result.stdout, re.M),
             f"{test}: expected exactly one passing Rust test")

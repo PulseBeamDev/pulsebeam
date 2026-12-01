@@ -9,6 +9,7 @@ import sys
 
 from admission_model_contract import Check, require, run
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 INVARIANTS = ("TypeOK", "LiveOwnerWasIssued", "ExactLookup", "TransitionAgreement")
@@ -21,7 +22,16 @@ def main():
     control = replace(check, name="ice_ownership_overlap", invariants=("NoOverlapWitness",),
                       violation="NoOverlapWitness")
     imported = output / "IceOwnershipRust.tla"
-    imported.write_bytes(subprocess.check_output([table], timeout=10))
+    try:
+        table_result = measure([table], "rust-ice-ownership-table", timeout=10)
+    except subprocess.TimeoutExpired as error:
+        if error.stderr:
+            sys.stderr.buffer.write(error.stderr)
+        raise
+    if table_result.stderr:
+        sys.stderr.write(table_result.stderr)
+    table_result.check_returncode()
+    imported.write_bytes(table_result.stdout.encode("utf-8"))
     observed, evidence, elapsed_ms = run(tlc, model, output, check, (imported,))
     control_run, _, control_ms = run(tlc, model, output, control, (imported,))
     require(evidence["distinct"] == 3249, "incomplete finite ownership state space")

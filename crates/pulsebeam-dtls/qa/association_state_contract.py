@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 OWNER = "//crates/pulsebeam-dtls:association_state_proof"
@@ -113,7 +114,7 @@ def main():
         require(binding.matches(), f"{name}: staged proof inputs changed")
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
-        result = run([bin_dir / "kani", source, *FLAGS, "--export-json", output], cwd, env)
+        result = measure([bin_dir / "kani", source, *FLAGS, "--export-json", output], name, cwd=cwd, env=env)
         record(receipts, name, result)
         require(output.is_file(), f"{name}: missing Kani report")
         measured = check_obligations(json.loads(output.read_text()), result, binding, bypass_pin=bypass_pin)

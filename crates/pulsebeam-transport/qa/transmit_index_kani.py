@@ -7,9 +7,10 @@ from pathlib import Path
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, allocated_pointer_guard, check_report,
-    named_checks, record, require, run, sha256, stage_toolchain,
+    named_checks, record, require, sha256, stage_toolchain,
 )
 from proof_receipt import candidate_sha256, proof_identity, write_receipt
+from proof_resources import measure
 
 SOURCES = {
     "harness": "qa/transmit_index_proof.rs",
@@ -125,7 +126,10 @@ def main():
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
         flags = ARRAY_FLAGS if harness == "wan_window" else ()
-        result = run([bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output, *flags], cwd, env)
+        result = measure(
+            [bin_dir / "kani", source, "--harness", harness, *FLAGS, "--export-json", output, *flags],
+            role=name, cwd=cwd, env=env,
+        )
         record(receipts, name, result)
         require(output.is_file(), f"{name}: Kani did not export a report")
         return check_case(json.loads(output.read_text()), result, binding, harness, expected_failure)

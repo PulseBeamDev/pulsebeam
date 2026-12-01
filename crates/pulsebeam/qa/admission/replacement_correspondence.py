@@ -7,11 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 
 from admission_model_contract import admission_check, require, run
+from proof_resources import measure, measure_self
 
 
 # Names are distinct TLC model values. Numeric identities are typed by their
@@ -315,7 +315,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="replacement-correspondence-", dir=os.environ["TEST_TMPDIR"]) as temp:
         root = Path(temp).resolve()
         edge_view = root / "replacement-edge-view.json"
-        subprocess.run([executable, edge_view], cwd=root, check=True, timeout=20)
+        exported = measure([executable, edge_view], "rust-edge-view", cwd=root, timeout=20)
+        print(exported.stdout, end="")
+        print(exported.stderr, end="", file=sys.stderr)
+        exported.check_returncode()
         observed, counts, elapsed_ms = run(tlc, capture, out, check, (model,), user_file=root / "tlc-edges")
         executable_graph = read_executable(edge_view)
         tla_graph = read_tlc(root / "tlc-edges", counts)
@@ -336,4 +339,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with measure_self("graph-comparison"):
+        main()

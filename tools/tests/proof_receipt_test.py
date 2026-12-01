@@ -2,11 +2,16 @@
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from proof_receipt import ReceiptError, candidate_sha256, check_receipts, proof_identity, write_receipt
+from proof_resources import measure
 
 
 class ProofReceiptTest(unittest.TestCase):
@@ -46,6 +51,29 @@ class ProofReceiptTest(unittest.TestCase):
         changed[2]["status"] = "incomplete"
         with self.assertRaisesRegex(ReceiptError, "//fixture:verus: incomplete proof outcome"):
             check_receipts(changed, self.expected)
+
+
+@unittest.skipUnless(sys.platform == "linux", "resource evidence is collected on Linux")
+class ProofResourceTest(unittest.TestCase):
+    def test_same_child_status_io_and_rss(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": root}):
+            result = measure([sys.executable, "-c", "import sys; print(sys.stdin.read()); print('control', file=sys.stderr); sys.exit(7)"],
+                             "negative", input="x" * (128 * 1024))
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (7, "x" * (128 * 1024) + "\n", "control\n"))
+            observed = json.loads((Path(root) / "proof-resources/negative.json").read_text())
+            self.assertEqual(observed["exit_status"], 7)
+            self.assertGreater(observed["peak_rss_kib"], 0)
+            self.assertGreater(observed["elapsed_us"], 0)
+            self.assertLessEqual(observed["start_ms"], observed["finish_ms"])
+
+    def test_timeout_never_writes_a_completed_record(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"TEST_UNDECLARED_OUTPUTS_DIR": root}):
+            with self.assertRaises(subprocess.TimeoutExpired) as timeout:
+                measure([sys.executable, "-c", "import time; print('working', flush=True); time.sleep(60)"],
+                        "timed-out", timeout=0.5, merge_stderr=True)
+            self.assertEqual(timeout.exception.stdout, b"working\n")
+            self.assertIsNone(timeout.exception.stderr)
+            self.assertFalse((Path(root) / "proof-resources").exists())
 
 
 if __name__ == "__main__":

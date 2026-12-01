@@ -11,6 +11,7 @@ import shutil
 import subprocess
 
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 VERSION = "0.2026.11.22.1ce6a59"
@@ -228,7 +229,7 @@ def run_claim(claim, *, fragments=(), compose=None):
     cost = {}
     for name, source, false_line in (("positive", proof_source, None), ("negative", false_source, line)):
         log_dir = receipt / name
-        result = run([driver, *proof_flags, "--log-dir", log_dir, source], root, proof_env)
+        result = measure([driver, *proof_flags, "--log-dir", log_dir, source], name, cwd=root, env=proof_env)
         record(receipt, name, result)
         cost[name] = check_result(result, source, log_dir, claim, false_line=false_line)
         if name == "positive" and claim.qualify_host:
@@ -258,13 +259,13 @@ def run_claim(claim, *, fragments=(), compose=None):
 
 def qualify_host(args, driver, proof_flags, root, receipt, env, proof_env, claim, source_bytes):
     missing_solver = root / "qualification-missing-z3"
-    broken = run([driver, *proof_flags, "--log-dir", receipt / "solver-error", args.source], root,
-                 proof_env | {"VERUS_Z3_PATH": str(missing_solver)})
+    broken = measure([driver, *proof_flags, "--log-dir", receipt / "solver-error", args.source],
+                     "solver-error", cwd=root, env=proof_env | {"VERUS_Z3_PATH": str(missing_solver)})
     record(receipt, "solver-error", broken)
     expect_rejection("solver-error", "the pinned Verus solver could not start",
                      lambda: check_result(broken, args.source, receipt / "solver-error", claim))
 
-    erased = run([args.erased], root, env)
+    erased = measure([args.erased], "stable-erased", cwd=root, env=env)
     record(receipt, "stable-erased", erased)
     require(erased.returncode == 0, "the stable erased source failed its boundary cases")
     require(source_bytes == erased.stdout.encode() == args.source.read_bytes(),

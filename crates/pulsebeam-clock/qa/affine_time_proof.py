@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from proof_receipt import proof_identity, require, write_receipt
+from proof_resources import measure, measure_self
 
 
 OWNER = "//crates/pulsebeam-clock:affine_time_proof"
@@ -172,7 +173,7 @@ def probe(binary, cases):
     listing = subprocess.check_output([*cmd, "--list", "--format", "terse"], text=True)
     require(listing.strip() == f"{PROBE}: test", f"missing exact clock probe: {listing!r}")
     inputs = "".join(f"{op} {' '.join(map(str, operands))}\n" for _, op, operands, _ in cases)
-    result = subprocess.run([*cmd, "--nocapture"], input=inputs, text=True, capture_output=True, check=False)
+    result = measure([*cmd, "--nocapture"], "shipped-probe", input=inputs, timeout=None)
     require(result.returncode == 0, f"shipped clock probe failed: {result.stdout[-1000:]}\n{result.stderr}")
     observed = [row.split(maxsplit=2)[1:] for row in result.stdout.splitlines() if row.startswith("affine-result ")]
     require(len(observed) == len(cases), f"clock probe returned {len(observed)} of {len(cases)} cases")
@@ -232,4 +233,5 @@ def main(binary, *source_names):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), *sys.argv[2:])
+    with measure_self("rational-grid"):
+        main(Path(sys.argv[1]), *sys.argv[2:])

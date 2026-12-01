@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, check_report, named_checks,
-    record, require, run, sha256, stage_toolchain,
+    record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 HARNESS = "preserves_grant_scope"
@@ -85,8 +86,8 @@ def main():
         require(not report.exists(), "refusing to reuse a report")
         proof_env = env | ({"RUSTFLAGS": f"{env['RUSTFLAGS']} --cfg grant_projection_wrong_scope"}
                            if widened else {})
-        result = run([bin_dir / "kani", source, "--harness", HARNESS, *FLAGS, "--export-json", report],
-                     cwd, proof_env)
+        result = measure([bin_dir / "kani", source, "--harness", HARNESS, *FLAGS, "--export-json", report],
+                         name, cwd=cwd, env=proof_env)
         record(receipts, name, result)
         require(report.is_file(), "Kani did not export a verification report")
         measured = check_obligations(json.loads(report.read_text()), result, binding, widened=widened)

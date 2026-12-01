@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, allocated_pointer_guard, check_report,
-    named_checks, record, require, run, sha256, stage_toolchain,
+    named_checks, record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 HARNESS = "replay_boundary_vectors"
 ASSERTION = "boundary vector matches decision and exact next state"
@@ -70,7 +71,10 @@ def main():
         require(binding.matches(), f"{name}: could not bind staged sources")
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
-        result = run([bin_dir / "kani", source, *flags, "--export-json", output], cwd, env)
+        result = measure(
+            [bin_dir / "kani", source, *flags, "--export-json", output],
+            role=name, cwd=cwd, env=env,
+        )
         record(receipts, name, result)
         require(output.is_file(), f"{name}: Kani did not export a verification report")
         observed = check_vectors(json.loads(output.read_text()), result, binding, mutant=mutant)

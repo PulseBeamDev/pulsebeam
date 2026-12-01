@@ -8,9 +8,10 @@ import shutil
 
 from host_contract import (
     Binding, RUSTC, TRIPLE, add_tool_arguments, allocated_pointer_guard, check_report,
-    named_checks, record, require, run, sha256, stage_toolchain,
+    named_checks, record, require, sha256, stage_toolchain,
 )
 from proof_receipt import proof_identity, write_receipt
+from proof_resources import measure
 
 
 HARNESS = "rtp_sequence_byte_order"
@@ -80,7 +81,10 @@ def main():
         output = receipts / f"{name}.json"
         require(not output.exists(), f"{name}: refusing to reuse a report")
         proof_env = env | ({"RUSTFLAGS": f"{env['RUSTFLAGS']} --cfg packet_reverse_order"} if reversed_order else {})
-        result = run([bin_dir / "kani", source, *flags, "--export-json", output], cwd, proof_env)
+        result = measure(
+            [bin_dir / "kani", source, *flags, "--export-json", output],
+            role=name, cwd=cwd, env=proof_env,
+        )
         record(receipts, name, result)
         require(output.is_file(), f"{name}: Kani did not export a verification report")
         measured = check_sequence_report(json.loads(output.read_text()), result, binding, reversed_order=reversed_order)

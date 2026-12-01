@@ -366,16 +366,21 @@ REGIONAL_MANIFEST = r"regional-replay-[^/]+/nominal/" + SIM_MANIFEST
 REQUIRED_CHECKS = {
     "//agents/pulsebeam-agent-core:unit_tests",
     "//crates/pulsebeam:cluster_tests",
+    "//crates/pulsebeam:replacement_correspondence",
     "//crates/pulsebeam:transport_conformance",
     "//crates/pulsebeam:unit_tests",
     "//crates/pulsebeam-clock:unit_tests",
     "//crates/pulsebeam-core:core_wire_values",
+    "//crates/pulsebeam-core:dd_eligibility_histories",
+    "//crates/pulsebeam-core:dd_projection_wire_owner",
     "//crates/pulsebeam-core:unit_tests",
     "//crates/pulsebeam-link:unit_tests",
     "//crates/pulsebeam-membership:unit_tests",
     "//crates/pulsebeam-rtc:negotiation_offer_boundary",
     "//crates/pulsebeam-rtc:unit_tests",
+    "//crates/pulsebeam-simulator:scenario_driver_contract",
     "//crates/pulsebeam-transport:unit_tests",
+    "//crates/pulsebeam-udp:transport_conformance",
     "//server/auth:contract",
     "//tools:qa_evidence_contract",
     "//tools:workflow_contract",
@@ -466,7 +471,7 @@ SINGLETONS = {
     "started": "started", "buildMetadata": "buildMetadata", "workspaceStatus": "workspaceStatus",
     "optionsParsed": "optionsParsed", "pattern": "expanded", "buildFinished": "finished",
 }
-EVENTS = SINGLETONS.keys() | {"configuration", "targetConfigured", "targetCompleted", "testSummary", "testResult"}
+EVENTS = SINGLETONS.keys() | {"configuration", "structuredCommandLine", "targetConfigured", "targetCompleted", "testSummary", "testResult"}
 
 
 def unique_object(pairs):
@@ -948,20 +953,23 @@ def check_media(path, workspace, *, exercise_missing_claim_control=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("ci", REGIONAL_STAGE, MEDIA_STAGE, "native-release"), default="ci")
+    parser.add_argument("--stage", choices=("ci", REGIONAL_STAGE, MEDIA_STAGE, "native-release", "cost"), default="ci")
     parser.add_argument("--bep", type=Path)
     parser.add_argument("--artifacts", type=Path)
+    parser.add_argument("--cost-scope", type=Path, help="independently reviewed scope for cost (or PB_QA_COST_SCOPE)")
     parser.add_argument("--candidate")
     parser.add_argument("--invocation-id")
     parser.add_argument("--workspace", type=Path, default=Path(os.environ.get("BUILD_WORKSPACE_DIRECTORY", Path.cwd())))
     parser.add_argument("--report", type=Path)
     parser.add_argument("--exercise-missing-claim-control", action="store_true")
     args = parser.parse_args()
-    if args.stage == "native-release":
+    if args.stage in {"native-release", "cost"}:
         if args.artifacts is None or args.bep is not None:
-            parser.error("native-release requires --artifacts instead of --bep")
+            parser.error(f"{args.stage} requires --artifacts instead of --bep")
     elif args.bep is None or args.artifacts is not None:
         parser.error("this stage requires --bep instead of --artifacts")
+    if args.cost_scope is not None and args.stage != "cost":
+        parser.error("--cost-scope applies only to cost")
     if args.stage == "ci":
         if not (args.candidate and args.invocation_id and args.report):
             parser.error("CI requires --candidate, --invocation-id and --report")
@@ -974,6 +982,12 @@ def main():
             from release_qa_evidence import check_release
 
             report = check_release(args.artifacts, args.workspace)
+        elif args.stage == "cost":
+            from qa_cost import SCOPE_ENV, check_cost
+
+            scope_file = os.environ.get(SCOPE_ENV)
+            scope = args.cost_scope or (Path(scope_file) if scope_file else None)
+            report = check_cost(args.artifacts, scope, args.workspace)
         elif args.stage == "ci":
             report = check(args.bep, args.candidate, args.invocation_id, args.workspace)
         else:
@@ -984,13 +998,18 @@ def main():
             with args.report.open("x") as stream:
                 json.dump(report, stream, sort_keys=True, indent=2)
                 stream.write("\n")
-    except (BadZipFile, KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+    except (BadZipFile, KeyError, OSError, RuntimeError, TypeError, ValueError, re.error, subprocess.CalledProcessError) as error:
         print(f"QA evidence rejected: {error}", file=sys.stderr)
         return 1
     if args.exercise_missing_claim_control:
         print(f"Missing-claim control rejected: {report['missing_claim_control']}")
     suffix = f": {args.report}" if args.report is not None else ""
-    print(f"QA evidence checked for {len(report['tests'])} configured tests{suffix}")
+    if args.stage == "cost":
+        medians = {name: item["warm_median_seconds"] for name, item in report["workloads"].items()}
+        print(f"QA cost evidence checked{suffix}")
+        print(json.dumps({"warm_median_seconds": medians, "checker_profile": report["checker_profile"]}, sort_keys=True))
+    else:
+        print(f"QA evidence checked for {len(report['tests'])} configured tests{suffix}")
     return 0
 
 

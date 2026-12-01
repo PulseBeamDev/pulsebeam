@@ -886,7 +886,9 @@ fn native_state_data_lifetimes_route_and_retire_exact_receivers_same_shard() {
 #[test]
 #[ignore = "collected by the admission refinement gate"]
 fn plain_rtc_install_witness() -> anyhow::Result<()> {
-    super::common::publish_install_witness("rtc", || prove_native_state_data_lifetimes(1))
+    super::common::publish_install_witness("rtc", || {
+        sdp::prove_joined_rtc_install().expect("room-joined WHIP installation");
+    })
 }
 
 fn prove_native_state_data_lifetimes(shards: usize) {

@@ -321,6 +321,17 @@ pub(in crate::tests) async fn require_camera_sdp(
     wait_sdp_dtls(peer, mid.as_bytes()).await
 }
 
+async fn join_whip_camera(peer: &PeerConnection, server: IpAddr) -> anyhow::Result<SdpResource> {
+    connect_sdp_peer(
+        peer,
+        server,
+        WHIP_CAMERA,
+        CAMERA_OWNER,
+        &["join", "publish"],
+    )
+    .await
+}
+
 async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> anyhow::Result<()> {
     use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
 
@@ -342,14 +353,7 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
     )?;
     anyhow::ensure!(receiver.descriptions()?.current_remote.is_none());
     let (mut publisher, source, sender) = camera(&factory, SendOnly, b"1", b"42001f")?;
-    let whip = connect_sdp_peer(
-        &publisher,
-        server,
-        WHIP_CAMERA,
-        CAMERA_OWNER,
-        &["join", "publish"],
-    )
-    .await?;
+    let whip = join_whip_camera(&publisher, server).await?;
     require_camera_sdp(&publisher, &sender, &whip, SendOnly).await?;
     for frame in 1..=8 {
         push_camera(&source, frame, 40)?;
@@ -504,7 +508,20 @@ fn public_rtc_cross_shard() -> anyhow::Result<()> {
     prove_public_rtc(2)
 }
 
+enum PublicRtcCase {
+    JoinedInstall,
+    Media,
+}
+
 fn prove_public_rtc(shards: usize) -> anyhow::Result<()> {
+    run_public_rtc(shards, PublicRtcCase::Media)
+}
+
+pub(super) fn prove_joined_rtc_install() -> anyhow::Result<()> {
+    run_public_rtc(1, PublicRtcCase::JoinedInstall)
+}
+
+fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
     let seed = super::super::common::sim_seed();
     let _clocks = crate::sim_clock::SimClocksGuard::init();
     crate::sim_rand::set_thread_rng(seed);
@@ -525,12 +542,23 @@ fn prove_public_rtc(shards: usize) -> anyhow::Result<()> {
     sim.client(client, async move {
         let host = NativeHost::bind(client)?;
         let (_, _lease) = host.runtime()?;
-        prove_h264(&host, server, shards > 1)
-            .await
-            .context("WHIP/WHEP H.264")?;
-        audio::prove_whip_whep_opus(&host, server, shards > 1)
-            .await
-            .context("WHIP/WHEP Opus")?;
+        match case {
+            PublicRtcCase::JoinedInstall => {
+                let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
+                let (mut publisher, _source, _sender) =
+                    camera(&factory, RtpTransceiverDirection::SendOnly, b"1", b"42001f")?;
+                join_whip_camera(&publisher, server).await?.delete().await?;
+                publisher.close()?;
+            }
+            PublicRtcCase::Media => {
+                prove_h264(&host, server, shards > 1)
+                    .await
+                    .context("WHIP/WHEP H.264")?;
+                audio::prove_whip_whep_opus(&host, server, shards > 1)
+                    .await
+                    .context("WHIP/WHEP Opus")?;
+            }
+        }
         Ok(())
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))

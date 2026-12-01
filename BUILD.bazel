@@ -1,3 +1,4 @@
+load("//tools:qa-gate.bzl", "qa_test_gate")
 load("//tools:rust-metadata.bzl", "CARGO_METADATA_INPUTS")
 load("@bazel_skylib//rules:build_test.bzl", "build_test")
 
@@ -35,6 +36,7 @@ test_suite(
     name = "check",
     tests = ["//%s:%s" % (owner, check) for owner in RUST_OWNERS + ["crates/pulsebeam-simulator"] for check in ["format", "clippy"]] + [
         "//crates/pulsebeam:transport_conformance", "//crates/pulsebeam-udp:transport_conformance",
+        "//crates/pulsebeam-simulator:scenario_driver_contract",
         ":artifacts", "//agents/pulsebeam-agent-web:js_format", "//agents/pulsebeam-agent-web:js_unit_tests", "//agents/pulsebeam-agent-web:public_contract",
         "//agents/pulsebeam-agent-web:uniffi_types", "//agents/pulsebeam-agent-web:node_runtime_tests",
         "//agents/pulsebeam-agent-native:generated_api_contract",
@@ -42,6 +44,8 @@ test_suite(
         "//server/auth:fast", "//server/typescript:fast", "//server/go:fast", "//server/python:fast", "//server/rust:fast",
         "//agents/pulsebeam-agent-quic:codec_interop",
         "//release/npm:contract", "//release/npm:agent_synthetic", "//release/pypi:contract_test",
+        "//release:regional_qualification_contract", "//release:regional_stage_contract",
+        "//tools:qa_cost_contract", "//tools:release_qa_evidence_contract",
         "//tools/native_licenses:generator_test", "//tools/native_licenses:aspect_test", "//tools/native_addon_licenses:inventory_test", "//agents/pulsebeam-agent-native:node_addon_elf", "//agents/pulsebeam-agent-native:node_bindings_contract", "//crates/pulsebeam-cli:installed_foreign",
     ],
 )
@@ -51,7 +55,7 @@ test_suite(
     tests = ["//%s:unit_tests" % owner for owner in RUST_OWNERS] + [
         "//crates/pulsebeam:cluster_tests", "//crates/pulsebeam:cli_tests", "//crates/pulsebeam:selector_scan_model",
         "//crates/pulsebeam:catalog_watch_contract",
-        "//crates/pulsebeam-core:core_wire_values",
+        "//crates/pulsebeam-core:core_wire_values", "//crates/pulsebeam-core:dd_eligibility_histories", "//crates/pulsebeam-core:dd_projection_wire_owner",
         "//crates/pulsebeam-rtc:integration_tests", "//crates/pulsebeam-rtc:negotiation_offer_boundary",
         "//crates/pulsebeam-rtc:sctp_lifetime_proof", "//crates/pulsebeam-rtc/simulation:scream_differential", "//crates/pulsebeam-transport:shared_port_test",
         "//crates/pulsebeam-transport:experiment_controls", "//crates/pulsebeam-transport:presentation_tests",
@@ -82,9 +86,9 @@ test_suite(
     tags = ["slow"],
 )
 
-test_suite(
-    name = "formal",
-    tests = [
+qa_test_gate(
+    tiers = [":check", ":fast", ":slow", ":formal"],
+    formal_tests = [
         "//agents/pulsebeam-agent-core:data_assembly_proof",
         "//agents/pulsebeam-agent-core:session_effect_transition_proof",
         "//crates/pulsebeam:admission_credit_proof",
@@ -107,6 +111,7 @@ test_suite(
         "//crates/pulsebeam:regional_boot_model",
         "//crates/pulsebeam:regional_floor_proof",
         "//crates/pulsebeam:replacement_ack_refinement",
+        "//crates/pulsebeam:replacement_correspondence",
         "//crates/pulsebeam:replacement_edge_view",
         "//crates/pulsebeam:replacement_invariant_proof",
         "//crates/pulsebeam:replacement_step_proof",
@@ -136,19 +141,11 @@ test_suite(
     ],
 )
 
-test_suite(name = "test", tests = [":check", ":fast", ":slow", ":formal"])
-
 genquery(
     name = "formal_members",
     expression = "tests(//:formal)",
     scope = [":formal"],
     opts = ["--output=xml"],
-)
-
-genquery(
-    name = "unrouted_formal_members",
-    expression = "tests(//:formal) except tests(//:test)",
-    scope = [":formal", ":test"],
 )
 
 alias(name = "server", actual = "//crates/pulsebeam:server")
