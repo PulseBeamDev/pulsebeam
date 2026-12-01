@@ -19,7 +19,7 @@ pub(super) struct CachedResult {
 // footprint or an RSS bound.
 struct Allocation {
     bytes: Box<[u8]>,
-    credit: OwnedSemaphorePermit,
+    _credit: OwnedSemaphorePermit,
 }
 
 #[derive(Clone)]
@@ -34,9 +34,10 @@ impl ResultBytes {
         self.0.bytes.len()
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::disallowed_types,
-        reason = "the HTTP byte owner retains allocation credit until the final cached or delivered byte reference drops"
+        reason = "the test byte owner retains allocation credit until the final cached or delivered byte reference drops"
     )]
     pub(crate) fn into_bytes(self) -> bytes::Bytes {
         bytes::Bytes::from_owner(self)
@@ -107,7 +108,7 @@ impl ResultReservation {
         drop(released);
         ResultBytes(std::sync::Arc::new(Allocation {
             bytes,
-            credit: self.0,
+            _credit: self.0,
         }))
     }
 }

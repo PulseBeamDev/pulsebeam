@@ -494,10 +494,10 @@ impl Session {
             if installed.failed || installed.handoff.failed() {
                 return false;
             }
-            if let Some(command) = installed.handoff.command() {
-                if !installed.execute(self.serial, command.into_action(), core, events) {
-                    return false;
-                }
+            if let Some(command) = installed.handoff.command()
+                && !installed.execute(self.serial, command.into_action(), core, events)
+            {
+                return false;
             }
             self.data_runnable =
                 installed.receive_datagram(self.serial, &mut peer.connection, now, core);

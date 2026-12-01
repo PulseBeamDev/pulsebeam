@@ -141,8 +141,6 @@ impl TrackRouteAction {
 #[derive(Debug, Clone)]
 pub(crate) struct TrackDescriptor {
     pub origin: ConnectionId,
-    pub kind: crate::entity::TrackKind,
-    pub encodings: Vec<crate::track::SourceEncoding>,
 }
 
 #[derive(Debug, Clone, Default)]

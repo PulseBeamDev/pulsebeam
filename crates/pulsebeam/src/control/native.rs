@@ -287,7 +287,7 @@ pub(crate) fn receiver(
         _ => Err(wire::FailureCode::Incompatible),
     }?;
     let video = match &transport {
-        ReceiveTransport::Rtp(rtp) => rtp.video.clone(),
+        ReceiveTransport::Rtp(rtp) => rtp.video,
         ReceiveTransport::FabricData(_)
         | ReceiveTransport::QuicData(_)
         | ReceiveTransport::QuicRtp(_) => None,

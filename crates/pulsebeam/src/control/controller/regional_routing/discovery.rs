@@ -138,7 +138,8 @@ impl Discovery {
                 && batch.len().is_multiple_of(FRAME_BYTES)
                 && batch.len() <= BATCH * FRAME_BYTES
             {
-                for frame in batch.chunks_exact(FRAME_BYTES).take(budget) {
+                let (frames, _) = batch.as_chunks::<FRAME_BYTES>();
+                for frame in frames.iter().take(budget) {
                     budget = budget.saturating_sub(1);
                     self.observe(tree, frame, time);
                 }

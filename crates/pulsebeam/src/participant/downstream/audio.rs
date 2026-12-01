@@ -1,8 +1,10 @@
 use std::array;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::media::{Mid, Pt, Ssrc};
+#[cfg(test)]
 use pulsebeam_runtime::time::Instant;
 
 use crate::control::MAX_SEND_AUDIO_SLOTS;
@@ -10,7 +12,9 @@ use crate::entity::{AudioOrigin, PublicationKey};
 use crate::log::{LogCtx, plog_debug, plog_warn};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::intent::AudioIntent;
+#[cfg(test)]
 use crate::rtp::{AUDIO_FREQUENCY, RtpPacket, timeline::Timeline};
+#[cfg(test)]
 use crate::track::StreamWriter;
 use std::ops::{Deref, DerefMut};
 
@@ -26,11 +30,14 @@ use std::ops::{Deref, DerefMut};
 pub const SELECTOR_SLOTS: usize = MAX_SEND_AUDIO_SLOTS;
 
 /// A slot is dead if no packet has arrived within this window.
+#[cfg(test)]
 const DEAD_TIMEOUT: Duration = Duration::from_millis(2000);
 /// After a slot is stolen, this protects the new owner from delayed packets from the previous one.
+#[cfg(test)]
 const NEWBORN_IMMUNITY: Duration = Duration::from_millis(300);
 /// Half-life for contention power decay: keeps ranking relative without letting one quiet packet
 /// (a transient DTX/silence frame) thrash a slot.
+#[cfg(test)]
 const POWER_HALF_LIFE: Duration = Duration::from_millis(300);
 
 pub struct AudioAllocator {
@@ -77,8 +84,10 @@ impl DerefMut for DownstreamAudio {
 /// A subscriber's audio selection policy.
 pub struct Slot {
     media_index: Option<u32>,
+    #[cfg(test)]
     pt: Pt,
     mid: Mid,
+    #[cfg(test)]
     ssrc: Ssrc,
     /// Set to `true` when the slot is first provisioned for this subscriber so the
     /// very first forwarded packet carries the RTP marker bit (talk-spurt start).
@@ -90,32 +99,43 @@ pub struct Slot {
     /// speaking. Recording it here is what lets the assignment be signalled.
     occupant: Option<Occupant>,
     /// Wall-clock time of the most recent packet. `None` means never used.
+    #[cfg(test)]
     last_arrival_ts: Option<Instant>,
     /// Wall-clock time until which this slot cannot be stolen.
+    #[cfg(test)]
     immunity_expiry: Instant,
     /// Decayed power of the most recent packet, for relative ranking.
+    #[cfg(test)]
     last_power: f32,
     /// Every occupant is rewritten onto this, so a steal does not tear the stream.
+    #[cfg(test)]
     timeline: Timeline,
 }
 
 impl Slot {
-    fn new(media_index: Option<u32>, mid: Mid, ssrc: Ssrc, pt: Pt) -> Self {
+    fn new(media_index: Option<u32>, mid: Mid, _ssrc: Ssrc, _pt: Pt) -> Self {
         Self {
             media_index,
-            pt,
+            #[cfg(test)]
+            pt: _pt,
             mid,
-            ssrc,
+            #[cfg(test)]
+            ssrc: _ssrc,
             pending_marker: media_index.is_some(),
             occupant: None,
+            #[cfg(test)]
             last_arrival_ts: None,
+            #[cfg(test)]
             immunity_expiry: Instant::now(),
+            #[cfg(test)]
             last_power: 0.0,
+            #[cfg(test)]
             timeline: Timeline::new(AUDIO_FREQUENCY),
         }
     }
 
     /// No owner, or an owner silent for longer than [`DEAD_TIMEOUT`].
+    #[cfg(test)]
     fn is_dead(&self, now: Instant) -> bool {
         match (self.occupant, self.last_arrival_ts) {
             (None, _) | (Some(_), None) => true,
@@ -123,6 +143,7 @@ impl Slot {
         }
     }
 
+    #[cfg(test)]
     fn is_immune(&self, now: Instant) -> bool {
         now < self.immunity_expiry
     }
@@ -136,6 +157,7 @@ struct Occupant {
 }
 
 /// A speaker this subscriber is currently hearing.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heard {
     pub mid: Mid,
@@ -173,11 +195,13 @@ impl AudioAllocator {
         self.intent = intent;
     }
 
+    #[cfg(test)]
     fn is_pinned(&self, track: PublicationKey) -> bool {
         self.intent.pinned.contains(&track)
     }
 
     /// Whether a slot's current occupant is pinned, and so may not be stolen.
+    #[cfg(test)]
     fn holds_pin(&self, slot: &Slot) -> bool {
         slot.occupant
             .is_some_and(|occupant| self.is_pinned(occupant.origin.track))
@@ -242,6 +266,7 @@ impl AudioAllocator {
             || self.slots.iter().flatten().any(|slot| slot.mid == mid)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_negotiated_slots(&self) -> bool {
         self.slots.iter().any(Option::is_some)
     }
@@ -258,6 +283,7 @@ impl AudioAllocator {
         self.owned_slots.remove(&mid);
     }
 
+    #[cfg(test)]
     pub(crate) fn on_owned_rtp(
         &mut self,
         mid: Mid,
@@ -287,6 +313,7 @@ impl AudioAllocator {
     }
 
     /// Whether someone new took over a slot since this was last asked.
+    #[cfg(test)]
     pub fn take_speakers_changed(&mut self) -> bool {
         std::mem::take(&mut self.speakers_changed)
     }
@@ -296,7 +323,8 @@ impl AudioAllocator {
     /// Ranked on the level of the audio actually delivered rather than on the selector's internal
     /// decay: this is what the subscriber can hear, which is what a UI highlights and a recording
     /// logs.
-    pub fn assignments(&self) -> Vec<Heard> {
+    #[cfg(test)]
+    fn assignments(&self) -> Vec<Heard> {
         let mut heard: Vec<Heard> = self
             .slots
             .iter()
@@ -324,6 +352,7 @@ impl AudioAllocator {
     /// The owner of a slot is never made to re-contend for it, so a speaker holds their slot while
     /// they keep talking. A newcomer takes a dead slot if there is one, and otherwise the quietest
     /// slot not under newborn immunity, and only if it is genuinely louder than what is there.
+    #[cfg(test)]
     pub fn on_rtp(
         &mut self,
         origin: AudioOrigin,
@@ -384,6 +413,7 @@ impl AudioAllocator {
     }
 
     /// Which slot this speaker gets, if any.
+    #[cfg(test)]
     fn slot_for(&self, origin: AudioOrigin, power: f32, now: Instant) -> Option<usize> {
         let pinned = self.is_pinned(origin.track);
         if !pinned && !self.intent.auto {
@@ -427,6 +457,7 @@ impl AudioAllocator {
         None
     }
 
+    #[cfg(test)]
     fn provisioned(&self) -> impl Iterator<Item = (usize, &Slot)> {
         self.slots
             .iter()
@@ -436,12 +467,14 @@ impl AudioAllocator {
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn rfc6464_to_power(level: i8) -> f32 {
     let clamped = level.clamp(-127, 0) as f32;
     10.0_f32.powf(clamped / 10.0)
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn decayed_power(power: f32, last_arrival_ts: Option<Instant>, now: Instant) -> f32 {
     let Some(last) = last_arrival_ts else {
         return 0.0;
@@ -481,7 +514,7 @@ mod tests {
     }
 
     fn origin(seed: u64) -> AudioOrigin {
-        use crate::entity::{ParticipantId, TrackKind};
+        use crate::entity::TrackKind;
         let _rng = pulsebeam_runtime::rand::seeded_rng(seed);
         let participant = crate::entity::fixture_participant_id();
         AudioOrigin {
@@ -536,10 +569,12 @@ mod tests {
         let source = origin(7).track;
         assert!(alloc.install_owned_slot(mid, 42u32.into(), 109u8.into()));
         assert!(!alloc.install_owned_slot(mid, 43u32.into(), 109u8.into()));
-        let mut packet = RtpPacket::default();
-        packet.seq_no = 1000u64.into();
-        packet.rtp_ts = crate::rtp::MediaTime::new(48_000, AUDIO_FREQUENCY);
-        packet.marker = false;
+        let mut packet = RtpPacket {
+            seq_no: 1000u64.into(),
+            rtp_ts: crate::rtp::MediaTime::new(48_000, AUDIO_FREQUENCY),
+            marker: false,
+            ..RtpPacket::default()
+        };
         assert!(packet.ext_vals.audio_level.is_none());
         let mut writer = StreamWriter::new();
         alloc.on_owned_rtp(mid, source, &packet, &mut writer);

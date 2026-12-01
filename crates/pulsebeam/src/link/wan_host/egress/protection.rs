@@ -87,10 +87,11 @@ impl Envelope {
         }
         let available = self.available(now);
         let cost = wire_cost(protected_udp_bytes);
-        match available.checked_sub(cost) {
-            Some(credit) => Some(Self { credit, updated: now, ..*self }),
-            None => None,
+        if available < cost {
+            return None;
         }
+        let credit = available.saturating_sub(cost);
+        Some(Self { credit, updated: now, ..*self })
     }
 }
 

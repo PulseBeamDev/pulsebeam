@@ -56,11 +56,10 @@ fn state(s: EdgeState) -> String {
         .issued
         .into_iter()
         .enumerate()
-        .filter_map(|(slot, bit)| {
-            bit.then(|| {
-                let (shard, t) = edge_issued_key(slot as u32);
-                format!("[{shard}, {:?}]", stamp(t))
-            })
+        .filter(|&(_, bit)| bit)
+        .map(|(slot, _)| {
+            let (shard, t) = edge_issued_key(slot as u32);
+            format!("[{shard}, {:?}]", stamp(t))
         })
         .collect();
     let pending = optional(s.pending, |p| {

@@ -220,7 +220,7 @@ mod tests {
         let second = output(2);
         let pointer = second.bytes.as_ptr();
         let deadline = second.deadline;
-        let second = writer.offer(second).err().expect("one pending batch");
+        let second = writer.offer(second).expect_err("one pending batch");
         assert_eq!(second.sequence, 2);
         assert_eq!(second.bytes.as_ptr(), pointer);
         assert_eq!(second.deadline, deadline);

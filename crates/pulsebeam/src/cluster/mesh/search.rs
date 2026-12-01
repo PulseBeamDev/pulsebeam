@@ -509,7 +509,7 @@ spec fn partial_frontier(
 
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, reason = "Verus proves bounds and label presence")]
 fn relax(
-    g: &Network, source: usize, settled: &[bool], best: usize, labels: &mut Vec<Option<Label>>,
+    g: &Network, source: usize, settled: &[bool], best: usize, labels: &mut [Option<Label>],
 )
     requires
         g.shaped(), settled@.len() == g.size(), old(labels)@.len() == g.size(),
@@ -610,8 +610,7 @@ fn initialize(n: usize, source: usize) -> (state: (Vec<bool>, Vec<Option<Label>>
         decreases n - labels@.len(),
     {
         if labels.len() == source {
-            let mut hops = Vec::new();
-            hops.push(source);
+            let hops = vstd::slice::slice_to_vec(&[source]);
             labels.push(Some(Label { distance: 0, hops }));
         } else {
             labels.push(None);
@@ -744,7 +743,7 @@ pub fn shortest_paths(g: &Network, source: usize) -> (result: Vec<Option<Label>>
                 }
                 settled[best] = true;
                 assert(settled@[source as int]);
-                relax(g, source, &settled, best, &mut labels);
+                relax(g, source, &settled, best, labels.as_mut_slice());
             },
         }
     }

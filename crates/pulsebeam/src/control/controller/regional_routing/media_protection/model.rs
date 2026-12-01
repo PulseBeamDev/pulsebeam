@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use pulsebeam_core::{
-    fabric::{ExtensionKind, Profile, wan::Window},
+    fabric::{ExtensionKind, MAJOR, Profile, REGISTRY_REVISION, wan::Window},
     identity::NodeId,
 };
 use pulsebeam_link::{FabricIngress, FabricPurpose, LinkControl, LinkTime, NodeRouteKey};

@@ -6,7 +6,6 @@ use std::{
 };
 
 use arrayvec::ArrayVec;
-use pulsebeam_core::fabric::{MAJOR, REGISTRY_REVISION};
 use pulsebeam_link::{BindingCutoff, NetworkId};
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
@@ -556,8 +555,6 @@ impl Input<()> {
                     publication: source.publisher.publication,
                     incarnation: source.publisher.incarnation,
                     sequence_anchor: source.sequence_anchor,
-                    major: MAJOR,
-                    revision: REGISTRY_REVISION,
                     emission: source.publisher.emission,
                     addresses,
                 },

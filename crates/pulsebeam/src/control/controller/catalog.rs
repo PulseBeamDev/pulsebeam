@@ -1,7 +1,7 @@
 use super::*;
 use crate::entity::{ParticipantId, ProjectId, RoomId};
 use pulsebeam_proto::{catalog as limits, prelude::Message, state as wire};
-use pulsebeam_runtime::{rand::RngCore, time::Instant};
+use pulsebeam_runtime::time::Instant;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{
     num::NonZeroU64,
@@ -118,9 +118,9 @@ impl Cursors {
         cut: CatalogCut,
         after: String,
         now: Instant,
-        entropy: &mut (impl RngCore + rand::CryptoRng),
+        entropy: &mut impl rand::CryptoRng,
     ) -> Result<Token, wire::FailureCode> {
-        let endpoint = (scope.project, scope.endpoint.clone());
+        let endpoint = (scope.project, scope.endpoint);
         if let Some(tokens) = self.endpoints.get(&endpoint)
             && tokens.len() >= ENDPOINT_CURSORS
             && let Some((_, _, token)) = tokens.first().copied()
@@ -181,12 +181,6 @@ struct Build {
 pub(super) struct CurrentFuture {
     pub(super) watch_id: u64,
     pub(super) scope: responders::ReadScope,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum CatalogChange {
-    Changed,
-    Gap,
 }
 
 struct Watch {
@@ -592,12 +586,21 @@ impl CatalogRuntime {
                 read.revision_changed = true;
             }
         }
-        self.notify(interest, CatalogChange::Changed);
+        self.notify(interest);
+    }
+
+    pub(super) fn notify(&mut self, interest: CurrentFuture) -> bool {
+        self.notify_inner(interest, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn notify_gap(&mut self, interest: CurrentFuture) -> bool {
+        self.notify_inner(interest, true)
     }
 
     /// Coalesce hints in the bounded watch table. Losing a hint is harmless
     /// because periodic reconciliation rereads the owners; losing a gap is not.
-    pub(super) fn notify(&mut self, interest: CurrentFuture, change: CatalogChange) -> bool {
+    fn notify_inner(&mut self, interest: CurrentFuture, gap: bool) -> bool {
         let key = (interest.scope.viewer, interest.watch_id);
         let Some(watch) = self.watches.get_mut(&key) else {
             return false;
@@ -605,7 +608,7 @@ impl CatalogRuntime {
         if watch.interest != Some(interest.scope) {
             return false;
         }
-        watch.gap |= matches!(change, CatalogChange::Gap);
+        watch.gap |= gap;
         self.active = true;
         self.again = true;
         true

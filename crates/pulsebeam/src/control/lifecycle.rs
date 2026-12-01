@@ -112,7 +112,7 @@ impl TrackDestination {
     }
 }
 
-pub(crate) enum TrackLifecycleOperation {
+pub(super) enum TrackLifecycleOperation {
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
@@ -133,7 +133,7 @@ pub(crate) enum TrackLifecycleOperation {
 
 pub(crate) struct TrackLifecycleOutcome {
     pub(crate) generation: u64,
-    pub(crate) operations: Vec<TrackLifecycleOperation>,
+    pub(super) operations: Vec<TrackLifecycleOperation>,
 }
 
 struct TrackLifecycleStager {
@@ -255,10 +255,9 @@ impl DesiredTrackState {
     }
 }
 
-struct RuntimePlan<'a> {
+struct RuntimePlan {
     shard: ShardId,
     origin: ConnectionId,
-    track: &'a Track,
     publication_id: PublicationKey,
     local: Vec<ConnectionId>,
     remote: Vec<NodeRouteAddress>,
@@ -1761,7 +1760,6 @@ impl TrackLifecycle {
             RuntimePlan {
                 shard: origin.shard,
                 origin: origin.connection,
-                track: &desired.track,
                 publication_id: placement.placement.publication_id,
                 local: desired.local_bindings(origin.shard),
                 remote,
@@ -1822,7 +1820,6 @@ impl TrackLifecycle {
                 RuntimePlan {
                     shard,
                     origin: desired.track.meta().connection_id,
-                    track: &desired.track,
                     publication_id: destination.placement.publication_id,
                     local: desired.local_bindings(shard),
                     remote: Vec::new(),
@@ -1857,7 +1854,7 @@ impl TrackLifecycle {
         }
     }
 
-    fn stage_runtime_and_plan(&self, stager: &mut TrackLifecycleStager, runtime: RuntimePlan<'_>) {
+    fn stage_runtime_and_plan(&self, stager: &mut TrackLifecycleStager, runtime: RuntimePlan) {
         stager.update(
             runtime.shard,
             ShardUpdateOp::InsertTrackRuntime {
@@ -1865,13 +1862,6 @@ impl TrackLifecycle {
                 runtime: TrackRuntime {
                     descriptor: Some(TrackDescriptor {
                         origin: runtime.origin,
-                        kind: runtime.track.kind(),
-                        encodings: runtime
-                            .track
-                            .layers()
-                            .iter()
-                            .map(|layer| layer.encoding)
-                            .collect(),
                     }),
                     ..Default::default()
                 },
@@ -2237,15 +2227,14 @@ mod tests {
         (TrackLifecycle::new(shards), registry)
     }
 
-    fn effect_kind(effect: &ParticipantEffect) -> Option<EffectKind> {
+    fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
         match effect {
-            ParticipantEffect::TrackCandidateAdded { .. } => Some(EffectKind::CandidateAdded),
-            ParticipantEffect::TrackCandidateRemoved { .. } => Some(EffectKind::CandidateRemoved),
-            ParticipantEffect::TrackSubscribed { .. } => Some(EffectKind::Subscribed),
-            ParticipantEffect::TrackUnsubscribed { .. } => Some(EffectKind::Unsubscribed),
-            ParticipantEffect::TrackPublished { .. } => Some(EffectKind::Published),
-            ParticipantEffect::TrackUnpublished { .. } => Some(EffectKind::Unpublished),
-            _ => None,
+            ParticipantEffect::TrackCandidateAdded { .. } => EffectKind::CandidateAdded,
+            ParticipantEffect::TrackCandidateRemoved { .. } => EffectKind::CandidateRemoved,
+            ParticipantEffect::TrackSubscribed { .. } => EffectKind::Subscribed,
+            ParticipantEffect::TrackUnsubscribed { .. } => EffectKind::Unsubscribed,
+            ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
+            ParticipantEffect::TrackUnpublished { .. } => EffectKind::Unpublished,
         }
     }
 
@@ -2254,7 +2243,9 @@ mod tests {
             .operations
             .iter()
             .filter_map(|operation| match operation {
-                TrackLifecycleOperation::ParticipantEffect { effect, .. } => effect_kind(effect),
+                TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
+                    Some(effect_kind(effect))
+                }
                 _ => None,
             })
             .collect()
@@ -2265,16 +2256,14 @@ mod tests {
         for operation in &outcome.operations {
             match operation {
                 TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
-                    if let Some(kind) = effect_kind(effect) {
-                        kinds.push(match kind {
-                            EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                            EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                            EffectKind::Subscribed => OpKind::Subscribed,
-                            EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                            EffectKind::Published => OpKind::Published,
-                            EffectKind::Unpublished => OpKind::Unpublished,
-                        });
-                    }
+                    kinds.push(match effect_kind(effect) {
+                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
+                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
+                        EffectKind::Subscribed => OpKind::Subscribed,
+                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
+                        EffectKind::Published => OpKind::Published,
+                        EffectKind::Unpublished => OpKind::Unpublished,
+                    });
                 }
                 TrackLifecycleOperation::Plans { plans, .. } => {
                     for update in plans {
@@ -2311,16 +2300,14 @@ mod tests {
                     effect,
                     ..
                 } if *held == shard => {
-                    if let Some(kind) = effect_kind(effect) {
-                        kinds.push(match kind {
-                            EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                            EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                            EffectKind::Subscribed => OpKind::Subscribed,
-                            EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                            EffectKind::Published => OpKind::Published,
-                            EffectKind::Unpublished => OpKind::Unpublished,
-                        });
-                    }
+                    kinds.push(match effect_kind(effect) {
+                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
+                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
+                        EffectKind::Subscribed => OpKind::Subscribed,
+                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
+                        EffectKind::Published => OpKind::Published,
+                        EffectKind::Unpublished => OpKind::Unpublished,
+                    });
                 }
                 TrackLifecycleOperation::Plans { shard: held, plans } if *held == shard => {
                     for update in plans {

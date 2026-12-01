@@ -91,6 +91,7 @@ pub(crate) struct Adjacency<'a> {
 }
 
 impl Adjacency<'_> {
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn is_border(&self) -> bool {
         self.local_region != self.peer_region
     }

@@ -1,6 +1,5 @@
 use super::alloc_test_support::{state_of_mut, video_track_with_states};
 use super::*;
-use crate::entity::ParticipantId;
 use crate::media::SimulcastLayer;
 
 fn camera() -> (Track, LayerStates) {

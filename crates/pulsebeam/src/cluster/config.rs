@@ -63,13 +63,48 @@ pub struct RegionalControlConfig {
     pub(crate) role: Role,
     pub(crate) peer_role: Role,
     #[serde(default = "super::mesh::default_link_cost")]
+    #[cfg_attr(
+        feature = "sim",
+        expect(
+            dead_code,
+            reason = "part of the shared config schema; simulation injects its own regional link settings"
+        )
+    )]
     pub(crate) link_cost: NonZeroU16,
     pub(crate) listen: SocketAddr,
     pub(crate) endpoint: SocketAddr,
     pub(crate) peer_name: String,
+    #[cfg_attr(
+        feature = "sim",
+        expect(
+            dead_code,
+            reason = "part of the shared config schema; simulation injects its own regional link settings"
+        )
+    )]
     pub(crate) certificate_pem: PathBuf,
+    #[cfg_attr(
+        feature = "sim",
+        expect(
+            dead_code,
+            reason = "part of the shared config schema; simulation injects its own regional link settings"
+        )
+    )]
     pub(crate) private_key_pem: PathBuf,
+    #[cfg_attr(
+        feature = "sim",
+        expect(
+            dead_code,
+            reason = "part of the shared config schema; simulation injects its own regional link settings"
+        )
+    )]
     pub(crate) peer_ca_pem: PathBuf,
+    #[cfg_attr(
+        feature = "sim",
+        expect(
+            dead_code,
+            reason = "part of the shared config schema; simulation injects its own regional link settings"
+        )
+    )]
     pub(crate) peer_certificate_der: PathBuf,
 }
 
@@ -339,7 +374,7 @@ fn parse_hex<const N: usize>(input: &str) -> Option<[u8; N]> {
     if input.len() != bytes.len().saturating_mul(2) {
         return None;
     }
-    for (byte, hex) in bytes.iter_mut().zip(input.as_bytes().chunks_exact(2)) {
+    for (byte, hex) in bytes.iter_mut().zip(input.as_bytes().as_chunks::<2>().0) {
         let hex = std::str::from_utf8(hex).ok()?;
         if !hex.bytes().all(|part| part.is_ascii_hexdigit()) {
             return None;
@@ -794,7 +829,7 @@ mod tests {
              receipt_key_file={receipt_path:?}\npeer_receipt_key='{peer_key}'\n\
              [cluster.adjacency.regional_control]\nregion='test'\nrole='edge'\npeer_role='router'\n\
              listen='[::]:9002'\nendpoint='[::1]:9003'\npeer_name='neighbor.test'\n\
-             certificate_pem='unused'\nprivate_key_pem='unused'\npeer_ca_pem='unused'\npeer_certificate_der='unused'\n"
+             certificate_pem='server.pem'\nprivate_key_pem='server-key.pem'\npeer_ca_pem='peer-ca.pem'\npeer_certificate_der='peer.der'\n"
         );
         async fn resolve(text: &str) -> Result<Options> {
             Ok(toml::from_str::<ServerConfig>(text)
@@ -807,6 +842,18 @@ mod tests {
         assert_eq!(options.advertise, "[fd00::1]:7946".parse().unwrap());
         assert_eq!(options.seeds, ["[fd00::2]:7946".parse().unwrap()]);
         assert_eq!(options.ownership_peers.len(), 1);
+        #[cfg(not(feature = "sim"))]
+        {
+            let regional = options.ownership_peers[0]
+                .regional_control
+                .as_ref()
+                .unwrap();
+            assert_eq!(regional.link_cost, super::super::mesh::default_link_cost());
+            assert_eq!(regional.certificate_pem, Path::new("server.pem"));
+            assert_eq!(regional.private_key_pem, Path::new("server-key.pem"));
+            assert_eq!(regional.peer_ca_pem, Path::new("peer-ca.pem"));
+            assert_eq!(regional.peer_certificate_der, Path::new("peer.der"));
+        }
 
         // V4-mapped addresses are SocketAddr::V6, so the family checks alone
         // cannot reject them. Each configured role must enforce the policy.

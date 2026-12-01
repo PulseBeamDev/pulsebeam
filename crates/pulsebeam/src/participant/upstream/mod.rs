@@ -6,7 +6,6 @@ use crate::media::{Mid, Ssrc};
 use crate::{
     entity::{PublicationKey, TrackKind},
     log::{LogCtx, plog_warn},
-    rtp::RtpPacket,
     track::UpstreamTrack,
 };
 use pulsebeam_runtime::time::Instant;
@@ -19,6 +18,7 @@ pub(crate) const MAX_UPSTREAM_ENCODED_STREAMS: usize =
 
 #[derive(Clone, Copy)]
 pub(crate) struct IncomingRtpRoute {
+    #[cfg(test)]
     pub(crate) ssrc: Ssrc,
     pub(crate) mid: Mid,
     pub(crate) rid: Option<crate::media::Rid>,
@@ -43,6 +43,7 @@ impl UpstreamRouteTable {
     pub(crate) fn get(&self, ssrc: Ssrc) -> Option<IncomingRtpRoute> {
         self.routes.get(self.index_of(ssrc)?).copied()
     }
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, route: IncomingRtpRoute) {
         debug_assert_eq!(self.ssrcs.len(), self.routes.len());
         if let Some(index) = self.index_of(route.ssrc) {
@@ -62,6 +63,7 @@ impl UpstreamRouteTable {
         self.ssrcs.push(route.ssrc);
         self.routes.push(route);
     }
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, ssrc: Ssrc) {
         debug_assert_eq!(self.ssrcs.len(), self.routes.len());
         let Some(index) = self.index_of(ssrc) else {
@@ -173,36 +175,6 @@ impl UpstreamMedia {
             (slot.mid == mid).then_some((index, slot.track.meta.id))
         })
     }
-    fn handle_incoming_rtp(
-        &mut self,
-        index: usize,
-        mid: Mid,
-        rid: Option<&crate::media::Rid>,
-        rtp: RtpPacket,
-    ) -> crate::track::ProcessedRtp {
-        let Some(slot) = self.published_tracks.get_mut(&index) else {
-            debug_assert!(false, "cached upstream slot index is out of bounds");
-            return crate::track::ProcessedRtp {
-                first: None,
-                remaining: Vec::new(),
-                request_keyframe: false,
-                valid_route: false,
-            };
-        };
-        debug_assert_eq!(slot.mid, mid);
-        if slot.mid != mid {
-            plog_warn!(self.ctx, %mid, ?rid, "Dropping incoming RTP packet; cached published track changed");
-            return crate::track::ProcessedRtp {
-                first: None,
-                remaining: Vec::new(),
-                request_keyframe: false,
-                valid_route: false,
-            };
-        }
-        let mut rtp = rtp;
-        rtp.ext_vals.rid = rid.cloned();
-        slot.track.monitor.process(rid, rtp)
-    }
     fn announce_state_mut(&mut self, mid: Mid) -> Option<(&crate::track::Track, &mut bool)> {
         let slot = self
             .published_tracks
@@ -278,18 +250,6 @@ impl Upstream {
                     .slot_for_mid(mid)
                     .map(|(index, id)| (UpstreamSlotKey::Video(index), id))
             })
-    }
-    pub fn handle_incoming_rtp(
-        &mut self,
-        slot: UpstreamSlotKey,
-        mid: Mid,
-        rid: Option<&crate::media::Rid>,
-        rtp: RtpPacket,
-    ) -> crate::track::ProcessedRtp {
-        match slot {
-            UpstreamSlotKey::Audio(index) => self.audio.handle_incoming_rtp(index, mid, rid, rtp),
-            UpstreamSlotKey::Video(index) => self.video.handle_incoming_rtp(index, mid, rid, rtp),
-        }
     }
     pub fn announce_state_mut(&mut self, mid: Mid) -> Option<(&crate::track::Track, &mut bool)> {
         self.audio
@@ -403,12 +363,6 @@ impl Upstream {
     }
     pub(crate) fn route_for_ssrc(&self, ssrc: Ssrc) -> Option<IncomingRtpRoute> {
         self.routes.get(ssrc)
-    }
-    pub(crate) fn cache_route(&mut self, route: IncomingRtpRoute) {
-        self.routes.insert(route);
-    }
-    pub(crate) fn remove_route(&mut self, ssrc: Ssrc) {
-        self.routes.remove(ssrc);
     }
     pub(crate) fn clear_routes(&mut self) {
         self.routes.clear();

@@ -45,7 +45,6 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 const REMOTE_VIDEO_SLOTS: u8 = 7;
-const REMOTE_AUDIO_SLOTS: u8 = 3;
 
 #[derive(Clone)]
 struct VideoAsset {

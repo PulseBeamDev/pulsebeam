@@ -1,5 +1,7 @@
 mod delivery;
-pub(crate) use delivery::{Delivery, DeliveryBudget, MAX_DELIVERIES};
+#[cfg(test)]
+pub(crate) use delivery::MAX_DELIVERIES;
+pub(crate) use delivery::{Delivery, DeliveryBudget};
 
 use std::{
     io::{self, Write},

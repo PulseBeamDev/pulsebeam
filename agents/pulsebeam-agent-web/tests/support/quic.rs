@@ -3,7 +3,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 use agent_core::{
     AgentCommand, AgentConfig, AudioSubscription, DataEvent, DesiredState, MediaKind,
@@ -28,15 +31,53 @@ pub struct QuicEndpoint {
     pub certificate: Vec<u8>,
 }
 
-pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint)> {
+pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint, SocketAddr)> {
     let (endpoint, listener, acceptor, quic) = quic_endpoint()?;
-    let destination = DestinationServer::start_observed(move |node, address| {
+    // Only the admission witness opens the process-global metrics exporter.
+    let metrics = std::net::TcpListener::bind("127.0.0.1:0")?;
+    metrics.set_nonblocking(true)?;
+    let metrics_address = metrics.local_addr()?;
+    let destination = DestinationServer::bind_configured("127.0.0.1:0".parse()?, move |node, address| {
+        let metrics = TcpListener::from_std(metrics)?;
         let listener = TcpListener::from_std(listener)?;
         tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
-        Ok(node.with_native_quic("localhost".into(), quic))
+        Ok(node
+            .with_internal_metrics_listener(metrics)
+            .with_native_quic("localhost".into(), quic))
     })
     .await?;
-    Ok((destination, endpoint))
+    Ok((destination, endpoint, metrics_address))
+}
+
+pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<()> {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let mut stream = TcpStream::connect(address).await?;
+            stream
+                .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                .await?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await?;
+            let admitted = |prefix: &str| {
+                response.lines().any(|line| {
+                    line.strip_prefix(prefix)
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .is_some_and(|count| count > 0)
+                })
+            };
+            if admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"h264\"}")
+                && admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"opus\"}")
+            {
+                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(
+        |_| "no committed H.264 and Opus Fabric RTP branches in the connected browser smoke",
+    )??;
+    Ok(())
 }
 
 #[allow(

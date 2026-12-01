@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     future::{Future, poll_fn},
     io,
     pin::Pin,
@@ -743,6 +743,11 @@ struct RenewalResult {
     verified: Option<VerifiedAuthorization>,
 }
 
+type PublisherAnchorSample<T> = (
+    T,
+    oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
+);
+
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
 
 struct OwnedWaiter {
@@ -1236,10 +1241,10 @@ impl ControllerActor {
                     .as_mut()
                     .ok_or(pulsebeam_link::LinkError::Closed)
                     .and_then(|links| links.open_peer(command.peer));
-                if let Err(Ok(peer)) = command.reply.send(result) {
-                    if let Some(links) = &mut self.links {
-                        let _ = links.close_peer(peer);
-                    }
+                if let Err(Ok(peer)) = command.reply.send(result)
+                    && let Some(links) = &mut self.links
+                {
+                    let _ = links.close_peer(peer);
                 }
                 None
             }
@@ -1289,10 +1294,10 @@ impl ControllerActor {
                     .as_mut()
                     .ok_or(pulsebeam_link::BindError::Closed)
                     .and_then(|links| links.bind_receive(command.peer, command.destinations));
-                if let Err(Ok(route)) = command.reply.send(result) {
-                    if let Some(links) = &mut self.links {
-                        links.unbind_receive(route.binding);
-                    }
+                if let Err(Ok(route)) = command.reply.send(result)
+                    && let Some(links) = &mut self.links
+                {
+                    links.unbind_receive(route.binding);
                 }
                 None
             }
@@ -1578,7 +1583,7 @@ impl ControllerActor {
         let connection = scope
             .endpoint(verified.participant_id)
             .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
-            .unwrap_or_else(ConnectionId::new);
+            .unwrap_or_default();
         let (proof, successor) = if let Some(QuicContinuation { proof, successor }) = continuation {
             let key = ownership::PrincipalKey::from_verified(&verified);
             if !self
@@ -2559,6 +2564,7 @@ impl ControllerActor {
         }
     }
 
+    #[cfg(test)]
     fn current_incarnation(&self, participant: ParticipantId, connection_id: ConnectionId) -> bool {
         self.core
             .registry
@@ -2891,12 +2897,13 @@ impl ControllerActor {
             .deletion_bytes
             .checked_sub(completed.bytes)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("native deletion credit released twice"));
-        if let Some(result) = completed.ownership
-            && let Some(incarnation) = result.finish(&mut self.ownership, Instant::now())
-        {
-            tracing::trace!(target: log::ADMISSION_REFINEMENT,
-                event = "retired", predecessor = %incarnation.connection);
-            self.publisher_handoffs.cutoff_applied(incarnation);
+        if let Some(result) = completed.ownership {
+            let generation = result.generation;
+            if let Some(incarnation) = result.finish(&mut self.ownership, Instant::now()) {
+                tracing::trace!(target: log::ADMISSION_REFINEMENT,
+                    event = "retired", predecessor = %incarnation.connection, generation);
+                self.publisher_handoffs.cutoff_applied(incarnation);
+            }
         }
         if let Some(result) = completed.publication
             && let Some(meta) = self
@@ -3533,10 +3540,10 @@ impl ControllerActor {
             }
         }
         update.stage_plans(generation, plans);
-        if !retired.is_empty() {
-            if let Some(links) = &mut self.links {
-                links.retire_bindings_after(retired, update.stage_cutoff(generation));
-            }
+        if !retired.is_empty()
+            && let Some(links) = &mut self.links
+        {
+            links.retire_bindings_after(retired, update.stage_cutoff(generation));
         }
         self.mark_update_touched(shard);
     }
@@ -3729,10 +3736,7 @@ impl ControllerActor {
     fn sample_wan_publisher_anchors(
         &mut self,
         snapshot: &ownership::observations::Snapshot,
-    ) -> Vec<(
-        (ProjectRoomKey, crate::shard_update::PublisherAnchor),
-        oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
-    )> {
+    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::shard_update::PublisherAnchor)>> {
         let candidates = snapshot
             .iter()
             .flat_map(|(endpoint, fact)| {
@@ -3789,10 +3793,7 @@ impl ControllerActor {
             Option<pulsebeam_runtime::time::Instant>,
             T,
         )>,
-    ) -> Vec<(
-        T,
-        oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
-    )> {
+    ) -> Vec<PublisherAnchorSample<T>> {
         let generation = self.lifecycle.next_generation();
         let mut receipts = Vec::new();
         for (shard, anchor, interest_expires, publisher) in candidates {
@@ -5938,7 +5939,6 @@ mod replacement_tests {
         let (handoff, mut endpoint) = handoff::pair(connection, ready_tx);
         let participant = crate::entity::fixture_participant_id();
         let room = RoomId::new("handler-room").unwrap();
-        let external = crate::entity::ParticipantId::new("subscriber").unwrap();
         let mut handler =
             StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
         handler
@@ -6030,7 +6030,6 @@ mod replacement_tests {
         let participant = crate::entity::fixture_participant_id();
         let connection = connection_id(1);
         let room = RoomId::new("native-overflow").unwrap();
-        let external = crate::entity::ParticipantId::new("alice").unwrap();
         let shard = ShardId::new(0);
         let transport = actor
             .core
@@ -6093,7 +6092,6 @@ mod replacement_tests {
                 room,
                 participant,
             );
-            let external = crate::entity::ParticipantId::new("alice").unwrap();
             let shard = ShardId::new(0);
             let old = connection_id(1);
             let winner = connection_id(2);
@@ -6780,7 +6778,7 @@ mod replacement_tests {
                 updates,
             ));
         }
-        let config = |participant_id, connection_id, room_id, external: &str| {
+        let config = |participant_id, connection_id, room_id| {
             let mut resources = crate::control::NegotiatedResources::empty_for_test();
             let handoff =
                 crate::control::native::fixture::execution_handoff(&mut resources, connection_id);
@@ -6915,8 +6913,7 @@ mod replacement_tests {
             actor.ownership.commit(&old_ticket, Vec::new(), now),
             Err(ownership::Error::InvalidTransition)
         );
-        let (mut old_config, _old_handoff, native_offer) =
-            config(participant, connection, room, "alice");
+        let (mut old_config, _old_handoff, native_offer) = config(participant, connection, room);
         old_config.scope = ProjectRoomKey {
             project: authorization.project_id,
             room,
@@ -6964,7 +6961,7 @@ mod replacement_tests {
         let other = crate::entity::fixture_participant_id();
         let other_room = RoomId::new("unblocked").unwrap();
         let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
-        let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room, "bob");
+        let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
         shards[1].on_command(
             ShardCommand::MaterializeParticipant {
@@ -8028,7 +8025,6 @@ mod replacement_tests {
             actor.core.registry.mark_materialized(&participant);
             let (handoff, endpoint) =
                 super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
-            let external = crate::entity::ParticipantId::new(&format!("cutoff-{shard}")).unwrap();
             let handler =
                 StateProtocolHandler::new(participant, Some(room_id), None, handoff).unwrap();
             actor.native_connections.insert(

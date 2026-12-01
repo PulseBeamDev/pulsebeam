@@ -154,6 +154,7 @@ macro_rules! plog {
     };
 }
 
+#[cfg(test)]
 macro_rules! plog_error {
     ($ctx:expr, $($rest:tt)*) => { $crate::log::plog!(error, $ctx, $($rest)*) };
 }
@@ -170,4 +171,6 @@ macro_rules! plog_trace {
     ($ctx:expr, $($rest:tt)*) => { $crate::log::plog!(trace, $ctx, $($rest)*) };
 }
 
-pub(crate) use {plog, plog_debug, plog_error, plog_info, plog_trace, plog_warn};
+#[cfg(test)]
+pub(crate) use plog_error;
+pub(crate) use {plog, plog_debug, plog_info, plog_trace, plog_warn};

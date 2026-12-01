@@ -1133,11 +1133,11 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
         link((&mut parent, first), (&mut owner, east)),
     ];
     let mut pages = PageReader::new(1, partial.revision + 1, None);
-    let mut converge = |viewer: &mut ControllerActor,
-                        endpoint: &mut handoff::EndpointHandoff,
-                        pages: &mut PageReader,
-                        want_partial,
-                        want_rows| {
+    let converge = |viewer: &mut ControllerActor,
+                    endpoint: &mut handoff::EndpointHandoff,
+                    pages: &mut PageReader,
+                    want_partial,
+                    want_rows| {
         service_catalog(viewer);
         pages
             .drain(viewer, endpoint)
@@ -1203,7 +1203,7 @@ async fn sibling_catalog_requeries_through_parent_and_fails_over_gateways() {
 
 #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
 async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
-    use crate::control::controller::catalog::{CatalogChange, CurrentFuture, owner, responders};
+    use crate::control::controller::catalog::{CurrentFuture, owner, responders};
     use pulsebeam_core::identity::NodeId;
     use pulsebeam_runtime::time::Instant;
     use std::num::NonZeroU64;
@@ -1294,10 +1294,10 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         },
         ..interest
     };
-    assert!(!actor.catalog.notify(stale_interest, CatalogChange::Gap));
+    assert!(!actor.catalog.notify_gap(stale_interest));
     assert!(!actor.catalog.has_work());
-    assert!(actor.catalog.notify(interest, CatalogChange::Gap));
-    assert!(actor.catalog.notify(interest, CatalogChange::Changed));
+    assert!(actor.catalog.notify_gap(interest));
+    assert!(actor.catalog.notify(interest));
     assert!(actor.catalog.has_work());
     let renewed = responders::Reply {
         declaration: responders::DeclarationId {
@@ -1308,7 +1308,7 @@ async fn watch_reconciles_delayed_scoped_readiness_and_expired_coverage() {
         ..reply
     };
     drive(&mut actor, &[Ready(renewed)]);
-    assert!(!actor.catalog.notify(interest, CatalogChange::Changed));
+    assert!(!actor.catalog.notify(interest));
     assert_eq!(actor.catalog.current_future_interests().count(), 0);
     assert!(
         !actor.native_connections[&connection]

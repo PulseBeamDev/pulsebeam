@@ -172,17 +172,17 @@ pub fn begin<K: Ord>(
     proof {
         vstd::std_specs::btree::lemma_btree_map_get_ensures_if_obeys_cmp_concrete_eq(floors, &peer, slot);
     }
-    let prior = match slot { Some(slot) => Some(*slot), None => None };
+    let prior = slot.copied();
     match decide(prior, incoming) {
         Decision::Reject => Begin::Reject,
         Decision::Reuse => Begin::Reuse,
         Decision::Write(entry) => {
             let Some(mut image) = ready.take() else { return Begin::Uncertain; };
             let ghost original = image;
-            let previous = image.insert(peer, entry);
+            let _previous = image.insert(peer, entry);
             proof {
                 vstd::std_specs::btree::lemma_btree_map_insert_ensures_if_obeys_cmp_concrete_eq(
-                    &original, &image, peer, entry, previous,
+                    &original, &image, peer, entry, _previous,
                 );
             }
             Begin::Persist(PendingWrite { image })

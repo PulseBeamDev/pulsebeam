@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
+#[cfg(not(all(test, feature = "cluster-tests")))]
 use std::net::SocketAddr;
 
-use pulsebeam_link::{
-    NetworkClass, NetworkPeer, PeerControl, PeerFingerprint, PeerRole, SecretCredential,
-};
+#[cfg(not(all(test, feature = "cluster-tests")))]
+use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole};
+use pulsebeam_link::{PeerControl, PeerFingerprint, SecretCredential};
 use pulsebeam_membership::NodeId;
 use pulsebeam_runtime::{
     sync::{CancellationToken, mpsc},
@@ -18,6 +19,7 @@ pub(crate) struct LocalBoot {
     store: Store,
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 #[derive(Clone)]
 pub(crate) struct MediaCredentials {
     endpoint: SocketAddr,
@@ -25,6 +27,7 @@ pub(crate) struct MediaCredentials {
     role: PeerRole,
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 impl MediaCredentials {
     pub(crate) fn new(
         endpoint: SocketAddr,
@@ -80,6 +83,7 @@ impl LocalBoot {
 pub(crate) struct BootSession {
     pub(crate) peer: Member,
     pub(crate) media_leaf: PeerFingerprint,
+    #[cfg(all(test, not(feature = "sim")))]
     pub(crate) session: [u8; 32],
     pub(crate) control: PeerControl,
 }
@@ -307,7 +311,15 @@ mod tests {
         let (admitted, mut accepted) = mpsc::channel(1);
         let shutdown = CancellationToken::new();
         let (discovery, mut port) = DiscoveryBroker::channel(1);
-        let broker = task::spawn(run(store, rx, admitted, Some(discovery), shutdown));
+        let local = LocalBoot::new(
+            Member {
+                node: identity.node_id,
+                generation: NonZeroU64::new(identity.generation).unwrap(),
+            },
+            store,
+        )
+        .unwrap();
+        let broker = task::spawn(local.admit_sessions(rx, admitted, Some(discovery), shutdown));
         let candidate = |generation, pin| {
             let (control, stream) =
                 StreamControl::new_authenticated(NonZeroUsize::new(REGIONAL_FRAME_BYTES).unwrap());
@@ -317,6 +329,7 @@ mod tests {
                     generation: NonZeroU64::new(generation).unwrap(),
                 },
                 media_leaf: PeerFingerprint::from_bytes([pin; 32]),
+                #[cfg(not(feature = "sim"))]
                 session: [pin; 32],
                 control,
             };

@@ -519,7 +519,7 @@ fn appendix_b_index_one_first_freezes_canonical_identity_and_projects_unchanged(
             expires: now + LIFETIME,
         })
     );
-    assert_eq!(first.source_ack(binding), Some(ack.clone()));
+    assert_eq!(first.source_ack(binding), Some(ack));
     assert_eq!(first.sequence, 0);
     let frozen = first.packet.clone();
     assert_eq!(
@@ -544,7 +544,7 @@ fn appendix_b_index_one_first_freezes_canonical_identity_and_projects_unchanged(
         .unwrap();
     assert!(!retry.new_fragment && !retry.new_unit);
     assert_eq!(retry.first_unit(), None);
-    assert_eq!(retry.source_ack(binding), Some(ack.clone()));
+    assert_eq!(retry.source_ack(binding), Some(ack));
     assert_eq!(retry.sequence, 0);
     assert_eq!(retry.packet, &frozen);
     let r3 = r3_record();

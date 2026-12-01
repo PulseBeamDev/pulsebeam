@@ -567,6 +567,7 @@ impl TrackStreamCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_encodings(encodings: &[SourceEncoding]) -> Self {
         Self {
             encodings: encodings
@@ -574,13 +575,6 @@ impl TrackStreamCache {
                 .map(|encoding| (*encoding, StreamCache::default()))
                 .collect(),
         }
-    }
-
-    pub(crate) fn source(&self, packet: &RtpPacket) -> Option<SourceEncoding> {
-        self.encodings
-            .iter()
-            .map(|(encoding, _)| *encoding)
-            .find(|encoding| encoding.matches(packet.ssrc, packet.ext_vals.rid))
     }
 
     pub(crate) fn push_encoding(

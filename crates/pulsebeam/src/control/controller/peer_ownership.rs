@@ -13,11 +13,13 @@ use std::{
 
 use pulsebeam_core::identity::NodeId;
 use pulsebeam_link::NetworkId;
-use pulsebeam_runtime::{sync::oneshot, time::Instant};
+#[cfg(any(test, feature = "sim"))]
+use pulsebeam_runtime::sync::oneshot;
+use pulsebeam_runtime::time::Instant;
 
-use super::{
-    ConnectionEnd, ControllerActor, ControllerCommand, ControllerSender, SystemTime, ownership,
-};
+use super::{ConnectionEnd, ControllerActor, SystemTime, ownership};
+#[cfg(any(test, feature = "sim"))]
+use super::{ControllerCommand, ControllerSender};
 use crate::entity::{EndpointKey, ParticipantId, TrackId, TrackKind};
 use ownership::{
     ClaimRank,
@@ -31,6 +33,7 @@ const MAX_ORIGINS: usize = 64;
 pub(super) const MAX_CLAIMS_PER_ORIGIN: usize = 4096;
 pub(super) const MAX_PUBLICATIONS_PER_ORIGIN: usize = 4096;
 const MAX_REMOTE_FRESHNESS: Duration = Duration::from_secs(30);
+#[cfg(any(test, feature = "sim"))]
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
 
 type Logical = (TrackKind, TrackId);
@@ -214,13 +217,19 @@ pub(super) struct EncoderAdvertisement {
 #[derive(Debug)]
 pub struct Command(Box<Action>);
 
+#[cfg(not(any(test, feature = "sim")))]
+type Action = std::convert::Infallible;
+
+#[cfg(any(test, feature = "sim"))]
 #[derive(Debug)]
 enum Action {
     Open(NodeId, NonZeroU64, Option<NetworkId>, Reply<Session>),
+    #[cfg(test)]
     Close(Session, Reply<()>),
     Read(Reply<Snapshot>),
     Snapshot(Session, NonZeroU64, Snapshot, Instant, Reply<()>),
     RejectOversized(Session, NonZeroU64, Instant, Reply<()>),
+    #[cfg(test)]
     Delta(
         Session,
         NonZeroU64,
@@ -231,11 +240,12 @@ enum Action {
     ),
 }
 
-/// Controller input downstream of authenticated peer sessions. This is not a
-/// peer directory, and never interprets unauthenticated gossip as ownership.
+/// Scripted peer input for tests and simulation. Native peers use the authenticated Link.
+#[cfg(any(test, feature = "sim"))]
 #[derive(Clone)]
 pub(crate) struct Control(ControllerSender);
 
+#[cfg(any(test, feature = "sim"))]
 impl Control {
     pub(crate) fn new(sender: ControllerSender) -> Self {
         Self(sender)
@@ -263,6 +273,7 @@ impl Control {
             .await
     }
 
+    #[cfg(feature = "sim")]
     pub(crate) async fn open_linked(
         &self,
         node: NodeId,
@@ -273,6 +284,7 @@ impl Control {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn close(&self, session: Session) -> Result<(), Error> {
         self.exchange(|reply| Action::Close(session, reply)).await
     }
@@ -301,6 +313,7 @@ impl Control {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn delta(
         &self,
         session: Session,
@@ -337,6 +350,12 @@ pub(super) fn new_observations() -> Observations {
 }
 
 impl ControllerActor {
+    #[cfg(not(any(test, feature = "sim")))]
+    pub(super) fn process_peer_ownership(&mut self, Command(action): Command) {
+        match *action {}
+    }
+
+    #[cfg(any(test, feature = "sim"))]
     pub(super) fn process_peer_ownership(&mut self, Command(action): Command) {
         if matches!(self.receipt_trust, Some(ReceiptAuthority::Provisioned(_))) {
             // A provisioned peer has only one input: its authenticated Link.
@@ -346,6 +365,7 @@ impl ControllerActor {
             Action::Open(node, incarnation, network, reply) => {
                 let _ = reply.send(self.open_ownership_peer(node, incarnation, network));
             }
+            #[cfg(test)]
             Action::Close(session, reply) => {
                 let _ = reply.send(self.close_ownership_peer(session));
             }
@@ -373,6 +393,7 @@ impl ControllerActor {
                 self.reconcile_peer_source_changes(affected, now);
                 let _ = reply.send(result);
             }
+            #[cfg(test)]
             Action::Delta(session, base, revision, change, fresh_until, reply) => {
                 let _ = reply.send(self.apply_ownership_delta(
                     session,
@@ -854,6 +875,7 @@ impl ControllerActor {
         result
     }
 
+    #[cfg(test)]
     fn apply_ownership_delta(
         &mut self,
         session: Session,

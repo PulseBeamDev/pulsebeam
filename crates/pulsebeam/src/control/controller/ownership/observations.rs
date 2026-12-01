@@ -257,6 +257,7 @@ pub(crate) enum Error {
     Capacity,
     Closed,
     Stale,
+    #[cfg(test)]
     NeedsSnapshot,
     Invalid,
 }
@@ -396,6 +397,7 @@ impl Observations {
 
     /// The base watermark makes a missing withdrawal equivalent to loss of
     /// synchronization. No later delta restores authority until a full view.
+    #[cfg(test)]
     pub(crate) fn delta(
         &mut self,
         session: Session,
@@ -439,6 +441,7 @@ impl Observations {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn reject_oversized(
         &mut self,
         session: Session,

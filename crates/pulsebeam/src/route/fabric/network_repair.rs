@@ -285,7 +285,8 @@ impl RepairIngress {
         true
     }
 
-    pub(crate) fn cancel(&mut self, route: RepairRoute, demand: Demand, now: Instant) -> bool {
+    #[cfg(test)]
+    fn cancel(&mut self, route: RepairRoute, demand: Demand, now: Instant) -> bool {
         if self.current(route, demand, now).is_none() {
             return false;
         }

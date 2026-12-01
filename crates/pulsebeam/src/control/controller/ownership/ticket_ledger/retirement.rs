@@ -58,8 +58,10 @@ spec fn work_slot<K: Eq + Hash + Copy, F, R, I, D>(record: Record<K, F, R, Physi
     if record.work_image().contains_key(key) { record.work_image()[key].data.slot.state() } else { None }
 }
 
+type InstallRecord<F, S, A, R, I, D> = Record<(F, S), A, R, PhysicalWork<I, D>>;
+
 pub(crate) fn install_cut<P, F, S, A, R, I, D>(
-    record: Option<&Record<(F, S), A, R, PhysicalWork<I, D>>>,
+    record: Option<&InstallRecord<F, S, A, R, I, D>>,
     indexed: Option<&Ticket<P, F, S>>,
     ticket: &Ticket<P, F, S>,
     selected: Option<(F, S)>,

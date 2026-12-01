@@ -543,9 +543,12 @@ impl<P: Eq + Hash, K: Eq + Hash + Copy, F, R, W> Ledger<P, K, F, R, W> {
                     - Record::<K, F, R, W>::weight(before.work_image()[key])
             },
     {
-        let grows_fresh = if let Change::Issue(..) = &change { true } else { false };
-        let grows_pending = if let Change::Start { .. } = &change { true } else { false };
-        if (grows_fresh && self.fresh == usize::MAX) || (grows_pending && self.in_flight == usize::MAX) {
+        let at_capacity = match &change {
+            Change::Issue(..) => self.fresh == usize::MAX,
+            Change::Start { .. } => self.in_flight == usize::MAX,
+            _ => false,
+        };
+        if at_capacity {
             return Outcome::Refused;
         }
         let ghost pre = *self;

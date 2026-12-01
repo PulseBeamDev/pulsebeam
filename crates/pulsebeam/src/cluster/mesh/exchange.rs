@@ -105,6 +105,7 @@ impl Exchange {
         }
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn identity(&self) -> (Member, Role) {
         (self.local, self.role)
     }

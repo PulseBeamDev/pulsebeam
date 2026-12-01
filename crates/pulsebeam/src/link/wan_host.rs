@@ -48,13 +48,24 @@ mod tests;
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
 pub(crate) use tests::live_send_fixture;
 
-#[derive(Debug)]
 pub(crate) enum Error {
     Io(io::Error),
     Link(wan::Error),
     Binding,
     Capacity,
     ControllerClosed,
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => f.debug_tuple("Io").field(error).finish(),
+            Self::Link(error) => f.debug_tuple("Link").field(error).finish(),
+            Self::Binding => f.write_str("Binding"),
+            Self::Capacity => f.write_str("Capacity"),
+            Self::ControllerClosed => f.write_str("ControllerClosed"),
+        }
+    }
 }
 
 impl From<io::Error> for Error {
@@ -407,7 +418,7 @@ impl WanHost {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn stage_send(
         &mut self,
         now: Instant,
@@ -447,7 +458,7 @@ impl WanHost {
             .map_err(Error::from)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn submit(&mut self, now: Instant, prepared: wan::Prepared) -> Submission {
         self.submit_with_reserve(now, prepared, 0)
     }

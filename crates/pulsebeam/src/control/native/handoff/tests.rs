@@ -130,7 +130,7 @@ fn payload_pressure_preserves_fifo_independent_progress_and_connection_local_fai
         deadline: at,
     };
     let pointer = second.bytes.as_ptr();
-    let second = controller.output(second).err().expect("one queued output");
+    let second = controller.output(second).expect_err("one queued output");
     assert_eq!(second.bytes.as_ptr(), pointer);
     assert_eq!(endpoint.output().unwrap().sequence, 1);
     assert!(controller.output(second).is_ok());

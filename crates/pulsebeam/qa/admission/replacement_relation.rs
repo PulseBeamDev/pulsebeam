@@ -749,23 +749,23 @@ fn edge_apply(s: EdgeState, a: EdgeAction) -> (out: Option<EdgeState>)
                 proof_current: true, attempt: s.attempt + 1, ..s
             })
         },
-        EdgeAction::Reserve => {
-            if let Some(p) = s.pending {
-                if edge_revalidated(&s, p) && s.reserved.is_none() {
-                    return Some(EdgeState { reserved: Some(EdgeReservation {
-                        candidate: p.candidate, attempt: s.attempt,
-                    }), ..s });
-                }
-            }
-            None
+        EdgeAction::Reserve => match s.pending {
+            Some(p) if edge_revalidated(&s, p) && s.reserved.is_none() => {
+                Some(EdgeState { reserved: Some(EdgeReservation {
+                    candidate: p.candidate, attempt: s.attempt,
+                }), ..s })
+            },
+            _ => None,
         },
         EdgeAction::RevokeProof => {
             if s.pending.is_some() && s.proof_current { Some(EdgeState { proof_current: false, ..s }) }
             else { None }
         },
         EdgeAction::RequestCutoff(i, generation) => {
-            let Some(p) = s.pending else { return None; };
-            if !edge_selected(&s, p) { return None; }
+            let p = match s.pending {
+                Some(p) if edge_selected(&s, p) => p,
+                _ => return None,
+            };
             let stamp = EdgeStamp { attempt: s.attempt, predecessor: p.predecessor, generation };
             let batch = match s.batch {
                 None if edge_revalidated(&s, p) && generation == s.generation + 1 => EdgeBatch {

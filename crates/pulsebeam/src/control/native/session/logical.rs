@@ -81,7 +81,7 @@ impl NativeSession {
                 }
                 let data_v1_offer = state.data_v1.clone();
                 let exact = wire::ResourceSpec {
-                    settings: spec.settings.clone(),
+                    settings: spec.settings,
                     declaration: Some(wire::resource_spec::Declaration::Subscription(
                         wire::SubscriptionSpec {
                             publication_id: source.publication_id.clone(),
@@ -282,7 +282,7 @@ impl NativeSession {
         let retired = owned.retired;
         let transport = binding.transport().cloned();
         let policy_update = work.revision != binding.id;
-        let settings = policy_update.then(|| binding.exact.settings.clone());
+        let settings = policy_update.then_some(binding.exact.settings);
         let receiver_available = owned
             .receiver_binding
             .is_some_and(|binding| binding.available);

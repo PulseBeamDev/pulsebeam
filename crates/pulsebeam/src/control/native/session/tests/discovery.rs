@@ -44,7 +44,7 @@ fn track(connection: ConnectionId, owner: ParticipantId, label: &str) -> Track {
             ),
             origin: owner,
             connection_id: connection,
-            track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
+            track_id: Some(crate::entity::TrackId::new(label).unwrap()),
         },
         DataLane::Ordered,
     )
@@ -332,20 +332,17 @@ fn scope_reconciliation_withholds_stale_catalog_rows_and_preserves_independent_r
         .unwrap()
         .unwrap();
     model
-        .observe_completion(
-            ExecutionCompletion {
-                work,
-                result: Ok(ResourceExecution::Receiver(ReceiverExecution {
-                    source: target,
-                    enabled: true,
-                    ready: false,
-                    failed: false,
-                })),
-                released: false,
-                unix_now: 100,
-            },
-            &publisher,
-        )
+        .observe_completion(ExecutionCompletion {
+            work,
+            result: Ok(ResourceExecution::Receiver(ReceiverExecution {
+                source: target,
+                enabled: true,
+                ready: false,
+                failed: false,
+            })),
+            released: false,
+            unix_now: 100,
+        })
         .unwrap();
     drain(&mut model);
     model

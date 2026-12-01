@@ -3284,19 +3284,6 @@ impl ShardRuntime {
             .confirmed_window(&lookup.route, lookup.request.fragment, now)
     }
 
-    #[cfg(all(test, feature = "sim"))]
-    pub(super) fn freeze_publisher_expectation_fixture(
-        &mut self,
-        source: FabricSourceHandle,
-        unit: crate::route::fabric::local::DataExpectation,
-        expires: pulsebeam_runtime::time::Instant,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if let Some(bound) = self.fabric_sources.get_mut(source) {
-            bound.freeze_publisher_expectation(unit, expires, now);
-        }
-    }
-
     pub(super) fn locate_publisher_repair(
         &self,
         source: FabricSourceHandle,
@@ -4058,17 +4045,10 @@ mod tests {
         let origin_key = participant_keys.insert(());
         let descriptor = crate::shard_update::TrackDescriptor {
             origin: crate::entity::ConnectionId::new(),
-            kind: crate::entity::TrackKind::Video,
-            encodings: vec![Some(crate::media::Rid::from("q")).into()],
         };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None);
         let origin_before = runtime.tracks.get(key).unwrap().origin;
-        let descriptor = crate::shard_update::TrackDescriptor {
-            origin: descriptor.origin,
-            kind: crate::entity::TrackKind::Video,
-            encodings: vec![Some(crate::media::Rid::from("f")).into()],
-        };
         assert_eq!(
             runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None),
             key
@@ -4283,8 +4263,6 @@ mod tests {
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let descriptor = crate::shard_update::TrackDescriptor {
             origin: crate::entity::ConnectionId::new(),
-            kind: crate::entity::TrackKind::Video,
-            encodings: Vec::new(),
         };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
         let key = runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None);

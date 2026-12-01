@@ -5,8 +5,6 @@ use crate::control::native::{
     ReceiveTransport as ReceivePlan, ReceiverPolicy, ReceiverPreparation, ResourceExecution,
 };
 use crate::participant::policy::{ExecutionFailureContext, ExecutionFailureKind};
-#[cfg(test)]
-use pulsebeam_proto::state as wire;
 use slotmap::Key as _;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -35,7 +33,6 @@ pub(super) struct Receiver {
     reliable_owner: Option<u64>,
     source: PublicationKey,
     source_room: crate::entity::ProjectRoomKey,
-    source_id: String,
     handle: Option<TrackHandle>,
     enabled: bool,
     failed: bool,
@@ -522,7 +519,7 @@ impl Connection {
         let crate::control::native::Receiver {
             source_room,
             source,
-            source_id,
+            source_id: _,
             transport,
             policy,
         } = plan;
@@ -672,7 +669,6 @@ impl Connection {
             Receiver {
                 source,
                 source_room,
-                source_id,
                 handle: None,
                 enabled: false,
                 failed: false,
@@ -1330,6 +1326,7 @@ impl Connection {
         );
     }
 
+    #[cfg(test)]
     pub(in crate::participant::core) fn native_rtp_delivery(
         &mut self,
         handle: TrackHandle,

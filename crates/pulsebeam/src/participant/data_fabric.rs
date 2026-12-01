@@ -518,17 +518,6 @@ impl<I: Copy + Eq> PublisherSource<I> {
         self.ledger.original_unavailable(fanout, demand, now)
     }
 
-    pub(crate) fn install_capture_reference(
-        &mut self,
-        clock: Clock<'_>,
-        domain: ClockDomain,
-        origin: Instant,
-        host_generation: u64,
-    ) -> bool {
-        self.ledger
-            .install_capture_reference(clock, domain, origin, host_generation)
-    }
-
     fn admit(
         &mut self,
         fanout: &mut SourceFanout,
@@ -698,7 +687,8 @@ pub(super) struct AdmittedUnit {
 }
 
 impl Admission<'_> {
-    pub(super) fn first_unit(&self) -> Option<AdmittedUnit> {
+    #[cfg(test)]
+    fn first_unit(&self) -> Option<AdmittedUnit> {
         self.new_unit.then_some(self.unit)
     }
 
@@ -802,6 +792,7 @@ pub(super) struct Source {
 }
 
 impl Source {
+    #[cfg(test)]
     fn install_capture_reference(
         &mut self,
         clock: Clock<'_>,
@@ -1335,4 +1326,6 @@ pub(crate) fn project_record<'data, 'clock>(
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{R4, admit_dd_fixture, maximum_dd_bytes, r3_record, reconstruct_dd_fixture};
+pub(crate) use tests::{R4, r3_record};
+#[cfg(all(test, target_os = "linux", not(feature = "sim")))]
+pub(crate) use tests::{admit_dd_fixture, maximum_dd_bytes, reconstruct_dd_fixture};

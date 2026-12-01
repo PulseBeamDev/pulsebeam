@@ -100,6 +100,7 @@ pub(crate) struct ProblemResponse {
     problem: Option<Problem>,
 }
 
+#[cfg(test)]
 impl ProblemResponse {
     pub(crate) fn status(&self) -> StatusCode {
         self.status

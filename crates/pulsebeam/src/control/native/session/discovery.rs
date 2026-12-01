@@ -73,6 +73,7 @@ impl NativeSession {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_participant(
         &mut self,
         participant: wire::Participant,
@@ -97,6 +98,7 @@ impl NativeSession {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_participant(
         &mut self,
         room: String,

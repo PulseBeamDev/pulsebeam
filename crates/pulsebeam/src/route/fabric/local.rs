@@ -970,7 +970,8 @@ impl SourceFanout {
     }
 
     /// The callback performs the current authorization check and write together.
-    pub(crate) fn handoff_data_expectation<T>(
+    #[cfg(test)]
+    fn handoff_data_expectation<T>(
         &self,
         now: Instant,
         unit_seq: u64,
@@ -1160,15 +1161,13 @@ impl SourceFanout {
             .is_some_and(|repairs| repairs.cancel(request))
     }
 
-    pub(crate) fn expire_data_repair(
-        &mut self,
-        now: Instant,
-        target: RepairTarget,
-    ) -> Option<RepairRequest> {
+    #[cfg(test)]
+    fn expire_data_repair(&mut self, now: Instant, target: RepairTarget) -> Option<RepairRequest> {
         self.data_repairs(target)?.expire(now)
     }
 
-    pub(crate) fn claim_data_repair(
+    #[cfg(test)]
+    fn claim_data_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1181,7 +1180,8 @@ impl SourceFanout {
                 .is_some_and(|repairs| repairs.claim(now, request, sequence))
     }
 
-    pub(crate) fn handoff_data_repair(
+    #[cfg(test)]
+    fn handoff_data_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,

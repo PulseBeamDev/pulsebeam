@@ -91,6 +91,7 @@ impl Repairs {
         true
     }
 
+    #[cfg(test)]
     pub(super) fn expire(&mut self, now: Instant) -> Option<RepairRequest> {
         let (&fragment, pending) = self
             .demands

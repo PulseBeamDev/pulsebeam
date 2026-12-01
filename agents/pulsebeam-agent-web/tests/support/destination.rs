@@ -1,13 +1,12 @@
 use super::support::TestResult;
-use std::{error::Error, net::SocketAddr, time::Duration};
+use std::{error::Error, net::SocketAddr};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
 };
 
 pub struct DestinationServer {
     address: SocketAddr,
-    metrics_address: Option<SocketAddr>,
     shutdown: tokio_util::sync::CancellationToken,
     thread: Option<std::thread::JoinHandle<TestResult<()>>>,
 }
@@ -17,26 +16,12 @@ impl DestinationServer {
         Self::bind("127.0.0.1:0".parse()?).await
     }
 
-    pub async fn start_observed(
-        configure: impl FnOnce(
-            pulsebeam::node::NodeBuilder,
-            SocketAddr,
-        ) -> TestResult<pulsebeam::node::NodeBuilder>
-        + Send
-        + 'static,
-    ) -> TestResult<Self> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        Self::bind_with_metrics("127.0.0.1:0".parse()?, Some(listener), configure).await
-    }
-
     pub async fn bind(address: SocketAddr) -> TestResult<Self> {
-        Self::bind_with_metrics(address, None, |node, _| Ok(node)).await
+        Self::bind_configured(address, |node, _| Ok(node)).await
     }
 
-    async fn bind_with_metrics(
+    pub async fn bind_configured(
         address: SocketAddr,
-        metrics: Option<std::net::TcpListener>,
         configure: impl FnOnce(
             pulsebeam::node::NodeBuilder,
             SocketAddr,
@@ -54,10 +39,6 @@ impl DestinationServer {
         let listener = socket.listen(128)?;
         let address = listener.local_addr()?;
         let listener = listener.into_std()?;
-        let metrics_address = metrics
-            .as_ref()
-            .map(std::net::TcpListener::local_addr)
-            .transpose()?;
         let shutdown = tokio_util::sync::CancellationToken::new();
         let cancellation = shutdown.clone();
         let utc_policy = std::env::var_os("PULSEBEAM_TEST_UTC_POLICY").map_or_else(
@@ -70,7 +51,7 @@ impl DestinationServer {
                 .build()?;
             tokio::task::LocalSet::new().block_on(&runtime, async move {
                 let listener = TcpListener::from_std(listener)?;
-                let mut node = pulsebeam::node::NodeBuilder::new()
+                let node = pulsebeam::node::NodeBuilder::new()
                     .workers(1)
                     .work_stealing(1)
                     .local_addr("127.0.0.1:0".parse()?)
@@ -85,18 +66,12 @@ impl DestinationServer {
                             public_key: *DEVELOPMENT_API_PUBLIC_KEY,
                         }],
                     )?);
-                // Only the admission witness opens this listener. Restartable nodes
-                // do not install the process-global exporter again.
-                if let Some(metrics) = metrics {
-                    node = node.with_internal_metrics_listener(TcpListener::from_std(metrics)?);
-                }
                 configure(node, address)?.run(cancellation).await?;
                 Ok(())
             })
         });
         let mut server = Self {
             address,
-            metrics_address,
             shutdown,
             thread: Some(thread),
         };
@@ -131,45 +106,11 @@ impl DestinationServer {
         Ok(server)
     }
 
-    pub async fn wait_for_fabric_rtp_admissions(&self) -> TestResult<()> {
-        let address = self
-            .metrics_address
-            .ok_or("no destination metrics listener")?;
-        tokio::time::timeout(Duration::from_secs(6), async {
-            loop {
-                let mut stream = TcpStream::connect(address).await?;
-                stream
-                    .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                    .await?;
-                let mut response = String::new();
-                stream.read_to_string(&mut response).await?;
-                let admitted = |prefix: &str| {
-                    response.lines().any(|line| {
-                        line.strip_prefix(prefix)
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                            .is_some_and(|count| count > 0)
-                    })
-                };
-                if admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"h264\"}")
-                    && admitted("pulsebeam_shard_fabric_rtp_branch_admissions{profile=\"opus\"}")
-                {
-                    return Ok::<_, Box<dyn Error + Send + Sync>>(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(
-            |_| "no committed H.264 and Opus Fabric RTP branches in the connected browser smoke",
-        )??;
-        Ok(())
-    }
-
     pub fn address(&self) -> SocketAddr {
         self.address
     }
     pub fn endpoint(&self) -> String {
-        format!("http://{}", self.address)
+        format!("http://{}", self.address())
     }
 }
 

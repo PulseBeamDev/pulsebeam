@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use pulsebeam_core::fabric::{MAJOR, REGISTRY_REVISION, wan::Window};
+use pulsebeam_core::fabric::wan::Window;
 use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
@@ -506,61 +506,61 @@ impl Receives {
             }) {
                 installed.withdraw(&mut updates, now);
             }
-            if let Some(window) = window {
-                if let Some(links) = actor.links.as_ref() {
-                    if links
-                        .routed_wan_ack(upstream.network, window, now)
-                        .is_some()
-                        && let Some(track) = actor
-                            .lifecycle
-                            .source_exact(source.room, source.publisher.publication)
-                    {
-                        source.refresh_track_ladder(track, offer.expires, now);
-                    }
-                    if (now >= installed.next_renew
-                        || installed.last_sent_permit != Some(offer.issued_ms))
-                        && let Some(ack) = links.routed_wan_ack(upstream.network, window, now)
-                        && let Some(body) = media_branch::encode(
-                            Row::new(offer.descriptor, offer.permit.into()),
-                            ack,
-                            journey.visited.clone(),
-                            None,
-                        )
-                    {
-                        let route = Announcement {
-                            upstream,
-                            origin,
-                            border: journey.border,
-                            budget: journey.budget,
-                            attempt: journey.attempt,
-                            ack,
-                        };
-                        installed.announced = Some(route);
-                        updates.push(BranchUpdate {
-                            route,
-                            body,
-                            expires: offer.expires.min(renew_at),
-                        });
-                        installed.next_renew = renew_at;
-                        installed.last_sent_permit = Some(offer.issued_ms);
-                    }
-                    if !children.is_empty()
-                        && let Some((input, deadline)) = links.wan_transit_input(
-                            upstream.network,
-                            source,
-                            wan_transit::SHARD,
-                            true,
-                            now,
-                        )
-                    {
-                        for lease in children {
-                            let network = lease.downstream.network;
-                            if network != upstream.network {
-                                outputs.entry(network).or_default().insert(
-                                    lease.ack.window.ssrc(),
-                                    (input, lease.ack, deadline.min(lease.permit_deadline)),
-                                );
-                            }
+            if let Some(window) = window
+                && let Some(links) = actor.links.as_ref()
+            {
+                if links
+                    .routed_wan_ack(upstream.network, window, now)
+                    .is_some()
+                    && let Some(track) = actor
+                        .lifecycle
+                        .source_exact(source.room, source.publisher.publication)
+                {
+                    source.refresh_track_ladder(track, offer.expires, now);
+                }
+                if (now >= installed.next_renew
+                    || installed.last_sent_permit != Some(offer.issued_ms))
+                    && let Some(ack) = links.routed_wan_ack(upstream.network, window, now)
+                    && let Some(body) = media_branch::encode(
+                        Row::new(offer.descriptor, offer.permit.into()),
+                        ack,
+                        journey.visited.clone(),
+                        None,
+                    )
+                {
+                    let route = Announcement {
+                        upstream,
+                        origin,
+                        border: journey.border,
+                        budget: journey.budget,
+                        attempt: journey.attempt,
+                        ack,
+                    };
+                    installed.announced = Some(route);
+                    updates.push(BranchUpdate {
+                        route,
+                        body,
+                        expires: offer.expires.min(renew_at),
+                    });
+                    installed.next_renew = renew_at;
+                    installed.last_sent_permit = Some(offer.issued_ms);
+                }
+                if !children.is_empty()
+                    && let Some((input, deadline)) = links.wan_transit_input(
+                        upstream.network,
+                        source,
+                        wan_transit::SHARD,
+                        true,
+                        now,
+                    )
+                {
+                    for lease in children {
+                        let network = lease.downstream.network;
+                        if network != upstream.network {
+                            outputs.entry(network).or_default().insert(
+                                lease.ack.window.ssrc(),
+                                (input, lease.ack, deadline.min(lease.permit_deadline)),
+                            );
                         }
                     }
                 }
@@ -638,8 +638,6 @@ fn receive(
                 publication: source.publisher.publication,
                 incarnation: source.publisher.incarnation,
                 sequence_anchor: source.sequence_anchor,
-                major: MAJOR,
-                revision: REGISTRY_REVISION,
                 emission: source.publisher.emission,
                 addresses,
             },

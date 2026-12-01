@@ -13,6 +13,7 @@ enum Status {
     #[default]
     Staging,
     Active {
+        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
         last_media_at: Option<Instant>,
     },
 }
@@ -79,6 +80,7 @@ impl WarmReceive {
         matches!(self.status(now), Some(Status::Active { .. })).then_some(self.fence.window)
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn last_media_at(&self, now: Instant) -> Option<Instant> {
         match self.status(now)? {
             Status::Active { last_media_at } => last_media_at,
@@ -155,6 +157,7 @@ impl Active {
     ) {
         if self.live(now) {
             self.status.send_replace(Status::Active {
+                #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
                 last_media_at: Some(now),
             });
             let (packet, omitted) = image.packet;
@@ -289,6 +292,7 @@ impl WanHost {
             return Err(error.into());
         }
         status.send_replace(Status::Active {
+            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             last_media_at: None,
         });
         self.warm.insert(

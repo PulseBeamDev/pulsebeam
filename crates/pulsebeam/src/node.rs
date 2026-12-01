@@ -84,7 +84,7 @@ type SimEnrolledPort = (
 );
 
 pub struct NodeBuilder {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transport-conformance"))]
     runtime_control:
         Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
     #[cfg(feature = "sim")]
@@ -167,7 +167,7 @@ impl Default for NodeBuilder {
 impl NodeBuilder {
     pub fn new() -> Self {
         Self {
-            #[cfg(test)]
+            #[cfg(all(test, feature = "transport-conformance"))]
             runtime_control: None,
             #[cfg(feature = "sim")]
             sim_startup_notification: None,
@@ -230,7 +230,7 @@ impl NodeBuilder {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transport-conformance"))]
     pub(crate) fn with_runtime_control(
         mut self,
         control: pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>,
@@ -820,11 +820,11 @@ impl NodeBuilder {
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
         let mut shard_executor = DataExecutor::new(shard_runtime, shutdown.clone()).await?;
-        #[cfg(test)]
-        if let Some(control) = self.runtime_control {
-            if let Some(handle) = shard_executor.migration_handle() {
-                let _ = control.send(handle);
-            }
+        #[cfg(all(test, feature = "transport-conformance"))]
+        if let Some(control) = self.runtime_control
+            && let Some(handle) = shard_executor.migration_handle()
+        {
+            let _ = control.send(handle);
         }
 
         let mut tcp_service = None;
@@ -1391,7 +1391,6 @@ async fn run_sim_enrolled_sessions(
                 generation: boot.generation,
             },
             media_leaf: boot.media_leaf,
-            session: boot.media_leaf.to_bytes(),
             control,
         };
         pulsebeam_runtime::select! {

@@ -216,12 +216,9 @@ impl RoomShard {
         self.participants.is_empty() && self.reservations.is_empty()
     }
 
-    pub fn participant_count(&self) -> usize {
+    #[cfg(test)]
+    pub(super) fn participant_count(&self) -> usize {
         self.participants.len()
-    }
-
-    pub fn participant_ids(&self) -> impl Iterator<Item = &ParticipantId> {
-        self.participants.keys()
     }
 }
 

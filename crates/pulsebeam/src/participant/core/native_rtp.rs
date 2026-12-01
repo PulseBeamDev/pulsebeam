@@ -67,6 +67,7 @@ impl NativeRtp {
             return None;
         }
         Some(IncomingRtpRoute {
+            #[cfg(test)]
             ssrc: ssrc.into(),
             mid,
             rid,
@@ -111,11 +112,6 @@ impl NativeRtp {
             return None;
         }
         Mid::new(&source.binding.description().mid).ok()
-    }
-
-    pub(super) fn slot_for_mid(&self, mid: Mid) -> Option<UpstreamSlotKey> {
-        let reference = self.mids.get(&mid)?;
-        Some(self.publications.get(reference)?.slot)
     }
 
     pub(super) fn poll_stats(&self, upstream: &mut UpstreamAllocator, now: Instant) {

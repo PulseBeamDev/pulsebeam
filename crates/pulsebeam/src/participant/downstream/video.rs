@@ -9,6 +9,7 @@ use crate::route::fabric::RtpSourceEncoding;
 use crate::rtp;
 #[cfg(test)]
 use crate::rtp::RtpPacket;
+#[cfg(test)]
 use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::frame_selector::DecodeTargetSelection;
 use crate::rtp::switcher::{LayerStates, Switcher};
@@ -22,9 +23,13 @@ use std::time::Duration;
 
 use crate::entity::PublicationKey;
 use crate::keys::{DownstreamSlotKey, TrackHandle};
-use crate::log::{LogCtx, plog_debug, plog_info, plog_trace, plog_warn};
+#[cfg(test)]
+use crate::log::plog_trace;
+use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::intent::VideoIntent as Intent;
-use crate::track::{LayerQuality, StreamId, StreamWriter, Track, TrackLayer, TrackMeta};
+#[cfg(test)]
+use crate::track::StreamWriter;
+use crate::track::{LayerQuality, StreamId, Track, TrackLayer};
 
 /// Video slots preallocated per participant.
 ///
@@ -227,10 +232,6 @@ impl VideoAllocator {
         self.test_layer_states = states.clone();
     }
 
-    pub fn slot_count(&self) -> usize {
-        self.slots.len()
-    }
-
     pub(crate) fn bind_sdp_slot(&mut self, mid: Mid, publication_id: PublicationKey) {
         let Some(slot) = self
             .slots
@@ -253,7 +254,8 @@ impl VideoAllocator {
         );
     }
 
-    pub fn configure(&mut self, intents: &HashMap<Mid, Intent>) {
+    #[cfg(test)]
+    fn configure(&mut self, intents: &HashMap<Mid, Intent>) {
         let slots = &mut self.slots;
         let tracks = &self.tracks;
         let track_handles = &self.track_handles;
@@ -357,10 +359,6 @@ impl VideoAllocator {
         Some(())
     }
 
-    pub fn tracks(&self) -> impl Iterator<Item = &TrackMeta> {
-        self.tracks.values().map(Track::meta)
-    }
-
     #[cfg(test)]
     fn assigned_slot_count(&self) -> usize {
         self.slots
@@ -372,11 +370,8 @@ impl VideoAllocator {
             .count()
     }
 
-    #[allow(
-        dead_code,
-        reason = "native v1 Mapping reports assignment without forwarding"
-    )]
-    pub(crate) fn native_mapping_slots(&self) -> impl Iterator<Item = (u32, PublicationKey)> + '_ {
+    #[cfg(test)]
+    fn native_mapping_slots(&self) -> impl Iterator<Item = (u32, PublicationKey)> + '_ {
         self.slots
             .values()
             .filter_map(|slot| Some((slot.media_index?, slot.assignment?)))
@@ -407,6 +402,7 @@ impl VideoAllocator {
         self.negotiated_slots = self.negotiated_slots.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn has_negotiated_slots(&self) -> bool {
         self.negotiated_slots > 0
     }
@@ -433,7 +429,6 @@ impl VideoAllocator {
                 let current = s.target()?;
                 let track_handle = *self.track_handles.get(&current.meta.id)?;
                 let track = self.tracks.get(track_handle)?;
-                let current_quality = current.quality;
                 Some(SlotView {
                     key,
                     mid: s.mid,
@@ -443,7 +438,8 @@ impl VideoAllocator {
                     min_fps: s.min_fps,
                     priority: s.priority,
                     track,
-                    current_quality,
+                    #[cfg(any(test, feature = "sim"))]
+                    current_quality: current.quality,
                     current_stream: s
                         .fabric_active
                         .map(|active| active.stream)
@@ -614,6 +610,7 @@ impl VideoAllocator {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn on_rtp(
         &mut self,
         track_handle: TrackHandle,
@@ -963,6 +960,7 @@ fn track_states(track: &Track, now: Instant) -> LayerStates {
 }
 
 #[derive(PartialEq)]
+#[cfg(test)]
 enum SlotState {
     Idle,
     Starting,
@@ -1004,7 +1002,9 @@ enum FabricGate {
 
 struct Slot {
     ctx: LogCtx,
+    #[cfg(test)]
     ssrc: Ssrc,
+    #[cfg(test)]
     pt: Pt,
 
     /// The layer this slot is assigned to serve — the most recent BWE choice.
@@ -1053,16 +1053,18 @@ impl Slot {
         media_index: Option<u32>,
         mid: Mid,
         rid: Option<Rid>,
-        ssrc: Ssrc,
-        pt: Pt,
+        _ssrc: Ssrc,
+        _pt: Pt,
     ) -> Self {
         Self {
             ctx,
             mid,
             media_index,
             rid,
-            ssrc,
-            pt,
+            #[cfg(test)]
+            ssrc: _ssrc,
+            #[cfg(test)]
+            pt: _pt,
 
             desired: None,
             assignment: None,
@@ -1091,6 +1093,7 @@ impl Slot {
         self.desired.as_ref()
     }
 
+    #[cfg(test)]
     fn state(&self) -> SlotState {
         match (
             self.switcher.active_stream().is_some(),
@@ -1216,11 +1219,9 @@ impl Slot {
             changed |= self.fabric_active.take().is_some();
             self.fabric_gate = FabricGate::Selected;
         }
-        if force && is_track_change {
-            if self.switcher.active_stream().is_some() {
-                self.switcher.stop();
-                changed = true;
-            }
+        if force && is_track_change && self.switcher.active_stream().is_some() {
+            self.switcher.stop();
+            changed = true;
         }
 
         if self.desired.as_ref() != Some(new_layer) {
@@ -1309,6 +1310,7 @@ impl Slot {
         changed
     }
 
+    #[cfg(test)]
     fn on_rtp(
         &mut self,
         publication_id: PublicationKey,
@@ -1631,6 +1633,7 @@ pub struct SlotView<'a> {
     /// zero permits any temporal layer, independently of spatial protection.
     pub min_fps: u32,
     pub track: &'a Track,
+    #[cfg(any(test, feature = "sim"))]
     pub current_quality: LayerQuality,
     pub current_stream: Option<StreamId>,
     pub current_decode_target: DecodeTargetSelection,
@@ -2485,7 +2488,7 @@ mod assignment_tests {
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::alloc_test_support::*;
     use super::*;
-    use crate::entity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
+    use crate::entity::{ConnectionId, PublicationKey, TrackKind};
     use crate::participant::event::test_utils::MockParticipantSink;
     use crate::rtp::RtpPacket;
     use crate::track::LayerQuality;
@@ -3688,7 +3691,7 @@ mod slot_switch_tests {
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::alloc_test_support::*;
     use super::*;
-    use crate::entity::{ConnectionId, ParticipantId};
+    use crate::entity::ConnectionId;
     use crate::log::LogCtx;
     use crate::rtp::conformance::assert_decodable;
     use crate::rtp::test_utils::{H264StreamBuilder, ParameterSetStyle};
@@ -3745,10 +3748,7 @@ mod slot_switch_tests {
             let publication_id = layer.meta.id;
             let mut pkt = pkt.clone();
             pkt.ext_vals.rid = layer.rid;
-            let cache = self
-                .caches
-                .entry(publication_id)
-                .or_insert_with(TrackStreamCache::new);
+            let cache = self.caches.entry(publication_id).or_default();
             cache.push_encoding(layer.encoding, pkt.clone());
             let promoted = self.slot.on_rtp(
                 publication_id,

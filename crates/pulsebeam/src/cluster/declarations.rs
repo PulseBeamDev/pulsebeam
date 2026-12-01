@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod cut_tests;
 mod exchange;
-pub(crate) use exchange::{Exchange, Finalized, MAX_INTERESTS};
+pub(crate) use exchange::Exchange;
+#[cfg(not(all(test, feature = "cluster-tests")))]
+pub(crate) use exchange::{Finalized, MAX_INTERESTS};
 
 const MAX_DECLARATIONS: usize = 256;
 
@@ -24,7 +26,8 @@ pub enum Role {
 }
 
 impl Role {
-    pub(crate) const fn wire_name(self) -> &'static str {
+    #[cfg(not(feature = "sim"))]
+    pub(super) const fn wire_name(self) -> &'static str {
         match self {
             Self::Edge => "edge",
             Self::Router => "router",

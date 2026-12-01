@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, collections::BTreeSet, fmt, num::NonZeroU64, time::Duration};
 
 use pulsebeam_core::auth::{VerifiedAuthorization, VerifiedPrincipal};
-use pulsebeam_runtime::{rand::RngCore, time::Instant};
+use pulsebeam_runtime::time::Instant;
 use sha3::{Digest, Sha3_256};
 
 mod admission_credit;
@@ -375,7 +375,7 @@ impl Authority {
         &mut self,
         principal: PrincipalKey,
         now: Instant,
-        entropy: &mut (impl RngCore + rand::CryptoRng),
+        entropy: &mut impl rand::CryptoRng,
     ) -> Result<Proof, Error> {
         self.issue_for(principal, Carrier::Rtc, now, entropy)
     }
@@ -385,7 +385,7 @@ impl Authority {
         principal: PrincipalKey,
         carrier: Carrier,
         now: Instant,
-        entropy: &mut (impl RngCore + rand::CryptoRng),
+        entropy: &mut impl rand::CryptoRng,
     ) -> Result<Proof, Error> {
         self.expire_principal(&principal, now);
         let record = self.ledger().record(&principal);
@@ -434,7 +434,7 @@ impl Authority {
         principal: PrincipalKey,
         carrier: Carrier,
         now: Instant,
-        entropy: &mut (impl RngCore + rand::CryptoRng),
+        entropy: &mut impl rand::CryptoRng,
     ) -> Result<Proof, Error> {
         if self.ledger().fresh() >= self.limits.fresh
             || self.ledger().records().len() >= self.limits.records

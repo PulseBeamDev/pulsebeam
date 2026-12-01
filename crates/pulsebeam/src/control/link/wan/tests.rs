@@ -160,8 +160,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             publication,
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0,
-            major: fabric::MAJOR,
-            revision: fabric::REGISTRY_REVISION,
             emission: Emission::DATA,
             addresses: vec![address],
         },

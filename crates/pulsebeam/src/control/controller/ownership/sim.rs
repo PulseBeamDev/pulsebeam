@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
-    sync::{Arc, Mutex},
 };
 
 use pulsebeam_core::{
@@ -48,7 +47,7 @@ struct PeerFacts {
 )]
 pub struct SimOwnershipPeer {
     index: usize,
-    facts: Arc<Mutex<[PeerFacts; 2]>>,
+    facts: std::sync::Arc<std::sync::Mutex<[PeerFacts; 2]>>,
 }
 
 impl SimOwnershipPeer {
@@ -57,7 +56,10 @@ impl SimOwnershipPeer {
         reason = "simulation-only bounded fact transport between controller turns"
     )]
     pub fn pair() -> (Self, Self) {
-        let facts = Arc::new(Mutex::new([PeerFacts::default(), PeerFacts::default()]));
+        let facts = std::sync::Arc::new(std::sync::Mutex::new([
+            PeerFacts::default(),
+            PeerFacts::default(),
+        ]));
         (
             Self {
                 index: 0,

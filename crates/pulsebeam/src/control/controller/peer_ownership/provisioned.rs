@@ -37,7 +37,6 @@ use crate::{
     },
     control::{
         controller::catalog::{
-            CatalogChange,
             neighbor::{self, client},
             responders::DeclarationId,
         },
@@ -976,7 +975,7 @@ impl Association {
         }
         let orders = self.catalog_orders(actor, remote, now);
         self.catalog_reads.prune(&orders, now, |watch| {
-            actor.catalog.notify(watch, CatalogChange::Changed);
+            actor.catalog.notify(watch);
         });
         self.catalog_reads
             .send(&orders, now, |id, order, after, revision| {

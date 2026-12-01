@@ -12,7 +12,6 @@ use pulsebeam_core::{
     identity::NodeId,
 };
 use pulsebeam_proto::state::{MAX_SUCCESSOR_RECEIPT_BYTES, SuccessorReceipt};
-use pulsebeam_runtime::rand::RngCore;
 
 const LIFETIME_SECONDS: u64 = 300;
 const CLOCK_SKEW_SECONDS: u64 = 5;
@@ -141,7 +140,7 @@ struct Lineage {
 }
 
 impl StandaloneTrust {
-    pub(in crate::control) fn new(entropy: &mut (impl RngCore + rand::CryptoRng)) -> Self {
+    pub(in crate::control) fn new(entropy: &mut impl rand::CryptoRng) -> Self {
         let mut trust_domain = [0; 16];
         let mut seed = [0; 32];
         entropy.fill_bytes(&mut trust_domain);

@@ -53,6 +53,7 @@ pub(in crate::control::controller) enum Observation<'a> {
         changed_at: NonZeroU64,
         fresh_until: Instant,
     },
+    #[cfg(test)]
     Gap {
         peer: Peer,
         scope: ReadScope,
@@ -63,7 +64,9 @@ impl Observation<'_> {
     fn peer_and_scope(&self) -> (Peer, ReadScope) {
         match self {
             Self::Ready(reply) => (reply.peer, reply.view.scope()),
-            Self::Gap { peer, scope } | Self::Empty { peer, scope, .. } => (*peer, *scope),
+            Self::Empty { peer, scope, .. } => (*peer, *scope),
+            #[cfg(test)]
+            Self::Gap { peer, scope } => (*peer, *scope),
         }
     }
 }
@@ -128,6 +131,7 @@ impl<'a> Responders<'a> {
                 continue;
             }
             let (revision, deadline) = match observation {
+                #[cfg(test)]
                 Observation::Gap { .. } => return Err(wire::FailureCode::ResourceGone),
                 Observation::Ready(reply) if reply.fresh_until > now => {
                     views.push(reply.view);

@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
+
+#[cfg(test)]
+use crate::entity::RoomId;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::{
     control::controller::{SignalingProtocol, ownership::ClaimRank},
     control::room::RoomShard,
-    entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey, RoomId},
+    entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
     id::ShardId,
     route::NodeTransportAddress,
 };

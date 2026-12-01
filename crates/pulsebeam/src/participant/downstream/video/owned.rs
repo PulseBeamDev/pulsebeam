@@ -81,6 +81,7 @@ impl VideoAllocator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn on_owned_rtp(
         &mut self,
         mid: Mid,

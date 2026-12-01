@@ -449,7 +449,6 @@ mod tests {
                     ..Default::default()
                 }),
                 video_dd: Some(wire::QuicVideoDd::Absent as i32),
-                ..Default::default()
             };
             let binding =
                 validation::QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();

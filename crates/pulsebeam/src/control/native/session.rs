@@ -413,14 +413,6 @@ impl NativeSession {
             .get_or_insert_with(|| progress_deadline(at));
     }
 
-    pub(crate) fn observe_execution(
-        &mut self,
-        reference: u64,
-        execution: wire::ExecutionStatus,
-    ) -> Result<(), OutputError> {
-        self.observe_execution_result(reference, execution, None)
-    }
-
     pub(crate) fn observe_execution_result(
         &mut self,
         reference: u64,
@@ -481,7 +473,7 @@ impl NativeSession {
             .as_ref()?
             .receiver_failure
             .as_deref()
-            .or_else(|| match &row.value.value {
+            .or(match &row.value.value {
                 Some(wire::confirmed_state::Value::Owned(live)) => live.execution_failure.as_ref(),
                 _ => None,
             })
@@ -1571,6 +1563,7 @@ impl NativeSession {
         Some(spec)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_execution<'a>(
         &mut self,
         work: &Preparation,
@@ -1630,6 +1623,7 @@ impl NativeSession {
         }
     }
 
+    #[cfg(test)]
     fn compile_execution<'a>(
         &mut self,
         work: &Preparation,
@@ -1892,7 +1886,6 @@ impl NativeSession {
     pub(crate) fn observe_completion(
         &mut self,
         completion: super::ExecutionCompletion,
-        external_id: &crate::entity::ParticipantId,
     ) -> Result<(), OutputError> {
         let super::ExecutionCompletion {
             work,
@@ -1911,7 +1904,7 @@ impl NativeSession {
         }
         self.release_preparation_storage(work, released)?;
         let rejected = matches!(
-            self.complete_execution(work, result, external_id, unix_now)?,
+            self.complete_execution(work, result, unix_now)?,
             ExecutionDisposition::Rejected
         );
         if executed && rejected {
@@ -1925,7 +1918,6 @@ impl NativeSession {
         &mut self,
         work: Preparation,
         result: Result<ResourceExecution, crate::participant::policy::ExecutionFailure>,
-        external_id: &crate::entity::ParticipantId,
         unix_now: u64,
     ) -> Result<ExecutionDisposition, OutputError> {
         if work.logical_owner.is_some() {
@@ -1944,7 +1936,7 @@ impl NativeSession {
             .map_err(super::execution_failure)
             .and_then(|execution| match execution {
                 ResourceExecution::Publication(execution) => {
-                    self.project_publication(&work, &execution, external_id)
+                    self.project_publication(&work, &execution)
                 }
                 ResourceExecution::Receiver(execution) => self.project_receiver(&work, &execution),
             });
@@ -2164,7 +2156,6 @@ impl NativeSession {
         &self,
         work: &Preparation,
         execution: &crate::participant::policy::PublicationExecution,
-        external_id: &crate::entity::ParticipantId,
     ) -> Result<ProjectedExecution, wire::Failure> {
         let spec = self
             .preparation_spec(work)
@@ -2328,7 +2319,8 @@ impl NativeSession {
             )
     }
 
-    pub(crate) fn enumeration_progress(&self) -> u64 {
+    #[cfg(test)]
+    fn enumeration_progress(&self) -> u64 {
         self.initial_cursor
     }
 

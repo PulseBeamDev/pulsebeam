@@ -634,9 +634,7 @@ impl Routing {
         for (&owner, reads) in &mut self.reads {
             let orders = orders(actor, owner);
             reads.prune(&orders, now, |watch| {
-                actor
-                    .catalog
-                    .notify(watch, super::catalog::CatalogChange::Changed);
+                actor.catalog.notify(watch);
             });
             reads.send(&orders, now, |id, order, after, revision| {
                 let Some(discover) = actor.catalog.discover_for(actor, order.demand.watch) else {

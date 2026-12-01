@@ -117,7 +117,6 @@ fn quic_ingress_uses_the_negotiated_profile_not_the_session_payload_type() {
                 format: codec.format,
                 ..Default::default()
             }),
-            ..Default::default()
         };
         let kind = if profile.is_video() {
             wire::TrackKind::Video

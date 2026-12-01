@@ -64,6 +64,7 @@ impl NativeSession {
         Some(wait)
     }
 
+    #[cfg(test)]
     pub(in crate::control) fn service_source_waits(
         &mut self,
         unix_now: u64,

@@ -111,7 +111,6 @@ pub(crate) trait ParticipantSink {
     fn unsubscribe_owned(&mut self, reference: u64, source_room: crate::entity::ProjectRoomKey);
     fn request_reverse(&mut self, stream: TrackHandle, packet: ReversePacket);
     fn request_fabric_refresh(&mut self, branch: crate::shard::router::FabricLocalBranch);
-    fn renew_authorization(&mut self, token: String);
     fn exit(&mut self);
 
     #[cfg(test)]
@@ -252,8 +251,6 @@ pub mod test_utils {
             self.reverse_requests.push(stream);
             self.reverse_packets.push(packet);
         }
-
-        fn renew_authorization(&mut self, _token: String) {}
 
         fn exit(&mut self) {
             self.exit_count = self.exit_count.saturating_add(1);

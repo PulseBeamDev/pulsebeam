@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use pulsebeam_core::fabric::MAJOR;
 use pulsebeam_link::NetworkId;
 use pulsebeam_runtime::time::Instant;
 
@@ -38,14 +37,6 @@ impl Key {
             kind: publication.kind(),
             reverse,
         }
-    }
-
-    pub(super) fn forward(self) -> Option<(ProjectRoomKey, PublicationKey)> {
-        (!self.reverse).then(|| (self.room, self.publication()))
-    }
-
-    fn publication(self) -> PublicationKey {
-        PublicationKey::new(self.kind, self.publication)
     }
 }
 
@@ -166,8 +157,6 @@ pub(super) fn reconcile_wan_receives(
                     publication: source.publisher.publication,
                     incarnation: source.publisher.incarnation,
                     sequence_anchor: source.sequence_anchor,
-                    major: MAJOR,
-                    revision: pulsebeam_core::fabric::REGISTRY_REVISION,
                     emission: source.publisher.emission,
                     addresses,
                 },

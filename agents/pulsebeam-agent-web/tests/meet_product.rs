@@ -1,7 +1,3 @@
-#[allow(
-    dead_code,
-    reason = "the shared destination also supports restart and metrics checks"
-)]
 #[path = "support/destination.rs"]
 mod destination;
 mod support;

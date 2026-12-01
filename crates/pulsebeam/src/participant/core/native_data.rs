@@ -294,11 +294,10 @@ impl Connection {
             work,
             retained_sequence: self.native_preparation_storage(work),
         };
-        if let Some(handoff) = &self.native_handoff {
-            if !handoff.fact(Fact::Deferral(deferral)) {
-                self.disconnect(DisconnectReason::SignalingOutput);
-            }
-            return;
+        if let Some(handoff) = &self.native_handoff
+            && !handoff.fact(Fact::Deferral(deferral))
+        {
+            self.disconnect(DisconnectReason::SignalingOutput);
         }
     }
 
@@ -349,11 +348,10 @@ impl Connection {
             released,
             unix_now: now,
         };
-        if let Some(handoff) = &self.native_handoff {
-            if !handoff.fact(Fact::Completion(completion)) {
-                self.disconnect(DisconnectReason::SignalingOutput);
-            }
-            return;
+        if let Some(handoff) = &self.native_handoff
+            && !handoff.fact(Fact::Completion(completion))
+        {
+            self.disconnect(DisconnectReason::SignalingOutput);
         }
     }
 

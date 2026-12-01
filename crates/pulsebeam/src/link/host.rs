@@ -184,7 +184,7 @@ impl Host {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(in crate::link) fn test_socket(&self) -> &pulsebeam_udp::UdpSocket {
         &self.socket
     }

@@ -32,10 +32,9 @@ use tonic::{
     transport,
 };
 
-use super::{
-    REGIONAL_FRAME_BYTES, RegionTree, RegionalControlConfig, config::read_identity_file,
-    declarations::Role,
-};
+use super::{REGIONAL_FRAME_BYTES, RegionalControlConfig, declarations::Role};
+#[cfg(not(all(test, feature = "cluster-tests")))]
+use super::{RegionTree, config::read_identity_file};
 
 #[allow(
     clippy::disallowed_types,
@@ -171,6 +170,7 @@ impl SessionSlot {
                 slot.send(BootSession {
                     peer: binding.peer,
                     media_leaf: binding.media_leaf,
+                    #[cfg(all(test, not(feature = "sim")))]
                     session: binding.session,
                     control,
                 });
@@ -216,6 +216,7 @@ fn boot_metadata(metadata: &MetadataMap) -> Result<[u8; boot::FRAME_BYTES], Stat
         .map_err(|_| Status::invalid_argument("invalid regional boot negotiation"))
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) enum Adjacency {
     Listen {
         listener: Box<NeighborListener>,
@@ -224,12 +225,14 @@ pub(crate) enum Adjacency {
     Dial(Box<NeighborDialer>),
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 struct TlsFiles {
     identity: transport::Identity,
     ca_pem: Vec<u8>,
     peer_leaf: Option<Box<[u8]>>,
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 fn read_tls(config: &RegionalControlConfig, pin_leaf: bool) -> anyhow::Result<TlsFiles> {
     let identity = transport::Identity::from_pem(
         read_identity_file(&config.certificate_pem)?,
@@ -248,6 +251,7 @@ fn read_tls(config: &RegionalControlConfig, pin_leaf: bool) -> anyhow::Result<Tl
     })
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 impl Adjacency {
     pub(crate) async fn open(
         config: RegionalControlConfig,
@@ -413,19 +417,7 @@ impl Adjacency {
                     .serve_sessions(peer_certificate, origin, sessions, shutdown)
                     .await?;
             }
-            Self::Dial(dialer) => loop {
-                if let Err(error) = dialer
-                    .run_sessions(origin, &sessions, shutdown.clone())
-                    .await
-                {
-                    tracing::debug!(%error, "regional control connection closed");
-                }
-                pulsebeam_runtime::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = sessions.closed() => break,
-                    _ = pulsebeam_runtime::time::sleep(RECONNECT_DELAY) => {},
-                }
-            },
+            Self::Dial(dialer) => dialer.reconnect(origin, sessions, shutdown).await,
         }
         Ok(())
     }
@@ -459,7 +451,8 @@ impl NeighborListener {
         })
     }
 
-    pub(crate) async fn serve(
+    #[cfg(test)]
+    async fn serve(
         self,
         expected_client_cert_der: Box<[u8]>,
         origin: Instant,
@@ -550,7 +543,21 @@ impl NeighborDialer {
         })
     }
 
-    pub(crate) async fn run(
+    async fn reconnect(&self, origin: Instant, sessions: Sessions, shutdown: CancellationToken) {
+        loop {
+            if let Err(error) = self.run_sessions(origin, &sessions, shutdown.clone()).await {
+                tracing::debug!(%error, "regional control connection closed");
+            }
+            pulsebeam_runtime::select! {
+                _ = shutdown.cancelled() => break,
+                _ = sessions.closed() => break,
+                _ = pulsebeam_runtime::time::sleep(RECONNECT_DELAY) => {},
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn run(
         &self,
         origin: Instant,
         sessions: &mpsc::Sender<PeerControl>,
@@ -1124,11 +1131,14 @@ mod tests {
             assert_eq!(peer.recv().await, None);
             assert!(peer.is_closed());
 
-            let replacement = task::spawn(Adjacency::Dial(Box::new(dialer)).run(
-                origin,
-                sessions,
-                shutdown.child_token(),
-            ));
+            let replacement = task::spawn({
+                let shutdown = shutdown.child_token();
+                async move {
+                    dialer
+                        .reconnect(origin, Sessions::Exact(sessions), shutdown)
+                        .await;
+                }
+            });
             let mut next_peer = accepted.recv().await.unwrap();
             let mut next_client = connected.recv().await.unwrap();
             assert!(next_client.try_send(Box::from([3]), live).is_ok());
@@ -1136,7 +1146,7 @@ mod tests {
             finalize_interest(&mut next_client, &mut next_peer, wanted, false).await;
             assert!(client.is_closed() && peer.is_closed());
             shutdown.cancel();
-            replacement.await.unwrap().unwrap();
+            replacement.await.unwrap();
             task.await.unwrap().unwrap();
 
             let scope = boot::Scope {

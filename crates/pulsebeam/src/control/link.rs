@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -46,8 +45,6 @@ pub(super) struct LiveReceiveSpec {
     pub publication: PublicationKey,
     pub incarnation: std::num::NonZeroU64,
     pub sequence_anchor: u64,
-    pub major: u8,
-    pub revision: u8,
     pub emission: Emission,
     pub addresses: Vec<NodeRouteAddress>,
 }
@@ -399,10 +396,6 @@ impl Links {
                 .is_some_and(|wan| wan.carriage == wan::Carriage::Ownership)
     }
 
-    pub(super) fn send_live(&self, binding: BindingId) -> bool {
-        self.sends.iter().any(|branch| branch.binding == binding)
-    }
-
     pub(super) fn relay_targets(
         &mut self,
         peer: NetworkId,
@@ -655,10 +648,10 @@ impl Links {
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut ready = false;
         for (ack, outcome) in self.installations.values_mut() {
-            if outcome.is_none() {
-                if let Poll::Ready(result) = Pin::new(ack).poll(cx) {
-                    *outcome = Some(result.is_ok());
-                }
+            if outcome.is_none()
+                && let Poll::Ready(result) = Pin::new(ack).poll(cx)
+            {
+                *outcome = Some(result.is_ok());
             }
             ready |= outcome.is_some();
         }

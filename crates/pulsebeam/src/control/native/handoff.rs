@@ -46,7 +46,6 @@ pub(crate) enum Fact {
     Completion(ExecutionCompletion),
     Deferral(ExecutionDeferral),
     Resource(ResourceObservation),
-    ReconstructionRequired,
 }
 
 #[derive(Clone, Copy)]

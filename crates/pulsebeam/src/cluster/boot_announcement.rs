@@ -90,6 +90,7 @@ impl Announcement<'_> {
         self.origin
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn stamp(self) -> (NonZeroU64, u64) {
         (self.origin.generation, self.issued_ms)
     }

@@ -59,7 +59,7 @@ impl Service {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.socket.local_addr()
     }

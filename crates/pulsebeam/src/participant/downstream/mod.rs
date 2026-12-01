@@ -4,6 +4,7 @@ mod video;
 use std::time::Duration;
 
 use crate::bitrate::Bitrate;
+#[cfg(test)]
 use crate::entity::AudioOrigin;
 use crate::entity::ParticipantId;
 use crate::entity::PublicationKey;
@@ -14,8 +15,11 @@ use crate::media::{KeyframeRequest, MediaKind, Mid, Pt, Rid, Ssrc};
 use crate::participant::downstream::video::START_BANDWIDTH;
 use crate::participant::event::ParticipantSink;
 pub use crate::participant::intent::AudioIntent;
+#[cfg(test)]
 use crate::rtp::RtpPacket;
-use crate::track::{StreamWriter, Track, TrackLayer, TrackMeta};
+#[cfg(test)]
+use crate::track::StreamWriter;
+use crate::track::{Track, TrackLayer, TrackMeta};
 pub use audio::DownstreamAudio;
 use indexmap::IndexMap;
 use pulsebeam_runtime::time::Instant;
@@ -217,22 +221,6 @@ impl Downstream {
         self.audio.set_intent(intent);
     }
 
-    pub(crate) fn native_assignments(
-        &self,
-    ) -> (Vec<(u32, PublicationKey)>, Vec<(u32, PublicationKey)>) {
-        let video = self.video.native_mapping_slots().collect();
-        let audio = self
-            .audio_assignments()
-            .into_iter()
-            .filter_map(|heard| {
-                self.audio
-                    .receiver_index(heard.mid)
-                    .map(|index| (index, heard.origin.track))
-            })
-            .collect();
-        (video, audio)
-    }
-
     pub(super) fn remove_track(&mut self, publication_id: &PublicationKey) -> bool {
         let removed = self.video.remove_track(publication_id);
         if removed {
@@ -304,6 +292,7 @@ impl Downstream {
         assignments_changed
     }
 
+    #[cfg(test)]
     pub fn on_forward_rtp(
         &mut self,
         track_handle: TrackHandle,
@@ -316,6 +305,7 @@ impl Downstream {
 
     /// Forward an audio packet through the per-subscriber slot gate.
     #[inline]
+    #[cfg(test)]
     pub fn on_forward_audio_rtp(
         &mut self,
         origin: AudioOrigin,
@@ -326,13 +316,9 @@ impl Downstream {
     }
 
     /// Whether someone new took over an audio slot since this was last asked.
+    #[cfg(test)]
     pub fn take_audio_speakers_changed(&mut self) -> bool {
         self.audio.take_speakers_changed()
-    }
-
-    /// Who this subscriber is currently hearing, loudest first.
-    pub fn audio_assignments(&self) -> Vec<crate::participant::downstream::audio::Heard> {
-        self.audio.assignments()
     }
 
     pub fn handle_keyframe_request(

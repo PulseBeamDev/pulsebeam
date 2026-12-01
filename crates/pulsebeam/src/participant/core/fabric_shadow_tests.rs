@@ -5,7 +5,7 @@ use std::{
 };
 
 use pulsebeam_core::fabric::media_source::{Anchors, Limits};
-use pulsebeam_rtc::{AuthenticatedRtp, LocalCandidate, RtpReceiveCodec};
+use pulsebeam_rtc::{AuthenticatedRtp, LocalCandidate};
 use str0m::{
     media::MediaTime,
     net::{Protocol, Receive},
@@ -1538,7 +1538,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
     };
     use crate::shard::{core::FabricRtpFixture, worker::ShardFrame};
-    use pulsebeam_core::fabric::{Profile, WireError, wan::Window};
+    use pulsebeam_core::fabric::{Profile, wan::Window};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
     let (mut tx, tx_config, tx_leg, tx_mid, tx_pt) =
@@ -1599,7 +1599,7 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
                 )
                 .unwrap();
                 assert_eq!(
-                    shadow.observe(packet.arrival.into(), packet),
+                    shadow.observe(packet.arrival, packet),
                     Ok(Observation::Media {
                         sequence: 99,
                         first: true,
@@ -2854,10 +2854,6 @@ struct NativeParticipantUdp {
 
 #[cfg(feature = "transport-conformance")]
 impl NativeParticipantUdp {
-    async fn connect(media: crate::stock_rtc::LoopbackMedia) -> Self {
-        Self::connect_with_publisher(media, None).await
-    }
-
     async fn connect_with_publisher(
         media: crate::stock_rtc::LoopbackMedia,
         publisher: Option<ConnectionConfig>,
@@ -3605,7 +3601,6 @@ fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
                 ..Default::default()
             }),
             video_dd: Some(wire::QuicVideoDd::Absent as i32),
-            ..Default::default()
         };
         let binding = QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();
         let offer = FabricOffer::CURRENT;

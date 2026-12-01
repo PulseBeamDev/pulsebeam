@@ -351,6 +351,7 @@ impl WanTx {
         self.class == Class::Protected
     }
 
+    #[cfg(test)]
     pub(crate) fn cutoff(&self) -> BindingCutoff {
         self.cutoff.clone()
     }
@@ -628,10 +629,8 @@ impl Egress {
                 let Ok(cost) = Window::protected_len(&media.packet, media.omitted) else {
                     continue;
                 };
-                if !self.queued.push(class, window.ssrc(), cost, media) {
-                    if class == Class::Audio {
-                        opus_egress_event("fabric_wan_opus_schedule_full");
-                    }
+                if !self.queued.push(class, window.ssrc(), cost, media) && class == Class::Audio {
+                    opus_egress_event("fabric_wan_opus_schedule_full");
                 }
             }
         }

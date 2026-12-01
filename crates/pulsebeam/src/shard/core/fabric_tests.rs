@@ -174,20 +174,19 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         ..timing
     };
     assert_eq!(inconsistent.capture_for(&image()), None);
-    for wrong in [NetworkPacket {
+    let wrong = NetworkPacket {
         window,
         position: 1,
         omitted: None,
         capture: None,
         packet: packet(),
-    }] {
-        assert_eq!(
-            execution
-                .runtime
-                .offer_live_network(destination, child.ingress, now, now, wrong),
-            Err(crate::route::fabric::local::Rejection::Binding)
-        );
-    }
+    };
+    assert_eq!(
+        execution
+            .runtime
+            .offer_live_network(destination, child.ingress, now, now, wrong),
+        Err(crate::route::fabric::local::Rejection::Binding)
+    );
     assert!(
         execution
             .runtime
@@ -764,7 +763,7 @@ impl FabricRtpFixture {
                 peer,
                 key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
             },
-            tx: tx,
+            tx,
         };
         assert!(
             self.execution
@@ -1389,7 +1388,6 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
                 ..Default::default()
             }),
             video_dd: Some(wire::QuicVideoDd::Absent as i32),
-            ..Default::default()
         };
         let binding = QuicRtpBinding::compile(&parameters, wire::TrackKind::Video).unwrap();
         let ingress = QuicRtpIngress::new(binding).unwrap();
@@ -1691,13 +1689,13 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
         assert!(
             execution
                 .registry
-                .enqueue_quic_subscriber_control(other, lease, record.clone())
+                .enqueue_quic_subscriber_control(other, lease, record)
         );
     }
     assert!(
         !execution
             .registry
-            .enqueue_quic_subscriber_control(other, lease, record.clone())
+            .enqueue_quic_subscriber_control(other, lease, record)
     );
     assert_eq!(
         execution.registry.pop_quic_subscriber_control(other),

@@ -21,6 +21,7 @@ pub(crate) use config::MAX_PROVISIONED_PEERS;
 pub use config::{
     EnrolledPeer, Options, ProvisionedPeer, RegionalControlConfig, ServerConfig, Topology,
 };
+#[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use hierarchy::MAX_CATALOG_MEMBERS;
 pub use hierarchy::RegionTree;
 #[cfg(feature = "sim")]
@@ -79,6 +80,7 @@ pub struct Service {
     shutdown: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
     observations: Handle,
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     incarnation: Incarnation,
     pub(crate) boot: Option<admission::LocalBoot>,
 }
@@ -221,11 +223,13 @@ impl Service {
             shutdown,
             task: Some(task),
             observations,
+            #[cfg(not(all(test, feature = "cluster-tests")))]
             incarnation,
             boot: None,
         })
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn incarnation(&self) -> &Incarnation {
         &self.incarnation
     }

@@ -380,8 +380,6 @@ async fn send_data(
             publication,
             incarnation: publisher.incarnation,
             sequence_anchor: 0,
-            major: fabric::MAJOR,
-            revision: fabric::REGISTRY_REVISION,
             emission: publisher.emission,
             addresses: vec![address],
         },

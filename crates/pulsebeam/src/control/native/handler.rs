@@ -182,10 +182,7 @@ impl StateProtocolHandler {
                 break;
             };
             match fact {
-                Fact::Completion(completion) => {
-                    self.model
-                        .observe_completion(completion, &self.participant)?;
-                }
+                Fact::Completion(completion) => self.model.observe_completion(completion)?,
                 Fact::Deferral(deferral) => self.model.observe_deferral(deferral)?,
                 Fact::Resource(observation) => {
                     if let ResourceObservation::StorageReleased { binding, sequence } = &observation
@@ -199,10 +196,6 @@ impl StateProtocolHandler {
                     if let Some(command) = self.model.observe_resource(observation)? {
                         self.retain(command)?;
                     }
-                }
-                Fact::ReconstructionRequired => {
-                    self.model
-                        .close(pulsebeam_proto::state::CloseReason::ReconstructionRequired)?;
                 }
             }
         }

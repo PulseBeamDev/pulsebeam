@@ -322,6 +322,200 @@ impl RelayProjection {
     }
 }
 
+impl LiveRelays {
+    pub(crate) fn install(&mut self, now: Instant, relay: CompiledLiveRelay) -> bool {
+        if relay.tx.expires() <= now || !relay.tx.is_live() {
+            return false;
+        }
+        let existing = self
+            .branches
+            .iter()
+            .position(|branch| branch.next == relay.next);
+        for branch in &mut self.branches {
+            branch.paths.retain(|path| path.tx.expires() > now);
+            if branch
+                .projection
+                .as_ref()
+                .is_some_and(|projection| now >= projection.tx.expires())
+            {
+                branch.projection = None;
+            }
+        }
+        if let Some(index) = existing
+            && let Some(branch) = self.branches.get_mut(index)
+            && let Some(path) = branch
+                .paths
+                .iter_mut()
+                .find(|path| path.input == relay.input)
+        {
+            if path.tx != relay.tx
+                && branch
+                    .projection
+                    .as_ref()
+                    .is_some_and(|projection| projection.matches(path))
+            {
+                branch.projection = None;
+            }
+            *path = relay;
+            return true;
+        }
+        let paths = self.branches.iter().fold(0_usize, |sum, branch| {
+            sum.saturating_add(branch.paths.len())
+        });
+        if paths >= MAX_BRANCHES {
+            return false;
+        }
+        if let Some(index) = existing {
+            let Some(branch) = self.branches.get_mut(index) else {
+                return false;
+            };
+            branch.paths.push(relay);
+        } else {
+            if self.branches.len() >= MAX_BRANCHES {
+                return false;
+            }
+            self.branches.push(Branch {
+                next: relay.next,
+                paths: vec![relay],
+                admissions: LiveAdmissions::default(),
+                projection: None,
+            });
+        }
+        true
+    }
+
+    pub(crate) fn retire(&mut self, relay: &CompiledLiveRelay) {
+        if let Some(branch) = self
+            .branches
+            .iter_mut()
+            .find(|branch| branch.next == relay.next)
+        {
+            branch
+                .paths
+                .retain(|path| path.input != relay.input || path.tx != relay.tx);
+            if branch
+                .projection
+                .as_ref()
+                .is_some_and(|projection| projection.matches(relay))
+            {
+                branch.projection = None;
+            }
+        }
+    }
+
+    pub(crate) fn retire_input(&mut self, address: NodeRouteAddress) {
+        for branch in &mut self.branches {
+            branch
+                .paths
+                .retain(|path| path.input.destination != address);
+            if branch
+                .projection
+                .as_ref()
+                .is_some_and(|projection| projection.input.destination == address)
+            {
+                branch.projection = None;
+            }
+        }
+    }
+
+    fn exact_path(branches: &[Branch], route: &CompiledLiveRelay, now: Instant) -> bool {
+        route.tx.is_live()
+            && branches.iter().any(|branch| {
+                branch.next == route.next
+                    && branch.paths.iter().any(|path| {
+                        path.input == route.input && path.tx == route.tx && now < path.tx.expires()
+                    })
+            })
+    }
+
+    pub(crate) fn apply_demand(
+        &mut self,
+        now: Instant,
+        route: &CompiledLiveRelay,
+        update: super::target_demand::VersionedUpdate,
+    ) -> bool {
+        if !self.has_live_path(route, now) {
+            return false;
+        }
+        self.branches
+            .iter_mut()
+            .find(|branch| branch.next == route.next)
+            .is_some_and(|branch| {
+                if branch.paths.len() != 1 {
+                    return false;
+                }
+                if branch
+                    .projection
+                    .as_ref()
+                    .is_some_and(|projection| !projection.matches(route))
+                {
+                    branch.projection = None;
+                }
+                let projection = branch.projection.get_or_insert_with(|| RelayProjection {
+                    input: route.input,
+                    tx: route.tx.clone(),
+                    demand: super::target_demand::Demand::default(),
+                    buffer: SendProjection::default(),
+                });
+                projection
+                    .demand
+                    .apply(now, route.tx.expires(), update.generation, update.update)
+            })
+    }
+
+    pub(crate) fn has_live_path(&self, route: &CompiledLiveRelay, now: Instant) -> bool {
+        Self::exact_path(&self.branches, route, now)
+    }
+
+    pub(crate) fn offer(
+        &mut self,
+        now: Instant,
+        input: LiveNetworkChild,
+        frozen: Transit<'_>,
+        report: &mut Offers,
+    ) {
+        if frozen.packet.remaining_hops() == 0 {
+            return;
+        }
+        for branch in &mut self.branches {
+            let Some(path) = branch.paths.iter().find(|path| path.input == input) else {
+                continue;
+            };
+            if let Some(projection) = branch
+                .projection
+                .as_mut()
+                .filter(|projection| projection.matches(path))
+            {
+                let requested = (branch.paths.len() == 1)
+                    .then(|| projection.demand.live(now))
+                    .flatten();
+                #[cfg(feature = "sim")]
+                let omitted = report.omitted;
+                projection.buffer.offer(
+                    now,
+                    &path.tx,
+                    &mut branch.admissions,
+                    requested,
+                    &frozen,
+                    report,
+                );
+                #[cfg(feature = "sim")]
+                if report.omitted != omitted {
+                    crate::sim_metrics::record_routing_counter("fabric_wan_relay_projected_runs");
+                }
+            } else if let Some(outcome) = offer_live_network(
+                &mut branch.admissions,
+                &path.tx,
+                path.tx.expires(),
+                &frozen,
+                now,
+            ) {
+                report.record(outcome);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -565,199 +759,5 @@ mod tests {
         );
         assert_eq!(wire.take(), Some((107, None)));
         assert_eq!(wire.take(), None);
-    }
-}
-
-impl LiveRelays {
-    pub(crate) fn install(&mut self, now: Instant, relay: CompiledLiveRelay) -> bool {
-        if relay.tx.expires() <= now || !relay.tx.is_live() {
-            return false;
-        }
-        let existing = self
-            .branches
-            .iter()
-            .position(|branch| branch.next == relay.next);
-        for branch in &mut self.branches {
-            branch.paths.retain(|path| path.tx.expires() > now);
-            if branch
-                .projection
-                .as_ref()
-                .is_some_and(|projection| now >= projection.tx.expires())
-            {
-                branch.projection = None;
-            }
-        }
-        if let Some(index) = existing
-            && let Some(branch) = self.branches.get_mut(index)
-            && let Some(path) = branch
-                .paths
-                .iter_mut()
-                .find(|path| path.input == relay.input)
-        {
-            if path.tx != relay.tx
-                && branch
-                    .projection
-                    .as_ref()
-                    .is_some_and(|projection| projection.matches(path))
-            {
-                branch.projection = None;
-            }
-            *path = relay;
-            return true;
-        }
-        let paths = self.branches.iter().fold(0_usize, |sum, branch| {
-            sum.saturating_add(branch.paths.len())
-        });
-        if paths >= MAX_BRANCHES {
-            return false;
-        }
-        if let Some(index) = existing {
-            let Some(branch) = self.branches.get_mut(index) else {
-                return false;
-            };
-            branch.paths.push(relay);
-        } else {
-            if self.branches.len() >= MAX_BRANCHES {
-                return false;
-            }
-            self.branches.push(Branch {
-                next: relay.next,
-                paths: vec![relay],
-                admissions: LiveAdmissions::default(),
-                projection: None,
-            });
-        }
-        true
-    }
-
-    pub(crate) fn retire(&mut self, relay: &CompiledLiveRelay) {
-        if let Some(branch) = self
-            .branches
-            .iter_mut()
-            .find(|branch| branch.next == relay.next)
-        {
-            branch
-                .paths
-                .retain(|path| path.input != relay.input || path.tx != relay.tx);
-            if branch
-                .projection
-                .as_ref()
-                .is_some_and(|projection| projection.matches(relay))
-            {
-                branch.projection = None;
-            }
-        }
-    }
-
-    pub(crate) fn retire_input(&mut self, address: NodeRouteAddress) {
-        for branch in &mut self.branches {
-            branch
-                .paths
-                .retain(|path| path.input.destination != address);
-            if branch
-                .projection
-                .as_ref()
-                .is_some_and(|projection| projection.input.destination == address)
-            {
-                branch.projection = None;
-            }
-        }
-    }
-
-    fn exact_path(branches: &[Branch], route: &CompiledLiveRelay, now: Instant) -> bool {
-        route.tx.is_live()
-            && branches.iter().any(|branch| {
-                branch.next == route.next
-                    && branch.paths.iter().any(|path| {
-                        path.input == route.input && path.tx == route.tx && now < path.tx.expires()
-                    })
-            })
-    }
-
-    pub(crate) fn apply_demand(
-        &mut self,
-        now: Instant,
-        route: &CompiledLiveRelay,
-        update: super::target_demand::VersionedUpdate,
-    ) -> bool {
-        if !self.has_live_path(route, now) {
-            return false;
-        }
-        self.branches
-            .iter_mut()
-            .find(|branch| branch.next == route.next)
-            .is_some_and(|branch| {
-                if branch.paths.len() != 1 {
-                    return false;
-                }
-                if branch
-                    .projection
-                    .as_ref()
-                    .is_some_and(|projection| !projection.matches(route))
-                {
-                    branch.projection = None;
-                }
-                let projection = branch.projection.get_or_insert_with(|| RelayProjection {
-                    input: route.input,
-                    tx: route.tx.clone(),
-                    demand: super::target_demand::Demand::default(),
-                    buffer: SendProjection::default(),
-                });
-                projection
-                    .demand
-                    .apply(now, route.tx.expires(), update.generation, update.update)
-            })
-    }
-
-    pub(crate) fn has_live_path(&self, route: &CompiledLiveRelay, now: Instant) -> bool {
-        Self::exact_path(&self.branches, route, now)
-    }
-
-    pub(crate) fn offer(
-        &mut self,
-        now: Instant,
-        input: LiveNetworkChild,
-        frozen: Transit<'_>,
-        report: &mut Offers,
-    ) {
-        if frozen.packet.remaining_hops() == 0 {
-            return;
-        }
-        for branch in &mut self.branches {
-            let Some(path) = branch.paths.iter().find(|path| path.input == input) else {
-                continue;
-            };
-            if let Some(projection) = branch
-                .projection
-                .as_mut()
-                .filter(|projection| projection.matches(path))
-            {
-                let requested = (branch.paths.len() == 1)
-                    .then(|| projection.demand.live(now))
-                    .flatten();
-                #[cfg(feature = "sim")]
-                let omitted = report.omitted;
-                projection.buffer.offer(
-                    now,
-                    &path.tx,
-                    &mut branch.admissions,
-                    requested,
-                    &frozen,
-                    report,
-                );
-                #[cfg(feature = "sim")]
-                if report.omitted != omitted {
-                    crate::sim_metrics::record_routing_counter("fabric_wan_relay_projected_runs");
-                }
-            } else if let Some(outcome) = offer_live_network(
-                &mut branch.admissions,
-                &path.tx,
-                path.tx.expires(),
-                &frozen,
-                now,
-            ) {
-                report.record(outcome);
-            }
-        }
     }
 }

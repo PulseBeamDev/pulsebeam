@@ -196,7 +196,7 @@ fn subscriptions_require_resolved_filters_but_no_discovery_projection() {
             id,
             origin: ParticipantId::new(external).unwrap(),
             connection_id: connection,
-            track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
+            track_id: Some(crate::entity::TrackId::new(label).unwrap()),
         });
         let publisher = ParticipantId::new(external).unwrap();
         let command = model

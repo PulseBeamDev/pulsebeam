@@ -14,7 +14,7 @@ use crate::entity::{ParticipantId, TrackId, TrackKind};
 use crate::media::{Mid, Pt, Rid, SimulcastLayer, Ssrc};
 use crate::rtp::normalize::{Normalization, StreamFacts, StreamNormalizer};
 use crate::rtp::{
-    self, RtpPacket,
+    RtpPacket,
     monitor::{StreamMonitor, StreamStats},
 };
 pub use data_track::*;
@@ -236,14 +236,17 @@ pub struct TrackSelector {
 }
 
 impl TrackSelector {
+    #[cfg(test)]
     pub(crate) fn audio() -> Self {
         Self::kind(TrackKind::Audio)
     }
 
+    #[cfg(test)]
     pub(crate) fn video() -> Self {
         Self::kind(TrackKind::Video)
     }
 
+    #[cfg(test)]
     pub(crate) fn data_topic(publisher: Option<ParticipantId>, label: String) -> Self {
         Self {
             track: None,
@@ -251,10 +254,6 @@ impl TrackSelector {
             kind: Some(TrackKind::Data),
             label: Some(label),
         }
-    }
-
-    pub(crate) fn data() -> Self {
-        Self::kind(TrackKind::Data)
     }
 
     pub(crate) fn track(track: PublicationKey) -> Self {
@@ -266,6 +265,7 @@ impl TrackSelector {
         }
     }
 
+    #[cfg(test)]
     fn kind(kind: TrackKind) -> Self {
         Self {
             track: None,
@@ -778,6 +778,7 @@ impl VideoTrack {
                 .is_some_and(|format| format.mime_type.eq_ignore_ascii_case("video/vp9"))
     }
 
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn wan_ladder(
         &self,
         now: Instant,
@@ -1257,6 +1258,7 @@ impl Track {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn data_publication(meta: TrackMeta, lane: DataLane) -> Self {
         Self::native_data_publication(meta, lane, None, None, false)
     }
@@ -1933,7 +1935,6 @@ mod simulcast_pause_tests {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
-    use crate::entity::ParticipantId;
     use crate::media::SimulcastLayer;
     use crate::rtp::RtpPacket;
     use std::time::Duration;

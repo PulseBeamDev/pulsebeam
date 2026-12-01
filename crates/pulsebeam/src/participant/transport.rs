@@ -23,7 +23,7 @@ use crate::media::{
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
 use crate::participant::signaling::{SignalingOutput, SignalingWrite, SignalingWriter};
-use crate::rtp::{Codec as RtpCodec, Frequency, MediaTime, RtpExtensions, RtpPacket};
+use crate::rtp::{Codec as RtpCodec, Frequency, RtpExtensions, RtpPacket};
 use crate::track::SourceEncoding;
 
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
@@ -114,7 +114,6 @@ fn egress_extensions(
     let mut extensions = values
         .opaque
         .iter()
-        .cloned()
         .filter(|extension| mappings.iter().any(|mapping| mapping.uri == extension.uri))
         .filter(|extension| {
             !matches!(
@@ -130,6 +129,7 @@ fn egress_extensions(
                     | crate::rtp::PLAYOUT_DELAY_URI
             )
         })
+        .cloned()
         .collect::<Vec<_>>();
     if let Some(mapping) = mappings.iter().find(|mapping| {
         matches!(
@@ -179,13 +179,6 @@ pub(crate) struct RtpWriteCommand {
     pub(crate) ssrc: Ssrc,
     pub(crate) pt: Pt,
     pub(crate) kind: MediaKind,
-    pub(crate) now: Instant,
-}
-
-pub(crate) struct RtpIngress {
-    pub(crate) mid: Mid,
-    pub(crate) rid: Option<Rid>,
-    pub(crate) packet: RtpPacket,
 }
 
 pub(crate) enum AppliedMutation {
@@ -1087,7 +1080,7 @@ impl RtcDriver {
         rtp: pulsebeam_rtc::RtpPacket,
         mid: Mid,
         rid: Option<Rid>,
-    ) -> Option<RtpIngress> {
+    ) -> Option<RtpPacket> {
         let encoding = self.encodings.get_mut(&rtp.header.ssrc.into())?;
         if encoding.mid != mid || encoding.rid.is_some_and(|known| Some(known) != rid) {
             return None;
@@ -1106,7 +1099,7 @@ impl RtcDriver {
         if encoding.rid.is_none() {
             encoding.rid = rid;
         }
-        Some(RtpIngress { mid, rid, packet })
+        Some(packet)
     }
     pub(super) fn defer_fabric_sender_report(&mut self, report: pulsebeam_rtc::SenderReport) {
         if let Some(encoding) = self.encodings.get_mut(&report.ssrc.into())
@@ -1549,8 +1542,8 @@ mod tests {
         };
         let ingress = transport.convert_rtp(packet.clone(), mid, None).unwrap();
         assert_eq!(
-            ingress.packet.rtp_ts,
-            MediaTime::new((1u64 << 32) + 2400, Frequency::FORTY_EIGHT_KHZ)
+            ingress.rtp_ts,
+            crate::rtp::MediaTime::new((1u64 << 32) + 2400, Frequency::FORTY_EIGHT_KHZ)
         );
         assert!(
             transport
@@ -1564,7 +1557,7 @@ mod tests {
         let ingress = transport
             .convert_rtp(packet.clone(), mid, Some(rid))
             .unwrap();
-        assert_eq!(ingress.rid, Some(rid));
+        assert_eq!(ingress.ext_vals.rid, Some(rid));
         assert!(transport.convert_rtp(packet.clone(), mid, None).is_none());
         assert!(
             transport

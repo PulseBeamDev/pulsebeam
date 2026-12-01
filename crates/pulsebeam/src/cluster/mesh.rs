@@ -15,14 +15,17 @@ use super::{MAX_PROVISIONED_PEERS, declarations::Role};
 mod exchange;
 mod lifecycle;
 mod search;
+#[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) use exchange::{Exchange, Outbound};
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) struct Port {
     pub(crate) sessions: pulsebeam_runtime::sync::mpsc::Receiver<pulsebeam_link::PeerControl>,
     pub(crate) roles: (Role, Role),
     pub(crate) cost: LinkCost,
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 pub(crate) enum LinkCost {
     #[cfg(not(feature = "sim"))]
     Fixed(NonZeroU16),
@@ -30,6 +33,7 @@ pub(crate) enum LinkCost {
     Sim(SimLinkCost),
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 impl LinkCost {
     pub(crate) fn get(&self) -> NonZeroU16 {
         match self {
@@ -43,10 +47,20 @@ impl LinkCost {
 
 #[cfg(feature = "sim")]
 #[derive(Clone)]
-pub struct SimLinkCost(std::sync::Arc<std::sync::atomic::AtomicU16>);
+pub struct SimLinkCost(
+    #[allow(
+        clippy::disallowed_types,
+        reason = "simulator and controller share one independently updated link cost, never packet state"
+    )]
+    std::sync::Arc<std::sync::atomic::AtomicU16>,
+);
 
 #[cfg(feature = "sim")]
 impl SimLinkCost {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocates the shared simulator cost once, outside the packet path"
+    )]
     pub fn new(cost: NonZeroU16) -> Self {
         Self(std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
             cost.get(),
@@ -95,12 +109,10 @@ struct Advertisement {
 
 /// The graph consumes the current, fresh advertisements from the regional lane.
 /// It does not admit or retain remote state itself.
-pub(super) struct Graph<'a>(BTreeMap<NodeId, &'a Advertisement>);
+struct Graph<'a>(BTreeMap<NodeId, &'a Advertisement>);
 
 impl<'a> Graph<'a> {
-    pub(super) fn from_reports(
-        reports: impl IntoIterator<Item = &'a Advertisement>,
-    ) -> Option<Self> {
+    fn from_reports(reports: impl IntoIterator<Item = &'a Advertisement>) -> Option<Self> {
         let mut nodes = BTreeMap::new();
         for report in reports {
             if nodes.len() == MAX_MEMBERS
@@ -247,10 +259,10 @@ struct Route {
 /// Hold only live paths. A lost link or incarnation bypasses the hold; a
 /// cheaper healthy path must remain preferred before displacing the old one.
 #[derive(Default)]
-pub(super) struct Routes(BTreeMap<Member, Route>);
+struct Routes(BTreeMap<Member, Route>);
 
 impl Routes {
-    pub(super) fn reconcile(&mut self, source: Member, graph: &Graph<'_>, now: Instant) {
+    fn reconcile(&mut self, source: Member, graph: &Graph<'_>, now: Instant) {
         let mut preferred = graph.shortest_paths(source);
         self.0.retain(|destination, route| {
             let Some(best) = preferred.remove(destination) else {
@@ -285,7 +297,7 @@ impl Routes {
         }));
     }
 
-    pub(super) fn path(&self, destination: Member) -> Option<&[Member]> {
+    fn path(&self, destination: Member) -> Option<&[Member]> {
         Some(&self.0.get(&destination)?.active)
     }
 }

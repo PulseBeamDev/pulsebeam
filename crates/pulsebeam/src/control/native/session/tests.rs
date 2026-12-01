@@ -730,7 +730,7 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
         id: connection.fixture_publication(TrackKind::Audio, "voice"),
         origin: ParticipantId::new("source").unwrap(),
         connection_id: connection,
-        track_id: Some(plan.track_id.clone()),
+        track_id: Some(plan.track_id),
     };
     let audio = AudioTrack {
         meta,
@@ -1375,7 +1375,6 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
     use crate::participant::policy::{
         ExecutionFailure, ExecutionFailureContext as Context, ExecutionFailureKind as Kind,
     };
-    let external_id = crate::entity::ParticipantId::new("Owner").unwrap();
     for (revision, (kind, context, code, diagnostic)) in (4..).zip([
         (
             Kind::Invalid,
@@ -1411,15 +1410,12 @@ fn rejected_update_preserves_acceptance_and_publication_reservation() {
         .unwrap();
         let work = session.take_preparation().unwrap().unwrap();
         session
-            .observe_completion(
-                crate::control::native::ExecutionCompletion {
-                    work,
-                    result: Err(ExecutionFailure { kind, context }),
-                    released: false,
-                    unix_now: 100,
-                },
-                &external_id,
-            )
+            .observe_completion(crate::control::native::ExecutionCompletion {
+                work,
+                result: Err(ExecutionFailure { kind, context }),
+                released: false,
+                unix_now: 100,
+            })
             .unwrap();
         let value = owned(&session, 1);
         assert_eq!(value.value, accepted);
@@ -1730,17 +1726,12 @@ fn terminal_lifetimes_release_rows_queues_and_byte_funding_without_history() {
                 })
                 .unwrap();
             session
-                .observe_completion(
-                    ExecutionCompletion {
-                        work,
-                        result: Err(
-                            crate::participant::policy::ExecutionFailureKind::Internal.into()
-                        ),
-                        released: true,
-                        unix_now: 100,
-                    },
-                    &crate::entity::ParticipantId::new("Owner").unwrap(),
-                )
+                .observe_completion(ExecutionCompletion {
+                    work,
+                    result: Err(crate::participant::policy::ExecutionFailureKind::Internal.into()),
+                    released: true,
+                    unix_now: 100,
+                })
                 .unwrap();
             assert_eq!(session.retained_bytes, prepaid);
             assert_eq!(
@@ -2163,7 +2154,7 @@ fn preparation_completion_cannot_replace_the_model_owned_target() {
 
 #[test]
 fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_claim() {
-    use crate::entity::{ConnectionId, ParticipantId, RoomId, TrackKind};
+    use crate::entity::{ConnectionId, RoomId, TrackKind};
     use crate::track::{DataLane, Track, TrackMeta};
     let mut session = session();
     let connection = ConnectionId::new();
@@ -2255,9 +2246,7 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
             enabled: true,
             active: true,
         };
-        let projected = session
-            .project_publication(&work, &fact, &external_id)
-            .unwrap();
+        let projected = session.project_publication(&work, &fact).unwrap();
         let live = &projected.live;
         assert_eq!(live.spec, Some(spec));
         assert_eq!(live.track, Some(descriptor));
@@ -2273,7 +2262,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                 .complete_execution(
                     work,
                     Ok(ResourceExecution::Publication(Box::new(fact))),
-                    &external_id,
                     100,
                 )
                 .unwrap(),
@@ -2284,7 +2272,6 @@ fn data_projection_uses_actual_metadata_without_a_payload_format_or_activity_cla
                 .complete_execution(
                     work,
                     Err(crate::participant::policy::ExecutionFailureKind::Internal.into()),
-                    &external_id,
                     100,
                 )
                 .unwrap(),
@@ -2622,13 +2609,11 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
     assert_eq!(live.spec, Some(disabled.clone()));
     assert_eq!(live.participant, Some(owner));
     assert_eq!(live.track, Some(track));
-    let external_id = crate::entity::ParticipantId::new("Owner").unwrap();
     assert!(matches!(
         session
             .complete_execution(
                 work,
                 Ok(ResourceExecution::Receiver(disabled_execution)),
-                &external_id,
                 100,
             )
             .unwrap(),
@@ -2639,12 +2624,7 @@ fn receiver_response_projection_is_prepaid_and_survives_catalog_removal_until_cu
     let work = session.take_preparation().unwrap().unwrap();
     assert!(matches!(
         session
-            .complete_execution(
-                work,
-                Ok(ResourceExecution::Receiver(wrong_source)),
-                &external_id,
-                100,
-            )
+            .complete_execution(work, Ok(ResourceExecution::Receiver(wrong_source)), 100,)
             .unwrap(),
         ExecutionDisposition::Rejected
     ));
@@ -2862,7 +2842,7 @@ fn logical_subscription_resolves_without_discover_and_tracks_replacement() {
                 id,
                 origin: publisher_id,
                 connection_id: connection,
-                track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
+                track_id: Some(crate::entity::TrackId::new(label).unwrap()),
             },
             DataLane::Ordered,
             Some(incarnation),
@@ -3407,22 +3387,19 @@ fn logical_subscription_keeps_one_reservation_across_scoped_receiver_replacement
     };
     let complete = |model: &mut NativeSession, work, track: &Track| {
         model
-            .observe_completion(
-                super::super::ExecutionCompletion {
-                    work,
-                    result: Ok(ResourceExecution::Receiver(
-                        crate::participant::policy::ReceiverExecution {
-                            source: track.id(),
-                            enabled: true,
-                            ready: true,
-                            failed: false,
-                        },
-                    )),
-                    released: false,
-                    unix_now: 100,
-                },
-                &publisher,
-            )
+            .observe_completion(super::super::ExecutionCompletion {
+                work,
+                result: Ok(ResourceExecution::Receiver(
+                    crate::participant::policy::ReceiverExecution {
+                        source: track.id(),
+                        enabled: true,
+                        ready: true,
+                        failed: false,
+                    },
+                )),
+                released: false,
+                unix_now: 100,
+            })
             .unwrap();
     };
     let retire = |model: &mut NativeSession, expected| {

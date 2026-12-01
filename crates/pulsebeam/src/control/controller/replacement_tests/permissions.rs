@@ -43,7 +43,6 @@ fn current_room_join_is_checked_before_preparation_and_commit() {
     let room_external = RoomId::new("sdp-scope").unwrap();
     let room = room_external;
     let participant = crate::entity::fixture_participant_id();
-    let external = ParticipantId::new("alice").unwrap();
     let now = pulsebeam_runtime::time::Instant::now();
     let wall = SystemTime::now();
     let previous = authorization_lease(i64::MAX as u64, wall, now, "sdp-scope", room, participant);
@@ -462,7 +461,7 @@ pub(super) fn source(
         id: connection.fixture_publication(kind, label),
         origin,
         connection_id: connection,
-        track_id: Some(crate::entity::TrackId::new(&label).unwrap()),
+        track_id: Some(crate::entity::TrackId::new(label).unwrap()),
     };
     match kind {
         TrackKind::Audio => Track::audio(meta, None),

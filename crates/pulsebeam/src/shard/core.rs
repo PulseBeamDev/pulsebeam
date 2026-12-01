@@ -2212,23 +2212,21 @@ impl ShardExecution {
                 }
             }
         }
-        if let Some((track, (meta, ingress))) = ingress {
-            if let Some(emission) = ingress.emission()
-                && let Some(encoding) = ingress.source_encoding()
-                && let Some(source) =
-                    self.install_local_rtp_ingress(track, handle, ingress, emission)
-                && let Some(incarnation) = self.runtime.fabric_incarnation(source)
-            {
-                let publication = meta.id;
-                self.pipeline
-                    .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                        meta,
-                        encoding,
-                        incarnation,
-                        emission,
-                    });
-                self.bind_installed_fabric_rtp_receivers(track, publication);
-            }
+        if let Some((track, (meta, ingress))) = ingress
+            && let Some(emission) = ingress.emission()
+            && let Some(encoding) = ingress.source_encoding()
+            && let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
+            && let Some(incarnation) = self.runtime.fabric_incarnation(source)
+        {
+            let publication = meta.id;
+            self.pipeline
+                .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
+                    meta,
+                    encoding,
+                    incarnation,
+                    emission,
+                });
+            self.bind_installed_fabric_rtp_receivers(track, publication);
         }
         true
     }
@@ -2404,6 +2402,7 @@ impl ShardExecution {
 
     /// Install an explicitly qualified filtered candidate. The ordinary RTP
     /// writer cannot drain it before DD output bootstrap is implemented.
+    #[cfg(test)]
     pub(super) fn install_fabric_filtered_branch(
         &mut self,
         track: crate::keys::TrackHandle,
@@ -3148,6 +3147,7 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn attach_fabric_rtp_egress(
         &mut self,
         branch: FabricLocalBranch,
@@ -3503,6 +3503,7 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn write_fabric_rtp(
         &mut self,
         branch: FabricLocalBranch,

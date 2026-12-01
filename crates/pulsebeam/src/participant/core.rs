@@ -29,6 +29,7 @@ use crate::participant::event::ParticipantSink;
 use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
 
+#[cfg(test)]
 use crate::participant::TrackPacketRef;
 #[cfg(test)]
 use crate::participant::upstream::{MAX_UPSTREAM_ENCODED_STREAMS, UpstreamRouteTable};
@@ -41,6 +42,7 @@ use crate::participant::{
     },
     upstream::{IncomingRtpRoute, UpstreamAllocator, UpstreamSlotKey},
 };
+#[cfg(test)]
 use crate::rtp::cache::TrackStreamCache;
 use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::{DropReason, Observation, RtpIngressShadow};
@@ -113,7 +115,7 @@ impl std::fmt::Debug for ConnectionConfig {
     }
 }
 
-pub(crate) enum ParticipantInput<'a> {
+pub(crate) enum ParticipantInput {
     Network {
         batch: net::RecvPacketBatch,
         source_shard: crate::id::ShardId,
@@ -126,11 +128,6 @@ pub(crate) enum ParticipantInput<'a> {
     Authorization {
         revision: u64,
         expiry: Option<i64>,
-    },
-    Track {
-        key: TrackHandle,
-        packet: TrackPacketRef<'a>,
-        cache: Option<&'a TrackStreamCache>,
     },
     Reverse {
         stream: TrackHandle,
@@ -310,11 +307,10 @@ pub struct Connection {
     authorization_revision: u64,
     last_slow_poll: Instant,
     pub(crate) scope: entity::ConnectionScope,
-    pub(crate) shard_id: ShardId,
 }
 
 impl Connection {
-    pub fn new(mut cfg: ConnectionConfig, shard_id: ShardId, udp_gso_size: usize) -> Self {
+    pub fn new(mut cfg: ConnectionConfig, _shard_id: ShardId, udp_gso_size: usize) -> Self {
         let rtc = cfg.rtc;
         let ctx = LogCtx {
             connection_id: cfg.connection_id,
@@ -359,7 +355,6 @@ impl Connection {
             native_receivers: native_receiver::NativeReceivers::default(),
             native_rtp: native_rtp::NativeRtp::default(),
             scope: cfg.scope,
-            shard_id,
         };
         #[cfg(feature = "sim")]
         participant
@@ -441,14 +436,12 @@ impl Connection {
                 self.retain_media_ingress(|binding| {
                     binding.publication != publication_id || binding.fanout == key
                 });
-                if publication_id.kind() != TrackKind::Data {
-                    if self.native_rtp.bind_source(publication_id, key)
+                if publication_id.kind() != TrackKind::Data
+                    && (self.native_rtp.bind_source(publication_id, key)
                         || (!self.upstream.owns_managed_track(publication_id)
-                            && self.upstream.mid_for_track_id(publication_id).is_some())
-                    {
-                        self.upstream.bind_track_handle(publication_id, key);
-                    }
-                    return;
+                            && self.upstream.mid_for_track_id(publication_id).is_some()))
+                {
+                    self.upstream.bind_track_handle(publication_id, key);
                 }
             }
             ParticipantEffect::TrackUnpublished { publication_id } => {
@@ -459,17 +452,16 @@ impl Connection {
                 self.retain_media_ingress(|binding| {
                     binding.publication != publication_id || binding.fanout != key
                 });
-                if publication_id.kind() != TrackKind::Data {
-                    if !self.upstream.owns_managed_track(publication_id) {
-                        self.upstream.unbind_track_handle(publication_id, key);
-                    }
-                    return;
+                if publication_id.kind() != TrackKind::Data
+                    && !self.upstream.owns_managed_track(publication_id)
+                {
+                    self.upstream.unbind_track_handle(publication_id, key);
                 }
             }
         }
     }
 
-    pub(crate) fn input<'a>(&mut self, input: ParticipantInput<'a>) {
+    pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
             ParticipantInput::Network {
                 batch,
@@ -502,9 +494,6 @@ impl Connection {
             }
             ParticipantInput::PublicationCutoff { reference, success } => {
                 self.complete_native_resource_cutoff(reference, success);
-            }
-            ParticipantInput::Track { key, packet, cache } => {
-                self.on_track_packet(key, packet, cache);
             }
             ParticipantInput::Reverse { stream, packet } => self.on_reverse(stream, packet),
         }
@@ -561,6 +550,7 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
     fn on_track_packet(
         &mut self,
         key: TrackHandle,
@@ -816,7 +806,6 @@ impl Connection {
                 ssrc,
                 pt,
                 kind,
-                now,
             });
             match result {
                 AppliedMutation::KeyframeUnavailable { mid, encoding } => {
@@ -1291,6 +1280,7 @@ impl Connection {
         Ok(previous.filter(|active| *active != branch))
     }
 
+    #[cfg(test)]
     pub(crate) fn queue_fabric_rtp(
         &mut self,
         leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
@@ -2068,13 +2058,13 @@ impl Connection {
                     }
                     plog_info!(self.log_ctx(), "internal media signaling is opened");
                     self.native_channel = Some(cid);
-                    if let Some(handoff) = self.native_handoff.as_mut() {
-                        if !handoff.opened(Opened {
+                    if let Some(handoff) = self.native_handoff.as_mut()
+                        && !handoff.opened(Opened {
                             channel: cid,
                             at: self.transport.clock(),
-                        }) {
-                            self.disconnect(DisconnectReason::SignalingOutput);
-                        }
+                        })
+                    {
+                        self.disconnect(DisconnectReason::SignalingOutput);
                     }
                     return;
                 }
@@ -2152,13 +2142,11 @@ impl Connection {
                         }
                         return;
                     }
-                    if let Some(handoff) = &self.native_handoff {
-                        if !handoff.input(bytes) {
-                            self.disconnect(DisconnectReason::SignalingInput);
-                        }
-                        return;
+                    if let Some(handoff) = &self.native_handoff
+                        && !handoff.input(bytes)
+                    {
+                        self.disconnect(DisconnectReason::SignalingInput);
                     }
-                    return;
                 }
             }
             _ => {
@@ -2187,7 +2175,6 @@ impl Connection {
                     break;
                 }
             }
-            return;
         }
     }
 
@@ -2373,8 +2360,8 @@ impl Connection {
             && let Some(binding) = self.media_ingress.get_mut(&ssrc)
             && binding.loss_measurement.admits(sequence)
             && let Some(track) = self.upstream.track_mut(route.upstream_slot)
-            && track.monitor.measure_fabric(rid, &incoming.packet)
-            && binding.geometry_refresh_due(incoming.packet.arrival_ts)
+            && track.monitor.measure_fabric(rid, &incoming)
+            && binding.geometry_refresh_due(incoming.arrival_ts)
         {
             self.enqueue_remote_keyframe(
                 (route.publication_id, route.encoding),

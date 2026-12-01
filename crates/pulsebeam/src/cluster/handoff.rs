@@ -66,9 +66,11 @@ struct Image {
     pending: Option<PendingDelivery>,
 }
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 #[derive(Default)]
 pub(crate) struct Fences(BTreeMap<Scope, Handoff>);
 
+#[cfg(not(all(test, feature = "cluster-tests")))]
 impl Fences {
     pub(crate) fn successor(&self, scope: Scope) -> Option<Owner> {
         self.0.get(&scope).map(|handoff| handoff.successor)
@@ -162,11 +164,12 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "cluster-tests")))]
     pub(crate) fn load_fences(directory: &Path) -> Result<Fences> {
         Ok(Self::open(directory)?.fences())
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn fences(&self) -> Fences {
         Fences(self.records.clone())
     }
@@ -183,10 +186,12 @@ impl Store {
         self.commit_with_sync(handoff, File::sync_all)
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn pending(&self) -> Option<&PendingDelivery> {
         self.pending.as_ref()
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn commit_outgoing(
         &mut self,
         handoff: Handoff,
@@ -205,6 +210,7 @@ impl Store {
         self.persist(records, Some(pending), File::sync_all)
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn confirm_delivery(&mut self, scope: Scope) -> Result<()> {
         ensure!(
             !self.poisoned
