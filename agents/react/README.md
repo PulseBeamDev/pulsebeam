@@ -51,6 +51,31 @@ through `useSubscribe`, not playback props. `useCapture` accepts typed exact dev
 and portable best-effort settings; `useDevices` inventories cameras and
 microphones. Applications own data codecs and schema validation.
 
+For an exact audio or video subscription, pass a buffering preference to the
+hook. In a mounted child with an Agent, use the same remote handles across renders:
+
+```tsx
+import { Audio, Video, useSubscribe, type Agent } from "@pulsebeam/react";
+
+function RemoteMedia({ agent, room, id }: { agent: Agent; room: string; id: string }) {
+  const participant = agent.room(room).participant(id);
+  const video = useSubscribe(participant.video("camera"), { jitterBufferTarget: 100 });
+  const audio = useSubscribe(participant.audio("microphone"), { jitterBufferTarget: 50 });
+  return (
+    <>
+      <Video source={video} />
+      <Audio source={audio} />
+    </>
+  );
+}
+```
+
+Changing or omitting `jitterBufferTarget` reconfigures the existing subscription.
+Targets are finite numbers from 0 through 4000 milliseconds. If subscriptions
+share a receiver, the largest explicit target from a live subscription using
+that receiver wins. With no target, the browser uses its default. This hint is
+best-effort, not a guarantee of playout latency.
+
 `Data.onEvent` accepts synchronous or async handlers. Each mount awaits its
 handler before taking the next event, independently of other mounts. This uses
 bounded receive buffering, not transport backpressure or durable storage. A

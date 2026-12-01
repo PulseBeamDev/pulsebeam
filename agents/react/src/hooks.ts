@@ -18,6 +18,7 @@ import {
   VideoSource,
   VideoSubscription,
   type AudioCollection,
+  type AudioSubscriptionOptions,
   type Catalog,
   type VideoCollection,
   type DataPublication,
@@ -26,11 +27,10 @@ import {
   type Pipe,
   type PublicationConfig,
   type RoomRef,
-  type VideoObservation,
   type VideoPublishOptions,
+  type VideoSubscriptionOptions,
   type WatchConfig,
 } from "@pulsebeam/web";
-import { useCommittedRef } from "./committed-ref.js";
 import { useResource } from "./resource.js";
 import { useObservation } from "./observation.js";
 import { useStableTarget } from "./stable-target.js";
@@ -223,41 +223,54 @@ export function useSubscribe(
 ): AudioCollection | null;
 export function useSubscribe(
   track: RemoteVideoTrack | null,
-  options?: VideoObservation,
+  options?: VideoSubscriptionOptions,
 ): VideoSubscription | null;
 export function useSubscribe(
   track: RemoteAudioTrack | null,
+  options?: AudioSubscriptionOptions,
 ): AudioSubscription | null;
 export function useSubscribe(
   track: RemoteDataTrack | DataSetRef | null,
 ): DataSubscription | null;
 export function useSubscribe(
   selection: Remote | null,
-  options?: VideoObservation,
+  options?: VideoSubscriptionOptions,
 ): Subscription | null {
   const track = useStableTarget(selection, sameSelection);
-  const committed = useCommittedRef(options);
-  const applied = useRef(new WeakMap<Subscription, string>());
-  const key = JSON.stringify(options ?? null);
+  const video = track instanceof RemoteVideoTrack;
+  const { visible, height, minHeight, minFps, priority } =
+    (video ? options : undefined) ?? {};
+  const jitterBufferTarget = options?.jitterBufferTarget;
+  const requested = useMemo<VideoSubscriptionOptions>(
+    () =>
+      video
+        ? { visible, height, minHeight, minFps, priority, jitterBufferTarget }
+        : { jitterBufferTarget },
+    [video, visible, height, minHeight, minFps, priority, jitterBufferTarget],
+  );
+  const applied = useRef(new WeakMap<Subscription, VideoSubscriptionOptions>());
   const subscription = useResource<Subscription>(track, () => {
     const owner =
-      track instanceof RemoteVideoTrack
-        ? track.subscribe(options)
+      track instanceof RemoteVideoTrack || track instanceof RemoteAudioTrack
+        ? track.subscribe(requested)
         : track?.subscribe();
     if (!owner) throw new TypeError("Expected an SDK remote track");
-    applied.current.set(owner, key);
+    applied.current.set(owner, requested);
     return owner;
   });
   const owner = subscription.value;
   useLayoutEffect(() => {
-    if (!owner || applied.current.get(owner) === key) return;
+    if (!owner || applied.current.get(owner) === requested) return;
     try {
-      if (owner instanceof VideoSubscription)
-        owner.configure(committed.current);
-      applied.current.set(owner, key);
+      if (
+        owner instanceof VideoSubscription ||
+        owner instanceof AudioSubscription
+      )
+        owner.configure(requested);
+      applied.current.set(owner, requested);
     } catch (error) {
       subscription.fail(error);
     }
-  }, [owner, key]);
+  }, [owner, requested]);
   return owner;
 }

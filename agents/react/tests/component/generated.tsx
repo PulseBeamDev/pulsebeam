@@ -64,6 +64,7 @@ async function handles() {
   let setOptions!: (next: {
     enabled: boolean;
     high: boolean;
+    jitterBufferTarget: number | undefined;
     room: string;
     source: number | null;
     mode: DataDelivery;
@@ -71,6 +72,7 @@ async function handles() {
   const initial = {
     enabled: true,
     high: false,
+    jitterBufferTarget: 60,
     room: "first",
     source: 0,
     mode: DataDelivery.Reliable,
@@ -101,9 +103,15 @@ async function handles() {
         minHeight: 0,
         minFps: 0,
         priority: 1,
+        jitterBufferTarget: options.jitterBufferTarget,
       }),
     );
-    const audio = useSubscribe(peer.audio("microphone"));
+    const audio = useSubscribe(
+      peer.audio("microphone"),
+      options.jitterBufferTarget === undefined
+        ? undefined
+        : { jitterBufferTarget: options.jitterBufferTarget },
+    );
     const cameras = useSubscribe(room.video({ trackId: "camera" }));
     const microphone = usePublish(agent.audio("microphone"));
     const events = usePublish(agent.data("events"), null, {
@@ -180,12 +188,33 @@ async function handles() {
     );
     assert.ok(rendered > before);
 
+    const videoTargets: (number | undefined)[] = [];
+    const audioTargets: (number | undefined)[] = [];
+    const configureVideo = first.video.configure.bind(first.video);
+    first.video.configure = (options) => {
+      videoTargets.push(options?.jitterBufferTarget);
+      return configureVideo(options);
+    };
+    const configureAudio = first.audio.configure.bind(first.audio);
+    first.audio.configure = (options) => {
+      audioTargets.push(options?.jitterBufferTarget);
+      return configureAudio(options);
+    };
     const firstPipe = pipes.at(-1)!;
     assert.ok(firstPipe);
-    const preferences = { ...initial, high: true, enabled: false, source: 1 };
+    const preferences = {
+      ...initial,
+      high: true,
+      jitterBufferTarget: 120.5,
+      enabled: false,
+      source: 1,
+    };
     await flush(() => setOptions(preferences));
     assert.equal(handles!.publication, first.publication);
     assert.equal(handles!.video, first.video);
+    assert.equal(handles!.audio, first.audio);
+    assert.deepEqual(videoTargets, [120.5]);
+    assert.deepEqual(audioTargets, [120.5]);
     assert.equal(first.publication.state().configuration.enabled, false);
     assert.equal(first.video.state().configuration.height, 720);
     assert.equal(firstPipe.state().status, PipeStatus.Closed);
@@ -195,8 +224,17 @@ async function handles() {
     assert.equal(secondPipe.state().status, PipeStatus.Closed);
     assert.equal(handles!.publication, first.publication);
 
-    const latest = { ...preferences, source: null, mode: DataDelivery.Latest };
+    const latest = {
+      ...preferences,
+      source: null,
+      jitterBufferTarget: undefined,
+      mode: DataDelivery.Latest,
+    };
     await flush(() => setOptions(latest));
+    assert.equal(handles!.video, first.video);
+    assert.equal(handles!.audio, first.audio);
+    assert.deepEqual(videoTargets, [120.5, undefined]);
+    assert.deepEqual(audioTargets, [120.5, undefined]);
     assert.notEqual(handles!.events, first.events);
     assert.equal(first.events.state().closed, true);
     assert.equal(handles!.receive, first.receive);

@@ -8,6 +8,8 @@ import {
   useDevices,
   type Agent,
   type AgentConfig,
+  type AudioSubscriptionOptions,
+  type VideoSubscriptionOptions,
   type CameraDevice,
   type MicrophoneDevice,
   type VideoCaptureSettings,
@@ -236,6 +238,21 @@ Data({
       void event.inner.previousPublicationId;
   },
 });
+const videoHint: VideoSubscriptionOptions = { jitterBufferTarget: 100 };
+const audioHint: AudioSubscriptionOptions = { jitterBufferTarget: 0 };
+const hintedVideo: VideoSubscription | null = useSubscribe(
+  remoteVideo,
+  videoHint,
+);
+const hintedAudio: AudioSubscription | null = useSubscribe(
+  remoteAudio,
+  audioHint,
+);
+useSubscribe(remoteVideo, {});
+useSubscribe(remoteAudio, {});
+// @ts-expect-error Receive buffering options are limited to exact audio/video.
+useSubscribe(remoteChat, videoHint);
+void [hintedVideo, hintedAudio];
 createElement(Video, {
   source: useSubscribe(remoteVideo, {
     visible: true,

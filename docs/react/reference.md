@@ -56,13 +56,27 @@ with active defaults when omitted. Source changes replace only the pipe; option
 changes configure the existing publication. Borrowed sources survive cleanup.
 Data publication takes no source and returns `DataPublication`.
 
-`useSubscribe(remoteTrack, options?)` accepts room-pinned video, audio, or data
-refs. Video options are the SDK's complete `VideoObservation`; changes configure
-the existing video subscription, and omitting options restores its defaults.
-Audio takes no options and uses the browser's default buffering. Data returns
-`DataSubscription` with its typed `next()` event API.
-Changed target scope closes the old handle and returns null until its replacement
-exists. Unmount and Strict Mode replay close owned resources and cursors.
+`useSubscribe(remoteTrack, options?)` accepts exact room-pinned video, audio,
+or data refs. Committed option changes configure the same subscription. Changing
+which track is selected closes the old handle and returns null until its
+replacement exists. Unmount and Strict Mode replay close owned resources and
+cursors.
+
+| Exact subscription | Options |
+| --- | --- |
+| Video | `VideoSubscriptionOptions`: optional `visible` (default `true`), `height`, `minHeight`, `minFps`, `priority` (default `0`), and `jitterBufferTarget`. A full `VideoObservation` still works. |
+| Audio | `AudioSubscriptionOptions`: optional `jitterBufferTarget`. |
+| Data | No options. Returns `DataSubscription` with its typed `next()` event API. |
+
+For example, `useSubscribe(remoteVideo, { jitterBufferTarget: 100 })` requests
+100 milliseconds on the underlying WebRTC receiver. Both audio and video accept
+finite numbers from 0 through 4000, including fractional values. Omitting the
+field clears that subscription's hint. Options replace the previous options,
+so pass any video settings you want to keep. When exact subscriptions share a
+receiver, the largest explicit target from a live subscription using it wins.
+With no explicit target, the receiver uses the browser default. Unsupported
+browsers can ignore this best-effort preference; it does not guarantee playout
+latency. Collection subscriptions do not take this option.
 
 ## Logical track lookup
 
