@@ -1352,6 +1352,19 @@ impl Agent {
         }
     }
 
+    /// Resolve the current receiver for a live exact subscription, without attaching playback.
+    pub fn exact_subscription_receiver(&self, owner: u64) -> Option<crate::MediaObservationTarget> {
+        let owner = TrackOwner(owner);
+        self.resources
+            .named_video_selector(owner)
+            .and_then(|selector| self.named_video_observation_target(selector))
+            .or_else(|| {
+                self.resources
+                    .named_audio_selector(owner)
+                    .and_then(|selector| self.audio_observation_target(selector))
+            })
+    }
+
     fn reconcile_observation_controls(&mut self) {
         for id in self.resources.observation_requests() {
             let source = self.resources.audio_observation_source(id);
@@ -1368,14 +1381,7 @@ impl Agent {
             } else if let Some(source) = source {
                 self.audio_source_observation_target(source)
             } else {
-                self.resources
-                    .video_observation_selector(id)
-                    .and_then(|selector| self.named_video_observation_target(selector))
-                    .or_else(|| {
-                        self.resources
-                            .audio_observation_selector(id)
-                            .and_then(|selector| self.audio_observation_target(selector))
-                    })
+                self.exact_subscription_receiver(id.owner())
             };
             let Some(mut control) = self.resources.observation_control(id, target) else {
                 continue;

@@ -3590,6 +3590,98 @@ fn late_sender_observations_complete_only_matching_pending_publications() {
 }
 
 #[test]
+fn exact_subscription_receiver_follows_admission_and_live_owner_without_playback() {
+    let mut agent = Agent::new(config()).unwrap();
+    agent
+        .resource(ResourceCommand::claim_publication(TrackSpec::Video {
+            track_id: "camera".into(),
+        }))
+        .unwrap();
+    let selector = |track_id: &str| TrackSelector {
+        room: "room".into(),
+        participant_id: "remote-user".into(),
+        track_id: track_id.into(),
+    };
+    let mut claim = |command| {
+        let ResourceResult::Owned { owner } = agent.resource(command).unwrap() else {
+            panic!("exact subscription owner")
+        };
+        owner
+    };
+    let video_command = ResourceCommand::ClaimVideo {
+        selector: selector("camera"),
+    };
+    let video = claim(video_command.clone());
+    let hidden = claim(video_command);
+    let audio = claim(ResourceCommand::ClaimAudioSubscription {
+        selector: selector("microphone"),
+    });
+    agent
+        .resource(ResourceCommand::ObserveVideo {
+            owner: video,
+            observation: VideoObservation {
+                visible: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let (mut agent, generation, channel, targets, _) = native_media::connected_with(
+        agent,
+        DesiredState {
+            revision: 1,
+            connected: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(targets.len(), 2);
+    assert!(agent.exact_subscription_receiver(audio).is_none());
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    let tracks = [
+        native_media::track("video-one", "remote-user", "camera", MediaKind::Video),
+        native_media::track("audio-one", "remote-user", "microphone", MediaKind::Audio),
+    ];
+    native_connection::observe(
+        &mut agent,
+        generation,
+        channel,
+        targets
+            .iter()
+            .map(|target| {
+                target.receiver_installed(&pulsebeam_proto::state::Participant::default(), &tracks)
+            })
+            .collect(),
+    );
+    for (owner, track, slot, mid) in [
+        (video, &tracks[0], MediaSlot::RemoteVideo(0), "rv0"),
+        (audio, &tracks[1], MediaSlot::RemoteAudio(0), "ra0"),
+    ] {
+        let receiver = agent.exact_subscription_receiver(owner).unwrap();
+        assert_eq!(receiver.generation, generation);
+        assert_eq!(receiver.source, track.publication_id);
+        assert_eq!(receiver.binding.slot, slot);
+        assert_eq!(receiver.binding.mid, mid);
+    }
+    assert!(agent.exact_subscription_receiver(hidden).is_none());
+    assert!(agent.next_effect_after_turn().is_none());
+
+    agent
+        .resource(ResourceCommand::Release { owner: video })
+        .unwrap();
+    assert!(agent.exact_subscription_receiver(video).is_none());
+    assert!(agent.exact_subscription_receiver(audio).is_some());
+    native_connection::observe(
+        &mut agent,
+        generation,
+        channel,
+        targets
+            .iter()
+            .map(|target| target.offer(2, None, None))
+            .collect(),
+    );
+    assert!(agent.exact_subscription_receiver(audio).is_none());
+}
+
+#[test]
 fn native_snapshot_discovery_and_owned_receiver_lifetimes_are_independent() {
     use native_connection::{confirmed, observe};
     use pulsebeam_proto::state;

@@ -151,19 +151,13 @@ impl TrackResources {
         self.observations.keys().copied().collect()
     }
 
-    pub(crate) fn video_observation_selector(
-        &self,
-        id: MediaObservationId,
-    ) -> Option<&TrackSelector> {
-        let view = self.video.get(&id.owner)?;
+    pub(crate) fn named_video_selector(&self, owner: TrackOwner) -> Option<&TrackSelector> {
+        let view = self.video.get(&owner)?;
         view.observation.visible.then_some(&view.selector)
     }
 
-    pub(crate) fn audio_observation_selector(
-        &self,
-        id: MediaObservationId,
-    ) -> Option<&TrackSelector> {
-        match self.audio_views.get(&id.owner)? {
+    pub(crate) fn named_audio_selector(&self, owner: TrackOwner) -> Option<&TrackSelector> {
+        match self.audio_views.get(&owner)? {
             AudioView::Named { selector, .. } => Some(selector),
             AudioView::Policy(_) => None,
         }

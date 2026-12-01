@@ -731,10 +731,7 @@ fn video_views_share_capacity_aggregate_visible_demand_and_preserve_incumbents()
             .observation_requests()
             .contains(&unbounded_request)
     );
-    assert_eq!(
-        resources.video_observation_selector(unbounded_request),
-        Some(&selector),
-    );
+    assert_eq!(resources.named_video_selector(second), Some(&selector),);
     resources.release_observation_controls(second);
     resources
         .observe_video(second, observation.clone())
@@ -1032,10 +1029,7 @@ fn hidden_video_demand_does_not_allocate_and_withdrawal_retains_logical_interest
     let request = resources.begin_media_observation(audio).unwrap();
     let pending = issue(&mut resources, request, None);
     assert!(!pending.closed);
-    assert_eq!(
-        resources.audio_observation_selector(request),
-        Some(&selector)
-    );
+    assert_eq!(resources.named_audio_selector(audio), Some(&selector));
     assert!(resources.has_audio_subscriptions());
     assert!(
         resources
