@@ -8,11 +8,12 @@ const CLOCK: Clock<'static> = Clock {
 };
 
 fn hex(text: &str) -> Result<Vec<u8>, &'static str> {
-    if !text.len().is_multiple_of(2) {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err("odd number of hex digits");
     }
-    text.as_bytes()
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|pair| {
             let pair = core::str::from_utf8(pair).map_err(|_| "not UTF-8")?;
             u8::from_str_radix(pair, 16).map_err(|_| "not hex")

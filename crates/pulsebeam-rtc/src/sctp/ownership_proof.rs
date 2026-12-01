@@ -169,10 +169,6 @@ fn notifications(ignore_generation: bool, ignore_queued_credit: bool) -> (usize,
 }
 
 #[test]
-#[expect(
-    clippy::print_stdout,
-    reason = "the exact proof gate checks case counts and control disagreements"
-)]
 fn bounded_owner_relation_rejects_semantic_controls() {
     println!();
     for (property, (cases, differences)) in [

@@ -1,5 +1,3 @@
-//! Affine service ownership across native worker handoffs.
-
 use vstd::prelude::*;
 
 verus! {
@@ -49,14 +47,6 @@ impl<F, P> Runnable<F, P> {
 
     pub closed spec fn payload(&self) -> F { self.future }
     pub closed spec fn permit(&self) -> P { self.slot }
-
-    // The executor's start registry and worker factory are the only bootstrap.
-    // Neither a move request nor a mailbox completion creates a runnable owner.
-    pub fn initial(id: usize, worker: usize, future: F, slot: P) -> (owner: Self)
-        ensures owner.identity() == (id, worker, 0), owner.payload() == future, owner.permit() == slot,
-    {
-        Self { id, worker, generation: 0, future, slot }
-    }
 
     pub fn stamp(&self) -> (stamp: (usize, usize, u64))
         ensures stamp == self.identity(),

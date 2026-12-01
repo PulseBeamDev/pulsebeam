@@ -45,6 +45,7 @@ verus_proof_test(
     name = "migration_ownership_proof",
     main = "qa/migration_ownership_contract.py",
     source = "src/rt/migration_ownership.rs",
+    fragments = ["src/rt/migration_bootstrap.rs"],
 )
 
 rust_test(

@@ -25,7 +25,6 @@ pub struct ManagedIo {
     fail_activations: usize,
 }
 
-#[derive(Default)]
 struct SocketSlot {
     attached: Option<pulsebeam_udp::UdpSocket>,
     #[cfg(all(target_os = "linux", not(feature = "sim")))]
@@ -62,7 +61,8 @@ impl ManagedIo {
         Self {
             primary: SocketSlot {
                 attached: Some(socket),
-                ..SocketSlot::default()
+                #[cfg(all(target_os = "linux", not(feature = "sim")))]
+                detached: None,
             },
             timer: None,
             deadline: None,

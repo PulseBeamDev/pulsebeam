@@ -24,7 +24,7 @@ fn feedback_committed_transmit_baseline() {
             if round < 4 {
                 for offset in 0..8 {
                     fixture
-                        .write_rtp(sample(fixture.at(), round * 8 + offset, 500, 48_000))
+                        .write_rtp(sample(round * 8 + offset, 500, 48_000))
                         .unwrap();
                 }
             }

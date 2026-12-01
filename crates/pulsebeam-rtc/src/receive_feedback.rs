@@ -124,7 +124,8 @@ impl ReceiveFeedback {
         );
     }
 
-    pub(crate) fn clear(&mut self) {
+    #[cfg(test)]
+    fn clear(&mut self) {
         if let Some(receiver) = &mut self.receiver {
             receiver.clear(EPOCH);
         }

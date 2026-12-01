@@ -1,7 +1,4 @@
-use std::{
-    env, fs,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{env, fs};
 
 use packet_leaf::{PacketError, RtpPacket};
 
@@ -17,8 +14,7 @@ fn main() {
         .expect("mandatory input");
     assert_eq!(expected.len(), WIDTH);
     let witness = env::var_os("PB_FUZZ_WITNESS").expect("witness output path");
-    let novel = env::var_os("PB_FUZZ_NOVEL");
-    let wrote_novel = AtomicBool::new(false);
+    let mut novel = env::var_os("PB_FUZZ_NOVEL");
     let order = if env::var_os("PB_FUZZ_REVERSE_ORDER").is_some() {
         ExpectedOrder::Reversed
     } else {
@@ -46,9 +42,7 @@ fn main() {
         let decoded = check_header(fields, order);
         if bytes == expected.as_slice() {
             fs::write(&witness, decoded).expect("write the reached field witness");
-        } else if let Some(path) = &novel
-            && !wrote_novel.swap(true, Ordering::Relaxed)
-        {
+        } else if let Some(path) = novel.take() {
             fs::write(path, bytes).expect("retain a generated concrete input");
         }
     });

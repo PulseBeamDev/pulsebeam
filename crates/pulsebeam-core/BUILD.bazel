@@ -117,7 +117,7 @@ _WIRE_VALUE_CORPUS = glob(["qa/__fuzz__/core_values/corpus/*"])
 rust_test(
     name = "core_wire_values",
     crate_root = "qa/wire_value_contract.rs",
-    srcs = ["qa/wire_value_contract.rs", "src/dd/bits.rs", "src/vla/tests/native_fixture.rs"],
+    srcs = ["qa/wire_value_contract.rs", "src/vla/tests/native_fixture.rs"],
     compile_data = _WIRE_VALUE_CORPUS,
     data = ["qa/wire_value_contract.rs"] + _WIRE_VALUE_CORPUS,
     size = "small",

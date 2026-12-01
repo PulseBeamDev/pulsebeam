@@ -224,7 +224,8 @@ impl SimSteering {
         };
         if let Some(owner) = owner {
             self.wrong_owner_injection.set(false);
-            idx = usize::from(owner).saturating_add(1) % members;
+            let next = usize::from(owner).saturating_add(1);
+            idx = if next == members { 0 } else { next };
             debug_assert_ne!(idx, usize::from(owner));
         }
 

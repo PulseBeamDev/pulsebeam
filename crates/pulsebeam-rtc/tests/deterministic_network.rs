@@ -45,7 +45,7 @@ fn rate_controlled_bursts_resume_after_feedback_outage_and_uncommitted_discard()
             let before = fixture.connection.stats();
             for frame in 0..10 {
                 for packet in 0..2 {
-                    let mut write = support::sample(fixture.at(), sequence, payload_bytes, 48_000);
+                    let mut write = support::sample(sequence, payload_bytes, 48_000);
                     write.timestamp = (phase * 10 + frame) * 1_920;
                     write.marker = packet == 1;
                     fixture
@@ -63,7 +63,7 @@ fn rate_controlled_bursts_resume_after_feedback_outage_and_uncommitted_discard()
                 );
                 for _ in 0..3 {
                     fixture
-                        .write_rtp(support::sample(fixture.at(), sequence, 600, 48_000))
+                        .write_rtp(support::sample(sequence, 600, 48_000))
                         .expect("discardable admission");
                     sequence += 1;
                 }
@@ -168,7 +168,7 @@ fn adaptive_frame_source(mode: pulsebeam_rtc::PacketFeedbackKind) {
         let mut remaining = frame_bytes;
         while remaining > 0 {
             let bytes = remaining.min(1_000) as usize;
-            let mut packet = support::sample(fixture.at(), sequence, bytes, 48_000);
+            let mut packet = support::sample(sequence, bytes, 48_000);
             packet.timestamp = frame * 1_920;
             packet.marker = remaining <= 1_000;
             fixture.write_rtp(packet).expect("bounded frame admission");

@@ -126,7 +126,6 @@ mod tests {
         let suppress_reliable = Binding {
             format: Format {
                 delivery: Delivery::Latest,
-                ..format
             },
             ..live
         };

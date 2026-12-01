@@ -3,7 +3,15 @@
 mod config;
 mod executor;
 mod managed;
-mod migration_ownership;
+/// Affine service ownership across native worker handoffs.
+mod migration_ownership {
+    include!("migration_ownership.rs");
+
+    #[cfg(not(feature = "sim"))]
+    mod bootstrap {
+        include!("migration_bootstrap.rs");
+    }
+}
 mod monitor;
 pub use monitor::monitor;
 mod process;

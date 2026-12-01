@@ -31,14 +31,13 @@ pub fn read_host_clocks() -> Option<HostClockRead> {
 }
 
 fn nanos(time: Timespec) -> Option<i64> {
-    let nanos = i64::try_from(time.tv_nsec).ok()?;
+    let nanos = i32::try_from(time.tv_nsec).ok()?;
     if !(0..1_000_000_000).contains(&nanos) {
         return None;
     }
-    i64::try_from(time.tv_sec)
-        .ok()?
+    time.tv_sec
         .checked_mul(1_000_000_000)?
-        .checked_add(nanos)
+        .checked_add(i64::from(nanos))
 }
 
 #[allow(

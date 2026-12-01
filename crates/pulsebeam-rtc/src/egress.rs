@@ -737,7 +737,9 @@ impl MediaEgress {
                 }
                 facts.allow_mixed_extensions = sender.facts.allow_mixed_extensions;
                 let mut previous = sender.facts.clone();
-                previous.forwarded_extensions.sort_by(|a, b| a.0.cmp(&b.0));
+                previous
+                    .forwarded_extensions
+                    .sort_by_key(|extension| extension.0);
                 if previous != facts
                     || encoding.repair.is_some_and(|ssrc| ssrc != sender.rtx_ssrc)
                     || sender.rid != encoding.rid
@@ -2004,12 +2006,11 @@ impl MediaEgress {
         self.release_repair_index(request);
         if self.requested_repair(key) == Some(request)
             && let Some(state) = self.senders.get_mut(&key.sender)
+            && state.requested_repairs.remove(&key.index).is_some()
         {
-            if state.requested_repairs.remove(&key.index).is_some() {
-                self.runtime_bytes = self
-                    .runtime_bytes
-                    .saturating_sub(runtime::REPAIR_OWNER_BYTES);
-            }
+            self.runtime_bytes = self
+                .runtime_bytes
+                .saturating_sub(runtime::REPAIR_OWNER_BYTES);
         }
     }
 
@@ -4304,14 +4305,14 @@ mod tests {
             .update_controller(start, Some((1, true)), &[], Duration::ZERO, false, 0)
             .unwrap();
         let configured_rate = egress.controller.snapshot().pacing_transport_rate;
-        let write = |sequence, at| RtpWrite {
+        let write = |sequence| RtpWrite {
             sequence,
             timestamp: 0,
             marker: false,
             payload: vec![0; 128].into(),
             extensions: Vec::new(),
         };
-        egress.admit(start, "audio", write(0, start)).unwrap();
+        egress.admit(start, "audio", write(0)).unwrap();
         let window = egress.envelope.unwrap().max_rtp_bytes_in_flight;
         egress
             .update_controller(
@@ -4331,7 +4332,7 @@ mod tests {
             egress.controller.snapshot().pacing_transport_rate,
             configured_rate
         );
-        egress.admit(resumed, "audio", write(1, resumed)).unwrap();
+        egress.admit(resumed, "audio", write(1)).unwrap();
         egress
             .update_controller(
                 resumed + Duration::from_millis(1_989),

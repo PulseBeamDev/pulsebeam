@@ -754,7 +754,7 @@ mod tests {
         let credential = token(r#"[{"rooms":["Team_Main"],"allow":["join"]}]"#, 2000);
         let principal = authenticate_participant_token(&registry, &credential, 1000).unwrap();
         let room = RoomId::new("Team_Main").unwrap();
-        let accepted = principal.clone().authorize_room(room.clone()).unwrap();
+        let accepted = principal.clone().authorize_room(room).unwrap();
         for denied in ["team", "team_main", "elsewhere"] {
             assert_eq!(
                 principal

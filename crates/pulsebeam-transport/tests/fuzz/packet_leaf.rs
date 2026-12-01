@@ -2,4 +2,4 @@
 #[path = "../../src/dtls_srtp/packet.rs"]
 mod packet;
 
-pub use packet::{PacketError, RtpPacket};
+pub use packet::{PacketError, RtcpCompound, RtcpPacket, RtpPacket};

@@ -462,6 +462,37 @@ impl VideoMode {
     }
 }
 
+pub(crate) fn canonical_parameters(format: &CodecFormat) -> BTreeMap<String, String> {
+    let mut parameters = format.parameter_map();
+    if let Some(codec) = format.known_codec() {
+        parameters.extend(CodecFormat::from(codec).parameter_map());
+    }
+    parameters
+}
+
+pub(crate) fn normalized_parameters(format: &CodecFormat) -> BTreeMap<String, String> {
+    let mut parameters = canonical_parameters(format);
+    let defaults: &[(&str, &str)] = match format.mime_type.as_str() {
+        "audio/opus" => &[
+            ("maxplaybackrate", "48000"),
+            ("sprop-maxcapturerate", "48000"),
+        ],
+        "video/h264" => &[
+            ("level-asymmetry-allowed", "0"),
+            ("profile-level-id", "42e01f"),
+            ("packetization-mode", "0"),
+        ],
+        "video/vp9" => &[("profile-id", "0")],
+        _ => &[],
+    };
+    for (name, default) in defaults {
+        if parameters.get(*name).is_some_and(|value| value == default) {
+            parameters.remove(*name);
+        }
+    }
+    parameters
+}
+
 #[cfg(test)]
 mod video_mode_tests {
     use super::*;
@@ -611,35 +642,4 @@ mod video_mode_tests {
         assert!(negotiated_video_mode(&format, &capability, "S3T2h").is_err());
         assert!(negotiated_video_mode(&unsupported_profile, &capability, "S3T2h").is_err());
     }
-}
-
-pub(crate) fn canonical_parameters(format: &CodecFormat) -> BTreeMap<String, String> {
-    let mut parameters = format.parameter_map();
-    if let Some(codec) = format.known_codec() {
-        parameters.extend(CodecFormat::from(codec).parameter_map());
-    }
-    parameters
-}
-
-pub(crate) fn normalized_parameters(format: &CodecFormat) -> BTreeMap<String, String> {
-    let mut parameters = canonical_parameters(format);
-    let defaults: &[(&str, &str)] = match format.mime_type.as_str() {
-        "audio/opus" => &[
-            ("maxplaybackrate", "48000"),
-            ("sprop-maxcapturerate", "48000"),
-        ],
-        "video/h264" => &[
-            ("level-asymmetry-allowed", "0"),
-            ("profile-level-id", "42e01f"),
-            ("packetization-mode", "0"),
-        ],
-        "video/vp9" => &[("profile-id", "0")],
-        _ => &[],
-    };
-    for (name, default) in defaults {
-        if parameters.get(*name).is_some_and(|value| value == default) {
-            parameters.remove(*name);
-        }
-    }
-    parameters
 }

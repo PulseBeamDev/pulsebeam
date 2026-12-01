@@ -2266,7 +2266,7 @@ mod tests {
         let at = fixture.at();
         fixture
             .connection
-            .write_rtp(at, &mid, sample(at, 42, 200, 90_000))
+            .write_rtp(at, &mid, sample(42, 200, 90_000))
             .expect("primary for repair");
         fixture.drive_for(Duration::from_millis(100));
         let ssrc = fixture
@@ -2328,7 +2328,7 @@ mod tests {
                 let at = start + Duration::from_millis(tick * 5);
                 fixture.drive_for(at.saturating_duration_since(fixture.at()));
                 frame += 1;
-                let media = sample(fixture.at(), frame, 1_000, 48_000);
+                let media = sample(frame, 1_000, 48_000);
                 match fixture.connection.write_rtp(fixture.at(), &mid, media) {
                     Ok(())
                     | Err(crate::RejectedRtp {
@@ -2386,7 +2386,7 @@ mod tests {
             let at = start + Duration::from_millis(tick * 5);
             fixture.drive_for(at.saturating_duration_since(fixture.at()));
             frame += 1;
-            let media = sample(fixture.at(), frame, 1_000, 48_000);
+            let media = sample(frame, 1_000, 48_000);
             match fixture.connection.write_rtp(fixture.at(), &mid, media) {
                 Ok(())
                 | Err(crate::RejectedRtp {
@@ -2581,7 +2581,7 @@ mod tests {
         });
         let start = fixture.at();
         for id in 1..=6_000_u64 {
-            let media = sample(fixture.at(), id, 1_000, 48_000);
+            let media = sample(id, 1_000, 48_000);
             match fixture
                 .connection
                 .write_rtp(fixture.at(), &mid, media)

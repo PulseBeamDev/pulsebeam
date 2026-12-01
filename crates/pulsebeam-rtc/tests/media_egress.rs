@@ -282,7 +282,7 @@ fn authenticated_feedback_keeps_unassigned_primary_media_live() {
 #[test]
 fn direct_writes_return_owned_work_for_invalid_and_closed_states() {
     let mut fixture = PeerFixture::unconnected();
-    let packet = support::sample(fixture.at(), 1, 32, 48_000);
+    let packet = support::sample(1, 32, 48_000);
     let mid = fixture.sender_mid.clone();
     let rejected = fixture
         .connection

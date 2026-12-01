@@ -5,13 +5,11 @@
     reason = "bounded, test-only wire oracles"
 )]
 
-#[path = "../src/dd/bits.rs"]
-mod bits;
 #[path = "../src/vla/tests/native_fixture.rs"]
 mod native_fixture;
 
-use bits::{BitReader, BitWriter};
 use pulsebeam_auth::identity::{decode_uuid, encode_uuid};
+use pulsebeam_core::dd::bits::{BitReader, BitWriter};
 use pulsebeam_core::identity::ConnectionId;
 use pulsebeam_core::vla::{
     MAX_VLA_LEN, ResolutionAndFramerate, SimulcastStreamAllocation, SpatialLayerAllocation,

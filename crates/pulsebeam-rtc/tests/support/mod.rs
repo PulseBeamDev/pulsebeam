@@ -2695,7 +2695,7 @@ pub fn rtp_write(packet: RtpPacket, sequence: u64) -> RtpWrite {
     }
 }
 
-pub fn sample(at: Instant, sequence: u64, payload_bytes: usize, clock_rate: u32) -> RtpWrite {
+pub fn sample(sequence: u64, payload_bytes: usize, clock_rate: u32) -> RtpWrite {
     RtpWrite {
         sequence,
         timestamp: u32::try_from(sequence)

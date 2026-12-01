@@ -1218,7 +1218,7 @@ impl Association {
                 }
                 let empty = message.ppid == EMPTY_TEXT_PPID || message.ppid == EMPTY_BINARY_PPID;
                 let semantic_len = if empty { 0 } else { message.payload.len() };
-                if semantic_len > self.max_inbound_message_bytes
+                if !ownership::fits_inbound(semantic_len, self.max_inbound_message_bytes)
                     || channel
                         .receive_budget
                         .is_some_and(|cap| semantic_len > cap.get())

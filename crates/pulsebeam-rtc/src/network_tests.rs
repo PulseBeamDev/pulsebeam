@@ -43,7 +43,7 @@ fn production_connection_bottleneck_emits_measured_transport_bytes() {
     for id in 1..=PACKETS {
         let at = started + Duration::from_millis(id * 40);
         fixture.drive_for(at.saturating_duration_since(fixture.at()));
-        let media = sample(fixture.at(), id, PAYLOAD_BYTES, 48_000);
+        let media = sample(id, PAYLOAD_BYTES, 48_000);
         match fixture.connection.write_rtp(fixture.at(), &mid, media) {
             Ok(())
             | Err(pulsebeam_rtc::RejectedRtp {
@@ -137,7 +137,7 @@ fn production_capacity_steps_recover_stable_transport_service() {
             budgets.push(stats.connection.bandwidth_estimate.as_bps());
         }
         for sender in &senders {
-            let media = sample(fixture.at(), id, PAYLOAD_BYTES, 48_000);
+            let media = sample(id, PAYLOAD_BYTES, 48_000);
             match fixture.connection.write_rtp(fixture.at(), sender, media) {
                 Ok(())
                 | Err(pulsebeam_rtc::RejectedRtp {
@@ -223,7 +223,7 @@ fn production_homogeneous_shared_bottleneck_competition() {
         for index in [first, 1 - first] {
             let flow = &mut flows[index];
             flow.drive_for(tick.saturating_duration_since(flow.at()));
-            let media = sample(flow.at(), id, PAYLOAD_BYTES, 48_000);
+            let media = sample(id, PAYLOAD_BYTES, 48_000);
             match flow
                 .connection
                 .write_rtp(flow.at(), &flow.sender_mid.clone(), media)

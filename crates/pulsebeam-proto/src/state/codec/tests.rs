@@ -1020,35 +1020,35 @@ fn receive_replacements_preserve_explicit_zero_and_reject_not_clamp() {
         })),
     };
     let defaults = VideoReceiveOptions::default();
-    assert_eq!(validation::validate_spec(&spec(defaults.clone())), Ok(()));
+    assert_eq!(validation::validate_spec(&spec(defaults)), Ok(()));
     for decode_target in [0, 31] {
         let explicit = VideoReceiveOptions {
             decode_target: Some(decode_target),
-            ..defaults.clone()
+            ..defaults
         };
         assert_eq!(validation::validate_spec(&spec(explicit)), Ok(()));
     }
     for invalid in [
         VideoReceiveOptions {
             max_height: Some(0),
-            ..defaults.clone()
+            ..defaults
         },
         VideoReceiveOptions {
             min_height: Some(20),
             max_height: Some(10),
-            ..defaults.clone()
+            ..defaults
         },
         VideoReceiveOptions {
             min_fps: Some(241),
-            ..defaults.clone()
+            ..defaults
         },
         VideoReceiveOptions {
             priority: Some(0),
-            ..defaults.clone()
+            ..defaults
         },
         VideoReceiveOptions {
             decode_target: Some(32),
-            ..defaults.clone()
+            ..defaults
         },
     ] {
         assert_eq!(
@@ -1298,18 +1298,18 @@ fn mutable_defaults_do_not_erase_codec_parameter_presence() {
     };
     assert!(validation::settings_equivalent(
         &default,
-        &settings(options.clone())
+        &settings(options)
     ));
     options.decode_target = Some(0);
     assert!(!validation::settings_equivalent(
         &default,
-        &settings(options.clone())
+        &settings(options)
     ));
     options.decode_target = None;
     options.priority = Some(2);
     assert!(!validation::settings_equivalent(
         &default,
-        &settings(options.clone())
+        &settings(options)
     ));
     let opus = |dtx| {
         CodecFormat::from(codec_format::Codec::Opus(OpusParameters {

@@ -1,9 +1,19 @@
 """Verify the executor's transferred future, permits and generation stamps."""
 
-from checked_proof import Claim, run_claim
+from checked_proof import Claim, require, run_claim
 
 
+BOOTSTRAP = "crates/pulsebeam-runtime/src/rt/migration_bootstrap.rs"
+BOOTSTRAP_HEADER = "use super::Runnable;\nuse vstd::prelude::*;\n\nverus! {\n"
 REGISTRATION = "(registered && worker == self.expected_worker())"
+
+def compose(ownership, bootstrap):
+    # Audit the native constructor in the same proof as the transfer relation.
+    # The Rust module owns the simulation cfg; neither proof input can vary by cfg.
+    require(ownership.endswith("}\n") and bootstrap.startswith(BOOTSTRAP_HEADER)
+            and bootstrap.endswith("}\n"), "unexpected migration proof fragment")
+    return ownership[:-2] + bootstrap[len(BOOTSTRAP_HEADER):]
+
 
 if __name__ == "__main__":
     run_claim(Claim(
@@ -25,4 +35,4 @@ if __name__ == "__main__":
                "the start factory supplies the sole pinned future and its owned slot",
                "mailbox consumes the sent owner; failed send drops it",
                "attach/detach report actual native registration outcome; drop stops polling"),
-    ))
+    ), fragments=(BOOTSTRAP,), compose=compose)

@@ -47,8 +47,8 @@ VERUS_TOOLS = {"commit": "1ce6a59bd72713cf486a7660097fe5ac57519617", "rustc": f"
                "solver": "Z3 4.16.0", "verus": "0.2026.11.22.1ce6a59"}
 
 
-def verus(source, property_name):
-    return Proof("verus", (source,), VERUS_FLAGS, VERUS_TOOLS, (property_name,))
+def verus(source, property_name, *, fragments=()):
+    return Proof("verus", (source, *fragments), VERUS_FLAGS, VERUS_TOOLS, (property_name,))
 
 
 def tlc(sources, config, properties, *, check_deadlock=True, archived_sources=()):
@@ -327,7 +327,8 @@ PROOFS = {
         "project: checked monotone wall projection, exact qualification, aged uncertainty and expiry"),
     "//crates/pulsebeam-runtime:migration_ownership_proof": verus(
         "crates/pulsebeam-runtime/src/rt/migration_ownership.rs",
-        "Transit::install: affine move, registration-gated install, and generation fencing"),
+        "Transit::install: affine move, registration-gated install, and generation fencing",
+        fragments=("crates/pulsebeam-runtime/src/rt/migration_bootstrap.rs",)),
     "//crates/pulsebeam:admission_model": tlc((ADMISSION + "AdmissionReplacement.tla",), "safe.cfg",
                                              ADMISSION_SAFETY, check_deadlock=False),
     "//crates/pulsebeam:admission_progress": tlc((ADMISSION + "AdmissionProgress.tla",
