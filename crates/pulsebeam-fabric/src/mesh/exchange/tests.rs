@@ -1,6 +1,3 @@
-use pulsebeam_link::StreamControl;
-use std::num::NonZeroUsize;
-
 use super::*;
 
 fn member() -> Member {
@@ -10,19 +7,17 @@ fn member() -> Member {
     }
 }
 
-async fn send(exchange: &Exchange, peer: &mut Outbound, now: Instant) -> Box<[u8]> {
-    let (lane, mut stream) =
-        StreamControl::new_authenticated(NonZeroUsize::new(MAX_FRAME).unwrap());
-    exchange.flush(peer, &lane, LinkTime::from_nanos(u64::MAX), now);
-    pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
-        .await
-        .expect("expected a queued mesh report")
-        .unwrap()
-        .0
+fn send(exchange: &Exchange, peer: &mut Outbound, now: Instant) -> Box<[u8]> {
+    let mut sent = None;
+    exchange.flush(peer, now, |frame| {
+        sent = Some(frame);
+        true
+    });
+    sent.expect("expected a queued mesh report")
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
+#[test]
+fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
     assert_eq!(MAX_MEMBERS, 64);
     let now = Instant::now();
     let local = member();
@@ -38,7 +33,7 @@ async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
     known_exchange.reconcile(back.clone(), now);
     assert!(exchange.receive(
         &known_inbound,
-        &send(&known_exchange, &mut known_lane, now).await,
+        &send(&known_exchange, &mut known_lane, now),
         now
     ));
     exchange.reconcile(links.clone(), now);
@@ -51,7 +46,7 @@ async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
         let origin = member();
         let mut sender = Exchange::new(origin, Role::Gateway, now);
         sender.reconcile(BTreeMap::new(), now);
-        let frame = send(&sender, &mut Outbound::new(local, Role::Router), now).await;
+        let frame = send(&sender, &mut Outbound::new(local, Role::Router), now);
         assert!(exchange.receive(&Outbound::new(origin, Role::Gateway), &frame, now));
         assert_eq!(exchange.records.len(), admitted);
     }
@@ -60,8 +55,7 @@ async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
         &extra_exchange,
         &mut Outbound::new(local, Role::Router),
         now,
-    )
-    .await;
+    );
     assert!(exchange.receive(&Outbound::new(extra, Role::Gateway), &frame, now));
     exchange.reconcile(links.clone(), now);
     assert_eq!(exchange.records.len(), MAX_MEMBERS);
@@ -75,7 +69,7 @@ async fn mesh_member_limit_preserves_routes_and_known_member_recovery() {
     known_exchange.reconcile(back, later);
     assert!(exchange.receive(
         &known_inbound,
-        &send(&known_exchange, &mut known_lane, later).await,
+        &send(&known_exchange, &mut known_lane, later),
         later
     ));
     exchange.reconcile(links, later);
@@ -138,8 +132,8 @@ fn protection_does_not_use_an_expired_standby_between_reconciliations() {
     assert_eq!(exchange.path(edge), Some([edge].as_slice()));
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn router_relays_fresh_bilateral_links_but_a_replay_cannot_extend_them() {
+#[test]
+fn router_relays_fresh_bilateral_links_but_a_replay_cannot_extend_them() {
     let (p, r, a) = (member(), member(), member());
     let now = Instant::now();
     let cost = default_link_cost();
@@ -154,12 +148,12 @@ async fn router_relays_fresh_bilateral_links_but_a_replay_cannot_extend_them() {
     let router_from_edge = Outbound::new(a, Role::Edge);
     assert!(router.receive(
         &router_from_edge,
-        &send(&edge, &mut edge_to_router, now).await,
+        &send(&edge, &mut edge_to_router, now),
         now
     ));
 
     let mut router_to_publisher = Outbound::new(p, Role::Router);
-    let frame = send(&router, &mut router_to_publisher, now).await;
+    let frame = send(&router, &mut router_to_publisher, now);
     let publisher_from_router = Outbound::new(r, Role::Router);
     assert!(publisher.receive(&publisher_from_router, &frame, now));
     publisher.reconcile(BTreeMap::from([(r, cost)]), now);
@@ -195,27 +189,23 @@ async fn router_relays_fresh_bilateral_links_but_a_replay_cannot_extend_them() {
     edge.reconcile(BTreeMap::from([(r, cost)]), recovered_at);
     assert!(router.receive(
         &router_from_edge,
-        &send(&edge, &mut edge_to_router, recovered_at).await,
+        &send(&edge, &mut edge_to_router, recovered_at),
         recovered_at,
     ));
     router.reconcile(BTreeMap::from([(p, cost), (a, cost)]), recovered_at);
     // The previous lane accepted the fresh report but ended before delivery.
-    drop(send(&router, &mut router_to_publisher, recovered_at).await);
-    let (lane, mut stream) =
-        StreamControl::new_authenticated(NonZeroUsize::new(MAX_FRAME).unwrap());
-    let live = LinkTime::from_nanos(u64::MAX);
-    router.flush(&mut router_to_publisher, &lane, live, recovered_at);
-    assert!(
-        pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
-            .await
-            .is_err()
-    );
+    drop(send(&router, &mut router_to_publisher, recovered_at));
+    router.flush(&mut router_to_publisher, recovered_at, |_| {
+        panic!("a report accepted by this stream must not be resent");
+    });
     let mut replacement = Outbound::new(p, Role::Router);
-    router.flush(&mut replacement, &lane, live, recovered_at);
-    let (fresh, _) = pulsebeam_runtime::time::timeout(Duration::ZERO, stream.directions().0.recv())
-        .await
-        .expect("fresh stream must re-advertise even a previously enqueued revision")
-        .unwrap();
+    let mut attempted = false;
+    router.flush(&mut replacement, recovered_at, |_| {
+        attempted = true;
+        false
+    });
+    assert!(attempted);
+    let fresh = send(&router, &mut replacement, recovered_at);
     assert!(publisher.receive(&publisher_from_router, &fresh, recovered_at));
     publisher.reconcile(BTreeMap::from([(r, cost)]), recovered_at);
     assert_eq!(publisher.path(a), Some([r, a].as_slice()));

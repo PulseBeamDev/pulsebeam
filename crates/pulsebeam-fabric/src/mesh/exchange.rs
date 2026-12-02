@@ -1,9 +1,10 @@
 use std::{
+    num::NonZeroU64,
     ops::Bound::{Excluded, Unbounded},
     time::Duration,
 };
 
-use pulsebeam_link::{LinkTime, PeerControl};
+use serde::{Deserialize, Serialize};
 
 use super::*;
 
@@ -15,8 +16,13 @@ const REPORTS_PER_FRAME: usize = 16;
 const MAX_FRAME: usize = 32 * 1024;
 
 #[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "bounded fixture clock and model inputs"
+)]
 mod refinement;
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, reason = "fixed test clock intervals")]
 mod tests;
 
 #[derive(Deserialize, Serialize)]
@@ -60,7 +66,7 @@ impl Record {
 }
 
 /// One authenticated regional stream, with a bounded flood cursor.
-pub(crate) struct Outbound {
+pub struct Outbound {
     peer: Member,
     role: Role,
     last: Option<NodeId>,
@@ -68,7 +74,7 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
-    pub(crate) fn new(peer: Member, role: Role) -> Self {
+    pub fn new(peer: Member, role: Role) -> Self {
         Self {
             peer,
             role,
@@ -82,7 +88,7 @@ impl Outbound {
 /// mark after expiry so a duplicate or a delayed flood cannot reopen a link.
 /// Relayed reports are routing hints attested by the pinned regional router;
 /// they convey no publication authority or permission to install a branch.
-pub(crate) struct Exchange {
+pub struct Exchange {
     local: Member,
     role: Role,
     records: BTreeMap<NodeId, Record>,
@@ -93,7 +99,7 @@ pub(crate) struct Exchange {
 }
 
 impl Exchange {
-    pub(crate) fn new(local: Member, role: Role, now: Instant) -> Self {
+    pub fn new(local: Member, role: Role, now: Instant) -> Self {
         Self {
             local,
             role,
@@ -105,12 +111,11 @@ impl Exchange {
         }
     }
 
-    #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn identity(&self) -> (Member, Role) {
+    pub fn identity(&self) -> (Member, Role) {
         (self.local, self.role)
     }
 
-    pub(crate) fn reconcile(&mut self, links: BTreeMap<Member, NonZeroU16>, now: Instant) {
+    pub fn reconcile(&mut self, links: BTreeMap<Member, NonZeroU16>, now: Instant) {
         if links.len() > MAX_PROVISIONED_PEERS {
             return;
         }
@@ -150,13 +155,13 @@ impl Exchange {
         }
     }
 
-    pub(crate) fn path(&self, destination: Member) -> Option<&[Member]> {
+    pub fn path(&self, destination: Member) -> Option<&[Member]> {
         self.routes.path(destination)
     }
 
     /// Return geometry for the installed primary and a fresh, relay-disjoint
     /// alternate. Reachability alone grants no protected capacity.
-    pub(crate) fn protection_paths(
+    pub fn protection_paths(
         &self,
         destination: Member,
         now: Instant,
@@ -175,7 +180,7 @@ impl Exchange {
         )
     }
 
-    pub(crate) fn receive(&mut self, from: &Outbound, frame: &[u8], now: Instant) -> bool {
+    pub fn receive(&mut self, from: &Outbound, frame: &[u8], now: Instant) -> bool {
         let Some(body) = frame.strip_prefix(TAG) else {
             return false;
         };
@@ -243,12 +248,11 @@ impl Exchange {
         self.check_at = now;
     }
 
-    pub(crate) fn flush(
+    pub fn flush(
         &self,
         outbound: &mut Outbound,
-        lane: &PeerControl,
-        until: LinkTime,
         now: Instant,
+        send: impl FnOnce(Box<[u8]>) -> bool,
     ) {
         let ordered = self
             .records
@@ -281,7 +285,7 @@ impl Exchange {
         let mut frame = TAG.to_vec();
         if serde_json::to_writer(&mut frame, &reports).is_ok()
             && frame.len() <= MAX_FRAME
-            && lane.try_send(frame.into_boxed_slice(), until).is_ok()
+            && send(frame.into_boxed_slice())
         {
             for report in reports {
                 outbound.last = Some(report.origin.node);

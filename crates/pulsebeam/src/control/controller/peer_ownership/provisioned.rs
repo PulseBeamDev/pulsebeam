@@ -9,7 +9,10 @@ use std::{
 };
 
 use pulsebeam_core::identity::NodeId;
-use pulsebeam_fabric::query::DispatchBudget;
+use pulsebeam_fabric::{
+    query::DispatchBudget,
+    regional::{AssociationLease, ControlEpoch},
+};
 use pulsebeam_link::{LinkTime, NetworkId, NetworkPeer, PeerControl};
 use pulsebeam_runtime::{
     sync::{mpsc, oneshot},
@@ -67,7 +70,7 @@ pub(in crate::control) struct Peer {
     association: Option<Association>,
     next_step: Instant,
     last_revision: u64,
-    last_stream: u64,
+    control_epoch: ControlEpoch,
 }
 
 enum Transport {
@@ -483,7 +486,7 @@ struct Association {
     interest_after: Option<relay::Key>,
     wan_refresh: WanRefresh,
     refresh: Instant,
-    live_until: Instant,
+    lease: AssociationLease,
 }
 
 struct WanRefresh {
@@ -520,7 +523,7 @@ impl Peer {
             association: None,
             next_step: now,
             last_revision: 0,
-            last_stream: 0,
+            control_epoch: ControlEpoch::default(),
         }
     }
 
@@ -762,7 +765,9 @@ impl Peer {
 
     fn step(&mut self, actor: &mut ControllerActor, now: Instant) {
         if self.association.as_ref().is_some_and(|assoc| {
-            now >= assoc.live_until || (assoc.mesh_outbound.is_none() && assoc.lane.is_closed())
+            assoc
+                .lease
+                .must_retire(now, assoc.mesh_outbound.is_some(), assoc.lane.is_closed())
         }) {
             // An expired authority view still invalidates the routes it established.
             if let Some(assoc) = self.association.take() {
@@ -796,17 +801,19 @@ impl Peer {
         if let Some(assoc) = &mut self.association {
             if assoc.lane.is_closed()
                 && let Transport::Regional { port, .. } = &mut self.transport
-                && let Some(stream) = self.last_stream.checked_add(1).and_then(NonZeroU64::new)
-                && let Some(lane) = port.take_lane()
+                && let Some((stream, lane)) = self.control_epoch.install(|| port.take_lane())
             {
-                self.last_stream = stream.get();
                 assoc.reconnect_regional(lane, port.roles, member, stream, now);
             }
             assoc.step(actor, self.remote, &mut self.last_revision, now);
-        } else if let Some(links) = &mut actor.links
-            && let Some(stream) = self.last_stream.checked_add(1).and_then(NonZeroU64::new)
-        {
-            if let Ok((network, lane)) = self.transport.open(links, self.remote.0) {
+        } else if let Some(links) = &mut actor.links {
+            let opened = self.control_epoch.install(|| {
+                self.transport.open(links, self.remote.0).ok().or_else(|| {
+                    self.next_step = now.checked_add(REOPEN).unwrap_or(now);
+                    None
+                })
+            });
+            if let Some((stream, (network, lane))) = opened {
                 let mut association = Association::new(
                     network,
                     lane,
@@ -814,14 +821,11 @@ impl Peer {
                     links.clock_origin(),
                     now,
                 );
-                self.last_stream = stream.get();
                 association.stream = stream;
                 if let Transport::Regional { port, .. } = &self.transport {
                     association.mesh_outbound = Some(mesh::Outbound::new(member, port.roles.1));
                 }
                 self.association = Some(association);
-            } else {
-                self.next_step = now.checked_add(REOPEN).unwrap_or(now);
             }
         }
     }
@@ -866,7 +870,7 @@ impl Association {
             interest_after: None,
             wan_refresh: WanRefresh::new(now),
             refresh: now,
-            live_until: now.checked_add(LIVENESS).unwrap_or(now),
+            lease: AssociationLease::new(now, LIVENESS),
         }
     }
 
@@ -874,18 +878,18 @@ impl Association {
         self.session.is_some()
             && self.lane.is_ready()
             && !self.awaiting_wan_refresh
-            && now < self.live_until
+            && self.lease.is_live(now)
             && self.reply_deadline(now).is_some()
     }
 
     fn has_live_view(&self, now: Instant) -> bool {
-        now < self.live_until
-            && (self.lane.is_ready()
-                || (self.mesh_outbound.is_some()
-                    && self
-                        .remote_wan
-                        .as_ref()
-                        .is_some_and(|(until, _)| now < *until)))
+        let regional_view = self
+            .mesh_outbound
+            .as_ref()
+            .and(self.remote_wan.as_ref())
+            .map(|(until, _)| *until);
+        self.lease
+            .has_view(now, self.lane.is_ready(), regional_view)
     }
 
     fn reconnect_regional(
@@ -917,7 +921,9 @@ impl Association {
 
     fn flush_mesh(&mut self, mesh: Option<&mesh::Exchange>, expires_at: LinkTime, now: Instant) {
         if let (Some(mesh), Some(outbound)) = (mesh, &mut self.mesh_outbound) {
-            mesh.flush(outbound, &self.lane, expires_at, now);
+            mesh.flush(outbound, now, |frame| {
+                self.lane.try_send(frame, expires_at).is_ok()
+            });
         }
     }
 
@@ -926,7 +932,7 @@ impl Association {
         room: ProjectRoomKey,
         now: Instant,
     ) -> Option<(DeclarationId, Finalized)> {
-        if !self.lane.is_ready() || now >= self.live_until || self.session.is_none() {
+        if !self.lane.is_ready() || !self.lease.is_live(now) || self.session.is_none() {
             return None;
         }
         let cut = self.declarations.as_ref()?.ready(
@@ -1770,7 +1776,7 @@ impl Association {
                         self.remote_wan = Some((deadline, wan));
                         self.awaiting_wan_refresh = false;
                         self.refresh = now.checked_add(REFRESH).unwrap_or(now);
-                        self.live_until = now.checked_add(LIVENESS).unwrap_or(now);
+                        self.lease = AssociationLease::new(now, LIVENESS);
                     }
                 }
                 None => {}
@@ -2019,7 +2025,7 @@ impl ControllerActor {
         );
         // There is no WAN ownership snapshot renewal in this catalog fixture.
         // Regional declarations and catalog reads still use production deadlines.
-        association.live_until = now + Duration::from_secs(60);
+        association.lease = AssociationLease::new(now, Duration::from_secs(60));
         association.session = Some(self.open_ownership_peer(remote.0, remote.1, None).unwrap());
         peer.association = Some(association);
         self.provisioned_peers.push(peer);
@@ -2178,7 +2184,7 @@ impl ControllerActor {
                 .map_err(|error| anyhow::anyhow!("advancing receipt authority: {error:?}"))?;
             peer.remote.1 = generation;
             peer.last_revision = 0;
-            peer.last_stream = 0;
+            peer.control_epoch = ControlEpoch::default();
             superseded = peer.association.take();
         }
         media.peer = Some(credentials.pin(boot.media_leaf));

@@ -10,7 +10,7 @@ from admission_model_contract import Check, parse, publish, require, run
 from proof_resources import measure
 
 
-EXCHANGE = "cluster::mesh::exchange::refinement::exchange_owner_edges"
+EXCHANGE = "mesh::exchange::refinement::exchange_owner_edges"
 ADAPTER = "control::controller::peer_ownership::provisioned::mesh_refinement::regional_mesh_adapter_edges"
 
 
@@ -63,7 +63,7 @@ def compare(output, kind, expected, actual):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("tlc", "model", "protocol", "cluster", "unit"):
+    for arg in ("tlc", "model", "protocol", "fabric", "unit"):
         parser.add_argument(arg, type=lambda path: Path(path).resolve())
     args = parser.parse_args()
     output = Path(os.environ["TEST_UNDECLARED_OUTPUTS_DIR"])
@@ -78,7 +78,7 @@ def main():
     require(evidence["distinct"] == 2 * (len(edges) + len(adapters)),
             f"expected two TLC states per fixture, got {evidence['distinct']} states "
             f"for {len(edges)} exchange and {len(adapters)} adapter edges")
-    compare(output, "exchange", edges, owner_rows(args.cluster, EXCHANGE, output, "MESH_EDGE"))
+    compare(output, "exchange", edges, owner_rows(args.fabric, EXCHANGE, output, "MESH_EDGE"))
     compare(output, "adapter", adapters, owner_rows(args.unit, ADAPTER, output, "MESH_ADAPTER"))
     publish(output, "mesh_exchange_proof", check, result, assumptions=(
         "one-step MeshSync local view and regional-lane fixture domains",

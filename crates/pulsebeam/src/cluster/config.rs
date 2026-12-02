@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::auth::{ApiPublicKey, ApiSigningKey};
+use pulsebeam_fabric::mesh::MAX_PROVISIONED_PEERS;
 use pulsebeam_link::{NetworkClass, NetworkPeer, PeerFingerprint, PeerRole, SecretCredential};
 use pulsebeam_membership::NodeId;
 use serde::Deserialize;
@@ -15,8 +16,6 @@ use super::{
     hierarchy::{Adjacency, RegionTree, valid_region_name},
     mesh::Member,
 };
-
-pub(crate) const MAX_PROVISIONED_PEERS: usize = 16;
 
 /// Identities pinned for one ownership Link. Never reuse a DTLS
 /// private key across committed incarnations or between nodes.

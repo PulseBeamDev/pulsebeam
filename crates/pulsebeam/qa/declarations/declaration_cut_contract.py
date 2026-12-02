@@ -10,8 +10,8 @@ from admission_model_contract import Check, publish, require, run
 from regional_boot_contract import exact_test
 
 
-CUT = "cluster::declarations::"
-EXCHANGE = CUT + "exchange::"
+CUT = "declarations::"
+EXCHANGE = "cluster::declarations::exchange::"
 
 
 def witness(tlc, model, output, check, name):

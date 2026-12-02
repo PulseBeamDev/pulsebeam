@@ -4090,6 +4090,9 @@ dependencies = [
  "pulsebeam-clock",
  "pulsebeam-core",
  "pulsebeam-runtime",
+ "serde",
+ "serde_json",
+ "vstd",
 ]
 
 [[package]]

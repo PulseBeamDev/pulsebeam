@@ -3,7 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints"
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
-exports_files(["Cargo.toml", "src/source_selection.rs"])
+exports_files(["Cargo.toml", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -22,11 +22,11 @@ FABRIC_VARIANTS = {
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = [core, runtime, "//crates/pulsebeam-clock"],
+    deps = [core, runtime, "//crates/pulsebeam-clock", "@crates//:serde", "@crates//:serde_json", "@crates//:vstd"],
 ) for target, (core, runtime) in FABRIC_VARIANTS.items()]
 
 rust_test(
-    name = "unit_tests",
+    name = "local_tests",
     srcs = [
         "tests/local_path.rs",
         "tests/media/branch_lease.rs",
@@ -48,5 +48,13 @@ rust_test(
     ],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-fabric", ":unit_tests"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-fabric", ":pulsebeam-fabric-sim", ":unit_tests"])
+rust_test(
+    name = "regional_tests",
+    crate = ":pulsebeam-fabric",
+    lint_config = ":lints",
+)
+
+test_suite(name = "unit_tests", tests = [":local_tests", ":regional_tests"])
+
+rustfmt_test(name = "format", targets = [":pulsebeam-fabric", ":regional_tests", ":local_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-fabric", ":pulsebeam-fabric-sim", ":regional_tests", ":local_tests"])

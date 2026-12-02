@@ -2,8 +2,10 @@
 
 //! Logical publication, delivery and feedback without edge policy.
 
+pub mod declarations;
 pub mod interest;
 pub mod media;
+pub mod mesh;
 pub mod query;
 pub mod regional;
 mod remote;

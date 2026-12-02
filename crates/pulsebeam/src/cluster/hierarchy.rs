@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::{auth::ApiPublicKey, identity::NodeId};
-use pulsebeam_fabric::regional::AdmittedBoots;
+use pulsebeam_fabric::{mesh::MAX_PROVISIONED_PEERS, regional::AdmittedBoots};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
@@ -17,7 +17,7 @@ use super::{declarations::Role, mesh::Member};
 const MAX_REGIONS: usize = 16;
 const MAX_MEMBERS: usize = 256;
 pub(crate) const MAX_CATALOG_MEMBERS: usize = 16;
-const MAX_BORDER_PAIRS: usize = super::config::MAX_PROVISIONED_PEERS;
+const MAX_BORDER_PAIRS: usize = MAX_PROVISIONED_PEERS;
 
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Clone, Serialize))]
@@ -242,7 +242,7 @@ impl RegionTree {
             &self.borders,
         ))?;
         self.fingerprint = Sha3_256::digest(encoded).into();
-        self.admitted = Some(AdmittedBoots::new(local.node, local.generation));
+        self.admitted = Some(AdmittedBoots::new(local));
         Ok(())
     }
 
@@ -251,9 +251,9 @@ impl RegionTree {
         let Some((_, enrolled)) = self.members.get(&member.node) else {
             return false;
         };
-        self.admitted.as_mut().is_some_and(|admitted| {
-            admitted.admit(member.node, member.generation, enrolled.generation)
-        })
+        self.admitted
+            .as_mut()
+            .is_some_and(|admitted| admitted.admit(member, enrolled.generation))
     }
 
     pub(crate) fn current_member(&self, node: NodeId) -> Option<Member> {
@@ -262,17 +262,14 @@ impl RegionTree {
 
     pub(crate) fn withdraw_boot(&mut self, member: Member) {
         if let Some(admitted) = &mut self.admitted {
-            admitted.withdraw(member.node, member.generation);
+            admitted.withdraw(member);
         }
     }
 
     fn current(&self, member: ConfiguredMember) -> Option<Member> {
         match &self.admitted {
             None => Some(member.identity()),
-            Some(admitted) => Some(Member {
-                node: member.node,
-                generation: admitted.current(member.node)?,
-            }),
+            Some(admitted) => admitted.current(member.node),
         }
     }
 

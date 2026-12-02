@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use std::num::NonZeroU64;
+
 use super::*;
 
 const HOLD: Duration = Duration::from_secs(1);

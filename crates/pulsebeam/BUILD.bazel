@@ -158,11 +158,11 @@ filegroup(
         args = [
             "$(rootpath @admission_model_tools//:bin/tlc)",
             "$(rootpath %s)" % model,
-            "$(rootpath :cluster_tests)",
+            "$(rootpath %s)" % owner,
         ],
         data = [
             model,
-            ":cluster_tests",
+            owner,
             "@admission_model_tools//:bin/tlc",
             "@admission_model_tools//:share/java/tla2tools.jar",
         ],
@@ -170,9 +170,9 @@ filegroup(
         deps = [":regional_boot_contract_lib"],
         target_compatible_with = ["@platforms//os:linux"],
     )
-    for name, model in [
-        ("declaration_cut_model", "qa/declarations/DeclarationCut.tla"),
-        ("declaration_association_model", "qa/declarations/DeclarationAssociation.tla"),
+    for name, model, owner in [
+        ("declaration_cut_model", "qa/declarations/DeclarationCut.tla", "//crates/pulsebeam-fabric:regional_tests"),
+        ("declaration_association_model", "qa/declarations/DeclarationAssociation.tla", ":cluster_tests"),
     ]
 ]
 
@@ -559,7 +559,7 @@ py_test(
         "$(rootpath @admission_model_tools//:bin/tlc)",
         "$(rootpath qa/mesh/MeshExchangeRefinement.tla)",
         "$(rootpath qa/mesh/MeshSync.tla)",
-        "$(rootpath :cluster_tests)",
+        "$(rootpath //crates/pulsebeam-fabric:regional_tests)",
         "$(rootpath :unit_tests)",
     ],
     data = [
@@ -567,7 +567,7 @@ py_test(
         "@admission_model_tools//:share/java/tla2tools.jar",
         "qa/mesh/MeshExchangeRefinement.tla",
         "qa/mesh/MeshSync.tla",
-        ":cluster_tests",
+        "//crates/pulsebeam-fabric:regional_tests",
         ":unit_tests",
     ],
     tags = ["no-remote-exec"],
@@ -594,18 +594,18 @@ test_suite(
 verus_proof_test(
     name = "mesh_lifecycle_transition_proof",
     main = "qa/mesh_lifecycle_contract.py",
-    source = "src/cluster/mesh/lifecycle.rs",
+    source = "//crates/pulsebeam-fabric:src/mesh/lifecycle.rs",
 )
 
 test_suite(
     name = "mesh_lifecycle_proof",
-    tests = [":mesh_lifecycle_transition_proof", ":cluster_tests"],
+    tests = [":mesh_lifecycle_transition_proof", "//crates/pulsebeam-fabric:regional_tests"],
 )
 
 verus_proof_test(
     name = "mesh_path_proof",
     main = "qa/mesh_path_contract.py",
-    source = "src/cluster/mesh/search.rs",
+    source = "//crates/pulsebeam-fabric:src/mesh/search.rs",
 )
 
 verus_proof_test(

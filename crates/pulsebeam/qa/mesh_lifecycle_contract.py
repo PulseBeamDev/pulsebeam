@@ -8,7 +8,7 @@ SWITCH = "action is Switch <==> !same_path && (!active_valid || mature(preferred
 if __name__ == "__main__":
     run_claim(Claim(
         owner="//crates/pulsebeam:mesh_lifecycle_transition_proof",
-        source_path="crates/pulsebeam/src/cluster/mesh/lifecycle.rs",
+        source_path="crates/pulsebeam-fabric/src/mesh/lifecycle.rs",
         function="route_action",
         spec_checks=("HOLD_SECONDS",),
         exec_checks=("standby_admits",),

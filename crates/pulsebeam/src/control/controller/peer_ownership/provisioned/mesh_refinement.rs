@@ -33,7 +33,10 @@ async fn regional_mesh_adapter_edges() {
     let now = Instant::now();
     let deadline = LinkTime::from_nanos(900);
     let roles = (Role::Router, Role::Router);
-    let [a, b, c] = [1, 2, 3].map(|id| mesh::fixture_member(id, NonZeroU64::MIN));
+    let [a, b, c] = [1, 2, 3].map(|id| mesh::Member {
+        node: NodeId::from_bytes([id, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]),
+        generation: NonZeroU64::MIN,
+    });
     let network = pulsebeam_link::LinkControl::<()>::new(|| LinkTime::from_nanos(0))
         .unwrap()
         .reserve_network_id()
@@ -48,7 +51,9 @@ async fn regional_mesh_adapter_edges() {
     let mut to_local = mesh::Outbound::new(a, roles.0);
     remote.reconcile(BTreeMap::from([(a, NonZeroU16::MIN)]), now);
     let (remote_lane, mut remote_stream) = lane();
-    remote.flush(&mut to_local, &remote_lane, deadline, now);
+    remote.flush(&mut to_local, now, |frame| {
+        remote_lane.try_send(frame, deadline).is_ok()
+    });
     let delayed = take(&mut remote_stream).await.unwrap().0;
 
     // The WAN-only association neither consumes mesh frames nor sends any.
@@ -104,7 +109,9 @@ async fn regional_mesh_adapter_edges() {
     row(4, "OpenLane", revision(&replayed));
 
     remote.reconcile(BTreeMap::from([(a, NonZeroU16::MIN)]), renewal);
-    remote.flush(&mut to_local, &remote_lane, deadline, renewal);
+    remote.flush(&mut to_local, renewal, |frame| {
+        remote_lane.try_send(frame, deadline).is_ok()
+    });
     let fresh = take(&mut remote_stream).await.unwrap().0;
     active.directions().1.send(fresh).await.unwrap();
     let received = assoc.lane.try_recv().unwrap();
@@ -120,9 +127,8 @@ async fn regional_mesh_adapter_edges() {
     let (observer, mut observer_stream) = lane();
     local.flush(
         &mut mesh::Outbound::new(c, Role::Router),
-        &observer,
-        deadline,
         renewal,
+        |frame| observer.try_send(frame, deadline).is_ok(),
     );
     let observed = take(&mut observer_stream).await.unwrap().0;
     let reports: serde_json::Value = serde_json::from_slice(&observed[2..]).unwrap();

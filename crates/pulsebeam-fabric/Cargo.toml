@@ -16,3 +16,6 @@ workspace = true
 pulsebeam-clock = { path = "../pulsebeam-clock" }
 pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", default-features = false }
+serde.workspace = true
+serde_json = "1.0.150"
+vstd.workspace = true

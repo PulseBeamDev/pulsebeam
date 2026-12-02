@@ -8,6 +8,7 @@ use std::{
 };
 
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
+use pulsebeam_fabric::regional::ControlEpoch;
 use pulsebeam_link::{LinkTime, NetworkId, NetworkPeer, PeerControl};
 use pulsebeam_runtime::{sync::mpsc, time::Instant};
 
@@ -72,14 +73,14 @@ struct EnrolledBorder {
 #[derive(Default)]
 struct Border {
     port: Option<Port>,
-    lane: Option<PeerControl>,
-    revision: u64,
+    lane: Option<(NonZeroU64, PeerControl)>,
+    control_epoch: ControlEpoch,
     media: Option<NetworkId>,
 }
 
 impl Border {
     fn advance(&mut self) {
-        if self.lane.as_ref().is_some_and(PeerControl::is_ready) {
+        if self.live().is_some() {
             return;
         }
         self.lane = None;
@@ -91,17 +92,17 @@ impl Border {
     }
 
     fn install_lane(&mut self, lane: PeerControl) {
-        if lane.is_ready()
-            && let Some(next) = self.revision.checked_add(1)
+        if let Some(live) = self
+            .control_epoch
+            .install(|| lane.is_ready().then_some(lane))
         {
-            self.revision = next;
-            self.lane = Some(lane);
+            self.lane = Some(live);
         }
     }
 
     fn live(&self) -> Option<(NonZeroU64, &PeerControl)> {
-        let lane = self.lane.as_ref().filter(|lane| lane.is_ready())?;
-        Some((NonZeroU64::new(self.revision)?, lane))
+        let (stream, lane) = self.lane.as_ref().filter(|(_, lane)| lane.is_ready())?;
+        Some((*stream, lane))
     }
 }
 
@@ -454,9 +455,8 @@ impl Routing {
         let mut target_budgets = Vec::new();
         for (&member, border) in &mut self.borders {
             border.advance();
-            if let Some(lane) = &mut border.lane
-                && let Some(stream) = NonZeroU64::new(border.revision)
-            {
+            if let Some((stream, lane)) = &mut border.lane {
+                let stream = *stream;
                 for _ in 0..BORDER_QUANTUM {
                     if self.inbox.len() >= INBOX_CAPACITY {
                         break;

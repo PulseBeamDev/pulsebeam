@@ -17,7 +17,6 @@ pub(crate) mod regional;
 pub(crate) const REGIONAL_FRAME_BYTES: usize =
     pulsebeam_proto::catalog::MAX_CATALOG_ENTRY_BYTES + 1024;
 
-pub(crate) use config::MAX_PROVISIONED_PEERS;
 pub use config::{
     EnrolledPeer, Options, ProvisionedPeer, RegionalControlConfig, ServerConfig, Topology,
 };

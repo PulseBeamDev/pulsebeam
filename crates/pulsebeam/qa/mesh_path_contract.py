@@ -8,7 +8,7 @@ POST = "shortest_paths_complete(g, source, result@)"
 if __name__ == "__main__":
     run_claim(Claim(
         owner="//crates/pulsebeam:mesh_path_proof",
-        source_path="crates/pulsebeam/src/cluster/mesh/search.rs",
+        source_path="crates/pulsebeam-fabric/src/mesh/search.rs",
         function="shortest_paths",
         spec_checks=("distance", "MAX_MEMBERS"),
         exec_checks=("bilateral_weight", "precedes", "extend", "choose_next", "relax", "initialize"),

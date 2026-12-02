@@ -1,9 +1,10 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, time::Duration};
 
+use pulsebeam_fabric::declarations::MAX_INTERESTS;
 use pulsebeam_link::{SendErrorKind, StreamControl};
 use pulsebeam_runtime::time::timeout;
 
-use super::super::{Kind, ProjectId, RoomId};
+use super::super::Kind;
 use super::*;
 
 const LIVE: LinkTime = LinkTime::from_nanos(u64::MAX);
@@ -84,26 +85,34 @@ async fn full_lane_then_disconnect_before_final_and_fresh_reconnect() {
     let slots = edge.fill();
     assert!(slots > 1);
     edge.step(&desired, false, now);
-    assert_eq!(edge.exchange.last_requested, 0);
-    assert!(edge.exchange.requested.is_empty());
+    assert!(edge.exchange.ready(watched, now).is_none());
     for _ in 0..slots {
         assert_eq!(&*edge.next().await, FILLER);
     }
     edge.step(&desired, false, now);
-    edge.deliver(&mut router, now).await;
+    let interest = edge.next().await;
+    assert!(matches!(
+        serde_json::from_slice::<Frame>(interest.strip_prefix(TAG).unwrap()).unwrap(),
+        Frame::Interest {
+            id: Revision::MIN,
+            ..
+        }
+    ));
+    assert!(router.exchange.receive(&interest, now));
     assert!(edge.exchange.ready(watched, now).is_none());
 
     let slots = router.fill();
     assert!(slots > 1);
     router.step(&idle, true, now);
-    let pub_entry = &router.exchange.published[&Revision::MIN];
-    assert!(pub_entry.final_needed && pub_entry.sent.is_none());
+    let queryable = |router: &End| {
+        router
+            .exchange
+            .published_queryable(Revision::MIN, watched.project, watched.room, now)
+    };
+    assert!(!queryable(&router));
     assert_eq!(&*router.next().await, FILLER);
     router.step(&idle, true, now);
-    assert_eq!(
-        router.exchange.published[&Revision::MIN].sent,
-        Some((Revision::MIN, true))
-    );
+    assert!(queryable(&router));
     for _ in 1..slots {
         assert_eq!(&*router.next().await, FILLER);
     }
@@ -192,16 +201,16 @@ async fn exact_refresh_expiry_and_scoped_withdraw() {
     assert!(entitled(&router, old.interest, watched, refresh));
     edge.deliver(&mut router, refresh).await; // Withdraw precedes refresh.
     assert!(!entitled(&router, old.interest, watched, refresh));
-    assert_eq!(router.exchange.published.len(), others.len());
     for &scope in &others {
         let unchanged = edge.exchange.ready(scope, refresh).unwrap();
         assert!(unchanged.present);
         assert_eq!(unchanged.changed_at, Revision::MIN);
         assert_eq!(unchanged.fresh_until, now + fresh);
         assert_eq!(
-            router.exchange.published[&unchanged.interest].expires,
-            now + fresh
+            entitled(&router, unchanged.interest, scope, now + fresh - epsilon),
+            scope.kind == Kind::Queryable,
         );
+        assert!(!entitled(&router, unchanged.interest, scope, now + fresh));
         edge.deliver(&mut router, refresh).await;
     }
     edge.idle().await;
@@ -222,8 +231,13 @@ async fn exact_refresh_expiry_and_scoped_withdraw() {
         );
         assert!(!entitled(&router, latest.interest, scope, expiry));
     }
-    router.step(&idle, true, expiry);
-    assert!(router.exchange.published.is_empty());
+    router.exchange.step(
+        &idle,
+        |_| panic!("polled an expired interest"),
+        &router.lane,
+        LIVE,
+        expiry,
+    );
     router.idle().await;
     println!(
         "ASSOCIATION_SECONDS {} {}",

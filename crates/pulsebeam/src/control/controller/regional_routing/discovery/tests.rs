@@ -74,12 +74,15 @@ impl Node {
         let now = Instant::now();
         let mut inbox = VecDeque::new();
         for (&member, border) in &mut self.borders {
-            let Some(stream) = NonZeroU64::new(border.revision) else {
-                continue;
-            };
-            if let Some(lane) = &mut border.lane {
+            if let Some((stream, lane)) = &mut border.lane {
                 while let Some(bytes) = lane.try_recv() {
-                    inbox.push_back((Link { member, stream }, bytes));
+                    inbox.push_back((
+                        Link {
+                            member,
+                            stream: *stream,
+                        },
+                        bytes,
+                    ));
                 }
             }
         }
