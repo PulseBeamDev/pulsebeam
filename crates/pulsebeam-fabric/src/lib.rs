@@ -264,6 +264,12 @@ impl Subscriber {
         Ok(subscription)
     }
 
+    /// Report whether the reader can take a delivery without consuming it or
+    /// changing the position of any ready binding.
+    pub fn is_readable<P, F>(&self, local: &LocalFabric<P, F>) -> Result<bool, Closed> {
+        Ok(!local.subscribers.get(self).ok_or(Closed)?.ready.is_empty())
+    }
+
     /// Take one owned delivery when the consumer has room to retain it. Visit
     /// just the next ready binding; a still-ready binding goes to the tail.
     pub fn try_recv<P, F>(

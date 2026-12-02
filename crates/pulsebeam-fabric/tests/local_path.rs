@@ -6,7 +6,14 @@ use pulsebeam_fabric::{
     Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Published, Source, SubscribeError,
     Subscriber, Subscription, TrySendError,
 };
-use pulsebeam_runtime::{net::TxStaging, rt};
+use pulsebeam_runtime::{
+    net::TxStaging,
+    rt::{
+        self,
+        readiness::{Readiness, Ready, Work},
+    },
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Payload(Box<[u8]>);
@@ -246,8 +253,11 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
     let source_b = fabric.provision_source();
     let sub_a = subscribe(&mut fabric, reader, source_a, cap);
     let sub_b = subscribe(&mut fabric, reader, source_b, cap);
+    assert_eq!(reader.is_readable(&fabric), Ok(false));
 
     source_a.publish(&mut fabric, packet(1)).expect("first");
+    assert_eq!(reader.is_readable(&fabric), Ok(true));
+    assert_eq!(reader.is_readable(&fabric), Ok(true));
     source_a
         .publish(&mut fabric, packet(2))
         .expect("consecutive");
@@ -282,6 +292,7 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
     ));
     assert_eq!(source_a.try_feedback(&mut fabric), Ok(None));
     assert_eq!(replacement_source.try_feedback(&mut fabric), Ok(None));
+    assert_eq!(reader.is_readable(&fabric), Ok(false));
     assert_eq!(reader.try_recv(&mut fabric), Ok(None));
 
     replacement_source
@@ -416,4 +427,194 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             }))
         );
     }
+}
+
+#[test]
+fn driver_visits_only_actionable_owners_and_keeps_deferred_input() {
+    rt::block_on(async {
+        for installed in [64, 16_384] {
+            let cap = NonZeroUsize::MIN;
+            let mut fabric = LocalFabric::default();
+            let mut driver = Readiness::default();
+            let now = Instant::now();
+            let due = now + Duration::from_millis(1);
+            // The first four have queued deliveries. All the others have real,
+            // installed readers and bindings but no actionable work.
+            let mut active = (0..installed)
+                .filter_map(|id| {
+                    let subscriber = fabric.provision_subscriber();
+                    let source = fabric.provision_source();
+                    let subscription = subscribe(&mut fabric, subscriber, source, cap);
+                    assert!(driver.register(id));
+                    if id >= 4 {
+                        return None;
+                    }
+                    source.publish(&mut fabric, packet(7)).expect("queued");
+                    assert_eq!(subscriber.is_readable(&fabric), Ok(true));
+                    assert!(driver.update(
+                        id,
+                        Work {
+                            read: id == 2,
+                            deadline: (id == 1).then_some(due),
+                            ..Work::default()
+                        }
+                    ));
+                    let consumer = Consumer {
+                        subscriber,
+                        endpoint: id,
+                    };
+                    let mut tx = TxStaging::new(cap);
+                    if id == 0 {
+                        tx.try_stage(Output {
+                            endpoint: id,
+                            payload: packet(6),
+                        })
+                        .expect("fill TX");
+                    }
+                    Some((consumer, tx, subscription))
+                })
+                .collect::<Vec<_>>();
+
+            let mut visits = Vec::new();
+            // Stop after one bounded step. Full, paced, and disabled all
+            // remain queued, but none is an eligible read yet.
+            let (id, work) = driver.take(now).expect("only enabled unpaced reader");
+            visits.push(id);
+            assert_eq!(
+                (id, work),
+                (
+                    2,
+                    Ready {
+                        read: true,
+                        ..Ready::default()
+                    }
+                )
+            );
+            let (consumer, tx, _) = active.get_mut(usize::from(id)).expect("owner");
+            consumer.step(&mut fabric, tx);
+            assert_eq!(
+                tx.take_staged(),
+                Some(Output {
+                    endpoint: id,
+                    payload: packet(7)
+                })
+            );
+            assert_eq!(driver.take(now), None);
+
+            // TX capacity, pacing, and administrative read enablement open
+            // separately. No operation closes or recreates a subscription.
+            assert!(driver.update(
+                0,
+                Work {
+                    write: true,
+                    ..Work::default()
+                }
+            ));
+            let (id, work) = driver.take(now).expect("TX became writable");
+            visits.push(id);
+            assert_eq!(
+                (id, work),
+                (
+                    0,
+                    Ready {
+                        write: true,
+                        ..Ready::default()
+                    }
+                )
+            );
+            let (consumer, tx, _) = active.get_mut(usize::from(id)).expect("owner");
+            assert!(tx.is_full());
+            assert_eq!(
+                tx.take_staged(),
+                Some(Output {
+                    endpoint: id,
+                    payload: packet(6)
+                })
+            );
+            assert!(
+                driver.update(
+                    id,
+                    Work {
+                        read: !tx.is_full()
+                            && consumer
+                                .subscriber
+                                .is_readable(&fabric)
+                                .expect("subscriber"),
+                        ..Work::default()
+                    }
+                )
+            );
+            assert!(driver.update(
+                3,
+                Work {
+                    read: true,
+                    ..Work::default()
+                }
+            ));
+            for expected in [0, 3] {
+                let (id, work) = driver.take(now).expect("eligible reader");
+                visits.push(id);
+                assert_eq!(
+                    (id, work),
+                    (
+                        expected,
+                        Ready {
+                            read: true,
+                            ..Ready::default()
+                        }
+                    )
+                );
+                let (consumer, tx, _) = active.get_mut(usize::from(id)).expect("owner");
+                consumer.step(&mut fabric, tx);
+                assert_eq!(
+                    tx.take_staged(),
+                    Some(Output {
+                        endpoint: id,
+                        payload: packet(7)
+                    })
+                );
+            }
+            assert_eq!(driver.take(now), None);
+
+            let (id, work) = driver.take(due).expect("pace expired");
+            visits.push(id);
+            assert_eq!(
+                (id, work),
+                (
+                    1,
+                    Ready {
+                        timeout: true,
+                        ..Ready::default()
+                    }
+                )
+            );
+            let (consumer, tx, binding) = active.get_mut(usize::from(id)).expect("owner");
+            assert!(
+                driver.update(
+                    id,
+                    Work {
+                        read: consumer
+                            .subscriber
+                            .is_readable(&fabric)
+                            .expect("subscriber"),
+                        ..Work::default()
+                    }
+                )
+            );
+            let (id, work) = driver.take(due).expect("paced reader now eligible");
+            visits.push(id);
+            assert!(work.read);
+            assert_eq!(
+                consumer.subscriber.try_recv(&mut fabric),
+                Ok(Some(Delivery {
+                    subscription: *binding,
+                    payload: packet(7)
+                }))
+            );
+            assert!(!tx.is_full());
+            assert_eq!(driver.take(due), None);
+            assert_eq!(visits, [2, 0, 0, 3, 1, 1]);
+        }
+    })
+    .expect("local runtime");
 }
