@@ -196,6 +196,30 @@ CMAKE_ENV = {
 CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam"}
 crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["crates", "str0m_native", "str0m_rtc"])
 crate.annotation(crate = "opusic-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["crates"])
+
+crate.from_cargo(
+    name = "quiche_qualification_deps",
+    manifests = ["//tools:rust/quiche_qualification/Cargo.toml"],
+    cargo_lockfile = "//tools:rust/quiche_qualification/Cargo.lock",
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+    host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
+)
+use_repo(crate, "quiche_qualification_deps")
+
+QUICHE_CLANG = "@llvm_toolchain_llvm//:bin/clang"
+QUICHE_LIBCLANG = "@llvm_toolchain_llvm//:lib/libclang.so.20.1.8"
+crate.annotation(
+    crate = "boring-sys",
+    repositories = ["quiche_qualification_deps"],
+    build_script_tools = CMAKE_TOOLS + [QUICHE_CLANG, QUICHE_LIBCLANG, "@llvm_toolchain_llvm//:clang", "@llvm_toolchain_llvm//:clang_headers"],
+    build_script_toolchains = CMAKE_TOOLCHAINS,
+    build_script_env = CMAKE_ENV | {
+        "CLANG_PATH": "$(execpath " + QUICHE_CLANG + ")",
+        "LIBCLANG_PATH": "$(execpath " + QUICHE_LIBCLANG + ")",
+    },
+    label_injections = CMAKE_INJECTIONS | {QUICHE_CLANG: "@llvm_toolchain_llvm"},
+)
 crate.annotation(
     crate = "openh264-sys2",
     repositories = ["crates"],

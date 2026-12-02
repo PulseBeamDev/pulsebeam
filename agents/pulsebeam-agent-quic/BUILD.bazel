@@ -1,4 +1,5 @@
 load("@rules_python//python:defs.bzl", "py_test")
+load("//tools/native_licenses:inventory.bzl", "native_license_inventory")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
@@ -163,6 +164,30 @@ py_test(
     deps = ["//crates/pulsebeam-testdata:data_receipts"],
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+)
+
+native_license_inventory(
+    name = "quiche_qualification_licenses",
+    roots = ["@quiche_qualification_deps//:quiche"],
+)
+
+rust_test(
+    name = "quiche_qualification",
+    crate_root = "tests/quiche_qualification.rs",
+    srcs = ["tests/quiche_qualification.rs", "tests/quiche_interop.rs"],
+    size = "small",
+    edition = crate_edition(),
+    lint_config = ":lints",
+    data = [":quiche_qualification_licenses", "@webrtc_test_tools//:bin/openssl"],
+    env = {"PULSEBEAM_QUIC_TEST_OPENSSL": "$(rootpath @webrtc_test_tools//:bin/openssl)"},
+    deps = [
+        "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
+        "@crates//:rcgen",
+        "@crates//:tempfile",
+        "@quiche_qualification_deps//:quiche",
+    ],
+    tags = ["no-remote-exec"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 rust_test(
