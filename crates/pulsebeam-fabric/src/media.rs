@@ -12,6 +12,7 @@ pub mod emission;
 pub mod expectation;
 pub mod reliable;
 pub mod repair;
+pub mod target_demand;
 pub mod timing;
 
 /// Source-scoped reduction of refresh requests from authorized branches.

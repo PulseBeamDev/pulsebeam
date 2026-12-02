@@ -1,7 +1,7 @@
 use std::{cmp::Ordering, num::NonZeroU64};
 
-pub(crate) use pulsebeam_fabric::media::timing::WindowTiming;
 use pulsebeam_fabric::media::{expectation, reliable::ShardNotice};
+pub(crate) use pulsebeam_fabric::media::{target_demand, timing::WindowTiming};
 use pulsebeam_runtime::time::Instant;
 
 use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
@@ -9,7 +9,6 @@ use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
 pub mod local;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
-pub(crate) mod target_demand;
 
 /// The destination installs this exact source incarnation before accepting
 /// in-process offers. No publishing or receiving shard handle crosses the lane.

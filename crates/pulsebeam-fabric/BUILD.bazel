@@ -32,6 +32,7 @@ rust_test(
         "tests/media/dependency.rs",
         "tests/media/expectations.rs",
         "tests/media/gaps.rs",
+        "tests/media/target_demand.rs",
         "tests/media/timing.rs",
     ],
     crate_root = "tests/local_path.rs",
