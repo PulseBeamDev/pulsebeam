@@ -5101,7 +5101,10 @@ impl ShardExecution {
             };
             let mut sink = self.pipeline.participant_sink(who);
             sink.data_time = data_time;
-            sink.media_clock = self.global_clock.as_ref();
+            sink.media_clock = self
+                .global_clock
+                .as_ref()
+                .map(crate::clock::reference::ShardClock::snapshot);
             use crate::participant::ConnectionTurn;
             match participant.poll(now, &mut sink) {
                 ConnectionTurn::WakeAt(deadline) => self.timers.schedule(key, deadline),

@@ -285,9 +285,10 @@ fn leap_labels_and_policy_expiry_do_not_stop_continuous_time() {
         )
         .snapshot,
     );
-    assert!(leap_clock.sender_report_time(start).is_none());
+    assert!(leap_clock.snapshot().sender_report_time(start).is_none());
     assert!(
         leap_clock
+            .snapshot()
             .sender_report_time(start + Duration::from_millis(500))
             .is_some()
     );

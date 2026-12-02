@@ -220,7 +220,7 @@ pub struct PipelineSinkRef<'a> {
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
     pub(super) data_time: crate::participant::data_fabric::DataTime,
-    pub(super) media_clock: Option<&'a crate::clock::reference::ShardClock>,
+    pub(super) media_clock: Option<&'a crate::clock::reference::Snapshot>,
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
@@ -384,8 +384,7 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             &input.kind,
             PublisherInputKind::Data(_, DataPublisherInput::Clock(_))
         ) {
-            self.media_clock
-                .and_then(|clock| clock.estimate_at(input.at))
+            self.media_clock.and_then(|clock| clock.at(input.at))
         } else {
             None
         };

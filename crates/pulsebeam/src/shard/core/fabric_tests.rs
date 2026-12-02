@@ -1027,7 +1027,10 @@ impl FabricRtpFixture {
                     connection_id: receiver.connection_id,
                     handle,
                 });
-        sink.media_clock = execution.global_clock.as_ref();
+        sink.media_clock = execution
+            .global_clock
+            .as_ref()
+            .map(crate::clock::reference::ShardClock::snapshot);
         (receiver, sink)
     }
 

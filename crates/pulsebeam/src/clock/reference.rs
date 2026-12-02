@@ -214,6 +214,32 @@ impl Snapshot {
             policy_generation: self.policy_generation,
         })
     }
+
+    pub(crate) fn sender_report_time(
+        &self,
+        at: Instant,
+    ) -> Option<pulsebeam_rtc::SenderReportTime> {
+        let estimate = self.at(at)?;
+        use pulsebeam_clock::{ntp::OutgoingRtp, time::ClockRate};
+        let opus = OutgoingRtp {
+            rate: ClockRate::OPUS,
+            modular_offset: 0,
+        }
+        .sender_report_pair(estimate.global, self.policy.rules()?)
+        .ok()?;
+        let video = OutgoingRtp {
+            rate: ClockRate::VIDEO,
+            modular_offset: 0,
+        }
+        .timestamp(estimate.global)
+        .ok()?;
+        Some(pulsebeam_rtc::SenderReportTime {
+            opus_rtp: opus.rtp.0,
+            video_rtp: video.0,
+            ntp_seconds: opus.ntp.timestamp.seconds,
+            ntp_fraction: opus.ntp.timestamp.fraction,
+        })
+    }
 }
 
 /// Shard-owned view of the authority. A delayed mailbox delivery may replace
@@ -257,30 +283,8 @@ impl ShardClock {
         self.snapshot.at(at)
     }
 
-    pub(crate) fn sender_report_time(
-        &self,
-        at: Instant,
-    ) -> Option<pulsebeam_rtc::SenderReportTime> {
-        let estimate = self.snapshot.at(at)?;
-        use pulsebeam_clock::{ntp::OutgoingRtp, time::ClockRate};
-        let opus = OutgoingRtp {
-            rate: ClockRate::OPUS,
-            modular_offset: 0,
-        }
-        .sender_report_pair(estimate.global, self.snapshot.policy.rules()?)
-        .ok()?;
-        let video = OutgoingRtp {
-            rate: ClockRate::VIDEO,
-            modular_offset: 0,
-        }
-        .timestamp(estimate.global)
-        .ok()?;
-        Some(pulsebeam_rtc::SenderReportTime {
-            opus_rtp: opus.rtp.0,
-            video_rtp: video.0,
-            ntp_seconds: opus.ntp.timestamp.seconds,
-            ntp_fraction: opus.ntp.timestamp.fraction,
-        })
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
 
     pub(crate) fn now(&mut self, now: Instant) -> Option<Estimate> {
