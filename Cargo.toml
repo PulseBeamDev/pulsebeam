@@ -16,6 +16,7 @@ members = [
   "crates/pulsebeam-libwebrtc-sys",
   "crates/pulsebeam-rtc/simulation",
   "crates/pulsebeam-runtime",
+  "crates/pulsebeam-fabric",
   "crates/pulsebeam-queue",
   "crates/pulsebeam-link",
   "crates/pulsebeam-transport",

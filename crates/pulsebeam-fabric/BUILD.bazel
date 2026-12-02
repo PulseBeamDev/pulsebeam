@@ -1,0 +1,35 @@
+load("@crates//:defs.bzl", "crate_edition")
+load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
+
+package(default_visibility = ["//visibility:public"])
+exports_files(["Cargo.toml"])
+filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
+
+cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
+extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
+
+rust_library(
+    name = "pulsebeam-fabric",
+    crate_root = "src/lib.rs",
+    srcs = glob(["src/**/*.rs"]),
+    edition = crate_edition(),
+    rustc_env_files = [":cargo_env"],
+    lint_config = ":lints",
+    deps = ["//crates/pulsebeam-runtime:pulsebeam-runtime"],
+)
+
+rust_test(
+    name = "unit_tests",
+    srcs = ["tests/local_path.rs"],
+    crate_root = "tests/local_path.rs",
+    edition = crate_edition(),
+    lint_config = ":lints",
+    deps = [
+        ":pulsebeam-fabric",
+        "//crates/pulsebeam-runtime:pulsebeam-runtime",
+    ],
+)
+
+rustfmt_test(name = "format", targets = [":pulsebeam-fabric", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-fabric", ":unit_tests"])

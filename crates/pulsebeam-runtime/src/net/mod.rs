@@ -1,4 +1,7 @@
 pub mod tcp;
+mod tx_staging;
+
+pub use tx_staging::TxStaging;
 
 #[cfg(feature = "sim")]
 #[path = "bound_udp_sim.rs"]

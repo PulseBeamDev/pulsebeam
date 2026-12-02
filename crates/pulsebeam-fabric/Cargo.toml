@@ -1,0 +1,16 @@
+[package]
+name = "pulsebeam-fabric"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pulsebeam-runtime = { path = "../pulsebeam-runtime", default-features = false }

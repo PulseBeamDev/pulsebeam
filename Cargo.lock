@@ -4083,6 +4083,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsebeam-fabric"
+version = "0.3.2"
+dependencies = [
+ "pulsebeam-runtime",
+]
+
+[[package]]
 name = "pulsebeam-feedback"
 version = "0.3.2"
 
