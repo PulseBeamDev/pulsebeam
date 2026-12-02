@@ -288,6 +288,16 @@ pub(crate) enum TcpIngress {
     },
 }
 
+impl TcpIngress {
+    pub(crate) fn route(&self) -> FlowRoute {
+        match self {
+            Self::Adopt { flow, .. } => flow.route,
+            Self::Frame(packet) => packet.route,
+            Self::WriteCompleted { route, .. } | Self::Closed { route, .. } => *route,
+        }
+    }
+}
+
 struct TerminalFlow {
     route: FlowRoute,
     sender: InboxSender,

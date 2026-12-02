@@ -909,11 +909,7 @@ impl ShardCore {
 
     pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
         use crate::ice_tcp::TcpIngress;
-        let route = match &event {
-            TcpIngress::Adopt { flow, .. } => flow.route,
-            TcpIngress::Frame(packet) => packet.route,
-            TcpIngress::WriteCompleted { route, .. } | TcpIngress::Closed { route, .. } => *route,
-        };
+        let route = event.route();
         if route.address.shard() != self.execution.shard_id {
             return;
         }
@@ -928,36 +924,8 @@ impl ShardCore {
             }
             _ => {}
         }
-        let Some(key) = self.execution.registry.resolve_transport(route.address) else {
-            return;
-        };
-        let Some(participant) = self.execution.registry.resolve_mut(key) else {
-            return;
-        };
-        match event {
-            TcpIngress::Adopt {
-                flow,
-                first_stun,
-                reply,
-            } => {
-                let accepted =
-                    participant.bind_tcp_flow(flow) && participant.enqueue_tcp(first_stun);
-                let _ = reply.send(accepted);
-            }
-            TcpIngress::Frame(packet) => {
-                participant.enqueue_tcp(packet);
-            }
-            TcpIngress::WriteCompleted { completion, .. } => {
-                participant.complete_tcp_write(route, completion);
-            }
-            TcpIngress::Closed { completions, .. } => {
-                participant.retire_tcp_flow(route);
-                for completion in completions {
-                    participant.complete_tcp_write(route, completion);
-                }
-            }
-        }
-        self.execution.dirty.mark(key, participant);
+        self.execution
+            .dispatch_rtc_ingress(crate::participant::transport::RtcIngress::Tcp(event));
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
@@ -3928,18 +3896,24 @@ impl ShardExecution {
         address: NodeTransportAddress,
         source_shard: crate::id::ShardId,
     ) {
-        debug_assert_eq!(address.shard(), self.shard_id);
-        let Some(key) = self.registry.resolve_transport(address) else {
+        self.dispatch_rtc_ingress(crate::participant::transport::RtcIngress::Udp {
+            destination: address,
+            batch,
+            source_shard,
+        });
+    }
+
+    fn dispatch_rtc_ingress(&mut self, input: crate::participant::transport::RtcIngress) {
+        let destination = input.destination();
+        debug_assert_eq!(destination.shard(), self.shard_id);
+        let Some(key) = self.registry.resolve_transport(destination) else {
             return;
         };
         let Some(participant) = self.registry.resolve_mut(key) else {
             record_routing_drop("transport", "runtime", "local");
             return;
         };
-        participant.input(crate::participant::ParticipantInput::Network {
-            batch,
-            source_shard,
-        });
+        participant.accept_ingress(input);
         self.dirty.mark(key, participant);
     }
 

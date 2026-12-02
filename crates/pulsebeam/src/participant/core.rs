@@ -13,7 +13,8 @@ mod topic_tests;
 use crate::media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt, Ssrc};
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use pulsebeam_rtc::{DataChannelEvent, DataMessage, Event};
-use pulsebeam_runtime::net::{self};
+#[cfg(test)]
+use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ use crate::participant::{
     batcher::NetworkEgress,
     downstream::DownstreamAllocator,
     transport::{
-        AppliedMutation, IngressResult, RtcDriver, RtpWriteCommand, TransportMutation,
+        AppliedMutation, IngressResult, RtcDriver, RtcIngress, RtpWriteCommand, TransportMutation,
         TransportPollOutput,
     },
     upstream::{IncomingRtpRoute, UpstreamAllocator, UpstreamSlotKey},
@@ -118,10 +119,6 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
-    Network {
-        batch: net::RecvPacketBatch,
-        source_shard: crate::id::ShardId,
-    },
     Timeout(Instant),
     PublicationCutoff {
         reference: u64,
@@ -476,10 +473,6 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
-            ParticipantInput::Network {
-                batch,
-                source_shard,
-            } => self.on_ingress(batch, source_shard),
             ParticipantInput::Timeout(now) => self.on_timeout(now),
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
@@ -616,32 +609,12 @@ impl Connection {
         }
     }
 
-    fn on_ingress(&mut self, batch: net::RecvPacketBatch, source_shard: crate::id::ShardId) {
-        self.transport.enqueue_ingress(batch, source_shard);
-    }
-
-    pub(crate) fn bind_tcp_flow(&mut self, flow: crate::ice_tcp::TcpFlow) -> bool {
-        self.transport.bind_tcp_flow(flow)
-    }
-
-    pub(crate) fn retire_tcp_flow(&mut self, route: crate::ice_tcp::FlowRoute) {
-        self.transport.retire_tcp_flow(route);
-    }
-
-    pub(crate) fn complete_tcp_write(
-        &mut self,
-        route: crate::ice_tcp::FlowRoute,
-        completion: pulsebeam_runtime::net::tcp::WriteCompletion<super::batcher::Handoff>,
-    ) {
-        self.transport.complete_tcp_write(route, completion);
-    }
-
-    pub(crate) fn enqueue_tcp(&mut self, packet: crate::ice_tcp::TcpPacket) -> bool {
-        self.transport.enqueue_tcp(packet)
-    }
-
     pub(crate) fn ingress(&self) -> NodeTransportAddress {
         self.transport.ingress()
+    }
+
+    pub(crate) fn accept_ingress(&mut self, ingress: RtcIngress) {
+        self.transport.accept_ingress(ingress);
     }
 
     pub(crate) fn staged_handoff(&self) -> Option<super::batcher::Handoff> {
@@ -2654,7 +2627,9 @@ mod rtc_clock_tests {
                     ShardId::new(0),
                     8,
                 );
-                let input = |payload: &[u8], source_shard| ParticipantInput::Network {
+                let owner = participant.ingress();
+                let input = |destination, payload: &[u8], source_shard| RtcIngress::Udp {
+                    destination,
                     batch: net::RecvPacketBatch {
                         src: remote,
                         dst: local,
@@ -2669,9 +2644,11 @@ mod rtc_clock_tests {
                     source_shard,
                 };
                 for _ in 1..super::super::transport::MAX_PENDING_INGRESS {
-                    participant.input(input(&invalid, ShardId::new(1)));
+                    participant.accept_ingress(input(owner, &invalid, ShardId::new(1)));
                 }
-                participant.input(input(&valid, ShardId::new(2)));
+                let other_incarnation = NodeTransportAddress::new(owner.route, 2);
+                participant.accept_ingress(input(other_incarnation, &valid, ShardId::new(3)));
+                participant.accept_ingress(input(owner, &valid, ShardId::new(2)));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
                 let mut next = participant.poll(now, &mut sink).unwrap();
                 assert!(sink.connected_calls.is_empty());

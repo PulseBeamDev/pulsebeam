@@ -20,7 +20,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
-use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket, WriterRetirement};
+use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpIngress, TcpPacket, WriterRetirement};
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
@@ -190,6 +190,24 @@ pub(crate) enum AppliedMutation {
     KeyframeRequested { mid: Mid, encoding: SourceEncoding },
     RtpNotWritten,
     RtpWritten,
+}
+
+pub(crate) enum RtcIngress {
+    Udp {
+        destination: NodeTransportAddress,
+        batch: RecvPacketBatch,
+        source_shard: crate::id::ShardId,
+    },
+    Tcp(TcpIngress),
+}
+
+impl RtcIngress {
+    pub(crate) fn destination(&self) -> NodeTransportAddress {
+        match self {
+            Self::Udp { destination, .. } => *destination,
+            Self::Tcp(event) => event.route().address,
+        }
+    }
 }
 
 struct PendingIngress {
@@ -411,6 +429,41 @@ impl RtcDriver {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn accept_ingress(&mut self, input: RtcIngress) {
+        if input.destination() != self.ingress {
+            return;
+        }
+        match input {
+            RtcIngress::Udp {
+                batch,
+                source_shard,
+                ..
+            } => self.enqueue_ingress(batch, source_shard),
+            RtcIngress::Tcp(event) => match event {
+                TcpIngress::Adopt {
+                    flow,
+                    first_stun,
+                    reply,
+                } => {
+                    let accepted = self.bind_tcp_flow(flow) && self.enqueue_tcp(first_stun);
+                    let _ = reply.send(accepted);
+                }
+                TcpIngress::Frame(packet) => {
+                    self.enqueue_tcp(packet);
+                }
+                TcpIngress::WriteCompleted { route, completion } => {
+                    self.complete_tcp_write(route, completion);
+                }
+                TcpIngress::Closed { route, completions } => {
+                    self.retire_tcp_flow(route);
+                    for completion in completions {
+                        self.complete_tcp_write(route, completion);
+                    }
+                }
+            },
+        }
     }
 
     pub(crate) fn enqueue_ingress(
