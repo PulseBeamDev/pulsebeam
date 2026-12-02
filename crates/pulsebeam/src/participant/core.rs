@@ -76,6 +76,16 @@ enum RtcDrainResult {
     Closed,
 }
 
+#[cfg(test)]
+fn movable_rtc_test_execution() -> pulsebeam_runtime::rt::ExecutionConfig {
+    use pulsebeam_runtime::rt::ExecutionConfig;
+    if cfg!(all(target_os = "linux", not(feature = "sim"))) {
+        ExecutionConfig::new(pulsebeam_runtime::rt::Profile::Adaptive, 2, 1)
+    } else {
+        ExecutionConfig::on_current_runtime(2)
+    }
+}
+
 fn inline_rtc_timeout(deadline: Instant, wall_now: Instant) -> Option<Instant> {
     let latest = wall_now
         .checked_add(pulsebeam_runtime::SHARD_TIMER_QUANTUM)
@@ -2780,7 +2790,7 @@ mod rtc_clock_tests {
     #[test]
     fn registered_rtc_turn_keeps_its_passive_tcp_ingress_across_a_move() {
         use pulsebeam_runtime::{
-            rt::{DataExecutor, ExecutionConfig, RunnableIo, RunnableService},
+            rt::{DataExecutor, RunnableIo, RunnableService},
             sync::{CancellationToken, oneshot},
             testing::{run_local, test_host_ip},
         };
@@ -2829,14 +2839,13 @@ mod rtc_clock_tests {
         }
 
         async fn exercise_movable_ingress() {
-            #[cfg(all(target_os = "linux", not(feature = "sim")))]
-            let execution = ExecutionConfig::new(pulsebeam_runtime::rt::Profile::Adaptive, 2, 1);
-            #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
-            let execution = ExecutionConfig::on_current_runtime(2);
-            let executor =
-                DataExecutor::new_with_extra_slots(execution, CancellationToken::new(), 1)
-                    .await
-                    .unwrap();
+            let executor = DataExecutor::new_with_extra_slots(
+                movable_rtc_test_execution(),
+                CancellationToken::new(),
+                1,
+            )
+            .await
+            .unwrap();
             let registrar = executor.runnable_registrar();
             let install = |index| {
                 let (rtc, resources, binding) =

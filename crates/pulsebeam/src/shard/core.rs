@@ -19,7 +19,7 @@ use crate::{
     keys::ParticipantHandle,
     participant::{
         ConnectionConfig,
-        batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
+        batcher::{GsoSendBatch, Handoff},
     },
     shard::{
         dirty::DirtyTracker,
@@ -46,26 +46,6 @@ fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static
     .increment(1);
     #[cfg(feature = "sim")]
     crate::sim_metrics::record_routing_drop(lane, stage, origin);
-}
-
-struct ShardNetworkEgress<'a> {
-    udp: &'a mut GsoSendBatch,
-}
-
-impl NetworkEgress for ShardNetworkEgress<'_> {
-    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
-        while !self.udp.is_full() && self.udp.append_from(packets) {}
-        if packets.is_empty() {
-            AppendStatus::Drained
-        } else {
-            AppendStatus::Full
-        }
-    }
-
-    fn flush(&mut self) -> bool {
-        // The shard submits after releasing the current participant borrow.
-        false
-    }
 }
 
 const FABRIC_CONTROL_TURN_BUDGET: usize = 16;
@@ -1179,10 +1159,7 @@ impl ShardExecution {
             let Some(participant) = self.registry.resolve_mut(key) else {
                 return false;
             };
-            let mut egress = ShardNetworkEgress {
-                udp: &mut self.udp_send_batch,
-            };
-            participant.drain_network(&mut egress);
+            participant.drain_network(&mut self.udp_send_batch);
             if !participant.network_pending() {
                 return false;
             }

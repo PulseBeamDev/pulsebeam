@@ -3691,6 +3691,214 @@ fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
 }
 
 #[test]
+fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
+    use crate::{
+        participant::{
+            batcher::{GsoSendBatch, Handoff},
+            transport::RtcWriteResult,
+        },
+        route::fabric::local::OutputEvidence,
+        rtp::fabric_egress::{CaptureClock, EndpointHints, OutputLeg, Vad, timeline},
+    };
+    use pulsebeam_core::{
+        dd::output::Mode,
+        fabric::{FabricPacket, Header, Profile},
+    };
+    use pulsebeam_runtime::{
+        rt::{DataExecutor, RunnableIo, RunnableService},
+        sync::CancellationToken,
+        testing::{run_local, test_host_ip},
+    };
+    use std::{
+        future::Future,
+        num::{NonZeroU128, NonZeroUsize},
+        task::{Context, Poll},
+    };
+    use str0m::media::{Direction, MediaKind};
+
+    struct WaitingForReceipt {
+        connection: Connection,
+        ticket: Handoff,
+        ingress: pulsebeam_queue::Receiver<RtcIngress>,
+    }
+
+    impl RunnableService for WaitingForReceipt {
+        fn poll_runnable(
+            &mut self,
+            _: &mut RunnableIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let Poll::Ready(true) = std::pin::pin!(self.ingress.readable()).poll(cx) else {
+                return Poll::Pending;
+            };
+            let result = self.ingress.try_recv().expect("one reader owns this inlet");
+            assert!(self.connection.owns_handoff(self.ticket));
+            assert!(self.connection.accept_ingress(result));
+            assert!(!self.connection.owns_handoff(self.ticket));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn exercise() {
+        let (mut peer, config, mid, _, _) = media_pair(MediaKind::Audio, Direction::RecvOnly, true);
+        let mut connection = Connection::fixture(config, ShardId::new(0), 8);
+        peer.connect(&mut connection);
+        let scope = pulsebeam_rtc::MediaScope::new(NonZeroU128::MIN);
+        let branch = FabricLocalBranch::from_scope(scope).unwrap();
+        let form = match peer.output_form.unwrap() {
+            pulsebeam_rtc::RtpExtensionForm::OneByte => ExtensionForm::OneByte,
+            pulsebeam_rtc::RtpExtensionForm::TwoByte => ExtensionForm::TwoByte,
+            pulsebeam_rtc::RtpExtensionForm::Mixed => ExtensionForm::Mixed,
+        };
+        let profile = Profile::Opus;
+        let mut leg = SenderLeg::new(
+            OutputLeg {
+                mid,
+                primary: None,
+                max_wire_bytes: 1200,
+                replace_queued: false,
+            },
+            EndpointHints::new(profile, form, &[]).unwrap(),
+            timeline::Timeline::new(500, 1500, profile.clock_rate(), 64).unwrap(),
+        );
+        let source = SourceMetadata {
+            vad: Vad::On,
+            capture: CaptureClock::Unmapped,
+            same_topology: true,
+        };
+        let body = [0xf8, 0xff, 0xfe];
+        let packet = FabricPacket::new(
+            Header {
+                profile,
+                marker: true,
+                sequence: 100,
+                timestamp: 9000,
+            },
+            &[],
+            body,
+        )
+        .unwrap();
+        let view = packet.arrival_view(7).unwrap();
+        let evidence = OutputEvidence {
+            mode: Mode::Whole,
+            entry: false,
+            reset_after: None,
+            dd: None,
+            output_position: 100,
+            marker: true,
+            ingress: None,
+            capture: None,
+            sender_ntp: None,
+        };
+        connection
+            .queue_fabric_rtp(
+                &mut leg,
+                branch,
+                source,
+                (100, &view, evidence),
+                peer.clock.monotonic,
+            )
+            .unwrap();
+        let ticket = (0..200)
+            .find_map(|_| {
+                peer.step(&mut connection, None);
+                connection.staged_handoff()
+            })
+            .expect("the connected receiver produces a protected datagram");
+        assert!(connection.dispatch_handoff(ticket, true).is_none());
+        let mut socket_batch = GsoSendBatch::preallocated();
+        connection.drain_network(&mut socket_batch);
+        let now = peer.clock.monotonic;
+        let blocked = socket_batch.submit(
+            now,
+            |active| active == ticket,
+            |offered| {
+                assert_eq!(offered.len(), 1);
+                pulsebeam_udp::SendReport {
+                    accepted: 0,
+                    stop: Some(pulsebeam_udp::SendStop::Blocked),
+                }
+            },
+        );
+        assert!(blocked.completions.is_empty());
+        assert!(!socket_batch.is_empty());
+
+        let executor = DataExecutor::new(
+            super::movable_rtc_test_execution(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let (to_owner, ingress) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+        let mut resident = Some(WaitingForReceipt {
+            connection,
+            ticket,
+            ingress,
+        });
+        let mut started = executor
+            .runnable_registrar()
+            .try_register_on_with(0, || resident.take().unwrap())
+            .unwrap();
+        started.wait_started().await.unwrap();
+        executor
+            .migration_handle()
+            .unwrap()
+            .move_service(started.id(), 1)
+            .await
+            .unwrap();
+        let submission = socket_batch.submit(
+            now,
+            |active| active == ticket,
+            |offered| {
+                let [datagram] = offered else {
+                    panic!("the blocked datagram is the complete retry")
+                };
+                assert_eq!(datagram.destination, peer.remote);
+                let input =
+                    Receive::new(Protocol::Udp, peer.local, peer.remote, datagram.payload).unwrap();
+                peer.peer
+                    .handle_input(str0m::Input::Receive(now.into(), input))
+                    .unwrap();
+                pulsebeam_udp::SendReport {
+                    accepted: 1,
+                    stop: None,
+                }
+            },
+        );
+        assert!(socket_batch.is_empty());
+        let [receipt] = submission.completions.as_slice() else {
+            panic!("exactly one final receipt")
+        };
+        assert_eq!(receipt.permit, Some(ticket));
+        assert_eq!(receipt.outcome, net::UdpOutcome::Submitted);
+        assert!(
+            to_owner
+                .try_send(RtcIngress::Write(RtcWriteResult::Udp {
+                    ticket,
+                    outcome: receipt.outcome
+                }))
+                .is_ok()
+        );
+        started.into_join().join().await.unwrap();
+        let plaintext = (0..64)
+            .find_map(|_| match peer.peer.poll_output().unwrap() {
+                str0m::Output::Event(str0m::Event::RtpPacket(packet)) => Some(packet),
+                _ => None,
+            })
+            .expect("the original peer decrypts the protected packet without reconnecting");
+        assert_eq!(plaintext.payload.as_ref(), body);
+        assert_eq!(plaintext.header.sequence_number, 500);
+        executor.finish().await.unwrap();
+    }
+
+    run_local(test_host_ip("192.168.250.19"), async {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(5), exercise())
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
 fn installed_fabric_branch_projects_authenticated_rtp_without_waiting_for_holes() {
     use pulsebeam_core::fabric::Profile;
     for profile in [

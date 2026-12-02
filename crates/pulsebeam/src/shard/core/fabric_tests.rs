@@ -1178,11 +1178,8 @@ impl FabricRtpFixture {
         if let Some(ticket) = ticket {
             execution.dispatch_protected_write(self.receiver, ticket);
         }
-        let mut egress = ShardNetworkEgress {
-            udp: &mut execution.udp_send_batch,
-        };
         let receiver = execution.registry.resolve_mut(self.receiver).unwrap();
-        receiver.drain_network(&mut egress);
+        receiver.drain_network(&mut execution.udp_send_batch);
         assert!(!receiver.network_pending());
     }
 
