@@ -634,8 +634,12 @@ impl Connection {
         self.transport.staged_handoff(participant)
     }
 
-    pub(crate) fn dispatch_handoff(&mut self, handoff: super::batcher::Handoff, authorized: bool) {
-        self.transport.dispatch_handoff(handoff, authorized);
+    pub(crate) fn dispatch_handoff(
+        &mut self,
+        handoff: super::batcher::Handoff,
+        authorized: bool,
+    ) -> Option<crate::ice_tcp::WriterRetirement> {
+        self.transport.dispatch_handoff(handoff, authorized)
     }
 
     pub(crate) fn network_pending(&self) -> bool {

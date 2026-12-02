@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::entity::EndpointKey;
+use ahash::{HashMap, HashMapExt};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
@@ -115,6 +116,7 @@ pub(crate) struct ShardExecution {
     timers: TimerWheel,
     dirty: DirtyTracker,
     udp_send_batch: GsoSendBatch,
+    tcp_writes: HashMap<ParticipantHandle, (Handoff, crate::ice_tcp::WriterRetirement)>,
     pipeline: EventPipeline,
     quic_data_ready: bool,
     wall: WallAnchor,
@@ -915,6 +917,17 @@ impl ShardCore {
         if route.address.shard() != self.execution.shard_id {
             return;
         }
+        match &event {
+            TcpIngress::WriteCompleted { completion, .. } => {
+                self.execution.finish_tcp_write(completion.ticket)
+            }
+            TcpIngress::Closed { completions, .. } => {
+                for completion in completions {
+                    self.execution.finish_tcp_write(completion.ticket);
+                }
+            }
+            _ => {}
+        }
         let Some(key) = self.execution.registry.resolve_transport(route.address) else {
             return;
         };
@@ -1174,6 +1187,7 @@ impl ShardExecution {
             timers: TimerWheel::new(PARTICIPANT_CAPACITY_HINT),
             dirty: DirtyTracker::with_capacity(PARTICIPANT_CAPACITY_HINT),
             udp_send_batch: GsoSendBatch::preallocated(),
+            tcp_writes: HashMap::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
             quic_data_ready: false,
             wall,
@@ -1219,10 +1233,43 @@ impl ShardExecution {
             let unix_now = self.fabric_unix_time();
             let authorized =
                 Self::authorize_media_handoff(&self.runtime, &mut self.registry, handoff, unix_now);
-            if let Some(participant) = self.registry.resolve_mut(key) {
-                participant.dispatch_handoff(handoff, authorized);
+            if let Some(participant) = self.registry.resolve_mut(key)
+                && let Some(retirement) = participant.dispatch_handoff(handoff, authorized)
+            {
+                self.tcp_writes.insert(key, (handoff, retirement));
             }
         }
+    }
+
+    fn finish_tcp_write(&mut self, ticket: Handoff) {
+        if self
+            .tcp_writes
+            .get(&ticket.participant)
+            .is_some_and(|(active, _)| *active == ticket)
+        {
+            self.tcp_writes.remove(&ticket.participant);
+        }
+    }
+
+    pub(super) fn fence_tcp_writes(&mut self) -> Vec<crate::ice_tcp::WriterRetirement> {
+        let unix_now = self.fabric_unix_time();
+        self.tcp_writes
+            .values()
+            .filter_map(|&(handoff, ref retirement)| {
+                if retirement.is_retired()
+                    || Self::authorize_media_handoff(
+                        &self.runtime,
+                        &mut self.registry,
+                        handoff,
+                        unix_now,
+                    )
+                {
+                    return None;
+                }
+                retirement.cancel();
+                Some(retirement.clone())
+            })
+            .collect()
     }
 
     fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {

@@ -116,6 +116,11 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
                 outcome: tcp::WriteOutcome::Written
             }
         );
+        let retirement = flow.retirement();
+        assert!(!retirement.is_retired());
+        retirement.cancel();
+        retirement.wait().await;
+        assert!(read.recv().await.unwrap().is_none());
         drop(flow);
         assert!(
             matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == route)

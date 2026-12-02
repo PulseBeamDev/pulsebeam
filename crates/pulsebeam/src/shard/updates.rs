@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use pulsebeam_queue as mailbox;
 
 use crate::entity::ConnectionId;
+use crate::ice_tcp::WriterRetirement;
 use crate::participant::ParticipantEffect;
 use crate::shard_update::{ShardUpdate, ShardUpdateOp};
 
@@ -17,6 +18,18 @@ pub(crate) struct ShardUpdateApplication {
     pending_update_lifecycle: bool,
     pending_plan_index: usize,
     pending_participant_effects: VecDeque<(ConnectionId, ParticipantEffect)>,
+    pending_cutoff: Option<CutoffAcknowledgements>,
+}
+
+struct CutoffAcknowledgements {
+    writers: Vec<WriterRetirement>,
+    replies: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
+}
+
+impl CutoffAcknowledgements {
+    fn active_writer(&self) -> Option<&WriterRetirement> {
+        self.writers.iter().find(|writer| !writer.is_retired())
+    }
 }
 
 impl ShardUpdateApplication {
@@ -32,6 +45,7 @@ impl ShardUpdateApplication {
             pending_update_lifecycle: false,
             pending_plan_index: 0,
             pending_participant_effects: VecDeque::new(),
+            pending_cutoff: None,
         }
     }
 
@@ -48,7 +62,7 @@ impl ShardUpdateApplication {
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
-        while applied < budget {
+        while applied < budget && self.finish_cutoff() {
             if self.pending_update.is_none() {
                 let Ok(delta) = self.update_rx.try_recv() else {
                     break;
@@ -185,8 +199,12 @@ impl ShardUpdateApplication {
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
             }
-            for ack in delta.cutoff_acks.drain(..) {
-                let _ = ack.send(());
+            if !delta.cutoff_acks.is_empty() {
+                self.pending_cutoff = Some(CutoffAcknowledgements {
+                    writers: execution.fence_tcp_writes(),
+                    replies: std::mem::take(&mut delta.cutoff_acks),
+                });
+                self.finish_cutoff();
             }
             self.reset_pending();
             applied = applied.saturating_add(1);
@@ -194,7 +212,30 @@ impl ShardUpdateApplication {
         applied
     }
 
+    fn finish_cutoff(&mut self) -> bool {
+        if self
+            .pending_cutoff
+            .as_ref()
+            .and_then(CutoffAcknowledgements::active_writer)
+            .is_some()
+        {
+            return false;
+        }
+        if let Some(cutoff) = self.pending_cutoff.take() {
+            for reply in cutoff.replies {
+                let _ = reply.send(());
+            }
+        }
+        true
+    }
+
     pub(crate) async fn readable(&mut self) -> bool {
+        if let Some(cutoff) = &self.pending_cutoff {
+            if let Some(writer) = cutoff.active_writer() {
+                writer.wait().await;
+            }
+            return true;
+        }
         self.pending_update.is_some() || self.update_rx.readable().await
     }
 
@@ -240,4 +281,47 @@ fn is_retire(op: &ShardUpdateOp) -> bool {
             | ShardUpdateOp::RemoveParticipant { .. }
             | ShardUpdateOp::RemoveTrackRuntime { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsebeam_runtime::sync::oneshot;
+    use std::{future::poll_fn, num::NonZeroUsize, pin::pin, task::Poll};
+
+    #[test]
+    fn cutoff_receipt_waits_for_physical_writer_retirement() {
+        pulsebeam_runtime::testing::run_local(
+            pulsebeam_runtime::testing::test_host_ip("192.168.250.195"),
+            async {
+                let (_tx, rx) = mailbox::bounded(NonZeroUsize::MIN);
+                let mut updates = ShardUpdateApplication::new(crate::id::ShardId::new(0), rx);
+                let (first, stopped_first) = WriterRetirement::fixture();
+                let (second, stopped_second) = WriterRetirement::fixture();
+                let (reply, mut result) = oneshot::channel();
+                first.cancel();
+                second.cancel();
+                updates.pending_cutoff = Some(CutoffAcknowledgements {
+                    writers: vec![first, second],
+                    replies: vec![reply],
+                });
+
+                assert!(!updates.finish_cutoff());
+                assert!(matches!(
+                    result.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                stopped_first.cancel();
+                assert!(!updates.finish_cutoff());
+                {
+                    let mut ready = pin!(updates.readable());
+                    assert!(poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx).is_pending())).await);
+                    stopped_second.cancel();
+                    assert!(ready.await);
+                }
+                assert!(updates.finish_cutoff());
+                assert_eq!(result.try_recv(), Ok(()));
+            },
+        );
+    }
 }

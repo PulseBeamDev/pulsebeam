@@ -20,7 +20,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
-use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket};
+use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpPacket, WriterRetirement};
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
@@ -459,17 +459,21 @@ impl RtcDriver {
         })
     }
 
-    pub(super) fn dispatch_handoff(&mut self, handoff: Handoff, authorized: bool) {
+    pub(super) fn dispatch_handoff(
+        &mut self,
+        handoff: Handoff,
+        authorized: bool,
+    ) -> Option<WriterRetirement> {
         let Some(scoped) = self.scoped_media.take_if(|media| {
             media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
         }) else {
-            return;
+            return None;
         };
         if !authorized || !self.rtc.handoff_pending(handoff.id) {
             self.resolve_handoff(handoff.id, false);
-            return;
+            return None;
         }
         match scoped.transmit.target {
             TransmitTarget::Udp { remote, .. } => {
@@ -489,11 +493,12 @@ impl RtcDriver {
                     });
                 if let Some(route) = queued {
                     self.pending_tcp_write = Some((route, handoff));
-                } else {
-                    self.resolve_handoff(handoff.id, false);
+                    return self.tcp_flows.get(&route.remote).map(TcpFlow::retirement);
                 }
+                self.resolve_handoff(handoff.id, false);
             }
         }
+        None
     }
 
     fn tcp_flow_for(&self, local: SocketAddr, remote: SocketAddr) -> Option<TcpFlowId> {
@@ -1073,9 +1078,7 @@ impl RtcDriver {
 
     pub(super) fn retire_fabric_rtp_scope(&mut self, scope: pulsebeam_rtc::MediaScope) {
         if self.rtc.retire_rtp_scope(scope).is_ok() {
-            self.scoped_media
-                .take_if(|media| !self.rtc.handoff_pending(media.id));
-            self.rtc_needs_drain = true;
+            self.clear_retired_output();
         }
     }
 
@@ -1083,10 +1086,23 @@ impl RtcDriver {
         if self.rtc.discard_pending_rtp_scope(scope).is_err() {
             return false;
         }
+        self.clear_retired_output();
+        true
+    }
+
+    fn clear_retired_output(&mut self) {
         self.scoped_media
             .take_if(|media| !self.rtc.handoff_pending(media.id));
+        if let Some((route, ticket)) = self.pending_tcp_write
+            && !self.rtc.handoff_pending(ticket.id)
+            && self
+                .tcp_flows
+                .get(&route.remote)
+                .is_some_and(|handle| handle.route == route)
+        {
+            self.retire_tcp_flow(route);
+        }
         self.rtc_needs_drain = true;
-        true
     }
 
     pub(super) fn queue_fabric_rtp(

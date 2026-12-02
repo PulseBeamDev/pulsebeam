@@ -156,10 +156,49 @@ pub(crate) struct TcpFlow {
     pub route: FlowRoute,
     outbound: mpsc::Sender<WriteFrame<Handoff>>,
     cancel: CancellationToken,
+    retired: CancellationToken,
     max_frame_bytes: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WriterRetirement {
+    cancel: CancellationToken,
+    retired: CancellationToken,
+}
+
+impl WriterRetirement {
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.is_cancelled()
+    }
+
+    pub(crate) async fn wait(&self) {
+        self.retired.cancelled().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> (Self, CancellationToken) {
+        let retired = CancellationToken::new();
+        (
+            Self {
+                cancel: CancellationToken::new(),
+                retired: retired.clone(),
+            },
+            retired,
+        )
+    }
+}
+
 impl TcpFlow {
+    pub(crate) fn retirement(&self) -> WriterRetirement {
+        WriterRetirement {
+            cancel: self.cancel.clone(),
+            retired: self.retired.clone(),
+        }
+    }
     pub(crate) fn is_open(&self) -> bool {
         !self.cancel.is_cancelled() && !self.outbound.is_closed()
     }
@@ -209,6 +248,7 @@ pub(crate) fn fixture(
             },
             outbound,
             cancel: CancellationToken::new(),
+            retired: CancellationToken::new(),
             max_frame_bytes: usize::from(u16::MAX),
         },
         receiver,
@@ -496,6 +536,9 @@ async fn flow(
         .copied()
         .find(|addr| addr.is_ipv4() == remote.ip().to_canonical().is_ipv4())
         .unwrap_or(socket_local);
+    let retired = CancellationToken::new();
+    // Declared before either socket half so abort also closes I/O before signalling.
+    let _retirement = retired.clone().drop_guard();
     let (mut reader, writer) = tcp::split(stream, limits.max_frame_bytes)?;
     let cancel = shutdown.child_token();
     let handshake = async {
@@ -537,6 +580,7 @@ async fn flow(
             route,
             outbound,
             cancel: cancel.clone(),
+            retired: retired.clone(),
             max_frame_bytes: limits.max_frame_bytes,
         };
         let first_stun = sender.packet(route, &first, received_at)?;
