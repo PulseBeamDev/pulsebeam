@@ -171,8 +171,8 @@ impl Placement {
                 *count = count.saturating_add(1);
             }
         }
-        let execution = execution.filter(|snapshot| usable(now, snapshot, shards));
-        let measured = execution.and_then(|snapshot| self.estimates(now, snapshot, shards, true));
+        let execution = execution.filter(|snapshot| live_services(now, snapshot, shards).is_some());
+        let measured = execution.and_then(|snapshot| self.estimates(now, snapshot, true));
         let worker_counts: Vec<_> = execution
             .into_iter()
             .flat_map(|snapshot| &snapshot.workers)
@@ -232,11 +232,15 @@ impl Placement {
         if snapshot.epoch == self.last_epoch {
             return None;
         }
-        if snapshot.epoch < self.last_epoch || !usable(now, snapshot, shards) {
+        let Some(live) = (snapshot.epoch > self.last_epoch)
+            .then(|| live_services(now, snapshot, shards))
+            .flatten()
+        else {
             self.history.clear();
             self.candidate = None;
             return None;
-        }
+        };
+        self.history.retain(|id, _| live.contains(id));
         self.last_epoch = snapshot.epoch;
         if let Some(until) = self.hold_until {
             if now < until
@@ -257,6 +261,7 @@ impl Placement {
             .workers
             .iter()
             .flat_map(|worker| &worker.services)
+            .filter(|sample| sample.id < shards)
             .any(|sample| {
                 self.history.get(&sample.id).is_some_and(|previous| {
                     previous.generation != sample.generation || sample.busy < previous.busy
@@ -268,7 +273,11 @@ impl Placement {
         }
         for sample in snapshot.workers.iter().flat_map(|worker| &worker.services) {
             if let Some(demand) = self.history.get_mut(&sample.id) {
-                if !demand.record(sample) {
+                if sample.id >= shards
+                    && (demand.generation != sample.generation || sample.busy < demand.busy)
+                {
+                    *demand = Demand::new(sample);
+                } else if !demand.record(sample) {
                     self.history.clear();
                     self.candidate = None;
                     return None;
@@ -277,7 +286,7 @@ impl Placement {
                 self.history.insert(sample.id, Demand::new(sample));
             }
         }
-        let Some(loads) = self.estimates(now, snapshot, shards, false) else {
+        let Some(loads) = self.estimates(now, snapshot, false) else {
             self.candidate = None;
             return None;
         };
@@ -289,7 +298,8 @@ impl Placement {
             if source_load.lower < MIN_SOURCE {
                 continue;
             }
-            for sample in &source.services {
+            // Other runnable residents contribute to worker demand, but this policy moves shards.
+            for sample in source.services.iter().filter(|sample| sample.id < shards) {
                 let Some(shard_load) = self.history.get(&sample.id).and_then(Demand::bounds) else {
                     continue;
                 };
@@ -345,10 +355,9 @@ impl Placement {
         &self,
         now: Instant,
         snapshot: &ExecutionSnapshot,
-        shards: usize,
         admission: bool,
     ) -> Option<Vec<Bounds>> {
-        if self.hold_until.is_some_and(|until| now < until) || !usable(now, snapshot, shards) {
+        if self.hold_until.is_some_and(|until| now < until) {
             return None;
         }
         snapshot
@@ -389,24 +398,36 @@ impl Placement {
     }
 }
 
-fn usable(now: Instant, snapshot: &ExecutionSnapshot, shards: usize) -> bool {
+fn live_services(
+    now: Instant,
+    snapshot: &ExecutionSnapshot,
+    shards: usize,
+) -> Option<HashSet<usize>> {
     if snapshot.at > now
         || now.saturating_duration_since(snapshot.at) > MAX_OBSERVATION_AGE
         || snapshot.workers.is_empty()
     {
-        return false;
+        return None;
     }
     let mut seen = HashSet::with_capacity(shards);
-    snapshot.workers.iter().enumerate().all(|(index, worker)| {
-        worker.worker == index
-            && worker.epoch == snapshot.epoch
-            && worker.services.iter().all(|sample| {
-                sample.id < shards
-                    && sample.at <= snapshot.at
-                    && now.saturating_duration_since(sample.at) <= MAX_OBSERVATION_AGE
-                    && seen.insert(sample.id)
-            })
-    }) && seen.len() == shards
+    let mut seen_shards = 0usize;
+    for (index, worker) in snapshot.workers.iter().enumerate() {
+        if worker.worker != index || worker.epoch != snapshot.epoch {
+            return None;
+        }
+        for sample in &worker.services {
+            if sample.at > snapshot.at
+                || now.saturating_duration_since(sample.at) > MAX_OBSERVATION_AGE
+                || !seen.insert(sample.id)
+            {
+                return None;
+            }
+            if sample.id < shards {
+                seen_shards = seen_shards.saturating_add(1);
+            }
+        }
+    }
+    (seen_shards == shards).then_some(seen)
 }
 
 #[cfg(test)]

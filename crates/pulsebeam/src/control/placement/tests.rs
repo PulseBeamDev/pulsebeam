@@ -304,6 +304,41 @@ fn lone_hot_shards_weak_gains_and_busy_destinations_do_not_qualify() {
 }
 
 #[test]
+fn runnable_residents_contribute_load_without_becoming_shard_move_candidates() {
+    let base = Instant::now();
+    let runnable = 1usize << (usize::BITS - 1);
+    let mut policy = Placement::default();
+    for millis in (0..=20_000).step_by(500) {
+        let snapshot = cohort(
+            base,
+            millis,
+            &[&[(0, 550), (1, 350)], &[(2, 50), (runnable, 450)]],
+        );
+        assert!(policy.rebalance(snapshot.at, &snapshot, 3).is_none());
+    }
+    assert!(policy.history.get(&runnable).unwrap().bounds().is_some());
+    for millis in (20_500..=30_500).step_by(500) {
+        let snapshot = cohort(base, millis, &[&[(0, 550), (1, 350)], &[(2, 50)]]);
+        let movement = policy.rebalance(snapshot.at, &snapshot, 3);
+        assert_eq!(
+            movement,
+            (millis == 30_500).then_some(ShardMove {
+                shard: 1,
+                source: 0,
+                destination: 1,
+            })
+        );
+    }
+    assert!(!policy.history.contains_key(&runnable));
+
+    let mut policy = Placement::default();
+    for millis in (0..=20_000).step_by(500) {
+        let snapshot = cohort(base, millis, &[&[(0, 50), (runnable, 800)], &[(1, 50)]]);
+        assert!(policy.rebalance(snapshot.at, &snapshot, 2).is_none());
+    }
+}
+
+#[test]
 fn an_isolated_media_burst_does_not_authorize_a_move() {
     let base = Instant::now();
     let mut policy = Placement::default();
