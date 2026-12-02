@@ -1212,12 +1212,21 @@ impl ShardExecution {
         let submission = self.udp_send_batch.flush_checked(socket, |handoff| {
             Self::authorize_media_handoff(runtime, registry, handoff, unix_now)
         });
-        self.resolve_media_submissions(submission.handoffs);
+        self.resolve_media_submissions(submission.completions);
         submission.accepted != 0
     }
 
-    fn resolve_media_submissions(&mut self, handoffs: impl IntoIterator<Item = (Handoff, bool)>) {
-        for (handoff, accepted) in handoffs {
+    fn resolve_media_submissions(
+        &mut self,
+        completions: impl IntoIterator<Item = net::UdpCompletion<Handoff>>,
+    ) {
+        for completion in completions {
+            let handoff = completion.permit;
+            let accepted = completion.accepted;
+            #[cfg(feature = "sim")]
+            if accepted {
+                crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
+            }
             if let Some(participant) = self.registry.resolve_mut(handoff.participant)
                 && participant.resolve_handoff(handoff.id, accepted)
             {

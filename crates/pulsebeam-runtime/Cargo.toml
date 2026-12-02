@@ -16,6 +16,7 @@ workspace = true
 [lib]
 
 [dependencies]
+arrayvec = "0.7.6"
 axum = { version = "0.8.9", features = ["macros"], optional = true }
 core_affinity = "0.8.3"
 pulsebeam-tcp = { path = "../pulsebeam-tcp" }

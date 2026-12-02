@@ -1,9 +1,11 @@
 pub mod tcp;
 mod tx_staging;
 mod udp_rx;
+mod udp_tx;
 
 pub use tx_staging::TxStaging;
 pub use udp_rx::{OwnedUdpDatagram, RecvPacketBatch, Transport, UdpMode, append_udp};
+pub use udp_tx::{UdpCompletion, UdpPacketQueue, UdpSubmission, UdpTxBatch};
 
 #[cfg(feature = "sim")]
 #[path = "bound_udp_sim.rs"]

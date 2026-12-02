@@ -642,7 +642,7 @@ impl Connection {
         self.transport.resolve_handoff(id, accepted)
     }
 
-    pub fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
+    pub(crate) fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
         self.transport.drain_network(egress);
     }
 

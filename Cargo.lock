@@ -4174,6 +4174,7 @@ dependencies = [
 name = "pulsebeam-runtime"
 version = "0.3.2"
 dependencies = [
+ "arrayvec",
  "async-stream",
  "axum",
  "backtrace",

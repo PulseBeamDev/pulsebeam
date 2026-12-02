@@ -93,16 +93,6 @@ impl FabricLocalBranch {
     }
 }
 
-#[cfg(test)]
-impl FabricLocalBranch {
-    pub(crate) fn for_test() -> Self {
-        Self {
-            source: slotmap::SlotMap::with_key().insert(()),
-            branch: slotmap::SlotMap::with_key().insert(()),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FabricOwner {
     Local(ParticipantHandle),

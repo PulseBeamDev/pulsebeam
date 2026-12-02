@@ -1231,9 +1231,12 @@ impl FabricRtpFixture {
                     unix_now,
                 )
             },
-            send,
+            |offered| pulsebeam_udp::SendReport {
+                accepted: send(offered),
+                stop: None,
+            },
         );
-        execution.resolve_media_submissions(submission.handoffs);
+        execution.resolve_media_submissions(submission.completions);
     }
 
     pub(crate) fn reset_output(&mut self) {
