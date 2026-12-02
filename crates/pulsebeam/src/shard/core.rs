@@ -3101,6 +3101,67 @@ impl ShardExecution {
         Ok(report)
     }
 
+    fn process_fabric_publisher_input(
+        &mut self,
+        publisher: ParticipantHandle,
+        input: crate::participant::event::PublisherInput,
+        data_time: crate::participant::data_fabric::DataTime,
+        reference: Option<crate::clock::reference::Estimate>,
+        now: Instant,
+    ) {
+        use crate::participant::{
+            data_fabric::Error,
+            event::{DataPublisherInput, PublisherInput, PublisherInputKind},
+        };
+        let PublisherInput { source, at, kind } = input;
+        let (installation, input) = match kind {
+            PublisherInputKind::Data(installation, input) => (installation, input),
+            PublisherInputKind::SenderReport(report) => {
+                if self.fabric_publisher_authorized(publisher, source) {
+                    self.runtime
+                        .observe_fabric_sender_report(source, publisher, at, report);
+                }
+                return;
+            }
+        };
+        let Some(owner) = self.registry.resolve_mut(publisher) else {
+            return;
+        };
+        if owner.fabric_data_input_installation(source) != Some(installation) {
+            return;
+        }
+        let Some((data, fanout)) = self
+            .runtime
+            .data_publisher_mut(source, publisher, installation)
+        else {
+            return;
+        };
+        match input {
+            DataPublisherInput::Publish(bytes) => match data.publish(fanout, &bytes, at, data_time)
+            {
+                Ok(position) => self.offer_fabric_data_position(publisher, now, position),
+                Err(Error::SourceConflict) => {
+                    self.runtime.fence_local_fabric_source(source, publisher);
+                    if owner.retire_fabric_data_input(source, installation) {
+                        self.dirty.mark(publisher, owner);
+                    }
+                }
+                Err(_) => (),
+            },
+            DataPublisherInput::OriginalUnavailable(demand) => {
+                data.original_unavailable(fanout, demand, at);
+            }
+            DataPublisherInput::Clock(control) => {
+                if let Some(response) =
+                    reference.and_then(|reference| data.clock_control(control, at, reference))
+                    && owner.write_native_clock_challenge(source, installation, response)
+                {
+                    self.dirty.mark(publisher, owner);
+                }
+            }
+        }
+    }
+
     fn offer_fabric_data_position(
         &mut self,
         publisher: ParticipantHandle,
@@ -3971,11 +4032,15 @@ impl ShardExecution {
                     }
                     continue;
                 }
-                QueuedPublication::FabricData {
+                QueuedPublication::Publisher {
                     publisher,
-                    publication,
+                    input,
+                    data_time,
+                    reference,
                 } => {
-                    self.offer_fabric_data_position(publisher, now, publication);
+                    self.process_fabric_publisher_input(
+                        publisher, input, data_time, reference, now,
+                    );
                     continue;
                 }
                 #[cfg(test)]
@@ -5020,7 +5085,7 @@ impl ShardExecution {
                 connection_id: participant.connection_id,
                 handle: key,
             };
-            let mut sink = self.pipeline.polling_sink(who, &mut self.runtime);
+            let mut sink = self.pipeline.participant_sink(who);
             sink.data_time = data_time;
             sink.media_clock = self.global_clock.as_ref();
             if let Some(deadline) = participant.poll(now, &mut sink) {

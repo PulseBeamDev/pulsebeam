@@ -27,7 +27,9 @@ use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::data_fabric::{self, Lease as FabricDataLease};
 use crate::participant::downstream::SlotConfig;
 use crate::participant::effect::ParticipantEffect;
-use crate::participant::event::ParticipantSink;
+use crate::participant::event::{
+    DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
+};
 use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
@@ -1430,54 +1432,72 @@ impl Connection {
         })
     }
 
+    fn remove_fabric_data(&mut self, cid: crate::media::ChannelId) -> Option<FabricDataLease> {
+        let entry = self.fabric_data.remove(&cid)?;
+        self.transport
+            .cancel_data_channel_installation(entry.installation());
+        Some(entry)
+    }
+
     fn retire_fabric_data(
         &mut self,
         cid: crate::media::ChannelId,
         events: &mut impl ParticipantSink,
     ) {
-        if let Some(entry) = self.fabric_data.remove(&cid) {
-            self.transport
-                .cancel_data_channel_installation(entry.installation());
-            if let FabricDataLease::Input(input) = entry {
-                events.fence_fabric_source(input.source);
-            }
+        if let Some(FabricDataLease::Input(input)) = self.remove_fabric_data(cid) {
+            events.fence_fabric_source(input.source);
         }
+    }
+
+    pub(crate) fn retire_fabric_data_input(
+        &mut self,
+        source: FabricSourceHandle,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+    ) -> bool {
+        let cid = installation.channel();
+        if !matches!(
+            self.fabric_data.get(&cid),
+            Some(FabricDataLease::Input(input))
+                if input.source == source && input.installation == installation
+        ) {
+            return false;
+        }
+        self.remove_fabric_data(cid).is_some()
     }
 
     fn receive_fabric_data(
         &mut self,
         cid: crate::media::ChannelId,
-        message: &DataMessage,
+        message: DataMessage,
         now: Instant,
         events: &mut impl ParticipantSink,
-    ) -> bool {
+    ) -> Result<(), DataMessage> {
         let Some(entry) = self.fabric_data.get(&cid) else {
-            return false;
+            return Err(message);
         };
         if !self.fabric_io_authorized()
             || !self.transport.supports_fabric_data(entry.installation())
         {
             self.retire_fabric_data(cid, events);
-            return true;
+            return Ok(());
         }
         if self.native_data.channels.contains_key(&cid) && !self.native_data.can_write(cid) {
-            return true;
+            return Ok(());
         }
         if let DataMessage::Binary(bytes) = message
-            && let Some(FabricDataLease::Input(input)) = self.fabric_data.get(&cid)
+            && let FabricDataLease::Input(input) = entry
+            && (input.reliable_endpoint.is_none() || self.native_data.can_write(cid))
         {
-            if input.reliable_endpoint.is_some() && !self.native_data.can_write(cid) {
-                return true;
-            }
-            match events.publish_fabric_data(input.source, input.installation, bytes, now) {
-                Ok(()) => (),
-                Err(data_fabric::Error::SourceConflict) => {
-                    self.retire_fabric_data(cid, events);
-                }
-                Err(_) => {}
-            }
+            events.publisher_input(PublisherInput {
+                source: input.source,
+                at: now,
+                kind: PublisherInputKind::Data(
+                    input.installation,
+                    DataPublisherInput::Publish(bytes.into()),
+                ),
+            });
         }
-        true
+        Ok(())
     }
 
     pub(crate) fn reliable_publisher_lease(
@@ -1547,7 +1567,14 @@ impl Connection {
         let Some(demand) = data_fabric::decode_original_unavailable(endpoint, &frame.record) else {
             return;
         };
-        events.settle_fabric_original_unavailable(input.source, input.installation, demand, now);
+        events.publisher_input(PublisherInput {
+            source: input.source,
+            at: now,
+            kind: PublisherInputKind::Data(
+                input.installation,
+                DataPublisherInput::OriginalUnavailable(demand),
+            ),
+        });
     }
 
     pub(crate) fn acknowledge_fabric_admission(
@@ -1679,10 +1706,6 @@ impl Connection {
         now: Instant,
         events: &mut impl ParticipantSink,
     ) {
-        use pulsebeam_proto::state::{
-            NativeClockControl,
-            codec::{ClockDirection, encode_clock_control},
-        };
         if !self.fabric_io_authorized() || self.native_handoff.is_none() {
             return;
         }
@@ -1696,19 +1719,42 @@ impl Connection {
         else {
             return;
         };
-        if let Some(response) =
-            events.native_clock_control(input.source, input.installation, now, control)
-            && let Some(channel) = self.native_channel_id()
-            && !self.transport.signaling_pending()
-            && let Ok(bytes) = encode_clock_control(
-                &NativeClockControl {
-                    exchange: Some(response),
-                },
-                ClockDirection::ServerToClient,
-            )
+        events.publisher_input(PublisherInput {
+            source: input.source,
+            at: now,
+            kind: PublisherInputKind::Data(input.installation, DataPublisherInput::Clock(control)),
+        });
+    }
+
+    pub(crate) fn write_native_clock_challenge(
+        &mut self,
+        source: FabricSourceHandle,
+        installation: pulsebeam_rtc::DataChannelInstallation,
+        response: pulsebeam_proto::state::NativeClockExchange,
+    ) -> bool {
+        use pulsebeam_proto::state::{
+            NativeClockControl,
+            codec::{ClockDirection, encode_clock_control},
+        };
+        if self.fabric_data_input_installation(source) != Some(installation)
+            || self.native_handoff.is_none()
+            || self.native_data.publication_channel(response.owned) != Some(installation.channel())
+            || self.transport.signaling_pending()
         {
-            let _ = self.transport.write_channel(channel, true, &bytes);
+            return false;
         }
+        let Some(channel) = self.native_channel_id() else {
+            return false;
+        };
+        let Ok(bytes) = encode_clock_control(
+            &NativeClockControl {
+                exchange: Some(response),
+            },
+            ClockDirection::ServerToClient,
+        ) else {
+            return false;
+        };
+        self.transport.write_channel(channel, true, &bytes)
     }
 
     pub(crate) fn receive_fabric_control(
@@ -2123,9 +2169,9 @@ impl Connection {
                 channel: cid,
                 message,
             }) => {
-                if self.receive_fabric_data(cid, &message, now, events) {
+                let Err(message) = self.receive_fabric_data(cid, message, now, events) else {
                     return;
-                }
+                };
                 let DataMessage::Binary(bytes) = message else {
                     if Some(cid) == self.native_channel_id() {
                         self.disconnect(DisconnectReason::SignalingClosed);
@@ -2393,7 +2439,11 @@ impl Connection {
                 .and_then(|ingress| ingress.publisher_source)
             {
                 Some(source) if !self.fenced_fabric_sources.contains(&source) => {
-                    events.observe_fabric_sender_report(source, now, report);
+                    events.publisher_input(PublisherInput {
+                        source,
+                        at: now,
+                        kind: PublisherInputKind::SenderReport(report),
+                    });
                 }
                 None => self.transport.defer_fabric_sender_report(report),
                 _ => (),

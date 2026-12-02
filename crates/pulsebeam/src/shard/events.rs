@@ -6,7 +6,10 @@ use crate::keys::ParticipantHandle;
 use crate::keys::TrackHandle;
 #[cfg(test)]
 use crate::participant::event::FabricPublication;
-use crate::participant::event::{FabricDataPosition, FabricSubscriberFeedback, ParticipantSink};
+use crate::participant::event::{
+    DataPublisherInput, FabricSubscriberFeedback, ParticipantSink, PublisherInput,
+    PublisherInputKind,
+};
 use crate::participant::reverse::ReversePacket;
 use crate::track::{Track, TrackMeta};
 
@@ -93,9 +96,11 @@ pub(super) enum QueuedPublication {
         publisher: ParticipantHandle,
         publication: FabricPublication,
     },
-    FabricData {
+    Publisher {
         publisher: ParticipantHandle,
-        publication: FabricDataPosition,
+        input: PublisherInput,
+        data_time: crate::participant::data_fabric::DataTime,
+        reference: Option<crate::clock::reference::Estimate>,
     },
     FabricMedia {
         publisher: ParticipantHandle,
@@ -127,20 +132,9 @@ impl EventPipeline {
             connection_id: who.connection_id,
             key: who.handle,
             pipeline: self,
-            runtime: None,
             data_time: Default::default(),
             media_clock: None,
         }
-    }
-
-    pub(super) fn polling_sink<'a>(
-        &'a mut self,
-        who: ParticipantBinding,
-        runtime: &'a mut super::router::ShardRuntime,
-    ) -> PipelineSinkRef<'a> {
-        let mut sink = self.participant_sink(who);
-        sink.runtime = Some(runtime);
-        sink
     }
 
     pub fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
@@ -225,27 +219,11 @@ pub struct PipelineSinkRef<'a> {
     connection_id: ConnectionId,
     key: ParticipantHandle,
     pipeline: &'a mut EventPipeline,
-    runtime: Option<&'a mut super::router::ShardRuntime>,
     pub(super) data_time: crate::participant::data_fabric::DataTime,
     pub(super) media_clock: Option<&'a crate::clock::reference::ShardClock>,
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
-    fn native_clock_control(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        now: pulsebeam_runtime::time::Instant,
-        control: pulsebeam_proto::state::NativeClockExchange,
-    ) -> Option<pulsebeam_proto::state::NativeClockExchange> {
-        let reference = self.media_clock?.estimate_at(now)?;
-        let (publisher, _) =
-            self.runtime
-                .as_deref_mut()?
-                .data_publisher_mut(source, self.key, installation)?;
-        publisher.clock_control(control, now, reference)
-    }
-
     fn sender_report_time(
         &self,
         at: pulsebeam_runtime::time::Instant,
@@ -401,51 +379,22 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         });
     }
 
-    fn publish_fabric_data(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        bytes: &[u8],
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Result<(), crate::participant::data_fabric::Error> {
-        let (publisher, fanout) = self
-            .runtime
-            .as_deref_mut()
-            .and_then(|runtime| runtime.data_publisher_mut(source, self.key, installation))
-            .ok_or(crate::participant::data_fabric::Error::Fenced)?;
-        let publication = publisher.publish(fanout, bytes, now, self.data_time)?;
-        self.pipeline.push_packet(QueuedPublication::FabricData {
+    fn publisher_input(&mut self, input: PublisherInput) {
+        let reference = if matches!(
+            &input.kind,
+            PublisherInputKind::Data(_, DataPublisherInput::Clock(_))
+        ) {
+            self.media_clock
+                .and_then(|clock| clock.estimate_at(input.at))
+        } else {
+            None
+        };
+        self.pipeline.push_packet(QueuedPublication::Publisher {
             publisher: self.key,
-            publication,
+            input,
+            data_time: self.data_time,
+            reference,
         });
-        Ok(())
-    }
-
-    fn settle_fabric_original_unavailable(
-        &mut self,
-        source: super::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        demand: pulsebeam_proto::data_control::OriginalDemand,
-        now: pulsebeam_runtime::time::Instant,
-    ) {
-        if let Some((publisher, fanout)) = self
-            .runtime
-            .as_deref_mut()
-            .and_then(|runtime| runtime.data_publisher_mut(source, self.key, installation))
-        {
-            publisher.original_unavailable(fanout, demand, now);
-        }
-    }
-
-    fn observe_fabric_sender_report(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        now: pulsebeam_runtime::time::Instant,
-        report: pulsebeam_rtc::SenderReport,
-    ) {
-        if let Some(runtime) = &mut self.runtime {
-            runtime.observe_fabric_sender_report(source, self.key, now, report);
-        }
     }
 
     fn publish_fabric_media(
@@ -600,19 +549,41 @@ mod tests {
     }
 
     #[test]
-    fn the_rtp_packet_queue_is_bounded_and_preserves_order() {
-        let mut pipeline = EventPipeline::with_capacity(2);
-        let mut sink = pipeline.participant_sink(identity());
-        for sequence in 1..=3 {
-            sink.publish_fabric_packet(packet(sequence));
-        }
-        let drained: Vec<_> = std::iter::from_fn(|| pipeline.pop_publication())
-            .map(|queued| match queued {
-                QueuedPublication::Fabric { publication, .. } => publication.sequence,
-                _ => panic!("expected a typed Fabric packet"),
-            })
-            .collect();
-        assert_eq!(drained, vec![1, 2]);
+    fn the_publication_queue_bounds_packets_and_preserves_sender_report_order() {
+        let mut pipeline = EventPipeline::with_capacity(3);
+        let who = identity();
+        let mut sink = pipeline.participant_sink(who);
+        let at = pulsebeam_runtime::time::Instant::now();
+        let report = pulsebeam_rtc::SenderReport {
+            arrival: at.into(),
+            ssrc: 20,
+            ntp_seconds: 3_900_000_000,
+            ntp_fraction: 0,
+            rtp_timestamp: 480,
+        };
+        sink.publish_fabric_packet(packet(1));
+        sink.publisher_input(PublisherInput {
+            source: Default::default(),
+            at,
+            kind: PublisherInputKind::SenderReport(report),
+        });
+        sink.publish_fabric_packet(packet(2));
+        sink.publish_fabric_packet(packet(3));
+
+        let next = |pipeline: &mut EventPipeline, sequence| {
+            assert!(matches!(pipeline.pop_publication(),
+                Some(QueuedPublication::Fabric { publication, .. })
+                    if publication.sequence == sequence
+            ));
+        };
+        next(&mut pipeline, 1);
+        assert!(matches!(pipeline.pop_publication(),
+            Some(QueuedPublication::Publisher { publisher, input, .. })
+                if publisher == who.handle && input.at == at
+                    && matches!(input.kind, PublisherInputKind::SenderReport(observed) if observed == report)
+        ));
+        next(&mut pipeline, 2);
+        assert!(pipeline.pop_publication().is_none());
     }
 
     /// `has_pending` decides whether the shard loops again, so it has to agree with every queue.

@@ -20,6 +20,23 @@ pub(crate) struct FabricDataPosition<I = pulsebeam_rtc::DataChannelInstallation>
     pub reliable: Option<super::data_fabric::ReliableAdmission<I>>,
 }
 
+pub(crate) struct PublisherInput {
+    pub source: crate::shard::router::FabricSourceHandle,
+    pub at: pulsebeam_runtime::time::Instant,
+    pub kind: PublisherInputKind,
+}
+
+pub(crate) enum PublisherInputKind {
+    Data(pulsebeam_rtc::DataChannelInstallation, DataPublisherInput),
+    SenderReport(pulsebeam_rtc::SenderReport),
+}
+
+pub(crate) enum DataPublisherInput {
+    Publish(Vec<u8>),
+    OriginalUnavailable(pulsebeam_proto::data_control::OriginalDemand),
+    Clock(pulsebeam_proto::state::NativeClockExchange),
+}
+
 #[derive(Debug)]
 pub(crate) struct FabricSubscriberFeedback {
     pub(crate) lease: super::data_fabric::SubscriberLease,
@@ -115,35 +132,12 @@ pub(crate) trait ParticipantSink {
 
     #[cfg(test)]
     fn publish_fabric_packet(&mut self, publication: FabricPublication);
-    fn publish_fabric_data(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        bytes: &[u8],
-        now: pulsebeam_runtime::time::Instant,
-    ) -> Result<(), super::data_fabric::Error>;
-    fn settle_fabric_original_unavailable(
-        &mut self,
-        source: crate::shard::router::FabricSourceHandle,
-        installation: pulsebeam_rtc::DataChannelInstallation,
-        demand: pulsebeam_proto::data_control::OriginalDemand,
-        now: pulsebeam_runtime::time::Instant,
-    );
+    fn publisher_input(&mut self, input: PublisherInput);
     fn publish_fabric_media(
         &mut self,
         source: crate::shard::router::FabricSourceHandle,
         input: crate::rtp::fabric_ingress::MediaIngress,
     );
-    fn native_clock_control(
-        &mut self,
-        _source: crate::shard::router::FabricSourceHandle,
-        _installation: pulsebeam_rtc::DataChannelInstallation,
-        _now: pulsebeam_runtime::time::Instant,
-        _control: pulsebeam_proto::state::NativeClockExchange,
-    ) -> Option<pulsebeam_proto::state::NativeClockExchange> {
-        None
-    }
-
     fn sender_report_time(
         &self,
         _at: pulsebeam_runtime::time::Instant,
@@ -151,13 +145,6 @@ pub(crate) trait ParticipantSink {
         None
     }
 
-    fn observe_fabric_sender_report(
-        &mut self,
-        _source: crate::shard::router::FabricSourceHandle,
-        _now: pulsebeam_runtime::time::Instant,
-        _report: pulsebeam_rtc::SenderReport,
-    ) {
-    }
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
@@ -263,25 +250,7 @@ pub mod test_utils {
             panic!("Fabric publications need a shard-owned sink");
         }
 
-        fn publish_fabric_data(
-            &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
-            _installation: pulsebeam_rtc::DataChannelInstallation,
-            _bytes: &[u8],
-            _now: pulsebeam_runtime::time::Instant,
-        ) -> Result<(), super::super::data_fabric::Error> {
-            panic!("Fabric DATA requires the shard publication sink");
-        }
-
-        fn settle_fabric_original_unavailable(
-            &mut self,
-            _source: crate::shard::router::FabricSourceHandle,
-            _installation: pulsebeam_rtc::DataChannelInstallation,
-            _demand: pulsebeam_proto::data_control::OriginalDemand,
-            _now: pulsebeam_runtime::time::Instant,
-        ) {
-            panic!("Fabric DATA requires the shard publication sink");
-        }
+        fn publisher_input(&mut self, _input: PublisherInput) {}
 
         fn publish_fabric_media(
             &mut self,

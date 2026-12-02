@@ -1019,14 +1019,14 @@ impl FabricRtpFixture {
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
         let receiver = execution.registry.resolve_mut(handle).unwrap();
-        let mut sink = execution.pipeline.polling_sink(
-            crate::shard::events::ParticipantBinding {
-                participant_id: receiver.participant_id,
-                connection_id: receiver.connection_id,
-                handle,
-            },
-            &mut execution.runtime,
-        );
+        let mut sink =
+            execution
+                .pipeline
+                .participant_sink(crate::shard::events::ParticipantBinding {
+                    participant_id: receiver.participant_id,
+                    connection_id: receiver.connection_id,
+                    handle,
+                });
         sink.media_clock = execution.global_clock.as_ref();
         (receiver, sink)
     }
