@@ -111,6 +111,60 @@ pub struct OutputEvidence {
     pub(crate) sender_ntp: Option<u64>,
 }
 
+pub(crate) struct RtpOffer<'a> {
+    pub(crate) sequence: u64,
+    pub(crate) packet: PacketView<'a>,
+    pub(crate) evidence: OutputEvidence,
+}
+
+/// Only an admitted RTC write consumes the reserved front item. Dropping the
+/// reservation leaves both the shared image and the branch position intact.
+pub(crate) struct RtpAdmission<'a> {
+    queue: &'a mut VecDeque<Queued>,
+    frozen: &'a Frozen,
+    capture: bool,
+    at: Instant,
+}
+
+impl RtpAdmission<'_> {
+    pub(crate) fn accept(self) {
+        let Self {
+            queue,
+            frozen,
+            capture,
+            at,
+        } = self;
+        let Some(queued) = queue.pop_front() else {
+            debug_assert!(false, "prepared RTP offer has no retained branch position");
+            return;
+        };
+        if capture && let Some(arrival) = frozen.live_arrival {
+            let residence = at.saturating_duration_since(queued.queued_at);
+            let remaining = MAX_AGE.saturating_sub(at.saturating_duration_since(arrival));
+            metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
+                .record(residence.as_secs_f64());
+            metrics::histogram!("fabric_rtp_branch_handoff_remaining_seconds")
+                .record(remaining.as_secs_f64());
+        }
+        if let Some(ready_at) = frozen.ready_at {
+            let enqueued = Instant::now();
+            metrics::histogram!("fabric_rtp_local_enqueue_delay_us").record(
+                enqueued
+                    .into_std()
+                    .saturating_duration_since(ready_at)
+                    .as_secs_f64()
+                    * 1e6,
+            );
+            metrics::histogram!("fabric_rtp_branch_age_us").record(
+                enqueued
+                    .saturating_duration_since(queued.queued_at)
+                    .as_secs_f64()
+                    * 1e6,
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FrameReservation {
     number: u64,
@@ -2040,26 +2094,32 @@ impl SourceFanout {
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'a>, OutputEvidence) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        let Some(branch) = self.branches.get_mut(branch) else {
+        let Some((offer, admission)) = self.prepare_rtp(now, branch, destination, permits) else {
             return Ok(None);
         };
+        let result = write(offer.sequence, offer.packet, offer.evidence)?;
+        admission.accept();
+        Ok(Some(result))
+    }
+
+    pub(crate) fn prepare_rtp(
+        &mut self,
+        now: Instant,
+        branch: FabricBranchHandle,
+        destination: ParticipantHandle,
+        permits: impl Fn(Option<NonZeroU64>) -> bool,
+    ) -> Option<(RtpOffer<'_>, RtpAdmission<'_>)> {
+        let branch = self.branches.get_mut(branch)?;
         if branch.destination != destination {
-            return Ok(None);
+            return None;
         }
         branch.discard_stale(now, &self.fates, &permits);
-        let Some(queued) = branch
+        let queued = branch
             .queue
             .front()
-            .filter(|queued| queued.repair_only.is_none())
-        else {
-            return Ok(None);
-        };
-        let Some(frozen) = self.fates.get(&queued.sequence) else {
-            return Ok(None);
-        };
-        let Some(packet) = frozen.packet.arrival_view(queued.hops) else {
-            return Ok(None);
-        };
+            .filter(|queued| queued.repair_only.is_none())?;
+        let frozen = self.fates.get(&queued.sequence)?;
+        let packet = frozen.packet.arrival_view(queued.hops)?;
         let qualify = |queued: &Queued, packet: &PacketView<'_>| {
             let frame = queued.frame?;
             let evidence = self.evidence.as_ref()?;
@@ -2124,12 +2184,12 @@ impl SourceFanout {
                         None => {
                             let fence = branch.queue.back().map(|packet| packet.sequence);
                             branch.reset_dd_output(fence);
-                            return Ok(None);
+                            return None;
                         }
                     }
                 }
                 if !complete {
-                    return Ok(None);
+                    return None;
                 }
             }
         }
@@ -2147,35 +2207,19 @@ impl SourceFanout {
             capture,
             sender_ntp: frozen.sender_ntp,
         };
-        let result = write(queued.sequence, packet, projected)?;
-        if capture.is_some()
-            && let Some(arrival) = frozen.live_arrival
-        {
-            let residence = now.saturating_duration_since(queued.queued_at);
-            let remaining = MAX_AGE.saturating_sub(now.saturating_duration_since(arrival));
-            metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
-                .record(residence.as_secs_f64());
-            metrics::histogram!("fabric_rtp_branch_handoff_remaining_seconds")
-                .record(remaining.as_secs_f64());
-        }
-        if let Some(ready_at) = frozen.ready_at {
-            let enqueued = Instant::now();
-            metrics::histogram!("fabric_rtp_local_enqueue_delay_us").record(
-                enqueued
-                    .into_std()
-                    .saturating_duration_since(ready_at)
-                    .as_secs_f64()
-                    * 1e6,
-            );
-            metrics::histogram!("fabric_rtp_branch_age_us").record(
-                enqueued
-                    .saturating_duration_since(queued.queued_at)
-                    .as_secs_f64()
-                    * 1e6,
-            );
-        }
-        branch.queue.pop_front();
-        Ok(Some(result))
+        Some((
+            RtpOffer {
+                sequence: queued.sequence,
+                packet,
+                evidence: projected,
+            },
+            RtpAdmission {
+                queue: &mut branch.queue,
+                frozen,
+                at: now,
+                capture: capture.is_some(),
+            },
+        ))
     }
 
     #[cfg(test)]

@@ -49,7 +49,7 @@ use crate::participant::{
 };
 #[cfg(test)]
 use crate::rtp::cache::TrackStreamCache;
-use crate::rtp::fabric_egress::{AdmissionError, CandidatePacket, SenderLeg, SourceMetadata};
+use crate::rtp::fabric_egress::{AdmissionError, SenderLeg, SourceMetadata};
 use crate::rtp::fabric_ingress::{DropReason, Observation, RtpIngressShadow};
 use crate::track::{
     self, DataLane, KEYFRAME_DEBOUNCE, SourceEncoding, StreamId, StreamWrite, StreamWriter, Track,
@@ -1251,10 +1251,10 @@ impl Connection {
             .any(|output| output.contains_branch(branch))
     }
 
-    pub(crate) fn queue_bound_fabric_rtp(
+    pub(crate) fn accept_fabric_rtp(
         &mut self,
         branch: FabricLocalBranch,
-        packet: CandidatePacket<'_, '_>,
+        offer: crate::route::fabric::local::RtpOffer<'_>,
         video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
@@ -1268,15 +1268,19 @@ impl Connection {
             .ok_or(AdmissionError::Rtc(
                 pulsebeam_rtc::WriteError::UnknownStream,
             ))?;
-        let target = match packet.2.mode {
+        let target = match offer.evidence.mode {
             Mode::Filtered(index) => Some(index),
             Mode::Whole => None,
         };
         let previous = output.leg.committed_branch();
-        let profile = packet.1.header().profile;
+        let profile = offer.packet.header().profile;
         output.leg.stage_branch(branch);
-        self.transport
-            .queue_fabric_rtp(&mut output.leg, branch, output.source, packet)?;
+        self.transport.queue_fabric_rtp(
+            &mut output.leg,
+            branch,
+            output.source,
+            (offer.sequence, &offer.packet, offer.evidence),
+        )?;
         if previous != Some(branch) {
             use pulsebeam_core::fabric::Profile;
             let profile = match profile {

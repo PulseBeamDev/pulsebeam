@@ -3743,6 +3743,23 @@ impl ShardRuntime {
         Some(handoff)
     }
 
+    pub(super) fn prepare_fabric_rtp(
+        &mut self,
+        handle: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: pulsebeam_runtime::time::Instant,
+    ) -> Option<(
+        crate::route::fabric::local::RtpOffer<'_>,
+        crate::route::fabric::local::RtpAdmission<'_>,
+    )> {
+        let source = self.fabric_sources.get_mut(handle.source)?;
+        source
+            .fanout
+            .prepare_rtp(now, handle.branch, destination, |ingress| {
+                source.ingress.authorizes(ingress)
+            })
+    }
+
     pub(super) fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,

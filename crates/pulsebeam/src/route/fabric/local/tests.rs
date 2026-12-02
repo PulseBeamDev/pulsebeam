@@ -1457,7 +1457,24 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     let fast_copy = fanout.take(now, right, fast).unwrap();
     assert_eq!(fast_copy.payload(), b"retry");
     let fast_payload = fast_copy.payload().as_ptr();
-    fanout.take(now, left, slow).unwrap();
+    let (first_sequence, first_position, first_payload) = {
+        let (offer, _not_admitted) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
+        (
+            offer.sequence,
+            offer.evidence.output_position,
+            offer.packet.payload().as_ptr(),
+        )
+    };
+    let (retry_offer, admission) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
+    assert_eq!(
+        (
+            retry_offer.sequence,
+            retry_offer.evidence.output_position,
+            retry_offer.packet.payload().as_ptr()
+        ),
+        (first_sequence, first_position, first_payload)
+    );
+    admission.accept();
     let retry_at = now.checked_add(Duration::from_millis(1)).unwrap();
     let report = offer(&mut fanout, retry_at, count, b"retry").unwrap();
     let transit = fanout.transit(count.into(), 0).unwrap();

@@ -10,7 +10,9 @@ use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
 #[cfg(test)]
 use crate::route::fabric::local::OwnedPacket;
-use crate::route::fabric::local::{Emission, Offers, PacketView, Rejection};
+#[cfg(test)]
+use crate::route::fabric::local::PacketView;
+use crate::route::fabric::local::{Emission, Offers, Rejection};
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
     id::ShardId,
@@ -3508,31 +3510,7 @@ impl ShardExecution {
             // One ordered DD offer can release a burst. Each successful
             // admission consumes one item from this bounded queue.
             loop {
-                match self.admit_fabric(
-                    branch,
-                    destination,
-                    now,
-                    |receiver, sequence, packet, evidence| {
-                        let replaced = receiver.queue_bound_fabric_rtp(
-                            branch,
-                            (sequence, &packet, evidence),
-                            video_source,
-                            now,
-                        )?;
-                        let header = packet.header();
-                        #[cfg(feature = "sim")]
-                        if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
-                            crate::sim_metrics::wan_repair::vp9_rtc_enqueued(
-                                sequence,
-                                header.timestamp,
-                            );
-                        }
-                        Ok::<_, crate::rtp::fabric_egress::AdmissionError>((
-                            header.profile,
-                            replaced,
-                        ))
-                    },
-                ) {
+                match self.deliver_fabric_rtp(branch, destination, now, video_source) {
                     Ok(Some((_profile, replaced))) => {
                         if let Some(branch) = replaced {
                             self.retire_bound_fabric_rtp(destination, branch);
@@ -3615,6 +3593,45 @@ impl ShardExecution {
                 }
             }
         }
+    }
+
+    fn deliver_fabric_rtp(
+        &mut self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: Instant,
+        video_source: Option<(
+            crate::keys::TrackHandle,
+            Option<crate::route::fabric::RtpSourceEncoding>,
+        )>,
+    ) -> Result<
+        Option<(pulsebeam_core::fabric::Profile, Option<FabricLocalBranch>)>,
+        crate::rtp::fabric_egress::AdmissionError,
+    > {
+        if !self.authorize_fabric_delivery(branch, destination) {
+            return Ok(None);
+        }
+        let Some(receiver) = self.registry.resolve_mut(destination) else {
+            return Ok(None);
+        };
+        let Some((offer, admission)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
+        else {
+            return Ok(None);
+        };
+        let header = offer.packet.header();
+        let capture = offer.evidence.capture;
+        #[cfg(feature = "sim")]
+        let sequence = offer.sequence;
+        let replaced = receiver.accept_fabric_rtp(branch, offer, video_source, now)?;
+        admission.accept();
+        if let Some(capture) = capture {
+            ShardCore::record_wan_capture_age(self.global_clock.as_ref(), capture, now, "handoff");
+        }
+        #[cfg(feature = "sim")]
+        if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
+            crate::sim_metrics::wan_repair::vp9_rtc_enqueued(sequence, header.timestamp);
+        }
+        Ok(Some((header.profile, replaced)))
     }
 
     #[cfg(test)]
@@ -3778,6 +3795,28 @@ impl ShardExecution {
         }
     }
 
+    fn authorize_fabric_delivery(
+        &mut self,
+        handle: FabricLocalBranch,
+        destination: ParticipantHandle,
+    ) -> bool {
+        use crate::shard::router::FabricOwner;
+        let Some(owner) = self.runtime.fabric_handoff_owner(handle, destination) else {
+            return false;
+        };
+        if let FabricOwner::Local(publisher) = owner
+            && !self.fabric_publisher_authorized(publisher, handle.source())
+        {
+            return false;
+        }
+        if !self.fabric_io_authorized(destination) {
+            self.runtime.retire_fabric_participant(destination);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,
@@ -3790,17 +3829,7 @@ impl ShardExecution {
             crate::route::fabric::local::OutputEvidence,
         ) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        use crate::shard::router::FabricOwner;
-        let Some(owner) = self.runtime.fabric_handoff_owner(handle, destination) else {
-            return Ok(None);
-        };
-        if let FabricOwner::Local(publisher) = owner
-            && !self.fabric_publisher_authorized(publisher, handle.source())
-        {
-            return Ok(None);
-        }
-        if !self.fabric_io_authorized(destination) {
-            self.runtime.retire_fabric_participant(destination);
+        if !self.authorize_fabric_delivery(handle, destination) {
             return Ok(None);
         }
         let Some(receiver) = self.registry.resolve_mut(destination) else {
