@@ -571,7 +571,7 @@ impl RtcDriver {
         &mut self,
         handoff: Handoff,
         authorized: bool,
-    ) -> Option<WriterRetirement> {
+    ) -> Option<(FlowRoute, WriterRetirement)> {
         let scoped = self.scoped_media.take_if(|media| {
             handoff.destination == self.ingress
                 && media.id == handoff.id
@@ -602,7 +602,10 @@ impl RtcDriver {
                     });
                 if let Some(route) = queued {
                     self.pending_tcp_write = Some((route, handoff));
-                    return self.tcp_flows.get(&route.remote).map(TcpFlow::retirement);
+                    return self
+                        .tcp_flows
+                        .get(&route.remote)
+                        .map(|flow| (route, flow.retirement()));
                 }
                 self.resolve_handoff(handoff.id, false);
             }

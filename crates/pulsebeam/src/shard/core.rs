@@ -107,6 +107,12 @@ struct PendingRtcInstall {
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
 }
 
+struct ActiveTcpWrite {
+    route: crate::ice_tcp::FlowRoute,
+    ticket: Handoff,
+    retirement: crate::ice_tcp::WriterRetirement,
+}
+
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
@@ -118,7 +124,7 @@ pub(crate) struct ShardExecution {
     timers: TimerWheel,
     dirty: DirtyTracker,
     udp_send_batch: GsoSendBatch,
-    tcp_writes: HashMap<NodeTransportAddress, (Handoff, crate::ice_tcp::WriterRetirement)>,
+    tcp_writes: HashMap<NodeTransportAddress, ActiveTcpWrite>,
     pipeline: EventPipeline,
     quic_data_ready: bool,
     wall: WallAnchor,
@@ -1196,10 +1202,16 @@ impl ShardExecution {
         let authorized =
             Self::authorize_media_handoff(&self.runtime, &mut self.registry, ticket, unix_now);
         if let Some(participant) = self.registry.resolve_mut(key)
-            && let Some(retirement) = participant.dispatch_handoff(ticket, authorized)
+            && let Some((route, retirement)) = participant.dispatch_handoff(ticket, authorized)
         {
-            self.tcp_writes
-                .insert(ticket.destination, (ticket, retirement));
+            self.tcp_writes.insert(
+                ticket.destination,
+                ActiveTcpWrite {
+                    route,
+                    ticket,
+                    retirement,
+                },
+            );
         }
     }
 
@@ -1208,7 +1220,7 @@ impl ShardExecution {
             && self
                 .tcp_writes
                 .get(&ticket.destination)
-                .is_some_and(|(active, _)| *active == ticket)
+                .is_some_and(|active| active.route == route && active.ticket == ticket)
         {
             self.tcp_writes.remove(&ticket.destination);
         }
@@ -1218,19 +1230,19 @@ impl ShardExecution {
         let unix_now = self.fabric_unix_time();
         self.tcp_writes
             .values()
-            .filter_map(|&(handoff, ref retirement)| {
-                if retirement.is_retired()
+            .filter_map(|active| {
+                if active.retirement.is_retired()
                     || Self::authorize_media_handoff(
                         &self.runtime,
                         &mut self.registry,
-                        handoff,
+                        active.ticket,
                         unix_now,
                     )
                 {
                     return None;
                 }
-                retirement.cancel();
-                Some(retirement.clone())
+                active.retirement.cancel();
+                Some(active.retirement.clone())
             })
             .collect()
     }
@@ -5214,6 +5226,45 @@ mod wrong_owner_tests {
             0,
             "a foreign-shard datagram must not create or touch local state"
         );
+    }
+
+    #[test]
+    fn tcp_write_retirement_requires_the_exact_flow_and_ticket() {
+        let shard = ShardId::new(0);
+        let (_updates, update_rx) = crate::shard_update::new_shard_update(shard);
+        let mut core = ShardCore::new(
+            shard,
+            4,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+            update_rx,
+        );
+        let ingress = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
+        let local = "127.0.0.1:6000".parse().unwrap();
+        let remote = "127.0.0.1:5000".parse().unwrap();
+        let (flow, _writer) = crate::ice_tcp::fixture(ingress, local, remote, 1);
+        let (previous, _old_writer) = crate::ice_tcp::fixture(ingress, local, remote, 1);
+        let scope = pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN);
+        let ticket = Handoff {
+            destination: ingress,
+            branch: FabricLocalBranch::from_scope(scope).unwrap(),
+            ingress: None,
+            id: 2,
+        };
+        let execution = &mut core.execution;
+        execution.tcp_writes.insert(
+            ingress,
+            ActiveTcpWrite {
+                route: flow.route,
+                ticket,
+                retirement: flow.retirement(),
+            },
+        );
+        execution.finish_tcp_write(previous.route, ticket);
+        execution.finish_tcp_write(flow.route, Handoff { id: 1, ..ticket });
+        assert_eq!(execution.tcp_writes[&ingress].ticket, ticket);
+        execution.finish_tcp_write(flow.route, ticket);
+        assert!(!execution.tcp_writes.contains_key(&ingress));
     }
 
     struct CaptureTransport {

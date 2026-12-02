@@ -634,7 +634,7 @@ impl Connection {
         &mut self,
         handoff: Handoff,
         authorized: bool,
-    ) -> Option<crate::ice_tcp::WriterRetirement> {
+    ) -> Option<(crate::ice_tcp::FlowRoute, crate::ice_tcp::WriterRetirement)> {
         self.transport.dispatch_handoff(handoff, authorized)
     }
 
