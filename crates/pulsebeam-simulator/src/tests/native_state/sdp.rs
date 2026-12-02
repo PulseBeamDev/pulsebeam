@@ -532,12 +532,17 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
         .simulation_duration(Duration::from_secs(15))
         .rng_seed(seed)
         .build();
-    sim.host(server, move || async move {
-        sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
-            .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
-            .run(tokio_util::sync::CancellationToken::new())
-            .await
-            .map_err(Into::into)
+    let (execution_tx, mut execution_rx) = pulsebeam_runtime::sync::mpsc::channel(1);
+    sim.host(server, move || {
+        let execution_tx = execution_tx.clone();
+        async move {
+            sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+                .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
+                .with_runtime_control(execution_tx)
+                .run(tokio_util::sync::CancellationToken::new())
+                .await
+                .map_err(Into::into)
+        }
     });
     sim.client(client, async move {
         let host = NativeHost::bind(client)?;
@@ -554,7 +559,12 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 prove_h264(&host, server, shards > 1)
                     .await
                     .context("WHIP/WHEP H.264")?;
-                audio::prove_whip_whep_opus(&host, server, shards > 1)
+                let execution = if shards > 1 {
+                    Some(execution_rx.recv().await.context("node runtime control")?)
+                } else {
+                    None
+                };
+                audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref())
                     .await
                     .context("WHIP/WHEP Opus")?;
             }

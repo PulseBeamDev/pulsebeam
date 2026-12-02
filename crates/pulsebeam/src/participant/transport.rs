@@ -414,6 +414,10 @@ impl RtcDriver {
         self.ingress
     }
 
+    pub(super) fn tcp_writers(&self) -> Vec<crate::ice_tcp::WriterRetirement> {
+        self.tcp_flows.values().map(TcpFlow::retirement).collect()
+    }
+
     pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
         if flow.route.address != self.ingress || !flow.is_open() {
             return false;

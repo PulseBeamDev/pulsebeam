@@ -505,6 +505,16 @@ impl RunnableRegistrar {
         worker: usize,
         take: impl FnOnce() -> R,
     ) -> io::Result<RunnableRegistration> {
+        self.try_register_on_prepared(worker, || Ok(take()))
+    }
+
+    /// Like reserve-before-take, but a failed preparation releases the reservation
+    /// without enqueuing a start. The caller owns any state it did not transfer.
+    pub fn try_register_on_prepared<R: RunnableService>(
+        &self,
+        worker: usize,
+        prepare: impl FnOnce() -> io::Result<R>,
+    ) -> io::Result<RunnableRegistration> {
         let worker = self.workers.get(worker).ok_or_else(unknown_worker)?;
         if self.shutdown.is_cancelled() {
             return Err(admission_stopped());
@@ -520,7 +530,7 @@ impl RunnableRegistrar {
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
-        let (task, join) = RunnableTask::new(take());
+        let (task, join) = RunnableTask::new(prepare()?);
         let (ready, started) = oneshot::channel();
         command.send(Command::Start {
             id,

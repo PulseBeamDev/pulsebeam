@@ -137,6 +137,20 @@ impl EventPipeline {
         }
     }
 
+    pub(super) fn absorb_publisher_output(&mut self, output: &mut Self) {
+        self.participant_events
+            .extend(output.participant_events.drain(..).filter(|event| {
+                !matches!(
+                    event,
+                    ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Exited { .. })
+                )
+            }));
+        self.shard_events.append(&mut output.shard_events);
+        while let Some(packet) = output.pop_publication() {
+            self.push_packet(packet);
+        }
+    }
+
     pub fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
         self.participant_events.pop_front()
     }

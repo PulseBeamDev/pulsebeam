@@ -23,8 +23,9 @@ use crate::{
 
 pub(crate) use crate::keys::ParticipantHandle;
 
+#[derive(Clone, Copy)]
 pub(super) struct RtcBinding {
-    connection: ConnectionId,
+    pub(super) connection: ConnectionId,
     pub(super) scope: ConnectionScope,
     pub(super) participant_id: ParticipantId,
     pub(super) ingress: NodeTransportAddress,
@@ -140,6 +141,7 @@ impl ParticipantIndex {
 
 enum ShardOwner {
     Rtc(Box<ParticipantMeta>),
+    RegisteredRtc(RtcBinding),
     Quic(QuicOwner),
 }
 
@@ -164,6 +166,7 @@ impl ShardOwner {
     fn ingress(&self) -> NodeTransportAddress {
         match self {
             Self::Rtc(meta) => meta.binding.ingress,
+            Self::RegisteredRtc(binding) => binding.ingress,
             Self::Quic(owner) => owner.ingress,
         }
     }
@@ -264,6 +267,7 @@ impl ParticipantRegistry {
     pub(super) fn connection_id(&self, handle: ParticipantHandle) -> Option<ConnectionId> {
         match self.participants.get(handle)?.as_ref() {
             ShardOwner::Rtc(owner) => Some(owner.binding.connection),
+            ShardOwner::RegisteredRtc(binding) => Some(binding.connection),
             ShardOwner::Quic(owner) => Some(owner.connection),
         }
     }
@@ -424,7 +428,7 @@ impl ParticipantRegistry {
             {
                 owner.data_receivers.get(&branch).copied()
             }
-            ShardOwner::Quic(_) => None,
+            ShardOwner::RegisteredRtc(_) | ShardOwner::Quic(_) => None,
         }
     }
 
@@ -523,11 +527,8 @@ impl ParticipantRegistry {
     }
 
     fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<RtcBinding> {
-        self.rtc_binding(handle)?;
-        let ShardOwner::Rtc(meta) = *self.participants.remove(handle)? else {
-            return None;
-        };
-        let binding = meta.binding;
+        let binding = *self.rtc_binding(handle)?;
+        self.participants.remove(handle)?;
         self.index.remove(
             binding.connection,
             binding.endpoint(),
@@ -540,10 +541,28 @@ impl ParticipantRegistry {
     }
 
     pub(super) fn rtc_binding(&self, handle: ParticipantHandle) -> Option<&RtcBinding> {
-        let ShardOwner::Rtc(meta) = self.participants.get(handle)?.as_ref() else {
+        match self.participants.get(handle)?.as_ref() {
+            ShardOwner::Rtc(meta) => Some(&meta.binding),
+            ShardOwner::RegisteredRtc(binding) => Some(binding),
+            ShardOwner::Quic(_) => None,
+        }
+    }
+
+    pub(super) fn take_rtc_for_registration(
+        &mut self,
+        handle: ParticipantHandle,
+    ) -> Option<Connection> {
+        let owner = self.participants.get_mut(handle)?;
+        let ShardOwner::Rtc(meta) = &**owner else {
             return None;
         };
-        Some(&meta.binding)
+        let binding = meta.binding;
+        let ShardOwner::Rtc(meta) =
+            std::mem::replace(&mut **owner, ShardOwner::RegisteredRtc(binding))
+        else {
+            return None;
+        };
+        Some(meta.connection)
     }
 
     pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
@@ -557,7 +576,7 @@ impl ParticipantRegistry {
     pub fn resolve_mut(&mut self, key: ParticipantHandle) -> Option<&mut ParticipantMeta> {
         match self.participants.get_mut(key)?.as_mut() {
             ShardOwner::Rtc(meta) => Some(meta.as_mut()),
-            ShardOwner::Quic(_) => None,
+            ShardOwner::RegisteredRtc(_) | ShardOwner::Quic(_) => None,
         }
     }
 

@@ -62,7 +62,7 @@ impl ShardUpdateApplication {
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
-        while applied < budget && self.finish_cutoff() {
+        while applied < budget && execution.finish_publisher_retirement() && self.finish_cutoff() {
             if self.pending_update.is_none() {
                 let Ok(delta) = self.update_rx.try_recv() else {
                     break;
@@ -204,7 +204,9 @@ impl ShardUpdateApplication {
                     writers: execution.fence_tcp_writes(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                 });
-                self.finish_cutoff();
+                if execution.finish_publisher_retirement() {
+                    self.finish_cutoff();
+                }
             }
             self.reset_pending();
             applied = applied.saturating_add(1);

@@ -33,6 +33,7 @@ use crate::{
 };
 
 pub(crate) use super::router::IngressTransport;
+use super::rtc_publisher::{PublisherControl, PublisherLink, PublisherOutput};
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
@@ -94,10 +95,57 @@ struct ActiveTcpWrite {
     retirement: crate::ice_tcp::WriterRetirement,
 }
 
+struct RegisteredPublisher {
+    who: crate::shard::events::ParticipantBinding,
+    address: NodeTransportAddress,
+    link: PublisherLink,
+    retiring: bool,
+    closed_announced: bool,
+    dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
+}
+
+struct PublisherPath {
+    registrar: pulsebeam_runtime::rt::RunnableRegistrar,
+    worker: usize,
+    output: mailbox::Receiver<PublisherOutput>,
+    to_shard: mailbox::Sender<PublisherOutput>,
+    owner: Option<RegisteredPublisher>,
+    udp: Option<Box<GsoSendBatch>>,
+    pending: Option<PublisherOutput>,
+}
+
+impl PublisherPath {
+    fn live_owner(&mut self, handle: ParticipantHandle) -> Option<&mut RegisteredPublisher> {
+        self.owner
+            .as_mut()
+            .filter(|owner| !owner.retiring && owner.who.handle == handle)
+    }
+
+    fn udp_wants_write(&self, now: Instant) -> bool {
+        self.udp.as_ref().is_some_and(|udp| udp.wants_write(now))
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.udp.as_ref()?.next_deadline(now)
+    }
+
+    async fn readable(&mut self) -> bool {
+        if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.closed_announced) {
+            pulsebeam_runtime::select! {
+                () = owner.link.wait_join() => true,
+                ready = self.output.readable() => ready,
+            }
+        } else {
+            self.output.readable().await
+        }
+    }
+}
+
 pub(crate) struct ShardExecution {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     pending_replacements: std::collections::VecDeque<PendingRtcInstall>,
+    publisher_path: Option<Box<PublisherPath>>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     publisher_interests: Vec<ActivePublisherInterest>,
@@ -127,7 +175,33 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn enable_rtc_publishers(
+        &mut self,
+        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
+        worker: usize,
+    ) {
+        let (to_shard, output) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+        self.execution.publisher_path = Some(Box::new(PublisherPath {
+            registrar,
+            worker,
+            output,
+            to_shard,
+            owner: None,
+            udp: None,
+            pending: None,
+        }));
+    }
+
     pub(crate) fn set_global_clock(&mut self, snapshot: crate::clock::reference::Snapshot) {
+        if let Some(owner) = self
+            .execution
+            .publisher_path
+            .as_mut()
+            .and_then(|path| path.owner.as_mut())
+            .filter(|owner| !owner.retiring)
+        {
+            owner.link.send(PublisherControl::Clock(snapshot.clone()));
+        }
         match &mut self.execution.global_clock {
             Some(clock) => clock.update(snapshot),
             clock @ None => *clock = Some(crate::clock::reference::ShardClock::new(snapshot)),
@@ -733,7 +807,25 @@ impl ShardCore {
     }
 
     pub(crate) async fn update_readable(&mut self) -> bool {
-        self.updates.readable().await
+        let Some(path) = &mut self.execution.publisher_path else {
+            return self.updates.readable().await;
+        };
+        if let Some(owner) = path.owner.as_mut().filter(|owner| owner.retiring) {
+            owner.link.wait_join().await;
+            if let Some(writer) = owner.link.writer().or_else(|| {
+                owner
+                    .dependent_writers
+                    .iter()
+                    .find(|writer| !writer.is_retired())
+            }) {
+                writer.wait().await;
+            }
+            return true;
+        }
+        pulsebeam_runtime::select! {
+            ready = self.updates.readable() => ready,
+            ready = path.readable() => ready,
+        }
     }
 
     pub(crate) fn on_command(
@@ -962,12 +1054,23 @@ impl ShardCore {
                 .next_timer_deadline()
                 .into_iter()
                 .chain(self.execution.udp_send_batch.next_deadline(now))
+                .chain(
+                    self.execution
+                        .publisher_path
+                        .as_ref()
+                        .and_then(|path| path.next_deadline(now)),
+                )
                 .min()
         }
     }
 
     pub(crate) fn udp_wants_write(&self, now: Instant) -> bool {
         self.execution.udp_send_batch.wants_write(now)
+            || self
+                .execution
+                .publisher_path
+                .as_ref()
+                .is_some_and(|path| path.udp_wants_write(now))
     }
 
     pub(crate) fn poll_and_flush_dirty(
@@ -1143,6 +1246,7 @@ impl ShardExecution {
             shard_id,
             registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
             pending_replacements: std::collections::VecDeque::new(),
+            publisher_path: None,
             pending_publisher_lookups: Vec::new(),
             runtime,
             publisher_interests: Vec::new(),
@@ -1155,6 +1259,108 @@ impl ShardExecution {
             quic_data_ready: false,
             wall,
             global_clock: None,
+        }
+    }
+
+    fn register_attached_publisher(
+        &mut self,
+        handle: ParticipantHandle,
+        source: FabricSourceHandle,
+    ) {
+        let Some(path) = self
+            .publisher_path
+            .as_mut()
+            .filter(|path| path.owner.is_none())
+        else {
+            return;
+        };
+        if !self
+            .registry
+            .resolve_mut(handle)
+            .is_some_and(|owner| owner.can_register_whip_publisher(source))
+        {
+            return;
+        }
+        let Some(binding) = self.registry.rtc_binding(handle) else {
+            return;
+        };
+        let address = binding.ingress;
+        let who = crate::shard::events::ParticipantBinding {
+            participant_id: binding.participant_id,
+            connection_id: binding.connection,
+            handle,
+        };
+        let clock = self
+            .global_clock
+            .as_ref()
+            .map(|clock| clock.snapshot().clone());
+        let Ok(link) = PublisherLink::register(
+            &path.registrar,
+            path.worker,
+            who,
+            clock,
+            path.to_shard.clone(),
+            || self.registry.take_rtc_for_registration(handle),
+        ) else {
+            return;
+        };
+        self.timers.cancel(handle);
+        path.owner = Some(RegisteredPublisher {
+            who,
+            address,
+            link,
+            retiring: false,
+            closed_announced: false,
+            dependent_writers: Vec::new(),
+        });
+        path.udp
+            .get_or_insert_with(|| Box::new(GsoSendBatch::preallocated()));
+        metrics::counter!("rtc_publisher_registered").increment(1);
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::record_routing_counter("rtc_publisher_registered");
+    }
+
+    fn flush_registered_publisher(&mut self, socket: &mut net::UdpListener) {
+        let Some(path) = &mut self.publisher_path else {
+            return;
+        };
+        let Some(udp) = &mut path.udp else {
+            return;
+        };
+        let mut can_flush = udp.is_empty();
+        if !can_flush {
+            udp.flush_checked(socket, Instant::now(), |_| false);
+            can_flush = udp.is_empty();
+        }
+        if let Some(mut output) = path.pending.take().or_else(|| path.output.try_recv().ok())
+            && let Some(owner) = path
+                .owner
+                .as_ref()
+                .filter(|owner| !owner.retiring && owner.who.handle == output.who.handle)
+        {
+            self.pipeline.absorb_publisher_output(&mut output.events);
+            while !udp.is_full() && udp.append_from(&mut output.udp) {}
+            if output.udp.is_empty() {
+                owner.link.recycle(output);
+            } else {
+                path.pending = Some(output);
+            }
+        }
+        if can_flush && !udp.is_empty() {
+            udp.flush_checked(socket, Instant::now(), |_| false);
+        }
+        if let Some(owner) = path
+            .owner
+            .as_mut()
+            .filter(|owner| !owner.retiring && !owner.closed_announced)
+            && owner.link.joined()
+        {
+            owner.closed_announced = true;
+            self.pipeline
+                .push_shard_event(ShardEvent::ParticipantClosed {
+                    participant: owner.who.participant_id,
+                    connection_id: owner.who.connection_id,
+                });
         }
     }
 
@@ -2134,20 +2340,11 @@ impl ShardExecution {
                 {
                     self.timers.cancel(handle);
                     self.runtime.retire_fabric_participant(handle);
+                    if self.begin_publisher_retirement(handle, *address) {
+                        return;
+                    }
                 }
-                let removed = self.registry.remove(*connection, *address);
-                if let Some(removed) = removed
-                    && let Some(index) = self.pending_replacements.iter().position(|pending| {
-                        removed.scope.room.is_some()
-                            && pending.config.scope == removed.scope
-                            && pending.config.participant_id == removed.participant_id
-                    })
-                    && let Some(pending) = self.pending_replacements.remove(index)
-                {
-                    // The retiring generation has already replaced its plans. Only
-                    // now may a new incarnation occupy the participant identity.
-                    let _ = self.install_rtc(pending, true);
-                }
+                self.retire_rtc_binding(*connection, *address);
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
@@ -2173,11 +2370,16 @@ impl ShardExecution {
                         );
                         return;
                     };
-                    let Some(meta) = self.registry.resolve_mut(handle) else {
-                        debug_assert!(false, "a resolved participant handle must be live");
-                        return;
-                    };
-                    meta.apply(effect.clone(), Some(track_handle));
+                    if let Some(owner) = self.registered_publisher(handle) {
+                        owner.send(PublisherControl::Effect(
+                            crate::participant::effect::ApplyEffect {
+                                effect: effect.clone(),
+                                track: track_handle,
+                            },
+                        ));
+                    } else if let Some(meta) = self.registry.resolve_mut(handle) {
+                        meta.apply(effect.clone(), Some(track_handle));
+                    }
                 }
             }
             crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
@@ -2190,6 +2392,88 @@ impl ShardExecution {
                 self.runtime.retire_track(*publication_id);
             }
         }
+    }
+
+    fn begin_publisher_retirement(
+        &mut self,
+        handle: ParticipantHandle,
+        address: NodeTransportAddress,
+    ) -> bool {
+        let Some(path) = &mut self.publisher_path else {
+            return false;
+        };
+        let Some(owner) = path
+            .owner
+            .as_mut()
+            .filter(|owner| owner.who.handle == handle && owner.address == address)
+        else {
+            return false;
+        };
+        if owner.retiring {
+            return true;
+        }
+        owner.retiring = true;
+        owner.link.stop();
+        path.pending = None;
+        if let Some(udp) = &mut path.udp {
+            udp.cancel();
+        }
+        self.registry.retire_transport(address);
+        let writers = self.fence_tcp_writes();
+        if let Some(owner) = self
+            .publisher_path
+            .as_mut()
+            .and_then(|path| path.owner.as_mut())
+        {
+            owner.dependent_writers = writers;
+        }
+        true
+    }
+
+    pub(super) fn finish_publisher_retirement(&mut self) -> bool {
+        let Some(path) = &mut self.publisher_path else {
+            return true;
+        };
+        let Some(owner) = path.owner.as_mut().filter(|owner| owner.retiring) else {
+            return true;
+        };
+        if !owner.link.joined()
+            || owner.link.writer().is_some()
+            || owner
+                .dependent_writers
+                .iter()
+                .any(|writer| !writer.is_retired())
+        {
+            return false;
+        }
+        let (connection, address) = (owner.who.connection_id, owner.address);
+        path.owner = None;
+        self.retire_rtc_binding(connection, address);
+        true
+    }
+
+    fn retire_rtc_binding(
+        &mut self,
+        connection: crate::entity::ConnectionId,
+        address: NodeTransportAddress,
+    ) {
+        if let Some(removed) = self.registry.remove(connection, address)
+            && let Some(index) = self.pending_replacements.iter().position(|pending| {
+                removed.scope.room.is_some()
+                    && pending.config.scope == removed.scope
+                    && pending.config.participant_id == removed.participant_id
+            })
+            && let Some(pending) = self.pending_replacements.remove(index)
+        {
+            let _ = self.install_rtc(pending, true);
+        }
+    }
+
+    fn registered_publisher(&mut self, handle: ParticipantHandle) -> Option<&mut PublisherLink> {
+        self.publisher_path
+            .as_mut()?
+            .live_owner(handle)
+            .map(|owner| &mut owner.link)
     }
 
     pub(super) fn apply_participant_effect(
@@ -2205,6 +2489,10 @@ impl ShardExecution {
         let Some(handle) = self.registry.resolve_connection(connection) else {
             return false;
         };
+        if let Some(owner) = self.registered_publisher(handle) {
+            owner.send(PublisherControl::Effect(ApplyEffect { effect, track }));
+            return true;
+        }
         let Some(meta) = self.registry.resolve_mut(handle) else {
             return false;
         };
@@ -2520,6 +2808,7 @@ impl ShardExecution {
             owner.detach_fabric_media_source(source);
             return false;
         }
+        self.register_attached_publisher(publisher, source);
         true
     }
 
@@ -3986,6 +4275,10 @@ impl ShardExecution {
         let Some(key) = self.registry.resolve_transport(destination) else {
             return;
         };
+        if let Some(owner) = self.registered_publisher(key) {
+            owner.ingress(input);
+            return;
+        }
         let Some(participant) = self.registry.resolve_mut(key) else {
             record_routing_drop("transport", "runtime", "local");
             return;
@@ -4015,7 +4308,9 @@ impl ShardExecution {
         key: ParticipantHandle,
         control: ParticipantInput,
     ) {
-        if let Some(owner) = self.registry.resolve_mut(key) {
+        if let Some(owner) = self.registered_publisher(key) {
+            owner.send(PublisherControl::Input(control));
+        } else if let Some(owner) = self.registry.resolve_mut(key) {
             owner.input(control);
             self.dirty.mark(key, owner);
         }
@@ -5089,6 +5384,7 @@ impl ShardExecution {
             router.send_frame(destination, frame);
         });
         debug_assert!(budget > 0);
+        self.flush_registered_publisher(udp);
         if !self.udp_send_batch.is_empty() {
             self.flush_udp(udp);
         }

@@ -845,7 +845,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let http_addr = http.local_addr()?;
     let endpoint = format!("http://{http_addr}");
-    let (control, runtime_control) = pulsebeam_runtime::sync::oneshot::channel();
+    let (control, runtime_control) = pulsebeam_runtime::sync::mpsc::channel(1);
     let mut builder = NodeBuilder::new()
         .data_threads(if candidate.crosses_shards() {
             1
@@ -910,7 +910,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let migration = pulsebeam_runtime::time::timeout(CONNECT, async {
             spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers).await?;
             let migration = match runtime_control {
-                Some(control) => Some(control.await.context("adaptive runtime control missing")?),
+                Some(mut control) => Some(control.recv().await.context("adaptive runtime control missing")?),
                 None => None,
             };
             anyhow::Ok(migration)

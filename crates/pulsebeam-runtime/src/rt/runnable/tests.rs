@@ -267,6 +267,13 @@ fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
         let (_bootstrap_route, bootstrap) = probe();
         let _bootstrap_join = executor.spawn_runnable_on(0, 0, bootstrap).await.unwrap();
         let registrar = executor.runnable_registrar();
+        assert_eq!(
+            registrar
+                .try_register_on_prepared::<Probe>(0, || Err(io::ErrorKind::NotFound.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
         let (route, runnable) = probe();
         let mut first = registrar.try_register_on(0, runnable).unwrap();
         first.wait_started().await.unwrap();

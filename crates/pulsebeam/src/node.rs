@@ -84,9 +84,9 @@ type SimEnrolledPort = (
 );
 
 pub struct NodeBuilder {
-    #[cfg(all(test, feature = "transport-conformance"))]
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     runtime_control:
-        Option<pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
+        Option<pulsebeam_runtime::sync::mpsc::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
     #[cfg(feature = "sim")]
     sim_startup_notification: Option<pulsebeam_runtime::sync::mpsc::Sender<()>>,
     #[cfg(feature = "sim")]
@@ -167,7 +167,7 @@ impl Default for NodeBuilder {
 impl NodeBuilder {
     pub fn new() -> Self {
         Self {
-            #[cfg(all(test, feature = "transport-conformance"))]
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             runtime_control: None,
             #[cfg(feature = "sim")]
             sim_startup_notification: None,
@@ -230,10 +230,11 @@ impl NodeBuilder {
         }
     }
 
-    #[cfg(all(test, feature = "transport-conformance"))]
-    pub(crate) fn with_runtime_control(
+    /// Observe logical execution placement in conformance tests.
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    pub fn with_runtime_control(
         mut self,
-        control: pulsebeam_runtime::sync::oneshot::Sender<pulsebeam_runtime::rt::MigrationHandle>,
+        control: pulsebeam_runtime::sync::mpsc::Sender<pulsebeam_runtime::rt::MigrationHandle>,
     ) -> Self {
         self.runtime_control = Some(control);
         self
@@ -819,12 +820,15 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        let mut shard_executor = DataExecutor::new(shard_runtime, shutdown.clone()).await?;
-        #[cfg(all(test, feature = "transport-conformance"))]
+        let mut shard_executor =
+            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), shard_count)
+                .await?;
+        let rtc_registrar = shard_executor.runnable_registrar();
+        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if let Some(control) = self.runtime_control
             && let Some(handle) = shard_executor.migration_handle()
         {
-            let _ = control.send(handle);
+            let _ = control.try_send(handle);
         }
 
         let mut tcp_service = None;
@@ -988,6 +992,9 @@ impl NodeBuilder {
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
+            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
+                .context("missing dataplane workers")?;
+            let rtc_registrar = rtc_registrar.clone();
 
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
@@ -1011,11 +1018,10 @@ impl NodeBuilder {
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller);
                     }
+                    shard.enable_rtc_publishers(rtc_registrar, worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 
-            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
-                .context("missing dataplane workers")?;
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
 
             shard_contexts.push(ShardContext {

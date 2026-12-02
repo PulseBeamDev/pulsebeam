@@ -1853,6 +1853,20 @@ impl Connection {
         }
     }
 
+    pub(crate) fn can_register_whip_publisher(&self, source: FabricSourceHandle) -> bool {
+        matches!(self.negotiated.media_sections(), [media]
+            if media.kind == MediaKind::Audio && media.direction == Direction::RecvOnly)
+            && self.media_ingress.len() == 1
+            && self.media_ingress.values().any(|binding| {
+                binding.publisher_source == Some(source) && binding.publisher_grant.is_some()
+            })
+            && self.fabric_source_authorized(source)
+    }
+
+    pub(crate) fn tcp_writers(&self) -> Vec<crate::ice_tcp::WriterRetirement> {
+        self.transport.tcp_writers()
+    }
+
     fn prepare_whip_rtp_ingress(
         &mut self,
         publication: PublicationKey,

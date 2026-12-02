@@ -636,6 +636,14 @@ impl ShardWorker {
         }
     }
 
+    pub(crate) fn enable_rtc_publishers(
+        &mut self,
+        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
+        worker: usize,
+    ) {
+        self.core.enable_rtc_publishers(registrar, worker);
+    }
+
     pub(crate) fn enable_quic(
         &mut self,
         ingress: pulsebeam_agent_quic::transport::ingress::Ingress,

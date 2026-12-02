@@ -658,9 +658,12 @@ impl WirePeer {
 pub(super) async fn prove_whip_whep_opus(
     host: &NativeHost,
     server: IpAddr,
-    cross_shard: bool,
+    shards: usize,
+    execution: Option<&pulsebeam_runtime::rt::MigrationHandle>,
 ) -> anyhow::Result<()> {
     use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
+    let cross_shard = shards > 1;
+    let registered_before = pulsebeam::sim_metrics::routing_counter("rtc_publisher_registered");
     let factory = host.raw_peer_factory(None)?;
 
     let peer_config = || {
@@ -756,11 +759,34 @@ pub(super) async fn prove_whip_whep_opus(
     let corpus = quality_corpus_audio(QualityAudioSource::One);
     const MIN_ENCODED_FRAMES: usize = 5;
     let expected = corpus.frame(0).context("current Opus fixture")?.opus_packet;
+    let previous = corpus
+        .frame(1)
+        .context("pre-move Opus fixture")?
+        .opus_packet;
+    if let Some(execution) = execution {
+        anyhow::ensure!(previous != expected, "distinct pre- and post-move payloads");
+        let (id, worker, generation) = publisher_placement(execution, shards, None).await?;
+        let destination = (0..shards)
+            .find(|&candidate| candidate != worker)
+            .context("second execution worker")?;
+        let (moved, published) = pulsebeam_runtime::join!(
+            execution.move_service(id, destination),
+            push_payload(&source, 20, previous),
+        );
+        moved.context("move live WHIP connection")?;
+        published?;
+        let (_, worker, next_generation) =
+            publisher_placement(execution, shards, Some((id, generation))).await?;
+        anyhow::ensure!(worker == destination && next_generation > generation);
+    }
     push_payload(&source, 20, expected).await?;
     let udp = udp.peaks();
     let mut first = None;
     let mut frames = 0;
     while let Some(frame) = sink.try_next_frame() {
+        if execution.is_some() && frame.data == previous {
+            continue;
+        }
         anyhow::ensure!(
             frame.data == expected && frame.samples_per_channel == 960,
             "WHIP-to-WHEP Opus contents"
@@ -786,6 +812,10 @@ pub(super) async fn prove_whip_whep_opus(
         "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
     );
 
+    anyhow::ensure!(
+        counter("rtc_publisher_registered").saturating_sub(registered_before) == 1,
+        "WHIP Opus did not retain one production RTC registration"
+    );
     assert_decoded_opus(first.context("first authenticated WHEP Opus frame")?)?;
     media_claims::emit(MediaClaim {
         predicate: "source-frames-received",
@@ -807,6 +837,37 @@ pub(super) async fn prove_whip_whep_opus(
     receiver.close()?;
     publisher.close()?;
     Ok(())
+}
+
+async fn publisher_placement(
+    execution: &pulsebeam_runtime::rt::MigrationHandle,
+    shards: usize,
+    after: Option<(usize, u64)>,
+) -> anyhow::Result<(usize, usize, u64)> {
+    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let resident = execution.with_snapshot(|snapshot| {
+                snapshot?.workers.iter().find_map(|worker| {
+                    worker
+                        .services
+                        .iter()
+                        .find(|service| {
+                            service.id >= shards
+                                && after.is_none_or(|(id, old)| {
+                                    service.id == id && service.generation > old
+                                })
+                        })
+                        .map(|service| (service.id, worker.worker, service.generation))
+                })
+            });
+            if let Some(resident) = resident {
+                return resident;
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("registered WHIP publisher placement")
 }
 
 fn assert_opus_gcm(peer: &PeerConnection, mid: &str) -> anyhow::Result<()> {
