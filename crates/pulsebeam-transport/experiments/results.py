@@ -21,7 +21,7 @@ ATTRIBUTION = [
     "crates/pulsebeam-testdata/scripts/generate-quality-corpus.sh",
 ] + ["crates/pulsebeam-transport/experiments/" + name for name in [
     "comparison.rs", "corpus.rs", "decoder.rs", "encoder.rs", "measurement.rs", "media_queue.rs", "native_profile.rs",
-    "path.rs", "presentation.rs", "receiver.rs", "rtp_video.rs", "uplink.rs", "webtransport_poc.rs", "results.py",
+    "path.rs", "presentation.rs", "receiver.rs", "rtp_video.rs", "uplink.rs", "rtc_uplink_comparison.rs", "results.py",
 ]]
 
 
@@ -141,7 +141,7 @@ def pack(primary, sensitivity, evidence_path):
         assert rows[0]["kind"] == "metadata" and rows[0]["schema"] == "rtc-uplink-v1"
         records.extend(rows)
         runs.extend(rows[1:])
-        datasets.append({"command": "./bazel run //crates/pulsebeam-transport:webtransport_poc -- " + arguments,
+        datasets.append({"command": "./bazel run //crates/pulsebeam-transport:rtc_uplink_comparison -- " + arguments,
                          "raw_sha256": digest(raw), "header": rows[0], "runs": len(rows) - 1})
     validate_study_runs(runs)
     attribution = {name: digest((ROOT / name).read_bytes()) for name in ATTRIBUTION}

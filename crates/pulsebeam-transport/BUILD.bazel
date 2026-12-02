@@ -223,9 +223,9 @@ rust_test(
 )
 
 rust_binary(
-    name = "webtransport_poc",
+    name = "rtc_uplink_comparison",
     testonly = True,
-    crate_root = "experiments/webtransport_poc.rs",
+    crate_root = "experiments/rtc_uplink_comparison.rs",
     srcs = glob(["experiments/*.rs"]),
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
@@ -244,7 +244,7 @@ rust_test(
     name = "experiment_controls",
     # Native controlled worlds own process-wide hooks for their full lifetime.
     args = ["--test-threads=1"],
-    crate_root = "experiments/webtransport_poc.rs",
+    crate_root = "experiments/rtc_uplink_comparison.rs",
     srcs = glob(["experiments/*.rs"]),
     size = "small",
     edition = crate_edition(),
@@ -409,12 +409,12 @@ test_suite(
     tests = [":fuzz_driver_contract", ":packet_sequence_proof"],
 )
 
-rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":unit_tests", ":dtls_srtp", ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
+rustfmt_test(name = "format", targets = [":pulsebeam-transport", ":unit_tests", ":dtls_srtp", ":shared_port_test", ":rtc_uplink_comparison", ":experiment_controls", ":presentation_tests", ":fuzz_driver_native", ":ice_ownership_table"])
 rust_clippy_test(
     name = "clippy",
     targets = [
         ":pulsebeam-transport", ":dtls_srtp", ":dtls_srtp_test_utils", ":unit_tests", ":test_utils",
-        ":shared_port_test", ":webtransport_poc", ":experiment_controls", ":presentation", ":presentation_tests",
+        ":shared_port_test", ":rtc_uplink_comparison", ":experiment_controls", ":presentation", ":presentation_tests",
         ":ice_ownership_table", ":packet_leaf_native", ":packet_leaf_instrumented", ":fuzz_driver_native", ":fuzz_driver_libfuzzer",
     ],
 )

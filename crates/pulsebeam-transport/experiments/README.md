@@ -22,7 +22,7 @@ Use the repository's normal Bazel/native SDK prerequisites:
 
 ```sh
 ./bazel test //crates/pulsebeam-transport:experiment_controls
-./bazel run //crates/pulsebeam-transport:webtransport_poc -- --scenario=clean
+./bazel run //crates/pulsebeam-transport:rtc_uplink_comparison -- --scenario=clean
 ```
 
 The second command emits JSONL: one `rtc-uplink-v1` metadata object followed by
@@ -123,8 +123,8 @@ results or copy their tables into this guide.
 From a clean source revision, run the bounded study with:
 
 ```sh
-./bazel run //crates/pulsebeam-transport:webtransport_poc -- --seeds=3 --source=0 > /tmp/rtc-study-source0.jsonl
-./bazel run //crates/pulsebeam-transport:webtransport_poc -- --seeds=1 --source=1 --scenario=clean > /tmp/rtc-study-source1.jsonl
+./bazel run //crates/pulsebeam-transport:rtc_uplink_comparison -- --seeds=3 --source=0 > /tmp/rtc-study-source0.jsonl
+./bazel run //crates/pulsebeam-transport:rtc_uplink_comparison -- --seeds=1 --source=1 --scenario=clean > /tmp/rtc-study-source1.jsonl
 ```
 
 The packer additionally requires the actual passed verifier's `evidence.json`
