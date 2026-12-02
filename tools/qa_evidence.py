@@ -283,7 +283,7 @@ PROOFS = {
         "replacement_induction: initialization, arbitrary-step preservation, and install retirement provenance"),
     "//crates/pulsebeam:source_selection_kernel_proof": Proof("kani", (
         "crates/pulsebeam/qa/source_selection_proof.rs",
-        "crates/pulsebeam/src/control/lifecycle/source_selection.rs",
+        "crates/pulsebeam-fabric/src/source_selection.rs",
         "crates/pulsebeam/src/control/lifecycle.rs",
     ), ("--harness", "exact_named_source", *KANI_FLAGS, *KANI_TARGET, "unwind=6", "control=first-wins"), KANI_TOOLS, (
         "selection returns exactly one eligible publication", "current local owner reached",

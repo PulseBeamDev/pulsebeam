@@ -1,6 +1,8 @@
 use super::*;
 use crate::control::{
-    lifecycle::SelectorPage, permissions::SubscriptionSelector, topology::NamedTrack,
+    lifecycle::SelectorPage,
+    permissions::{SubscriptionSelector, selector_from_wire},
+    topology::NamedTrack,
 };
 
 #[derive(Default)]
@@ -104,7 +106,7 @@ impl NativeSession {
         match selector_spec(spec) {
             Some(selector) => self
                 .connection_identity
-                .zip(SubscriptionSelector::from_wire(selector))
+                .zip(selector_from_wire(selector))
                 .is_some_and(|((project, _), selector)| {
                     self.permissions.admits_selector(project, selector)
                 }),
@@ -156,10 +158,7 @@ impl NativeSession {
             if self.closed || !enabled(spec) || !self.permits_owned_intent(spec) {
                 return None;
             }
-            Some((
-                reference,
-                SubscriptionSelector::from_wire(selector_spec(spec)?)?,
-            ))
+            Some((reference, selector_from_wire(selector_spec(spec)?)?))
         })
     }
 
@@ -234,7 +233,7 @@ impl NativeSession {
             return self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked);
         }
         let selector = selector_spec(spec)
-            .and_then(SubscriptionSelector::from_wire)
+            .and_then(selector_from_wire)
             .ok_or(OutputError::InvalidObservation)?;
         let Some(page) = scan(reference, &self.permissions, selector, after) else {
             return self.finish_source_lookup(reference, wire::AbsenceReason::PermissionRevoked);

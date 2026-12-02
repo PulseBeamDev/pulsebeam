@@ -3,7 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints"
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
-exports_files(["Cargo.toml"])
+exports_files(["Cargo.toml", "src/source_selection.rs"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")

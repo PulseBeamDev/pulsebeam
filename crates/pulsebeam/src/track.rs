@@ -288,11 +288,7 @@ impl TrackSelector {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectionPolicy {
-    All,
-    Allocated,
-}
+pub use pulsebeam_fabric::interest::SelectionPolicy;
 
 /// One encoding's ingest: normalize the packet, then measure it.
 ///

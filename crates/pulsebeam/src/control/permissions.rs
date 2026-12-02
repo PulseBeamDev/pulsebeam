@@ -2,58 +2,31 @@ use crate::entity::{ParticipantId, ProjectId, ProjectRoomKey, RoomId, TrackId};
 use crate::track::Track;
 use pulsebeam_core::auth::grants::{Action, GrantSet, TrackKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Component<T> {
-    Literal(T),
-    Any,
-}
+pub(super) use pulsebeam_fabric::selector::Component;
+use pulsebeam_fabric::selector::Selector;
 
-impl<T: Copy + Eq> Component<T> {
-    pub(super) fn literal(self) -> Option<T> {
-        match self {
-            Self::Literal(value) => Some(value),
-            Self::Any => None,
+pub(crate) type SubscriptionSelector =
+    Selector<ProjectId, RoomId, ParticipantId, crate::entity::TrackKind, TrackId>;
+
+pub(super) fn selector_from_wire(
+    spec: &pulsebeam_proto::state::SubscriptionSelectorSpec,
+) -> Option<SubscriptionSelector> {
+    fn parse<T: std::str::FromStr>(value: Option<&str>) -> Option<Component<T>> {
+        match value {
+            Some(value) => value.parse().ok().map(Component::Literal),
+            None => Some(Component::Any),
         }
     }
-
-    pub(super) fn matches(self, actual: T) -> bool {
-        self.literal().is_none_or(|expected| expected == actual)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct SubscriptionSelector {
-    pub project: Component<ProjectId>,
-    pub room: Component<RoomId>,
-    pub participant: Component<ParticipantId>,
-    pub kind: Component<crate::entity::TrackKind>,
-    pub track: Component<TrackId>,
-}
-
-impl SubscriptionSelector {
-    pub(super) fn from_wire(
-        spec: &pulsebeam_proto::state::SubscriptionSelectorSpec,
-    ) -> Option<Self> {
-        fn parse<T>(value: Option<&str>) -> Option<Component<T>>
-        where
-            T: std::str::FromStr,
-        {
-            match value {
-                Some(value) => value.parse().ok().map(Component::Literal),
-                None => Some(Component::Any),
-            }
-        }
-        Some(Self {
-            project: parse(spec.project_id.as_deref())?,
-            room: parse(spec.room.as_deref())?,
-            participant: parse(spec.participant_id.as_deref())?,
-            kind: match spec.kind {
-                Some(kind) => Component::Literal(super::native::track_kind(kind)?),
-                None => Component::Any,
-            },
-            track: parse(spec.track_id.as_deref())?,
-        })
-    }
+    Some(SubscriptionSelector {
+        project: parse(spec.project_id.as_deref())?,
+        room: parse(spec.room.as_deref())?,
+        participant: parse(spec.participant_id.as_deref())?,
+        kind: match spec.kind {
+            Some(kind) => Component::Literal(super::native::track_kind(kind)?),
+            None => Some(Component::Any),
+        },
+        track: parse(spec.track_id.as_deref())?,
+    })
 }
 
 pub(super) fn grant_kind(kind: crate::entity::TrackKind) -> TrackKind {
@@ -275,7 +248,7 @@ mod tests {
             track_id: None,
         };
         assert_eq!(
-            SubscriptionSelector::from_wire(&spec),
+            selector_from_wire(&spec),
             Some(SubscriptionSelector {
                 project: Component::Literal(project),
                 room: Component::Any,
@@ -302,7 +275,7 @@ mod tests {
                 ..spec
             },
         ] {
-            assert!(SubscriptionSelector::from_wire(&malformed).is_none());
+            assert!(selector_from_wire(&malformed).is_none());
         }
     }
 

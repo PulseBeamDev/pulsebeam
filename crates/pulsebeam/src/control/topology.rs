@@ -1,5 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
+use pulsebeam_fabric::{
+    interest::Interests,
+    selector::{Name, NamedSources},
+};
 use pulsebeam_runtime::time::Instant;
 use slotmap::{SlotMap, new_key_type};
 
@@ -10,9 +14,11 @@ use crate::{
     track::{SelectionPolicy, Track, TrackSelector},
 };
 
-mod named;
+use crate::entity::{ProjectId, RoomId, TrackId};
 
-pub(crate) use named::NamedTrack;
+pub(crate) type NamedTrack = Name<RoomId, ParticipantId, TrackKind, TrackId>;
+type NamedTracks =
+    NamedSources<ProjectId, RoomId, ParticipantId, TrackKind, TrackId, PublicationKey>;
 
 new_key_type! {
     pub(crate) struct SubscriptionKey;
@@ -99,16 +105,14 @@ struct RoomTrackTopology {
     by_subscription_kind: HashMap<TrackKind, HashSet<SubscriptionKey>>,
     by_subscription_label: HashMap<String, HashSet<SubscriptionKey>>,
     unconstrained: HashSet<SubscriptionKey>,
-    candidate_reasons: HashMap<(Subscriber, PublicationKey), HashSet<SubscriptionKey>>,
-    automatic_reasons: HashMap<(Subscriber, PublicationKey), HashSet<SubscriptionKey>>,
-    allocated: HashSet<(Subscriber, PublicationKey)>,
+    interests: Interests<PublicationKey, Subscriber, SubscriptionKey>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TrackTopology {
     catalog_version: u64,
     publication_ids: HashSet<PublicationKey>,
-    named: named::NamedSources,
+    named: NamedTracks,
     rooms: HashMap<ProjectRoomKey, RoomTrackTopology>,
 }
 
@@ -121,8 +125,10 @@ impl TrackTopology {
         }
         let label = track.publication_label();
         if let Some(name) = named_track(&track) {
-            self.named
-                .insert(identity.room_id.project, name, identity.publication_id);
+            let inserted =
+                self.named
+                    .insert(identity.room_id.project, name, identity.publication_id);
+            debug_assert!(inserted);
         }
         let room = self.rooms.entry(identity.room_id).or_default();
         self.catalog_version = self
@@ -169,8 +175,10 @@ impl TrackTopology {
         let publication = room.tracks.remove(&identity.publication_id)?;
         self.publication_ids.remove(&identity.publication_id);
         if let Some(name) = named_track(&publication.track) {
-            self.named
-                .remove(identity.room_id.project, name, identity.publication_id);
+            let removed =
+                self.named
+                    .remove(identity.room_id.project, name, identity.publication_id);
+            debug_assert!(removed);
         }
         self.catalog_version = self
             .catalog_version
@@ -183,12 +191,7 @@ impl TrackTopology {
             publication.track.meta().connection_id,
             publication.label.as_deref(),
         );
-        room.candidate_reasons
-            .retain(|(_, track), _| *track != identity.publication_id);
-        room.automatic_reasons
-            .retain(|(_, track), _| *track != identity.publication_id);
-        room.allocated
-            .retain(|(_, track)| *track != identity.publication_id);
+        room.interests.remove_source(&identity.publication_id);
         Some(publication.track)
     }
 
@@ -211,7 +214,15 @@ impl TrackTopology {
         let room = self.rooms.get(&room_id)?;
         Some(
             self.named
-                .exact(room_id, publisher, kind, track_id)
+                .exact(
+                    room_id.project,
+                    NamedTrack {
+                        room: room_id.room,
+                        participant: publisher,
+                        kind,
+                        track: track_id,
+                    },
+                )
                 .filter_map(move |id| room.tracks.get(&id).map(|publication| &publication.track)),
         )
     }
@@ -418,8 +429,8 @@ impl TrackTopology {
 
     pub(crate) fn has_candidate(&self, identity: TrackAncestry, subscriber: Subscriber) -> bool {
         self.rooms.get(&identity.room_id).is_some_and(|room| {
-            room.candidate_reasons
-                .contains_key(&(subscriber, identity.publication_id))
+            room.interests
+                .contains(&identity.publication_id, subscriber)
         })
     }
 
@@ -481,7 +492,8 @@ impl TrackTopology {
             debug_assert!(false, "activation must target a live room catalog");
             return false;
         };
-        room.activate(identity.publication_id, subscriber)
+        room.interests
+            .activate(&identity.publication_id, subscriber)
     }
 
     pub(crate) fn deactivate(
@@ -490,8 +502,8 @@ impl TrackTopology {
         subscriber: impl Into<Subscriber>,
     ) -> bool {
         self.rooms.get_mut(&identity.room_id).is_some_and(|room| {
-            room.allocated
-                .remove(&(subscriber.into(), identity.publication_id))
+            room.interests
+                .deactivate(&identity.publication_id, subscriber.into())
         })
     }
 
@@ -786,20 +798,10 @@ impl RoomTrackTopology {
             debug_assert!(false, "reason must reference a live subscription");
             return;
         };
-        let candidate_inserted = self
-            .candidate_reasons
-            .entry((subscription.subscriber, track))
-            .or_default()
-            .insert(id);
-        debug_assert!(candidate_inserted);
-        if subscription.selection == SelectionPolicy::All {
-            let automatic_inserted = self
-                .automatic_reasons
-                .entry((subscription.subscriber, track))
-                .or_default()
-                .insert(id);
-            debug_assert!(automatic_inserted);
-        }
+        let inserted =
+            self.interests
+                .insert(track, subscription.subscriber, id, subscription.selection);
+        debug_assert!(inserted);
     }
 
     fn unsubscribe(&mut self, id: SubscriptionKey) -> Option<Subscription> {
@@ -808,28 +810,11 @@ impl RoomTrackTopology {
             self.owned.remove(&(subscription.subscriber, reference));
         }
         self.unindex_subscription(&subscription.selector, id);
-        let affected = self.selector_tracks(&subscription.selector);
-        for track in affected {
-            let key = (subscription.subscriber, track);
-            let candidate_removed = remove_reason(&mut self.candidate_reasons, key, id);
-            debug_assert!(candidate_removed);
-            if subscription.selection == SelectionPolicy::All {
-                let automatic_removed = remove_reason(&mut self.automatic_reasons, key, id);
-                debug_assert!(automatic_removed);
-            }
-            let allocated_candidate_remains = self
-                .candidate_reasons
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .any(|reason| {
-                    self.subscriptions
-                        .get(*reason)
-                        .is_some_and(|remaining| remaining.selection == SelectionPolicy::Allocated)
-                });
-            if !allocated_candidate_remains {
-                self.allocated.remove(&key);
-            }
+        for track in self.selector_tracks(&subscription.selector) {
+            let removed =
+                self.interests
+                    .remove(&track, subscription.subscriber, &id, subscription.selection);
+            debug_assert!(removed);
         }
         Some(subscription)
     }
@@ -838,35 +823,11 @@ impl RoomTrackTopology {
         &self,
         track: PublicationKey,
     ) -> impl Iterator<Item = Subscriber> + '_ {
-        self.candidate_reasons
-            .keys()
-            .filter_map(move |(subscriber, candidate)| (*candidate == track).then_some(*subscriber))
+        self.interests.candidates(track)
     }
 
     fn active_subscribers(&self, track: PublicationKey) -> impl Iterator<Item = Subscriber> + '_ {
-        self.candidate_subscribers(track).filter(move |subscriber| {
-            self.automatic_reasons.contains_key(&(*subscriber, track))
-                || self.allocated.contains(&(*subscriber, track))
-        })
-    }
-
-    fn activate(&mut self, track: PublicationKey, subscriber: Subscriber) -> bool {
-        let key = (subscriber, track);
-        let valid = self
-            .candidate_reasons
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .any(|id| {
-                self.subscriptions.get(*id).is_some_and(|subscription| {
-                    subscription.selection == SelectionPolicy::Allocated
-                })
-            });
-        if !valid {
-            debug_assert!(false, "activation must target an allocated candidate");
-            return false;
-        }
-        self.allocated.insert(key)
+        self.interests.active(track)
     }
 
     fn remove_subscriber(&mut self, subscriber: Subscriber) {
@@ -893,21 +854,6 @@ fn remove_indexed<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash + Copy>(
     let removed = values.remove(&value);
     if values.is_empty() {
         index.remove(&key);
-    }
-    removed
-}
-
-fn remove_reason(
-    reasons: &mut HashMap<(Subscriber, PublicationKey), HashSet<SubscriptionKey>>,
-    key: (Subscriber, PublicationKey),
-    id: SubscriptionKey,
-) -> bool {
-    let Some(ids) = reasons.get_mut(&key) else {
-        return false;
-    };
-    let removed = ids.remove(&id);
-    if ids.is_empty() {
-        reasons.remove(&key);
     }
     removed
 }

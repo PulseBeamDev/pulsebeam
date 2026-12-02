@@ -1,5 +1,7 @@
+//! Eligibility for an exact named publication. The edge supplies authority facts.
+
 #[derive(Clone, Copy)]
-pub(super) enum Scope {
+pub enum Scope {
     Local {
         materialized: bool,
         current_connection: bool,
@@ -21,7 +23,9 @@ impl Scope {
     }
 }
 
-pub(super) fn select<T>(candidates: impl Iterator<Item = (T, bool, Scope)>) -> Option<T> {
+/// Select only an unambiguous publication. Callers supply one candidate per
+/// publication regardless of how many paths can reach it.
+pub fn select<T>(candidates: impl Iterator<Item = (T, bool, Scope)>) -> Option<T> {
     let mut eligible =
         candidates.filter_map(|(source, routed, scope)| scope.includes(routed).then_some(source));
     let source = eligible.next()?;

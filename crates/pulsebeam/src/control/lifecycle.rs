@@ -3,6 +3,7 @@ use std::{
     num::NonZeroUsize,
 };
 
+use pulsebeam_fabric::source_selection;
 use pulsebeam_runtime::time::Instant;
 use vstd::prelude::*;
 
@@ -37,8 +38,6 @@ fn succeeding_generation(current: u64) -> (next: Option<u64>)
     current.checked_add(1)
 }
 } // verus!
-
-mod source_selection;
 
 const SELECTOR_SCAN_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 

@@ -82,7 +82,7 @@ def main():
         owner=OWNER, engine="kani",
         sources={
             "crates/pulsebeam/qa/source_selection_proof.rs": harness_sha,
-            "crates/pulsebeam/src/control/lifecycle/source_selection.rs": leaf_sha,
+            "crates/pulsebeam-fabric/src/source_selection.rs": leaf_sha,
             "crates/pulsebeam/src/control/lifecycle.rs": adapter_sha,
         },
         features=(*FLAGS, TRIPLE, env["RUSTFLAGS"], "unwind=6", "control=first-wins"),

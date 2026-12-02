@@ -48,6 +48,7 @@ pulsebeam-proto = { path = "../pulsebeam-proto", features = ["json"] }
 pulsebeam-steer = { path = "../pulsebeam-steer" }
 pulsebeam-clock = { path = "../pulsebeam-clock" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", features = ["http"] }
+pulsebeam-fabric = { path = "../pulsebeam-fabric" }
 pulsebeam-udp = { path = "../pulsebeam-udp" }
 pulsebeam-agent-quic = { path = "../../agents/pulsebeam-agent-quic" }
 rand = { workspace = true }

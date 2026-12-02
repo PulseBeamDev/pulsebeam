@@ -2,6 +2,10 @@
 
 //! Logical publication, delivery and feedback without edge policy.
 
+pub mod interest;
+pub mod selector;
+pub mod source_selection;
+
 use std::{collections::HashMap, num::NonZeroUsize, sync::atomic::Ordering};
 
 use pulsebeam_runtime::collections::LocalBuffer;
