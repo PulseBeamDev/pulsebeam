@@ -1173,8 +1173,11 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {
+        let ticket = self.staged_receiver_handoff();
         let execution = &mut self.execution;
-        execution.dispatch_staged_media(self.receiver);
+        if let Some(ticket) = ticket {
+            execution.dispatch_protected_write(self.receiver, ticket);
+        }
         let mut egress = ShardNetworkEgress {
             udp: &mut execution.udp_send_batch,
         };

@@ -39,7 +39,7 @@ use crate::participant::TrackPacketRef;
 #[cfg(test)]
 use crate::participant::upstream::{MAX_UPSTREAM_ENCODED_STREAMS, UpstreamRouteTable};
 use crate::participant::{
-    batcher::NetworkEgress,
+    batcher::{Handoff, NetworkEgress},
     downstream::DownstreamAllocator,
     transport::{
         AppliedMutation, IngressResult, RtcDriver, RtcIngress, RtpWriteCommand, TransportMutation,
@@ -59,6 +59,14 @@ use pulsebeam_core::fabric::{WireError, media_source::Rejected};
 const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_WORK_BUDGET: usize = 256;
 const NATIVE_PREPARATION_BUDGET: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionTurn {
+    WakeAt(Instant),
+    ProtectedWrite { ticket: Handoff, wake_at: Instant },
+    WaitingForWrite,
+    Exited,
+}
 
 enum RtcDrainResult {
     Quiescent(Instant),
@@ -617,13 +625,14 @@ impl Connection {
         self.transport.accept_ingress(ingress)
     }
 
-    pub(crate) fn staged_handoff(&self) -> Option<super::batcher::Handoff> {
+    #[cfg(test)]
+    pub(crate) fn staged_handoff(&self) -> Option<Handoff> {
         self.transport.staged_handoff()
     }
 
     pub(crate) fn dispatch_handoff(
         &mut self,
-        handoff: super::batcher::Handoff,
+        handoff: Handoff,
         authorized: bool,
     ) -> Option<crate::ice_tcp::WriterRetirement> {
         self.transport.dispatch_handoff(handoff, authorized)
@@ -633,7 +642,7 @@ impl Connection {
         self.transport.network_pending()
     }
 
-    pub(crate) fn owns_handoff(&self, ticket: super::batcher::Handoff) -> bool {
+    pub(crate) fn owns_handoff(&self, ticket: Handoff) -> bool {
         self.transport.owns_handoff(ticket)
     }
 
@@ -826,11 +835,9 @@ impl Connection {
         &mut self,
         now: Instant,
         events: &mut impl ParticipantSink,
-    ) -> Option<Instant> {
-        // A disconnect can be observed while work for this participant is still
-        // queued, so poll can be re-entered after it has already exited.
+    ) -> ConnectionTurn {
         if self.transport.is_exited() {
-            return None;
+            return ConnectionTurn::Exited;
         }
 
         // Entered once per poll cycle rather than per packet, so every str0m line produced by
@@ -855,7 +862,7 @@ impl Connection {
             if work_budget == 0 {
                 metrics::counter!("participant_poll_budget_hit").increment(1);
                 let next = now.checked_add(Duration::from_micros(1)).unwrap_or(now);
-                return Some(next);
+                return ConnectionTurn::WakeAt(next);
             }
             work_budget = work_budget.saturating_sub(1);
             // Offer control before media draining can exhaust this turn. Drain RTC after
@@ -878,7 +885,7 @@ impl Connection {
             if self.transport.awaiting_tcp_write() {
                 // Completion or flow retirement wakes this exact owner.
                 // RTC reports an immediate wake while the offer is outstanding.
-                return None;
+                return ConnectionTurn::WaitingForWrite;
             }
             if self.transport.needs_drain() {
                 match self.poll_rtc(now, events, &mut work_budget) {
@@ -886,13 +893,17 @@ impl Connection {
                         self.transport.set_drain_result(Some(deadline));
                     }
                     RtcDrainResult::Pending => {
-                        return Some(now.checked_add(Duration::from_micros(1)).unwrap_or(now));
+                        let wake_at = now.checked_add(Duration::from_micros(1)).unwrap_or(now);
+                        return match self.transport.staged_handoff() {
+                            Some(ticket) => ConnectionTurn::ProtectedWrite { ticket, wake_at },
+                            None => ConnectionTurn::WakeAt(wake_at),
+                        };
                     }
                     RtcDrainResult::Closed => {
                         self.transport.set_drain_result(None);
                         // Controller is responsible to clean up tracks.
                         events.exit();
-                        return None;
+                        return ConnectionTurn::Exited;
                     }
                 }
             }
@@ -977,7 +988,7 @@ impl Connection {
                 continue;
             }
 
-            return Some(
+            return ConnectionTurn::WakeAt(
                 self.native_preparation_deadline(now)
                     .map_or(deadline, |next| next.min(deadline)),
             );
@@ -2698,11 +2709,15 @@ mod rtc_clock_tests {
                 participant.accept_ingress(input(other_incarnation, &valid, ShardId::new(3)));
                 participant.accept_ingress(input(owner, &valid, ShardId::new(2)));
                 let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
-                let mut next = participant.poll(now, &mut sink).unwrap();
+                let ConnectionTurn::WakeAt(mut next) = participant.poll(now, &mut sink) else {
+                    panic!("ingress budget requires a continuation");
+                };
                 assert!(sink.connected_calls.is_empty());
                 assert!(next <= now + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
                 for _ in 0..4 {
-                    let deadline = participant.poll(next, &mut sink).unwrap();
+                    let ConnectionTurn::WakeAt(deadline) = participant.poll(next, &mut sink) else {
+                        panic!("a live ingress turn schedules the next deadline");
+                    };
                     if !sink.connected_calls.is_empty() {
                         break;
                     }
@@ -2750,10 +2765,10 @@ mod rtc_clock_tests {
         assert_eq!(ready.try_recv().unwrap(), unrelated);
         assert!(ready.try_recv().is_err());
         let now = Instant::now();
-        assert_eq!(participant.poll(now, &mut sink), None);
+        assert_eq!(participant.poll(now, &mut sink), ConnectionTurn::Exited);
         assert_eq!(sink.exit_count, 1);
         assert!(participant.transport.is_exited());
-        assert_eq!(participant.poll(now, &mut sink), None);
+        assert_eq!(participant.poll(now, &mut sink), ConnectionTurn::Exited);
         assert_eq!(sink.exit_count, 1);
     }
 

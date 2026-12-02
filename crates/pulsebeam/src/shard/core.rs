@@ -1168,7 +1168,6 @@ impl ShardExecution {
         udp: &mut net::UdpListener,
         can_submit: &mut bool,
     ) -> bool {
-        self.dispatch_staged_media(key);
         loop {
             let Some(participant) = self.registry.resolve_mut(key) else {
                 return false;
@@ -1191,21 +1190,15 @@ impl ShardExecution {
         }
     }
 
-    fn dispatch_staged_media(&mut self, key: ParticipantHandle) {
-        if let Some(handoff) = self
-            .registry
-            .resolve_mut(key)
-            .and_then(|participant| participant.staged_handoff())
+    fn dispatch_protected_write(&mut self, key: ParticipantHandle, ticket: Handoff) {
+        let unix_now = self.fabric_unix_time();
+        let authorized =
+            Self::authorize_media_handoff(&self.runtime, &mut self.registry, ticket, unix_now);
+        if let Some(participant) = self.registry.resolve_mut(key)
+            && let Some(retirement) = participant.dispatch_handoff(ticket, authorized)
         {
-            let unix_now = self.fabric_unix_time();
-            let authorized =
-                Self::authorize_media_handoff(&self.runtime, &mut self.registry, handoff, unix_now);
-            if let Some(participant) = self.registry.resolve_mut(key)
-                && let Some(retirement) = participant.dispatch_handoff(handoff, authorized)
-            {
-                self.tcp_writes
-                    .insert(handoff.destination, (handoff, retirement));
-            }
+            self.tcp_writes
+                .insert(ticket.destination, (ticket, retirement));
         }
     }
 
@@ -5093,8 +5086,14 @@ impl ShardExecution {
             let mut sink = self.pipeline.participant_sink(who);
             sink.data_time = data_time;
             sink.media_clock = self.global_clock.as_ref();
-            if let Some(deadline) = participant.poll(now, &mut sink) {
-                self.timers.schedule(key, deadline);
+            use crate::participant::ConnectionTurn;
+            match participant.poll(now, &mut sink) {
+                ConnectionTurn::WakeAt(deadline) => self.timers.schedule(key, deadline),
+                ConnectionTurn::ProtectedWrite { ticket, wake_at } => {
+                    self.dispatch_protected_write(key, ticket);
+                    self.timers.schedule(key, wake_at);
+                }
+                ConnectionTurn::WaitingForWrite | ConnectionTurn::Exited => {}
             }
             if self.drain_participant_network(key, udp, &mut can_submit) {
                 deferred = Some(key);
