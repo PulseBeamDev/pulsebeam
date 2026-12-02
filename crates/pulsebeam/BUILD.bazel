@@ -36,6 +36,7 @@ cargo_build_script(
     name = "regional_proto",
     srcs = ["build.rs"],
     edition = crate_edition(),
+    rustc_flags = ["-Dwarnings"],
     aliases = aliases(build = True),
     deps = all_crate_deps(build = True),
     data = ["proto/regional_control.proto"],

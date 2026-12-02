@@ -25,6 +25,9 @@ build --remote_download_outputs=toplevel
 build --workspace_status_command=tools/simulation-status.sh
 build --@rules_python//python/config_settings:bootstrap_impl=script
 build --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+# Match main-repository target Rust without changing registry dependency caps.
+build --@rules_rust//rust/settings:per_crate_rustc_flag=//@-Dwarnings
+build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 build --@rules_rust//rust/settings:extra_rustc_flags=--cfg=tokio_unstable,--cfg=tracing_unstable,-Cforce-frame-pointers=yes
 build --@rules_rust//rust/settings:extra_exec_rustc_flags=--cfg=tokio_unstable,--cfg=tracing_unstable
 test --nobuild_runfile_links

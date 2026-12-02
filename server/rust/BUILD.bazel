@@ -114,7 +114,7 @@ rust_test(
     deps = [":packaged_server", "@crates//:serde", "@crates//:serde_json"],
 )
 
-rust_doc_test(name = "compiler_contract", crate = ":packaged_server")
+rust_doc_test(name = "compiler_contract", crate = ":packaged_server", rustdoc_flags = ["-Dwarnings"])
 rustfmt_test(name = "format", targets = [":pulsebeam-server", ":consumer"])
 rust_clippy_test(name = "clippy", targets = [":pulsebeam-server", ":packaged_auth", ":packaged_server", ":consumer"])
 test_suite(name = "fast", tests = [":consumer", ":compiler_contract", ":format", ":clippy"])
