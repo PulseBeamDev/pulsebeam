@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 enum Request {
     Ping(u8),
     Resume,
+    Stop,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +84,7 @@ impl RunnableService for Probe {
                 self.emit(Event::Feedback(feedback));
                 self.emit(Event::Submitted(completion.permit.unwrap()));
             }
+            Request::Stop => return Poll::Ready(Ok(())),
         }
         io.yield_after_tick(cx);
         Poll::Pending
@@ -151,7 +153,7 @@ async fn exercise(config: ExecutionConfig) {
     // Virtual time proves wake-up at the retained deadline. The native variant
     // leaves the same deadline outstanding to avoid a wall-clock timing race.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(feature = "sim") { 2 } else { 60 });
-    executor
+    let owner = executor
         .spawn_runnable_on(
             0,
             0,
@@ -168,7 +170,7 @@ async fn exercise(config: ExecutionConfig) {
         )
         .await
         .unwrap();
-    executor
+    let neighbour = executor
         .spawn_runnable_on(
             1,
             0,
@@ -214,13 +216,25 @@ async fn exercise(config: ExecutionConfig) {
     if cfg!(feature = "sim") {
         assert_eq!(observed.recv().await, Some(Event::Deadline(deadline)));
     }
-    executor.finish().await.unwrap();
+    to_owner.try_send(Request::Stop).unwrap();
+    owner.join().await.unwrap();
+    assert_eq!(
+        migration.move_service(0, 0).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     assert!(matches!(input.try_send(45), Err(TrySendError::Closed(45))));
     assert!(matches!(
         to_owner.try_send(Request::Resume),
         Err(TrySendError::Closed(Request::Resume))
     ));
     assert_eq!(observed.recv().await, None);
+    to_neighbour.try_send(Request::Ping(9)).unwrap();
+    assert_eq!(stationary.recv().await, Some(Event::Pulse(9, before)));
+    executor.finish().await.unwrap();
+    assert_eq!(
+        neighbour.join().await.unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
 }
 
 #[test]

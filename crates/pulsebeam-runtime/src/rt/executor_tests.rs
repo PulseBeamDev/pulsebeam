@@ -73,13 +73,14 @@ async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
             slot: source_slots.clone().try_acquire_owned().unwrap(),
             ready,
             factory: Box::new(move || {
-                Ok(Box::pin(RunnableTask::new(Probe {
+                let (task, _) = RunnableTask::new(Probe {
                     inbox,
                     observed,
                     dropped: drop_counter,
                     deadline,
                     timer_fired: false,
-                })))
+                });
+                Ok(Box::pin(task))
             }),
         })
         .await

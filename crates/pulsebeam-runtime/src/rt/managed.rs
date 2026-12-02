@@ -144,6 +144,11 @@ impl<S: Service> Future for ManagedService<S> {
 }
 
 pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
+    fn take_completion(
+        self: Pin<&mut Self>,
+    ) -> Option<tokio::sync::oneshot::Sender<io::Result<()>>> {
+        None
+    }
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
     fn attach(self: Pin<&mut Self>) -> io::Result<()>;
     fn scheduling_wait(&self) -> std::time::Duration;

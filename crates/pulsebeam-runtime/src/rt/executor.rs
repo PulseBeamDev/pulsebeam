@@ -1,5 +1,5 @@
 use super::{
-    ExecutionConfig, ManagedService, Profile, RunnableService, Service,
+    ExecutionConfig, ManagedService, Profile, RunnableJoin, RunnableService, Service,
     managed::ServiceFuture,
     migration_ownership::{
         MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
@@ -148,6 +148,12 @@ enum Event {
         worker: usize,
         ready: oneshot::Sender<io::Result<()>>,
     },
+    Retired {
+        id: usize,
+        worker: usize,
+        joined: oneshot::Sender<io::Result<()>>,
+        result: io::Result<()>,
+    },
     Snapshot(WorkerSnapshot),
     Moved(MoveStamp),
     Rejected(MoveStamp),
@@ -272,7 +278,7 @@ async fn worker_loop(
             biased;
             _ = shutdown.cancelled() => break Ok(()),
             Some(result) = tasks.join_next() => {
-                let departure = match result {
+                let mut departure = match result {
                     Ok(departure) => departure,
                     Err(error) => break Err(io::Error::other(error)),
                 };
@@ -306,7 +312,14 @@ async fn worker_loop(
                         }));
                     }
                 } else {
+                    let joined = departure.owner.future_mut().as_mut().take_completion();
                     departure.owner.retire();
+                    if let Some(joined) = joined {
+                        if events.send(Event::Retired { id, worker, joined, result: departure.result }).await.is_err() {
+                            break Err(io::Error::other("execution coordinator stopped during retirement"));
+                        }
+                        continue;
+                    }
                     if let Err(error) = departure.result { break Err(error); }
                     if !shutdown.is_cancelled() {
                         break Err(io::Error::other("managed service exited before node shutdown"));
@@ -570,8 +583,14 @@ impl DataExecutor {
             self.coordinator = Some(tokio::spawn(async move {
                 let mut events = events;
                 while let Some(event) = events.recv().await {
-                    if let Event::Started { ready, .. } = event {
-                        let _ = ready.send(Ok(()));
+                    match event {
+                        Event::Started { ready, .. } => {
+                            let _ = ready.send(Ok(()));
+                        }
+                        Event::Retired { joined, result, .. } => {
+                            let _ = joined.send(result);
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
@@ -610,18 +629,16 @@ impl DataExecutor {
         id: usize,
         worker: usize,
         runnable: R,
-    ) -> io::Result<()> {
+    ) -> io::Result<RunnableJoin> {
         self.check_identity(id)?;
         if self.config.is_current_runtime() {
             self.start_local_workers()?;
         }
         self.check_worker(worker)?;
-        self.spawn_factory(
-            id,
-            worker,
-            Box::new(move || Ok(Box::pin(RunnableTask::new(runnable)))),
-        )
-        .await
+        let (task, join) = RunnableTask::new(runnable);
+        self.spawn_factory(id, worker, Box::new(move || Ok(Box::pin(task))))
+            .await?;
+        Ok(join)
     }
 
     #[cfg(not(feature = "sim"))]
@@ -872,6 +889,21 @@ async fn coordinate_execution(
                     snapshots.clear();
                     observations.send_replace(None);
                     let _ = ready.send(Ok(()));
+                }
+                Some(Event::Retired { id, worker, joined, result }) => {
+                    if locations.remove(&id).is_none_or(|(current, _)| current != worker) {
+                        shutdown.cancel();
+                        return Err(io::Error::other("retiring runnable is not registered on this worker"));
+                    }
+                    if pending.as_ref().is_some_and(|request| request.stamp.id == id)
+                        && let Some(request) = pending.take()
+                    {
+                        let _ = request.reply.send(Err(io::Error::new(io::ErrorKind::NotFound, "runnable retired before moving")));
+                    }
+                    epoch = epoch.saturating_add(1);
+                    snapshots.clear();
+                    observations.send_replace(None);
+                    let _ = joined.send(result);
                 }
                 Some(Event::Snapshot(snapshot)) if snapshot.epoch == epoch && pending.is_none() => {
                     metrics::gauge!("runtime_worker_runnable_wait_seconds", "worker" => snapshot.worker.to_string()).set(snapshot.scheduling_wait.as_secs_f64());

@@ -5,7 +5,10 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, Sleep},
+};
 
 use super::managed::Transferable;
 
@@ -67,17 +70,38 @@ impl RunnableIo {
     }
 }
 
+/// Acknowledges an owner's exit after its state and receive lanes are dropped.
+/// Dropping the join handle does not cancel or detach the owner.
+pub struct RunnableJoin(oneshot::Receiver<io::Result<()>>);
+
+impl RunnableJoin {
+    pub async fn join(self) -> io::Result<()> {
+        self.0.await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "executor stopped before runnable retirement",
+            )
+        })?
+    }
+}
+
 pub(super) struct RunnableTask<R> {
     service: R,
     io: RunnableIo,
+    completed: Option<oneshot::Sender<io::Result<()>>>,
 }
 
 impl<R> RunnableTask<R> {
-    pub(super) fn new(service: R) -> Self {
-        Self {
-            service,
-            io: RunnableIo::default(),
-        }
+    pub(super) fn new(service: R) -> (Self, RunnableJoin) {
+        let (completed, joined) = oneshot::channel();
+        (
+            Self {
+                service,
+                io: RunnableIo::default(),
+                completed: Some(completed),
+            },
+            RunnableJoin(joined),
+        )
     }
 }
 
@@ -92,6 +116,10 @@ impl<R: RunnableService> Future for RunnableTask<R> {
 }
 
 impl<R: RunnableService> Transferable for RunnableTask<R> {
+    fn take_completion(self: Pin<&mut Self>) -> Option<oneshot::Sender<io::Result<()>>> {
+        self.get_mut().completed.take()
+    }
+
     fn detach(self: Pin<&mut Self>) -> io::Result<()> {
         self.get_mut().io.detach();
         Ok(())
