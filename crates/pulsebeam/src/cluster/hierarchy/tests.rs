@@ -263,6 +263,12 @@ fn enrolled_roster_has_stable_policy_but_authorizes_only_admitted_boots() {
         [(local, rebooted)]
     );
     assert_eq!(*tree.fingerprint(), stable_fingerprint);
+    tree.withdraw_boot(enrolled);
+    assert_eq!(tree.current_member(enrolled.node), Some(rebooted));
+    tree.withdraw_boot(rebooted);
+    assert_eq!(tree.current_member(enrolled.node), None);
+    assert!(tree.adjacency(local, rebooted).is_none());
+    assert_eq!(*tree.fingerprint(), stable_fingerprint);
 
     config.regions[1].members[0].generation = rebooted.generation;
     let mut from_new_floor = RegionTree::try_from(config.clone()).unwrap();

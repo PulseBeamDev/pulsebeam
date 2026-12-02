@@ -934,6 +934,7 @@ rust_test(
         "@crates//:serde_json", "@crates//:sha3", "@crates//:tempfile",
         "@crates//:toml", "@crates//:tracing", "@crates//:prost", "@crates//:tokio-stream",
         "@crates//:tonic", "@crates//:tonic-prost", "@crates//:rcgen", "@crates//:rustls", "@crates//:vstd", ":regional_proto",
+        "//crates/pulsebeam-fabric",
         "//crates/pulsebeam-core", "//crates/pulsebeam-link", "//crates/pulsebeam-membership", "//crates/pulsebeam-proto", "//crates/pulsebeam-runtime",
     ],
     proc_macro_deps = ["@crates//:async-trait"],

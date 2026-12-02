@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pulsebeam_core::{auth::ApiPublicKey, identity::NodeId};
+use pulsebeam_fabric::regional::AdmittedBoots;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 
@@ -75,12 +76,6 @@ pub struct RegionTree {
     borders: BTreeMap<String, BTreeSet<Border>>,
     fingerprint: [u8; 32],
     admitted: Option<AdmittedBoots>,
-}
-
-#[derive(Clone, Debug)]
-struct AdmittedBoots {
-    local: Member,
-    remote: BTreeMap<NodeId, NonZeroU64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -247,10 +242,7 @@ impl RegionTree {
             &self.borders,
         ))?;
         self.fingerprint = Sha3_256::digest(encoded).into();
-        self.admitted = Some(AdmittedBoots {
-            local,
-            remote: BTreeMap::new(),
-        });
+        self.admitted = Some(AdmittedBoots::new(local.node, local.generation));
         Ok(())
     }
 
@@ -259,20 +251,9 @@ impl RegionTree {
         let Some((_, enrolled)) = self.members.get(&member.node) else {
             return false;
         };
-        let Some(admitted) = &mut self.admitted else {
-            return false;
-        };
-        if member.node == admitted.local.node
-            || member.generation < enrolled.generation
-            || admitted
-                .remote
-                .get(&member.node)
-                .is_some_and(|old| *old > member.generation)
-        {
-            return false;
-        }
-        admitted.remote.insert(member.node, member.generation);
-        true
+        self.admitted.as_mut().is_some_and(|admitted| {
+            admitted.admit(member.node, member.generation, enrolled.generation)
+        })
     }
 
     pub(crate) fn current_member(&self, node: NodeId) -> Option<Member> {
@@ -280,20 +261,17 @@ impl RegionTree {
     }
 
     pub(crate) fn withdraw_boot(&mut self, member: Member) {
-        if let Some(admitted) = &mut self.admitted
-            && admitted.remote.get(&member.node) == Some(&member.generation)
-        {
-            admitted.remote.remove(&member.node);
+        if let Some(admitted) = &mut self.admitted {
+            admitted.withdraw(member.node, member.generation);
         }
     }
 
     fn current(&self, member: ConfiguredMember) -> Option<Member> {
         match &self.admitted {
             None => Some(member.identity()),
-            Some(admitted) if member.node == admitted.local.node => Some(admitted.local),
             Some(admitted) => Some(Member {
                 node: member.node,
-                generation: *admitted.remote.get(&member.node)?,
+                generation: admitted.current(member.node)?,
             }),
         }
     }
