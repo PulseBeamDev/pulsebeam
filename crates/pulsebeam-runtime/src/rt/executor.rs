@@ -1,9 +1,10 @@
 use super::{
-    ExecutionConfig, ManagedService, Profile, Service,
+    ExecutionConfig, ManagedService, Profile, RunnableService, Service,
     managed::ServiceFuture,
     migration_ownership::{
         MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
     },
+    runnable::RunnableTask,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -113,7 +114,6 @@ struct Pending {
     reply: oneshot::Sender<io::Result<()>>,
 }
 
-#[cfg(not(feature = "sim"))]
 type Factory = Box<dyn FnOnce() -> io::Result<ServiceFuture> + Send>;
 const CONTROL_CAPACITY: usize = 64;
 
@@ -138,7 +138,6 @@ struct Arrival {
 }
 
 enum Command {
-    #[cfg(not(feature = "sim"))]
     Start {
         id: usize,
         factory: Factory,
@@ -324,7 +323,6 @@ async fn worker_loop(
                 }
             }
             command = commands.recv() => match command {
-                #[cfg(not(feature = "sim"))]
                 Some(Command::Start {id, factory, slot, ready}) => {
                     if residents.contains_key(&id) || retired.contains_key(&id) {
                         let _ = ready.send(Err(io::Error::other("duplicate service identity")));
@@ -542,32 +540,84 @@ impl DataExecutor {
                 }
             }
         }
-        if cfg!(target_os = "linux") && config.profile == Profile::Adaptive && config.workers > 1 {
+        executor.start_coordinator(
+            receiver,
+            cfg!(target_os = "linux") && config.profile == Profile::Adaptive && config.workers > 1,
+        );
+        Ok(executor)
+    }
+
+    fn start_coordinator(&mut self, events: mpsc::Receiver<Event>, migratable: bool) {
+        if migratable {
             let (requests, relocations) = mpsc::channel(1);
             let (observations, observed) = watch::channel(None);
-            executor.control = Some(MigrationHandle { requests, observed });
-            let commands = executor
-                .workers
-                .iter()
-                .map(|w| w.commands.clone())
-                .collect();
-            let slots = executor.workers.iter().map(|w| w.slots.clone()).collect();
-            executor.coordinator = Some(tokio::spawn(coordinate_execution(
-                commands,
-                slots,
-                receiver,
+            self.control = Some(MigrationHandle { requests, observed });
+            self.coordinator = Some(tokio::spawn(coordinate_execution(
+                self.workers
+                    .iter()
+                    .map(|worker| worker.commands.clone())
+                    .collect(),
+                self.workers
+                    .iter()
+                    .map(|worker| worker.slots.clone())
+                    .collect(),
+                events,
                 relocations,
                 observations,
-                executor.shutdown.clone(),
+                self.shutdown.clone(),
             )));
         } else {
-            executor.coordinator = Some(tokio::spawn(async move {
-                let mut receiver = receiver;
-                while receiver.recv().await.is_some() {}
+            self.coordinator = Some(tokio::spawn(async move {
+                let mut events = events;
+                while events.recv().await.is_some() {}
                 Ok(())
             }));
         }
-        Ok(executor)
+    }
+
+    fn start_local_workers(&mut self) -> io::Result<()> {
+        if !self.workers.is_empty() {
+            return Ok(());
+        }
+        let slots = self.config.shard_count()?;
+        let (events, receiver) = mpsc::channel(CONTROL_CAPACITY);
+        for worker in 0..self.config.workers {
+            let (commands, incoming) = mpsc::channel(CONTROL_CAPACITY);
+            self.workers.push(Worker {
+                commands,
+                slots: std::sync::Arc::new(Semaphore::new(slots)),
+                thread: None,
+            });
+            self.local.spawn(worker_loop(
+                worker,
+                incoming,
+                events.clone(),
+                self.shutdown.clone(),
+            ));
+        }
+        self.start_coordinator(receiver, self.workers.len() > 1);
+        Ok(())
+    }
+
+    /// Install an independently addressed runnable, without transferring socket
+    /// ownership or coupling its lifetime to any other runnable on this worker.
+    pub async fn spawn_runnable_on<R: RunnableService>(
+        &mut self,
+        id: usize,
+        worker: usize,
+        runnable: R,
+    ) -> io::Result<()> {
+        self.check_identity(id)?;
+        if self.config.is_current_runtime() {
+            self.start_local_workers()?;
+        }
+        self.check_worker(worker)?;
+        self.spawn_factory(
+            id,
+            worker,
+            Box::new(move || Ok(Box::pin(RunnableTask::new(runnable)))),
+        )
+        .await
     }
 
     #[cfg(not(feature = "sim"))]
@@ -630,7 +680,6 @@ impl DataExecutor {
         }
     }
 
-    #[cfg(not(feature = "sim"))]
     async fn spawn_factory(
         &mut self,
         id: usize,

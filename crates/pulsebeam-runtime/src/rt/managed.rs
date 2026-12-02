@@ -4,7 +4,9 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
+
+use super::RunnableIo;
 
 use crate::net::UdpListener;
 
@@ -17,10 +19,7 @@ pub trait Service: Unpin + 'static {
 /// Resources belonging to one logical service across worker placements.
 pub struct ManagedIo {
     primary: UdpListener,
-    timer: Option<Pin<Box<Sleep>>>,
-    deadline: Option<Instant>,
-    runnable_since: Option<Instant>,
-    scheduling_wait: std::time::Duration,
+    runnable: RunnableIo,
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     fail_detach: bool,
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -31,10 +30,7 @@ impl ManagedIo {
     pub fn new(socket: pulsebeam_udp::UdpSocket) -> Self {
         Self {
             primary: UdpListener::new(socket),
-            timer: None,
-            deadline: None,
-            runnable_since: None,
-            scheduling_wait: std::time::Duration::ZERO,
+            runnable: RunnableIo::default(),
             #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             fail_detach: false,
             #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -50,10 +46,8 @@ impl ManagedIo {
         self.primary.socket()
     }
 
-    /// End a budgeted tick and record only runnable-to-poll delay, excluding idle waits.
     pub fn yield_after_tick(&mut self, cx: &mut Context<'_>) {
-        self.runnable_since = Some(Instant::now());
-        cx.waker().wake_by_ref();
+        self.runnable.yield_after_tick(cx);
     }
 
     pub async fn udp_ready(
@@ -61,18 +55,10 @@ impl ManagedIo {
         deadline: Option<Instant>,
         wait_for_write: bool,
     ) -> io::Result<()> {
-        if self.deadline != deadline {
-            self.timer = None;
-            self.deadline = deadline;
-        }
-        if let Some(deadline) = deadline {
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
-            self.timer
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-        }
         std::future::poll_fn(|cx| {
+            if deadline.is_some_and(|at| at <= Instant::now()) {
+                return Poll::Ready(Ok(()));
+            }
             let Some(socket) = self.primary.active() else {
                 return Poll::Ready(Err(io::Error::other("waiting on detached service")));
             };
@@ -82,29 +68,13 @@ impl ManagedIo {
             if wait_for_write && let Poll::Ready(result) = socket.poll_writable(cx) {
                 return Poll::Ready(result);
             }
-            match self.timer.as_mut() {
-                Some(timer) => timer.as_mut().poll(cx).map(|()| Ok(())),
-                None => Poll::Pending,
-            }
+            self.runnable.poll_deadline(cx, deadline).map(Ok)
         })
         .await
     }
 
     pub fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
-        if self.deadline != deadline {
-            self.timer = None;
-            self.deadline = deadline;
-        }
-        let Some(deadline) = deadline else {
-            return Poll::Pending;
-        };
-        if Instant::now() >= deadline {
-            return Poll::Ready(());
-        }
-        self.timer
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)))
-            .as_mut()
-            .poll(cx)
+        self.runnable.poll_deadline(cx, deadline)
     }
 
     #[cfg(not(feature = "sim"))]
@@ -115,7 +85,7 @@ impl ManagedIo {
         }
         #[cfg(all(target_os = "linux", not(feature = "sim")))]
         {
-            self.timer = None;
+            self.runnable.detach();
             self.primary.detach();
             Ok(())
         }
@@ -168,9 +138,7 @@ impl<S: Service> Future for ManagedService<S> {
     type Output = io::Result<()>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if let Some(since) = this.io.runnable_since.take() {
-            this.io.scheduling_wait = this.io.scheduling_wait.saturating_add(since.elapsed());
-        }
+        this.io.runnable.start_poll();
         this.service.poll_service(&mut this.io, cx)
     }
 }
@@ -190,7 +158,7 @@ impl<S: Service + Send> Transferable for ManagedService<S> {
         self.get_mut().io.attach()
     }
     fn scheduling_wait(&self) -> std::time::Duration {
-        self.io.scheduling_wait
+        self.io.runnable.scheduling_wait()
     }
 }
 

@@ -1,4 +1,4 @@
-"""Verify the executor's transferred future, permits and generation stamps."""
+"""Verify the shared native and simulated runnable ownership transitions."""
 
 from checked_proof import Claim, require, run_claim
 
@@ -8,8 +8,7 @@ BOOTSTRAP_HEADER = "use super::Runnable;\nuse vstd::prelude::*;\n\nverus! {\n"
 REGISTRATION = "(registered && worker == self.expected_worker())"
 
 def compose(ownership, bootstrap):
-    # Audit the native constructor in the same proof as the transfer relation.
-    # The Rust module owns the simulation cfg; neither proof input can vary by cfg.
+    # Audit the common start constructor in the same proof as the transfer relation.
     require(ownership.endswith("}\n") and bootstrap.startswith(BOOTSTRAP_HEADER)
             and bootstrap.endswith("}\n"), "unexpected migration proof fragment")
     return ownership[:-2] + bootstrap[len(BOOTSTRAP_HEADER):]
@@ -30,9 +29,10 @@ if __name__ == "__main__":
         postcondition=REGISTRATION,
         false_postcondition="(worker == self.expected_worker())",
         property_name="affine move, registration-gated install, and generation fencing",
-        domain="arbitrary service and worker IDs and generations, non-clone future and slot payloads",
+        domain="arbitrary runnable and worker IDs and generations, non-clone owner and slot payloads",
         trust=("executor reserves each enqueued start identity before awaiting acknowledgement",
-               "the start factory supplies the sole pinned future and its owned slot",
+               "the start factory supplies the sole pinned owner and its owned slot",
+               "the same worker loop owns polling on native and simulated workers",
                "mailbox consumes the sent owner; failed send drops it",
-               "attach/detach report actual native registration outcome; drop stops polling"),
+               "detach clears runtime-affine waits; attach reports whether polling can resume"),
     ), fragments=(BOOTSTRAP,), compose=compose)

@@ -4,11 +4,9 @@ mod config;
 mod executor;
 mod managed;
 pub mod mesh;
-/// Affine service ownership across native worker handoffs.
+/// Affine service ownership across native and simulated worker handoffs.
 mod migration_ownership {
     include!("migration_ownership.rs");
-
-    #[cfg(not(feature = "sim"))]
     mod bootstrap {
         include!("migration_bootstrap.rs");
     }
@@ -17,6 +15,8 @@ mod monitor;
 pub use monitor::monitor;
 mod process;
 pub mod readiness;
+mod runnable;
+pub use runnable::{RunnableIo, RunnableService};
 
 pub use config::{ExecutionConfig, Profile};
 pub use executor::{
