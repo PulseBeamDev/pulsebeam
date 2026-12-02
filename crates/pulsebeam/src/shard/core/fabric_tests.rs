@@ -1166,12 +1166,8 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn receiver_handoff_staged(&mut self) -> bool {
-        self.execution
-            .registry
-            .resolve_mut(self.receiver)
-            .unwrap()
-            .staged_handoff(self.receiver)
-            .is_some()
+        let receiver = self.execution.registry.resolve_mut(self.receiver).unwrap();
+        receiver.staged_handoff(receiver.ingress).is_some()
     }
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {

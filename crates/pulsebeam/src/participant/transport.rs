@@ -448,11 +448,11 @@ impl RtcDriver {
 
     pub(super) fn staged_handoff(
         &self,
-        participant: crate::keys::ParticipantHandle,
+        destination: crate::route::NodeTransportAddress,
     ) -> Option<Handoff> {
         let scoped = self.scoped_media.as_ref()?;
         Some(Handoff {
-            participant,
+            destination,
             branch: scoped.branch,
             ingress: scoped.ingress,
             id: scoped.id,

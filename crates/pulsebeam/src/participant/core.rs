@@ -629,9 +629,9 @@ impl Connection {
 
     pub(crate) fn staged_handoff(
         &self,
-        participant: crate::keys::ParticipantHandle,
+        destination: crate::route::NodeTransportAddress,
     ) -> Option<super::batcher::Handoff> {
-        self.transport.staged_handoff(participant)
+        self.transport.staged_handoff(destination)
     }
 
     pub(crate) fn dispatch_handoff(

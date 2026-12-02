@@ -15,7 +15,7 @@ pub(crate) trait NetworkEgress {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Handoff {
-    pub participant: crate::keys::ParticipantHandle,
+    pub destination: crate::route::NodeTransportAddress,
     pub branch: crate::shard::router::FabricLocalBranch,
     pub ingress: Option<std::num::NonZeroU64>,
     pub id: u64,

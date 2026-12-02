@@ -91,7 +91,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         pulsebeam_runtime::time::sleep(Duration::from_millis(120)).await;
         assert!(flow.is_open());
         let ticket = Handoff {
-            participant: slotmap::SlotMap::with_key().insert(()),
+            destination: route.address,
             branch: crate::shard::router::FabricLocalBranch::from_scope(
                 pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
             )

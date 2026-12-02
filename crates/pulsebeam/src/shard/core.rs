@@ -116,7 +116,7 @@ pub(crate) struct ShardExecution {
     timers: TimerWheel,
     dirty: DirtyTracker,
     udp_send_batch: GsoSendBatch,
-    tcp_writes: HashMap<ParticipantHandle, (Handoff, crate::ice_tcp::WriterRetirement)>,
+    tcp_writes: HashMap<NodeTransportAddress, (Handoff, crate::ice_tcp::WriterRetirement)>,
     pipeline: EventPipeline,
     quic_data_ready: bool,
     wall: WallAnchor,
@@ -919,11 +919,11 @@ impl ShardCore {
         }
         match &event {
             TcpIngress::WriteCompleted { completion, .. } => {
-                self.execution.finish_tcp_write(completion.ticket);
+                self.execution.finish_tcp_write(route, completion.ticket);
             }
             TcpIngress::Closed { completions, .. } => {
                 for completion in completions {
-                    self.execution.finish_tcp_write(completion.ticket);
+                    self.execution.finish_tcp_write(route, completion.ticket);
                 }
             }
             _ => {}
@@ -1227,7 +1227,7 @@ impl ShardExecution {
         if let Some(handoff) = self
             .registry
             .resolve_mut(key)
-            .and_then(|participant| participant.staged_handoff(key))
+            .and_then(|participant| participant.staged_handoff(participant.ingress))
         {
             let unix_now = self.fabric_unix_time();
             let authorized =
@@ -1235,18 +1235,20 @@ impl ShardExecution {
             if let Some(participant) = self.registry.resolve_mut(key)
                 && let Some(retirement) = participant.dispatch_handoff(handoff, authorized)
             {
-                self.tcp_writes.insert(key, (handoff, retirement));
+                self.tcp_writes
+                    .insert(handoff.destination, (handoff, retirement));
             }
         }
     }
 
-    fn finish_tcp_write(&mut self, ticket: Handoff) {
-        if self
-            .tcp_writes
-            .get(&ticket.participant)
-            .is_some_and(|(active, _)| *active == ticket)
+    fn finish_tcp_write(&mut self, route: crate::ice_tcp::FlowRoute, ticket: Handoff) {
+        if route.address == ticket.destination
+            && self
+                .tcp_writes
+                .get(&ticket.destination)
+                .is_some_and(|(active, _)| *active == ticket)
         {
-            self.tcp_writes.remove(&ticket.participant);
+            self.tcp_writes.remove(&ticket.destination);
         }
     }
 
@@ -1297,10 +1299,11 @@ impl ShardExecution {
             if accepted {
                 crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
             }
-            if let Some(participant) = self.registry.resolve_mut(handoff.participant)
+            if let Some(owner) = self.registry.resolve_transport(handoff.destination)
+                && let Some(participant) = self.registry.resolve_mut(owner)
                 && participant.resolve_handoff(handoff.id, accepted)
             {
-                self.timers.wake(handoff.participant);
+                self.timers.wake(owner);
             }
         }
     }
@@ -1312,7 +1315,10 @@ impl ShardExecution {
         unix_now: Option<u64>,
     ) -> bool {
         use crate::shard::router::FabricOwner;
-        let allowed = match runtime.fabric_handoff_owner(handoff.branch, handoff.participant) {
+        let Some(receiver) = registry.resolve_transport(handoff.destination) else {
+            return false;
+        };
+        let allowed = match runtime.fabric_handoff_owner(handoff.branch, receiver) {
             Some(FabricOwner::Local(publisher)) if registry.is_quic_owner(publisher) => runtime
                 .quic_media_association(handoff.branch.source(), publisher)
                 .zip(unix_now)
@@ -1327,26 +1333,24 @@ impl ShardExecution {
         };
         allowed
             && runtime.fabric_ingress_live(handoff.branch, handoff.ingress)
-            && registry
-                .resolve_mut(handoff.participant)
-                .is_some_and(|receiver| {
-                    receiver.fabric_io_authorized()
-                        && receiver.handoff_pending(handoff.id)
-                        && runtime
-                            .fabric_branch_video_source(handoff.branch)
-                            .is_none_or(|(track, encoding)| {
-                                runtime
-                                    .fabric_branch_target(handoff.branch)
-                                    .is_some_and(|target| {
-                                        receiver.fabric_video_output_selects(
-                                            handoff.branch,
-                                            track,
-                                            encoding,
-                                            target,
-                                        )
-                                    })
-                            })
-                })
+            && registry.resolve_mut(receiver).is_some_and(|receiver| {
+                receiver.fabric_io_authorized()
+                    && receiver.handoff_pending(handoff.id)
+                    && runtime
+                        .fabric_branch_video_source(handoff.branch)
+                        .is_none_or(|(track, encoding)| {
+                            runtime
+                                .fabric_branch_target(handoff.branch)
+                                .is_some_and(|target| {
+                                    receiver.fabric_video_output_selects(
+                                        handoff.branch,
+                                        track,
+                                        encoding,
+                                        target,
+                                    )
+                                })
+                        })
+            })
     }
 
     pub(super) fn sample_viewer_projection(
