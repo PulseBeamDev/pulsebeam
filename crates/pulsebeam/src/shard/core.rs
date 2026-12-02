@@ -110,6 +110,7 @@ struct PublisherPath {
     output: mailbox::Receiver<PublisherOutput>,
     to_shard: mailbox::Sender<PublisherOutput>,
     owner: Option<RegisteredPublisher>,
+    deferred_promotion: Option<(ParticipantHandle, FabricSourceHandle)>,
     udp: Option<Box<GsoSendBatch>>,
     pending: Option<PublisherOutput>,
 }
@@ -187,6 +188,7 @@ impl ShardCore {
             output,
             to_shard,
             owner: None,
+            deferred_promotion: None,
             udp: None,
             pending: None,
         }));
@@ -1281,6 +1283,13 @@ impl ShardExecution {
         {
             return;
         }
+        // Inline UDP batches do not identify the generating connection.
+        // A promoted owner must have no outstanding writes in that batch.
+        if !self.udp_send_batch.is_empty() {
+            path.deferred_promotion = Some((handle, source));
+            return;
+        }
+        path.deferred_promotion = None;
         let Some(binding) = self.registry.rtc_binding(handle) else {
             return;
         };
@@ -1327,6 +1336,15 @@ impl ShardExecution {
         let Some(udp) = &mut path.udp else {
             return;
         };
+        // Retained output is read after join, so a final authentication cannot
+        // be enqueued behind the terminal marker.
+        let closing = path.owner.as_mut().and_then(|owner| {
+            if owner.retiring || owner.closed_announced || !owner.link.joined() {
+                return None;
+            }
+            owner.closed_announced = true;
+            Some(owner.who)
+        });
         let mut can_flush = udp.is_empty();
         if !can_flush {
             udp.flush_checked(socket, Instant::now(), |_| false);
@@ -1349,18 +1367,8 @@ impl ShardExecution {
         if can_flush && !udp.is_empty() {
             udp.flush_checked(socket, Instant::now(), |_| false);
         }
-        if let Some(owner) = path
-            .owner
-            .as_mut()
-            .filter(|owner| !owner.retiring && !owner.closed_announced)
-            && owner.link.joined()
-        {
-            owner.closed_announced = true;
-            self.pipeline
-                .push_shard_event(ShardEvent::ParticipantClosed {
-                    participant: owner.who.participant_id,
-                    connection_id: owner.who.connection_id,
-                });
+        if let Some(who) = closing {
+            self.pipeline.publisher_owner_closed(who);
         }
     }
 
@@ -2448,6 +2456,8 @@ impl ShardExecution {
         }
         let (connection, address) = (owner.who.connection_id, owner.address);
         path.owner = None;
+        // The join proves the old producer cannot append behind this drain.
+        let _ = path.output.try_recv();
         self.retire_rtc_binding(connection, address);
         true
     }
@@ -4459,7 +4469,6 @@ impl ShardExecution {
                     source_shard,
                 }) => {
                     let Some(address) = self.registry.authenticated_address(participant_key) else {
-                        debug_assert!(false, "authenticated participant must still be registered");
                         continue;
                     };
                     self.registry.authenticate_addr(source, address);
@@ -5393,6 +5402,14 @@ impl ShardExecution {
             self.flush_udp(udp);
         }
         let mut can_submit = self.udp_send_batch.is_empty();
+        if can_submit
+            && let Some((handle, source)) = self
+                .publisher_path
+                .as_mut()
+                .and_then(|path| path.deferred_promotion.take())
+        {
+            self.register_attached_publisher(handle, source);
+        }
         self.dirty.begin_phase();
         let data_time = crate::participant::data_fabric::DataTime::from_reference(
             self.global_clock.as_mut().and_then(|clock| clock.now(now)),

@@ -337,6 +337,7 @@ pub(crate) struct RtcDriver {
     pending_tcp_write: Option<(FlowRoute, Handoff)>,
     pending_udp_write: Option<Handoff>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
+    retiring_tcp_writers: Vec<crate::ice_tcp::WriterRetirement>,
     pending_tcp: VecDeque<TcpPacket>,
     pending_ingress: VecDeque<PendingIngress>,
     pending_mutations: VecDeque<TransportMutation>,
@@ -394,6 +395,7 @@ impl RtcDriver {
             pending_tcp_write: None,
             pending_udp_write: None,
             tcp_flows: HashMap::new(),
+            retiring_tcp_writers: Vec::new(),
             pending_tcp: VecDeque::new(),
             pending_ingress: VecDeque::new(),
             pending_mutations: VecDeque::new(),
@@ -415,7 +417,21 @@ impl RtcDriver {
     }
 
     pub(super) fn tcp_writers(&self) -> Vec<crate::ice_tcp::WriterRetirement> {
-        self.tcp_flows.values().map(TcpFlow::retirement).collect()
+        self.retiring_tcp_writers
+            .iter()
+            .cloned()
+            .chain(self.tcp_flows.values().map(TcpFlow::retirement))
+            .filter(|writer| !writer.is_retired())
+            .collect()
+    }
+
+    fn retire_writer(writers: &mut Vec<crate::ice_tcp::WriterRetirement>, flow: TcpFlow) {
+        writers.retain(|writer| !writer.is_retired());
+        let retiring = flow.retirement();
+        drop(flow);
+        if !retiring.is_retired() {
+            writers.push(retiring);
+        }
     }
 
     pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
@@ -435,7 +451,14 @@ impl RtcDriver {
         if !matches!(change.decide(current), Update::Install(_)) {
             return false;
         }
-        entry.insert_entry(flow);
+        match entry {
+            Entry::Vacant(entry) => {
+                entry.insert(flow);
+            }
+            Entry::Occupied(mut entry) => {
+                Self::retire_writer(&mut self.retiring_tcp_writers, entry.insert(flow));
+            }
+        }
         true
     }
 
@@ -443,7 +466,7 @@ impl RtcDriver {
         if let Entry::Occupied(entry) = self.tcp_flows.entry(route.remote)
             && Change::Withdraw(route).decide(Some(&entry.get().route)) == Update::Clear
         {
-            entry.remove();
+            Self::retire_writer(&mut self.retiring_tcp_writers, entry.remove());
         }
     }
 
@@ -1574,7 +1597,9 @@ impl RtcDriver {
         self.input_observation = None;
         self.udp_packets.discard();
         self.pending_tcp.clear();
-        self.tcp_flows.clear();
+        for (_, flow) in self.tcp_flows.drain() {
+            Self::retire_writer(&mut self.retiring_tcp_writers, flow);
+        }
         self.pending_tcp_write = None;
         self.pending_udp_write = None;
         self.scoped_media = None;
@@ -1649,10 +1674,20 @@ mod tests {
             receive_and_drain(&mut transport);
             assert!(original_output.try_recv().is_ok());
             transport.retire_tcp_flow(original);
+            assert_eq!(
+                transport.tcp_writers().len(),
+                1,
+                "cancellation does not retire the writer"
+            );
             let (replacement, mut replacement_output) =
                 crate::ice_tcp::fixture(address, local, remote, 4);
             let replacement_route = replacement.route;
             assert!(transport.bind_tcp_flow(replacement));
+            assert_eq!(
+                transport.tcp_writers().len(),
+                2,
+                "a move must retain both receipts"
+            );
             receive_and_drain(&mut transport);
             assert!(replacement_output.try_recv().is_err());
             // Late close and frame events cannot retire or feed a successor.

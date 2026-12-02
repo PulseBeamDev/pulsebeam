@@ -151,6 +151,16 @@ impl EventPipeline {
         }
     }
 
+    pub(super) fn publisher_owner_closed(&mut self, who: ParticipantBinding) {
+        self.participant_events
+            .push_back(ParticipantEvent::Lifecycle(
+                ParticipantLifecycleEvent::Exited {
+                    participant_id: who.participant_id,
+                    connection_id: who.connection_id,
+                },
+            ));
+    }
+
     pub fn pop_participant_event(&mut self) -> Option<ParticipantEvent> {
         self.participant_events.pop_front()
     }
@@ -540,6 +550,35 @@ mod tests {
         );
 
         assert!(pipeline.pop_publication().is_none());
+        assert!(pipeline.pop_participant_event().is_none());
+    }
+
+    #[test]
+    fn registered_close_follows_final_path_observation_once() {
+        let who = identity();
+        let source = "127.0.0.1:2345".parse().unwrap();
+        let destination = "127.0.0.1:3456".parse().unwrap();
+        let mut final_output = EventPipeline::with_capacity(2);
+        let mut sink = final_output.participant_sink(who);
+        sink.connected(source, destination, crate::id::ShardId::new(0));
+        sink.exit();
+
+        let mut pipeline = EventPipeline::with_capacity(2);
+        pipeline.absorb_publisher_output(&mut final_output);
+        pipeline.publisher_owner_closed(who);
+        assert!(pipeline.pop_shard_event().is_none());
+        assert!(matches!(
+            pipeline.pop_participant_event(),
+            Some(ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Connected {
+                source: observed, ..
+            })) if observed == source
+        ));
+        assert!(matches!(
+            pipeline.pop_participant_event(),
+            Some(ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Exited {
+                connection_id, ..
+            })) if connection_id == who.connection_id
+        ));
         assert!(pipeline.pop_participant_event().is_none());
     }
 

@@ -612,11 +612,8 @@ impl ParticipantRegistry {
     /// Reports the route address so the shard can tell control which flow to
     /// pin in the steering map.
     pub fn authenticated_address(&self, key: ParticipantHandle) -> Option<NodeTransportAddress> {
-        let Some(meta) = self.participants.get(key) else {
-            debug_assert!(false, "authenticated participant must still be registered");
-            return None;
-        };
-        Some(meta.ingress())
+        let address = self.participants.get(key)?.ingress();
+        (self.resolve_transport(address) == Some(key)).then_some(address)
     }
 
     pub fn drain_pending_close(
