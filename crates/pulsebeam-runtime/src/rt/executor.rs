@@ -352,10 +352,10 @@ async fn worker_loop(
                             let event = if returning { Event::Rejected(stamp) } else { Event::Moved(stamp) };
                             retired.remove(&id);
                             drop(arrival.rollback);
+                            install(owner, &mut residents, &mut tasks, &shutdown);
                             if events.send(event).await.is_err() {
                                 break Err(io::Error::other("execution coordinator stopped during handoff"));
                             }
-                            install(owner, &mut residents, &mut tasks, &shutdown);
                         }
                         Err(error) => {
                             if let Some(rollback) = arrival.rollback {
