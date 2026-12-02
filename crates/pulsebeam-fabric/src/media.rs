@@ -8,6 +8,7 @@ const REORDER_GRACE: Duration = Duration::from_millis(25);
 const GAP_LIMIT: usize = 16;
 
 pub mod dependency;
+pub mod emission;
 pub mod expectation;
 pub mod reliable;
 pub mod repair;

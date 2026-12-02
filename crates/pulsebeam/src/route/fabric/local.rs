@@ -9,14 +9,18 @@ use pulsebeam_core::{
         Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionEvidence, Qualified,
     },
     fabric::{
-        ExtensionKind, FabricPacket, MAJOR, Profile, REGISTRY_REVISION, WireError,
+        ExtensionKind, FabricPacket, Profile, WireError,
         media_source::{IdentityAdmission, MediaIdentity, Rejected},
         wan::OmissionRun,
     },
 };
 pub(crate) use pulsebeam_fabric::media::dependency::BasePacket;
+pub use pulsebeam_fabric::media::emission::Emission;
 use pulsebeam_fabric::media::{
-    dependency::{DependencyEvidence, measurement_evidence, qualify_h264_base, vp9_projection},
+    dependency::{
+        DependencyEvidence, StreamFacts, dd_structure, measurement_evidence, qualify_h264_base,
+        vp9_projection,
+    },
     repair::Repairs,
 };
 use pulsebeam_runtime::time::{Duration, Instant};
@@ -112,145 +116,6 @@ pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
 const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
 const DD_REORDER_POSITIONS: u64 = 16;
 
-/// Fixed at source installation. `extensions` describes the full possible
-/// emission set even when a particular packet carries none of those hints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Emission {
-    profile: Profile,
-    mask: u16,
-    minimum_revision: u8,
-    required_av1_dd: bool,
-}
-
-impl Emission {
-    pub(crate) const DATA: Self = Self {
-        profile: Profile::Data,
-        mask: 0,
-        minimum_revision: 0,
-        required_av1_dd: false,
-    };
-
-    pub(crate) const fn data(record_dd: bool) -> Self {
-        if record_dd {
-            let kind = ExtensionKind::DependencyDescriptor;
-            Self {
-                profile: Profile::Data,
-                mask: kind.bit(),
-                minimum_revision: kind.minimum_revision(),
-                required_av1_dd: false,
-            }
-        } else {
-            Self::DATA
-        }
-    }
-
-    pub fn new(profile: Profile, extensions: &[ExtensionKind]) -> Option<Self> {
-        let mut mask = 0;
-        let mut minimum_revision = 0;
-        for &kind in extensions {
-            if !kind.is_permitted_on(profile) {
-                return None;
-            }
-            mask |= bit(kind);
-            minimum_revision = minimum_revision.max(kind.minimum_revision());
-        }
-        Some(Self {
-            profile,
-            mask,
-            minimum_revision,
-            required_av1_dd: false,
-        })
-    }
-
-    pub(crate) const fn profile(self) -> Profile {
-        self.profile
-    }
-
-    pub(crate) fn includes(self, kind: ExtensionKind) -> bool {
-        self.mask & bit(kind) != 0
-    }
-
-    pub(crate) fn carries_video_dd(self) -> bool {
-        self.profile.is_video() && self.includes(ExtensionKind::DependencyDescriptor)
-    }
-
-    pub(crate) fn with_required_av1_dd(mut self) -> Option<Self> {
-        if self.profile != Profile::Av1 || !self.carries_video_dd() {
-            return None;
-        }
-        self.required_av1_dd = true;
-        Some(self)
-    }
-
-    pub(crate) fn selects_dd_encoding(self) -> bool {
-        match self.profile {
-            Profile::Av1 => self.required_av1_dd,
-            Profile::H264 | Profile::Vp8 | Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data | Profile::Opus => false,
-        }
-    }
-
-    pub(crate) fn supports_wan_rtp(self) -> bool {
-        match self.profile {
-            Profile::Opus | Profile::H264 => true,
-            // WAN source metadata carries the extension set, not the AV1 DD guarantee.
-            Profile::Av1 => !self.required_av1_dd,
-            Profile::Vp8 => !self.carries_video_dd(),
-            Profile::Vp9 => self.carries_video_dd(),
-            Profile::Data => false,
-        }
-    }
-
-    pub(crate) fn supports_wan_video_projection(self) -> bool {
-        matches!(self.profile, Profile::H264 | Profile::Vp9) && self.carries_video_dd()
-    }
-
-    pub(crate) const fn wire_profile(self) -> (u8, u16) {
-        (self.profile as u8, self.mask)
-    }
-
-    pub(crate) fn from_wire_profile(pt: u8, mask: u16, major: u8, revision: u8) -> Option<Self> {
-        let profile = Profile::from_pt(pt).ok()?;
-        let mut minimum_revision = 0;
-        for id in 0_u8..16 {
-            if mask & (1 << id) == 0 {
-                continue;
-            }
-            let kind = ExtensionKind::from_id(id).ok()?;
-            if !kind.is_permitted_on(profile) {
-                return None;
-            }
-            minimum_revision = minimum_revision.max(kind.minimum_revision());
-        }
-        let emission = Self {
-            profile,
-            mask,
-            minimum_revision,
-            required_av1_dd: false,
-        };
-        emission.fits_registry(major, revision).then_some(emission)
-    }
-
-    pub(crate) fn fits_registry(self, major: u8, revision: u8) -> bool {
-        major == MAJOR && (self.minimum_revision..=REGISTRY_REVISION).contains(&revision)
-    }
-
-    pub(crate) fn accepts(self, packet: &OwnedPacket) -> bool {
-        packet.header().profile == self.profile
-            && packet
-                .extensions()
-                .all(|ext| self.mask & bit(ext.kind) != 0)
-    }
-
-    pub(crate) fn fits(self, receiver: Self) -> bool {
-        self.profile == receiver.profile && self.mask & !receiver.mask == 0
-    }
-}
-
-fn bit(kind: ExtensionKind) -> u16 {
-    1 << kind as u8
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rejection {
     Binding,
@@ -268,7 +133,7 @@ pub struct Offers {
     pub omitted: usize,
     pub suspended: usize,
     pub awaiting_entry: usize,
-    pub(crate) dd_structure: Option<crate::rtp::normalize::StreamFacts>,
+    pub(crate) dd_structure: Option<StreamFacts>,
     pub(crate) dd_sample: DecodeTargetSample,
     pub(crate) admitted_endpoint: Option<(u64, usize)>,
 }
@@ -417,44 +282,6 @@ impl SourceEvidence {
             })
             .map_err(|_| Rejection::InvalidDescriptor)
     }
-}
-
-fn dd_structure(
-    emission: Emission,
-    (qualified, frame): &(Qualified, FrameStatus),
-) -> Option<crate::rtp::normalize::StreamFacts> {
-    use crate::rtp::{monitor::MAX_LADDER_TARGETS, normalize::StreamFacts};
-    let descriptor = &qualified.descriptor;
-    let structure = descriptor.attached_structure.as_ref()?;
-    if !emission.selects_dd_encoding()
-        || !matches!(frame, FrameStatus::Resolved(_))
-        || !descriptor.start_of_frame
-        || !descriptor.frame_dependencies.frame_diffs.is_empty()
-        || (matches!(emission.profile(), Profile::H264 | Profile::Vp8)
-            && structure.spatial_layer_count() != 1)
-    {
-        return None;
-    }
-    let facts = StreamFacts::from_structure(structure);
-    if emission.profile() == Profile::Vp9 {
-        let count = usize::from(structure.decode_target_count);
-        let heights = facts.decode_target_heights?;
-        if !(2..=MAX_LADDER_TARGETS).contains(&count)
-            || structure.spatial_layer_count() < 2
-            || structure
-                .templates
-                .iter()
-                .any(|template| template.temporal_id != 0)
-            || heights.get(..count)?.contains(&0)
-        {
-            return Some(StreamFacts {
-                decode_targets: Some(1),
-                decode_target_heights: Some([0; MAX_LADDER_TARGETS]),
-                temporal_only: Some(false),
-            });
-        }
-    }
-    Some(facts)
 }
 
 fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) -> bool {
@@ -652,7 +479,7 @@ impl SourceFanout {
                 return None;
             }
         }
-        if self.emission.mask & bit(ExtensionKind::DependencyDescriptor) != 0 {
+        if self.emission.includes(ExtensionKind::DependencyDescriptor) {
             self.evidence.get_or_insert_with(Box::default);
         }
         Some(self.branches.insert(Branch {

@@ -1,4 +1,7 @@
-use pulsebeam_core::{dd::DependencyDescriptorWriter, fabric::Header};
+use pulsebeam_core::{
+    dd::DependencyDescriptorWriter,
+    fabric::{Header, MAJOR, REGISTRY_REVISION},
+};
 
 use super::*;
 

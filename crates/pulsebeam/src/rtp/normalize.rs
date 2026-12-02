@@ -9,77 +9,10 @@
 //! reads the result and never writes to it, so the two can run on different
 //! nodes without either duplicating the other's work.
 
-use pulsebeam_core::dd::{
-    DdReadError, DecodeTargetIndication, DependencyDescriptorReader, TemplateDependencyStructure,
-    read_mandatory,
-};
-
-use crate::rtp::monitor::MAX_LADDER_TARGETS;
+use pulsebeam_core::dd::{DdReadError, DependencyDescriptorReader, read_mandatory};
+pub use pulsebeam_fabric::media::dependency::StreamFacts;
 
 use crate::rtp::{RtpPacket, cache::PACKET_WINDOW_CAPACITY, cache::PacketWindow};
-
-/// What normalizing a packet taught us about its stream.
-///
-/// These are the sender's *declarations*, not our measurements: they are
-/// identical on every node that sees the stream, which is exactly why a
-/// downstream shard must never re-derive them.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct StreamFacts {
-    /// Decode targets the Dependency Descriptor structure advertises, present
-    /// only once a scalable keyframe has taught the structure.
-    pub decode_targets: Option<u8>,
-    /// Output height for each known decode target. Zero means the structure
-    /// cannot establish the target's spatial resolution.
-    pub decode_target_heights: Option<[u16; MAX_LADDER_TARGETS]>,
-    /// All decode targets use one spatial layer; the encoding's measured height
-    /// can stand in when the DD structure omits explicit resolutions.
-    pub temporal_only: Option<bool>,
-}
-
-impl StreamFacts {
-    pub(crate) fn from_structure(structure: &TemplateDependencyStructure) -> Self {
-        Self {
-            decode_targets: Some(structure.decode_target_count),
-            decode_target_heights: Some(decode_target_heights(structure)),
-            temporal_only: Some(
-                structure.spatial_layer_count() == 1 && structure.resolutions.is_empty(),
-            ),
-        }
-    }
-}
-
-fn decode_target_heights(structure: &TemplateDependencyStructure) -> [u16; MAX_LADDER_TARGETS] {
-    let mut heights = [0; MAX_LADDER_TARGETS];
-    for (dt, height) in heights.iter_mut().enumerate() {
-        if dt >= usize::from(structure.decode_target_count) {
-            break;
-        }
-        let mut known = true;
-        for template in &structure.templates {
-            if template
-                .dtis
-                .get(dt)
-                .is_some_and(|dti| *dti != DecodeTargetIndication::NotPresent)
-            {
-                if let Some(resolution) =
-                    structure.resolutions.get(usize::from(template.spatial_id))
-                {
-                    *height = (*height).max(resolution.height);
-                } else if structure.spatial_layer_count() == 1 {
-                    // Nonzero marks a real target; the allocator uses the
-                    // encoding's measured height for a single spatial layer.
-                    *height = 1;
-                } else {
-                    known = false;
-                }
-            }
-        }
-        if !known {
-            *height = 0;
-        }
-    }
-    heights
-}
 
 pub struct Normalization {
     pub first: Option<(RtpPacket, StreamFacts)>,
@@ -385,8 +318,10 @@ impl StreamNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulsebeam_core::dd::RawDependencyDescriptor;
     use pulsebeam_core::dd::temporal::TemporalDdSource;
+    use pulsebeam_core::dd::{
+        DecodeTargetIndication, RawDependencyDescriptor, TemplateDependencyStructure,
+    };
 
     fn packet(seq: u64, raw: RawDependencyDescriptor) -> RtpPacket {
         let mut packet = RtpPacket {
@@ -426,7 +361,10 @@ mod tests {
             }
             structure.templates.push(template);
         }
-        assert_eq!(decode_target_heights(&structure), [180, 180, 720]);
+        assert_eq!(
+            StreamFacts::from_structure(&structure).decode_target_heights,
+            Some([180, 180, 720])
+        );
         let mut writer = pulsebeam_core::dd::DependencyDescriptorWriter::new();
         let mut normalizer = StreamNormalizer::default();
         let mut high = None;
@@ -519,7 +457,10 @@ mod tests {
             );
         }
         structure.resolutions.pop();
-        assert_eq!(decode_target_heights(&structure), [180, 180, 0]);
+        assert_eq!(
+            StreamFacts::from_structure(&structure).decode_target_heights,
+            Some([180, 180, 0])
+        );
     }
 
     #[test]

@@ -361,7 +361,7 @@ impl StreamStats {
 
 /// Decode-target rungs the allocator ladder tracks per encoding (L1T3 tops out
 /// at three temporal targets).
-pub const MAX_LADDER_TARGETS: usize = 3;
+pub use pulsebeam_fabric::media::dependency::MAX_LADDER_TARGETS;
 
 #[derive(Debug)]
 pub struct StreamMonitor {

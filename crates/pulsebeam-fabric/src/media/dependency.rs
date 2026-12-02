@@ -4,13 +4,117 @@ use std::ops::Range;
 
 use pulsebeam_core::{
     dd::{
-        DdReadError, TemplateDependencyStructure,
+        DdReadError, DecodeTargetIndication, TemplateDependencyStructure,
         evidence::{
             FrameStatus, Frames, ProjectionContext, ProjectionEvidence, Qualified, SourceContext,
         },
     },
     fabric::Profile,
 };
+
+use super::emission::Emission;
+
+pub const MAX_LADDER_TARGETS: usize = 3;
+
+/// What normalizing a packet taught us about its stream.
+///
+/// These are the sender's *declarations*, not our measurements: they are
+/// identical on every node that sees the stream, which is exactly why a
+/// downstream shard must never re-derive them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StreamFacts {
+    /// Decode targets the Dependency Descriptor structure advertises, present
+    /// only once a scalable keyframe has taught the structure.
+    pub decode_targets: Option<u8>,
+    /// Output height for each known decode target. Zero means the structure
+    /// cannot establish the target's spatial resolution.
+    pub decode_target_heights: Option<[u16; MAX_LADDER_TARGETS]>,
+    /// All decode targets use one spatial layer; the encoding's measured height
+    /// can stand in when the DD structure omits explicit resolutions.
+    pub temporal_only: Option<bool>,
+}
+
+impl StreamFacts {
+    pub fn from_structure(structure: &TemplateDependencyStructure) -> Self {
+        Self {
+            decode_targets: Some(structure.decode_target_count),
+            decode_target_heights: Some(decode_target_heights(structure)),
+            temporal_only: Some(
+                structure.spatial_layer_count() == 1 && structure.resolutions.is_empty(),
+            ),
+        }
+    }
+}
+
+fn decode_target_heights(structure: &TemplateDependencyStructure) -> [u16; MAX_LADDER_TARGETS] {
+    let mut heights = [0; MAX_LADDER_TARGETS];
+    for (dt, height) in heights.iter_mut().enumerate() {
+        if dt >= usize::from(structure.decode_target_count) {
+            break;
+        }
+        let mut known = true;
+        for template in &structure.templates {
+            if template
+                .dtis
+                .get(dt)
+                .is_some_and(|dti| *dti != DecodeTargetIndication::NotPresent)
+            {
+                if let Some(resolution) =
+                    structure.resolutions.get(usize::from(template.spatial_id))
+                {
+                    *height = (*height).max(resolution.height);
+                } else if structure.spatial_layer_count() == 1 {
+                    // Nonzero marks a real target; the allocator uses the
+                    // encoding's measured height for a single spatial layer.
+                    *height = 1;
+                } else {
+                    known = false;
+                }
+            }
+        }
+        if !known {
+            *height = 0;
+        }
+    }
+    heights
+}
+
+pub fn dd_structure(
+    emission: Emission,
+    (qualified, frame): &(Qualified, FrameStatus),
+) -> Option<StreamFacts> {
+    let descriptor = &qualified.descriptor;
+    let structure = descriptor.attached_structure.as_ref()?;
+    if !emission.selects_dd_encoding()
+        || !matches!(frame, FrameStatus::Resolved(_))
+        || !descriptor.start_of_frame
+        || !descriptor.frame_dependencies.frame_diffs.is_empty()
+        || (matches!(emission.profile(), Profile::H264 | Profile::Vp8)
+            && structure.spatial_layer_count() != 1)
+    {
+        return None;
+    }
+    let facts = StreamFacts::from_structure(structure);
+    if emission.profile() == Profile::Vp9 {
+        let count = usize::from(structure.decode_target_count);
+        let heights = facts.decode_target_heights?;
+        if !(2..=MAX_LADDER_TARGETS).contains(&count)
+            || structure.spatial_layer_count() < 2
+            || structure
+                .templates
+                .iter()
+                .any(|template| template.temporal_id != 0)
+            || heights.get(..count)?.contains(&0)
+        {
+            return Some(StreamFacts {
+                decode_targets: Some(1),
+                decode_target_heights: Some([0; MAX_LADDER_TARGETS]),
+                temporal_only: Some(false),
+            });
+        }
+    }
+    Some(facts)
+}
 
 #[derive(Default)]
 pub struct DependencyEvidence {
