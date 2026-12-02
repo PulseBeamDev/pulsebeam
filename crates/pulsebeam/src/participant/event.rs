@@ -144,7 +144,10 @@ pub(crate) trait ParticipantSink {
         None
     }
 
-    fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
+    fn sender_report_time(
+        &self,
+        _at: pulsebeam_runtime::time::Instant,
+    ) -> Option<pulsebeam_rtc::SenderReportTime> {
         None
     }
 

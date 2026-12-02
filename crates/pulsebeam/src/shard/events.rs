@@ -246,8 +246,11 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
         publisher.clock_control(control, now, reference)
     }
 
-    fn media_clock(&self) -> Option<&crate::clock::reference::ShardClock> {
-        self.media_clock
+    fn sender_report_time(
+        &self,
+        at: pulsebeam_runtime::time::Instant,
+    ) -> Option<pulsebeam_rtc::SenderReportTime> {
+        self.media_clock?.sender_report_time(at)
     }
 
     #[inline]
