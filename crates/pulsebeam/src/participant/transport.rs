@@ -8,8 +8,8 @@ use ahash::{HashMap, HashMapExt};
 #[cfg(test)]
 use bytes::Bytes;
 use pulsebeam_rtc::{
-    AcceptedConnection, AuthenticatedPath, DataMessage, Event, NetworkInput, NetworkProtocol,
-    Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
+    AcceptedConnection, AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput,
+    NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::net::RecvPacketBatch;
 use pulsebeam_runtime::time::Instant;
@@ -1307,6 +1307,12 @@ impl RtcDriver {
                 let source_shard = pending.source_shard;
                 let batch = &mut pending.batch;
                 let (remote, local, received_at) = (batch.src, batch.dst, batch.received_at);
+                let ecn = batch.ecn.map(|ecn| match ecn {
+                    pulsebeam_udp::Ecn::NotEct => EcnCodepoint::NotEct,
+                    pulsebeam_udp::Ecn::Ect1 => EcnCodepoint::Ect1,
+                    pulsebeam_udp::Ecn::Ect0 => EcnCodepoint::Ect0,
+                    pulsebeam_udp::Ecn::Ce => EcnCodepoint::Ce,
+                });
                 let Some(packet) = batch.next_packet() else {
                     self.pending_ingress.pop_front();
                     return IngressResult::Empty;
@@ -1321,7 +1327,7 @@ impl RtcDriver {
                     NetworkInput::Udp {
                         local,
                         remote,
-                        ecn: None,
+                        ecn,
                         payload: rtc_bytes(packet),
                     },
                 )

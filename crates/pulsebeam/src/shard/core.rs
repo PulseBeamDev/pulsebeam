@@ -5029,6 +5029,7 @@ mod wrong_owner_tests {
             len,
             transport: Transport::Udp(UdpMode::Scalar),
             received_at: pulsebeam_runtime::net::ReceiveTime::now(),
+            ecn: None,
             offset: 0,
         });
 
@@ -5076,6 +5077,7 @@ mod wrong_owner_tests {
                 len,
                 transport: Transport::Udp(UdpMode::Scalar),
                 received_at: pulsebeam_runtime::net::ReceiveTime::now(),
+                ecn: None,
                 offset: 0,
             },
             &router,

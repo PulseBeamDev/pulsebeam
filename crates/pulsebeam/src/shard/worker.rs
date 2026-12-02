@@ -18,7 +18,7 @@ use std::{sync::Arc, time::Duration};
 use crate::clock::WallAnchor;
 
 use pulsebeam_queue as mailbox;
-use pulsebeam_runtime::net::{self, RecvPacketBatch};
+use pulsebeam_runtime::net::{self, OwnedUdpDatagram, RecvPacketBatch};
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
@@ -214,7 +214,7 @@ pub(crate) enum ShardFrame {
     },
     QuicIngress {
         shard: ShardId,
-        datagram: NativeDatagram,
+        datagram: OwnedUdpDatagram,
     },
     Fabric(crate::route::fabric::ShardOffer),
     FabricDataExpectation(crate::route::fabric::ShardDataExpectation),
@@ -230,37 +230,6 @@ pub(crate) enum ShardFrame {
         address: crate::route::NodeRouteAddress,
         packet: crate::participant::reverse::ReversePacket,
     },
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NativeDatagram {
-    source: std::net::SocketAddr,
-    destination: std::net::SocketAddr,
-    received_at: net::ReceiveTime,
-    ecn: Option<pulsebeam_udp::Ecn>,
-    payload: Box<[u8]>,
-}
-
-impl NativeDatagram {
-    fn new(item: pulsebeam_udp::ReceivedDatagram<'_>) -> Self {
-        Self {
-            source: item.source,
-            destination: item.destination,
-            received_at: item.received_at,
-            ecn: item.ecn,
-            payload: item.payload.into(),
-        }
-    }
-
-    fn as_received(&self) -> pulsebeam_udp::ReceivedDatagram<'_> {
-        pulsebeam_udp::ReceivedDatagram {
-            source: self.source,
-            destination: self.destination,
-            received_at: self.received_at,
-            ecn: self.ecn,
-            payload: &self.payload,
-        }
-    }
 }
 
 pub(crate) struct RenewalToken(pub(crate) String);
@@ -383,10 +352,8 @@ pub(crate) fn send_link_frame(
             if tx.local_delivery_tag() != Some(shard_tag(*shard)) {
                 return false;
             }
-            (
-                datagram.received_at.monotonic,
-                Some(datagram.received_at.wall),
-            )
+            let received_at = datagram.received_at();
+            (received_at.monotonic, Some(received_at.wall))
         }
         ShardFrame::Fabric(offer) => (offer.arrival, None),
         ShardFrame::FabricDataExpectation(notice) => {
@@ -925,7 +892,7 @@ impl ShardWorker {
                 for datagram in batch.iter() {
                     match classify_udp(datagram.payload, quic_shards) {
                         Some(UdpDestination::Rtc) => {
-                            append_owned_udp(&mut self.recv_batch, mode, datagram);
+                            net::append_udp(&mut self.recv_batch, mode, datagram);
                         }
                         Some(UdpDestination::Quic(shard)) if native_budget != 0 => {
                             native_budget = native_budget.saturating_sub(1);
@@ -934,7 +901,7 @@ impl ShardWorker {
                                     shard,
                                     ShardFrame::QuicIngress {
                                         shard,
-                                        datagram: NativeDatagram::new(datagram),
+                                        datagram: OwnedUdpDatagram::new(datagram),
                                     },
                                 );
                             } else if let Some(quic) = &mut self.quic {
@@ -1046,89 +1013,10 @@ impl ShardWorker {
     }
 }
 
-fn append_owned_udp(
-    out: &mut Vec<RecvPacketBatch>,
-    mode: net::UdpMode,
-    datagram: pulsebeam_udp::ReceivedDatagram<'_>,
-) {
-    let len = datagram.payload.len();
-    if mode == net::UdpMode::Batch
-        && len > 0
-        && let Some(previous) = out.last_mut()
-        && previous.src == datagram.source
-        && previous.dst == datagram.destination
-        && previous.transport == net::Transport::Udp(mode)
-        && previous.received_at == datagram.received_at
-        && previous.offset == 0
-        && previous.stride == len
-        && previous.len.div_ceil(previous.stride) < net::UDP_MAX_GSO_SEGMENTS
-        && previous.len.saturating_add(len) <= net::MAX_UDP_GSO_PAYLOAD_SIZE
-    {
-        previous.buf.extend_from_slice(datagram.payload);
-        previous.len = previous.len.saturating_add(len);
-        return;
-    }
-    out.push(RecvPacketBatch {
-        src: datagram.source,
-        dst: datagram.destination,
-        buf: datagram.payload.to_vec(),
-        stride: len.max(1),
-        len,
-        transport: net::Transport::Udp(mode),
-        received_at: datagram.received_at,
-        offset: 0,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shard::recorder::MetricSeries;
-
-    #[test]
-    fn owned_udp_handoff_preserves_bounded_batches_and_arrival_identity() {
-        let mut out = Vec::new();
-        let payload = [7; 800];
-        let datagram = pulsebeam_udp::ReceivedDatagram {
-            source: "127.0.0.1:1000".parse().unwrap(),
-            destination: "127.0.0.1:2000".parse().unwrap(),
-            payload: &payload,
-            received_at: net::ReceiveTime::now(),
-            ecn: None,
-        };
-        for _ in 0..=net::UDP_MAX_GSO_SEGMENTS {
-            append_owned_udp(&mut out, net::UdpMode::Batch, datagram);
-        }
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].len, payload.len() * net::UDP_MAX_GSO_SEGMENTS);
-        assert_eq!(out[1].len, payload.len());
-        assert_eq!(out[0].received_at, datagram.received_at);
-        for _ in 0..net::UDP_MAX_GSO_SEGMENTS {
-            assert_eq!(out[0].next_packet().unwrap(), payload);
-        }
-        assert!(out[0].next_packet().is_none());
-        let later = pulsebeam_udp::ReceivedDatagram {
-            received_at: net::ReceiveTime {
-                monotonic: datagram.received_at.monotonic + std::time::Duration::from_nanos(1),
-                ..datagram.received_at
-            },
-            ..datagram
-        };
-        append_owned_udp(&mut out, net::UdpMode::Batch, later);
-        assert_eq!(out.len(), 3);
-        append_owned_udp(
-            &mut out,
-            net::UdpMode::Batch,
-            pulsebeam_udp::ReceivedDatagram {
-                destination: "127.0.0.1:3000".parse().unwrap(),
-                ..later
-            },
-        );
-        assert_eq!(out.len(), 4);
-        append_owned_udp(&mut out, net::UdpMode::Scalar, later);
-        append_owned_udp(&mut out, net::UdpMode::Scalar, later);
-        assert_eq!(out.len(), 6);
-    }
 
     #[test]
     fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
@@ -1203,7 +1091,7 @@ mod tests {
         }
         let frame = ShardFrame::QuicIngress {
             shard: owner,
-            datagram: NativeDatagram::new(rebound),
+            datagram: OwnedUdpDatagram::new(rebound),
         };
         assert!(!router.enqueue(ingress, frame.clone()));
         assert!(router.enqueue(owner, frame.clone()));

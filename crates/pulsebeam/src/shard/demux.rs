@@ -502,6 +502,7 @@ mod tests {
             len,
             transport: Transport::Udp(pulsebeam_runtime::net::UdpMode::Scalar),
             received_at: pulsebeam_runtime::net::ReceiveTime::now(),
+            ecn: None,
             offset: 0,
         }
     }
