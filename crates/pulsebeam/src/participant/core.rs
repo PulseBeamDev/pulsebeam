@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use crate::control::{NegotiatedResources, controller::SignalingProtocol};
 use crate::entity::{self, PublicationKey, TrackKind};
+#[cfg(test)]
 use crate::id::ShardId;
 use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
@@ -27,6 +28,7 @@ use crate::participant::downstream::SlotConfig;
 use crate::participant::effect::ParticipantEffect;
 use crate::participant::event::ParticipantSink;
 use crate::participant::reverse::{ReverseInput, ReversePacket};
+use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
 
 #[cfg(test)]
@@ -310,7 +312,17 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(mut cfg: ConnectionConfig, _shard_id: ShardId, udp_gso_size: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn fixture(cfg: ConnectionConfig, shard: ShardId, udp_gso_size: usize) -> Self {
+        let ingress = NodeTransportAddress::new(crate::route::TransportRoute::new(shard, 0), 1);
+        Self::new(cfg, ingress, udp_gso_size)
+    }
+
+    pub fn new(
+        mut cfg: ConnectionConfig,
+        ingress: NodeTransportAddress,
+        udp_gso_size: usize,
+    ) -> Self {
         let rtc = cfg.rtc;
         let ctx = LogCtx {
             connection_id: cfg.connection_id,
@@ -322,6 +334,7 @@ impl Connection {
         let mut participant = Self {
             transport: RtcDriver::new(
                 rtc,
+                ingress,
                 udp_gso_size,
                 now,
                 #[cfg(feature = "sim")]
@@ -627,11 +640,12 @@ impl Connection {
         self.transport.enqueue_tcp(packet)
     }
 
-    pub(crate) fn staged_handoff(
-        &self,
-        destination: crate::route::NodeTransportAddress,
-    ) -> Option<super::batcher::Handoff> {
-        self.transport.staged_handoff(destination)
+    pub(crate) fn ingress(&self) -> NodeTransportAddress {
+        self.transport.ingress()
+    }
+
+    pub(crate) fn staged_handoff(&self) -> Option<super::batcher::Handoff> {
+        self.transport.staged_handoff()
     }
 
     pub(crate) fn dispatch_handoff(
@@ -2564,7 +2578,7 @@ mod rtc_clock_tests {
                         media.len()
                     }
                 );
-                let mut connection = Connection::new(config, ShardId::new(0), 8);
+                let mut connection = Connection::fixture(config, ShardId::new(0), 8);
                 assert!(connection.disconnect_reason.is_none());
                 for section in media {
                     if profile == SignalingProtocol::State {
@@ -2624,7 +2638,7 @@ mod rtc_clock_tests {
                 assert_eq!(valid.get(4..8), Some([0x21, 0x12, 0xa4, 0x42].as_slice()));
                 let mut invalid = valid.clone();
                 invalid.get_mut(20..).unwrap().fill(0);
-                let mut participant = Connection::new(
+                let mut participant = Connection::fixture(
                     ConnectionConfig {
                         scope: crate::entity::ProjectRoomKey::fixture(
                             entity::RoomId::new("route-proof").unwrap(),
@@ -2686,7 +2700,7 @@ mod rtc_clock_tests {
         sender.try_send(unrelated).unwrap();
         let (controller, endpoint) = crate::control::native::handoff::pair(connection_id, sender);
         resources.native_handoff = Some(endpoint);
-        let mut participant = Connection::new(
+        let mut participant = Connection::fixture(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("native-overflow").unwrap(),
@@ -2723,7 +2737,7 @@ mod rtc_clock_tests {
         let (rtc, mut resources, _) =
             crate::control::application_only_test_connection_and_binding();
         let (connection_id, _controller, _ready) = execution_handoff(&mut resources);
-        let mut participant = Connection::new(
+        let mut participant = Connection::fixture(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("grant-proof").unwrap(),
@@ -2922,7 +2936,7 @@ mod upstream_route_table_tests {
         let now = Instant::now();
         let participant_id = crate::entity::fixture_participant_id();
         let connection_id = entity::ConnectionId::new();
-        let mut connection = Connection::new(
+        let mut connection = Connection::fixture(
             ConnectionConfig {
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("late-rid").unwrap(),

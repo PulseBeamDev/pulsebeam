@@ -26,7 +26,6 @@ pub(crate) use crate::keys::ParticipantHandle;
 pub(crate) struct ParticipantMeta {
     connection: Connection,
     pub(super) queued_dirty: bool,
-    pub(super) ingress: NodeTransportAddress,
 }
 
 impl Deref for ParticipantMeta {
@@ -150,7 +149,7 @@ struct QuicOwner {
 impl ShardOwner {
     fn ingress(&self) -> NodeTransportAddress {
         match self {
-            Self::Rtc(meta) => meta.ingress,
+            Self::Rtc(meta) => meta.ingress(),
             Self::Quic(owner) => owner.ingress,
         }
     }
@@ -195,13 +194,12 @@ impl ParticipantRegistry {
         if let Some(previous) = endpoint.and_then(|endpoint| self.resolve_endpoint(endpoint)) {
             let _ = self.remove_handle(previous);
         }
-        let connection = Connection::new(cfg, self.shard_id, self.max_gso_segments);
+        let connection = Connection::new(cfg, ingress, self.max_gso_segments);
         let handle =
             self.participants
                 .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
                     connection,
                     queued_dirty: false,
-                    ingress,
                 }))));
         self.index.install(connection_id, endpoint, ingress, handle);
         tracing::info!(%connection_id, "participant added to shard");
@@ -513,11 +511,12 @@ impl ParticipantRegistry {
         self.index.remove(
             meta.connection_id,
             meta.scope.endpoint(meta.participant_id),
-            meta.ingress,
+            meta.ingress(),
             handle,
         );
-        let addrs = self.demuxer.unregister(meta.ingress.route);
-        self.pending_close.push_back((meta.ingress, addrs));
+        let ingress = meta.ingress();
+        let addrs = self.demuxer.unregister(ingress.route);
+        self.pending_close.push_back((ingress, addrs));
         Some(meta)
     }
 

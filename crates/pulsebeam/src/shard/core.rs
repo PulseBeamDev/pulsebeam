@@ -1227,7 +1227,7 @@ impl ShardExecution {
         if let Some(handoff) = self
             .registry
             .resolve_mut(key)
-            .and_then(|participant| participant.staged_handoff(participant.ingress))
+            .and_then(|participant| participant.staged_handoff())
         {
             let unix_now = self.fabric_unix_time();
             let authorized =
@@ -2166,7 +2166,7 @@ impl ShardExecution {
                     && self
                         .registry
                         .resolve_mut(handle)
-                        .is_some_and(|meta| meta.ingress == *address)
+                        .is_some_and(|meta| meta.ingress() == *address)
                 {
                     self.timers.cancel(handle);
                     self.runtime.retire_fabric_participant(handle);

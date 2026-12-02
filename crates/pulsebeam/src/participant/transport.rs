@@ -26,6 +26,7 @@ use crate::media::{
 };
 use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
 use crate::participant::signaling::{SignalingOutput, SignalingWrite, SignalingWriter};
+use crate::route::NodeTransportAddress;
 use crate::rtp::{Codec as RtpCodec, Frequency, RtpExtensions, RtpPacket};
 use crate::track::SourceEncoding;
 
@@ -260,6 +261,7 @@ impl Sender {
 }
 
 pub(crate) struct RtcDriver {
+    ingress: NodeTransportAddress,
     rtc: RtcConnection,
     session: SessionInfo,
     senders: HashMap<Mid, Sender>,
@@ -287,6 +289,7 @@ pub(crate) struct RtcDriver {
 impl RtcDriver {
     pub(crate) fn new(
         accepted: AcceptedConnection,
+        ingress: NodeTransportAddress,
         udp_gso_size: usize,
         now: Instant,
         #[cfg(feature = "sim")] sim_span: tracing::Span,
@@ -315,6 +318,7 @@ impl RtcDriver {
             }
         }
         Self {
+            ingress,
             rtc: accepted.connection,
             session: accepted.session,
             senders,
@@ -340,8 +344,12 @@ impl RtcDriver {
         }
     }
 
+    pub(crate) fn ingress(&self) -> NodeTransportAddress {
+        self.ingress
+    }
+
     pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
-        if !flow.is_open() {
+        if flow.route.address != self.ingress || !flow.is_open() {
             return false;
         }
         let next = flow.route;
@@ -446,13 +454,10 @@ impl RtcDriver {
         })
     }
 
-    pub(super) fn staged_handoff(
-        &self,
-        destination: crate::route::NodeTransportAddress,
-    ) -> Option<Handoff> {
+    pub(super) fn staged_handoff(&self) -> Option<Handoff> {
         let scoped = self.scoped_media.as_ref()?;
         Some(Handoff {
-            destination,
+            destination: self.ingress,
             branch: scoped.branch,
             ingress: scoped.ingress,
             id: scoped.id,
@@ -465,7 +470,8 @@ impl RtcDriver {
         authorized: bool,
     ) -> Option<WriterRetirement> {
         let scoped = self.scoped_media.take_if(|media| {
-            media.id == handoff.id
+            handoff.destination == self.ingress
+                && media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
         })?;
@@ -1450,6 +1456,11 @@ impl RtcDriver {
 mod tests {
     use super::*;
 
+    const TEST_INGRESS: NodeTransportAddress = NodeTransportAddress::new(
+        crate::route::TransportRoute::new(crate::id::ShardId::new(0), 0),
+        1,
+    );
+
     #[test]
     fn deferred_tcp_ingress_never_moves_its_output_to_a_replacement_flow() {
         let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.16");
@@ -1464,6 +1475,7 @@ mod tests {
             );
             let mut transport = RtcDriver::new(
                 accepted,
+                address,
                 8,
                 Instant::now(),
                 #[cfg(feature = "sim")]
@@ -1472,6 +1484,9 @@ mod tests {
             let (flow, mut original_output) = crate::ice_tcp::fixture(address, local, remote, 4);
             let original = flow.route;
             assert!(transport.bind_tcp_flow(flow));
+            let other = NodeTransportAddress::new(address.route, 2);
+            let (wrong_owner, _other_output) = crate::ice_tcp::fixture(other, local, remote, 4);
+            assert!(!transport.bind_tcp_flow(wrong_owner));
             for _ in 0..2 {
                 assert!(transport.enqueue_tcp(TcpPacket::fixture(original, &binding)));
             }
@@ -1541,6 +1556,7 @@ mod tests {
         let accepted = crate::control::application_only_test_connection();
         let mut transport = RtcDriver::new(
             accepted,
+            TEST_INGRESS,
             8,
             Instant::now(),
             #[cfg(feature = "sim")]
@@ -1648,6 +1664,7 @@ mod tests {
         let accepted = crate::control::application_only_test_connection();
         let mut transport = RtcDriver::new(
             accepted,
+            TEST_INGRESS,
             8,
             Instant::now(),
             #[cfg(feature = "sim")]

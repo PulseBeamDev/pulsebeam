@@ -4,7 +4,7 @@ use crate::participant::event::test_utils::MockParticipantSink;
 
 #[test]
 fn unowned_topic_channels_cannot_create_routes() {
-    let mut connection = Connection::new(
+    let mut connection = Connection::fixture(
         ConnectionConfig {
             scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("topics").unwrap())
                 .into(),
