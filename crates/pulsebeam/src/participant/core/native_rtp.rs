@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::control::native::Preparation;
 use crate::control::native::RtpPublication as RtpPublicationPlan;
+use crate::participant::effect::SimulcastIngress;
 use crate::participant::policy::{ExecutionFailureKind, PublicationExecution};
 #[cfg(test)]
 use pulsebeam_proto::state as wire;
@@ -183,7 +184,7 @@ impl RtpPublication {
 }
 
 impl Connection {
-    pub(crate) fn prepare_local_rtp_ingress(
+    pub(super) fn prepare_local_rtp_ingress(
         &self,
         publication: PublicationKey,
         fanout: TrackHandle,
@@ -198,14 +199,11 @@ impl Connection {
         Some((source.track.meta().clone(), ingress))
     }
 
-    pub(crate) fn prepare_dd_fabric_ingress(
+    pub(super) fn prepare_dd_fabric_ingress(
         &self,
         publication: PublicationKey,
         fanout: TrackHandle,
-    ) -> Option<(
-        crate::track::TrackMeta,
-        arrayvec::ArrayVec<RtpIngressShadow, { crate::track::MAX_SIMULCAST_LAYERS }>,
-    )> {
+    ) -> Option<(crate::track::TrackMeta, SimulcastIngress)> {
         let source = self.fabric_publication(publication, fanout)?;
         let description = source.binding.description();
         if !source.fabric_dd_video {

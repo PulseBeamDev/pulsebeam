@@ -2205,39 +2205,28 @@ impl ShardExecution {
         connection: crate::entity::ConnectionId,
         effect: crate::participant::ParticipantEffect,
     ) -> bool {
-        let publication_id = effect.publication_id();
-        let track_handle =
-            publication_id.and_then(|publication_id| self.runtime.track_handle(publication_id));
-        if publication_id.is_some() && track_handle.is_none() {
+        use crate::participant::effect::{ApplyEffect, RtpPublicationOffers};
+
+        let Some(track) = self.runtime.track_handle(effect.publication_id()) else {
             return false;
-        }
+        };
         let Some(handle) = self.registry.resolve_connection(connection) else {
             return false;
         };
         let Some(meta) = self.registry.resolve_mut(handle) else {
             return false;
         };
-        let fabric_rtp =
-            if let crate::participant::ParticipantEffect::TrackPublished { publication_id } =
-                &effect
-                && let Some(track) = track_handle
-            {
-                Some((*publication_id, track))
-            } else {
-                None
-            };
-        meta.apply(effect, track_handle);
-        let ingress = fabric_rtp.and_then(|(publication, track)| {
-            meta.prepare_local_rtp_ingress(publication, track)
-                .or_else(|| meta.prepare_whip_rtp_ingress(publication, track))
-                .map(|prepared| (track, prepared))
-        });
-        let simulcast = fabric_rtp.and_then(|(publication, track)| {
-            meta.prepare_dd_fabric_ingress(publication, track)
-                .map(|prepared| (track, prepared))
-        });
+        let offers = meta.apply_routed_effect(ApplyEffect { effect, track });
         self.dirty.mark(handle, meta);
-        if let Some((track, (meta, encodings))) = simulcast {
+        let Some(RtpPublicationOffers {
+            track,
+            direct,
+            simulcast,
+        }) = offers
+        else {
+            return true;
+        };
+        if let Some((meta, encodings)) = simulcast {
             let expected = encodings.len();
             let mut installed =
                 arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
@@ -2279,7 +2268,7 @@ impl ShardExecution {
                 }
             }
         }
-        if let Some((track, (meta, ingress))) = ingress
+        if let Some((meta, ingress)) = direct
             && let Some(emission) = ingress.emission()
             && let Some(encoding) = ingress.source_encoding()
             && let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
@@ -2521,21 +2510,29 @@ impl ShardExecution {
             .as_mut()
             .and_then(|clock| clock.now(now))
             .map(|estimate| (now, estimate));
-        let primary = ingress.primary_ssrc();
-        let Some(mid) = ingress.mid() else {
-            return false;
-        };
         let Some(owner) = self.registry.resolve_mut(publisher) else {
             return false;
         };
-        if !owner.attach_fabric_media_source(publication, ingress, source) {
+        use crate::participant::effect::{AttachRtpIngress, AttachedRtpIngress};
+        let Some(AttachedRtpIngress {
+            primary_ssrc,
+            sender_report,
+        }) = owner.attach_fabric_media_source(AttachRtpIngress {
+            publication,
+            source,
+            ingress,
+        })
+        else {
             return false;
-        }
-        let report = owner.claim_fabric_sender_report(primary, mid);
-        if !self
-            .runtime
-            .bind_fabric_media_identity(source, publisher, identity, primary, reference, report)
-        {
+        };
+        if !self.runtime.bind_fabric_media_identity(
+            source,
+            publisher,
+            identity,
+            primary_ssrc,
+            reference,
+            sender_report,
+        ) {
             owner.detach_fabric_media_source(source);
             return false;
         }

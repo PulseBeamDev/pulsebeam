@@ -26,7 +26,9 @@ use crate::keys::TrackHandle;
 use crate::log::{LogCtx, plog_debug, plog_info, plog_warn};
 use crate::participant::data_fabric::{self, Lease as FabricDataLease};
 use crate::participant::downstream::SlotConfig;
-use crate::participant::effect::ParticipantEffect;
+use crate::participant::effect::{
+    ApplyEffect, AttachRtpIngress, AttachedRtpIngress, ParticipantEffect, RtpPublicationOffers,
+};
 use crate::participant::event::{
     DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
 };
@@ -403,6 +405,28 @@ impl Connection {
     )]
     pub(crate) fn receiver_index(&self, kind: MediaKind, mid: Mid) -> Option<u32> {
         self.downstream.receiver_index(kind, mid)
+    }
+
+    pub(crate) fn apply_routed_effect(
+        &mut self,
+        command: ApplyEffect,
+    ) -> Option<RtpPublicationOffers> {
+        let ApplyEffect { effect, track } = command;
+        let published = match effect {
+            ParticipantEffect::TrackPublished { publication_id } => Some(publication_id),
+            _ => None,
+        };
+        self.apply(effect, Some(track));
+        let publication = published?;
+        let direct = self
+            .prepare_local_rtp_ingress(publication, track)
+            .or_else(|| self.prepare_whip_rtp_ingress(publication, track));
+        let simulcast = self.prepare_dd_fabric_ingress(publication, track);
+        Some(RtpPublicationOffers {
+            track,
+            direct,
+            simulcast,
+        })
     }
 
     pub fn apply(&mut self, effect: ParticipantEffect, track_handle: Option<TrackHandle>) {
@@ -1809,7 +1833,7 @@ impl Connection {
         }
     }
 
-    pub(crate) fn prepare_whip_rtp_ingress(
+    fn prepare_whip_rtp_ingress(
         &mut self,
         publication: PublicationKey,
         fanout: TrackHandle,
@@ -1844,12 +1868,24 @@ impl Connection {
 
     pub(crate) fn attach_fabric_media_source(
         &mut self,
-        publication: PublicationKey,
-        ingress: RtpIngressShadow,
-        source: FabricSourceHandle,
-    ) -> bool {
-        self.fabric_source_authorized(source)
-            && self.bind_fabric_media(publication, ingress, Some(source))
+        command: AttachRtpIngress,
+    ) -> Option<AttachedRtpIngress> {
+        let AttachRtpIngress {
+            publication,
+            source,
+            ingress,
+        } = command;
+        let primary_ssrc = ingress.primary_ssrc();
+        let mid = ingress.mid()?;
+        if !self.fabric_source_authorized(source)
+            || !self.bind_fabric_media(publication, ingress, Some(source))
+        {
+            return None;
+        }
+        Some(AttachedRtpIngress {
+            primary_ssrc,
+            sender_report: self.transport.claim_fabric_sender_report(primary_ssrc, mid),
+        })
     }
 
     fn bind_fabric_media(
@@ -1880,14 +1916,6 @@ impl Connection {
             observation: None,
         }));
         true
-    }
-
-    pub(crate) fn claim_fabric_sender_report(
-        &mut self,
-        ssrc: u32,
-        mid: Mid,
-    ) -> Option<pulsebeam_rtc::SenderReport> {
-        self.transport.claim_fabric_sender_report(ssrc, mid)
     }
 
     pub(crate) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
