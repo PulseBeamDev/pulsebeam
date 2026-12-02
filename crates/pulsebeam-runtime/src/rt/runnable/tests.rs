@@ -283,8 +283,15 @@ fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
             registrar.try_register_on(0, probe().1).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        let mut joined = first.into_join();
+        assert!(joined.try_join().is_none());
+        std::future::poll_fn(|cx| {
+            assert!(std::pin::pin!(joined.wait()).poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
         route.try_send(Request::Stop).unwrap();
-        first.into_join().join().await.unwrap();
+        joined.wait().await.unwrap();
         let (_next_route, next) = probe();
         let second = registrar.try_register_on(0, next).unwrap();
         assert!(second.id() > first_id);

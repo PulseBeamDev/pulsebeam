@@ -101,6 +101,17 @@ impl<H: Copy> UdpPacketQueue<H> {
         self.packets.is_empty()
     }
 
+    /// Move all staged datagrams into an empty reusable queue, including their
+    /// pacing windows and exact receipt tickets. Both retain staging storage.
+    pub fn transfer_to_empty(&mut self, output: &mut Self) -> bool {
+        if !output.is_empty() {
+            return false;
+        }
+        std::mem::swap(&mut self.packets, &mut output.packets);
+        output.max_segments = self.max_segments;
+        true
+    }
+
     pub fn pop_packet(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         self.packets
             .pop_front()
@@ -627,8 +638,14 @@ mod tests {
                 deadline: None,
             }
         ));
+        let mut output = UdpPacketQueue::with_capacity(1);
+        assert!(output.push_back(create_test_addr(), vec![2]));
+        assert!(!queue.transfer_to_empty(&mut output));
+        output.discard();
+        assert!(queue.transfer_to_empty(&mut output));
+        assert!(queue.is_empty());
         let mut batch = UdpTxBatch::preallocated();
-        assert!(batch.append_from(&mut queue));
+        assert!(batch.append_from(&mut output));
         assert_eq!(batch.next_deadline(now), Some(send_at));
         assert!(!batch.wants_write(now));
         let empty = batch.submit(

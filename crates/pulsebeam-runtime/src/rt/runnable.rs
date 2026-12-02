@@ -76,13 +76,31 @@ impl RunnableIo {
 pub struct RunnableJoin(oneshot::Receiver<io::Result<()>>);
 
 impl RunnableJoin {
-    pub async fn join(self) -> io::Result<()> {
-        self.0.await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Interrupted,
-                "executor stopped before runnable retirement",
-            )
-        })?
+    pub async fn join(mut self) -> io::Result<()> {
+        self.wait().await
+    }
+
+    /// Wait for retirement without taking the handle. Dropping a pending wait
+    /// leaves the receipt available to a later wait or synchronous check.
+    pub async fn wait(&mut self) -> io::Result<()> {
+        (&mut self.0).await.map_err(|_| Self::notice_lost())?
+    }
+
+    /// Consume a ready receipt, or retain it if the runnable has not retired.
+    pub fn try_join(&mut self) -> Option<io::Result<()>> {
+        use oneshot::error::TryRecvError;
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err(Self::notice_lost())),
+        }
+    }
+
+    fn notice_lost() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            "executor stopped before runnable retirement",
+        )
     }
 }
 
