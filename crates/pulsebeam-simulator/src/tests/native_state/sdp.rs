@@ -566,7 +566,7 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 };
                 audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref())
                     .await
-                    .context("WHIP/WHEP Opus")?;
+                    .map_err(|error| anyhow::anyhow!("WHIP/WHEP Opus: {error:#}"))?;
             }
         }
         Ok(())

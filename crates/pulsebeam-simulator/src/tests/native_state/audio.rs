@@ -671,43 +671,63 @@ pub(super) async fn prove_whip_whep_opus(
         config.options.crypto_options = CryptoOptions::prefer_gcm();
         config
     };
-    let mut publisher = factory.create_peer_connection_with_configuration(peer_config())?;
-    let source = factory.create_encoded_audio_source(1)?;
-    let track = factory.create_encoded_audio_track("whip-opus", &source)?;
-    let sender = publisher.add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
-    let opus = publisher
-        .audio_sender_capabilities()?
-        .into_iter()
-        .find(|codec| {
-            codec.name().eq_ignore_ascii_case("opus")
-                && codec
-                    .parameters()
-                    .iter()
-                    .any(|param| param.key == "stereo" && param.value == "0")
-        })
-        .context("WHIP Opus capability")?;
-    sender.set_audio_codec_preferences(&[opus])?;
-    let whip = connect_sdp_peer(
-        &publisher,
-        server,
-        "whip?room=native-state-wire&track=audio.whip-opus",
-        "whip-speaker",
-        &["join", "publish"],
-    )
-    .await?;
-    wait_sdp_dtls(
-        &publisher,
-        sender.mid().context("WHIP negotiated MID")?.as_bytes(),
-    )
-    .await?;
-    push(&source, 20).await?;
+    let open_whip = |identity: &'static str| {
+        let factory = &factory;
+        let config = peer_config();
+        async move {
+            let publisher = factory.create_peer_connection_with_configuration(config)?;
+            let source = factory.create_encoded_audio_source(1)?;
+            let track = factory.create_encoded_audio_track("whip-opus", &source)?;
+            let sender =
+                publisher.add_audio_transceiver(&track, RtpTransceiverDirection::SendOnly)?;
+            let opus = publisher
+                .audio_sender_capabilities()?
+                .into_iter()
+                .find(|codec| {
+                    codec.name().eq_ignore_ascii_case("opus")
+                        && codec
+                            .parameters()
+                            .iter()
+                            .any(|param| param.key == "stereo" && param.value == "0")
+                })
+                .context("WHIP Opus capability")?;
+            sender.set_audio_codec_preferences(&[opus])?;
+            let resource = connect_sdp_peer(
+                &publisher,
+                server,
+                "whip?room=native-state-wire&track=audio.whip-opus",
+                identity,
+                &["join", "publish"],
+            )
+            .await?;
+            wait_sdp_dtls(
+                &publisher,
+                sender.mid().context("WHIP negotiated MID")?.as_bytes(),
+            )
+            .await?;
+            push(&source, 20).await?;
+            Ok::<_, anyhow::Error>((publisher, source, sender, resource))
+        }
+    };
+    let (mut publisher, source, sender, whip) = open_whip("whip-speaker").await?;
+    let counter = pulsebeam::sim_metrics::routing_counter;
+    if !cross_shard {
+        let (mut peer, _, _, resource) = open_whip("other-whip-speaker").await?;
+        anyhow::ensure!(
+            counter("rtc_publisher_registered").saturating_sub(registered_before) == 2,
+            "both WHIP Opus connections must be registered concurrently on one shard"
+        );
+        // The same-shard scenario has only two connection slots. The WHEP
+        // admission below reuses this slot while the first WHIP stays live.
+        resource.delete().await?;
+        peer.close()?;
+    }
 
     let mut receiver = factory.create_peer_connection_with_configuration(peer_config())?;
     let receiver_source = factory.create_encoded_audio_source(1)?;
     let receiver_track = factory.create_encoded_audio_track("whep-opus", &receiver_source)?;
     let receive =
         receiver.add_audio_transceiver(&receiver_track, RtpTransceiverDirection::ReceiveOnly)?;
-    let counter = pulsebeam::sim_metrics::routing_counter;
     let route = if cross_shard {
         "fabric_rtp_opus_shard_enqueued"
     } else {
@@ -816,8 +836,9 @@ pub(super) async fn prove_whip_whep_opus(
     );
 
     anyhow::ensure!(
-        counter("rtc_publisher_registered").saturating_sub(registered_before) == 1,
-        "WHIP Opus did not retain one production RTC registration"
+        counter("rtc_publisher_registered").saturating_sub(registered_before)
+            == if cross_shard { 1 } else { 2 },
+        "a WHIP Opus session was not registered or unexpectedly registered again"
     );
     assert_decoded_opus(first.context("first authenticated WHEP Opus frame")?)?;
     media_claims::emit(MediaClaim {

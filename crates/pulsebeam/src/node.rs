@@ -820,9 +820,11 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
+        let rtc_slots = shard_count
+            .checked_mul(crate::shard::core::REGISTERED_RTC_LIMIT)
+            .context("RTC runtime capacity exceeds available slots")?;
         let mut shard_executor =
-            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), shard_count)
-                .await?;
+            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), rtc_slots).await?;
         let rtc_registrar = shard_executor.runnable_registrar();
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if let Some(control) = self.runtime_control

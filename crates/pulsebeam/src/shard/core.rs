@@ -5,6 +5,8 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SecondaryMap;
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 
 use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
@@ -33,10 +35,12 @@ use crate::{
 };
 
 pub(crate) use super::router::IngressTransport;
-use super::rtc_publisher::{PublisherControl, PublisherLink, PublisherOutput};
+use super::rtc_publisher::{PublisherControl, PublisherLink, PublisherMessage, PublisherOutput};
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
+pub(crate) const REGISTERED_RTC_LIMIT: usize = 2;
+const RTC_OUTPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(2 * REGISTERED_RTC_LIMIT).unwrap();
 
 fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static str) {
     metrics::counter!(
@@ -101,28 +105,119 @@ struct RegisteredPublisher {
     link: PublisherLink,
     joined: bool,
     retiring: bool,
-    closed_announced: bool,
     dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
+    pending_udp: Option<Box<PublisherOutput>>,
+}
+
+impl RegisteredPublisher {
+    fn active_writer(&self) -> Option<&crate::ice_tcp::WriterRetirement> {
+        self.link.writer().or_else(|| {
+            self.dependent_writers
+                .iter()
+                .find(|writer| !writer.is_retired())
+        })
+    }
 }
 
 struct PublisherPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
-    output: mailbox::Receiver<PublisherOutput>,
-    to_shard: mailbox::Sender<PublisherOutput>,
+    output: mailbox::Receiver<PublisherMessage>,
+    to_shard: mailbox::Sender<PublisherMessage>,
     joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
     lost_owner: Option<crate::entity::ConnectionId>,
-    owner: Option<RegisteredPublisher>,
-    deferred_promotion: Option<(ParticipantHandle, FabricSourceHandle)>,
+    owners: SecondaryMap<ParticipantHandle, RegisteredPublisher>,
+    retiring: VecDeque<ParticipantHandle>,
+    deferred_promotion: VecDeque<(ParticipantHandle, FabricSourceHandle)>,
     udp: Option<Box<GsoSendBatch>>,
-    pending: Option<PublisherOutput>,
+    udp_owner: Option<ParticipantHandle>,
+    ready_udp: VecDeque<ParticipantHandle>,
 }
 
 impl PublisherPath {
     fn live_owner(&mut self, handle: ParticipantHandle) -> Option<&mut RegisteredPublisher> {
-        self.owner
-            .as_mut()
-            .filter(|owner| !owner.retiring && owner.who.handle == handle)
+        self.owners
+            .get_mut(handle)
+            .filter(|owner| !owner.retiring && !owner.joined)
+    }
+
+    fn cancel_udp(&mut self, handle: ParticipantHandle) {
+        self.ready_udp.retain(|&key| key != handle);
+        if self.udp_owner == Some(handle) {
+            if let Some(udp) = &mut self.udp {
+                udp.cancel();
+            }
+            self.udp_owner = None;
+        }
+    }
+
+    fn absorb_output(&mut self, pipeline: &mut EventPipeline) {
+        for _ in 0..RTC_OUTPUT_CAPACITY.get() {
+            let Ok(message) = self.output.try_recv() else {
+                break;
+            };
+            let who = match &message {
+                PublisherMessage::Batch(batch) => batch.who,
+                PublisherMessage::Joined(who) => *who,
+            };
+            let Some(owner) = self
+                .owners
+                .get_mut(who.handle)
+                .filter(|owner| owner.who.connection_id == who.connection_id)
+            else {
+                continue;
+            };
+            match message {
+                PublisherMessage::Batch(mut batch) if !owner.retiring => {
+                    pipeline.absorb_publisher_output(&mut batch.events);
+                    if batch.udp.is_empty() {
+                        owner.link.recycle(batch);
+                    } else {
+                        debug_assert!(
+                            owner.pending_udp.is_none(),
+                            "each owner has only one output credit"
+                        );
+                        owner.pending_udp = Some(batch);
+                        self.ready_udp.push_back(who.handle);
+                    }
+                }
+                PublisherMessage::Batch(_) => {}
+                PublisherMessage::Joined(_) => {
+                    debug_assert!(!owner.joined);
+                    owner.joined = true;
+                    if !owner.retiring {
+                        pipeline.publisher_owner_closed(who);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stage_udp(&mut self) -> Option<&mut GsoSendBatch> {
+        let udp = self.udp.as_deref_mut()?;
+        if self.udp_owner.is_some() {
+            return Some(udp);
+        }
+        debug_assert!(udp.is_empty());
+        while let Some(handle) = self.ready_udp.pop_front() {
+            let Some(owner) = self.owners.get_mut(handle).filter(|owner| !owner.retiring) else {
+                continue;
+            };
+            let Some(mut batch) = owner.pending_udp.take() else {
+                continue;
+            };
+            while !udp.is_full() && udp.append_from(&mut batch.udp) {}
+            debug_assert!(!udp.is_empty(), "a ready batch has staged UDP");
+            if batch.udp.is_empty() {
+                owner.link.recycle(batch);
+            } else {
+                owner.pending_udp = Some(batch);
+                self.ready_udp.push_front(handle);
+            }
+            self.udp_owner = Some(handle);
+            return Some(udp);
+        }
+        None
     }
 
     fn udp_wants_write(&self, now: Instant) -> bool {
@@ -130,36 +225,53 @@ impl PublisherPath {
     }
 
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.udp_owner.is_none() && !self.ready_udp.is_empty() {
+            return Some(now);
+        }
         self.udp.as_ref()?.next_deadline(now)
     }
 
     fn collect_retirements(&mut self) {
         use pulsebeam_runtime::rt::RunnableRetirement;
         while let Some((who, retirement)) = self.joins.try_recv() {
-            let Some(owner) = self.owner.as_mut().filter(|owner| {
-                owner.who.handle == who.handle && owner.who.connection_id == who.connection_id
-            }) else {
+            let Some(owner) = self
+                .owners
+                .get(who.handle)
+                .filter(|owner| owner.who.connection_id == who.connection_id)
+            else {
                 continue;
             };
-            match retirement {
-                RunnableRetirement::Joined(result) => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "RTC owner's execution ended");
-                    }
-                    owner.joined = true;
+            if let RunnableRetirement::Joined(result) = retirement {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "RTC owner's execution ended");
                 }
-                RunnableRetirement::Lost => {
-                    owner.link.stop();
-                    self.lost_owner = Some(who.connection_id);
+                if self
+                    .to_shard
+                    .try_send(PublisherMessage::Joined(who))
+                    .is_ok()
+                {
+                    continue;
                 }
             }
+            owner.link.stop();
+            self.lost_owner = Some(who.connection_id);
         }
     }
 
     async fn readable(&mut self) -> bool {
+        let retired = self
+            .retiring
+            .front()
+            .and_then(|&handle| self.owners.get(handle))
+            .filter(|owner| owner.joined);
         pulsebeam_runtime::select! {
             () = self.joins.readable() => true,
             ready = self.output.readable() => ready,
+            () = async {
+                if let Some(writer) = retired.and_then(RegisteredPublisher::active_writer) {
+                    writer.wait().await;
+                }
+            }, if retired.is_some() => true,
         }
     }
 }
@@ -203,7 +315,8 @@ impl ShardCore {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
-        let (to_shard, output) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+        // One recyclable batch and one FIFO join marker per admitted owner.
+        let (to_shard, output) = mailbox::bounded(RTC_OUTPUT_CAPACITY);
         self.execution.publisher_path = Some(Box::new(PublisherPath {
             registrar,
             worker,
@@ -211,22 +324,24 @@ impl ShardCore {
             to_shard,
             joins: Default::default(),
             lost_owner: None,
-            owner: None,
-            deferred_promotion: None,
+            owners: SecondaryMap::new(),
+            retiring: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
+            deferred_promotion: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
             udp: None,
-            pending: None,
+            udp_owner: None,
+            ready_udp: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
         }));
     }
 
     pub(crate) fn set_global_clock(&mut self, snapshot: crate::clock::reference::Snapshot) {
-        if let Some(owner) = self
-            .execution
-            .publisher_path
-            .as_mut()
-            .and_then(|path| path.owner.as_mut())
-            .filter(|owner| !owner.retiring)
-        {
-            owner.link.send(PublisherControl::Clock(snapshot.clone()));
+        if let Some(path) = &self.execution.publisher_path {
+            for owner in path
+                .owners
+                .values()
+                .filter(|owner| !owner.retiring && !owner.joined)
+            {
+                owner.link.send(PublisherControl::Clock(snapshot.clone()));
+            }
         }
         match &mut self.execution.global_clock {
             Some(clock) => clock.update(snapshot),
@@ -850,20 +965,8 @@ impl ShardCore {
         let Some(path) = &mut self.execution.publisher_path else {
             return self.updates.readable().await;
         };
-        if let Some(owner) = path.owner.as_ref().filter(|owner| owner.retiring) {
-            if !owner.joined {
-                path.joins.readable().await;
-                return true;
-            }
-            if let Some(writer) = owner.link.writer().or_else(|| {
-                owner
-                    .dependent_writers
-                    .iter()
-                    .find(|writer| !writer.is_retired())
-            }) {
-                writer.wait().await;
-            }
-            return true;
+        if !path.retiring.is_empty() {
+            return path.readable().await;
         }
         pulsebeam_runtime::select! {
             ready = self.updates.readable() => ready,
@@ -1310,11 +1413,9 @@ impl ShardExecution {
         handle: ParticipantHandle,
         source: FabricSourceHandle,
     ) {
-        let Some(path) = self
-            .publisher_path
-            .as_mut()
-            .filter(|path| path.owner.is_none())
-        else {
+        let Some(path) = self.publisher_path.as_mut().filter(|path| {
+            path.owners.len() < REGISTERED_RTC_LIMIT && !path.owners.contains_key(handle)
+        }) else {
             return;
         };
         if !self
@@ -1327,10 +1428,14 @@ impl ShardExecution {
         // Inline UDP batches do not identify the generating connection.
         // A promoted owner must have no outstanding writes in that batch.
         if !self.udp_send_batch.is_empty() {
-            path.deferred_promotion = Some((handle, source));
+            let candidate = (handle, source);
+            if path.deferred_promotion.len() < REGISTERED_RTC_LIMIT
+                && !path.deferred_promotion.contains(&candidate)
+            {
+                path.deferred_promotion.push_back(candidate);
+            }
             return;
         }
-        path.deferred_promotion = None;
         let Some(binding) = self.registry.rtc_binding(handle) else {
             return;
         };
@@ -1356,15 +1461,18 @@ impl ShardExecution {
         };
         self.timers.cancel(handle);
         path.joins.track(who, join);
-        path.owner = Some(RegisteredPublisher {
-            who,
-            address,
-            link,
-            joined: false,
-            retiring: false,
-            closed_announced: false,
-            dependent_writers: Vec::new(),
-        });
+        path.owners.insert(
+            handle,
+            RegisteredPublisher {
+                who,
+                address,
+                link,
+                joined: false,
+                retiring: false,
+                dependent_writers: Vec::new(),
+                pending_udp: None,
+            },
+        );
         path.udp
             .get_or_insert_with(|| Box::new(GsoSendBatch::preallocated()));
         metrics::counter!("rtc_publisher_registered").increment(1);
@@ -1380,42 +1488,16 @@ impl ShardExecution {
         if path.lost_owner.is_some() {
             return;
         }
-        let Some(udp) = &mut path.udp else {
-            return;
-        };
-        // Retained output is read after join, so a final authentication cannot
-        // be enqueued behind the terminal marker.
-        let closing = path.owner.as_mut().and_then(|owner| {
-            if owner.retiring || owner.closed_announced || !owner.joined {
-                return None;
-            }
-            owner.closed_announced = true;
-            Some(owner.who)
-        });
-        let mut can_flush = udp.is_empty();
-        if !can_flush {
+        path.absorb_output(&mut self.pipeline);
+        for _ in 0..REGISTERED_RTC_LIMIT {
+            let Some(udp) = path.stage_udp() else {
+                break;
+            };
             udp.flush_checked(socket, Instant::now(), |_| false);
-            can_flush = udp.is_empty();
-        }
-        if let Some(mut output) = path.pending.take().or_else(|| path.output.try_recv().ok())
-            && let Some(owner) = path
-                .owner
-                .as_ref()
-                .filter(|owner| !owner.retiring && owner.who.handle == output.who.handle)
-        {
-            self.pipeline.absorb_publisher_output(&mut output.events);
-            while !udp.is_full() && udp.append_from(&mut output.udp) {}
-            if output.udp.is_empty() {
-                owner.link.recycle(output);
-            } else {
-                path.pending = Some(output);
+            if !udp.is_empty() {
+                break;
             }
-        }
-        if can_flush && !udp.is_empty() {
-            udp.flush_checked(socket, Instant::now(), |_| false);
-        }
-        if let Some(who) = closing {
-            self.pipeline.publisher_owner_closed(who);
+            path.udp_owner = None;
         }
     }
 
@@ -2458,9 +2540,9 @@ impl ShardExecution {
             return false;
         };
         let Some(owner) = path
-            .owner
-            .as_mut()
-            .filter(|owner| owner.who.handle == handle && owner.address == address)
+            .owners
+            .get_mut(handle)
+            .filter(|owner| owner.address == address)
         else {
             return false;
         };
@@ -2469,16 +2551,15 @@ impl ShardExecution {
         }
         owner.retiring = true;
         owner.link.stop();
-        path.pending = None;
-        if let Some(udp) = &mut path.udp {
-            udp.cancel();
-        }
+        owner.pending_udp = None;
+        path.retiring.push_back(handle);
+        path.cancel_udp(handle);
         self.registry.retire_transport(address);
         let writers = self.fence_tcp_writes();
         if let Some(owner) = self
             .publisher_path
             .as_mut()
-            .and_then(|path| path.owner.as_mut())
+            .and_then(|path| path.owners.get_mut(handle))
         {
             owner.dependent_writers = writers;
         }
@@ -2486,31 +2567,29 @@ impl ShardExecution {
     }
 
     pub(super) fn finish_publisher_retirement(&mut self) -> bool {
-        let Some(path) = &mut self.publisher_path else {
-            return true;
-        };
-        path.collect_retirements();
-        if path.lost_owner.is_some() {
-            return false;
+        loop {
+            let Some(path) = &mut self.publisher_path else {
+                return true;
+            };
+            path.collect_retirements();
+            if path.lost_owner.is_some() {
+                return false;
+            }
+            let Some(&handle) = path.retiring.front() else {
+                return true;
+            };
+            if path
+                .owners
+                .get(handle)
+                .is_some_and(|owner| !owner.joined || owner.active_writer().is_some())
+            {
+                return false;
+            }
+            path.retiring.pop_front();
+            if let Some(owner) = path.owners.remove(handle) {
+                self.retire_rtc_binding(owner.who.connection_id, owner.address);
+            }
         }
-        let Some(owner) = path.owner.as_ref().filter(|owner| owner.retiring) else {
-            return true;
-        };
-        if !owner.joined
-            || owner.link.writer().is_some()
-            || owner
-                .dependent_writers
-                .iter()
-                .any(|writer| !writer.is_retired())
-        {
-            return false;
-        }
-        let (connection, address) = (owner.who.connection_id, owner.address);
-        path.owner = None;
-        // The join proves the old producer cannot append behind this drain.
-        let _ = path.output.try_recv();
-        self.retire_rtc_binding(connection, address);
-        true
     }
 
     fn retire_rtc_binding(
@@ -5453,13 +5532,17 @@ impl ShardExecution {
             self.flush_udp(udp);
         }
         let mut can_submit = self.udp_send_batch.is_empty();
-        if can_submit
-            && let Some((handle, source)) = self
-                .publisher_path
-                .as_mut()
-                .and_then(|path| path.deferred_promotion.take())
-        {
-            self.register_attached_publisher(handle, source);
+        if can_submit {
+            for _ in 0..REGISTERED_RTC_LIMIT {
+                let Some((handle, source)) = self
+                    .publisher_path
+                    .as_mut()
+                    .and_then(|path| path.deferred_promotion.pop_front())
+                else {
+                    break;
+                };
+                self.register_attached_publisher(handle, source);
+            }
         }
         self.dirty.begin_phase();
         let data_time = crate::participant::data_fabric::DataTime::from_reference(

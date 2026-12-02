@@ -3,7 +3,6 @@ use std::{
     io,
     num::NonZeroUsize,
     task::{Context, Poll},
-    time::Duration,
 };
 
 use pulsebeam_queue as mailbox;
@@ -37,6 +36,11 @@ pub(super) enum PublisherControl {
     Clock(Snapshot),
 }
 
+pub(super) enum PublisherMessage {
+    Batch(Box<PublisherOutput>),
+    Joined(ParticipantBinding),
+}
+
 pub(super) struct PublisherOutput {
     pub(super) who: ParticipantBinding,
     pub(super) events: EventPipeline,
@@ -60,7 +64,7 @@ impl NetworkEgress for PublisherOutput {
 pub(super) struct PublisherLink {
     ingress: mailbox::Sender<RtcIngress>,
     control: mailbox::Sender<PublisherControl>,
-    recycle: mailbox::Sender<PublisherOutput>,
+    recycle: mailbox::Sender<Box<PublisherOutput>>,
     stop: CancellationToken,
     writers: Vec<WriterRetirement>,
 }
@@ -71,7 +75,7 @@ impl PublisherLink {
         worker: usize,
         who: ParticipantBinding,
         clock: Option<Snapshot>,
-        output: mailbox::Sender<PublisherOutput>,
+        output: mailbox::Sender<PublisherMessage>,
         take: impl FnOnce() -> Option<Connection>,
     ) -> io::Result<(Self, RunnableJoin)> {
         let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
@@ -89,15 +93,14 @@ impl PublisherLink {
                 commands,
                 return_path,
                 output,
-                batch: Some(PublisherOutput {
+                batch: Some(Box::new(PublisherOutput {
                     who,
                     events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
                     udp: OwnedPacketQueue::with_capacity(1),
-                }),
+                })),
                 clock,
                 stop: stop.clone(),
                 wake: Some(Instant::now()),
-                retry_output: None,
                 exited: false,
             })
         })?;
@@ -139,7 +142,7 @@ impl PublisherLink {
         }
     }
 
-    pub(super) fn recycle(&self, batch: PublisherOutput) {
+    pub(super) fn recycle(&self, batch: Box<PublisherOutput>) {
         let _ = self.recycle.try_send(batch);
     }
 
@@ -162,13 +165,12 @@ struct PublisherOwner {
     connection: Connection,
     inbox: mailbox::Receiver<RtcIngress>,
     commands: mailbox::Receiver<PublisherControl>,
-    return_path: mailbox::Receiver<PublisherOutput>,
-    output: mailbox::Sender<PublisherOutput>,
-    batch: Option<PublisherOutput>,
+    return_path: mailbox::Receiver<Box<PublisherOutput>>,
+    output: mailbox::Sender<PublisherMessage>,
+    batch: Option<Box<PublisherOutput>>,
     clock: Option<Snapshot>,
     stop: CancellationToken,
     wake: Option<Instant>,
-    retry_output: Option<Instant>,
     exited: bool,
 }
 
@@ -177,13 +179,13 @@ impl PublisherOwner {
         let Some(batch) = self.batch.take() else {
             return Poll::Ready(Err(io::Error::other("RTC publisher lost its output slot")));
         };
-        match self.output.try_send(batch) {
+        match self.output.try_send(PublisherMessage::Batch(batch)) {
             Ok(()) if self.exited => return Poll::Ready(Ok(())),
-            Ok(()) => self.retry_output = None,
-            Err(mailbox::TrySendError::Full(batch)) => {
-                self.batch = Some(batch);
-                let now = Instant::now();
-                self.retry_output = Some(now.checked_add(Duration::from_millis(1)).unwrap_or(now));
+            Ok(()) => {}
+            Err(mailbox::TrySendError::Full(_)) => {
+                return Poll::Ready(Err(io::Error::other(
+                    "RTC output lane exhausted its reserved credits",
+                )));
             }
             Err(mailbox::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
         }
@@ -196,12 +198,6 @@ impl RunnableService for PublisherOwner {
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.stop.is_cancelled() {
             return Poll::Ready(Ok(()));
-        }
-        if self.retry_output.is_some() {
-            if io.poll_deadline(cx, self.retry_output).is_pending() {
-                return Poll::Pending;
-            }
-            return self.publish(cx, io);
         }
         if self.batch.is_none() {
             let ready = std::pin::pin!(self.return_path.readable()).poll(cx);
@@ -265,7 +261,7 @@ impl RunnableService for PublisherOwner {
                 )));
             }
         }
-        self.connection.drain_network(batch);
+        self.connection.drain_network(batch.as_mut());
         if self.exited || batch.events.has_pending() || !batch.udp.is_empty() {
             return self.publish(cx, io);
         }
