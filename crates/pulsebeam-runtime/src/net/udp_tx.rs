@@ -1,9 +1,10 @@
 use std::{collections::VecDeque, net::SocketAddr};
 
 use arrayvec::ArrayVec;
-use pulsebeam_udp::{SendDatagram, SendReport, UdpSocket};
+use pulsebeam_udp::{SendDatagram, SendReport, SendStop, UdpSocket};
 
 use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE};
+use crate::time::Instant;
 
 /// Bounded participant staging for protected datagrams.
 pub struct UdpPacketQueue<H> {
@@ -11,9 +12,27 @@ pub struct UdpPacketQueue<H> {
     packets: VecDeque<OwnedPacket<H>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpWindow {
+    pub send_at: Option<Instant>,
+    pub deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpOutcome {
+    Submitted,
+    Cutoff,
+    Expired,
+    Cancelled,
+    Failed,
+    Uncertain,
+}
+
+/// One final disposition for a submitted or discarded batch entry. A GSO
+/// aggregate has one disposition, not one per segment.
 pub struct UdpCompletion<H> {
-    pub permit: H,
-    pub accepted: bool,
+    pub permit: Option<H>,
+    pub outcome: UdpOutcome,
     pub segment_size: usize,
 }
 
@@ -26,6 +45,7 @@ struct OwnedPacket<H> {
     dst: SocketAddr,
     contents: Vec<u8>,
     handoff: Option<H>,
+    window: UdpWindow,
 }
 
 impl<H: Copy> UdpPacketQueue<H> {
@@ -47,18 +67,24 @@ impl<H: Copy> UdpPacketQueue<H> {
         contents: Vec<u8>,
         handoff: Option<H>,
     ) -> bool {
-        if self.is_full() {
+        self.push_scheduled(dst, contents, handoff, UdpWindow::default())
+    }
+
+    pub fn push_scheduled(
+        &mut self,
+        dst: SocketAddr,
+        contents: Vec<u8>,
+        handoff: Option<H>,
+        window: UdpWindow,
+    ) -> bool {
+        if self.is_full() || contents.is_empty() || contents.len() > MAX_UDP_PAYLOAD_SIZE {
             return false;
         }
-        debug_assert!(!contents.is_empty(), "Pushed content must not be empty");
-        debug_assert!(
-            contents.len() <= MAX_UDP_GSO_PAYLOAD_SIZE,
-            "Packet exceeds the maximum framed payload"
-        );
         self.packets.push_back(OwnedPacket {
             dst,
             contents,
             handoff,
+            window,
         });
         true
     }
@@ -89,6 +115,7 @@ struct GsoPacketMeta<H> {
     start: usize,
     end: usize,
     handoff: Option<H>,
+    window: UdpWindow,
 }
 
 #[derive(Default)]
@@ -136,6 +163,7 @@ impl<H: Copy> UdpTxBatch<H> {
 
         let dst = first.dst;
         let handoff = first.handoff;
+        let window = first.window;
         let segment_size = first.contents.len();
         let start = self.arena.len();
         let mut segment_count = 0;
@@ -152,6 +180,7 @@ impl<H: Copy> UdpTxBatch<H> {
             // A revocable datagram cannot share a GSO submission with
             // datagrams whose authority and outcomes are independent.
             if packet.dst != dst
+                || packet.window != window
                 || (segment_count != 0 && (handoff.is_some() || packet.handoff.is_some()))
                 || segment_count >= queue.max_segments
                 || self
@@ -184,24 +213,44 @@ impl<H: Copy> UdpTxBatch<H> {
             start,
             end,
             handoff,
+            window,
         });
         true
     }
 
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        self.packets
+            .iter()
+            .flat_map(|entry| {
+                [
+                    entry.window.send_at.filter(|&at| at > now),
+                    entry.window.deadline,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .min()
+    }
+
+    pub fn wants_write(&self, now: Instant) -> bool {
+        self.packets.iter().any(|entry| {
+            entry.window.send_at.is_none_or(|at| at <= now)
+                && entry.window.deadline.is_none_or(|at| at > now)
+        })
+    }
+
+    /// Validate immediately before the synchronous socket call. The caller
+    /// exclusively owns both cutoff state and the batch for this whole step.
     pub fn flush_checked(
         &mut self,
         socket: &mut UdpSocket,
+        now: Instant,
         authorized: impl FnMut(H) -> bool,
     ) -> UdpSubmission<H> {
-        self.submit(authorized, |packets| {
+        self.submit(now, authorized, |packets| {
             let report = socket.try_send_batch(packets);
-            if report.accepted < packets.len() {
-                tracing::trace!(
-                    accepted = report.accepted,
-                    offered = packets.len(),
-                    stop = ?report.stop,
-                    "UDP egress suffix discarded"
-                );
+            if let Some(SendStop::Error(error)) = report.stop.as_ref() {
+                tracing::debug!(accepted = report.accepted, offered = packets.len(), %error, "UDP submission failed");
             }
             report
         })
@@ -209,73 +258,113 @@ impl<H: Copy> UdpTxBatch<H> {
 
     pub fn submit(
         &mut self,
+        now: Instant,
         mut authorized: impl FnMut(H) -> bool,
         send: impl FnOnce(&[SendDatagram<'_>]) -> SendReport,
     ) -> UdpSubmission<H> {
         let mut packets = ArrayVec::<SendDatagram<'_>, BATCH_SIZE>::new();
-        let mut submitted = ArrayVec::<usize, BATCH_SIZE>::new();
-        for (index, packet) in self.packets.iter().enumerate() {
-            if packet.handoff.is_some_and(|handoff| !authorized(handoff)) {
-                continue;
+        let mut offered = ArrayVec::<_, BATCH_SIZE>::new();
+        let mut outcomes = [None; BATCH_SIZE];
+        for (packet, outcome) in self.packets.iter().zip(&mut outcomes) {
+            if packet.handoff.is_some_and(|permit| !authorized(permit)) {
+                *outcome = Some(UdpOutcome::Cutoff);
+            } else if packet.window.deadline.is_some_and(|at| at <= now) {
+                *outcome = Some(UdpOutcome::Expired);
+            } else if packet.window.send_at.is_none_or(|at| at <= now) {
+                let Some(buf) = self.arena.get(packet.start..packet.end) else {
+                    debug_assert!(false, "queued packet escapes the arena");
+                    *outcome = Some(UdpOutcome::Failed);
+                    continue;
+                };
+                offered.push(outcome);
+                packets.push(SendDatagram {
+                    destination: packet.dst,
+                    payload: buf,
+                    gso_segment_size: (packet.segment_size < buf.len())
+                        .then(|| {
+                            u16::try_from(packet.segment_size)
+                                .ok()
+                                .and_then(std::num::NonZeroU16::new)
+                        })
+                        .flatten(),
+                });
             }
-            debug_assert!(packet.start < packet.end);
-            debug_assert!(packet.end <= self.arena.len());
-            debug_assert_ne!(packet.segment_size, 0);
-            let Some(buf) = self.arena.get(packet.start..packet.end) else {
-                debug_assert!(false, "queued packet escapes the arena");
-                continue;
-            };
-            submitted.push(index);
-            packets.push(SendDatagram {
-                destination: packet.dst,
-                payload: buf,
-                gso_segment_size: (packet.segment_size < buf.len())
-                    .then(|| {
-                        u16::try_from(packet.segment_size)
-                            .ok()
-                            .and_then(std::num::NonZeroU16::new)
-                    })
-                    .flatten(),
-            });
         }
-        let accepted = if packets.is_empty() {
-            0
+        let (accepted, suffix) = if packets.is_empty() {
+            (0, None)
         } else {
-            send(&packets).accepted.min(packets.len())
+            let result = send(&packets);
+            if result.accepted > offered.len() {
+                (0, Some(UdpOutcome::Uncertain))
+            } else {
+                let suffix = match result.stop {
+                    Some(SendStop::Blocked) => None,
+                    Some(SendStop::Error(_)) => Some(UdpOutcome::Failed),
+                    None => Some(UdpOutcome::Uncertain),
+                };
+                (result.accepted, suffix)
+            }
         };
+        for (position, outcome) in offered.into_iter().enumerate() {
+            *outcome = if position < accepted {
+                Some(UdpOutcome::Submitted)
+            } else {
+                suffix
+            };
+        }
         drop(packets);
-        let mut submission = UdpSubmission {
+        self.resolve(accepted, outcomes)
+    }
+
+    /// Only the exclusive owner may cancel pending entries. An already
+    /// resolved socket submission is absent and cannot complete twice.
+    pub fn cancel(&mut self) -> UdpSubmission<H> {
+        self.resolve(0, [Some(UdpOutcome::Cancelled); BATCH_SIZE])
+    }
+
+    fn resolve(
+        &mut self,
+        accepted: usize,
+        outcomes: [Option<UdpOutcome>; BATCH_SIZE],
+    ) -> UdpSubmission<H> {
+        let mut result = UdpSubmission {
             accepted,
             completions: ArrayVec::new(),
         };
-        let mut accepted_indexes = submitted.iter().take(accepted).copied().peekable();
-        for (index, packet) in self.packets.iter().enumerate() {
-            let accepted = accepted_indexes.next_if_eq(&index).is_some();
-            if let Some(permit) = packet.handoff {
-                submission.completions.push(UdpCompletion {
-                    permit,
-                    accepted,
-                    segment_size: packet.segment_size,
-                });
-            }
-            let bytes = packet.end.saturating_sub(packet.start) as u64;
-            let datagrams = packet
-                .end
-                .saturating_sub(packet.start)
-                .div_ceil(packet.segment_size) as u64;
-            if accepted {
-                self.counters.submitted_bytes = self.counters.submitted_bytes.saturating_add(bytes);
+        let mut retained_end = 0;
+        for (mut packet, outcome) in std::mem::take(&mut self.packets).into_iter().zip(outcomes) {
+            let bytes = packet.end.saturating_sub(packet.start);
+            let Some(outcome) = outcome else {
+                if packet.start != retained_end {
+                    self.arena
+                        .copy_within(packet.start..packet.end, retained_end);
+                }
+                packet.start = retained_end;
+                packet.end = retained_end.saturating_add(bytes);
+                retained_end = packet.end;
+                self.packets.push(packet);
+                continue;
+            };
+            result.completions.push(UdpCompletion {
+                permit: packet.handoff,
+                outcome,
+                segment_size: packet.segment_size,
+            });
+            let datagrams = bytes.div_ceil(packet.segment_size) as u64;
+            if outcome == UdpOutcome::Submitted {
+                self.counters.submitted_bytes =
+                    self.counters.submitted_bytes.saturating_add(bytes as u64);
                 self.counters.submitted_datagrams =
                     self.counters.submitted_datagrams.saturating_add(datagrams);
             } else {
-                self.counters.discarded_bytes = self.counters.discarded_bytes.saturating_add(bytes);
+                self.counters.discarded_bytes =
+                    self.counters.discarded_bytes.saturating_add(bytes as u64);
                 self.counters.discarded_datagrams =
                     self.counters.discarded_datagrams.saturating_add(datagrams);
             }
         }
-        self.packets.clear();
-        self.arena.clear();
-        submission
+        self.arena.truncate(retained_end);
+        result
     }
 }
 
@@ -296,6 +385,7 @@ mod tests {
         assert!(batch.append_from(&mut queue));
         assert!(batch.append_from(&mut queue));
         let result = batch.submit(
+            Instant::now(),
             |_| false,
             |offered| {
                 assert_eq!(offered.len(), 2);
@@ -324,6 +414,7 @@ mod tests {
         let mut batch = UdpTxBatch::preallocated();
         while batch.append_from(&mut queue) {}
         let result = batch.submit(
+            Instant::now(),
             |permit| permit != 1,
             |offered| {
                 assert_eq!(offered.len(), 3);
@@ -344,9 +435,14 @@ mod tests {
             result
                 .completions
                 .iter()
-                .map(|value| (value.permit, value.accepted))
+                .map(|value| (value.permit, value.outcome))
                 .collect::<Vec<_>>(),
-            [(1, false), (2, true), (3, false)]
+            [
+                (Some(1), UdpOutcome::Cutoff),
+                (Some(2), UdpOutcome::Submitted),
+                (Some(3), UdpOutcome::Uncertain),
+                (None, UdpOutcome::Uncertain),
+            ]
         );
         assert_eq!(batch.counters.submitted_datagrams, 1);
         assert_eq!(batch.counters.discarded_datagrams, 4);
@@ -418,5 +514,127 @@ mod tests {
         assert_eq!(&batch.arena[500..1100], &[2; 600]);
         assert_eq!(&batch.arena[1100..1700], &[3; 600]);
         assert_eq!(batch.packets[2].dst, other);
+    }
+
+    #[test]
+    fn blocked_suffix_is_revalidated_and_terminal_results_do_not_repeat() {
+        let now = Instant::now();
+        let retry = now + std::time::Duration::from_millis(2);
+        let addr = create_test_addr();
+        let mut queue = UdpPacketQueue::<u8>::with_capacity(4);
+        for id in 1..=6 {
+            let window = match id {
+                3 => UdpWindow {
+                    deadline: Some(retry),
+                    ..UdpWindow::default()
+                },
+                6 => UdpWindow {
+                    send_at: Some(retry),
+                    ..UdpWindow::default()
+                },
+                _ => UdpWindow::default(),
+            };
+            assert!(queue.push_scheduled(addr, vec![id; 100], Some(id), window));
+        }
+        let mut batch = UdpTxBatch::preallocated();
+        while batch.append_from(&mut queue) {}
+
+        let first = batch.submit(
+            now,
+            |_| true,
+            |offered| {
+                assert_eq!(
+                    offered
+                        .iter()
+                        .map(|entry| entry.payload[0])
+                        .collect::<Vec<_>>(),
+                    [1, 2, 3, 4, 5]
+                );
+                SendReport {
+                    accepted: 1,
+                    stop: Some(SendStop::Blocked),
+                }
+            },
+        );
+        assert_eq!(first.accepted, 1);
+        assert_eq!(outcomes(&first), [(Some(1), UdpOutcome::Submitted)]);
+        assert!(batch.wants_write(now));
+        assert_eq!(batch.next_deadline(now), Some(retry));
+
+        let second = batch.submit(
+            retry,
+            |permit| permit != 2,
+            |offered| {
+                assert_eq!(
+                    offered
+                        .iter()
+                        .map(|entry| entry.payload[0])
+                        .collect::<Vec<_>>(),
+                    [4, 5, 6]
+                );
+                SendReport {
+                    accepted: 1,
+                    stop: Some(SendStop::Error(std::io::Error::other("terminal"))),
+                }
+            },
+        );
+        assert_eq!(second.accepted, 1);
+        assert_eq!(
+            outcomes(&second),
+            [
+                (Some(2), UdpOutcome::Cutoff),
+                (Some(3), UdpOutcome::Expired),
+                (Some(4), UdpOutcome::Submitted),
+                (Some(5), UdpOutcome::Failed),
+                (Some(6), UdpOutcome::Failed),
+            ]
+        );
+        assert!(!batch.wants_write(retry));
+        assert!(batch.cancel().completions.is_empty());
+    }
+
+    #[test]
+    fn future_packet_does_not_wait_for_write_and_cancels_once() {
+        let now = Instant::now();
+        let send_at = now + std::time::Duration::from_millis(2);
+        let mut queue = UdpPacketQueue::<u8>::with_capacity(1);
+        assert!(queue.push_scheduled(
+            create_test_addr(),
+            vec![1; 100],
+            Some(1),
+            UdpWindow {
+                send_at: Some(send_at),
+                deadline: None,
+            }
+        ));
+        let mut batch = UdpTxBatch::preallocated();
+        assert!(batch.append_from(&mut queue));
+        assert_eq!(batch.next_deadline(now), Some(send_at));
+        assert!(!batch.wants_write(now));
+        let empty = batch.submit(
+            now,
+            |_| true,
+            |offered| {
+                assert!(offered.is_empty(), "future output must not be offered");
+                SendReport {
+                    accepted: 0,
+                    stop: None,
+                }
+            },
+        );
+        assert!(empty.completions.is_empty());
+        assert_eq!(
+            outcomes(&batch.cancel()),
+            [(Some(1), UdpOutcome::Cancelled)]
+        );
+        assert!(batch.cancel().completions.is_empty());
+    }
+
+    fn outcomes(report: &UdpSubmission<u8>) -> Vec<(Option<u8>, UdpOutcome)> {
+        report
+            .completions
+            .iter()
+            .map(|entry| (entry.permit, entry.outcome))
+            .collect()
     }
 }

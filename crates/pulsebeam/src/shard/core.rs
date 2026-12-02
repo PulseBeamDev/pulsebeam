@@ -51,13 +51,7 @@ struct ShardNetworkEgress<'a> {
 
 impl NetworkEgress for ShardNetworkEgress<'_> {
     fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
-        if packets.is_empty() {
-            return AppendStatus::Drained;
-        }
-        if self.udp.is_full() {
-            return AppendStatus::Full;
-        }
-        let _ = self.udp.append_from(packets);
+        while !self.udp.is_full() && self.udp.append_from(packets) {}
         if packets.is_empty() {
             AppendStatus::Drained
         } else {
@@ -975,11 +969,20 @@ impl ShardCore {
     }
 
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        if !self.execution.dirty.is_empty() {
-            Some(Instant::now())
+        let now = Instant::now();
+        if !self.execution.dirty.is_empty() && !self.execution.udp_send_batch.is_full() {
+            Some(now)
         } else {
-            self.execution.next_timer_deadline()
+            self.execution
+                .next_timer_deadline()
+                .into_iter()
+                .chain(self.execution.udp_send_batch.next_deadline(now))
+                .min()
         }
+    }
+
+    pub(crate) fn udp_wants_write(&self, now: Instant) -> bool {
+        self.execution.udp_send_batch.wants_write(now)
     }
 
     pub(crate) fn poll_and_flush_dirty(
@@ -1174,18 +1177,27 @@ impl ShardExecution {
         &mut self,
         key: ParticipantHandle,
         udp_socket: &mut pulsebeam_udp::UdpSocket,
-    ) {
+        can_submit: &mut bool,
+    ) -> bool {
         self.dispatch_staged_media(key);
         loop {
             let Some(participant) = self.registry.resolve_mut(key) else {
-                return;
+                return false;
             };
             let mut egress = ShardNetworkEgress {
                 udp: &mut self.udp_send_batch,
             };
             participant.drain_network(&mut egress);
-            if !participant.network_pending() || !self.flush_udp(udp_socket) {
-                return;
+            if !participant.network_pending() {
+                return false;
+            }
+            if !*can_submit {
+                return true;
+            }
+            self.flush_udp(udp_socket);
+            *can_submit = self.udp_send_batch.is_empty();
+            if !*can_submit {
+                return true;
             }
         }
     }
@@ -1209,9 +1221,11 @@ impl ShardExecution {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
-        let submission = self.udp_send_batch.flush_checked(socket, |handoff| {
-            Self::authorize_media_handoff(runtime, registry, handoff, unix_now)
-        });
+        let submission = self
+            .udp_send_batch
+            .flush_checked(socket, Instant::now(), |handoff| {
+                Self::authorize_media_handoff(runtime, registry, handoff, unix_now)
+            });
         self.resolve_media_submissions(submission.completions);
         submission.accepted != 0
     }
@@ -1221,8 +1235,10 @@ impl ShardExecution {
         completions: impl IntoIterator<Item = net::UdpCompletion<Handoff>>,
     ) {
         for completion in completions {
-            let handoff = completion.permit;
-            let accepted = completion.accepted;
+            let Some(handoff) = completion.permit else {
+                continue;
+            };
+            let accepted = completion.outcome == net::UdpOutcome::Submitted;
             #[cfg(feature = "sim")]
             if accepted {
                 crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
@@ -4937,13 +4953,17 @@ impl ShardExecution {
             router.send_frame(destination, frame);
         });
         debug_assert!(budget > 0);
-        debug_assert!(self.udp_send_batch.is_empty());
+        if !self.udp_send_batch.is_empty() {
+            self.flush_udp(udp_socket);
+        }
+        let mut can_submit = self.udp_send_batch.is_empty();
         self.dirty.begin_phase();
         let data_time = crate::participant::data_fabric::DataTime::from_reference(
             self.global_clock.as_mut().and_then(|clock| clock.now(now)),
         );
         let mut processed = 0;
-        while processed < budget {
+        let mut deferred = None;
+        while processed < budget && !self.udp_send_batch.is_full() {
             let Some(key) = self.dirty.next() else {
                 break;
             };
@@ -4963,14 +4983,24 @@ impl ShardExecution {
             if let Some(deadline) = participant.poll(now, &mut sink) {
                 self.timers.schedule(key, deadline);
             }
-            self.drain_participant_network(key, udp_socket);
+            if self.drain_participant_network(key, udp_socket, &mut can_submit) {
+                deferred = Some(key);
+                break;
+            }
         }
         if !self.dirty.exhausted() {
             self.dirty.finish_partial();
         } else {
             self.dirty.finish_phase();
         }
-        self.flush_udp(udp_socket);
+        if let Some(key) = deferred
+            && let Some(participant) = self.registry.resolve_mut(key)
+        {
+            self.dirty.mark(key, participant);
+        }
+        if can_submit && !self.udp_send_batch.is_empty() {
+            self.flush_udp(udp_socket);
+        }
         processed
     }
 }

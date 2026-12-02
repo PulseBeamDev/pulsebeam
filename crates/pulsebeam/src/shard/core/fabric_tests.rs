@@ -1223,6 +1223,7 @@ impl FabricRtpFixture {
         let execution = &mut self.execution;
         let unix_now = execution.fabric_unix_time();
         let submission = execution.udp_send_batch.submit(
+            Instant::now(),
             |handoff| {
                 ShardExecution::authorize_media_handoff(
                     &execution.runtime,

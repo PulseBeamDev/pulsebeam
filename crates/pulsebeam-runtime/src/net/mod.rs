@@ -5,7 +5,7 @@ mod udp_tx;
 
 pub use tx_staging::TxStaging;
 pub use udp_rx::{OwnedUdpDatagram, RecvPacketBatch, Transport, UdpMode, append_udp};
-pub use udp_tx::{UdpCompletion, UdpPacketQueue, UdpSubmission, UdpTxBatch};
+pub use udp_tx::{UdpCompletion, UdpOutcome, UdpPacketQueue, UdpSubmission, UdpTxBatch, UdpWindow};
 
 #[cfg(feature = "sim")]
 #[path = "bound_udp_sim.rs"]

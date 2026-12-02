@@ -703,10 +703,11 @@ impl ShardWorker {
         }
         let mut deadline = self.next_wait_deadline();
         let quic_enabled = self.quic.is_some();
-        let wait_for_write = self.quic.as_ref().is_some_and(|quic| {
+        let quic_wants_write = self.quic.as_ref().is_some_and(|quic| {
             deadline = deadline.into_iter().chain(quic.deadline()).min();
             quic.wants_write()
         });
+        let wait_for_write = quic_wants_write || self.core.udp_wants_write(Instant::now());
 
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
