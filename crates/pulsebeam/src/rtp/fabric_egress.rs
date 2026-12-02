@@ -13,7 +13,7 @@ use arrayvec::ArrayVec;
 use pulsebeam_core::dd::output::{self, Mode, OutputMapper, Retention};
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Profile};
 
-use crate::route::fabric::local::{OutputEvidence, PacketView};
+use crate::route::fabric::local::OutputEvidence;
 
 use super::fabric_ingress::{ExtensionForm, extension_kind};
 
@@ -97,7 +97,35 @@ pub struct SenderLeg<B> {
     strict_dd: bool,
 }
 
-pub(crate) type CandidatePacket<'a, 'p> = (u64, &'a PacketView<'p>, OutputEvidence);
+pub(crate) type CandidatePacket<'a, P, E> = (&'a FabricPacket<P, E>, OutputEvidence);
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable RTC payload storage is created and used only by the receiver's owner"
+)]
+pub(crate) trait RtpPayload: AsRef<[u8]> {
+    fn for_rtc(&self) -> bytes::Bytes;
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "inline offers copy into receiver-local RTC storage"
+)]
+impl RtpPayload for &[u8] {
+    fn for_rtc(&self) -> bytes::Bytes {
+        bytes::Bytes::copy_from_slice(self)
+    }
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "reuse owner-local RTC storage across admission attempts, never in a handoff"
+)]
+impl RtpPayload for bytes::Bytes {
+    fn for_rtc(&self) -> bytes::Bytes {
+        self.clone()
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum AdmissionError {
@@ -146,13 +174,13 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
         self
     }
 
-    pub(crate) fn admit(
+    pub(crate) fn admit<P: RtpPayload, E: AsRef<[u8]>>(
         &mut self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
         branch: crate::shard::router::FabricLocalBranch,
         source: SourceMetadata,
-        (_, packet, evidence): CandidatePacket<'_, '_>,
+        (packet, evidence): CandidatePacket<'_, P, E>,
     ) -> Result<(), AdmissionError> {
         let OutputLeg {
             mid,
@@ -424,9 +452,9 @@ impl EndpointHints {
     /// successful admission. This performs no subscriber or path selection.
     #[allow(
         clippy::disallowed_types,
-        reason = "copy into the destination's RTC-owned immutable storage; Bytes never cross a shard handoff"
+        reason = "copy extensions into the destination's RTC-owned immutable storage"
     )]
-    fn queue_rtp<P: AsRef<[u8]>, E: AsRef<[u8]>>(
+    fn queue_rtp<P: RtpPayload, E: AsRef<[u8]>>(
         &self,
         rtc: &mut pulsebeam_rtc::RtcConnection,
         at: std::time::Instant,
@@ -498,7 +526,7 @@ impl EndpointHints {
             sequence: output.sequence,
             timestamp: output.timestamp,
             marker,
-            payload: bytes::Bytes::copy_from_slice(packet.payload()),
+            payload: packet.payload_storage().for_rtc(),
             extensions,
         };
         let policy = BoundedRtp {

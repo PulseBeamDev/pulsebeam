@@ -3942,14 +3942,10 @@ impl ShardExecution {
         leg: &mut crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
         source: crate::rtp::fabric_egress::SourceMetadata,
     ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
-        let admitted = self.admit_fabric(
-            branch,
-            destination,
-            now,
-            |receiver, sequence, packet, evidence| {
-                receiver.queue_fabric_rtp(leg, branch, source, (sequence, &packet, evidence), now)
-            },
-        )?;
+        let admitted =
+            self.admit_fabric(branch, destination, now, |receiver, _, packet, evidence| {
+                receiver.queue_fabric_rtp(leg, branch, source, (&packet, evidence), now)
+            })?;
         if admitted.is_some()
             && let Some(receiver) = self.registry.resolve_mut(destination)
         {

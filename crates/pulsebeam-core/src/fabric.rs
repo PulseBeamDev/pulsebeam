@@ -380,6 +380,24 @@ impl<P: AsRef<[u8]>, E: AsRef<[u8]>> FabricPacket<P, E> {
         self.payload.as_ref()
     }
 
+    pub fn payload_storage(&self) -> &P {
+        &self.payload
+    }
+
+    /// Change the backing storage without revalidating or repacking the image.
+    /// The storage conversion must preserve the original bytes.
+    pub fn into_payload_storage<Q: AsRef<[u8]> + From<P>>(self) -> FabricPacket<Q, E> {
+        FabricPacket {
+            header: self.header,
+            hops: self.hops,
+            form: self.form,
+            optional: self.optional,
+            payload: self.payload.into(),
+            source_protected_bytes: self.source_protected_bytes,
+            wan_received_bytes: self.wan_received_bytes,
+        }
+    }
+
     /// Bytes in the backing payload and extension blocks, not the fixed header.
     pub fn retained_body_bytes(&self) -> usize {
         self.payload

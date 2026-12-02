@@ -1323,7 +1323,7 @@ impl Connection {
             &mut output.leg,
             branch,
             output.source,
-            (offer.sequence, &offer.packet, offer.evidence),
+            (&offer.packet, offer.evidence),
         )?;
         if previous != Some(branch) {
             use pulsebeam_core::fabric::Profile;
@@ -1349,12 +1349,12 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_fabric_rtp(
+    pub(crate) fn queue_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
         &mut self,
         leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
         branch: crate::shard::router::FabricLocalBranch,
         source: crate::rtp::fabric_egress::SourceMetadata,
-        packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
+        packet: crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
         now: Instant,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
         self.advance_rtc_clock(now, now);

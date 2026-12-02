@@ -3778,7 +3778,10 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
             body,
         )
         .unwrap();
-        let view = packet.arrival_view(7).unwrap();
+        let handoff = packet.arrival_view(7).unwrap().into_owned();
+        let allocation = handoff.payload().as_ptr();
+        let packet = handoff.into_payload_storage::<bytes::Bytes>();
+        assert_eq!(packet.payload().as_ptr(), allocation);
         let evidence = OutputEvidence {
             mode: Mode::Whole,
             entry: false,
@@ -3795,7 +3798,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
                 &mut leg,
                 branch,
                 source,
-                (100, &view, evidence),
+                (&packet, evidence),
                 peer.clock.monotonic,
             )
             .unwrap();

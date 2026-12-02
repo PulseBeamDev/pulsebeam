@@ -1265,12 +1265,12 @@ impl RtcDriver {
         self.rtc_needs_drain = true;
     }
 
-    pub(super) fn queue_fabric_rtp(
+    pub(super) fn queue_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
         &mut self,
         leg: &mut crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
         branch: crate::shard::router::FabricLocalBranch,
         source: crate::rtp::fabric_egress::SourceMetadata,
-        packet: crate::rtp::fabric_egress::CandidatePacket<'_, '_>,
+        packet: crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
     ) -> Result<(), crate::rtp::fabric_egress::AdmissionError> {
         use crate::rtp::fabric_egress::AdmissionError;
 
