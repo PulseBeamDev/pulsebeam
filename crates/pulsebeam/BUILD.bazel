@@ -776,9 +776,7 @@ py_test(
     size = "small",
     args = [
         "$(rootpath :unit_tests)",
-        "control::link::wan::target_demand::tests::sibling_samples_refresh_and_withdraw_without_accepting_stale_budget",
         "route::fabric::relay::tests::sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement",
-        "route::fabric::target_demand::tests::refresh_extends_only_the_current_generation_and_replay_cannot_change_it",
         "track::wan_budget::tests::budget_filters_measured_cost_but_retains_base_by_geometry",
     ],
     data = [":unit_tests"],
@@ -788,7 +786,11 @@ py_test(
 
 test_suite(
     name = "wan_demand_proof",
-    tests = [":wan_demand_owner", "//crates/pulsebeam-simulator:wan_demand_shared_hop"],
+    tests = [
+        ":wan_demand_owner",
+        "//crates/pulsebeam-fabric:local_tests",
+        "//crates/pulsebeam-simulator:wan_demand_shared_hop",
+    ],
 )
 
 py_test(

@@ -1353,10 +1353,15 @@ impl ShardExecution {
         &mut self,
         sample: crate::shard_update::SampleViewerProjection,
     ) {
+        use crate::route::fabric::{local::ViewerDemand, target_demand::Observation};
+
         let now = Instant::now();
+        if now >= sample.expires {
+            return;
+        }
+        let mut expires = sample.expires;
         let runtime = &self.runtime;
-        let result = runtime.sample_viewer_projection(sample.child, |destination, branch| {
-            use crate::route::fabric::local::ViewerDemand;
+        let projection = runtime.sample_viewer_projection(sample.child, |destination, branch| {
             let Some(receiver) = self
                 .registry
                 .resolve_mut(destination)
@@ -1369,13 +1374,20 @@ impl ShardExecution {
             };
             let allowed_targets = runtime
                 .fabric_branch_video_source(branch)
-                .and_then(|(track, _)| receiver.wan_allowed_targets(track, now));
+                .and_then(|(track, _)| receiver.wan_allowed_targets(track, now))
+                .map(|(targets, ladder_expires)| {
+                    expires = expires.min(ladder_expires);
+                    targets
+                });
             ViewerDemand::Staged {
                 replacement,
                 allowed_targets,
             }
         });
-        let _ = sample.result.send(result);
+        let _ = sample.result.send(Observation {
+            projection,
+            expires,
+        });
     }
 
     pub(super) fn update_live_relay(

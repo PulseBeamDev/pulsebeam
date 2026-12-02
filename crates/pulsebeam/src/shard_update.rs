@@ -252,7 +252,8 @@ pub(crate) struct SamplePublisherAnchor {
 #[derive(Debug)]
 pub(crate) struct SampleViewerProjection {
     pub child: LiveNetworkChild,
-    pub result: oneshot::Sender<Option<crate::route::fabric::target_demand::Projection>>,
+    pub expires: pulsebeam_runtime::time::Instant,
+    pub result: oneshot::Sender<crate::route::fabric::target_demand::Observation>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -531,7 +532,8 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
         child: LiveNetworkChild,
-    ) -> oneshot::Receiver<Option<crate::route::fabric::target_demand::Projection>> {
+        expires: pulsebeam_runtime::time::Instant,
+    ) -> crate::route::fabric::target_demand::Receipt {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
@@ -539,9 +541,11 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("viewer demand must be sampled at its shard generation");
         }
         let (result, receipt) = oneshot::channel();
-        commit
-            .viewer_projections
-            .push(SampleViewerProjection { child, result });
+        commit.viewer_projections.push(SampleViewerProjection {
+            child,
+            expires,
+            result,
+        });
         receipt
     }
 

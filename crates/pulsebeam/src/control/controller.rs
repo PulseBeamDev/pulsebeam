@@ -3672,7 +3672,6 @@ impl ControllerActor {
         epoch: pulsebeam_runtime::time::Instant,
         now: pulsebeam_runtime::time::Instant,
     ) {
-        use pulsebeam_runtime::time::Duration;
         if !lane.is_ready() {
             return;
         }
@@ -3682,7 +3681,7 @@ impl ControllerActor {
         links.drive_wan_target_demands(
             network,
             now,
-            |children| {
+            |children, expires| {
                 children
                     .iter()
                     .map(|&child| {
@@ -3693,7 +3692,7 @@ impl ControllerActor {
                             .filter(|writer| !writer.is_closed())
                         {
                             touched.push(shard);
-                            writer.stage_viewer_projection(generation, child)
+                            writer.stage_viewer_projection(generation, child, expires)
                         } else {
                             let (_, receipt) = oneshot::channel();
                             receipt
@@ -3701,28 +3700,15 @@ impl ControllerActor {
                     })
                     .collect()
             },
-            |ack, generation, projection, expires| {
-                let demand = peer_ownership::target_demand::Demand {
-                    label: ack.window.ssrc(),
-                    incarnation: ack.incarnation,
-                    generation,
-                    projection,
-                    ttl_ms: if projection.is_some() { 600 } else { 0 },
-                };
-                let deadline = now
-                    .checked_add(Duration::from_millis(150))
-                    .unwrap_or(now)
-                    .min(expires);
-                let Some(cutoff) = deadline
-                    .checked_duration_since(epoch)
-                    .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-                    .map(pulsebeam_link::LinkTime)
-                else {
-                    return false;
-                };
-                demand
-                    .encode()
-                    .is_some_and(|frame| lane.try_send(frame, cutoff).is_ok())
+            |ack, update| {
+                peer_ownership::target_demand::Demand::advertise(
+                    lane,
+                    epoch,
+                    ack.window.ssrc(),
+                    ack.incarnation,
+                    update,
+                )
+                .is_some()
             },
         );
         if !touched.is_empty() {

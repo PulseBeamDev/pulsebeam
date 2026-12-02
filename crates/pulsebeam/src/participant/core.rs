@@ -1098,7 +1098,11 @@ impl Connection {
         })
     }
 
-    pub(crate) fn wan_allowed_targets(&self, track: TrackHandle, now: Instant) -> Option<u32> {
+    pub(crate) fn wan_allowed_targets(
+        &self,
+        track: TrackHandle,
+        now: Instant,
+    ) -> Option<(u32, Instant)> {
         self.downstream.video.wan_allowed_targets(track, now)
     }
 

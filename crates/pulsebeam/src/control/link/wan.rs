@@ -4,6 +4,7 @@ use pulsebeam_core::fabric::{
     self,
     wan::{FEEDBACK_SSRC, Window},
 };
+use pulsebeam_fabric::media::target_demand::{Advertisement, Receipt};
 use pulsebeam_link::{BindError, BindingCutoff, FabricIngress, LinkTx};
 
 use super::*;
@@ -114,6 +115,15 @@ impl Receive {
         now < self.expires()
             && self.pending.is_none()
             && self.window.profile() == fabric::Profile::Vp9
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| self.has_projection_cohort(live))
+    }
+
+    fn has_projection_cohort(&self, live: &LiveAdvertisement) -> bool {
+        !self.bindings.is_empty()
+            && self.bindings.len() == live.children.len()
             && self.bindings.iter().all(|(_, endpoint)| endpoint.is_live())
     }
 
@@ -1097,10 +1107,16 @@ impl Links {
             return None;
         }
         let live = receive.live.as_mut()?;
-        if live.ack.incarnation != incarnation || !live.projection.accepts_budget(generation) {
+        if live.ack.incarnation != incarnation
+            || receive.bindings.len() != live.children.len()
+            || !live.projection.is_selected()
+        {
             return None;
         }
         let cutoff = receive.bindings.first()?.1.local_cutoff()?;
+        if !live.projection.summary.accepts_budget(now, generation) {
+            return None;
+        }
         Some((live.ack, cutoff, expires))
     }
 
@@ -1116,7 +1132,7 @@ impl Links {
                     && receive
                         .live
                         .as_mut()
-                        .is_some_and(|live| live.projection.poll_delivery(cx))
+                        .is_some_and(|live| live.projection.summary.poll_delivery(cx))
             })
         })
     }
@@ -1132,7 +1148,7 @@ impl Links {
                     && receive
                         .live
                         .as_ref()
-                        .is_some_and(|live| live.projection.delivery_ready())
+                        .is_some_and(|live| live.projection.summary.delivery_ready())
             })
         })
     }
@@ -1141,48 +1157,56 @@ impl Links {
         &mut self,
         network: NetworkId,
         now: Instant,
-        mut sample: impl FnMut(&[LiveNetworkChild]) -> Vec<target_demand::Receipt>,
-        mut emit: impl FnMut(
-            WanLiveRouteAck,
-            NonZeroU64,
-            Option<crate::route::fabric::target_demand::Projection>,
-            Instant,
-        ) -> bool,
+        mut sample: impl FnMut(&[LiveNetworkChild], Instant) -> Vec<Receipt>,
+        mut emit: impl FnMut(WanLiveRouteAck, Advertisement) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&network) else {
             return;
         };
         for receive in peer.receives.values_mut() {
             let expires = receive.expires();
-            if !receive.can_sample_projection(now) {
+            if now >= expires
+                || receive.pending.is_some()
+                || receive.window.profile() != fabric::Profile::Vp9
+            {
                 continue;
             }
+            let complete = receive.can_sample_projection(now);
+            let bindings = &receive.bindings;
+            let deadline = &receive.deadline;
+            let within_route = |update: Advertisement| {
+                deadline.as_ref().is_none_or(|deadline| {
+                    Instant::from_std(deadline.expires())
+                        .checked_duration_since(update.send_before)
+                        .is_some_and(|remaining| update.ttl <= remaining)
+                })
+            };
             let Some(live) = &mut receive.live else {
                 continue;
             };
             let ack = live.ack;
-            if !live.projection.selected {
-                if let Some(receipt) = &mut live.projection.selecting {
-                    match receipt.try_recv() {
-                        Ok(selected) => {
-                            live.projection.selected = selected;
-                        }
-                        Err(oneshot::error::TryRecvError::Empty) => continue,
-                        Err(oneshot::error::TryRecvError::Closed) => {}
-                    }
-                    live.projection.selecting = None;
-                } else {
-                    live.projection.selecting = peer
-                        .commands
-                        .select_projection(receive.window, ack.incarnation)
-                        .ok();
+            if !complete {
+                if bindings.iter().any(|(_, endpoint)| endpoint.is_live()) {
+                    live.projection.summary.invalidate(now, expires, |update| {
+                        within_route(update) && emit(ack, update)
+                    });
                 }
+                continue;
             }
-            if live.projection.selected {
-                live.projection.step(
+            if live.projection.select(|| {
+                peer.commands
+                    .select_projection(receive.window, ack.incarnation)
+                    .ok()
+            }) {
+                live.projection.summary.step(
                     now,
-                    || sample(&live.children),
-                    |generation, projection| emit(ack, generation, projection, expires),
+                    expires,
+                    |sample_expires| sample(&live.children, sample_expires),
+                    |update| {
+                        bindings.iter().all(|(_, endpoint)| endpoint.is_live())
+                            && within_route(update)
+                            && emit(ack, update)
+                    },
                 );
             }
         }

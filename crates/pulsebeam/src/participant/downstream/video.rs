@@ -654,7 +654,11 @@ impl VideoAllocator {
             .then_some((selected.encoding, slot.fabric_target))
     }
 
-    pub(crate) fn wan_allowed_targets(&self, track: TrackHandle, now: Instant) -> Option<u32> {
+    pub(crate) fn wan_allowed_targets(
+        &self,
+        track: TrackHandle,
+        now: Instant,
+    ) -> Option<(u32, Instant)> {
         self.tracks.get(track)?.stats()?.wan_allowed_targets(now)
     }
 

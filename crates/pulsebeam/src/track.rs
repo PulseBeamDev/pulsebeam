@@ -918,14 +918,17 @@ impl VideoStats {
         self.0.store(Arc::new(snapshot));
     }
 
-    pub(crate) fn wan_allowed_targets(&self, now: Instant) -> Option<u32> {
+    pub(crate) fn wan_allowed_targets(&self, now: Instant) -> Option<(u32, Instant)> {
         let snapshot = self.0.load();
         let lease = snapshot.wan_ladder.filter(|lease| now < lease.expires)?;
         let budget = snapshot
             .wan_budget
             .as_ref()
             .filter(|budget| budget.applies())?;
-        Some(budget.restrict(lease.ladder).context.active_targets)
+        Some((
+            budget.restrict(lease.ladder).context.active_targets,
+            lease.expires,
+        ))
     }
 
     pub(crate) fn allocation_layer_states(&self, now: Instant) -> TrackStates {

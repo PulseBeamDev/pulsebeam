@@ -7,7 +7,7 @@ use pulsebeam_core::{
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use crate::route::fabric::target_demand::{MAX_LEASE, Projection, Update};
+use crate::route::fabric::target_demand::{Advertisement, MAX_LEASE, Projection, Update};
 
 // A separate control record, never an ownership claim or a repair request.
 const TAG: [u8; 2] = [1, 0x19];
@@ -123,6 +123,27 @@ pub(in crate::control::controller) struct Demand {
 }
 
 impl Demand {
+    pub fn advertise(
+        lane: &PeerControl,
+        epoch: Instant,
+        label: NonZeroU32,
+        incarnation: NonZeroU64,
+        update: Advertisement,
+    ) -> Option<()> {
+        let cutoff = LinkTime(
+            u64::try_from(update.send_before.checked_duration_since(epoch)?.as_nanos()).ok()?,
+        );
+        let frame = Self {
+            label,
+            incarnation,
+            generation: update.generation,
+            projection: update.projection,
+            ttl_ms: u16::try_from(update.ttl.as_millis()).ok()?,
+        }
+        .encode()?;
+        lane.try_send(frame, cutoff).ok()
+    }
+
     pub fn encode(self) -> Option<Box<[u8]>> {
         if self.label.get() == FEEDBACK_SSRC
             || self.projection.is_some() != (self.ttl_ms != 0)
