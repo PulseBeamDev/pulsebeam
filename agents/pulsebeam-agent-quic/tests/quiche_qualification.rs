@@ -1,4 +1,11 @@
+#[cfg(not(feature = "sim"))]
 mod quiche_interop;
+
+#[cfg(feature = "sim")]
+mod quiche_sim;
+#[cfg(feature = "sim")]
+#[path = "../../../crates/pulsebeam-simulator/src/sim_clock.rs"]
+mod sim_clock;
 
 #[test]
 fn webrtc_and_quiche_can_use_their_tls_libraries_in_one_process() {

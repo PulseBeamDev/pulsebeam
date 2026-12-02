@@ -172,7 +172,7 @@ native_license_inventory(
 )
 
 rust_test(
-    name = "quiche_qualification",
+    name = "quiche_qualification_host",
     crate_root = "tests/quiche_qualification.rs",
     srcs = ["tests/quiche_qualification.rs", "tests/quiche_interop.rs"],
     size = "small",
@@ -184,11 +184,44 @@ rust_test(
         "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
         "@crates//:rcgen",
         "@crates//:tempfile",
+        "@crates//:tokio",
         "@quiche_qualification_deps//:quiche",
     ],
     tags = ["no-remote-exec"],
     target_compatible_with = ["@platforms//os:linux"],
 )
+
+# The simulator clock interposes process-wide and must not reach the host smoke.
+rust_test(
+    name = "quiche_qualification_sim",
+    crate_root = "tests/quiche_qualification.rs",
+    srcs = [
+        "tests/quiche_qualification.rs",
+        "tests/quiche_sim.rs",
+        "//crates/pulsebeam-simulator:src/sim_clock.rs",
+    ],
+    size = "small",
+    crate_features = ["sim"],
+    edition = crate_edition(),
+    lint_config = ":lints",
+    args = ["--test-threads=1"],
+    deps = [
+        "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
+        "//crates/pulsebeam-udp:pulsebeam-udp-sim",
+        "@crates//:libc",
+        "@crates//:rcgen",
+        "@crates//:tokio",
+        "@crates//:turmoil",
+        "@quiche_qualification_deps//:boring",
+        "@quiche_qualification_deps//:boring-sys",
+        "@quiche_qualification_deps//:quiche",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+_QUICHE_QUALIFICATION = [":quiche_qualification_host", ":quiche_qualification_sim"]
+test_suite(name = "quiche_qualification", tests = _QUICHE_QUALIFICATION)
+rust_clippy_test(name = "quiche_qualification_clippy", targets = _QUICHE_QUALIFICATION)
 
 rust_test(
     name = "portable_conformance",
@@ -216,4 +249,4 @@ rust_binary(
 rust_clippy_test(name = "host_clippy", targets = [":pulsebeam-agent-quic", ":pulsebeam-agent-quic-sim", ":executor", ":executor-edge-test", ":executor-sim", ":unit_tests", ":encoded_worker", ":codec_matrix", ":codec_rtp_export"])
 rust_clippy_test(name = "portable_clippy", targets = [":executor-portable", ":portable_conformance"])
 test_suite(name = "clippy", tests = [":host_clippy", ":portable_clippy"])
-rustfmt_test(name = "format", targets = [":pulsebeam-agent-quic", ":executor", ":unit_tests", ":encoded_worker", ":codec_matrix"])
+rustfmt_test(name = "format", targets = [":pulsebeam-agent-quic", ":executor", ":unit_tests", ":encoded_worker", ":codec_matrix"] + _QUICHE_QUALIFICATION)

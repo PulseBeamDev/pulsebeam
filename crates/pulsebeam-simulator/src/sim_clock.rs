@@ -30,7 +30,7 @@
 //! [`SimClocksGuard::init`] is called and stops at the guard's drop, so process start-up and
 //! tear-down still see the real clock.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Number of live guards, not a flag.
@@ -38,7 +38,11 @@ use std::time::Duration;
 /// The override is process-wide but plans may run concurrently. With a boolean, the first plan to
 /// finish would switch the clock back to real time underneath every plan still running — turning
 /// a determinism fix into a source of nondeterminism that only appears under parallelism.
-static SIM_CLOCK_GUARDS: AtomicUsize = AtomicUsize::new(0);
+#[allow(
+    clippy::disallowed_types,
+    reason = "independent process-wide guard count"
+)]
+static SIM_CLOCK_GUARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Scopes the clock override.
 ///
