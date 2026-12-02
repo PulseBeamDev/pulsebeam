@@ -7,6 +7,34 @@ use pulsebeam_runtime::time::{Duration, Instant};
 const REORDER_GRACE: Duration = Duration::from_millis(25);
 const GAP_LIMIT: usize = 16;
 
+pub mod repair;
+
+/// Source-scoped reduction of refresh requests from authorized branches.
+#[derive(Default)]
+pub struct RefreshGate {
+    last: Option<Instant>,
+}
+
+impl RefreshGate {
+    /// A failed issue never consumes the shared cooldown.
+    pub fn try_issue<T>(
+        &mut self,
+        now: Instant,
+        cooldown: Duration,
+        issue: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+        {
+            return None;
+        }
+        let issued = issue()?;
+        self.last = Some(now);
+        Some(issued)
+    }
+}
+
 #[derive(Default)]
 pub struct MediaGaps {
     highest: Option<u64>,

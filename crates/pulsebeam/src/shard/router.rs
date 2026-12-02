@@ -10,6 +10,7 @@ use crate::route::fabric::{
     ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
+use pulsebeam_fabric::media::{MediaGaps, RefreshGate};
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
@@ -246,7 +247,7 @@ struct NetworkChild {
     ingress: NonZeroU64,
     spec: LiveNetworkChild,
     lifetime: pulsebeam_link::BindingCutoff,
-    media_gaps: pulsebeam_fabric::media::MediaGaps,
+    media_gaps: MediaGaps,
 }
 
 impl Drop for NetworkChild {
@@ -309,7 +310,7 @@ enum FabricIngress {
         binding: ShardBinding,
         /// Only an exact binding installation can widen this entitlement.
         members: Vec<ParticipantHandle>,
-        last_refresh: Option<pulsebeam_runtime::time::Instant>,
+        refresh: RefreshGate,
     },
     Network {
         incarnation: NonZeroU64,
@@ -318,7 +319,7 @@ enum FabricIngress {
         children: Vec<NetworkChild>,
         repairs: Vec<NetworkRepair>,
         media_repairs: Vec<NetworkMediaRepair>,
-        last_media_refresh: Option<Instant>,
+        media_refresh: RefreshGate,
         last_ingress: NonZeroU64,
         members: Vec<ParticipantHandle>,
         wan_transit: bool,
@@ -401,7 +402,7 @@ struct ShardFabricDestination {
 
 struct FabricRefresh {
     primary_ssrc: std::num::NonZeroU32,
-    last_requested: Option<pulsebeam_runtime::time::Instant>,
+    gate: RefreshGate,
 }
 
 impl FabricRefresh {
@@ -410,14 +411,11 @@ impl FabricRefresh {
         now: pulsebeam_runtime::time::Instant,
         send: impl FnOnce(u32) -> bool,
     ) -> bool {
-        if self.last_requested.is_some_and(|last| {
-            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-        }) || !send(self.primary_ssrc.get())
-        {
-            return false;
-        }
-        self.last_requested = Some(now);
-        true
+        self.gate
+            .try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || {
+                send(self.primary_ssrc.get()).then_some(())
+            })
+            .is_some()
     }
 }
 
@@ -603,7 +601,7 @@ impl ShardRuntime {
                 data_expectations: None,
                 refresh: refresh_ssrc.map(|primary_ssrc| FabricRefresh {
                     primary_ssrc,
-                    last_requested: None,
+                    gate: RefreshGate::default(),
                 }),
             },
             fanout: SourceFanout::new(emission),
@@ -764,7 +762,7 @@ impl ShardRuntime {
             ingress: FabricIngress::Shard {
                 binding,
                 members: plan.local.clone(),
-                last_refresh: None,
+                refresh: RefreshGate::default(),
             },
             fanout: SourceFanout::new(emission),
             reliable_installation: None,
@@ -928,7 +926,7 @@ impl ShardRuntime {
                     }],
                     repairs: Vec::new(),
                     media_repairs: Vec::new(),
-                    last_media_refresh: None,
+                    media_refresh: RefreshGate::default(),
                     last_ingress: NonZeroU64::MIN,
                     members: plan.local.clone(),
                     wan_transit: plan.wan_transit,
@@ -2613,40 +2611,37 @@ impl ShardRuntime {
         }
         let FabricIngress::Network {
             children,
-            last_media_refresh,
+            media_refresh,
             ..
         } = &mut bound.ingress
         else {
             return None;
         };
-        if last_media_refresh.is_some_and(|last| {
-            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-        }) {
-            return None;
-        }
-        let live = children.iter().filter(|child| child.lifetime.is_live());
-        let high = bound.fanout.live_sequence_anchor(now);
-        let (path, position) = high
-            .and_then(|position| {
-                live.clone()
-                    .find(|child| {
-                        child
-                            .spec
-                            .window
-                            .is_some_and(|window| window.contains(position))
-                    })
-                    .map(|path| (path, position))
+        media_refresh.try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || {
+            let live = children.iter().filter(|child| child.lifetime.is_live());
+            let high = bound.fanout.live_sequence_anchor(now);
+            let (path, position) = high
+                .and_then(|position| {
+                    live.clone()
+                        .find(|child| {
+                            child
+                                .spec
+                                .window
+                                .is_some_and(|window| window.contains(position))
+                        })
+                        .map(|path| (path, position))
+                })
+                .or_else(|| {
+                    live.filter_map(|path| Some((path, path.spec.window?.start())))
+                        .max_by_key(|(_, start)| *start)
+                })?;
+            Some(crate::route::fabric::network_repair::MediaInterest {
+                parent: path.spec,
+                branch: path.ingress,
+                position,
+                expires: now
+                    .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
             })
-            .or_else(|| {
-                live.filter_map(|path| Some((path, path.spec.window?.start())))
-                    .max_by_key(|(_, start)| *start)
-            })?;
-        *last_media_refresh = Some(now);
-        Some(crate::route::fabric::network_repair::MediaInterest {
-            parent: path.spec,
-            branch: path.ingress,
-            position,
-            expires: now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
         })
     }
 
@@ -2661,7 +2656,7 @@ impl ShardRuntime {
         let FabricIngress::Network {
             children,
             relays,
-            last_media_refresh,
+            media_refresh,
             ..
         } = &mut bound.ingress
         else {
@@ -2676,20 +2671,18 @@ impl ShardRuntime {
         let window = upstream.spec.window?;
         if !crate::route::fabric::network_repair::supports_media_refresh(window.profile())
             || !window.contains(position)
-            || last_media_refresh.is_some_and(|last| {
-                now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-            })
         {
             return None;
         }
-        let interest = crate::route::fabric::network_repair::MediaInterest {
-            parent: upstream.spec,
-            branch: upstream.ingress,
-            position,
-            expires: now.checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
-        };
-        *last_media_refresh = Some(now);
-        Some(interest)
+        media_refresh.try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || {
+            Some(crate::route::fabric::network_repair::MediaInterest {
+                parent: upstream.spec,
+                branch: upstream.ingress,
+                position,
+                expires: now
+                    .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
+            })
+        })
     }
 
     pub(super) fn request_fabric_refresh(
@@ -2784,18 +2777,12 @@ impl ShardRuntime {
         let FabricOwner::Shard(binding) = self.fabric_handoff_owner(handle, destination)? else {
             return None;
         };
-        let FabricIngress::Shard { last_refresh, .. } =
+        let FabricIngress::Shard { refresh, .. } =
             &mut self.fabric_sources.get_mut(handle.source)?.ingress
         else {
             return None;
         };
-        if last_refresh.is_some_and(|last| {
-            now.saturating_duration_since(last) < crate::track::KEYFRAME_DEBOUNCE
-        }) {
-            return None;
-        }
-        *last_refresh = Some(now);
-        Some(binding)
+        refresh.try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || Some(binding))
     }
 
     pub(super) fn request_shard_fabric_refresh(

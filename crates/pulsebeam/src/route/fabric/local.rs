@@ -15,6 +15,7 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
+use pulsebeam_fabric::media::repair::Repairs;
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
@@ -22,12 +23,11 @@ use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::keys::ParticipantHandle;
 
 mod reliable;
-mod repair;
+pub(crate) use pulsebeam_fabric::media::repair::{RepairAdmission, RepairFragment, RepairRequest};
 pub(crate) use reliable::{
     DataExpectation, DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError,
     ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance, ShardDataCohort,
 };
-pub(crate) use repair::{RepairAdmission, RepairFragment, RepairRequest};
 
 slotmap::new_key_type! {
     pub struct FabricBranchHandle;
@@ -656,7 +656,7 @@ pub(crate) struct Transit<'a> {
 struct Branch {
     destination: ParticipantHandle,
     admissions: LiveAdmissions,
-    repairs: Option<Box<repair::Repairs>>,
+    repairs: Option<Box<Repairs>>,
     queue: VecDeque<Queued>,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
@@ -1103,7 +1103,7 @@ impl SourceFanout {
     ) -> Option<Instant> {
         let expectation = self.repair_until(now, target, request)?;
         let repairs = self.branches.get(target.branch)?.repairs.as_ref()?;
-        if repairs.incarnation != target.incarnation {
+        if repairs.incarnation() != target.incarnation {
             return None;
         }
         let deadline = expectation.min(repairs.pending_until(request)?);
@@ -1133,15 +1133,15 @@ impl SourceFanout {
             .map_or(RepairAdmission::Ineligible, |branch| {
                 let repairs = branch
                     .repairs
-                    .get_or_insert_with(|| Box::new(repair::Repairs::new(target.incarnation)));
-                if repairs.incarnation != target.incarnation {
+                    .get_or_insert_with(|| Box::new(Repairs::new(target.incarnation)));
+                if repairs.incarnation() != target.incarnation {
                     return RepairAdmission::Ineligible;
                 }
                 repairs.request(now, request, until)
             })
     }
 
-    fn data_repairs(&mut self, target: RepairTarget) -> Option<&mut repair::Repairs> {
+    fn data_repairs(&mut self, target: RepairTarget) -> Option<&mut Repairs> {
         let branch = self.branches.get_mut(target.branch)?;
         if branch.destination != target.destination {
             return None;
@@ -1149,7 +1149,7 @@ impl SourceFanout {
         branch
             .repairs
             .as_deref_mut()
-            .filter(|repairs| repairs.incarnation == target.incarnation)
+            .filter(|repairs| repairs.incarnation() == target.incarnation)
     }
 
     pub(crate) fn cancel_data_repair(
@@ -1163,7 +1163,9 @@ impl SourceFanout {
 
     #[cfg(test)]
     fn expire_data_repair(&mut self, now: Instant, target: RepairTarget) -> Option<RepairRequest> {
-        self.data_repairs(target)?.expire(now)
+        let repairs = self.data_repairs(target)?;
+        let (expires, request) = repairs.next_expiry()?;
+        (now >= expires && repairs.cancel(request)).then_some(request)
     }
 
     #[cfg(test)]
@@ -1204,7 +1206,7 @@ impl SourceFanout {
                 let target = RepairTarget {
                     branch,
                     destination: bound.destination,
-                    incarnation: repairs.incarnation,
+                    incarnation: repairs.incarnation(),
                 };
                 Some((expires, target, request))
             })
@@ -1225,7 +1227,7 @@ impl SourceFanout {
                     target: RepairTarget {
                         branch,
                         destination: bound.destination,
-                        incarnation: repairs.incarnation,
+                        incarnation: repairs.incarnation(),
                     },
                 })
             })
@@ -1259,7 +1261,7 @@ impl SourceFanout {
                         now,
                         fragment,
                         (handle, branch.destination),
-                        repairs.incarnation,
+                        repairs.incarnation(),
                     )
                     .is_some()
             {
@@ -1457,7 +1459,8 @@ impl SourceFanout {
         let Some(repairs) = &mut branch.repairs else {
             return RepairQueue::Unavailable;
         };
-        if repairs.incarnation != target.incarnation || !repairs.can_claim(now, request, sequence) {
+        if repairs.incarnation() != target.incarnation || !repairs.can_claim(now, request, sequence)
+        {
             return RepairQueue::Unavailable;
         }
         if let Some(queued) = branch
@@ -1528,7 +1531,7 @@ impl SourceFanout {
                     RepairTarget {
                         branch: handle,
                         destination,
-                        incarnation: repairs.incarnation,
+                        incarnation: repairs.incarnation(),
                     },
                     request,
                 ))
