@@ -15,7 +15,7 @@ use std::{
 
 use pulsebeam_runtime::collections::LocalBuffer;
 pub use pulsebeam_runtime::collections::TrySendError;
-pub use remote::Publication;
+pub use remote::{Accepted, RetiredFeedback, Transfer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Id(u64);
@@ -123,21 +123,28 @@ struct Destination {
     subscription: Subscription,
 }
 
-struct PreparedSource<P> {
+struct PreparedSource<P, F> {
     destinations: Vec<Destination>,
-    peers: Vec<remote::Peer<P>>,
-    incoming: Option<remote::Incoming>,
+    peers: Vec<remote::Peer<P, F>>,
+    incoming: Option<remote::Incoming<P, F>>,
     replica: bool,
     limit: usize,
     copy: Option<fn(&P) -> P>,
     feedback: Inbox,
 }
 
-struct Binding<P, F> {
+struct Binding<P> {
     source: Source,
     subscriber: Subscriber,
     delivery: LocalBuffer<P>,
-    feedback: LocalBuffer<F>,
+    feedback_capacity: NonZeroUsize,
+    peer_group: Option<Id>,
+}
+
+struct FeedbackSlot<F> {
+    source: Source,
+    peer_group: Option<Id>,
+    updates: LocalBuffer<F>,
 }
 
 /// Values that had been admitted when an exact binding was closed. Its owner
@@ -145,15 +152,18 @@ struct Binding<P, F> {
 #[must_use]
 pub struct Retired<P, F> {
     pub delivery: LocalBuffer<P>,
-    pub feedback: LocalBuffer<F>,
+    /// Remote feedback already admitted at the source is resolved there when
+    /// the peer group is replaced.
+    pub feedback: Option<LocalBuffer<F>>,
 }
 
 /// Exclusive local distribution state. A handle is an identity, not an
 /// address to shared state. Send and receive operate only on this resolver.
 pub struct LocalFabric<P, F> {
-    sources: HashMap<Source, PreparedSource<P>>,
+    sources: HashMap<Source, PreparedSource<P, F>>,
     subscribers: HashMap<Subscriber, Inbox>,
-    bindings: HashMap<Subscription, Binding<P, F>>,
+    bindings: HashMap<Subscription, Binding<P>>,
+    feedback: HashMap<Subscription, FeedbackSlot<F>>,
 }
 
 impl<P, F> Default for LocalFabric<P, F> {
@@ -162,6 +172,7 @@ impl<P, F> Default for LocalFabric<P, F> {
             sources: HashMap::new(),
             subscribers: HashMap::new(),
             bindings: HashMap::new(),
+            feedback: HashMap::new(),
         }
     }
 }
@@ -263,14 +274,25 @@ impl Subscriber {
                 source: interest.source,
                 subscriber: *self,
                 delivery: LocalBuffer::new(interest.delivery_capacity),
-                feedback: LocalBuffer::new(interest.feedback_capacity),
+                feedback_capacity: interest.feedback_capacity,
+                peer_group: None,
             },
         );
         source.destinations.push(Destination {
             subscriber: *self,
             subscription,
         });
-        source.feedback.install();
+        if !source.replica {
+            source.feedback.install();
+            local.feedback.insert(
+                subscription,
+                FeedbackSlot {
+                    source: interest.source,
+                    peer_group: None,
+                    updates: LocalBuffer::new(interest.feedback_capacity),
+                },
+            );
+        }
         Ok(subscription)
     }
 
@@ -331,9 +353,9 @@ impl Source {
         let Some(subscription) = inbox.ready.pop_front() else {
             return Ok(None);
         };
-        let binding = local.bindings.get_mut(&subscription).ok_or(Closed)?;
-        let update = binding.feedback.pop().ok_or(Closed)?;
-        if !binding.feedback.is_empty() {
+        let slot = local.feedback.get_mut(&subscription).ok_or(Closed)?;
+        let update = slot.updates.pop().ok_or(Closed)?;
+        if !slot.updates.is_empty() {
             inbox.ready.push_back(subscription);
         }
         Ok(Some(Feedback {
@@ -347,8 +369,8 @@ impl Source {
     clippy::expect_used,
     reason = "the prepared destination and buffer were just checked under exclusive ownership"
 )]
-fn enqueue<P, F>(
-    bindings: &mut HashMap<Subscription, Binding<P, F>>,
+fn enqueue<P>(
+    bindings: &mut HashMap<Subscription, Binding<P>>,
     subscribers: &mut HashMap<Subscriber, Inbox>,
     dest: &Destination,
     packet: P,
@@ -378,18 +400,13 @@ impl Subscription {
         local: &mut LocalFabric<P, F>,
         update: F,
     ) -> Result<(), TrySendError<F>> {
-        let Some(binding) = local.bindings.get_mut(self) else {
+        let Some(binding) = local.bindings.get(self) else {
             return Err(TrySendError::Closed(update));
         };
-        let Some(source) = local.sources.get_mut(&binding.source) else {
-            return Err(TrySendError::Closed(update));
-        };
-        let was_empty = binding.feedback.is_empty();
-        binding.feedback.try_push(update)?;
-        if was_empty {
-            source.feedback.ready.push_back(*self);
+        if let Some(group) = binding.peer_group {
+            return local.send_feedback(binding.source, group, *self, update);
         }
-        Ok(())
+        local.admit_feedback(binding.source, None, *self, update)
     }
 
     pub fn close<P, F>(&self, local: &mut LocalFabric<P, F>) -> Option<Retired<P, F>> {
@@ -401,14 +418,16 @@ impl Subscription {
             if let Some(incoming) = &mut source.incoming {
                 incoming.remove(*self);
             }
-            source.feedback.remove(*self);
+            if !source.replica {
+                source.feedback.remove(*self);
+            }
         }
         if let Some(inbox) = local.subscribers.get_mut(&binding.subscriber) {
             inbox.remove(*self);
         }
         Some(Retired {
             delivery: binding.delivery,
-            feedback: binding.feedback,
+            feedback: local.feedback.remove(self).map(|slot| slot.updates),
         })
     }
 }

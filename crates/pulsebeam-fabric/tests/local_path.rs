@@ -3,10 +3,11 @@
 use std::num::NonZeroUsize;
 
 use pulsebeam_fabric::{
-    Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Publication, Published, Source,
-    SubscribeError, Subscriber, Subscription, TrySendError,
+    Accepted, Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Published, Source,
+    SubscribeError, Subscriber, Subscription, Transfer, TrySendError,
 };
 use pulsebeam_runtime::{
+    collections::LocalBuffer,
     net::TxStaging,
     rt::{
         self,
@@ -283,7 +284,10 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
         .expect("pending feedback");
     let mut retired = sub_a.close(&mut fabric).expect("live interest");
     assert_eq!(retired.delivery.pop(), Some(packet(4)));
-    assert_eq!(retired.feedback.pop(), Some(Feedback::Checkpoint(5)));
+    assert_eq!(
+        retired.feedback.as_mut().and_then(LocalBuffer::pop),
+        Some(Feedback::Checkpoint(5))
+    );
     let replacement_source = fabric.provision_source();
     let replacement = subscribe(&mut fabric, reader, replacement_source, cap);
     assert_ne!(replacement, sub_a);
@@ -623,12 +627,27 @@ fn driver_visits_only_actionable_owners_and_keeps_deferred_input() {
 
 #[test]
 fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
-    async fn frame(lane: &mut MeshInbox<Publication<Payload>>) -> Publication<Payload> {
+    async fn frame(
+        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
+    ) -> Transfer<Payload, Feedback> {
         let mut readiness = Readiness::<()>::default();
         assert_eq!(readiness.wait(Some(lane)).await, Wake::Readable);
         let publication = lane.try_recv().expect("readiness did not dequeue");
         assert!(matches!(lane.try_recv(), Err(TryRecvError::Empty)));
         publication
+    }
+
+    async fn dispatch_frame(
+        owner: &mut LocalFabric<Payload, Feedback>,
+        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
+    ) -> usize {
+        let Accepted::Publication(result) = owner
+            .accept_transfer(frame(lane).await)
+            .expect("publication accepted")
+        else {
+            panic!("expected publication");
+        };
+        result.admitted
     }
 
     fn expect_tx(
@@ -655,11 +674,12 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
 
     rt::block_on(async {
         let cap = NonZeroUsize::MIN;
-        let workers = NonZeroUsize::new(2).expect("two peer workers");
+        let workers = NonZeroUsize::new(3).expect("origin and two peer workers");
         let (mesh, inboxes) = WorkerMesh::new(workers, cap);
-        let Ok([mut lane_a, mut lane_b]) = <[_; 2]>::try_from(inboxes) else {
+        let Ok([mut lane_a, mut lane_b, mut lane_origin]) = <[_; 3]>::try_from(inboxes) else {
             panic!("two inbound owners");
         };
+        let reverse = mesh.prepare(2).expect("origin lane");
         let mut origin = LocalFabric::default();
         let mut a = LocalFabric::default();
         let mut b = LocalFabric::default();
@@ -682,15 +702,63 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         let replaced = subscribe(&mut a, a2, source, cap);
         subscribe(&mut b, b1, source, cap);
         origin
-            .prepare_peer(source, &mut a, mesh.prepare(0).expect("first lane"))
+            .prepare_peer(
+                source,
+                &mut a,
+                mesh.prepare(0).expect("first lane"),
+                reverse.clone(),
+            )
             .expect("prepare group A");
         origin
-            .prepare_peer(source, &mut b, mesh.prepare(1).expect("second lane"))
+            .prepare_peer(
+                source,
+                &mut b,
+                mesh.prepare(1).expect("second lane"),
+                reverse.clone(),
+            )
             .expect("prepare group B");
         assert!(matches!(
             source.publish(&mut a, packet(0)),
             Err(TrySendError::Closed(_))
         ));
+
+        // Feedback uses the same mesh, even before the first publication.
+        replaced
+            .feedback(&mut a, Feedback::Checkpoint(7))
+            .expect("reverse lane admission");
+        assert_eq!(source.try_feedback(&mut origin), Ok(None));
+        let Err(TrySendError::Full(retry)) = replaced.feedback(&mut a, Feedback::Checkpoint(8))
+        else {
+            panic!("the full lane returns the original update");
+        };
+        assert_eq!(retry, Feedback::Checkpoint(8));
+        assert_eq!(
+            origin
+                .accept_transfer(frame(&mut lane_origin).await)
+                .expect("origin admission"),
+            Accepted::Feedback
+        );
+        replaced
+            .feedback(&mut a, retry)
+            .expect("reverse lane writable");
+        let Err(TrySendError::Full(deferred)) =
+            origin.accept_transfer(frame(&mut lane_origin).await)
+        else {
+            panic!("the full exact binding returns the in-transit update");
+        };
+        assert_eq!(
+            source.try_feedback(&mut origin),
+            Ok(Some(FeedbackEvent {
+                subscription: replaced,
+                update: Feedback::Checkpoint(7),
+            }))
+        );
+        assert_eq!(
+            origin
+                .accept_transfer(deferred)
+                .expect("retry after capacity returned"),
+            Accepted::Feedback
+        );
 
         assert_eq!(
             source
@@ -703,12 +771,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         );
         expect_tx(&mut origin, local, 10, 1);
         assert_eq!(a1.is_readable(&a), Ok(false));
-        assert_eq!(
-            b.accept_publication(frame(&mut lane_b).await)
-                .expect("deliver on worker B")
-                .admitted,
-            1
-        );
+        assert_eq!(dispatch_frame(&mut b, &mut lane_b).await, 1);
         expect_tx(&mut b, b1, 21, 1);
 
         // While the first worker is saturated, local delivery and the other
@@ -724,59 +787,74 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
             }
         );
         expect_tx(&mut origin, local, 10, 2);
-        assert_eq!(
-            a.accept_publication(frame(&mut lane_a).await)
-                .expect("one transfer")
-                .admitted,
-            2
-        );
+        assert_eq!(dispatch_frame(&mut a, &mut lane_a).await, 2);
         expect_tx(&mut a, a1, 11, 1);
         expect_tx(&mut a, a2, 12, 1);
-        assert_eq!(
-            b.accept_publication(frame(&mut lane_b).await)
-                .expect("other peer")
-                .admitted,
-            1
-        );
+        assert_eq!(dispatch_frame(&mut b, &mut lane_b).await, 1);
         expect_tx(&mut b, b1, 21, 2);
 
         source
             .publish(&mut origin, packet(3))
             .expect("old prepared group");
         let stale = frame(&mut lane_a).await;
+        replaced
+            .feedback(&mut a, Feedback::Checkpoint(9))
+            .expect("in flight while the group changes");
+        let stale_feedback = frame(&mut lane_origin).await;
         drop(
             replaced
                 .close(&mut a)
                 .expect("retire one exact subscription"),
         );
         let replacement = a.provision_subscriber();
-        subscribe(&mut a, replacement, source, cap);
-        origin
-            .prepare_peer(source, &mut a, mesh.prepare(0).expect("first lane"))
+        let replacement_binding = subscribe(&mut a, replacement, source, cap);
+        let retired = origin
+            .prepare_peer(
+                source,
+                &mut a,
+                mesh.prepare(0).expect("first lane"),
+                reverse.clone(),
+            )
             .expect("replace group");
+        let Ok([mut retired]) = <[_; 1]>::try_from(retired) else {
+            panic!("one exact feedback owner retired");
+        };
+        assert_eq!(retired.subscription, replaced);
+        assert_eq!(retired.updates.pop(), Some(Feedback::Checkpoint(8)));
         assert!(matches!(
-            a.accept_publication(stale),
+            origin.accept_transfer(stale_feedback),
+            Err(TrySendError::Closed(_))
+        ));
+        assert_eq!(source.try_feedback(&mut origin), Ok(None));
+        replacement_binding
+            .feedback(&mut a, Feedback::Checkpoint(10))
+            .expect("replacement");
+        assert_eq!(
+            origin
+                .accept_transfer(frame(&mut lane_origin).await)
+                .expect("origin admission"),
+            Accepted::Feedback
+        );
+        assert_eq!(
+            source.try_feedback(&mut origin),
+            Ok(Some(FeedbackEvent {
+                subscription: replacement_binding,
+                update: Feedback::Checkpoint(10),
+            }))
+        );
+        assert!(matches!(
+            a.accept_transfer(stale),
             Err(TrySendError::Closed(_))
         ));
         assert_eq!(replacement.is_readable(&a), Ok(false));
         expect_tx(&mut origin, local, 10, 3);
-        assert_eq!(
-            b.accept_publication(frame(&mut lane_b).await)
-                .expect("other peer")
-                .admitted,
-            1
-        );
+        assert_eq!(dispatch_frame(&mut b, &mut lane_b).await, 1);
         expect_tx(&mut b, b1, 21, 3);
 
         source
             .publish(&mut origin, packet(4))
             .expect("new prepared group");
-        assert_eq!(
-            a.accept_publication(frame(&mut lane_a).await)
-                .expect("new worker group")
-                .admitted,
-            2
-        );
+        assert_eq!(dispatch_frame(&mut a, &mut lane_a).await, 2);
         expect_tx(&mut a, a1, 11, 4);
         expect_tx(&mut a, replacement, 13, 4);
     })
