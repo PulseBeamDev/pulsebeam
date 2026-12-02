@@ -4,7 +4,7 @@ use std::{
     future::{Future, poll_fn},
     num::NonZeroUsize,
     pin::pin,
-    task::Poll,
+    task::{Context, Poll},
 };
 
 use pulsebeam_fabric::{
@@ -19,6 +19,7 @@ use pulsebeam_runtime::{
         mesh::{MeshInbox, TryRecvError, WorkerMesh},
         readiness::{Readiness, Ready, Wake, Work},
     },
+    sync::{CancellationToken, oneshot},
     time::{Duration, Instant},
 };
 
@@ -64,6 +65,208 @@ impl Consumer {
             .expect("checked capacity under exclusive ownership");
         }
     }
+}
+
+type DeliveryStep = oneshot::Sender<Option<Output>>;
+
+struct ConsumerRunnable {
+    fabric: Fabric,
+    reader: Consumer,
+    publications: MeshInbox<Transfer<Payload, Feedback, Output>>,
+    steps: MeshInbox<DeliveryStep>,
+    tx: TxStaging<Output>,
+}
+
+impl rt::RunnableService for ConsumerRunnable {
+    fn poll_runnable(
+        &mut self,
+        io: &mut rt::RunnableIo,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        {
+            let ready = pin!(self.steps.readable());
+            if ready.poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
+        let step = self.steps.try_recv().expect("step lane remains open");
+        if let Ok(packet) = self.publications.try_recv() {
+            assert!(matches!(
+                self.fabric.accept_transfer(packet),
+                Ok(Accepted::Publication(_))
+            ));
+        }
+        self.reader.step(&mut self.fabric, &mut self.tx);
+        let _ = step.send(self.tx.take_staged());
+        io.yield_after_tick(cx);
+        Poll::Pending
+    }
+}
+
+#[test]
+fn consumer_and_prepared_publication_route_survive_owner_handoff() {
+    rt::block_on(async {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(10), async {
+            let cap = NonZeroUsize::MIN;
+            let two = NonZeroUsize::new(2).expect("two owners");
+            let three = NonZeroUsize::new(3).expect("two publication lanes and a reverse lane");
+            let (mesh, inboxes) = WorkerMesh::new(three, cap);
+            let [a_inbox, b_inbox, mut reverse] =
+                <[_; 3]>::try_from(inboxes).ok().expect("three lanes");
+            let (steps, receivers) = WorkerMesh::new(two, cap);
+            let [a_steps, b_steps] = <[_; 2]>::try_from(receivers).ok().expect("two drivers");
+            let tap = |index| steps.prepare(index).expect("prepared observer");
+            let step = async |index| {
+                let (reply, observed) = oneshot::channel();
+                tap(index)
+                    .try_send(reply)
+                    .expect("ask unchanged consumer to advance");
+                observed.await.expect("owner drove the consumer")
+            };
+
+            let mut origin = Fabric::default();
+            let source =
+                origin.provision_best_effort_source(two, |p: &Payload| Payload(p.0.clone()));
+            let mut owner = |index, publications, steps| {
+                let mut fabric = Fabric::default();
+                origin
+                    .provision_replica(source, &mut fabric)
+                    .expect("source replica");
+                let subscriber = fabric.provision_subscriber();
+                let interest = subscribe(&mut fabric, subscriber, source, cap);
+                origin
+                    .prepare_peer(
+                        source,
+                        &mut fabric,
+                        mesh.prepare(index).expect("publication route"),
+                        mesh.prepare(2).expect("reverse route"),
+                    )
+                    .expect("prepared subscriber group");
+                let reader = Consumer {
+                    subscriber,
+                    endpoint: u16::try_from(index).expect("fixture endpoint"),
+                };
+                (
+                    ConsumerRunnable {
+                        fabric,
+                        reader,
+                        publications,
+                        steps,
+                        tx: TxStaging::new(cap),
+                    },
+                    interest,
+                )
+            };
+            let (mut a, feedback) = owner(0, a_inbox, a_steps);
+            let (b, _) = owner(1, b_inbox, b_steps);
+            feedback
+                .feedback(&mut a.fabric, Feedback::Checkpoint(1))
+                .expect("queued reverse feedback");
+            assert_eq!(
+                source
+                    .publish(&mut origin, packet(1))
+                    .expect("initial publication")
+                    .admitted,
+                2
+            );
+
+            let config = if cfg!(target_os = "linux") {
+                rt::ExecutionConfig::new(rt::Profile::Adaptive, 2, 1)
+            } else {
+                rt::ExecutionConfig::on_current_runtime(2)
+            };
+            let mut executor = rt::DataExecutor::new(config, CancellationToken::new())
+                .await
+                .expect("executor");
+            executor
+                .spawn_runnable_on(10, 0, a)
+                .await
+                .expect("first owner");
+            executor
+                .spawn_runnable_on(20, 0, b)
+                .await
+                .expect("independent second owner");
+            let movement = executor.migration_handle().expect("relocation control");
+            while !movement.with_snapshot(|sample| {
+                sample.is_some_and(|sample| {
+                    sample
+                        .workers
+                        .iter()
+                        .flat_map(|w| &w.services)
+                        .any(|owner| owner.id == 10)
+                })
+            }) {
+                rt::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                step(1).await,
+                Some(Output {
+                    endpoint: 1,
+                    payload: packet(1)
+                })
+            );
+            // A still has a full publication lane; B can accept another packet.
+            let Published {
+                admitted,
+                saturated,
+                closed,
+            } = source
+                .publish(&mut origin, packet(2))
+                .expect("independent dispatch");
+            assert_eq!((admitted, saturated, closed), (1, 1, 0));
+            movement.move_service(10, 1).await.expect("move only A");
+            assert_eq!(
+                step(0).await,
+                Some(Output {
+                    endpoint: 0,
+                    payload: packet(1)
+                })
+            );
+            assert_eq!(
+                step(1).await,
+                Some(Output {
+                    endpoint: 1,
+                    payload: packet(2)
+                })
+            );
+            assert!(matches!(
+                origin.accept_transfer(reverse.try_recv().expect("queued feedback")),
+                Ok(Accepted::Feedback)
+            ));
+            assert_eq!(
+                source.try_feedback(&mut origin),
+                Ok(Some(FeedbackEvent {
+                    subscription: feedback,
+                    update: Feedback::Checkpoint(1)
+                }))
+            );
+            assert_eq!(
+                source
+                    .publish(&mut origin, packet(3))
+                    .expect("same prepared groups")
+                    .admitted,
+                2
+            );
+            assert_eq!(
+                step(0).await,
+                Some(Output {
+                    endpoint: 0,
+                    payload: packet(3)
+                })
+            );
+            assert_eq!(
+                step(1).await,
+                Some(Output {
+                    endpoint: 1,
+                    payload: packet(3)
+                })
+            );
+            executor.finish().await.expect("joined both owners");
+        })
+        .await
+        .expect("handoff completed within the test deadline");
+    })
+    .expect("local runtime");
 }
 
 struct Classified {
