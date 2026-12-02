@@ -17,6 +17,10 @@ impl<T> LocalBuffer<T> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
     pub fn is_full(&self) -> bool {
         self.values.len() == self.capacity.get()
     }

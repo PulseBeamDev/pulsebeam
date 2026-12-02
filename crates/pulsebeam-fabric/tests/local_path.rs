@@ -2,7 +2,9 @@
 
 use std::num::NonZeroUsize;
 
-use pulsebeam_fabric::{Closed, LocalFabric, Source, Subscription, TrySendError};
+use pulsebeam_fabric::{
+    Closed, Delivery, LocalFabric, Source, Subscriber, Subscription, TrySendError,
+};
 use pulsebeam_runtime::{net::TxStaging, rt};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,7 +26,7 @@ struct Output {
 }
 
 struct Consumer {
-    subscriber: Subscription,
+    subscriber: Subscriber,
     endpoint: u16,
 }
 
@@ -33,7 +35,11 @@ impl Consumer {
         if tx.is_full() {
             return;
         }
-        if let Some(payload) = self.subscriber.try_recv(fabric).expect("installed binding") {
+        if let Some(Delivery { payload, .. }) = self
+            .subscriber
+            .try_recv(fabric)
+            .expect("installed subscriber")
+        {
             tx.try_stage(Output {
                 endpoint: self.endpoint,
                 payload,
@@ -59,20 +65,38 @@ fn classify(routes: &[(u8, Source)], key: u8, payload: Payload) -> Classified {
     }
 }
 
+fn subscribe(
+    fabric: &mut LocalFabric<Payload, Feedback>,
+    subscriber: Subscriber,
+    source: Source,
+    capacity: NonZeroUsize,
+) -> Subscription {
+    let interest = fabric
+        .authorize_interest(source, capacity, capacity)
+        .expect("live allowed source");
+    subscriber
+        .subscribe(fabric, interest)
+        .expect("binding installation")
+}
+
 #[test]
 fn classified_input_through_exact_binding_to_bounded_logical_tx() {
     rt::block_on(async {
         let cap = NonZeroUsize::MIN;
         let mut fabric = LocalFabric::default();
-        let (source_a, sub_a) = fabric.install(cap, cap);
-        let (source_b, sub_b) = fabric.install(cap, cap);
+        let source_a = fabric.provision_source();
+        let source_b = fabric.provision_source();
+        let reader_a = fabric.provision_subscriber();
+        let reader_b = fabric.provision_subscriber();
+        let sub_a = subscribe(&mut fabric, reader_a, source_a, cap);
+        let sub_b = subscribe(&mut fabric, reader_b, source_b, cap);
         let routes = [(7, source_a), (8, source_b)];
         let mut a = Consumer {
-            subscriber: sub_a,
+            subscriber: reader_a,
             endpoint: 11,
         };
         let mut b = Consumer {
-            subscriber: sub_b,
+            subscriber: reader_b,
             endpoint: 12,
         };
         let mut tx_a = TxStaging::new(cap);
@@ -180,19 +204,82 @@ fn classified_input_through_exact_binding_to_bounded_logical_tx() {
 fn an_unrelated_installation_cannot_resolve_the_handle() {
     let cap = NonZeroUsize::MIN;
     let mut original: LocalFabric<Payload, Feedback> = LocalFabric::default();
-    let (stale, stale_sub) = original.install(cap, cap);
+    let stale = original.provision_source();
+    let stale_reader = original.provision_subscriber();
+    let stale_sub = subscribe(&mut original, stale_reader, stale, cap);
     drop(original);
 
     let mut replacement = LocalFabric::default();
-    let (_, subscriber) = replacement.install(cap, cap);
+    let subscriber = replacement.provision_subscriber();
     let Err(TrySendError::Closed(unaccepted)) = stale.publish(&mut replacement, packet(11)) else {
         panic!("retired lifetime must not be resolved");
     };
     assert_eq!(unaccepted, packet(11));
-    assert_eq!(stale_sub.try_recv(&mut replacement), Err(Closed));
+    assert_eq!(stale_reader.try_recv(&mut replacement), Err(Closed));
     assert_eq!(subscriber.try_recv(&mut replacement), Ok(None));
     assert!(matches!(
         stale_sub.feedback(&mut replacement, Feedback::Checkpoint(9)),
         Err(TrySendError::Closed(Feedback::Checkpoint(9)))
     ));
+}
+
+#[test]
+fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
+    let cap = NonZeroUsize::new(2).expect("nonzero capacity");
+    let mut fabric = LocalFabric::default();
+    let reader = fabric.provision_subscriber();
+    for _ in 0..64 {
+        let idle = fabric.provision_source();
+        subscribe(&mut fabric, reader, idle, cap);
+    }
+    let source_a = fabric.provision_source();
+    let source_b = fabric.provision_source();
+    let sub_a = subscribe(&mut fabric, reader, source_a, cap);
+    let sub_b = subscribe(&mut fabric, reader, source_b, cap);
+
+    source_a.publish(&mut fabric, packet(1)).expect("first");
+    source_a
+        .publish(&mut fabric, packet(2))
+        .expect("consecutive");
+    source_b
+        .publish(&mut fabric, packet(3))
+        .expect("independent");
+    for (subscription, byte) in [(sub_a, 1), (sub_b, 3), (sub_a, 2)] {
+        assert_eq!(
+            reader.try_recv(&mut fabric),
+            Ok(Some(Delivery {
+                subscription,
+                payload: packet(byte)
+            }))
+        );
+    }
+
+    source_a
+        .publish(&mut fabric, packet(4))
+        .expect("pending at close");
+    sub_a
+        .feedback(&mut fabric, Feedback::Checkpoint(5))
+        .expect("pending feedback");
+    let mut retired = sub_a.close(&mut fabric).expect("live interest");
+    assert_eq!(retired.delivery.pop(), Some(packet(4)));
+    assert_eq!(retired.feedback.pop(), Some(Feedback::Checkpoint(5)));
+    let replacement = subscribe(&mut fabric, reader, source_a, cap);
+    assert_ne!(replacement, sub_a);
+    assert!(matches!(
+        sub_a.feedback(&mut fabric, Feedback::Checkpoint(6)),
+        Err(TrySendError::Closed(Feedback::Checkpoint(6)))
+    ));
+    assert_eq!(source_a.try_feedback(&mut fabric), Ok(None));
+    assert_eq!(reader.try_recv(&mut fabric), Ok(None));
+
+    source_a
+        .publish(&mut fabric, packet(7))
+        .expect("on new binding");
+    assert_eq!(
+        reader.try_recv(&mut fabric),
+        Ok(Some(Delivery {
+            subscription: replacement,
+            payload: packet(7)
+        }))
+    );
 }
