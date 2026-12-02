@@ -70,5 +70,5 @@ pub(crate) struct AttachRtpIngress {
 pub(crate) struct AttachedRtpIngress {
     pub(crate) primary_ssrc: u32,
     pub(crate) sender_report: Option<pulsebeam_rtc::SenderReport>,
-    pub(crate) authority: Option<super::publisher_authority::RtcPublisherAuthority>,
+    pub(crate) authority: Option<super::media_authority::MediaAuthority>,
 }

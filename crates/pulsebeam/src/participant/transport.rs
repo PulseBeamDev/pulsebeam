@@ -725,6 +725,10 @@ impl RtcDriver {
         true
     }
 
+    pub(super) fn awaiting_udp_write(&self) -> bool {
+        self.pending_udp_write.is_some()
+    }
+
     pub(super) fn awaiting_tcp_write(&self) -> bool {
         self.pending_tcp_write.is_some()
     }

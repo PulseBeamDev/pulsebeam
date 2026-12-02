@@ -997,6 +997,7 @@ impl NodeBuilder {
             let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
                 .context("missing dataplane workers")?;
             let rtc_registrar = rtc_registrar.clone();
+            let udp_only = self.udp_only;
 
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
@@ -1020,7 +1021,7 @@ impl NodeBuilder {
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller);
                     }
-                    shard.enable_rtc_publishers(rtc_registrar, worker);
+                    shard.enable_rtc_publishers(rtc_registrar, worker, udp_only);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 

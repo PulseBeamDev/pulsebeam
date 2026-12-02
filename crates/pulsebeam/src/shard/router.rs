@@ -123,7 +123,7 @@ struct FabricSource {
     fanout: SourceFanout,
     reliable_installation: Option<pulsebeam_rtc::DataChannelInstallation>,
     publisher_clock: Option<Box<crate::rtp::publisher_clock::PublisherClock>>,
-    rtc_publisher: Option<crate::participant::publisher_authority::RtcPublisherAuthority>,
+    rtc_publisher: Option<crate::participant::media_authority::MediaAuthority>,
     publisher_timing: Option<(
         u64,
         pulsebeam_runtime::time::Instant,
@@ -1613,7 +1613,7 @@ impl ShardRuntime {
         &self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
-    ) -> Option<&crate::participant::publisher_authority::RtcPublisherAuthority> {
+    ) -> Option<&crate::participant::media_authority::MediaAuthority> {
         let bound = self.fabric_sources.get(source)?;
         if bound.ingress.owner() != FabricOwner::Local(publisher) {
             return None;

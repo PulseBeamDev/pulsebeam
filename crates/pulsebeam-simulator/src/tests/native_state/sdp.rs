@@ -537,6 +537,7 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
         let execution_tx = execution_tx.clone();
         async move {
             sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+                .udp_only()
                 .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
                 .with_runtime_control(execution_tx)
                 .run(tokio_util::sync::CancellationToken::new())

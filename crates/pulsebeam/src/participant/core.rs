@@ -32,7 +32,7 @@ use crate::participant::effect::{
 use crate::participant::event::{
     DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
 };
-use crate::participant::publisher_authority::RtcPublisherGrant;
+use crate::participant::media_authority::{MediaAuthority, MediaGrant};
 use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
@@ -187,7 +187,7 @@ struct BoundFabricIngress {
     fanout: TrackHandle,
     ingress: RtpIngressShadow,
     publisher_source: Option<FabricSourceHandle>,
-    publisher_grant: Option<RtcPublisherGrant>,
+    publisher_grant: Option<MediaGrant>,
     geometry_refresh_at: Option<Instant>,
     loss_measurement: FabricLossMeasurement,
     #[cfg(test)]
@@ -328,6 +328,7 @@ pub struct Connection {
     renewal_pending: bool,
     authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     authorization_revision: u64,
+    whep_grant: Option<MediaGrant>,
     last_slow_poll: Instant,
     pub(crate) scope: entity::ConnectionScope,
 }
@@ -379,6 +380,7 @@ impl Connection {
             renewal_pending: false,
             authorization_expiry: cfg.authorization_expiry,
             authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
+            whep_grant: None,
             last_slow_poll: now,
             last_keyframe_request: HashMap::new(),
             pending_keyframe_requests: HashSet::new(),
@@ -535,6 +537,9 @@ impl Connection {
                         expiry_seconds,
                     );
                     self.authorization_expiry = Some(expiry);
+                    if let Some(grant) = &self.whep_grant {
+                        grant.renew(expiry);
+                    }
                     for binding in self.media_ingress.values() {
                         if let Some(grant) = &binding.publisher_grant {
                             grant.renew(expiry);
@@ -1185,6 +1190,29 @@ impl Connection {
         Some((media.mid, self.transport.stream_tx_ssrc(media.mid)?.into()))
     }
 
+    pub(crate) fn can_register_whep(
+        &self,
+        publication: PublicationKey,
+        branch: FabricLocalBranch,
+    ) -> bool {
+        use pulsebeam_core::fabric::Profile;
+        matches!(self.negotiated.media_sections(), [_])
+            && self.authorization_expiry.is_some()
+            && self.fabric_io_authorized()
+            && self
+                .whep_rtp_output(publication, Profile::Opus)
+                .and_then(|(mid, _)| self.media_egress.get(&mid))
+                .is_some_and(|output| output.leg.committed_branch() == Some(branch))
+            && !self.network_pending()
+            && !self.transport.awaiting_udp_write()
+    }
+
+    pub(crate) fn acquire_whep_authority(&mut self) -> Option<MediaAuthority> {
+        let (grant, authority) = MediaGrant::pair(self.authorization_expiry?);
+        self.whep_grant = Some(grant);
+        Some(authority)
+    }
+
     #[cfg(feature = "sim")]
     pub(crate) fn has_whep_output(&self) -> bool {
         self.negotiated
@@ -1306,6 +1334,33 @@ impl Connection {
         video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
+        self.admit_fabric_rtp(branch, (&offer.packet, offer.evidence), video_source, now)
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "turn transferred payload storage into owner-local bytes only at RTC admission"
+    )]
+    pub(crate) fn accept_owned_whep_rtp(
+        &mut self,
+        branch: FabricLocalBranch,
+        offer: crate::route::fabric::local::OwnedRtpOffer,
+        now: Instant,
+    ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
+        if now >= offer.expires || !self.fabric_io_authorized() {
+            return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState));
+        }
+        let packet = offer.packet.into_payload_storage::<bytes::Bytes>();
+        self.admit_fabric_rtp(branch, (&packet, offer.evidence), None, now)
+    }
+
+    fn admit_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
+        &mut self,
+        branch: FabricLocalBranch,
+        (packet, evidence): crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
+        video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
+        now: Instant,
+    ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
         use pulsebeam_core::dd::output::Mode;
 
         self.advance_rtc_clock(now, now);
@@ -1316,18 +1371,18 @@ impl Connection {
             .ok_or(AdmissionError::Rtc(
                 pulsebeam_rtc::WriteError::UnknownStream,
             ))?;
-        let target = match offer.evidence.mode {
+        let target = match evidence.mode {
             Mode::Filtered(index) => Some(index),
             Mode::Whole => None,
         };
         let previous = output.leg.committed_branch();
-        let profile = offer.packet.header().profile;
+        let profile = packet.header().profile;
         output.leg.stage_branch(branch);
         self.transport.queue_fabric_rtp(
             &mut output.leg,
             branch,
             output.source,
-            (&offer.packet, offer.evidence),
+            (packet, evidence),
         )?;
         if previous != Some(branch) {
             use pulsebeam_core::fabric::Profile;
@@ -1925,7 +1980,7 @@ impl Connection {
                     && publication.kind() == TrackKind::Audio
                     && self.native_handoff.is_none()
             })
-            .map(RtcPublisherGrant::pair)
+            .map(MediaGrant::pair)
             .unzip();
         if !self.bind_fabric_media(publication, ingress, Some(source), grant) {
             return None;
@@ -1942,7 +1997,7 @@ impl Connection {
         publication: PublicationKey,
         ingress: RtpIngressShadow,
         publisher_source: Option<FabricSourceHandle>,
-        publisher_grant: Option<RtcPublisherGrant>,
+        publisher_grant: Option<MediaGrant>,
     ) -> bool {
         if publication.kind() == TrackKind::Data || !self.media_ingress_authorized() {
             return false;

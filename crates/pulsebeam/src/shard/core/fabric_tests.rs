@@ -1207,6 +1207,7 @@ impl FabricRtpFixture {
                     &mut execution.registry,
                     handoff,
                     unix_now,
+                    None,
                 )
             },
             |offered| pulsebeam_udp::SendReport {

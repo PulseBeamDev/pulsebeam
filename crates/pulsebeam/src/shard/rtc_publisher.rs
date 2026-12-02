@@ -17,13 +17,20 @@ use crate::{
     ice_tcp::WriterRetirement,
     participant::{
         Connection, ConnectionTurn, ParticipantInput,
-        batcher::{AppendStatus, NetworkEgress, OwnedPacketQueue},
+        batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
         transport::RtcIngress,
     },
 };
 
-use super::events::{EventPipeline, ParticipantBinding};
+use super::{
+    events::{EventPipeline, ParticipantBinding},
+    router::FabricLocalBranch,
+};
+use crate::{
+    media::Mid,
+    route::fabric::local::{Emission, OwnedRtpOffer},
+};
 
 const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const INPUT_BUDGET: usize = 8;
@@ -33,6 +40,14 @@ pub(super) enum PublisherControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
     Fence(crate::shard::router::FabricSourceHandle),
+    BindWhep {
+        branch: FabricLocalBranch,
+        mid: Mid,
+        primary: u32,
+        emission: Emission,
+    },
+    RetireWhep(FabricLocalBranch),
+    Rtp(Box<WhepOffer>),
     Clock(Snapshot),
 }
 
@@ -41,10 +56,25 @@ pub(super) enum PublisherMessage {
     Joined(ParticipantBinding),
 }
 
+pub(super) struct WhepOffer {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) sequence: u64,
+    pub(crate) offer: OwnedRtpOffer,
+}
+
+pub(super) struct WhepAdmission {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) sequence: u64,
+    pub(crate) settled:
+        Result<Option<FabricLocalBranch>, crate::rtp::fabric_egress::AdmissionError>,
+}
+
 pub(super) struct PublisherOutput {
     pub(super) who: ParticipantBinding,
     pub(super) events: EventPipeline,
     pub(super) udp: OwnedPacketQueue,
+    pub(super) ticket: Option<Handoff>,
+    pub(super) admission: Option<WhepAdmission>,
 }
 
 impl NetworkEgress for PublisherOutput {
@@ -97,6 +127,8 @@ impl PublisherLink {
                     who,
                     events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
                     udp: OwnedPacketQueue::with_capacity(1),
+                    ticket: None,
+                    admission: None,
                 })),
                 clock,
                 stop: stop.clone(),
@@ -136,9 +168,12 @@ impl PublisherLink {
         }
     }
 
-    pub(super) fn send(&self, control: PublisherControl) {
-        if self.control.try_send(control).is_err() {
+    pub(super) fn send(&self, control: PublisherControl) -> bool {
+        if self.control.try_send(control).is_ok() {
+            true
+        } else {
             self.stop();
+            false
         }
     }
 
@@ -236,6 +271,48 @@ impl RunnableService for PublisherOwner {
                 PublisherControl::Fence(source) => {
                     self.connection.fence_fabric_media(source);
                 }
+                PublisherControl::BindWhep {
+                    branch,
+                    mid,
+                    primary,
+                    emission,
+                } => {
+                    if !self
+                        .connection
+                        .bind_local_rtp_output(branch, mid, primary, emission, false)
+                    {
+                        return Poll::Ready(Err(io::Error::other(
+                            "could not bind registered WHEP output",
+                        )));
+                    }
+                }
+                PublisherControl::RetireWhep(branch) => {
+                    self.connection.retire_fabric_rtp_scope(branch);
+                }
+                PublisherControl::Rtp(offer) => {
+                    let Some(batch) = self.batch.as_mut() else {
+                        return Poll::Ready(Err(io::Error::other(
+                            "WHEP admission requires an output credit",
+                        )));
+                    };
+                    if batch.admission.is_some() {
+                        return Poll::Ready(Err(io::Error::other("overlapping WHEP admission")));
+                    }
+                    let WhepOffer {
+                        branch,
+                        sequence,
+                        offer,
+                    } = *offer;
+                    batch.admission = Some(WhepAdmission {
+                        branch,
+                        sequence,
+                        settled: self.connection.accept_owned_whep_rtp(
+                            branch,
+                            offer,
+                            Instant::now(),
+                        ),
+                    });
+                }
                 PublisherControl::Clock(clock) => self.clock = Some(clock),
             }
         }
@@ -259,6 +336,7 @@ impl RunnableService for PublisherOwner {
                 // Staging UDP does not submit it. The shard checks the
                 // ticket at the socket; scoped TCP stays inline.
                 self.wake = if self.connection.stage_udp_handoff(ticket) {
+                    batch.ticket = Some(ticket);
                     None
                 } else {
                     Some(Instant::now())
@@ -267,7 +345,11 @@ impl RunnableService for PublisherOwner {
             ConnectionTurn::WaitingForWrite => self.wake = None,
         }
         self.connection.drain_network(batch.as_mut());
-        if self.exited || batch.events.has_pending() || !batch.udp.is_empty() {
+        if self.exited
+            || batch.admission.is_some()
+            || batch.events.has_pending()
+            || !batch.udp.is_empty()
+        {
             return self.publish(cx, io);
         }
         io.yield_after_tick(cx);

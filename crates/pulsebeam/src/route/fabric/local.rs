@@ -158,6 +158,23 @@ pub(crate) struct RtpOffer<'a> {
     pub(crate) sequence: u64,
     pub(crate) packet: PacketView<'a>,
     pub(crate) evidence: OutputEvidence,
+    expires: Instant,
+}
+
+pub(crate) struct OwnedRtpOffer {
+    pub(crate) packet: OwnedPacket,
+    pub(crate) evidence: OutputEvidence,
+    pub(crate) expires: Instant,
+}
+
+impl RtpOffer<'_> {
+    pub(crate) fn into_owned(self) -> OwnedRtpOffer {
+        OwnedRtpOffer {
+            packet: self.packet.into_owned(),
+            evidence: self.evidence,
+            expires: self.expires,
+        }
+    }
 }
 
 /// Only an admitted RTC write consumes the front item. Dropping the
@@ -2289,6 +2306,7 @@ impl SourceFanout {
                 sequence: queued.sequence,
                 packet,
                 evidence: projected,
+                expires: frozen.live_arrival?.checked_add(MAX_AGE)?,
             },
             RtpAdmission {
                 receipt: RtpReceipt {

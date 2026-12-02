@@ -4,18 +4,18 @@ use pulsebeam_core::auth::AuthorizationExpiry;
 
 #[expect(
     clippy::disallowed_types,
-    reason = "one expiry and cutoff word per attached source; read at admission, changed only by the execution owner at lifecycle boundaries"
+    reason = "one expiry and cutoff word per attached media authority; read at admission, changed only by the execution owner at lifecycle boundaries"
 )]
 type Deadline = std::sync::Arc<std::sync::atomic::AtomicU64>;
 
-pub(crate) struct RtcPublisherGrant(Deadline);
+pub(crate) struct MediaGrant(Deadline);
 
-pub(crate) struct RtcPublisherAuthority(Deadline);
+pub(crate) struct MediaAuthority(Deadline);
 
-impl RtcPublisherGrant {
-    pub(crate) fn pair(expiry: AuthorizationExpiry) -> (Self, RtcPublisherAuthority) {
+impl MediaGrant {
+    pub(crate) fn pair(expiry: AuthorizationExpiry) -> (Self, MediaAuthority) {
         let deadline = Deadline::new(expiry.unix_seconds().into());
-        (Self(deadline.clone()), RtcPublisherAuthority(deadline))
+        (Self(deadline.clone()), MediaAuthority(deadline))
     }
 
     pub(crate) fn renew(&self, expiry: AuthorizationExpiry) {
@@ -31,13 +31,13 @@ impl RtcPublisherGrant {
     }
 }
 
-impl Drop for RtcPublisherGrant {
+impl Drop for MediaGrant {
     fn drop(&mut self) {
         self.fence();
     }
 }
 
-impl RtcPublisherAuthority {
+impl MediaAuthority {
     pub(crate) fn authorizes_now(&self) -> bool {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -58,8 +58,8 @@ mod tests {
     #[test]
     fn source_authority_retires_independently_and_cannot_be_renewed_after_cutoff() {
         let expiry = AuthorizationExpiry::from_unix_seconds;
-        let (old, old_reader) = RtcPublisherGrant::pair(expiry(10));
-        let (next, next_reader) = RtcPublisherGrant::pair(expiry(20));
+        let (old, old_reader) = MediaGrant::pair(expiry(10));
+        let (next, next_reader) = MediaGrant::pair(expiry(20));
         assert!(old_reader.authorizes(9));
         assert!(!old_reader.authorizes(10));
         old.renew(expiry(12));

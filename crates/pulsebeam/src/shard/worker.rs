@@ -640,8 +640,9 @@ impl ShardWorker {
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
+        udp_only: bool,
     ) {
-        self.core.enable_rtc_publishers(registrar, worker);
+        self.core.enable_rtc_publishers(registrar, worker, udp_only);
     }
 
     pub(crate) fn enable_quic(
