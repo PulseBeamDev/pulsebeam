@@ -1,7 +1,7 @@
 //! Real stock multi-source mixing, with no environment constructor in the SDK.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
 struct Frame {
@@ -62,7 +62,26 @@ enum SourceEvent {
     },
 }
 
-type Audit = Arc<Mutex<Vec<SourceEvent>>>;
+#[derive(Clone, Default)]
+struct Audit(Shared<CallbackState<Vec<SourceEvent>>>);
+
+impl Audit {
+    fn record(&self, event: SourceEvent) {
+        self.0.update(|events| events.push(event));
+    }
+
+    fn saw_drop(&self, id: Option<i32>) -> bool {
+        self.0.read(|events| {
+            events.iter().any(|event| {
+                matches!(event, SourceEvent::Drop { id: dropped } if id.is_none_or(|id| id == *dropped))
+            })
+        })
+    }
+
+    fn take_events(&self) -> Vec<SourceEvent> {
+        self.0.update(std::mem::take)
+    }
+}
 struct Source {
     id: i32,
     preferred_rate: i32,
@@ -72,25 +91,19 @@ struct Source {
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        self.audit
-            .lock()
-            .unwrap()
-            .push(SourceEvent::Drop { id: self.id });
+        self.audit.record(SourceEvent::Drop { id: self.id });
     }
 }
 impl AudioMixerSourceProvider for Source {
     fn preferred_sample_rate(&mut self) -> Result<i32, AudioMixerError> {
-        self.audit.lock().unwrap().push(SourceEvent::PreferredRate {
+        self.audit.record(SourceEvent::PreferredRate {
             id: self.id,
             rate: self.preferred_rate,
         });
         Ok(self.preferred_rate)
     }
     fn ssrc(&mut self) -> Result<i32, AudioMixerError> {
-        self.audit
-            .lock()
-            .unwrap()
-            .push(SourceEvent::Ssrc { id: self.id });
+        self.audit.record(SourceEvent::Ssrc { id: self.id });
         Ok(self.id)
     }
     fn audio_frame(&mut self, rate: i32) -> Result<MixerAudioFrame, AudioMixerError> {
@@ -116,7 +129,7 @@ impl AudioMixerSourceProvider for Source {
         fields.ntp_time_ms = 7000 + fields.elapsed_time_ms;
         frame.set_fields(&fields).unwrap();
         frame.set_absolute_capture_timestamp_ms(7100 + fields.elapsed_time_ms);
-        self.audit.lock().unwrap().push(SourceEvent::Audio {
+        self.audit.record(SourceEvent::Audio {
             id: self.id,
             requested_rate: rate,
             frame: Frame::take(&frame),
@@ -165,21 +178,9 @@ pub fn run() -> Observation {
             assert!(mixer.remove_source(&alias).unwrap());
             assert!(!mixer.remove_source(&alias).unwrap());
             // Only the caller alias still retains the removed provider.
-            assert!(
-                !audit
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|e| matches!(e, SourceEvent::Drop { .. }))
-            );
+            assert!(!audit.saw_drop(None));
             drop(alias);
-            assert!(
-                audit
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|e| matches!(e, SourceEvent::Drop { id: 17 }))
-            );
+            assert!(audit.saw_drop(Some(17)));
         }
         for index in 0..20 {
             let channels = 1 + index % 2;
@@ -198,22 +199,10 @@ pub fn run() -> Observation {
         }
     }
     assert!(b_alias.is_none());
-    assert!(
-        audit
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, SourceEvent::Drop { id: 17 }))
-    );
-    assert!(
-        !audit
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, SourceEvent::Drop { id: -42 }))
-    );
+    assert!(audit.saw_drop(Some(17)));
+    assert!(!audit.saw_drop(Some(-42)));
     drop(mixer);
-    let events = std::mem::take(&mut *audit.lock().unwrap());
+    let events = audit.take_events();
     assert_eq!(
         events
             .iter()

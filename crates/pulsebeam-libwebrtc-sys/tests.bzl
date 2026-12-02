@@ -44,7 +44,7 @@ def runtime_tests(sources, support, fixtures):
             env = {"PULSEBEAM_TEST_TOOLS": "../" + Label("@webrtc_test_tools//:bin/openssl").workspace_name + "/bin"} if tools else {},
             rustc_flags = select({":asan_selected": ASAN_FLAGS, "//conditions:default": []}),
             crate_features = select({":native_selected": ["native"], "//conditions:default": []}),
-            deps = [":pulsebeam-webrtc-sys", "@crates//:serde", "@crates//:serde_json", "@crates//:rustls", "@crates//:oxitls-rustcrypto-provider"],
+            deps = [":pulsebeam-webrtc-sys", ":native_test_support", "@crates//:serde", "@crates//:serde_json", "@crates//:rustls", "@crates//:oxitls-rustcrypto-provider"],
         )
     native.test_suite(name = "runtime_tests", tests = [":" + name for name in names if name != "turn"])
     native.test_suite(name = "lifetime", tests = [":" + name for name in LIFETIME_TESTS])

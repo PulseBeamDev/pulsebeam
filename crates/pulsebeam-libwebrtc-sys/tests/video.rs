@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use native_test_support::poll_native_until;
+
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
 #[path = "support/video_sink_wants.rs"]
@@ -2732,15 +2734,12 @@ fn injected_h264_provider_carries_a_frame_between_peers() {
     drop(pair);
     // SDK media-engine destruction can be posted to its worker queue.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while counters.encoder_release.load(Ordering::SeqCst) == 0
-        || counters.decoder_release.load(Ordering::SeqCst) == 0
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "codec teardown did not retire"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    poll_native_until(deadline, || {
+        (counters.encoder_release.load(Ordering::SeqCst) != 0
+            && counters.decoder_release.load(Ordering::SeqCst) != 0)
+            .then_some(())
+    })
+    .expect("codec teardown did not retire");
     assert_eq!(counters.encoder_release.load(Ordering::SeqCst), 1);
     assert_eq!(counters.decoder_release.load(Ordering::SeqCst), 1);
 }

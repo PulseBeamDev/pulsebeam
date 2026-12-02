@@ -1,3 +1,4 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
     BuildEnvironmentError, Environment, ManualClock, ProductionSession, ProductionSessionConfig,
     QueuePriority, TaskDelayPrecision, TaskQueueContext, TaskQueueFactory,
@@ -339,27 +340,27 @@ fn concurrent_delivery_does_not_overlap_execution_or_capture_destruction() {
     let queue = factory
         .create_queue("concurrent", QueuePriority::Normal)
         .unwrap();
-    let active = Arc::new(AtomicUsize::new(0));
+    let active = Shared::<CallbackCount>::default();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let first_active = active.clone();
     assert!(queue.post(move || {
-        assert_eq!(first_active.fetch_add(1, Ordering::SeqCst), 0);
+        assert_eq!(first_active.increment(Ordering::SeqCst), 0);
         entered_tx.send(()).unwrap();
         release_rx.recv().unwrap();
-        assert_eq!(first_active.fetch_sub(1, Ordering::SeqCst), 1);
+        assert_eq!(first_active.decrement(Ordering::SeqCst), 1);
     }));
     let second_active = active.clone();
     assert!(queue.post(move || {
-        assert_eq!(second_active.fetch_add(1, Ordering::SeqCst), 0);
-        assert_eq!(second_active.fetch_sub(1, Ordering::SeqCst), 1);
+        assert_eq!(second_active.increment(Ordering::SeqCst), 0);
+        assert_eq!(second_active.decrement(Ordering::SeqCst), 1);
     }));
     let canceled_active = active.clone();
-    struct SerialDrop(Arc<AtomicUsize>);
+    struct SerialDrop(Shared<CallbackCount>);
     impl Drop for SerialDrop {
         fn drop(&mut self) {
-            assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
-            assert_eq!(self.0.fetch_sub(1, Ordering::SeqCst), 1);
+            assert_eq!(self.0.increment(Ordering::SeqCst), 0);
+            assert_eq!(self.0.decrement(Ordering::SeqCst), 1);
         }
     }
     let probe = SerialDrop(canceled_active);
@@ -372,10 +373,10 @@ fn concurrent_delivery_does_not_overlap_execution_or_capture_destruction() {
     entered_rx.recv().unwrap();
     assert!(std::thread::spawn(move || second.execute()).join().unwrap());
     std::thread::spawn(move || drop(canceled)).join().unwrap();
-    assert_eq!(active.load(Ordering::SeqCst), 1);
+    assert_eq!(active.get(Ordering::SeqCst), 1);
     release_tx.send(()).unwrap();
     assert!(running.join().unwrap());
-    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(active.get(Ordering::SeqCst), 0);
 }
 
 #[test]
