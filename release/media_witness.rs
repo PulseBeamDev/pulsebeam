@@ -2,7 +2,6 @@ use std::{
     cell::RefCell,
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -79,10 +78,10 @@ async fn main() -> Result<()> {
             sample.is_zero(),
             "recovery and fanout profiling are separate"
         );
-        let timing = RecoveryTiming::new();
+        let (mut timing, [routed_observer, direct_observer]) = RecoveryTiming::new();
         let viewers = [
-            agent_with_observer(&destination, affected, Some(timing.observer(0))).await?,
-            agent_with_observer(&recovery.direct, direct, Some(timing.observer(1))).await?,
+            agent_with_observer(&destination, affected, Some(routed_observer)).await?,
+            agent_with_observer(&recovery.direct, direct, Some(direct_observer)).await?,
         ];
         let report = tokio::time::timeout(
             Duration::from_secs(100),
@@ -92,7 +91,7 @@ async fn main() -> Result<()> {
                 &publisher_id,
                 &recovery.coordination,
                 probe.context("missing recovery capacity probe")?,
-                &timing,
+                &mut timing,
             ),
         )
         .await
@@ -426,27 +425,22 @@ struct Callback {
 
 struct RecoveryTiming {
     start: Instant,
-    callbacks: [Arc<Mutex<Vec<Callback>>>; 2],
+    callbacks: [mpsc::UnboundedReceiver<Callback>; 2],
 }
 
 impl RecoveryTiming {
-    fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            callbacks: Default::default(),
-        }
-    }
-
-    fn observer(&self, index: usize) -> DecodedVideoObserver {
-        let start = self.start.into_std();
-        let callbacks = Arc::clone(&self.callbacks[index]);
-        DecodedVideoObserver::new(move |event| {
-            let stamp = event.frame.ok().and_then(|frame| match frame.frame {
-                OutputFrame::I420 { frame } => read_stamp(&frame).ok(),
-                _ => None,
-            });
-            if let Ok(mut callbacks) = callbacks.try_lock() {
-                callbacks.push(Callback {
+    fn new() -> (Self, [DecodedVideoObserver; 2]) {
+        let start = Instant::now();
+        let [(routed, routed_rx), (direct, direct_rx)] =
+            std::array::from_fn(|_| mpsc::unbounded_channel());
+        let observers = [routed, direct].map(|callbacks| {
+            let start = start.into_std();
+            DecodedVideoObserver::new(move |event| {
+                let stamp = event.frame.ok().and_then(|frame| match frame.frame {
+                    OutputFrame::I420 { frame } => read_stamp(&frame).ok(),
+                    _ => None,
+                });
+                let _ = callbacks.send(Callback {
                     at_ms: event
                         .observed_at
                         .saturating_duration_since(start)
@@ -455,13 +449,23 @@ impl RecoveryTiming {
                     receiver: event.track.receiver,
                     generation: event.track.generation,
                 });
-            }
-        })
+            })
+        });
+        (
+            Self {
+                start,
+                callbacks: [routed_rx, direct_rx],
+            },
+            observers,
+        )
     }
 
-    fn callback_report(&self, limit: usize) -> [Value; 2] {
-        self.callbacks.each_ref().map(|entries| {
-            let entries = entries.lock().unwrap();
+    fn callback_report(&mut self, limit: usize) -> [Value; 2] {
+        self.callbacks.each_mut().map(|rx| {
+            // Snapshot the backlog so reporting finishes even while callbacks arrive.
+            let entries: Vec<_> = (0..rx.len())
+                .map_while(|_| rx.try_recv().ok())
+                .collect();
             json!(&entries[entries.len().saturating_sub(limit)..])
         })
     }
@@ -546,7 +550,7 @@ async fn installed_recovery(
     publisher_id: &str,
     coordination: &Path,
     capacity_probe: (&str, &str),
-    timing: &RecoveryTiming,
+    timing: &mut RecoveryTiming,
 ) -> Result<Value> {
     let camera = publisher.create_video_input(Default::default()).await?;
     let publication = publisher
