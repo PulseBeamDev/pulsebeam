@@ -187,17 +187,6 @@ fn consumer_and_prepared_publication_route_survive_owner_handoff() {
                 .await
                 .expect("independent second owner");
             let movement = executor.migration_handle().expect("relocation control");
-            while !movement.with_snapshot(|sample| {
-                sample.is_some_and(|sample| {
-                    sample
-                        .workers
-                        .iter()
-                        .flat_map(|w| &w.services)
-                        .any(|owner| owner.id == 10)
-                })
-            }) {
-                rt::sleep(Duration::from_millis(20)).await;
-            }
             assert_eq!(
                 step(1).await,
                 Some(Output {

@@ -76,6 +76,7 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
         })
         .await
         .unwrap();
+    acknowledge_started(&mut completed, 7).await;
     started.await.unwrap().unwrap();
     send.send(1).await.unwrap();
     let (address, value) = reports.recv().await.unwrap();
@@ -257,6 +258,7 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
             })
             .await
             .unwrap();
+        acknowledge_started(&mut completed, 0).await;
         started.await.unwrap().unwrap();
         send.send(1).await.unwrap();
         let (address, _) = reports.recv().await.unwrap();
@@ -295,7 +297,7 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
 #[tokio::test(start_paused = true)]
 async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     let shutdown = CancellationToken::new();
-    let (events, _completed) = mpsc::channel(8);
+    let (events, mut completed) = mpsc::channel(8);
     let (source, source_rx) = mpsc::channel(8);
     let (destination, mut destination_rx) = mpsc::channel(8);
     let source_task = tokio::spawn(worker_loop(0, source_rx, events.clone(), shutdown.clone()));
@@ -331,6 +333,7 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
         })
         .await
         .unwrap();
+    acknowledge_started(&mut completed, 0).await;
     started.await.unwrap().unwrap();
     send.send(1).await.unwrap();
     reports.recv().await.unwrap();
@@ -420,6 +423,7 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
             })
             .await
             .unwrap();
+        acknowledge_started(&mut snapshots, id).await;
         started.await.unwrap().unwrap();
     }
     let mut serviced = std::collections::HashSet::new();
@@ -450,6 +454,19 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
     assert_eq!(slots.available_permits(), 2);
 }
 
+async fn acknowledge_started(events: &mut mpsc::Receiver<Event>, expected: usize) {
+    let Some(Event::Started {
+        id,
+        worker: 0,
+        ready,
+    }) = events.recv().await
+    else {
+        panic!("missing source installation");
+    };
+    assert_eq!(id, expected);
+    ready.send(Ok(())).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn observations_do_not_move_services_without_an_explicit_request() {
     let shutdown = CancellationToken::new();
@@ -467,8 +484,24 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         observations,
         shutdown.clone(),
     ));
+    let Some(Command::Snapshot(before_start)) = source_rx.recv().await else {
+        panic!("missing initial sample");
+    };
+    assert!(
+        matches!(destination_rx.recv().await, Some(Command::Snapshot(epoch)) if epoch == before_start)
+    );
+    for (id, worker) in [(0, 0), (1, 0), (2, 1)] {
+        let (ready, installed) = oneshot::channel();
+        events
+            .send(Event::Started { id, worker, ready })
+            .await
+            .unwrap();
+        installed.await.unwrap().unwrap();
+    }
     let mut published = handle.observed.clone();
+    published.borrow_and_update();
     for round in 1..=5 {
+        tokio::time::advance(SAMPLE_INTERVAL).await;
         let Some(Command::Snapshot(epoch)) = source_rx.recv().await else {
             panic!("missing source observation request");
         };
@@ -510,9 +543,6 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         );
         assert!(source_rx.try_recv().is_err());
         assert!(destination_rx.try_recv().is_err());
-        if round < 5 {
-            tokio::time::advance(SAMPLE_INTERVAL).await;
-        }
     }
     let mut migration = handle.try_move_service(1, 1).unwrap();
     assert!(!migration.try_complete().unwrap());

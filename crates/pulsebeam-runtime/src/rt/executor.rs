@@ -90,17 +90,10 @@ impl MigrationHandle {
     }
 
     pub async fn move_service(&self, id: usize, destination: usize) -> io::Result<()> {
-        let mut observed = self.observed.clone();
-        loop {
-            observed.borrow_and_update();
-            let migration = self.try_move_service(id, destination)?;
-            match migration.completed.await.map_err(io::Error::other)? {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    observed.changed().await.map_err(io::Error::other)?;
-                }
-                result => return result,
-            }
-        }
+        self.try_move_service(id, destination)?
+            .completed
+            .await
+            .map_err(io::Error::other)?
     }
 }
 
@@ -150,6 +143,11 @@ enum Command {
 }
 
 enum Event {
+    Started {
+        id: usize,
+        worker: usize,
+        ready: oneshot::Sender<io::Result<()>>,
+    },
     Snapshot(WorkerSnapshot),
     Moved(MoveStamp),
     Rejected(MoveStamp),
@@ -331,7 +329,9 @@ async fn worker_loop(
                     match factory() {
                         Ok(future) => {
                             install(Runnable::initial(id, worker, future, slot), &mut residents, &mut tasks, &shutdown);
-                            let _ = ready.send(Ok(()));
+                            if events.send(Event::Started { id, worker, ready }).await.is_err() {
+                                break Err(io::Error::other("execution coordinator stopped during start"));
+                            }
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }
@@ -569,7 +569,11 @@ impl DataExecutor {
         } else {
             self.coordinator = Some(tokio::spawn(async move {
                 let mut events = events;
-                while events.recv().await.is_some() {}
+                while let Some(event) = events.recv().await {
+                    if let Event::Started { ready, .. } = event {
+                        let _ = ready.send(Ok(()));
+                    }
+                }
                 Ok(())
             }));
         }
@@ -825,9 +829,8 @@ async fn coordinate_execution(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut epoch = 0u64;
     let mut snapshots = HashMap::new();
-    let mut generations = HashMap::<usize, u64>::new();
-    let mut locations = HashMap::<usize, usize>::new();
-    let mut cohort_ready = false;
+    // Installed owners, not periodic load samples, authorize a move.
+    let mut locations = HashMap::<usize, (usize, u64)>::new();
     let mut pending: Option<Pending> = None;
     loop {
         tokio::select! {
@@ -839,19 +842,20 @@ async fn coordinate_execution(
                         let _ = reply.send(Err(io::Error::other("a service move is already outstanding")));
                         continue;
                     }
-                    let Some(&source) = locations.get(&id) else {
-                        let kind = if cohort_ready { io::ErrorKind::NotFound } else { io::ErrorKind::WouldBlock };
-                        let _ = reply.send(Err(io::Error::new(kind, "service has no fresh placement observation")));
+                    let Some(&mut (source, ref mut previous)) = locations.get_mut(&id) else {
+                        let _ = reply.send(Err(io::Error::new(io::ErrorKind::NotFound, "unknown runnable")));
                         continue;
                     };
-                    let Some(generation) = next_generation(generations.get(&id).copied().unwrap_or(0)) else {
+                    let Some(generation) = next_generation(*previous) else {
                         let _ = reply.send(Err(io::Error::other("migration generation exhausted")));
                         continue;
                     };
                     match request_move(id, source, destination, generation, &commands, &slots) {
                         Ok(()) => {
-                            generations.insert(id, generation);
+                            *previous = generation;
                             pending = Some(Pending { stamp: MoveStamp { id, source, destination, generation }, reply });
+                            epoch = epoch.saturating_add(1);
+                            snapshots.clear();
                             observations.send_replace(None);
                         }
                         Err(error) => { let _ = reply.send(Err(error)); }
@@ -859,16 +863,21 @@ async fn coordinate_execution(
                 }
             }
             event = events.recv() => match event {
+                Some(Event::Started { id, worker, ready }) => {
+                    if locations.insert(id, (worker, 0)).is_some() {
+                        shutdown.cancel();
+                        return Err(io::Error::other("runnable registered twice"));
+                    }
+                    epoch = epoch.saturating_add(1);
+                    snapshots.clear();
+                    observations.send_replace(None);
+                    let _ = ready.send(Ok(()));
+                }
                 Some(Event::Snapshot(snapshot)) if snapshot.epoch == epoch && pending.is_none() => {
                     metrics::gauge!("runtime_worker_runnable_wait_seconds", "worker" => snapshot.worker.to_string()).set(snapshot.scheduling_wait.as_secs_f64());
                     snapshots.insert(snapshot.worker, snapshot);
                     if snapshots.len() == commands.len() {
                         let cohort: Vec<_> = (0..commands.len()).filter_map(|i| snapshots.remove(&i)).collect();
-                        locations.clear();
-                        for snapshot in &cohort {
-                            for service in &snapshot.services { locations.insert(service.id, snapshot.worker); }
-                        }
-                        cohort_ready = true;
                         observations.send_replace(Some(ExecutionSnapshot { epoch, at: Instant::now(), workers: cohort }));
                     }
                 }
@@ -882,8 +891,7 @@ async fn coordinate_execution(
                         shutdown.cancel();
                         return Err(io::Error::other("stale or conflicting migration completion"));
                     }
-                    locations.clear();
-                    cohort_ready = false;
+                    locations.insert(stamp.id, (stamp.destination, stamp.generation));
                     observations.send_replace(None);
                     let _ = move_request.reply.send(Ok(()));
                     metrics::counter!("runtime_shard_moves").increment(1);
@@ -893,9 +901,6 @@ async fn coordinate_execution(
                     if let Some(request) = pending.take() {
                         let _ = request.reply.send(Err(io::Error::other("service relocation rejected or rolled back")));
                     }
-                    locations.clear();
-                    cohort_ready = false;
-                    snapshots.clear();
                     observations.send_replace(None);
                 }
                 None => { shutdown.cancel(); return Err(io::Error::other("all data worker event channels closed")); }
@@ -903,8 +908,6 @@ async fn coordinate_execution(
             _ = interval.tick(), if pending.is_none() => {
                 epoch = epoch.saturating_add(1);
                 snapshots.clear();
-                locations.clear();
-                cohort_ready = false;
                 for sender in &commands {
                     if sender.try_send(Command::Snapshot(epoch)).is_err() { snapshots.clear(); break; }
                 }

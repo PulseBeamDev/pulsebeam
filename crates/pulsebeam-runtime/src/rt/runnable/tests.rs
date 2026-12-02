@@ -189,7 +189,6 @@ async fn exercise(config: ExecutionConfig) {
         source
     }
     .await;
-    placement(&migration, 0, 0, 0).await;
     let (moved, neighbour_thread) = tokio::join!(migration.move_service(0, 1), async {
         for nonce in 0..8 {
             to_neighbour.send(Request::Ping(nonce)).await.unwrap();
