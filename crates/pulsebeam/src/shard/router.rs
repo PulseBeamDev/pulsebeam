@@ -213,6 +213,37 @@ struct NetworkRepair {
     ingress: crate::route::fabric::network_repair::RepairIngress,
 }
 
+pub(super) struct FabricDataAdmission<'a> {
+    local: crate::route::fabric::local::DataAdmission<'a>,
+    network_repairs: Option<&'a mut Vec<NetworkRepair>>,
+    handle: FabricLocalBranch,
+    destination: ParticipantHandle,
+    at: pulsebeam_runtime::time::Instant,
+}
+
+impl FabricDataAdmission<'_> {
+    pub(super) fn settle(
+        self,
+        result: crate::route::fabric::local::DataWrite,
+    ) -> Option<crate::route::fabric::local::DataHandoff> {
+        let handoff = self.local.settle(result)?;
+        if let Some(completed) = handoff.completed
+            && let Some(repairs) = self.network_repairs
+            && let Some(index) = repairs.iter().position(|repair| {
+                repair.target.branch == self.handle.branch
+                    && repair.target.destination == self.destination
+                    && repair.child.demand.request == completed
+            })
+        {
+            let mut repair = repairs.swap_remove(index);
+            repair
+                .ingress
+                .handoff(repair.child.route, repair.child.demand, self.at, || true);
+        }
+        Some(handoff)
+    }
+}
+
 impl NetworkRepair {
     fn parent_at(
         &self,
@@ -3695,6 +3726,21 @@ impl ShardRuntime {
         current_branch: Option<NonZeroU64>,
         write: impl FnOnce(u64, PacketView<'_>, Option<crate::route::fabric::local::RepairRequest>) -> W,
     ) -> Option<crate::route::fabric::local::DataHandoff> {
+        let (offer, admission) =
+            self.prepare_fabric_data(handle, destination, now, current_branch)?;
+        admission.settle(write(offer.sequence, offer.packet, offer.repair).into())
+    }
+
+    pub(super) fn prepare_fabric_data(
+        &mut self,
+        handle: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: pulsebeam_runtime::time::Instant,
+        current_branch: Option<NonZeroU64>,
+    ) -> Option<(
+        crate::route::fabric::local::DataOffer<'_>,
+        FabricDataAdmission<'_>,
+    )> {
         let source = self.fabric_sources.get_mut(handle.source)?;
         if let FabricIngress::Network {
             children, repairs, ..
@@ -3719,28 +3765,27 @@ impl ShardRuntime {
             FabricIngress::Network { .. } => None,
             FabricIngress::Publisher { .. } | FabricIngress::Shard { .. } => current_branch,
         };
-        let handoff = source.fanout.admit_data(
+        let (offer, local) = source.fanout.prepare_data(
             now,
             handle.branch,
             destination,
             cohort_incarnation,
             |ingress| source.ingress.authorizes(ingress),
-            write,
         )?;
-        if let Some(completed) = handoff.completed
-            && let FabricIngress::Network { repairs, .. } = &mut source.ingress
-            && let Some(index) = repairs.iter().position(|repair| {
-                repair.target.branch == handle.branch
-                    && repair.target.destination == destination
-                    && repair.child.demand.request == completed
-            })
-        {
-            let mut repair = repairs.swap_remove(index);
-            repair
-                .ingress
-                .handoff(repair.child.route, repair.child.demand, now, || true);
-        }
-        Some(handoff)
+        let network_repairs = match &mut source.ingress {
+            FabricIngress::Network { repairs, .. } => Some(repairs),
+            _ => None,
+        };
+        Some((
+            offer,
+            FabricDataAdmission {
+                local,
+                network_repairs,
+                handle,
+                destination,
+                at: now,
+            },
+        ))
     }
 
     pub(super) fn prepare_fabric_rtp(

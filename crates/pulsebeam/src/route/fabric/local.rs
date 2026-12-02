@@ -99,6 +99,49 @@ impl From<bool> for DataWrite {
 
 pub use pulsebeam_fabric::wan::live::PacketView;
 
+pub(crate) struct DataOffer<'a> {
+    pub(crate) sequence: u64,
+    pub(crate) packet: PacketView<'a>,
+    pub(crate) repair: Option<RepairRequest>,
+}
+
+pub(crate) struct DataAdmission<'a> {
+    branch: &'a mut Branch,
+    sequence: u64,
+    request: Option<RepairRequest>,
+    at: Instant,
+}
+
+impl DataAdmission<'_> {
+    pub(crate) fn settle(self, result: DataWrite) -> Option<DataHandoff> {
+        let Self {
+            branch,
+            sequence,
+            request,
+            at,
+        } = self;
+        let written = match result {
+            DataWrite::Written => true,
+            DataWrite::Rejected => false,
+            DataWrite::Deferred => return None,
+        };
+        if !written && request.is_some() {
+            return Some(DataHandoff {
+                written,
+                completed: None,
+            });
+        }
+        let completed = request.filter(|&request| {
+            branch
+                .repairs
+                .as_mut()
+                .is_some_and(|repairs| repairs.handoff(at, request, sequence, || true))
+        });
+        branch.discard_front();
+        Some(DataHandoff { written, completed })
+    }
+}
+
 pub struct OutputEvidence {
     pub mode: pulsebeam_core::dd::output::Mode,
     pub entry: bool,
@@ -1245,6 +1288,7 @@ impl SourceFanout {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_data<W: Into<DataWrite>>(
         &mut self,
         now: Instant,
@@ -1254,11 +1298,24 @@ impl SourceFanout {
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>) -> W,
     ) -> Option<DataHandoff> {
+        let (offer, admission) =
+            self.prepare_data(now, handle, destination, current_incarnation, permits)?;
+        admission.settle(write(offer.sequence, offer.packet, offer.repair).into())
+    }
+
+    pub(crate) fn prepare_data(
+        &mut self,
+        now: Instant,
+        handle: FabricBranchHandle,
+        destination: ParticipantHandle,
+        current_incarnation: Option<NonZeroU64>,
+        permits: impl Fn(Option<NonZeroU64>) -> bool,
+    ) -> Option<(DataOffer<'_>, DataAdmission<'_>)> {
         if self.emission.profile() != Profile::Data || !self.authorizes(handle, destination) {
             return None;
         }
+        let branch = self.branches.get_mut(handle)?;
         loop {
-            let branch = self.branches.get_mut(handle)?;
             branch.discard_stale(now, &self.fates, &permits);
             let front = branch.queue.front()?;
             let (sequence, repair_only, hops) = (front.sequence, front.repair_only, front.hops);
@@ -1274,9 +1331,16 @@ impl SourceFanout {
                 ))
             });
             let request = claim.and_then(|(target, request)| {
-                self.repair_until(now, target, request).map(|_| request)
+                self.expectations
+                    .as_ref()?
+                    .repair_until(
+                        now,
+                        request.fragment,
+                        (target.branch, target.destination),
+                        target.incarnation,
+                    )
+                    .map(|_| request)
             });
-            let branch = self.branches.get_mut(handle)?;
             if repair_only.is_some() && repair_only != request {
                 branch.discard_front();
                 continue;
@@ -1299,25 +1363,19 @@ impl SourceFanout {
                 branch.discard_front();
                 continue;
             }
-            let written = match write(sequence, packet, request).into() {
-                DataWrite::Written => true,
-                DataWrite::Rejected => false,
-                DataWrite::Deferred => return None,
-            };
-            if !written && request.is_some() {
-                return Some(DataHandoff {
-                    written,
-                    completed: None,
-                });
-            }
-            let completed = request.filter(|&request| {
-                branch
-                    .repairs
-                    .as_mut()
-                    .is_some_and(|repairs| repairs.handoff(now, request, sequence, || true))
-            });
-            branch.discard_front();
-            return Some(DataHandoff { written, completed });
+            return Some((
+                DataOffer {
+                    sequence,
+                    packet,
+                    repair: request,
+                },
+                DataAdmission {
+                    branch,
+                    sequence,
+                    request,
+                    at: now,
+                },
+            ));
         }
     }
 

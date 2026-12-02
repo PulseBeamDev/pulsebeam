@@ -709,23 +709,22 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
             assert_eq!(packet.payload(), original.payload());
             assert_eq!(claim, Some(request));
         };
-        assert_eq!(
-            fanout.admit_data(
-                now,
-                branch,
-                destination,
-                Some(target.incarnation),
-                |_| true,
-                |seq, packet, claim| {
-                    write(seq, packet, claim);
-                    false
-                }
+        for (outcome, handoff) in [
+            (DataWrite::Deferred, None),
+            (
+                DataWrite::Rejected,
+                Some(DataHandoff {
+                    written: false,
+                    completed: None,
+                }),
             ),
-            Some(DataHandoff {
-                written: false,
-                completed: None
-            })
-        );
+        ] {
+            let (offer, admission) = fanout
+                .prepare_data(now, branch, destination, Some(target.incarnation), |_| true)
+                .unwrap();
+            write(offer.sequence, offer.packet, offer.repair);
+            assert_eq!(admission.settle(outcome), handoff);
+        }
         assert_eq!(
             fanout.admit_data(
                 now,

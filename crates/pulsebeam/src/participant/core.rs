@@ -1332,7 +1332,21 @@ impl Connection {
             })
     }
 
-    pub(crate) fn write_fabric_data(
+    pub(crate) fn accept_fabric_data(
+        &mut self,
+        branch: FabricLocalBranch,
+        offer: crate::route::fabric::local::DataOffer<'_>,
+    ) -> crate::route::fabric::local::DataWrite {
+        self.write_fabric_data(
+            branch,
+            offer.packet,
+            offer.repair.map(|repair| repair.fragment),
+        )
+        .is_ok()
+        .into()
+    }
+
+    fn write_fabric_data(
         &mut self,
         branch: crate::shard::router::FabricLocalBranch,
         packet: crate::route::fabric::local::PacketView<'_>,

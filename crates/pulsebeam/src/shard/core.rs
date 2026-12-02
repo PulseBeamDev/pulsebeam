@@ -3755,30 +3755,26 @@ impl ShardExecution {
                 (self.runtime.fabric_incarnation(branch.source()) == Some(lease.endpoint.source))
                     .then_some(lease.endpoint.branch)
             });
-        let Some(handoff) = self.runtime.admit_fabric_data(
-            branch,
-            destination,
-            now,
-            current_branch,
-            |_, packet, repair| {
-                #[cfg(feature = "sim")]
-                let stale = matches!(owner, FabricOwner::Shard(_))
-                    && crate::sim_metrics::is_stale_shard_data(
-                        packet.payload(),
-                        receiver.connection_id,
-                    );
-                let written = receiver
-                    .write_fabric_data(branch, packet, repair.map(|repair| repair.fragment))
-                    .is_ok();
-                #[cfg(feature = "sim")]
-                if written && stale {
-                    crate::sim_metrics::record_stale_shard_data_write();
-                }
-                written
-            },
-        ) else {
+        let Some((offer, admission)) =
+            self.runtime
+                .prepare_fabric_data(branch, destination, now, current_branch)
+        else {
             return;
         };
+        #[cfg(feature = "sim")]
+        let stale = matches!(owner, FabricOwner::Shard(_))
+            && crate::sim_metrics::is_stale_shard_data(
+                offer.packet.payload(),
+                receiver.connection_id,
+            );
+        let result = receiver.accept_fabric_data(branch, offer);
+        let Some(handoff) = admission.settle(result) else {
+            return;
+        };
+        #[cfg(feature = "sim")]
+        if handoff.written && stale {
+            crate::sim_metrics::record_stale_shard_data_write();
+        }
         if handoff.written {
             if let Some(request) = handoff.completed
                 && let Some(lease) = receiver.reliable_subscriber_branch(branch)
