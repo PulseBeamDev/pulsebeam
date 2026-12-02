@@ -7,6 +7,7 @@ use pulsebeam_runtime::time::{Duration, Instant};
 const REORDER_GRACE: Duration = Duration::from_millis(25);
 const GAP_LIMIT: usize = 16;
 
+pub mod dependency;
 pub mod expectation;
 pub mod repair;
 

@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "media/dependency.rs"]
+mod media_dependency;
 #[path = "media/expectations.rs"]
 mod media_expectations;
 #[path = "media/gaps.rs"]

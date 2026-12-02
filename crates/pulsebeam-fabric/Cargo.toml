@@ -13,4 +13,5 @@ publish = false
 workspace = true
 
 [dependencies]
+pulsebeam-core = { path = "../pulsebeam-core", default-features = false }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", default-features = false }

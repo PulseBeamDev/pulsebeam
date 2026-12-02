@@ -6,8 +6,7 @@ use std::num::NonZeroU64;
 
 use pulsebeam_core::{
     dd::evidence::{
-        Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Frames, ProjectionEvidence,
-        Qualified, SourceContext,
+        Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionEvidence, Qualified,
     },
     fabric::{
         ExtensionKind, FabricPacket, MAJOR, Profile, REGISTRY_REVISION, WireError,
@@ -15,7 +14,11 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
-use pulsebeam_fabric::media::repair::Repairs;
+pub(crate) use pulsebeam_fabric::media::dependency::BasePacket;
+use pulsebeam_fabric::media::{
+    dependency::{DependencyEvidence, measurement_evidence, qualify_h264_base, vp9_projection},
+    repair::Repairs,
+};
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
@@ -312,9 +315,8 @@ impl DecodeTargetSample {
             *self = Self::Unknown { through };
             return;
         };
-        let structure = (emission.profile() == Profile::Vp9 && qualified.descriptor.end_of_frame)
-            .then(|| source?.context.structure_for(qualified))
-            .flatten();
+        let marker_source = source
+            .filter(|_| emission.profile() == Profile::Vp9 && qualified.descriptor.end_of_frame);
         let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
         let context = DecodeTargetRateContext {
             structure_origin: qualified.structure_origin,
@@ -336,7 +338,9 @@ impl DecodeTargetSample {
             {
                 *total = total.saturating_add(payload_bytes);
                 if let Ok(target) = u8::try_from(target)
-                    && spatial_filtered_marker(qualified, structure, target) == Some(true)
+                    && marker_source.is_some_and(|source| {
+                        source.dd.spatial_filtered_marker(qualified, target) == Some(true)
+                    })
                 {
                     *pictures = pictures.saturating_add(1);
                 }
@@ -388,8 +392,7 @@ pub(crate) enum ViewerDemand<Branch> {
 
 #[derive(Default)]
 struct SourceEvidence {
-    context: SourceContext,
-    frames: Frames,
+    dd: DependencyEvidence,
     ordered_through: Option<u64>,
     protected_omissions: bool,
 }
@@ -401,133 +404,18 @@ impl SourceEvidence {
         image: &OwnedPacket,
         identity: Option<&MediaIdentity>,
         omitted: Option<OmissionRun>,
-    ) -> Result<Option<(pulsebeam_core::dd::evidence::Qualified, FrameStatus)>, Rejection> {
-        self.context
-            .bridge_context_neutral_before(sequence, |positions| {
-                covers_omission(omitted, positions.clone())
-                    || identity.is_some_and(|identity| identity.covers_padding(positions))
-            });
+    ) -> Result<Option<(Qualified, FrameStatus)>, Rejection> {
         let raw = image
             .extensions()
             .find(|extension| extension.kind == ExtensionKind::DependencyDescriptor)
             .map(|extension| extension.value);
-        let Ok(qualified) = self.context.observe(sequence, raw) else {
-            // Invalid media cannot update the template reader or bridge the gap.
-            let _ = self.context.observe(sequence, None);
-            return Err(Rejection::InvalidDescriptor);
-        };
-        Ok(qualified.map(|qualified| {
-            let frame = self.frames.observe(sequence, &qualified);
-            (qualified, frame)
-        }))
-    }
-}
-
-// In LxT1 each picture has one frame at each retained spatial layer. The
-// source marker can be on an omitted frame, so terminate at the selected top.
-fn spatial_filtered_marker(
-    qualified: &Qualified,
-    structure: Option<&pulsebeam_core::dd::TemplateDependencyStructure>,
-    target: u8,
-) -> Option<bool> {
-    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
-    let structure = structure?;
-    if structure
-        .templates
-        .iter()
-        .any(|template| template.temporal_id != 0)
-    {
-        return None;
-    }
-    let descriptor = &qualified.descriptor;
-    if !descriptor.end_of_frame {
-        return Some(false);
-    }
-    let spatial = structure
-        .templates
-        .iter()
-        .filter(|template| {
-            template
-                .dtis
-                .get(usize::from(target))
-                .is_some_and(|&dti| dti != NotPresent)
-        })
-        .map(|template| template.spatial_id)
-        .max()?;
-    Some(descriptor.frame_dependencies.spatial_id == spatial)
-}
-
-fn vp9_projection(
-    emission: Emission,
-    qualified: Option<&(Qualified, FrameStatus)>,
-) -> Option<ProjectionEvidence> {
-    let (dd, frame) = qualified?;
-    if emission.profile() != Profile::Vp9 {
-        return None;
-    }
-    ProjectionEvidence::new(dd, *frame)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BasePacket {
-    Unknown,
-    Base,
-    Enhancement,
-}
-
-fn qualify_h264_base(
-    emission: Emission,
-    source: Option<&SourceEvidence>,
-    evidence: Option<&(Qualified, FrameStatus)>,
-) -> BasePacket {
-    if emission.profile() != Profile::H264 {
-        return BasePacket::Unknown;
-    }
-    let Some(qualified) = evidence.and_then(measurement_evidence) else {
-        return BasePacket::Unknown;
-    };
-    let descriptor = &qualified.descriptor;
-    if descriptor.spatial_id() != 0 {
-        return BasePacket::Unknown;
-    }
-    if descriptor.temporal_id() == 0 {
-        return BasePacket::Base;
-    }
-    if descriptor.attached_structure.is_some() || descriptor.active_decode_targets.is_some() {
-        return BasePacket::Unknown;
-    }
-    let Some(structure) = source.and_then(|source| source.context.structure_for(qualified)) else {
-        return BasePacket::Unknown;
-    };
-    if structure.spatial_layer_count() != 1 {
-        return BasePacket::Unknown;
-    }
-
-    use pulsebeam_core::dd::DecodeTargetIndication::NotPresent;
-    // Use template membership, not the numeric target index, to identify a base target.
-    let excludes_base = (0..usize::from(structure.decode_target_count)).any(|target| {
-        qualified.active_targets & (1 << target) != 0
-            && descriptor.frame_dependencies.dtis.get(target) == Some(&NotPresent)
-            && structure.templates.iter().any(|template| {
-                template.temporal_id == 0
-                    && template
-                        .dtis
-                        .get(target)
-                        .is_some_and(|dti| *dti != NotPresent)
+        self.dd
+            .observe(sequence, raw, |positions| {
+                covers_omission(omitted, positions.clone())
+                    || identity.is_some_and(|identity| identity.covers_padding(positions))
             })
-            && structure.templates.iter().all(|template| {
-                template.temporal_id == 0 || template.dtis.get(target) == Some(&NotPresent)
-            })
-    });
-    if excludes_base {
-        BasePacket::Enhancement
-    } else {
-        BasePacket::Unknown
+            .map_err(|_| Rejection::InvalidDescriptor)
     }
-}
-
-fn measurement_evidence((dd, frame): &(Qualified, FrameStatus)) -> Option<&Qualified> {
-    matches!(frame, FrameStatus::Resolved(_)).then_some(dd)
 }
 
 fn dd_structure(
@@ -802,7 +690,7 @@ impl SourceFanout {
         let context = self
             .evidence
             .as_ref()
-            .and_then(|evidence| evidence.context.projection_demand_context());
+            .and_then(|evidence| evidence.dd.projection_demand_context());
         self.branches
             .iter()
             .filter_map(|(handle, branch)| {
@@ -2034,9 +1922,12 @@ impl SourceFanout {
             );
         }
         if new_live {
-            let projection = vp9_projection(self.emission, qualified.as_ref());
-            let h264_base =
-                qualify_h264_base(self.emission, self.evidence.as_deref(), qualified.as_ref());
+            let projection = vp9_projection(self.emission.profile(), qualified.as_ref());
+            let h264_base = qualify_h264_base(
+                self.emission.profile(),
+                self.evidence.as_ref().map(|evidence| &evidence.dd),
+                qualified.as_ref(),
+            );
             self.retire_before(oldest);
             if let Some(frozen) = self.fates.get_mut(&sequence) {
                 frozen.live_arrival = Some(arrival);
@@ -2175,7 +2066,7 @@ impl SourceFanout {
 
             evidence.ordered_through = Some(position);
             if !frozen.live(now) {
-                let _ = evidence.context.observe(position, None);
+                evidence.dd.missing(position);
                 continue;
             }
             let qualified = evidence
@@ -2225,9 +2116,12 @@ impl SourceFanout {
                 );
             }
             if let Some(frozen) = self.fates.get_mut(&position) {
-                frozen.projection = vp9_projection(self.emission, qualified.as_ref());
-                frozen.h264_base =
-                    qualify_h264_base(self.emission, Some(evidence), qualified.as_ref());
+                frozen.projection = vp9_projection(self.emission.profile(), qualified.as_ref());
+                frozen.h264_base = qualify_h264_base(
+                    self.emission.profile(),
+                    Some(&evidence.dd),
+                    qualified.as_ref(),
+                );
             }
         }
         report
@@ -2380,7 +2274,6 @@ impl SourceFanout {
             if branch
                 .dd_reset
                 .is_some_and(|fence| queued.sequence <= fence)
-                || !evidence.frames.is_consistent(frame.number)
             {
                 return None;
             }
@@ -2388,16 +2281,17 @@ impl SourceFanout {
                 .extensions()
                 .find(|e| e.kind == ExtensionKind::DependencyDescriptor)?
                 .value;
-            let qualified = evidence
-                .context
-                .qualify(queued.sequence, Some(raw))
-                .ok()??;
-            (qualified.structure_sequence == frame.structure_sequence)
-                .then_some((frame.number, qualified))
+            let qualified =
+                evidence
+                    .dd
+                    .replay(queued.sequence, raw, frame.number, frame.structure_sequence)?;
+            Some((frame.number, qualified))
         };
         let marker_for = |target, qualified: &Qualified| {
-            let structure = self.evidence.as_ref()?.context.structure_for(qualified);
-            spatial_filtered_marker(qualified, structure, target)
+            self.evidence
+                .as_ref()?
+                .dd
+                .spatial_filtered_marker(qualified, target)
         };
         let dd = qualify(queued, &packet);
         let header = packet.header();

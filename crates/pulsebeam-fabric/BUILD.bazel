@@ -9,27 +9,39 @@ filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.r
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
-rust_library(
-    name = "pulsebeam-fabric",
+FABRIC_VARIANTS = {
+    "pulsebeam-fabric": ("//crates/pulsebeam-core:pulsebeam-core", "//crates/pulsebeam-runtime:pulsebeam-runtime"),
+    "pulsebeam-fabric-sim": ("//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim"),
+}
+
+[rust_library(
+    name = target,
+    crate_name = "pulsebeam_fabric",
     crate_root = "src/lib.rs",
     srcs = glob(["src/**/*.rs"]),
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = ["//crates/pulsebeam-runtime:pulsebeam-runtime"],
-)
+    deps = [core, runtime],
+) for target, (core, runtime) in FABRIC_VARIANTS.items()]
 
 rust_test(
     name = "unit_tests",
-    srcs = ["tests/local_path.rs", "tests/media/expectations.rs", "tests/media/gaps.rs"],
+    srcs = [
+        "tests/local_path.rs",
+        "tests/media/dependency.rs",
+        "tests/media/expectations.rs",
+        "tests/media/gaps.rs",
+    ],
     crate_root = "tests/local_path.rs",
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
         ":pulsebeam-fabric",
+        "//crates/pulsebeam-core:pulsebeam-core",
         "//crates/pulsebeam-runtime:pulsebeam-runtime",
     ],
 )
 
 rustfmt_test(name = "format", targets = [":pulsebeam-fabric", ":unit_tests"])
-rust_clippy_test(name = "clippy", targets = [":pulsebeam-fabric", ":unit_tests"])
+rust_clippy_test(name = "clippy", targets = [":pulsebeam-fabric", ":pulsebeam-fabric-sim", ":unit_tests"])
