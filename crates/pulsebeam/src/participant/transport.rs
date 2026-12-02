@@ -198,10 +198,27 @@ pub(crate) enum RtcIngress {
         batch: RecvPacketBatch,
         source_shard: crate::id::ShardId,
     },
-    Tcp(TcpIngress),
-    UdpWrite {
+    AdoptTcp {
+        flow: TcpFlow,
+        first_stun: TcpPacket,
+        reply: pulsebeam_runtime::sync::oneshot::Sender<bool>,
+    },
+    TcpFrame(TcpPacket),
+    TcpClosed {
+        route: FlowRoute,
+        completions: Vec<WriteCompletion<Handoff>>,
+    },
+    Write(RtcWriteResult),
+}
+
+pub(crate) enum RtcWriteResult {
+    Udp {
         ticket: Handoff,
         outcome: UdpOutcome,
+    },
+    Tcp {
+        route: FlowRoute,
+        completion: WriteCompletion<Handoff>,
     },
 }
 
@@ -209,8 +226,33 @@ impl RtcIngress {
     pub(crate) fn destination(&self) -> NodeTransportAddress {
         match self {
             Self::Udp { destination, .. } => *destination,
-            Self::Tcp(event) => event.route().address,
-            Self::UdpWrite { ticket, .. } => ticket.destination,
+            Self::AdoptTcp { flow, .. } => flow.route.address,
+            Self::TcpFrame(packet) => packet.route.address,
+            Self::TcpClosed { route, .. } | Self::Write(RtcWriteResult::Tcp { route, .. }) => {
+                route.address
+            }
+            Self::Write(RtcWriteResult::Udp { ticket, .. }) => ticket.destination,
+        }
+    }
+}
+
+impl From<TcpIngress> for RtcIngress {
+    fn from(event: TcpIngress) -> Self {
+        match event {
+            TcpIngress::Adopt {
+                flow,
+                first_stun,
+                reply,
+            } => Self::AdoptTcp {
+                flow,
+                first_stun,
+                reply,
+            },
+            TcpIngress::Frame(packet) => Self::TcpFrame(packet),
+            TcpIngress::WriteCompleted { route, completion } => {
+                Self::Write(RtcWriteResult::Tcp { route, completion })
+            }
+            TcpIngress::Closed { route, completions } => Self::TcpClosed { route, completions },
         }
     }
 }
@@ -446,30 +488,32 @@ impl RtcDriver {
                 source_shard,
                 ..
             } => self.enqueue_ingress(batch, source_shard),
-            RtcIngress::Tcp(event) => match event {
-                TcpIngress::Adopt {
-                    flow,
-                    first_stun,
-                    reply,
-                } => {
-                    let accepted = self.bind_tcp_flow(flow) && self.enqueue_tcp(first_stun);
-                    let _ = reply.send(accepted);
-                }
-                TcpIngress::Frame(packet) => {
-                    self.enqueue_tcp(packet);
-                }
-                TcpIngress::WriteCompleted { route, completion } => {
+            RtcIngress::AdoptTcp {
+                flow,
+                first_stun,
+                reply,
+            } => {
+                let accepted = self.bind_tcp_flow(flow) && self.enqueue_tcp(first_stun);
+                let _ = reply.send(accepted);
+            }
+            RtcIngress::TcpFrame(packet) => {
+                self.enqueue_tcp(packet);
+            }
+            RtcIngress::TcpClosed { route, completions } => {
+                self.retire_tcp_flow(route);
+                for completion in completions {
                     self.complete_tcp_write(route, completion);
                 }
-                TcpIngress::Closed { route, completions } => {
-                    self.retire_tcp_flow(route);
-                    for completion in completions {
-                        self.complete_tcp_write(route, completion);
+            }
+            RtcIngress::Write(result) => {
+                return match result {
+                    RtcWriteResult::Udp { ticket, outcome } => {
+                        self.complete_udp_write(ticket, outcome)
                     }
-                }
-            },
-            RtcIngress::UdpWrite { ticket, outcome } => {
-                return self.complete_udp_write(ticket, outcome);
+                    RtcWriteResult::Tcp { route, completion } => {
+                        self.complete_tcp_write(route, completion)
+                    }
+                };
             }
         }
         true
@@ -605,19 +649,21 @@ impl RtcDriver {
         None
     }
 
-    pub(crate) fn complete_tcp_write(
+    fn complete_tcp_write(
         &mut self,
         route: FlowRoute,
         completion: WriteCompletion<Handoff>,
-    ) {
-        if self.pending_tcp_write == Some((route, completion.ticket)) {
-            self.pending_tcp_write = None;
-            self.resolve_handoff(
-                completion.ticket.id,
-                completion.outcome == WriteOutcome::Written,
-            );
-            self.rtc_needs_drain = true;
+    ) -> bool {
+        if self.pending_tcp_write != Some((route, completion.ticket)) {
+            return false;
         }
+        self.pending_tcp_write = None;
+        self.resolve_handoff(
+            completion.ticket.id,
+            completion.outcome == WriteOutcome::Written,
+        );
+        self.rtc_needs_drain = true;
+        true
     }
 
     pub(super) fn awaiting_tcp_write(&self) -> bool {

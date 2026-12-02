@@ -926,8 +926,7 @@ impl ShardCore {
             }
             _ => {}
         }
-        self.execution
-            .dispatch_rtc_ingress(crate::participant::transport::RtcIngress::Tcp(event));
+        self.execution.dispatch_rtc_ingress(event.into());
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
@@ -1261,10 +1260,11 @@ impl ShardExecution {
             if completion.outcome == net::UdpOutcome::Submitted {
                 crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
             }
-            self.dispatch_rtc_ingress(crate::participant::transport::RtcIngress::UdpWrite {
+            use crate::participant::transport::{RtcIngress, RtcWriteResult};
+            self.dispatch_rtc_ingress(RtcIngress::Write(RtcWriteResult::Udp {
                 ticket: handoff,
                 outcome: completion.outcome,
-            });
+            }));
         }
     }
 
@@ -3980,8 +3980,8 @@ impl ShardExecution {
     }
 
     fn dispatch_rtc_ingress(&mut self, input: crate::participant::transport::RtcIngress) {
-        use crate::participant::transport::RtcIngress;
-        let during_submission = matches!(&input, RtcIngress::UdpWrite { .. });
+        use crate::participant::transport::{RtcIngress, RtcWriteResult};
+        let during_submission = matches!(&input, RtcIngress::Write(RtcWriteResult::Udp { .. }));
         let destination = input.destination();
         debug_assert_eq!(destination.shard(), self.shard_id);
         let Some(key) = self.registry.resolve_transport(destination) else {

@@ -3949,13 +3949,35 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         .ingress
         .is_none()
         .then_some(std::num::NonZeroU64::MIN);
-    assert!(!shard.receiver().accept_ingress(RtcIngress::UdpWrite {
-        ticket: crate::participant::batcher::Handoff {
-            ingress: different_ingress,
-            ..ticket
-        },
-        outcome: net::UdpOutcome::Submitted,
-    }));
+    use crate::participant::transport::RtcWriteResult;
+    assert!(
+        !shard
+            .receiver()
+            .accept_ingress(RtcIngress::Write(RtcWriteResult::Udp {
+                ticket: crate::participant::batcher::Handoff {
+                    ingress: different_ingress,
+                    ..ticket
+                },
+                outcome: net::UdpOutcome::Submitted,
+            }))
+    );
+    let (wrong_tcp, _) = crate::ice_tcp::fixture(
+        ticket.destination,
+        "127.0.0.1:6000".parse().unwrap(),
+        "127.0.0.1:5000".parse().unwrap(),
+        1,
+    );
+    assert!(
+        !shard
+            .receiver()
+            .accept_ingress(RtcIngress::Write(RtcWriteResult::Tcp {
+                route: wrong_tcp.route,
+                completion: net::tcp::WriteCompletion {
+                    ticket,
+                    outcome: net::tcp::WriteOutcome::Written,
+                },
+            }))
+    );
     assert!(shard.receiver().owns_handoff(ticket));
     shard.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
