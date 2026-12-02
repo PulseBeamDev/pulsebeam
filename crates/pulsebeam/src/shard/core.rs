@@ -2137,8 +2137,8 @@ impl ShardExecution {
                 if let Some(handle) = self.registry.resolve_connection(*connection)
                     && self
                         .registry
-                        .resolve_mut(handle)
-                        .is_some_and(|meta| meta.ingress() == *address)
+                        .rtc_binding(handle)
+                        .is_some_and(|binding| binding.ingress == *address)
                 {
                     self.timers.cancel(handle);
                     self.runtime.retire_fabric_participant(handle);

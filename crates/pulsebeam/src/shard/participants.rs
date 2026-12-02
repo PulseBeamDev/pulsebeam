@@ -11,7 +11,7 @@ use pulsebeam_runtime::net::RecvPacketBatch;
 use slotmap::SlotMap;
 
 use crate::{
-    entity::{ConnectionId, EndpointKey},
+    entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId},
     id::ShardId,
     participant::{Connection, ConnectionConfig, data_fabric::SubscriberLease},
     route::NodeTransportAddress,
@@ -23,7 +23,21 @@ use crate::{
 
 pub(crate) use crate::keys::ParticipantHandle;
 
+pub(super) struct RtcBinding {
+    connection: ConnectionId,
+    pub(super) scope: ConnectionScope,
+    pub(super) participant_id: ParticipantId,
+    pub(super) ingress: NodeTransportAddress,
+}
+
+impl RtcBinding {
+    fn endpoint(&self) -> Option<EndpointKey> {
+        self.scope.endpoint(self.participant_id)
+    }
+}
+
 pub(crate) struct ParticipantMeta {
+    binding: RtcBinding,
     connection: Connection,
     pub(super) queued_dirty: bool,
 }
@@ -149,7 +163,7 @@ struct QuicOwner {
 impl ShardOwner {
     fn ingress(&self) -> NodeTransportAddress {
         match self {
-            Self::Rtc(meta) => meta.ingress(),
+            Self::Rtc(meta) => meta.binding.ingress,
             Self::Quic(owner) => owner.ingress,
         }
     }
@@ -189,8 +203,14 @@ impl ParticipantRegistry {
         ingress: NodeTransportAddress,
     ) -> ParticipantHandle {
         debug_assert_eq!(ingress.shard(), self.shard_id);
-        let endpoint = cfg.scope.endpoint(cfg.participant_id);
         let connection_id = cfg.connection_id;
+        let binding = RtcBinding {
+            connection: connection_id,
+            scope: cfg.scope,
+            participant_id: cfg.participant_id,
+            ingress,
+        };
+        let endpoint = binding.endpoint();
         if let Some(previous) = endpoint.and_then(|endpoint| self.resolve_endpoint(endpoint)) {
             let _ = self.remove_handle(previous);
         }
@@ -198,6 +218,7 @@ impl ParticipantRegistry {
         let handle =
             self.participants
                 .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
+                    binding,
                     connection,
                     queued_dirty: false,
                 }))));
@@ -242,7 +263,7 @@ impl ParticipantRegistry {
 
     pub(super) fn connection_id(&self, handle: ParticipantHandle) -> Option<ConnectionId> {
         match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Rtc(owner) => Some(owner.connection_id),
+            ShardOwner::Rtc(owner) => Some(owner.binding.connection),
             ShardOwner::Quic(owner) => Some(owner.connection),
         }
     }
@@ -484,11 +505,11 @@ impl ParticipantRegistry {
         self.index.remove(connection, None, ingress, handle);
     }
 
-    pub fn remove(
+    pub(super) fn remove(
         &mut self,
         connection: ConnectionId,
         address: NodeTransportAddress,
-    ) -> Option<Box<ParticipantMeta>> {
+    ) -> Option<RtcBinding> {
         let handle = self.resolve_connection(connection)?;
         let owner = self.participants.get(handle)?.as_ref();
         if owner.ingress() != address {
@@ -501,23 +522,28 @@ impl ParticipantRegistry {
         self.remove_handle(handle)
     }
 
-    fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<Box<ParticipantMeta>> {
-        if !matches!(self.participants.get(handle)?.as_ref(), ShardOwner::Rtc(_)) {
-            return None;
-        }
+    fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<RtcBinding> {
+        self.rtc_binding(handle)?;
         let ShardOwner::Rtc(meta) = *self.participants.remove(handle)? else {
             return None;
         };
+        let binding = meta.binding;
         self.index.remove(
-            meta.connection_id,
-            meta.scope.endpoint(meta.participant_id),
-            meta.ingress(),
+            binding.connection,
+            binding.endpoint(),
+            binding.ingress,
             handle,
         );
-        let ingress = meta.ingress();
-        let addrs = self.demuxer.unregister(ingress.route);
-        self.pending_close.push_back((ingress, addrs));
-        Some(meta)
+        let addrs = self.demuxer.unregister(binding.ingress.route);
+        self.pending_close.push_back((binding.ingress, addrs));
+        Some(binding)
+    }
+
+    pub(super) fn rtc_binding(&self, handle: ParticipantHandle) -> Option<&RtcBinding> {
+        let ShardOwner::Rtc(meta) = self.participants.get(handle)?.as_ref() else {
+            return None;
+        };
+        Some(&meta.binding)
     }
 
     pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
@@ -654,7 +680,11 @@ mod tests {
         assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
         assert_eq!(registry.resolve_connection(first), Some(first_handle));
         assert_eq!(registry.resolve_connection(second), Some(second_handle));
-        assert!(registry.remove(first, first_transport).is_some());
+        assert!(registry.remove(first, second_transport).is_none());
+        registry.retire_transport(first_transport);
+        assert!(registry.resolve_transport(first_transport).is_none());
+        let binding = registry.remove(first, first_transport).unwrap();
+        assert_eq!(binding.ingress, first_transport);
         assert!(registry.resolve_connection(first).is_none());
         assert_eq!(
             registry.resolve_transport(second_transport),

@@ -409,6 +409,7 @@ impl RtcDriver {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn ingress(&self) -> NodeTransportAddress {
         self.ingress
     }

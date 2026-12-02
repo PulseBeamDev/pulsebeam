@@ -641,6 +641,7 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn ingress(&self) -> NodeTransportAddress {
         self.transport.ingress()
     }
