@@ -1,19 +1,22 @@
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
+
+#[derive(Default)]
+struct SourceObservations {
+    calls: CallbackCount,
+    drops: CallbackCount,
+}
 
 struct Source {
     value: i16,
     rate: i32,
     kind: usize,
-    calls: Arc<AtomicUsize>,
-    drops: Arc<AtomicUsize>,
+    observed: Shared<SourceObservations>,
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.observed.drops.increment(Ordering::SeqCst);
     }
 }
 impl AudioMixerSourceProvider for Source {
@@ -24,7 +27,7 @@ impl AudioMixerSourceProvider for Source {
         Ok(-42)
     }
     fn audio_frame(&mut self, rate: i32) -> Result<MixerAudioFrame, AudioMixerError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.observed.calls.increment(Ordering::SeqCst);
         if self.kind == 3 {
             panic!("source panic");
         }
@@ -51,23 +54,16 @@ impl AudioMixerSourceProvider for Source {
         })
     }
 }
-fn source(
-    value: i16,
-    rate: i32,
-    kind: usize,
-) -> (AudioMixerSource, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let drops = Arc::new(AtomicUsize::new(0));
+fn source(value: i16, rate: i32, kind: usize) -> (AudioMixerSource, Shared<SourceObservations>) {
+    let observed = Shared::<SourceObservations>::default();
     (
         AudioMixerSource::from_provider(Source {
             value,
             rate,
             kind,
-            calls: calls.clone(),
-            drops: drops.clone(),
+            observed: observed.clone(),
         }),
-        calls,
-        drops,
+        observed,
     )
 }
 
@@ -76,7 +72,7 @@ fn native_mixer_retains_sources_and_mixes_real_frames() {
     let mut mixer = AudioMixer::stock().unwrap();
     let empty = mixer.mix(1).unwrap();
     assert!(empty.muted());
-    let (a, calls, drops) = source(1000, 16000, 0);
+    let (a, observed) = source(1000, 16000, 0);
     let alias = a.clone();
     assert_eq!(a.ssrc(), Ok(-42));
     assert_eq!(a.preferred_sample_rate(), Ok(16000));
@@ -87,21 +83,21 @@ fn native_mixer_retains_sources_and_mixes_real_frames() {
     assert_eq!(frame.fields().sample_rate_hz, 16000);
     assert_eq!(frame.fields().timestamp, 123);
     assert_eq!(frame.data_view().unwrap(), &[1000; 160]);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let (b, _, b_drops) = source(2000, 16000, 0);
+    assert_eq!(observed.calls.get(Ordering::SeqCst), 1);
+    let (b, b_observed) = source(2000, 16000, 0);
     assert!(mixer.add_source(&b).unwrap());
     drop(b);
     let mixed = mixer.mix(2).unwrap();
     assert_eq!(mixed.fields().num_channels, 2);
     assert_eq!(mixed.data_view().unwrap().len(), 320);
     assert!(mixed.data_view().unwrap().iter().all(|&v| v > 1000));
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 0);
     assert!(mixer.remove_source(&alias).unwrap());
     assert!(!mixer.remove_source(&alias).unwrap());
     drop(alias);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 1);
     drop(mixer);
-    assert_eq!(b_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(b_observed.drops.get(Ordering::SeqCst), 1);
     assert!(mixed.data_view().unwrap().iter().any(|&v| v != 0));
 }
 
@@ -109,7 +105,7 @@ fn native_mixer_retains_sources_and_mixes_real_frames() {
 fn normal_muted_native_error_and_callback_failure_are_distinct() {
     for kind in [1, 2, 3, 4] {
         let mut mixer = AudioMixer::stock().unwrap();
-        let (source, _, _) = source(1000, 8000, kind);
+        let (source, _) = source(1000, 8000, kind);
         let failure = source.failure_observer();
         mixer.add_source(&source).unwrap();
         let result = mixer.mix(1);
@@ -139,7 +135,7 @@ fn normal_muted_native_error_and_callback_failure_are_distinct() {
 fn current_preferred_rates_are_not_cached_and_invalid_maximum_refuses_before_frames() {
     struct Changing {
         query: usize,
-        calls: Arc<AtomicUsize>,
+        calls: Shared<CallbackCount>,
     }
     impl AudioMixerSourceProvider for Changing {
         fn ssrc(&mut self) -> Result<i32, AudioMixerError> {
@@ -150,11 +146,11 @@ fn current_preferred_rates_are_not_cached_and_invalid_maximum_refuses_before_fra
             Ok(if self.query == 1 { 16001 } else { i32::MAX })
         }
         fn audio_frame(&mut self, _: i32) -> Result<MixerAudioFrame, AudioMixerError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.calls.increment(Ordering::SeqCst);
             Ok(MixerAudioFrame::Error)
         }
     }
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = Shared::<CallbackCount>::default();
     let source = AudioMixerSource::from_provider(Changing {
         query: 0,
         calls: calls.clone(),
@@ -166,7 +162,7 @@ fn current_preferred_rates_are_not_cached_and_invalid_maximum_refuses_before_fra
         mixer.mix(1),
         Err(AudioMixerError::InvalidPreferredRate)
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.get(Ordering::SeqCst), 1);
     assert!(matches!(
         mixer.mix(0),
         Err(AudioMixerError::InvalidChannels)
@@ -175,23 +171,24 @@ fn current_preferred_rates_are_not_cached_and_invalid_maximum_refuses_before_fra
 
 #[test]
 fn recursive_source_metadata_is_observable_without_mutex_deadlock() {
-    struct Recursive(Arc<Mutex<Option<AudioMixerSource>>>);
+    struct Recursive(Shared<CallbackState<Option<AudioMixerSource>>>);
     impl AudioMixerSourceProvider for Recursive {
         fn ssrc(&mut self) -> Result<i32, AudioMixerError> {
             Ok(1)
         }
         fn preferred_sample_rate(&mut self) -> Result<i32, AudioMixerError> {
-            self.0.lock().unwrap().as_ref().unwrap().ssrc()?;
+            let source = self.0.read(Clone::clone).unwrap();
+            source.ssrc()?;
             Ok(16000)
         }
         fn audio_frame(&mut self, _: i32) -> Result<MixerAudioFrame, AudioMixerError> {
             unreachable!()
         }
     }
-    let slot = Arc::new(Mutex::new(None));
+    let slot = Shared::<CallbackState<Option<AudioMixerSource>>>::default();
     let source = AudioMixerSource::from_provider(Recursive(slot.clone()));
     let failure = source.failure_observer();
-    *slot.lock().unwrap() = Some(source.clone());
+    slot.update(|value| *value = Some(source.clone()));
     let mut mixer = AudioMixer::stock().unwrap();
     mixer.add_source(&source).unwrap();
     assert!(matches!(
@@ -199,7 +196,7 @@ fn recursive_source_metadata_is_observable_without_mutex_deadlock() {
         Err(AudioMixerError::CallbackRejected)
     ));
     assert_eq!(failure.failure(), Some(AudioMixerError::ReentrantCall));
-    slot.lock().unwrap().take();
+    slot.update(Option::take);
     drop(source);
     drop(mixer);
     assert_eq!(failure.failure(), Some(AudioMixerError::ReentrantCall));
@@ -233,7 +230,7 @@ fn source_readers_serialize_and_native_rate_admission_preserves_safe_current_ans
         .collect::<Vec<_>>();
     values.sort_unstable();
     assert_eq!(values, (1..=16).collect::<Vec<_>>());
-    let (b, _, _) = source(1000, 16000, 0);
+    let (b, _) = source(1000, 16000, 0);
     let mut mixer = AudioMixer::stock().unwrap();
     mixer.add_source(&a).unwrap();
     mixer.add_source(&b).unwrap();

@@ -151,8 +151,10 @@ fn application<R: SessionRuntime>(
             .unwrap()
             .expect("actual native PCMA encoder")
     });
-    let mut config = NetEqConfig::default();
-    config.sample_rate_hz = 8000;
+    let config = NetEqConfig {
+        sample_rate_hz: 8000,
+        ..NetEqConfig::default()
+    };
     let mut engine = NetEq::stock(&environment, &config, &decoders).unwrap();
     assert!(engine.register_payload_type(0, &format));
     let bounds = engine.clock_time_bounds();

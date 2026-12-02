@@ -1,58 +1,56 @@
+use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     Clock, ClockProvider, Environment, FiniteTimestamp, ManualClock, NtpTime,
     PeerConnectionFactory, ProductionSession, ProductionSessionConfig, TaskQueueFactory,
     TimeValueError, Timestamp,
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 struct Provider {
     time: AtomicI64,
-    time_calls: AtomicUsize,
-    conversion_calls: AtomicUsize,
-    panic_time: AtomicBool,
-    panic_conversion: AtomicBool,
-    seen: Mutex<Vec<Timestamp>>,
+    time_calls: CallbackCount,
+    conversion_calls: CallbackCount,
+    panic_time: CallbackFlag,
+    panic_conversion: CallbackFlag,
+    seen: CallbackState<Vec<Timestamp>>,
 }
 impl Provider {
     fn new(time: i64) -> Self {
         Self {
             time: AtomicI64::new(time),
-            time_calls: AtomicUsize::new(0),
-            conversion_calls: AtomicUsize::new(0),
-            panic_time: AtomicBool::new(false),
-            panic_conversion: AtomicBool::new(false),
-            seen: Mutex::new(Vec::new()),
+            time_calls: CallbackCount::default(),
+            conversion_calls: CallbackCount::default(),
+            panic_time: CallbackFlag::default(),
+            panic_conversion: CallbackFlag::default(),
+            seen: CallbackState::default(),
         }
     }
 }
 impl ClockProvider for Provider {
     fn current_time(&self) -> FiniteTimestamp {
-        self.time_calls.fetch_add(1, Ordering::SeqCst);
+        self.time_calls.increment(Ordering::SeqCst);
         assert!(
-            !self.panic_time.load(Ordering::SeqCst),
+            !self.panic_time.get(Ordering::SeqCst),
             "provider time panic"
         );
         FiniteTimestamp::from_microseconds(self.time.load(Ordering::SeqCst)).unwrap()
     }
     fn convert_timestamp_to_ntp_time(&self, timestamp: Timestamp) -> NtpTime {
-        self.conversion_calls.fetch_add(1, Ordering::SeqCst);
+        self.conversion_calls.increment(Ordering::SeqCst);
         assert!(
-            !self.panic_conversion.load(Ordering::SeqCst),
+            !self.panic_conversion.get(Ordering::SeqCst),
             "provider conversion panic"
         );
-        self.seen.lock().unwrap().push(timestamp);
+        self.seen.update(|seen| seen.push(timestamp));
         NtpTime::from_parts(2_208_988_800, 0x8000_0000)
     }
 }
 
 #[test]
 fn complete_custom_clock_methods_and_signed_environment_values() {
-    let provider = Arc::new(Provider::new(-1_500));
-    let clock = Clock::from_provider(provider.clone());
+    let provider = Shared::new(Provider::new(-1_500));
+    let clock = Clock::from_provider(provider.clone().into_arc());
     assert_eq!(clock.time_in_microseconds(), -1_500);
     // Native exact negative halves round toward zero, not away from it.
     assert_eq!(clock.time_in_milliseconds(), -1);
@@ -73,16 +71,12 @@ fn complete_custom_clock_methods_and_signed_environment_values() {
     assert!(
         provider
             .seen
-            .lock()
-            .unwrap()
-            .contains(&Timestamp::plus_infinity())
+            .read(|seen| seen.contains(&Timestamp::plus_infinity()))
     );
     assert!(
         provider
             .seen
-            .lock()
-            .unwrap()
-            .contains(&Timestamp::minus_infinity())
+            .read(|seen| seen.contains(&Timestamp::minus_infinity()))
     );
     assert_eq!(
         clock
@@ -93,20 +87,15 @@ fn complete_custom_clock_methods_and_signed_environment_values() {
     assert_eq!(
         provider
             .seen
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .microseconds()
-            .unwrap(),
+            .read(|seen| seen.last().unwrap().microseconds().unwrap()),
         -2_000
     );
-    let calls = provider.conversion_calls.load(Ordering::SeqCst);
+    let calls = provider.conversion_calls.get(Ordering::SeqCst);
     assert_eq!(
         clock.convert_timestamp_to_ntp_time_in_milliseconds(i64::MAX),
         Err(TimeValueError::OutOfRange)
     );
-    assert_eq!(provider.conversion_calls.load(Ordering::SeqCst), calls);
+    assert_eq!(provider.conversion_calls.get(Ordering::SeqCst), calls);
     let environment = Environment::builder().clock_handle(&clock).build().unwrap();
     assert_eq!(environment.timestamp().microseconds().unwrap(), -1_500);
     assert_eq!(environment.try_now(), Err(TimeValueError::OutOfRange));
@@ -125,9 +114,9 @@ fn complete_custom_clock_methods_and_signed_environment_values() {
 
 #[test]
 fn native_environments_retain_provider_after_registration_handle_drop() {
-    let provider = Arc::new(Provider::new(12_345));
-    let weak = Arc::downgrade(&provider);
-    let clock = Clock::from_provider(provider);
+    let provider = Shared::new(Provider::new(12_345));
+    let weak = provider.downgrade();
+    let clock = Clock::from_provider(provider.into_arc());
     let mut environment = Environment::builder().clock_handle(&clock).build().unwrap();
     let mut retained = environment.clone();
     drop(clock);
@@ -140,29 +129,29 @@ fn native_environments_retain_provider_after_registration_handle_drop() {
 
 #[test]
 fn callback_panics_latch_without_reentering_provider() {
-    let provider = Arc::new(Provider::new(321));
-    let clock = Clock::from_provider(provider.clone());
+    let provider = Shared::new(Provider::new(321));
+    let clock = Clock::from_provider(provider.clone().into_arc());
     assert_eq!(clock.time_in_microseconds(), 321);
-    provider.panic_time.store(true, Ordering::SeqCst);
+    provider.panic_time.set(true, Ordering::SeqCst);
     assert_eq!(clock.time_in_microseconds(), 321);
     assert!(clock.has_failed());
-    let calls = provider.time_calls.load(Ordering::SeqCst);
+    let calls = provider.time_calls.get(Ordering::SeqCst);
     assert_eq!(clock.time_in_microseconds(), 321);
-    assert_eq!(provider.time_calls.load(Ordering::SeqCst), calls);
+    assert_eq!(provider.time_calls.get(Ordering::SeqCst), calls);
     assert!(!clock.current_ntp_time().unwrap().is_valid());
-    assert_eq!(provider.conversion_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.conversion_calls.get(Ordering::SeqCst), 0);
 
-    let provider = Arc::new(Provider::new(654));
-    let clock = Clock::from_provider(provider.clone());
+    let provider = Shared::new(Provider::new(654));
+    let clock = Clock::from_provider(provider.clone().into_arc());
     assert_eq!(clock.time_in_microseconds(), 654);
-    provider.panic_conversion.store(true, Ordering::SeqCst);
+    provider.panic_conversion.set(true, Ordering::SeqCst);
     assert!(!clock.current_ntp_time().unwrap().is_valid());
     assert!(clock.has_failed());
-    let calls = provider.time_calls.load(Ordering::SeqCst);
+    let calls = provider.time_calls.get(Ordering::SeqCst);
     assert_eq!(clock.time_in_microseconds(), 654);
-    assert_eq!(provider.time_calls.load(Ordering::SeqCst), calls);
+    assert_eq!(provider.time_calls.get(Ordering::SeqCst), calls);
     assert!(!clock.current_ntp_time().unwrap().is_valid());
-    assert_eq!(provider.conversion_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.conversion_calls.get(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -189,8 +178,8 @@ fn cooperative_factory_requires_its_actual_manual_clock() {
 
 #[test]
 fn local_and_migrating_actor_creation_use_selected_clock() {
-    let provider = Arc::new(Provider::new(1_000_000));
-    let clock = Clock::from_provider(provider.clone());
+    let provider = Shared::new(Provider::new(1_000_000));
+    let clock = Clock::from_provider(provider.clone().into_arc());
     let factory = PeerConnectionFactory::builder()
         .environment(Environment::builder().clock_handle(&clock).build().unwrap())
         .build()
@@ -218,6 +207,6 @@ fn local_and_migrating_actor_creation_use_selected_clock() {
     })
     .join()
     .unwrap();
-    actor.shutdown();
+    actor.shutdown().unwrap();
     assert_eq!(clock.time_in_microseconds(), 2_000_000);
 }

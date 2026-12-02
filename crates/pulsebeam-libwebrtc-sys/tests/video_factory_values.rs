@@ -1,5 +1,5 @@
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Query {
@@ -18,7 +18,7 @@ fn format() -> SdpVideoFormat {
     format.set_fields(fields);
     format
 }
-struct Encoder(Arc<Mutex<Vec<Query>>>);
+struct Encoder(Shared<CallbackState<Vec<Query>>>);
 impl VideoEncoderFactoryProvider for Encoder {
     fn supported_formats(&self) -> Vec<SdpVideoFormat> {
         vec![format()]
@@ -29,11 +29,13 @@ impl VideoEncoderFactoryProvider for Encoder {
         mode: Option<&[u8]>,
         resolution: Option<&Resolution>,
     ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.lock().unwrap().push(Query {
-            format: format.fields(),
-            mode: mode.map(<[u8]>::to_vec),
-            resolution: resolution.map(Resolution::to_pair),
-            reference_scaling: false,
+        self.0.update(|calls| {
+            calls.push(Query {
+                format: format.fields(),
+                mode: mode.map(<[u8]>::to_vec),
+                resolution: resolution.map(Resolution::to_pair),
+                reference_scaling: false,
+            });
         });
         Ok(CodecSupport {
             supported: mode.is_none(),
@@ -44,7 +46,7 @@ impl VideoEncoderFactoryProvider for Encoder {
         Err(CodecError::ConstructionFailed)
     }
 }
-struct Decoder(Arc<Mutex<Vec<Query>>>);
+struct Decoder(Shared<CallbackState<Vec<Query>>>);
 impl VideoDecoderFactoryProvider for Decoder {
     fn supported_formats(&self) -> Vec<SdpVideoFormat> {
         vec![format()]
@@ -55,11 +57,13 @@ impl VideoDecoderFactoryProvider for Decoder {
         reference_scaling: bool,
         resolution: Option<&Resolution>,
     ) -> Result<CodecSupport, VideoFactoryQueryError> {
-        self.0.lock().unwrap().push(Query {
-            format: format.fields(),
-            mode: None,
-            resolution: resolution.map(Resolution::to_pair),
-            reference_scaling,
+        self.0.update(|calls| {
+            calls.push(Query {
+                format: format.fields(),
+                mode: None,
+                resolution: resolution.map(Resolution::to_pair),
+                reference_scaling,
+            });
         });
         Ok(CodecSupport {
             supported: !reference_scaling,
@@ -72,7 +76,7 @@ impl VideoDecoderFactoryProvider for Decoder {
 }
 #[test]
 fn owning_queries_preserve_all_bytes_raw_modes_optionals_and_signed_geometry() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackState<Vec<Query>>>::default();
     let factory = VideoEncoderFactoryHandle::from_provider(Encoder(calls.clone())).unwrap();
     let input = format();
     assert_eq!(factory.supported_format_values()[0], input);
@@ -105,31 +109,33 @@ fn owning_queries_preserve_all_bytes_raw_modes_optionals_and_signed_geometry() {
         }
     );
     let expected = input.fields();
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            Query {
-                format: expected.clone(),
-                mode: None,
-                resolution: None,
-                reference_scaling: false
-            },
-            Query {
-                format: expected.clone(),
-                mode: Some(vec![]),
-                resolution: Some((0, 0)),
-                reference_scaling: false
-            },
-            Query {
-                format: expected.clone(),
-                mode: Some(vec![0xff, 0]),
-                resolution: Some((i32::MIN, i32::MAX)),
-                reference_scaling: false
-            },
-        ]
-    );
+    calls.read(|calls| {
+        assert_eq!(
+            *calls,
+            vec![
+                Query {
+                    format: expected.clone(),
+                    mode: None,
+                    resolution: None,
+                    reference_scaling: false
+                },
+                Query {
+                    format: expected.clone(),
+                    mode: Some(vec![]),
+                    resolution: Some((0, 0)),
+                    reference_scaling: false
+                },
+                Query {
+                    format: expected.clone(),
+                    mode: Some(vec![0xff, 0]),
+                    resolution: Some((i32::MIN, i32::MAX)),
+                    reference_scaling: false
+                },
+            ]
+        );
+    });
     assert_eq!(factory.failure_observer().unwrap().failure(), None);
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackState<Vec<Query>>>::default();
     let decoder = VideoDecoderFactoryHandle::from_provider(Decoder(calls.clone())).unwrap();
     assert_eq!(
         decoder
@@ -140,15 +146,17 @@ fn owning_queries_preserve_all_bytes_raw_modes_optionals_and_signed_geometry() {
             power_efficient: true
         }
     );
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![Query {
-            format: expected,
-            mode: None,
-            resolution: Some((i32::MIN, i32::MAX)),
-            reference_scaling: true
-        }]
-    );
+    calls.read(|calls| {
+        assert_eq!(
+            *calls,
+            vec![Query {
+                format: expected,
+                mode: None,
+                resolution: Some((i32::MIN, i32::MAX)),
+                reference_scaling: true
+            }]
+        );
+    });
     let snapshot = decoder.supported_format_values();
     drop(decoder);
     assert_eq!(snapshot[0], input);

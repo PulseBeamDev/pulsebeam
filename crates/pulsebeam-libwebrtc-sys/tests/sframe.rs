@@ -1,11 +1,14 @@
 //! Native SFrame key-management and SDK negotiation proof. Key callbacks are
 //! exercised independently of live encrypted-media delivery.
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::*;
-use std::{
-    sync::{Arc, Mutex},
-    thread,
-};
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+use std::thread;
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "the production and controlled SDK worlds are process-wide and mutually exclusive"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn send_sync<T: Send + Sync>() {}
 
 #[test]
@@ -39,12 +42,12 @@ fn native_init_preserves_complete_enum_domain_copy_assignment_and_migration() {
             assert_eq!(copy.cipher_suite(), suite);
             init.clone_from(&copy);
             drop(copy);
-            let init = Arc::new(init);
+            let init = Shared::new(init);
             let snapshot = init.clone();
             thread::spawn(move || {
                 assert_eq!(snapshot.mode(), mode);
                 assert_eq!(snapshot.cipher_suite(), suite);
-                snapshot.as_ref().clone()
+                (*snapshot).clone()
             })
             .join()
             .unwrap();
@@ -80,18 +83,16 @@ fn migrated_actor_preserves_native_sframe_creation_side_effects() {
     ));
     drop(second);
     assert_eq!(session.sframe_enabled(transceiver).unwrap(), None);
-    let encrypter = session.create_sframe_encrypter(sender, &init).unwrap();
+    session.create_sframe_encrypter(sender, &init).unwrap();
     assert_eq!(session.sframe_enabled(transceiver).unwrap(), Some(true));
-    drop(encrypter);
     // Native TryToEnableSframe succeeds and creates a native key-management
     // product for the actual SDK transceiver.
     let mut session = thread::spawn(move || {
         let mut session = session;
-        let decrypter = session
+        session
             .create_sframe_decrypter(receiver, SframeCipherSuite::Aes256GcmSha512_128)
             .unwrap();
         assert_eq!(session.sframe_enabled(transceiver).unwrap(), Some(true));
-        drop(decrypter);
         session
     })
     .join()
@@ -215,7 +216,7 @@ fn surviving_endpoint_and_queued_remove_receiver_retain_sdk_transceiver_after_ne
         .audio_encoder_factory(AudioEncoderFactory::with_opus_frames().unwrap())
         .build()
         .unwrap();
-    let mut alice = factory
+    let alice = factory
         .create_peer_connection(PeerConfiguration::default())
         .unwrap();
     let bob = factory

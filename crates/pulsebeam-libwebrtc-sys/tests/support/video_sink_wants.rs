@@ -1,12 +1,12 @@
 use super::{Counters, Pair};
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::{
     PeerErrorKind, VideoFrame, VideoSinkAggregates, VideoSinkFrameSize, VideoSinkWants,
 };
-use std::sync::Arc;
 
 #[test]
 fn actual_sink_wants_preserve_fields_rewrite_track_black_and_reject_atomically() {
-    let pair = Pair::new(Arc::new(Counters::default()), false);
+    let pair = Pair::new(Shared::<Counters>::default(), false);
     let mut source = pair.alice_factory.create_video_source().unwrap();
     let track = pair
         .alice_factory

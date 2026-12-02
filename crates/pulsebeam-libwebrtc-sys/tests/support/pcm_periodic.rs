@@ -1,7 +1,7 @@
 //! Native report/stats observations for the sustained PCM fixture.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(super) struct Report {
@@ -22,39 +22,38 @@ pub(super) struct Reports {
 }
 
 #[derive(Default)]
-pub(super) struct Audit(Mutex<Reports>);
+pub(super) struct Audit(CallbackState<Reports>);
 
 impl Audit {
     pub fn snapshot(&self) -> Reports {
-        self.0.lock().unwrap().clone()
+        self.0.read(Clone::clone)
     }
 }
 
 pub(super) struct Factory {
     pub peer: usize,
-    pub audit: Arc<Audit>,
+    pub audit: Shared<Audit>,
 }
 
 struct Logger {
     peer: usize,
     environment: EventLogEnvironment,
-    audit: Arc<Audit>,
-    output: Mutex<Option<EventLogOutput>>,
+    audit: Shared<Audit>,
+    output: CallbackState<Option<EventLogOutput>>,
 }
 
 impl RtcEventLogFactory for Factory {
     fn create(&self, environment: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
-        self.audit
-            .0
-            .lock()
-            .unwrap()
-            .created
-            .push((self.peer, environment.timestamp().microseconds().unwrap()));
+        self.audit.0.update(|reports| {
+            reports
+                .created
+                .push((self.peer, environment.timestamp().microseconds().unwrap()));
+        });
         Box::new(Logger {
             peer: self.peer,
             environment,
             audit: self.audit.clone(),
-            output: Mutex::new(None),
+            output: CallbackState::default(),
         })
     }
 }
@@ -71,19 +70,26 @@ impl EventLogOutputSink for Output {
 
 impl RtcEventLogger for Logger {
     fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        let mut selected = self.output.lock().unwrap();
-        if selected.is_some() {
-            return false;
-        }
-        *selected = Some(output);
-        self.audit.0.lock().unwrap().started.push(self.peer);
-        true
+        self.output.update(|selected| {
+            if selected.is_some() {
+                return false;
+            }
+            *selected = Some(output);
+            self.audit
+                .0
+                .update(|reports| reports.started.push(self.peer));
+            true
+        })
     }
     fn stop(&self) {
-        if let Some(mut output) = self.output.lock().unwrap().take() {
-            output.flush();
-            self.audit.0.lock().unwrap().stopped.push(self.peer);
-        }
+        self.output.update(|selected| {
+            if let Some(mut output) = selected.take() {
+                output.flush();
+                self.audit
+                    .0
+                    .update(|reports| reports.stopped.push(self.peer));
+            }
+        });
     }
     fn log(&self, event: RtcEvent) {
         let (incoming, bytes) = match event.data() {
@@ -91,16 +97,18 @@ impl RtcEventLogger for Logger {
             RtcEventData::RtcpPacketOutgoing(bytes) => (false, bytes),
             _ => return,
         };
-        if self.output.lock().unwrap().is_some() {
-            self.audit.0.lock().unwrap().packets.push(Report {
-                peer: self.peer,
-                incoming,
-                timestamp_us: event.timestamp_us(),
-                // Native RtcEvent starts at zero; the SDK stock logger stamps
-                // it on acceptance. Keep that input unchanged and observe this
-                // caller logger's boundary using its exact creation environment.
-                observed_at_us: self.environment.timestamp().microseconds().unwrap(),
-                bytes,
+        if self.output.read(Option::is_some) {
+            self.audit.0.update(|reports| {
+                reports.packets.push(Report {
+                    peer: self.peer,
+                    incoming,
+                    timestamp_us: event.timestamp_us(),
+                    // Native RtcEvent starts at zero; the SDK stock logger stamps
+                    // it on acceptance. Keep that input unchanged and observe this
+                    // caller logger's boundary using its exact creation environment.
+                    observed_at_us: self.environment.timestamp().microseconds().unwrap(),
+                    bytes,
+                });
             });
         }
     }
@@ -108,7 +116,9 @@ impl RtcEventLogger for Logger {
 impl Drop for Logger {
     fn drop(&mut self) {
         self.stop();
-        self.audit.0.lock().unwrap().dropped.push(self.peer);
+        self.audit
+            .0
+            .update(|reports| reports.dropped.push(self.peer));
     }
 }
 

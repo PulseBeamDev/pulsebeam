@@ -101,7 +101,7 @@ fn native_rejections_and_binding_safety_failures_are_distinct_and_non_mutating()
     ));
     init.set_direction(RtpTransceiverDirectionValue::ReceiveOnly);
     assert!(peer.add_transceiver(MediaType::Video, &init).is_ok());
-    peer.close();
+    peer.close().unwrap();
     assert!(matches!(
         peer.add_transceiver(MediaType::Audio, &init),
         Err(RtpSenderOperationError::Binding(PeerError {

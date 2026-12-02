@@ -1,5 +1,6 @@
 //! Standalone owning caller products delegate to genuine SDK PCM. Fault modes
 //! exercise malformed callback/status contracts, not substitute wire codecs.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioDecoderFrameProduct,
     AudioDecoderFrameProvider, AudioDecoderProductError, AudioDecoderProductFailureKind,
@@ -9,10 +10,7 @@ use pulsebeam_webrtc_sys::{
     SdpAudioFormat,
 };
 use std::{
-    sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Barrier, atomic::Ordering},
     time::Duration,
 };
 
@@ -33,22 +31,24 @@ enum Fault {
 }
 #[derive(Default)]
 struct Evidence {
-    events: Mutex<Vec<&'static str>>,
-    decodes: AtomicUsize,
-    plcs: AtomicUsize,
-    slot: Mutex<Option<CallerDecodableAudioFrame>>,
-    transfer_observers: Mutex<Vec<AudioDecoderProductFailureObserver>>,
+    events: CallbackState<Vec<&'static str>>,
+    decodes: CallbackCount,
+    plcs: CallbackCount,
+    slot: CallbackState<Option<CallerDecodableAudioFrame>>,
+    transfer_observers: CallbackState<Vec<AudioDecoderProductFailureObserver>>,
 }
 struct Pcm {
     decoder: AudioDecoder,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
     fault: Fault,
 }
 impl Drop for Pcm {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.events.lock().unwrap().push("decoder-drop");
+        self.evidence
+            .events
+            .update(|events| events.push("decoder-drop"));
         if self.fault == Fault::DecoderDropPanic {
             panic!("caller decoder destructor");
         }
@@ -82,11 +82,20 @@ impl AudioDecoderProvider for Pcm {
         encoded: Vec<u8>,
         timestamp: u32,
     ) -> Result<Vec<AudioDecoderProviderParseResult>, AudioDecoderError> {
-        self.evidence.events.lock().unwrap().push("parse-start");
-        if let Some(frame) = self.evidence.slot.lock().unwrap().take() {
-            drop(frame); // Last owner may be dropped inside its decoder callback.
-            assert!(!self.evidence.events.lock().unwrap().contains(&"frame-drop"));
-        }
+        self.evidence
+            .events
+            .update(|events| events.push("parse-start"));
+        self.evidence.slot.update(|slot| {
+            if let Some(frame) = slot.take() {
+                drop(frame); // Last owner may be dropped inside its decoder callback.
+                assert!(
+                    !self
+                        .evidence
+                        .events
+                        .read(|events| events.contains(&"frame-drop"))
+                );
+            }
+        });
         if self.fault == Fault::ParseError {
             return Err(AudioDecoderError::InvalidPayload);
         }
@@ -110,9 +119,7 @@ impl AudioDecoderProvider for Pcm {
                     });
                     self.evidence
                         .transfer_observers
-                        .lock()
-                        .unwrap()
-                        .push(product.failure_observer());
+                        .update(|observers| observers.push(product.failure_observer()));
                     product
                 }),
             })
@@ -124,7 +131,9 @@ impl AudioDecoderProvider for Pcm {
                 frame: None,
             });
         }
-        self.evidence.events.lock().unwrap().push("parse-end");
+        self.evidence
+            .events
+            .update(|events| events.push("parse-end"));
         Ok(parsed)
     }
     fn generate_plc(
@@ -133,7 +142,7 @@ impl AudioDecoderProvider for Pcm {
         prefix: &[i16],
         _: usize,
     ) -> Result<Vec<i16>, AudioDecoderError> {
-        self.evidence.plcs.fetch_add(1, Ordering::SeqCst);
+        self.evidence.plcs.increment(Ordering::SeqCst);
         if self.fault == Fault::ShortPlc {
             return Ok(vec![42]);
         } // Deliberately invalid output, refused by owner.
@@ -146,13 +155,15 @@ impl AudioDecoderProvider for Pcm {
 struct PcmFrame {
     frame: DecodableAudioFrame,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
     fault: Fault,
 }
 impl Drop for PcmFrame {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.events.lock().unwrap().push("frame-drop");
+        self.evidence
+            .events
+            .update(|events| events.push("frame-drop"));
         if self.fault == Fault::FrameDropPanic {
             panic!("caller frame destructor");
         }
@@ -170,7 +181,7 @@ impl AudioDecoderFrameProvider for PcmFrame {
         self.frame.is_dtx_packet()
     }
     fn decode(&mut self, _: usize) -> Result<Option<DecodedAudio>, AudioDecoderError> {
-        self.evidence.decodes.fetch_add(1, Ordering::SeqCst);
+        self.evidence.decodes.increment(Ordering::SeqCst);
         match self.fault {
             Fault::DecodeNone => return Ok(None),
             Fault::DecodeError => return Err(AudioDecoderError::NativeInvariant),
@@ -185,7 +196,7 @@ impl AudioDecoderFrameProvider for PcmFrame {
         Ok(output)
     }
 }
-fn setup(fault: Fault) -> (CallerAudioDecoder, Vec<u8>, Arc<Evidence>) {
+fn setup(fault: Fault) -> (CallerAudioDecoder, Vec<u8>, Shared<Evidence>) {
     let clock = ManualClock::new(Duration::from_millis(17)).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
     let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
@@ -209,7 +220,7 @@ fn setup(fault: Fault) -> (CallerAudioDecoder, Vec<u8>, Arc<Evidence>) {
         .create(&environment, &format)
         .unwrap()
         .unwrap();
-    let evidence = Arc::new(Evidence::default());
+    let evidence = Shared::new(Evidence::default());
     let product = CallerAudioDecoder::from_provider(
         &environment,
         Pcm {
@@ -259,7 +270,11 @@ fn owning_real_frame_survives_decoder_retirement_and_migrated_use() {
     assert_eq!(frame.is_dtx_packet(), Ok(false));
     let observer = product.failure_observer();
     drop(product);
-    assert!(!evidence.events.lock().unwrap().contains(&"decoder-drop"));
+    assert!(
+        !evidence
+            .events
+            .read(|events| events.contains(&"decoder-drop"))
+    );
     std::thread::spawn(move || {
         assert_eq!(frame.sample_rate_hz(), Ok(8000));
         assert_eq!(frame.channels(), Ok(1));
@@ -270,11 +285,13 @@ fn owning_real_frame_survives_decoder_retirement_and_migrated_use() {
     })
     .join()
     .unwrap();
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *evidence.events.lock().unwrap(),
-        vec!["parse-start", "parse-end", "frame-drop", "decoder-drop"]
-    );
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
+    evidence.events.read(|events| {
+        assert_eq!(
+            events,
+            &["parse-start", "parse-end", "frame-drop", "decoder-drop"]
+        )
+    });
     assert_eq!(observer.failure(), None);
 }
 #[test]
@@ -288,7 +305,7 @@ fn insufficient_capacity_is_pre_dispatch_and_can_be_retried_without_consuming_fr
             AudioDecoderProductFailureKind::InvalidCapacity
         ))
     );
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 0);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 0);
     assert_eq!(frame.decode(160).unwrap().unwrap().samples.len(), 160);
     assert_eq!(
         frame.decode(160),
@@ -297,7 +314,7 @@ fn insufficient_capacity_is_pre_dispatch_and_can_be_retried_without_consuming_fr
             AudioDecoderProductFailureKind::FrameAlreadyDecoded
         ))
     );
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
 }
 #[test]
 fn ordinary_none_callback_error_and_malformed_output_are_distinct_single_shot_results() {
@@ -323,7 +340,7 @@ fn ordinary_none_callback_error_and_malformed_output_are_distinct_single_shot_re
                 AudioDecoderProductFailureKind::FrameAlreadyDecoded
             ))
         );
-        assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+        assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
         assert!(!product.failure_observer().is_disabled());
     }
 }
@@ -355,10 +372,10 @@ fn frame_panic_disables_the_shared_decoder_without_returning_native_none() {
     drop(frame);
     assert_eq!(observer.failure(), Some(first));
     assert!(observer.is_disabled());
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
     assert_eq!(
-        evidence.events.lock().unwrap().last(),
-        Some(&"decoder-drop")
+        evidence.events.read(|events| events.last().copied()),
+        Some("decoder-drop")
     );
 }
 #[test]
@@ -368,7 +385,11 @@ fn priority_refusal_is_not_null_frame_substitution_and_null_metadata_is_observab
         matches!(product.parse_payload(payload, 55), Err(e) if e == error(
         AudioDecoderProductOperation::ParsePayload, AudioDecoderProductFailureKind::InvalidParseResult))
     );
-    assert!(evidence.events.lock().unwrap().contains(&"frame-drop"));
+    assert!(
+        evidence
+            .events
+            .read(|events| events.contains(&"frame-drop"))
+    );
     let (product, payload, _) = setup(Fault::NullFrame);
     let parsed = product.parse_payload(payload, u32::MAX - 3).unwrap();
     assert_eq!(parsed.len(), 2);
@@ -390,7 +411,7 @@ fn plc_append_bound_prefix_and_no_output_are_preserved() {
     let mut prefix = vec![-1000, 3, 32767];
     product.generate_plc(usize::MAX, &mut prefix, 0).unwrap(); // Actual PCM default emits nothing.
     assert_eq!(prefix, vec![-1000, 3, 32767]);
-    assert_eq!(evidence.plcs.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.plcs.get(Ordering::SeqCst), 1);
     assert_eq!(
         product.generate_plc(80, &mut prefix, usize::MAX),
         Err(error(
@@ -398,7 +419,7 @@ fn plc_append_bound_prefix_and_no_output_are_preserved() {
             AudioDecoderProductFailureKind::InvalidCapacity
         ))
     );
-    assert_eq!(evidence.plcs.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.plcs.get(Ordering::SeqCst), 1);
     let (product, _, _) = setup(Fault::ShortPlc);
     assert_eq!(
         product.generate_plc(80, &mut prefix, 80),
@@ -421,13 +442,13 @@ fn raw_duration_is_observable_without_stock_frame_capacity_policy() {
             AudioDecoderProductFailureKind::InvalidCapacity
         ))
     );
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 0);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 0);
 }
 #[test]
 fn cloned_frame_has_one_decode_attempt_across_concurrent_threads() {
     let (product, payload, evidence) = setup(Fault::None);
     let frame = one_frame(&product, payload);
-    let barrier = Arc::new(Barrier::new(2));
+    let barrier = Shared::new(Barrier::new(2));
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let frame = frame.clone();
@@ -454,38 +475,42 @@ fn cloned_frame_has_one_decode_attempt_across_concurrent_threads() {
             .count(),
         1
     );
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
 }
 #[test]
 fn frame_dropped_inside_decoder_callback_retires_after_callback_not_recursively() {
     let (product, payload, evidence) = setup(Fault::None);
     let frame = one_frame(&product, payload.clone());
-    *evidence.slot.lock().unwrap() = Some(frame);
+    evidence.slot.update(|slot| *slot = Some(frame));
     let next = product.parse_payload(payload, 100).unwrap();
-    assert_eq!(
-        *evidence.events.lock().unwrap(),
-        vec![
-            "parse-start",
-            "parse-end",
-            "parse-start",
-            "parse-end",
-            "frame-drop"
-        ]
-    );
+    evidence.events.read(|events| {
+        assert_eq!(
+            events,
+            &[
+                "parse-start",
+                "parse-end",
+                "parse-start",
+                "parse-end",
+                "frame-drop"
+            ]
+        )
+    });
     drop(next);
     drop(product);
-    assert_eq!(
-        *evidence.events.lock().unwrap(),
-        vec![
-            "parse-start",
-            "parse-end",
-            "parse-start",
-            "parse-end",
-            "frame-drop",
-            "frame-drop",
-            "decoder-drop"
-        ]
-    );
+    evidence.events.read(|events| {
+        assert_eq!(
+            events,
+            &[
+                "parse-start",
+                "parse-end",
+                "parse-start",
+                "parse-end",
+                "frame-drop",
+                "frame-drop",
+                "decoder-drop"
+            ]
+        )
+    });
 }
 #[test]
 fn single_frame_or_decoder_destructor_panic_is_retained_after_retirement() {
@@ -505,7 +530,9 @@ fn single_frame_or_decoder_destructor_panic_is_retained_after_retirement() {
             Some(error(operation, AudioDecoderProductFailureKind::Panicked))
         );
         assert!(observer.is_disabled());
-        let transfer = evidence.transfer_observers.lock().unwrap()[0].clone();
+        let transfer = evidence
+            .transfer_observers
+            .read(|observers| observers[0].clone());
         if fault == Fault::FrameDropPanic {
             assert_eq!(
                 transfer.failure(),
@@ -519,8 +546,8 @@ fn single_frame_or_decoder_destructor_panic_is_retained_after_retirement() {
             assert_eq!(transfer.failure(), None);
         }
         assert_eq!(
-            evidence.events.lock().unwrap().last(),
-            Some(&"decoder-drop")
+            evidence.events.read(|events| events.last().copied()),
+            Some("decoder-drop")
         );
     }
 }

@@ -27,11 +27,9 @@ fn complete_sdp_value_retains_bytes_optional_presence_and_native_value_categorie
     // Identity matching/equality do not consume mode names. Exact fuzzy match
     // reaches no native diagnostic formatting, even with unknown modes.
     assert!(format.is_same_codec(&copy));
-    assert!(format.is_codec_in_list(&[copy.clone()]));
-    assert_eq!(
-        format.fuzzy_match(&[copy.clone()]).unwrap(),
-        Some(copy.clone())
-    );
+    let candidates = std::slice::from_ref(&copy);
+    assert!(format.is_codec_in_list(candidates));
+    assert_eq!(format.fuzzy_match(candidates).unwrap(), Some(copy.clone()));
     let modes_only = format.with_scalability_modes(&[ScalabilityMode::L1T2]);
     assert_eq!(modes_only.fields().packetization, None);
     assert_eq!(modes_only.fields().tx_mode, None);

@@ -1,5 +1,5 @@
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct State {
@@ -8,7 +8,7 @@ struct State {
     outputs: Vec<(u8, i64, Option<i32>, Option<u8>)>,
     settings: Vec<VideoDecoderSettingsFields>,
 }
-struct Factory(Arc<Mutex<State>>);
+struct Factory(Shared<CallbackState<State>>);
 impl VideoDecoderFactory for Factory {
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         vec![VideoCodecFormat::new("VP8")]
@@ -28,10 +28,11 @@ impl VideoDecoderFactory for Factory {
         Ok(Box::new(Decoder(self.0.clone())))
     }
 }
-struct Decoder(Arc<Mutex<State>>);
+struct Decoder(Shared<CallbackState<State>>);
 impl VideoDecoder for Decoder {
     fn configure_value(&mut self, settings: OwnedVideoDecoderSettings) -> Result<bool, CodecError> {
-        self.0.lock().unwrap().settings.push(settings.fields());
+        self.0
+            .update(|state| state.settings.push(settings.fields()));
         Ok(true)
     }
     fn register_callback_value(
@@ -39,7 +40,7 @@ impl VideoDecoder for Decoder {
         callback: Option<DecodedImageCallback>,
     ) -> Result<i32, CodecError> {
         let status = if callback.is_some() { -73 } else { 0 };
-        self.0.lock().unwrap().registrations.push(callback);
+        self.0.update(|state| state.registrations.push(callback));
         Ok(status) // The negative status does not undo actual installation.
     }
     fn decode_value(
@@ -48,11 +49,11 @@ impl VideoDecoder for Decoder {
         time: i64,
         callback: DecodedImageCallback,
     ) -> Result<i32, CodecError> {
-        self.0
-            .lock()
-            .unwrap()
-            .inputs
-            .push((false, false, time, frame.metadata().rtp_timestamp));
+        self.0.update(|state| {
+            state
+                .inputs
+                .push((false, false, time, frame.metadata().rtp_timestamp));
+        });
         let mut writer = WritableI420Buffer::new(2, 2).unwrap();
         writer.set_black();
         let mut raw = RawVideoFrame::from_buffer(&writer.freeze().unwrap());
@@ -71,21 +72,21 @@ impl VideoDecoder for Decoder {
         time: i64,
         _: DecodedImageCallback,
     ) -> Result<i32, CodecError> {
-        self.0
-            .lock()
-            .unwrap()
-            .inputs
-            .push((true, missing, time, frame.metadata().rtp_timestamp));
+        self.0.update(|state| {
+            state
+                .inputs
+                .push((true, missing, time, frame.metadata().rtp_timestamp));
+        });
         Ok(-27)
     }
     fn release(&mut self) -> Result<(), CodecError> {
         Ok(())
     }
 }
-struct Output(Arc<Mutex<State>>);
+struct Output(Shared<CallbackState<State>>);
 impl Output {
     fn mutate(&self, frame: &mut RawVideoFrame, event: (u8, i64, Option<i32>, Option<u8>)) {
-        self.0.lock().unwrap().outputs.push(event);
+        self.0.update(|state| state.outputs.push(event));
         let mut metadata = frame.metadata();
         metadata.id += 1;
         frame.set_metadata(&metadata).unwrap();
@@ -106,7 +107,7 @@ impl DecodedImageCallbackProvider for Output {
 }
 #[test]
 fn selected_decoder_preserves_overloads_statuses_mutations_and_registration_epochs() {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Shared::<CallbackState<State>>::default();
     let factory = VideoDecoderFactoryHandle::new(Factory(state.clone())).unwrap();
     let environment = Environment::builder().build().unwrap();
     let mut decoder = factory
@@ -114,7 +115,7 @@ fn selected_decoder_preserves_overloads_statuses_mutations_and_registration_epoc
         .unwrap();
     let sink = DecodedImageCallbackSink::new(Output(state.clone()));
     assert_eq!(decoder.register_callback(Some(&sink)), -73);
-    let old = state.lock().unwrap().registrations[0].clone().unwrap();
+    let old = state.read(|state| state.registrations[0].clone().unwrap());
     assert!(!old.is_retired()); // Before the first input, despite error-after-install.
     let mut settings = OwnedVideoDecoderSettings::default();
     let mut fields = settings.fields();
@@ -134,8 +135,7 @@ fn selected_decoder_preserves_overloads_statuses_mutations_and_registration_epoc
             .unwrap(),
         -27
     );
-    {
-        let state = state.lock().unwrap();
+    state.read(|state| {
         assert_eq!(state.settings, [fields]);
         assert_eq!(
             state.inputs,
@@ -149,14 +149,14 @@ fn selected_decoder_preserves_overloads_statuses_mutations_and_registration_epoc
                 (2, 0, Some(i32::MIN), Some(255))
             ]
         );
-    }
+    });
     assert_eq!(decoder.register_callback(Some(&sink)), -73);
     assert!(old.is_retired());
-    let current = state.lock().unwrap().registrations[1].clone().unwrap();
+    let current = state.read(|state| state.registrations[1].clone().unwrap());
     assert!(!current.is_retired());
     assert_eq!(decoder.register_callback(None), 0);
     assert!(current.is_retired());
-    assert!(state.lock().unwrap().registrations[2].is_none());
+    assert!(state.read(|state| state.registrations[2].is_none()));
     drop(decoder);
     drop(factory);
     drop(environment);

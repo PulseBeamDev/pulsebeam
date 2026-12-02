@@ -1,14 +1,12 @@
 //! Actual SDK factory virtual dispatch, not peer installation qualification.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioCodecInfo, AudioCodecPairId, AudioCodecSpec, AudioDecoder, AudioDecoderCreationContext,
     AudioDecoderFactory, AudioDecoderFactoryProvider, AudioDecoderFactoryRegistration,
     AudioFactoryError, AudioFactoryFailureKind, AudioFactoryOperation, CodecError, Environment,
     ManualClock, SdpAudioFormat,
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 fn pcm() -> SdpAudioFormat {
     SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1)
@@ -33,16 +31,19 @@ enum Called {
     Current,
     Compatibility(Option<AudioCodecPairId>),
 }
+type CreationContexts = Shared<CallbackState<Vec<AudioDecoderCreationContext>>>;
+
 struct Provider {
-    calls: Arc<Mutex<Vec<Called>>>,
-    contexts: Arc<Mutex<Vec<AudioDecoderCreationContext>>>,
+    calls: Shared<CallbackState<Vec<Called>>>,
+    contexts: CreationContexts,
 }
 impl Provider {
     fn product(
         &mut self,
         context: AudioDecoderCreationContext,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.contexts.lock().unwrap().push(context.clone());
+        self.contexts
+            .update(|contexts| contexts.push(context.clone()));
         match context.format.name.as_slice() {
             b"none" => Ok(None),
             b"error" => Err(CodecError::ConstructionFailed),
@@ -58,18 +59,18 @@ impl Provider {
 }
 impl AudioDecoderFactoryProvider for Provider {
     fn supported_decoders(&mut self) -> Vec<AudioCodecSpec> {
-        self.calls.lock().unwrap().push(Called::Discovery);
+        self.calls.update(|calls| calls.push(Called::Discovery));
         vec![declaration()]
     }
     fn is_supported_decoder(&mut self, _format: &SdpAudioFormat) -> bool {
-        self.calls.lock().unwrap().push(Called::Support);
+        self.calls.update(|calls| calls.push(Called::Support));
         false
     }
     fn create(
         &mut self,
         context: AudioDecoderCreationContext,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.calls.lock().unwrap().push(Called::Current);
+        self.calls.update(|calls| calls.push(Called::Current));
         self.product(context)
     }
     fn create_with_codec_pair_id(
@@ -77,17 +78,18 @@ impl AudioDecoderFactoryProvider for Provider {
         context: AudioDecoderCreationContext,
         pair: Option<AudioCodecPairId>,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.calls.lock().unwrap().push(Called::Compatibility(pair));
+        self.calls
+            .update(|calls| calls.push(Called::Compatibility(pair)));
         self.product(context)
     }
 }
 fn registration() -> (
     AudioDecoderFactoryRegistration,
-    Arc<Mutex<Vec<Called>>>,
-    Arc<Mutex<Vec<AudioDecoderCreationContext>>>,
+    Shared<CallbackState<Vec<Called>>>,
+    CreationContexts,
 ) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackState<Vec<Called>>>::default();
+    let contexts = CreationContexts::default();
     (
         AudioDecoderFactoryRegistration::from_provider(Provider {
             calls: calls.clone(),
@@ -129,16 +131,18 @@ fn real_sdk_factory_preserves_raw_discovery_overloads_and_actual_product_origin(
             .unwrap()
             .is_some()
     );
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![
-            Called::Discovery,
-            Called::Support,
-            Called::Current,
-            Called::Compatibility(Some(id.clone())),
-            Called::Compatibility(None)
-        ]
-    );
+    calls.read(|calls| {
+        assert_eq!(
+            calls,
+            &[
+                Called::Discovery,
+                Called::Support,
+                Called::Current,
+                Called::Compatibility(Some(id.clone())),
+                Called::Compatibility(None)
+            ]
+        )
+    });
     // No stock-parser preflight on arbitrary caller metadata, no implicit
     // support query and no fabricated backend association from the name.
     assert_eq!(decoder.sample_rate_hz(), 8000);
@@ -147,8 +151,8 @@ fn real_sdk_factory_preserves_raw_discovery_overloads_and_actual_product_origin(
     let parsed = decoder.parse_payload(vec![0xff; 160], 123).unwrap();
     assert_eq!(parsed[0].timestamp, 123);
     assert_eq!(parsed[0].frame.as_ref().unwrap().duration(), 160);
-    let context = contexts.lock().unwrap().remove(0);
-    contexts.lock().unwrap().clear();
+    let context = contexts.update(|contexts| contexts.remove(0));
+    contexts.update(|contexts| contexts.clear());
     drop(registration);
     drop(environment);
     drop(clock);
@@ -207,7 +211,7 @@ fn native_null_is_unsupported_but_rejection_and_panic_are_typed_per_request() {
         })
     );
     assert!(registration.failure_observer().is_disabled());
-    let before = calls.lock().unwrap().len();
+    let before = calls.read(Vec::len);
     assert_eq!(
         registration.is_supported_decoder_via_sdk(&pcm()),
         Err(AudioFactoryError {
@@ -222,7 +226,7 @@ fn native_null_is_unsupported_but_rejection_and_panic_are_typed_per_request() {
             kind: AudioFactoryFailureKind::Disabled,
         })
     );
-    assert_eq!(before, calls.lock().unwrap().len());
+    assert_eq!(before, calls.read(Vec::len));
 }
 
 struct SharedProduct {
@@ -277,7 +281,7 @@ fn sdk_unique_product_handoff_refuses_reuse_without_cloning_or_destroying_origin
 }
 
 struct LegacyOnly {
-    pairs: Arc<Mutex<Vec<Option<AudioCodecPairId>>>>,
+    pairs: Shared<CallbackState<Vec<Option<AudioCodecPairId>>>>,
 }
 impl AudioDecoderFactoryProvider for LegacyOnly {
     fn supported_decoders(&mut self) -> Vec<AudioCodecSpec> {
@@ -291,7 +295,7 @@ impl AudioDecoderFactoryProvider for LegacyOnly {
         context: AudioDecoderCreationContext,
         pair: Option<AudioCodecPairId>,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.pairs.lock().unwrap().push(pair);
+        self.pairs.update(|pairs| pairs.push(pair));
         AudioDecoderFactory::builtin()
             .unwrap()
             .create(&context.environment, &pcm())
@@ -299,7 +303,7 @@ impl AudioDecoderFactoryProvider for LegacyOnly {
 }
 #[test]
 fn sdk_current_dispatch_preserves_legacy_only_default_delegation_and_pair_identity() {
-    let pairs = Arc::new(Mutex::new(Vec::new()));
+    let pairs = Shared::<CallbackState<Vec<Option<AudioCodecPairId>>>>::default();
     let registration = AudioDecoderFactoryRegistration::from_provider(LegacyOnly {
         pairs: pairs.clone(),
     });
@@ -317,5 +321,5 @@ fn sdk_current_dispatch_preserves_legacy_only_default_delegation_and_pair_identi
             .unwrap()
             .is_some()
     );
-    assert_eq!(*pairs.lock().unwrap(), vec![None, Some(id)]);
+    pairs.read(|pairs| assert_eq!(pairs, &[None, Some(id)]));
 }

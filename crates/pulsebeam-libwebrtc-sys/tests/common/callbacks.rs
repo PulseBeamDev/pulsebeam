@@ -1,5 +1,8 @@
 //! Observation and bounded waiting across real SDK test callbacks.
 
+mod signals;
+pub use signals::{CallbackFlag, CallbackPhase};
+
 use std::{
     ops::Deref,
     sync::atomic::Ordering,
@@ -19,6 +22,24 @@ impl<T> Shared<T> {
     )]
     pub fn new(value: T) -> Self {
         Self(std::sync::Arc::new(value))
+    }
+
+    /// Transfer ownership to an SDK callback API that accepts an `Arc`.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "SDK callback APIs accept standard shared ownership"
+    )]
+    pub fn into_arc(self) -> std::sync::Arc<T> {
+        self.0
+    }
+
+    /// Observe SDK provider retention without keeping the provider alive.
+    #[allow(
+        clippy::disallowed_types,
+        reason = "check the SDK's actual shared provider lifetime"
+    )]
+    pub fn downgrade(&self) -> std::sync::Weak<T> {
+        std::sync::Arc::downgrade(&self.0)
     }
 }
 
@@ -68,6 +89,14 @@ impl<T> CallbackState<T> {
 pub struct CallbackCount(std::sync::atomic::AtomicUsize);
 
 impl CallbackCount {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "fixture identifiers may need a process-wide independent counter"
+    )]
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
     pub fn increment(&self, order: Ordering) -> usize {
         self.0.fetch_add(1, order)
     }
@@ -81,6 +110,43 @@ impl CallbackCount {
     }
 }
 
+/// An independent native callback value, not part of a coherent snapshot.
+#[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "publishing one native callback value must not serialize the work under test"
+)]
+pub struct CallbackU32(std::sync::atomic::AtomicU32);
+
+impl CallbackU32 {
+    pub fn set(&self, value: u32, order: Ordering) {
+        self.0.store(value, order);
+    }
+
+    pub fn get(&self, order: Ordering) -> u32 {
+        self.0.load(order)
+    }
+}
+
+/// A one-shot claim that never waits for the claimant to finish.
+#[derive(Default)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "only the first native callback initiates the request without blocking others"
+)]
+pub struct CallbackOnce(std::sync::atomic::AtomicBool);
+
+impl CallbackOnce {
+    pub fn claim(&self, order: Ordering) -> bool {
+        !self.0.swap(true, order)
+    }
+}
+
+/// Wait one native polling interval in a driver loop that keeps its own deadline.
+pub fn pause_for_native_callback() {
+    sleep_native(Duration::from_millis(1));
+}
+
 /// Poll a real SDK callback or make driver progress without holding an observation lock.
 /// This wait is for native threads, not simulated clocks or schedulers.
 pub fn poll_native_until<T>(deadline: Instant, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
@@ -92,10 +158,14 @@ pub fn poll_native_until<T>(deadline: Instant, mut probe: impl FnMut() -> Option
         if remaining.is_zero() {
             return None;
         }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "external native callbacks advance on real SDK threads"
-        )]
-        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        sleep_native(remaining.min(Duration::from_millis(1)));
     }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "external native callbacks advance on real SDK threads"
+)]
+fn sleep_native(duration: Duration) {
+    std::thread::sleep(duration);
 }

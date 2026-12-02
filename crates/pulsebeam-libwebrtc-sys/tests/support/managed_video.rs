@@ -1,14 +1,12 @@
 //! Shared high-resolution stock-software-video application and outer harness.
 //! Codec preferences are explicit test inputs, not runtime admission rules.
+use native_test_support::{CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
     net::IpAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -177,10 +175,10 @@ enum ObservationMode {
     EncodedCallbackPanic,
 }
 
-struct ObserverDrop(Arc<AtomicBool>);
+struct ObserverDrop(Shared<CallbackFlag>);
 impl Drop for ObserverDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.0.set(true, Ordering::Release);
     }
 }
 
@@ -195,16 +193,26 @@ struct Observation {
     media_elapsed_us: u128,
 }
 
-fn application<R: SessionRuntime>(
-    codec_name: &str,
-    parameters: &[(&str, &str)],
-    runtimes: [R; 2],
+struct VideoCase<'a> {
+    codec_name: &'a str,
+    parameters: &'a [(&'a str, &'a str)],
     resources: Option<ExecutionResources>,
     mode: ObservationMode,
+}
+
+fn application<R: SessionRuntime>(
+    runtimes: [R; 2],
+    case: VideoCase<'_>,
     mut progress: impl FnMut(),
     mut now: impl FnMut() -> Duration,
     mut after_shutdown: impl FnMut(),
 ) -> Observation {
+    let VideoCase {
+        codec_name,
+        parameters,
+        resources,
+        mode,
+    } = case;
     let dual_observation = mode != ObservationMode::RawOnly;
     let encoded_callback_mode = matches!(
         mode,
@@ -226,10 +234,10 @@ fn application<R: SessionRuntime>(
     let encoded_overflow = mode == ObservationMode::EncodedCallbackOverflow;
     let overflow = encoded_overflow || mode == ObservationMode::CallbackOverflow;
     let frame_limit = if encoded_overflow { 68 } else { 8 };
-    let callbacks = Arc::new(Mutex::new(Vec::<FrameObservation>::new()));
-    let encoded_callbacks = Arc::new(Mutex::new(Vec::new()));
-    let observer_dropped = Arc::new(AtomicBool::new(false));
-    let encoded_observer_dropped = Arc::new(AtomicBool::new(false));
+    let callbacks = Shared::<CallbackState<Vec<FrameObservation>>>::default();
+    let encoded_callbacks = Shared::<CallbackState<Vec<_>>>::default();
+    let observer_dropped = Shared::<CallbackFlag>::default();
+    let encoded_observer_dropped = Shared::<CallbackFlag>::default();
     let mut call = Call::new(runtimes, resources);
     let source = call.sessions[0].create_raw_video_source().unwrap();
     let transceiver = call.sessions[0]
@@ -290,17 +298,18 @@ fn application<R: SessionRuntime>(
                         panic!("intentional decoded observer panic");
                     }
                     let frame = observation.frame.expect("actual native I420 snapshot");
-                    let mut snapshots = snapshots.lock().unwrap();
-                    assert!(
-                        snapshots.len() < frame_limit,
-                        "callbacks cannot exceed submitted source frames"
-                    );
-                    snapshots.push(FrameObservation {
-                        width: frame.width,
-                        height: frame.height,
-                        timestamp_us: frame.timestamp_us,
-                        rtp_timestamp: frame.rtp_timestamp,
-                        visible_i420: frame.buffer.as_bytes().to_vec(),
+                    snapshots.update(|snapshots| {
+                        assert!(
+                            snapshots.len() < frame_limit,
+                            "callbacks cannot exceed submitted source frames"
+                        );
+                        snapshots.push(FrameObservation {
+                            width: frame.width,
+                            height: frame.height,
+                            timestamp_us: frame.timestamp_us,
+                            rtp_timestamp: frame.rtp_timestamp,
+                            visible_i420: frame.buffer.as_bytes().to_vec(),
+                        });
                     });
                 };
                 if encoded_callback_mode {
@@ -320,12 +329,13 @@ fn application<R: SessionRuntime>(
                                 };
                                 assert!(frame.mime_type.eq_ignore_ascii_case("video/h264"));
                                 assert!(!frame.data.is_empty());
-                                let mut snapshots = snapshots.lock().unwrap();
-                                assert!(snapshots.len() < frame_limit);
-                                if snapshots.is_empty() {
-                                    assert!(frame.key_frame);
-                                }
-                                snapshots.push((frame.rtp_timestamp, frame.data));
+                                snapshots.update(|snapshots| {
+                                    assert!(snapshots.len() < frame_limit);
+                                    if snapshots.is_empty() {
+                                        assert!(frame.key_frame);
+                                    }
+                                    snapshots.push((frame.rtp_timestamp, frame.data));
+                                });
                             },
                         )
                         .unwrap();
@@ -395,7 +405,7 @@ fn application<R: SessionRuntime>(
         progress();
         call.drain();
         if dual_observation
-            && (!encoded_overflow || encoded_callbacks.lock().unwrap().len() >= release_after)
+            && (!encoded_overflow || encoded_callbacks.read(Vec::len) >= release_after)
         {
             while let Some(frame) = call.sessions[1].try_video_frame(receiver).unwrap() {
                 assert!(frame.mime_type.eq_ignore_ascii_case("video/h264"));
@@ -410,7 +420,7 @@ fn application<R: SessionRuntime>(
                 }
             }
         }
-        if (!overflow || callbacks.lock().unwrap().len() >= release_after)
+        if (!overflow || callbacks.read(Vec::len) >= release_after)
             && let Some(frame) = call.sessions[1].try_raw_video_frame(receiver).unwrap()
             && received.len() < 2
         {
@@ -465,9 +475,8 @@ fn application<R: SessionRuntime>(
             mode == ObservationMode::CallbackPanic
         );
         if callback_mode && mode != ObservationMode::CallbackPanic {
-            let snapshots = callbacks.lock().unwrap();
             assert!(
-                received.iter().all(|frame| snapshots.contains(frame)),
+                callbacks.read(|snapshots| received.iter().all(|frame| snapshots.contains(frame))),
                 "callback pixels and RTP identity must match actual native polling output"
             );
         }
@@ -479,7 +488,7 @@ fn application<R: SessionRuntime>(
                 encoded_drops > 0,
                 "native encoded callbacks must survive actual polling retention loss"
             );
-            assert!(encoded_callbacks.lock().unwrap().len() >= release_after);
+            assert!(encoded_callbacks.read(Vec::len) >= release_after);
         } else {
             assert_eq!(encoded_drops, 0);
         }
@@ -490,9 +499,9 @@ fn application<R: SessionRuntime>(
             mode == ObservationMode::EncodedCallbackPanic
         );
         if encoded_callback_mode && mode != ObservationMode::EncodedCallbackPanic {
-            let snapshots = encoded_callbacks.lock().unwrap();
             assert!(
-                encoded.iter().all(|frame| snapshots.contains(frame)),
+                encoded_callbacks
+                    .read(|snapshots| encoded.iter().all(|frame| snapshots.contains(frame))),
                 "callback bytes and RTP identity must match actual native polling output"
             );
         }
@@ -568,31 +577,31 @@ fn application<R: SessionRuntime>(
     }
     if callback_mode {
         assert!(
-            observer_dropped.load(Ordering::Acquire),
+            observer_dropped.get(Ordering::Acquire),
             "native close/shutdown must release callback owner"
         );
         if encoded_callback_mode {
             assert!(
-                encoded_observer_dropped.load(Ordering::Acquire),
+                encoded_observer_dropped.get(Ordering::Acquire),
                 "native close/shutdown must release encoded callback owner"
             );
         }
-        let encoded_count = encoded_callbacks.lock().unwrap().len();
-        let count = callbacks.lock().unwrap().len();
+        let encoded_count = encoded_callbacks.read(Vec::len);
+        let count = callbacks.read(Vec::len);
         after_shutdown();
         assert_eq!(
-            encoded_callbacks.lock().unwrap().len(),
+            encoded_callbacks.read(Vec::len),
             encoded_count,
             "no encoded callback after native removal/shutdown"
         );
         assert_eq!(
-            callbacks.lock().unwrap().len(),
+            callbacks.read(Vec::len),
             count,
             "no callback after native removal/shutdown"
         );
     }
-    let callbacks = callbacks.lock().unwrap().clone();
-    let encoded_callbacks = encoded_callbacks.lock().unwrap().clone();
+    let callbacks = callbacks.read(Clone::clone);
+    let encoded_callbacks = encoded_callbacks.read(Clone::clone);
     Observation {
         events: call.events,
         frames: received,
@@ -623,11 +632,13 @@ fn run_observed(
             .each_ref()
             .map(|endpoint| world.runtime().unwrap().with_endpoint(endpoint).unwrap());
         application(
-            codec_name,
-            parameters,
             runtimes,
-            resources,
-            mode,
+            VideoCase {
+                codec_name,
+                parameters,
+                resources,
+                mode,
+            },
             || {
                 assert!(!world.pump(256).blocked);
                 while let Some(packet) = network.next_packet() {
@@ -807,13 +818,15 @@ struct MetadataAuditResult {
 
 #[derive(Default)]
 struct MetadataAudit {
-    started: AtomicBool,
-    result: Mutex<Option<MetadataAuditResult>>,
+    started: CallbackFlag,
+    result: CallbackState<Option<MetadataAuditResult>>,
 }
 
-impl FrameTransformerProvider for MetadataAudit {
+struct MetadataObserver<T>(Shared<T>);
+
+impl FrameTransformerProvider for MetadataObserver<MetadataAudit> {
     fn transform(&self, mut frame: TransformableMediaFrame, completion: FrameTransformCompletion) {
-        if self.started.swap(true, Ordering::AcqRel) {
+        if self.0.started.replace(true, Ordering::AcqRel) {
             completion.complete(frame).unwrap();
             return;
         }
@@ -856,15 +869,17 @@ impl FrameTransformerProvider for MetadataAudit {
             video.set_metadata(&original).unwrap();
         }
         let completion = completion.complete(frame);
-        *self.result.lock().unwrap() = Some(MetadataAuditResult {
-            timestamp,
-            unchanged_write,
-            mismatched_variant,
-            mismatched_codec,
-            unchanged_after_write,
-            unchanged_after_variant,
-            unchanged_after_codec,
-            completion,
+        self.0.result.update(|result| {
+            *result = Some(MetadataAuditResult {
+                timestamp,
+                unchanged_write,
+                mismatched_variant,
+                mismatched_codec,
+                unchanged_after_write,
+                unchanged_after_variant,
+                unchanged_after_codec,
+                completion,
+            });
         });
     }
 }
@@ -881,13 +896,13 @@ struct ReceiverMetadataAuditResult {
 
 #[derive(Default)]
 struct ReceiverMetadataAudit {
-    started: AtomicBool,
-    result: Mutex<Option<ReceiverMetadataAuditResult>>,
+    started: CallbackFlag,
+    result: CallbackState<Option<ReceiverMetadataAuditResult>>,
 }
 
-impl FrameTransformerProvider for ReceiverMetadataAudit {
+impl FrameTransformerProvider for MetadataObserver<ReceiverMetadataAudit> {
     fn transform(&self, mut frame: TransformableMediaFrame, completion: FrameTransformCompletion) {
-        if self.started.swap(true, Ordering::AcqRel) {
+        if self.0.started.replace(true, Ordering::AcqRel) {
             completion.complete(frame).unwrap();
             return;
         }
@@ -911,15 +926,26 @@ impl FrameTransformerProvider for ReceiverMetadataAudit {
         let clone_direction = clone.direction();
         let clone_timestamp = clone.rtp_timestamp();
         let completion = completion.complete(clone);
-        *self.result.lock().unwrap() = Some(ReceiverMetadataAuditResult {
-            timestamp,
-            rejection,
-            unchanged,
-            clone_direction,
-            clone_timestamp,
-            completion,
+        self.0.result.update(|result| {
+            *result = Some(ReceiverMetadataAuditResult {
+                timestamp,
+                rejection,
+                unchanged,
+                clone_direction,
+                clone_timestamp,
+                completion,
+            });
         });
     }
+}
+
+fn create_metadata_transformer<R: SessionRuntime>(
+    session: &mut Session<R>,
+    provider: impl FrameTransformerProvider,
+) -> SessionFrameTransformerId {
+    session
+        .create_frame_transformer(Shared::new(provider).into_arc(), 1)
+        .unwrap()
 }
 
 #[allow(dead_code)]
@@ -955,10 +981,9 @@ pub fn check_sender_metadata_packetizer_codec() {
     call.sessions[0]
         .set_rtp_codec_preferences(transceiver, &[codec])
         .unwrap();
-    let audit = Arc::new(MetadataAudit::default());
-    let transformer = call.sessions[0]
-        .create_frame_transformer(audit.clone(), 1)
-        .unwrap();
+    let audit = Shared::<MetadataAudit>::default();
+    let transformer =
+        create_metadata_transformer(&mut call.sessions[0], MetadataObserver(audit.clone()));
     let sender = call.sessions[0].sender(transceiver).unwrap();
     call.sessions[0]
         .set_sender_frame_transformer(sender, Some(transformer))
@@ -972,10 +997,11 @@ pub fn check_sender_metadata_packetizer_codec() {
     };
     call.negotiate("VP8", &mut progress);
     let receiver = call.receiver.unwrap();
-    let receiver_audit = Arc::new(ReceiverMetadataAudit::default());
-    let receiver_transformer = call.sessions[1]
-        .create_frame_transformer(receiver_audit.clone(), 1)
-        .unwrap();
+    let receiver_audit = Shared::<ReceiverMetadataAudit>::default();
+    let receiver_transformer = create_metadata_transformer(
+        &mut call.sessions[1],
+        MetadataObserver(receiver_audit.clone()),
+    );
     call.sessions[1]
         .set_receiver_frame_transformer(receiver, Some(receiver_transformer))
         .unwrap();
@@ -1005,20 +1031,18 @@ pub fn check_sender_metadata_packetizer_codec() {
         while let Some(frame) = call.sessions[1].try_raw_video_frame(receiver).unwrap() {
             received.push(frame.rtp_timestamp);
         }
-        if let (Some(sender), Some(receiver)) = (
-            audit.result.lock().unwrap().as_ref(),
-            receiver_audit.result.lock().unwrap().as_ref(),
-        ) && received.contains(&sender.timestamp)
-            && received.contains(&receiver.timestamp)
-        {
+        if audit.result.read(|sender| {
+            receiver_audit.result.read(|receiver| {
+                matches!((sender, receiver), (Some(sender), Some(receiver))
+                    if received.contains(&sender.timestamp) && received.contains(&receiver.timestamp))
+            })
+        }) {
             break;
         }
     }
     let result = audit
         .result
-        .lock()
-        .unwrap()
-        .take()
+        .update(Option::take)
         .expect("no SDK sender frame captured");
     assert_eq!(result.unchanged_write, Ok(()));
     assert!(
@@ -1051,9 +1075,7 @@ pub fn check_sender_metadata_packetizer_codec() {
     );
     let receiver_result = receiver_audit
         .result
-        .lock()
-        .unwrap()
-        .take()
+        .update(Option::take)
         .expect("no SDK receiver frame captured");
     assert_eq!(
         receiver_result.rejection,

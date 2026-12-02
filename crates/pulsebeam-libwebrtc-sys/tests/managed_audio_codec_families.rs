@@ -273,7 +273,7 @@ fn check(multichannel: bool, trace_variable: &str) {
     } else {
         // Phase-independent tone energy proves every distinct channel survived
         // the real multi-stream mapping. No startup samples are removed.
-        for channel in 0..format.num_channels {
+        for (channel, &period) in PERIODS[..format.num_channels].iter().enumerate() {
             let samples: Vec<_> = decoded
                 .iter()
                 .skip(channel)
@@ -283,7 +283,7 @@ fn check(multichannel: bool, trace_variable: &str) {
             let mut imaginary = 0.0;
             let mut energy = 0.0;
             for (index, &&sample) in samples.iter().enumerate() {
-                let phase = index as f64 * std::f64::consts::TAU / PERIODS[channel] as f64;
+                let phase = index as f64 * std::f64::consts::TAU / period as f64;
                 let sample = f64::from(sample);
                 real += sample * phase.cos();
                 imaginary += sample * phase.sin();

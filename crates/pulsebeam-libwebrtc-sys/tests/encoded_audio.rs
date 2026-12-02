@@ -1,16 +1,9 @@
-use std::{
-    net::Ipv4Addr,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, sync::atomic::Ordering, thread, time::Duration};
 
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
 
+use native_test_support::{CallbackCount, CallbackPhase, Shared};
 use pulsebeam_webrtc_sys::{
     AudioDecoderFactory, AudioEncoderFactory, AudioPcmFrame, ConnectionState, Environment,
     ManualClock, OperationId, OpusAudioLevel, OpusInputError, OpusInputFrame, PeerConfiguration,
@@ -41,9 +34,9 @@ fn encoded_opus_receiver_gets_packets_without_decoded_sink() {
 
 #[derive(Default)]
 struct ReceiverPayload {
-    mode: AtomicU8,
-    empty: AtomicUsize,
-    malformed: AtomicUsize,
+    mode: CallbackPhase,
+    empty: CallbackCount,
+    malformed: CallbackCount,
 }
 
 impl pulsebeam_webrtc_sys::FrameTransformerProvider for ReceiverPayload {
@@ -52,7 +45,7 @@ impl pulsebeam_webrtc_sys::FrameTransformerProvider for ReceiverPayload {
         mut frame: pulsebeam_webrtc_sys::TransformableMediaFrame,
         completion: pulsebeam_webrtc_sys::FrameTransformCompletion,
     ) {
-        let mode = self.mode.load(Ordering::Acquire);
+        let mode = self.mode.get(Ordering::Acquire);
         match mode {
             0 => frame.set_data(&[]),
             1 => frame.set_data(&[0xff]),
@@ -61,10 +54,10 @@ impl pulsebeam_webrtc_sys::FrameTransformerProvider for ReceiverPayload {
         completion.complete(frame).unwrap();
         match mode {
             0 => {
-                self.empty.fetch_add(1, Ordering::Release);
+                self.empty.increment(Ordering::Release);
             }
             1 => {
-                self.malformed.fetch_add(1, Ordering::Release);
+                self.malformed.increment(Ordering::Release);
             }
             _ => {}
         }
@@ -141,8 +134,9 @@ fn received_audio_extension_profile(include_level: bool) {
     sent_observer.register_observer(8).unwrap();
     received_observer.register_observer(8).unwrap();
     let mut sink = receivers[0].attach_encoded_audio_sink().unwrap();
-    let payload = Arc::new(ReceiverPayload::default());
-    let transformer = pulsebeam_webrtc_sys::FrameTransformer::from_shared(payload.clone(), 1);
+    let payload = Shared::<ReceiverPayload>::default();
+    let transformer =
+        pulsebeam_webrtc_sys::FrameTransformer::from_shared(payload.clone().into_arc(), 1);
     receivers[0]
         .set_frame_transformer(Some(&transformer))
         .unwrap();
@@ -169,17 +163,17 @@ fn received_audio_extension_profile(include_level: bool) {
         }
         while alice.try_next_event().is_some() {}
         while bob.try_next_event().is_some() {}
-        if !checked_empty && payload.empty.load(Ordering::Acquire) > 0 {
+        if !checked_empty && payload.empty.get(Ordering::Acquire) > 0 {
             assert!(sink.try_next_frame().is_none());
             assert_eq!(sink.dropped_frames(), 0);
             checked_empty = true;
-            payload.mode.store(1, Ordering::Release);
+            payload.mode.set(1, Ordering::Release);
         }
-        if !checked_malformed && payload.malformed.load(Ordering::Acquire) > 0 {
+        if !checked_malformed && payload.malformed.get(Ordering::Acquire) > 0 {
             assert!(sink.try_next_frame().is_none());
             assert!(sink.dropped_frames() > 0);
             checked_malformed = true;
-            payload.mode.store(2, Ordering::Release);
+            payload.mode.set(2, Ordering::Release);
         }
         if checked_malformed && received.is_none() {
             received = sink.try_next_frame();
@@ -476,12 +470,12 @@ fn run_mono_and_stereo_opus_sources(receiver_stereo: bool) {
     alice
         .add_audio_transceiver(&track_a, RtpTransceiverDirection::SendOnly)
         .unwrap()
-        .set_audio_codec_preferences(&[opus.clone()])
+        .set_audio_codec_preferences(std::slice::from_ref(opus))
         .unwrap();
     alice
         .add_audio_transceiver(&track_b, RtpTransceiverDirection::SendOnly)
         .unwrap()
-        .set_audio_codec_preferences(&[opus.clone()])
+        .set_audio_codec_preferences(std::slice::from_ref(opus))
         .unwrap();
 
     let offer = finish(&alice, alice.create_offer().unwrap()).unwrap();

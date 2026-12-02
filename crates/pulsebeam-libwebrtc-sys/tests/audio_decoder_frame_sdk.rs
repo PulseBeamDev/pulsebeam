@@ -1,5 +1,6 @@
 //! Real SDK EncodedAudioFrame standalone virtuals with genuine PCM delegation.
 //! Controlled callback/output metadata faults are not wire-codec/NetEq evidence.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioDecoderFrameDecodeResult,
     AudioDecoderFrameProduct, AudioDecoderFrameProvider, AudioDecoderProductError,
@@ -9,10 +10,7 @@ use pulsebeam_webrtc_sys::{
     SdpAudioFormat,
 };
 use std::{
-    sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Barrier, atomic::Ordering},
     time::Duration,
 };
 #[derive(Clone, Copy)]
@@ -32,23 +30,25 @@ enum Mode {
 }
 #[derive(Default)]
 struct Evidence {
-    decodes: AtomicUsize,
-    durations: AtomicUsize,
-    dtx: AtomicUsize,
-    events: Mutex<Vec<&'static str>>,
-    slot: Mutex<Option<CallerDecodableAudioFrame>>,
-    reentries: Mutex<Vec<AudioDecoderProductError>>,
+    decodes: CallbackCount,
+    durations: CallbackCount,
+    dtx: CallbackCount,
+    events: CallbackState<Vec<&'static str>>,
+    slot: CallbackState<Option<CallerDecodableAudioFrame>>,
+    reentries: CallbackState<Vec<AudioDecoderProductError>>,
 }
 struct Decoder {
     native: AudioDecoder,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
     mode: Mode,
 }
 impl Drop for Decoder {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.events.lock().unwrap().push("decoder-drop");
+        self.evidence
+            .events
+            .update(|events| events.push("decoder-drop"));
     }
 }
 impl AudioDecoderProvider for Decoder {
@@ -99,18 +99,20 @@ impl AudioDecoderProvider for Decoder {
 struct Frame {
     native: DecodableAudioFrame,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
     mode: Mode,
 }
 impl Drop for Frame {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.events.lock().unwrap().push("frame-drop");
+        self.evidence
+            .events
+            .update(|events| events.push("frame-drop"));
     }
 }
 impl AudioDecoderFrameProvider for Frame {
     fn duration(&mut self) -> usize {
-        self.evidence.durations.fetch_add(1, Ordering::SeqCst);
+        self.evidence.durations.increment(Ordering::SeqCst);
         match self.mode {
             Mode::PanicDuration => panic!("SDK Duration"),
             Mode::DurationUnknown => 0,
@@ -118,14 +120,14 @@ impl AudioDecoderFrameProvider for Frame {
         }
     }
     fn is_dtx_packet(&mut self) -> bool {
-        self.evidence.dtx.fetch_add(1, Ordering::SeqCst);
+        self.evidence.dtx.increment(Ordering::SeqCst);
         if matches!(self.mode, Mode::PanicDtx) {
             panic!("SDK IsDtxPacket");
         }
         self.native.is_dtx_packet()
     }
     fn decode(&mut self, _: usize) -> Result<Option<DecodedAudio>, AudioDecoderError> {
-        self.evidence.decodes.fetch_add(1, Ordering::SeqCst);
+        self.evidence.decodes.increment(Ordering::SeqCst);
         match self.mode {
             Mode::None => return Ok(None),
             Mode::Error => return Err(AudioDecoderError::NativeInvariant),
@@ -133,9 +135,12 @@ impl AudioDecoderFrameProvider for Frame {
             _ => (),
         }
         if matches!(self.mode, Mode::Reenter) {
-            let slot = self.evidence.slot.lock().unwrap();
-            let e = slot.as_ref().unwrap().duration_via_sdk().unwrap_err();
-            self.evidence.reentries.lock().unwrap().push(e);
+            self.evidence.slot.read(|slot| {
+                let e = slot.as_ref().unwrap().duration_via_sdk().unwrap_err();
+                self.evidence
+                    .reentries
+                    .update(|reentries| reentries.push(e));
+            });
         }
         let mut output = self.native.decode()?;
         if let Some(output) = &mut output {
@@ -150,7 +155,7 @@ impl AudioDecoderFrameProvider for Frame {
         Ok(output)
     }
 }
-fn setup(mode: Mode) -> (CallerDecodableAudioFrame, Arc<Evidence>) {
+fn setup(mode: Mode) -> (CallerDecodableAudioFrame, Shared<Evidence>) {
     let clock = ManualClock::new(Duration::from_millis(17)).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
     let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
@@ -173,7 +178,7 @@ fn setup(mode: Mode) -> (CallerDecodableAudioFrame, Arc<Evidence>) {
     let payload = encoder.encode(180, &[0; 80]).unwrap().bytes;
     let factory2 = AudioDecoderFactory::builtin().unwrap();
     let native = factory2.create(&environment, &format).unwrap().unwrap();
-    let evidence = Arc::new(Evidence::default());
+    let evidence = Shared::new(Evidence::default());
     let decoder = CallerAudioDecoder::from_provider(
         &environment,
         Decoder {
@@ -240,13 +245,12 @@ fn real_sdk_frame_virtuals_preserve_owned_lifetime_exact_capacity_and_untouched_
     })
     .join()
     .unwrap();
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
-    assert_eq!(evidence.durations.load(Ordering::SeqCst), 4); // Two SDK reads plus preflight of each capacity attempt, no cache.
-    assert_eq!(evidence.dtx.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *evidence.events.lock().unwrap(),
-        vec!["frame-drop", "decoder-drop"]
-    );
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
+    assert_eq!(evidence.durations.get(Ordering::SeqCst), 4); // Two SDK reads plus preflight of each capacity attempt, no cache.
+    assert_eq!(evidence.dtx.get(Ordering::SeqCst), 1);
+    evidence
+        .events
+        .read(|events| assert_eq!(events, &["frame-drop", "decoder-drop"]));
     assert!(!observer.is_disabled());
 }
 #[test]
@@ -281,7 +285,7 @@ fn none_error_panic_and_malformed_owned_count_do_not_modify_the_caller_span() {
             Err(error(AudioDecoderProductOperation::FrameDecode, second))
         );
         assert_eq!(output, [77; 160]);
-        assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+        assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
     }
 }
 #[test]
@@ -333,7 +337,7 @@ fn short_empty_and_unknown_duration_follow_the_sdk_without_a_decoded_count_floor
         );
         assert_eq!(&output[..count], vec![0; count].as_slice());
         assert_eq!(&output[count..], vec![88; 176 - count].as_slice());
-        assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+        assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
     }
 }
 #[test]
@@ -363,7 +367,7 @@ fn open_rust_speech_values_are_guarded_by_exact_native_enum_cast_domain_before_c
         assert_eq!(output, [92; 160]);
         assert_eq!(observer.failure(), Some(expected));
         assert!(!observer.is_disabled());
-        assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+        assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
         assert_eq!(
             frame.decode(160),
             Err(error(
@@ -376,7 +380,7 @@ fn open_rust_speech_values_are_guarded_by_exact_native_enum_cast_domain_before_c
 #[test]
 fn concurrent_sdk_drivers_share_the_original_single_shot_state_and_isolate_receipts() {
     let (frame, evidence) = setup(Mode::Real);
-    let barrier = Arc::new(Barrier::new(2));
+    let barrier = Shared::new(Barrier::new(2));
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let frame = frame.clone();
@@ -409,13 +413,13 @@ fn concurrent_sdk_drivers_share_the_original_single_shot_state_and_isolate_recei
             _ => panic!("unexpected decode disposition"),
         }
     }
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn sdk_frame_reentry_receipt_is_per_operation_and_does_not_replace_outer_real_output() {
     let (frame, evidence) = setup(Mode::Reenter);
-    *evidence.slot.lock().unwrap() = Some(frame.clone());
+    evidence.slot.update(|slot| *slot = Some(frame.clone()));
     let mut output = [95; 160];
     assert_eq!(
         frame
@@ -430,11 +434,13 @@ fn sdk_frame_reentry_receipt_is_per_operation_and_does_not_replace_outer_real_ou
         AudioDecoderProductOperation::FrameDuration,
         AudioDecoderProductFailureKind::ReentrantCall,
     );
-    assert_eq!(*evidence.reentries.lock().unwrap(), vec![e]);
+    evidence
+        .reentries
+        .read(|reentries| assert_eq!(reentries, &[e]));
     assert_eq!(frame.failure_observer().failure(), Some(e));
     assert!(!frame.failure_observer().is_disabled());
     assert_eq!(frame.duration_via_sdk(), Ok(160));
-    evidence.slot.lock().unwrap().take(); // Break temporary application cycle.
+    evidence.slot.update(Option::take); // Break temporary application cycle.
 }
 
 #[test]
@@ -450,6 +456,6 @@ fn rust_first_decode_consumes_the_same_attempt_seen_by_subsequent_sdk_driver() {
         ))
     );
     assert_eq!(output, [96; 160]);
-    assert_eq!(evidence.decodes.load(Ordering::SeqCst), 1);
-    assert_eq!(evidence.durations.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.decodes.get(Ordering::SeqCst), 1);
+    assert_eq!(evidence.durations.get(Ordering::SeqCst), 1);
 }

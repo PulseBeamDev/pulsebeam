@@ -652,10 +652,12 @@ mod tests {
 
     #[test]
     fn decrypt_error_drop_accounting_saturates() {
-        let mut queue = SframeDecryptErrorQueue::default();
-        queue.dropped = SframeDecryptErrorDropCounts {
-            events: u64::MAX,
-            encrypted_frame_bytes: u64::MAX,
+        let mut queue = SframeDecryptErrorQueue {
+            dropped: SframeDecryptErrorDropCounts {
+                events: u64::MAX,
+                encrypted_frame_bytes: u64::MAX,
+            },
+            ..SframeDecryptErrorQueue::default()
         };
         queue.push(decrypt_error(MAX_SFRAME_DECRYPT_ERROR_BYTES + 1));
         assert_eq!(

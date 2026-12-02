@@ -2,7 +2,7 @@ use pulsebeam_webrtc_sys::{
     AbsoluteCaptureTime, ColorSpace, FrameInstrumentationData, RtpVideoGenericDescriptorInfo,
     RtpVideoHeader, RtpVideoHeaderVp9, RtpVideoTypeHeader, VideoCodecType, VideoFrameMetadata,
     VideoMetadataDecodeTargetIndication, VideoMetadataError, VideoMetadataFrameType,
-    VideoMetadataRotation, VideoPlayoutDelay, VideoSendTiming,
+    VideoMetadataRotation, VideoPlayoutDelay, VideoSendTiming, Vp9GofInfo,
 };
 
 #[test]
@@ -51,10 +51,15 @@ fn full_header_storage_and_copy_are_independent() {
         ..ColorSpace::default()
     });
     v.video_frame_tracking_id = Some(u16::MAX);
-    let mut vp9 = RtpVideoHeaderVp9::default();
-    vp9.num_spatial_layers = usize::MAX;
-    vp9.gof.num_frames_in_gof = usize::MAX;
-    vp9.gof.pid_start = 531;
+    let mut vp9 = RtpVideoHeaderVp9 {
+        num_spatial_layers: usize::MAX,
+        gof: Vp9GofInfo {
+            num_frames_in_gof: usize::MAX,
+            pid_start: 531,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     vp9.gof.pid_diff[254] = [1, 217, 255];
     v.video_type_header = RtpVideoTypeHeader::Vp9(Box::new(vp9));
     v.absolute_capture_time = Some(AbsoluteCaptureTime {

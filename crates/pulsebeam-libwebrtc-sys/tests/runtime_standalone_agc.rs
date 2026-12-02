@@ -135,7 +135,7 @@ fn application<R: SessionRuntime>(runtime: R, stimulus: Stimulus) -> Observation
         .gain_controller1
         .analog_gain_controller
         .enable_digital_adaptive = true;
-    let mut control_config = active_config.clone();
+    let mut control_config = active_config;
     control_config.gain_controller1.enabled = false;
     let mut control =
         AudioProcessingModule::builtin_with_config(&environment, &control_config).unwrap();

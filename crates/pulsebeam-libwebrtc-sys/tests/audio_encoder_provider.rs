@@ -1,5 +1,6 @@
 //! Caller product dispatch contracts with real delegated SDK PCM, not a fake
 //! wire codec or proof of native caller-product installation.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioEncoder, AudioEncoderError, AudioEncoderFactory, AudioEncoderFrameLengthRange,
     AudioEncoderOutput, AudioEncoderProductError, AudioEncoderProductFailureKind,
@@ -7,19 +8,17 @@ use pulsebeam_webrtc_sys::{
     CallerAudioEncoder, DataRate, Environment, ManualClock, OwnedAudioEncoderOptions,
     SdpAudioFormat,
 };
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
+
+type AllocationUpdates = Shared<CallbackState<Vec<BitrateAllocationUpdate>>>;
+
+type TargetBitrates = Shared<CallbackState<Vec<i32>>>;
 
 struct Pcm {
     encoder: AudioEncoder,
-    calls: Arc<AtomicUsize>,
-    allocations: Arc<Mutex<Vec<BitrateAllocationUpdate>>>,
-    target_bitrates: Arc<Mutex<Vec<i32>>>,
+    calls: Shared<CallbackCount>,
+    allocations: AllocationUpdates,
+    target_bitrates: TargetBitrates,
     contexts: Environment,
     corrupt: bool,
     panic_encode: bool,
@@ -62,7 +61,7 @@ impl AudioEncoderProvider for Pcm {
         timestamp: u32,
         audio: &[i16],
     ) -> Result<AudioEncoderOutput, AudioEncoderError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.increment(Ordering::SeqCst);
         if self.panic_encode {
             panic!("caller Encode callback");
         }
@@ -81,18 +80,17 @@ impl AudioEncoderProvider for Pcm {
     fn frame_length_range(&mut self) -> Option<AudioEncoderFrameLengthRange> {
         self.encoder.frame_length_range()
     }
-    fn on_received_target_audio_bitrate(
-        &mut self,
-        bitrate: i32,
-    ) -> Result<(), AudioEncoderError> {
-        self.target_bitrates.lock().unwrap().push(bitrate);
+    fn on_received_target_audio_bitrate(&mut self, bitrate: i32) -> Result<(), AudioEncoderError> {
+        self.target_bitrates
+            .update(|target_bitrates| target_bitrates.push(bitrate));
         self.encoder.on_received_target_audio_bitrate(bitrate)
     }
     fn on_received_uplink_allocation(
         &mut self,
         update: BitrateAllocationUpdate,
     ) -> Result<(), AudioEncoderError> {
-        self.allocations.lock().unwrap().push(update);
+        self.allocations
+            .update(|allocations| allocations.push(update));
         self.encoder.on_received_uplink_allocation(update)
     }
 }
@@ -103,9 +101,9 @@ fn setup(
     wrapped_shape: bool,
 ) -> (
     CallerAudioEncoder,
-    Arc<AtomicUsize>,
-    Arc<Mutex<Vec<BitrateAllocationUpdate>>>,
-    Arc<Mutex<Vec<i32>>>,
+    Shared<CallbackCount>,
+    AllocationUpdates,
+    TargetBitrates,
 ) {
     let clock = ManualClock::new(Duration::from_millis(17)).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
@@ -120,9 +118,9 @@ fn setup(
         )
         .unwrap()
         .unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let allocations = Arc::new(Mutex::new(Vec::new()));
-    let target_bitrates = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackCount>::default();
+    let allocations = AllocationUpdates::default();
+    let target_bitrates = TargetBitrates::default();
     let product = CallerAudioEncoder::from_provider(
         &environment,
         Pcm {
@@ -162,7 +160,7 @@ fn owning_caller_product_delegates_real_pcm_and_survives_migrated_use() {
             kind: AudioEncoderProductFailureKind::InvalidSamples,
         })
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.get(Ordering::SeqCst), 0);
     assert!(product.encode(100, &[0; 80]).unwrap().bytes.is_empty());
     drop(product);
     std::thread::spawn(move || {
@@ -176,7 +174,7 @@ fn owning_caller_product_delegates_real_pcm_and_survives_migrated_use() {
     })
     .join()
     .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.get(Ordering::SeqCst), 2);
 }
 #[test]
 fn target_and_allocation_callbacks_preserve_supported_sdk_values() {
@@ -201,8 +199,8 @@ fn target_and_allocation_callbacks_preserve_supported_sdk_values() {
         ..BitrateAllocationUpdate::default()
     };
     product.on_received_uplink_allocation(update).unwrap();
-    assert_eq!(*target_bitrates.lock().unwrap(), vec![-1]);
-    assert_eq!(*allocations.lock().unwrap(), vec![update]);
+    target_bitrates.read(|target_bitrates| assert_eq!(target_bitrates, &[-1]));
+    allocations.read(|allocations| assert_eq!(allocations, &[update]));
     assert_eq!(
         product
             .on_received_uplink_recoverable_packet_loss_fraction(0.0)
@@ -229,7 +227,7 @@ fn malformed_owned_output_is_rejected_not_repaired_or_replaced_by_buffering() {
     let next = product.encode(180, &[0; 80]).unwrap();
     assert_eq!(next.bytes.len(), 160);
     assert_eq!(next.info.primary.encoded_timestamp, 100);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.get(Ordering::SeqCst), 2);
 }
 #[test]
 fn callback_panic_is_typed_and_disables_further_provider_entry() {
@@ -247,7 +245,7 @@ fn callback_panic_is_typed_and_disables_further_provider_entry() {
             kind: AudioEncoderProductFailureKind::Disabled,
         })
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.get(Ordering::SeqCst), 1);
     drop(product);
     assert_eq!(observer.failure(), Some(error));
     assert!(observer.is_disabled());
@@ -281,7 +279,7 @@ fn standalone_shape_uses_native_unsigned_wrap_not_a_metadata_whitelist() {
             kind: AudioEncoderProductFailureKind::Provider(AudioEncoderError::InvalidSamples),
         })
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.get(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -309,12 +307,12 @@ fn mutable_caller_callbacks_serialize_concurrent_real_codec_operations() {
             .sum::<usize>(),
         50 * 160
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 100);
+    assert_eq!(calls.get(Ordering::SeqCst), 100);
     assert_eq!(product.failure_observer().failure(), None);
 }
 
 struct Reentrant {
-    slot: Arc<Mutex<Option<CallerAudioEncoder>>>,
+    slot: Shared<CallbackState<Option<CallerAudioEncoder>>>,
 }
 impl AudioEncoderProvider for Reentrant {
     fn sample_rate_hz(&mut self) -> i32 {
@@ -331,7 +329,8 @@ impl AudioEncoderProvider for Reentrant {
     }
     fn target_bitrate_bps(&mut self) -> i32 {
         assert_eq!(
-            self.slot.lock().unwrap().as_ref().unwrap().sample_rate_hz(),
+            self.slot
+                .read(|slot| slot.as_ref().unwrap().sample_rate_hz()),
             Err(AudioEncoderProductError {
                 operation: AudioEncoderProductOperation::SampleRate,
                 kind: AudioEncoderProductFailureKind::ReentrantCall
@@ -352,9 +351,9 @@ impl AudioEncoderProvider for Reentrant {
 #[test]
 fn same_product_reentry_is_rejected_before_mutex_and_does_not_disable_future_calls() {
     let environment = Environment::builder().build().unwrap();
-    let slot = Arc::new(Mutex::new(None));
+    let slot: Shared<CallbackState<Option<CallerAudioEncoder>>> = Shared::default();
     let product = CallerAudioEncoder::from_provider(&environment, Reentrant { slot: slot.clone() });
-    *slot.lock().unwrap() = Some(product.clone());
+    slot.update(|slot| *slot = Some(product.clone()));
     assert_eq!(product.target_bitrate_bps(), Ok(-1));
     assert_eq!(product.sample_rate_hz(), Ok(8000));
     assert!(!product.failure_observer().is_disabled());
@@ -362,5 +361,5 @@ fn same_product_reentry_is_rejected_before_mutex_and_does_not_disable_future_cal
         product.failure_observer().failure().unwrap().kind,
         AudioEncoderProductFailureKind::ReentrantCall
     );
-    slot.lock().unwrap().take(); // Break the application's strong-reference cycle.
+    slot.update(Option::take); // Break the application's strong-reference cycle.
 }

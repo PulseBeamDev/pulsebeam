@@ -1,13 +1,16 @@
+use native_test_support::poll_native_until;
 use pulsebeam_webrtc_sys::*;
 use std::{
     collections::HashMap,
-    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
-// Retirement crosses the SDK's process-wide production/controlled exclusion.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "retirement crosses the SDK's process-wide production/controlled exclusion"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct ForwardClock(Clock);
 impl ClockProvider for ForwardClock {
@@ -149,17 +152,11 @@ impl Events {
         ready: impl Fn(&Self) -> bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
+        poll_native_until(deadline, || {
             self.drain(session, peers);
-            if ready(self) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "native call did not reach the requested state"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
+            ready(self).then_some(())
+        })
+        .expect("native call did not reach the requested state");
     }
     fn finish(
         &mut self,
@@ -193,6 +190,20 @@ impl Events {
     }
 }
 
+fn push_at_pcm_cadence(
+    session: &mut ProductionSession,
+    source: SessionSourceId,
+    timestamp: &mut i64,
+) {
+    session.push_pcm(source, &pcm(*timestamp)).unwrap();
+    *timestamp += 10_000;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the native call consumes one real 10 ms PCM capture block at a time"
+    )]
+    thread::sleep(Duration::from_millis(10));
+}
+
 fn measure(
     session: &mut ProductionSession,
     source: SessionSourceId,
@@ -205,9 +216,7 @@ fn measure(
     // Real native encoding/transport/playout is asynchronous. Pace actual 10-ms
     // capture blocks and allow pipeline history to settle before measurement.
     for block in 0..100 {
-        session.push_pcm(source, &pcm(*timestamp)).unwrap();
-        *timestamp += 10_000;
-        thread::sleep(Duration::from_millis(10));
+        push_at_pcm_cadence(session, source, timestamp);
         if let Some(frame) = session.try_pcm_audio_frame(receiver).unwrap() {
             assert_eq!(frame.channels, 1);
             assert_eq!(frame.samples_per_channel, frame.sample_rate_hz / 100);
@@ -304,9 +313,7 @@ fn migrated_actor_processes_real_pcm_and_retires_its_selected_audio_graph() {
                 Instant::now() < deadline,
                 "installed RTCP packet-loss control was not observed"
             );
-            session.push_pcm(source, &pcm(timestamp)).unwrap();
-            timestamp += 10_000;
-            thread::sleep(Duration::from_millis(10));
+            push_at_pcm_cadence(&mut session, source, &mut timestamp);
             session.try_pcm_audio_frame(receiver).unwrap();
         }
         assert_eq!(

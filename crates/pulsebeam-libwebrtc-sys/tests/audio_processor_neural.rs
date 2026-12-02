@@ -1,33 +1,31 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 struct Calls {
-    adjust: AtomicUsize,
-    initialized: AtomicUsize,
-    reset: AtomicUsize,
-    estimate: AtomicUsize,
-    drops: AtomicUsize,
+    adjust: CallbackCount,
+    initialized: CallbackCount,
+    reset: CallbackCount,
+    estimate: CallbackCount,
+    drops: CallbackCount,
 }
 struct Estimator {
-    calls: Arc<Calls>,
+    calls: Shared<Calls>,
     reject_adjust: bool,
 }
 impl Drop for Estimator {
     fn drop(&mut self) {
-        self.calls.drops.fetch_add(1, Ordering::SeqCst);
+        self.calls.drops.increment(Ordering::SeqCst);
     }
 }
 impl NeuralResidualEchoEstimatorProvider for Estimator {
     fn is_initialized(&mut self) -> Result<bool, String> {
-        self.calls.initialized.fetch_add(1, Ordering::SeqCst);
+        self.calls.initialized.increment(Ordering::SeqCst);
         Ok(true)
     }
     fn adjust_config(&mut self, config: Aec3Suppressor) -> Result<Aec3Suppressor, String> {
-        self.calls.adjust.fetch_add(1, Ordering::SeqCst);
+        self.calls.adjust.increment(Ordering::SeqCst);
         if self.reject_adjust {
             Err("adjust rejected".into())
         } else {
@@ -35,14 +33,14 @@ impl NeuralResidualEchoEstimatorProvider for Estimator {
         }
     }
     fn reset(&mut self) -> Result<(), String> {
-        self.calls.reset.fetch_add(1, Ordering::SeqCst);
+        self.calls.reset.increment(Ordering::SeqCst);
         Ok(())
     }
     fn estimate(
         &mut self,
         input: NeuralEchoEstimateInput<'_>,
     ) -> Result<NeuralEchoEstimate, String> {
-        self.calls.estimate.fetch_add(1, Ordering::SeqCst);
+        self.calls.estimate.increment(Ordering::SeqCst);
         Ok(NeuralEchoEstimate {
             conservative: vec![[0.0; 65]; input.conservative_output_channels],
             unbounded: vec![[0.0; 65]; input.unbounded_output_channels],
@@ -57,7 +55,7 @@ fn config() -> AudioProcessorConfig {
 #[test]
 fn stock_aec3_drives_the_selected_caller_neural_estimator() {
     let env = Environment::builder().build().unwrap();
-    let calls = Arc::new(Calls::default());
+    let calls = Shared::<Calls>::default();
     let estimator = NeuralResidualEchoEstimator::from_provider(Estimator {
         calls: calls.clone(),
         reject_adjust: false,
@@ -98,19 +96,19 @@ fn stock_aec3_drives_the_selected_caller_neural_estimator() {
             AudioProcessingStatus::OK
         );
     }
-    assert!(calls.adjust.load(Ordering::SeqCst) > 0);
-    assert!(calls.initialized.load(Ordering::SeqCst) > 0);
-    assert!(calls.reset.load(Ordering::SeqCst) > 0);
-    assert!(calls.estimate.load(Ordering::SeqCst) > 0);
-    assert_eq!(calls.drops.load(Ordering::SeqCst), 0);
+    assert!(calls.adjust.get(Ordering::SeqCst) > 0);
+    assert!(calls.initialized.get(Ordering::SeqCst) > 0);
+    assert!(calls.reset.get(Ordering::SeqCst) > 0);
+    assert!(calls.estimate.get(Ordering::SeqCst) > 0);
+    assert_eq!(calls.drops.get(Ordering::SeqCst), 0);
     drop(apm);
-    assert_eq!(calls.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.drops.get(Ordering::SeqCst), 1);
     assert_eq!(observer.failure(), None);
 }
 #[test]
 fn rejected_neural_construction_returns_error_and_retires_provider() {
     let env = Environment::builder().build().unwrap();
-    let calls = Arc::new(Calls::default());
+    let calls = Shared::<Calls>::default();
     let estimator = NeuralResidualEchoEstimator::from_provider(Estimator {
         calls: calls.clone(),
         reject_adjust: true,
@@ -121,7 +119,7 @@ fn rejected_neural_construction_returns_error_and_retires_provider() {
         .neural_residual_echo_estimator(estimator)
         .build(&env);
     assert!(matches!(result, Err(AudioProcessorError::CallbackFailed)));
-    assert_eq!(calls.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.drops.get(Ordering::SeqCst), 1);
     assert_eq!(
         observer.failure().unwrap().operation,
         AudioProcessingCustomOperation::AdjustConfig

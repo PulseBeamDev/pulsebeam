@@ -1,17 +1,14 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{atomic::Ordering, mpsc},
     time::Duration,
 };
 
-struct Dropped(Arc<AtomicUsize>);
+struct Dropped(Shared<CallbackCount>);
 impl Drop for Dropped {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
     }
 }
 
@@ -38,7 +35,7 @@ fn default_queue_preserves_signed_infinite_and_precise_delays() {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), bits);
         }
     }
-    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped = Shared::<CallbackCount>::default();
     // Observe real pending-task retirement, not a binding-imposed wait horizon.
     for bits in [60_000_000, i64::MAX] {
         let marker = Dropped(dropped.clone());
@@ -56,7 +53,7 @@ fn default_queue_preserves_signed_infinite_and_precise_delays() {
                 .unwrap()
         );
     }
-    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert_eq!(dropped.get(Ordering::SeqCst), 0);
     let (tx, rx) = mpsc::channel();
     assert!(queue.post(move || {
         let context = TaskQueueContext::current().unwrap();
@@ -72,7 +69,7 @@ fn default_queue_preserves_signed_infinite_and_precise_delays() {
     }));
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
     queue.close();
-    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    assert_eq!(dropped.get(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -82,7 +79,7 @@ fn cooperative_queue_accepts_finite_states_without_autonomous_progress() {
     let mut queue = factory
         .create_queue("finite", QueuePriority::Normal)
         .unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
+    let count = Shared::<CallbackCount>::default();
     for bits in [i64::MIN + 1, -1, 0, 2] {
         let count = count.clone();
         assert!(
@@ -92,7 +89,7 @@ fn cooperative_queue_accepts_finite_states_without_autonomous_progress() {
                     TaskDelayPrecision::High,
                     TaskQueueLocation,
                     move || {
-                        count.fetch_add(1, Ordering::SeqCst);
+                        count.increment(Ordering::SeqCst);
                     }
                 )
                 .unwrap()
@@ -104,7 +101,7 @@ fn cooperative_queue_accepts_finite_states_without_autonomous_progress() {
             Err(BuildEnvironmentError::UnsupportedNativeDelay)
         );
     }
-    let discarded = Arc::new(AtomicUsize::new(0));
+    let discarded = Shared::<CallbackCount>::default();
     let marker = Dropped(discarded.clone());
     // Native void posting silently discards an out-of-domain deadline.
     assert!(
@@ -117,10 +114,10 @@ fn cooperative_queue_accepts_finite_states_without_autonomous_progress() {
             )
             .unwrap()
     );
-    assert_eq!(discarded.load(Ordering::SeqCst), 1);
-    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert_eq!(discarded.get(Ordering::SeqCst), 1);
+    assert_eq!(count.get(Ordering::SeqCst), 0);
     assert_eq!(factory.pump(20).unwrap().dispatched, 3);
-    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(count.get(Ordering::SeqCst), 3);
     clock.advance(Duration::from_micros(2)).unwrap();
     assert_eq!(factory.pump(20).unwrap().dispatched, 1);
     let count_copy = count.clone();
@@ -141,13 +138,13 @@ fn cooperative_queue_accepts_finite_states_without_autonomous_progress() {
                 TaskDelayPrecision::High,
                 TaskQueueLocation,
                 move || {
-                    count_copy.fetch_add(1, Ordering::SeqCst);
+                    count_copy.increment(Ordering::SeqCst);
                 },
             )
             .unwrap();
     }));
     assert_eq!(factory.pump(20).unwrap().dispatched, 2);
-    assert_eq!(count.load(Ordering::SeqCst), 5);
+    assert_eq!(count.get(Ordering::SeqCst), 5);
     queue.close();
 }
 
@@ -171,7 +168,7 @@ fn thread_backend_posts_native_delays_and_retires_pending_work() {
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), bits);
         }
     }
-    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped = Shared::<CallbackCount>::default();
     let marker = Dropped(dropped.clone());
     assert!(
         worker
@@ -200,5 +197,5 @@ fn thread_backend_posts_native_delays_and_retires_pending_work() {
     }));
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
     worker.close();
-    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(dropped.get(Ordering::SeqCst), 1);
 }

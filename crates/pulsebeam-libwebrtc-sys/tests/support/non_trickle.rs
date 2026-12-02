@@ -18,7 +18,10 @@ pub fn gathered_local_description(
             network.deliver(packet.id).unwrap();
         }
         clock.advance(Duration::from_millis(1)).unwrap();
-        // Threaded SDK queues use real timers as well as the simulated clock.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "hybrid fixture advances both the manual clock and real SDK timers"
+        )]
         thread::sleep(Duration::from_millis(1));
     })
 }

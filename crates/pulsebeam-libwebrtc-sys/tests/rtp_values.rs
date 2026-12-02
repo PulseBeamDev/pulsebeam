@@ -119,7 +119,7 @@ fn native_codec_preserves_bytes_collections_and_harmless_metadata() {
         ]
     );
     let feedback = RtcpFeedback::new(RtcpFeedbackType::Nack, RtcpFeedbackMessageType::Pli);
-    codec.set_rtcp_feedback(&[feedback.clone()]);
+    codec.set_rtcp_feedback(std::slice::from_ref(&feedback));
     assert_eq!(codec.rtcp_feedback(), vec![feedback]);
     let copy = codec.clone();
     assert_eq!(copy, codec);
@@ -775,7 +775,10 @@ fn native_header_extension_typed_streams_match_sdk_stringify() {
     assert_eq!(builder.as_bytes(), expected);
     assert_eq!(extension.uri_bytes(), b"x\0\xff");
     assert_eq!(loan.uri_bytes(), b"x\0\xff");
-    assert_eq!(extension.native_string_bytes(), br"[9 x\000\377 (encrypted)]");
+    assert_eq!(
+        extension.native_string_bytes(),
+        br"[9 x\000\377 (encrypted)]"
+    );
     assert!(!expected.contains(&0));
     let mut error = RtcError::new(RtcErrorType::InvalidState);
     {

@@ -1,3 +1,4 @@
+use native_test_support::{CallbackFlag, Shared};
 use pulsebeam_webrtc_sys::{
     Clock, ControlledWorld, Environment, ProductionSession, ProductionSessionConfig,
     RealTimeClockUnavailable, TimeValueError, Timestamp,
@@ -71,19 +72,16 @@ fn native_conversion_and_retained_production_leases() {
 }
 
 fn race_clock_and_hook_acquisition() {
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, Ordering},
-    };
-    let phases = Arc::new(Barrier::new(2));
-    let clock_acquired = Arc::new(AtomicBool::new(false));
+    use std::sync::{Barrier, atomic::Ordering};
+    let phases = Shared::new(Barrier::new(2));
+    let clock_acquired = Shared::<CallbackFlag>::default();
     let worker_phases = phases.clone();
     let worker_acquired = clock_acquired.clone();
     let worker = std::thread::spawn(move || {
         for _ in 0..32 {
             worker_phases.wait();
             let clock = Clock::real_time();
-            worker_acquired.store(clock.is_ok(), Ordering::Release);
+            worker_acquired.set(clock.is_ok(), Ordering::Release);
             worker_phases.wait();
             // Keep the lease live until both acquisitions have been observed.
             worker_phases.wait();
@@ -96,7 +94,7 @@ fn race_clock_and_hook_acquisition() {
         phases.wait();
         let world = ControlledWorld::acquire(42, Duration::ZERO);
         phases.wait();
-        let exactly_one_acquired = world.is_ok() != clock_acquired.load(Ordering::Acquire);
+        let exactly_one_acquired = world.is_ok() != clock_acquired.get(Ordering::Acquire);
         phases.wait();
         drop(world);
         phases.wait();

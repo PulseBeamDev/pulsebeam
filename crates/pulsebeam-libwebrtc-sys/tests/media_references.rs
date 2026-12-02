@@ -125,7 +125,7 @@ fn receiver_streams_preserve_native_bytes_traversal_changes_and_retained_lifetim
         .unwrap();
     let sender = tx.sender();
     let raw_id = b"stream-\xff".to_vec();
-    sender.set_stream_id_bytes(&[raw_id.clone()]);
+    sender.set_stream_id_bytes(std::slice::from_ref(&raw_id));
     negotiate(&left, &right);
     let receiver = right.audio_receivers().unwrap().remove(0);
     assert_eq!(receiver.media_type(), MediaType::Audio);

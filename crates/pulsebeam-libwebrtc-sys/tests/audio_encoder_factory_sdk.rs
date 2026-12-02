@@ -1,14 +1,12 @@
 //! Real SDK caller factory virtual dispatch, not installed-consumer evidence.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioCodecInfo, AudioCodecPairId, AudioCodecSpec, AudioEncoder, AudioEncoderCreationContext,
     AudioEncoderFactory, AudioEncoderFactoryProvider, AudioEncoderFactoryRegistration,
     AudioFactoryError, AudioFactoryFailureKind, AudioFactoryOperation, CodecError, Environment,
     ManualClock, OwnedAudioEncoderOptions, SdpAudioFormat,
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 fn pcm() -> SdpAudioFormat {
     SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1)
 }
@@ -31,18 +29,20 @@ enum Called {
     Query,
     Create,
 }
+type CreationContexts = Shared<CallbackState<Vec<AudioEncoderCreationContext>>>;
+
 struct Provider {
-    calls: Arc<Mutex<Vec<Called>>>,
-    contexts: Arc<Mutex<Vec<AudioEncoderCreationContext>>>,
+    calls: Shared<CallbackState<Vec<Called>>>,
+    contexts: CreationContexts,
     queries: usize,
 }
 impl AudioEncoderFactoryProvider for Provider {
     fn supported_encoders(&mut self) -> Vec<AudioCodecSpec> {
-        self.calls.lock().unwrap().push(Called::Discovery);
+        self.calls.update(|calls| calls.push(Called::Discovery));
         vec![raw_spec()]
     }
     fn query_encoder(&mut self, format: &SdpAudioFormat) -> Option<AudioCodecInfo> {
-        self.calls.lock().unwrap().push(Called::Query);
+        self.calls.update(|calls| calls.push(Called::Query));
         if format.name == b"panic-query" {
             panic!("query callback");
         }
@@ -53,8 +53,9 @@ impl AudioEncoderFactoryProvider for Provider {
         &mut self,
         context: AudioEncoderCreationContext,
     ) -> Result<Option<AudioEncoder>, CodecError> {
-        self.calls.lock().unwrap().push(Called::Create);
-        self.contexts.lock().unwrap().push(context.clone());
+        self.calls.update(|calls| calls.push(Called::Create));
+        self.contexts
+            .update(|contexts| contexts.push(context.clone()));
         match context.format.name.as_slice() {
             b"none" => Ok(None),
             b"error" => Err(CodecError::ConstructionFailed),
@@ -71,11 +72,11 @@ impl AudioEncoderFactoryProvider for Provider {
 }
 fn registration() -> (
     AudioEncoderFactoryRegistration,
-    Arc<Mutex<Vec<Called>>>,
-    Arc<Mutex<Vec<AudioEncoderCreationContext>>>,
+    Shared<CallbackState<Vec<Called>>>,
+    CreationContexts,
 ) {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackState<Vec<Called>>>::default();
+    let contexts = CreationContexts::default();
     (
         AudioEncoderFactoryRegistration::from_provider(Provider {
             calls: calls.clone(),
@@ -102,10 +103,7 @@ fn real_sdk_discovery_and_mutable_query_preserve_bytes_and_some_to_none() {
         registration.query_encoder_via_sdk(&spec.format).unwrap(),
         None
     );
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![Called::Discovery, Called::Query, Called::Query]
-    );
+    calls.read(|calls| assert_eq!(calls, &[Called::Discovery, Called::Query, Called::Query]));
     assert_eq!(registration.failure_observer().failure(), None);
     // Standalone SDK Query can reject after success without cached substitution.
     // This behavior is NOT admitted into the unsafe voice-engine consumer #37.
@@ -125,7 +123,7 @@ fn real_sdk_create_uses_exact_options_and_retains_actual_product_after_factory_d
         .create_via_sdk(&environment, &format, &options)
         .unwrap()
         .unwrap();
-    assert_eq!(*calls.lock().unwrap(), vec![Called::Create]); // No implicit query.
+    calls.read(|calls| assert_eq!(calls, &[Called::Create])); // No implicit query.
     assert_eq!(encoder.sample_rate_hz(), 8000);
     assert_eq!(encoder.channels(), 1);
     // PCM has no Opus multiplier/clock guard. Preserve its actual no-op control.
@@ -135,7 +133,7 @@ fn real_sdk_create_uses_exact_options_and_retains_actual_product_after_factory_d
     let observer = encoder.sdk_failure_observer();
     options.set_payload_type(-1);
     options.set_codec_pair_id(None);
-    let context = contexts.lock().unwrap().remove(0);
+    let context = contexts.update(|contexts| contexts.remove(0));
     assert_eq!(context.options.codec_pair_id().unwrap(), id);
     assert_eq!(context.options.payload_type(), i32::MAX);
     drop(registration);
@@ -198,7 +196,7 @@ fn native_null_rejection_and_panic_have_distinct_per_operation_results() {
             kind: AudioFactoryFailureKind::Panicked,
         })
     );
-    let before = calls.lock().unwrap().len();
+    let before = calls.read(Vec::len);
     assert_eq!(
         registration.query_encoder_via_sdk(&pcm()).err(),
         Some(AudioFactoryError {
@@ -213,12 +211,12 @@ fn native_null_rejection_and_panic_have_distinct_per_operation_results() {
             kind: AudioFactoryFailureKind::Disabled,
         })
     );
-    assert_eq!(calls.lock().unwrap().len(), before);
+    assert_eq!(calls.read(Vec::len), before);
 }
-struct Shared {
+struct SharedProductProvider {
     encoder: AudioEncoder,
 }
-impl AudioEncoderFactoryProvider for Shared {
+impl AudioEncoderFactoryProvider for SharedProductProvider {
     fn supported_encoders(&mut self) -> Vec<AudioCodecSpec> {
         vec![]
     }
@@ -243,7 +241,7 @@ fn sdk_product_refuses_shared_mutable_encoder_without_resetting_original() {
         .unwrap()
         .unwrap();
     assert!(encoder.encode(100, &[0; 80]).unwrap().bytes.is_empty());
-    let registration = AudioEncoderFactoryRegistration::from_provider(Shared {
+    let registration = AudioEncoderFactoryRegistration::from_provider(SharedProductProvider {
         encoder: encoder.clone(),
     });
     assert_eq!(

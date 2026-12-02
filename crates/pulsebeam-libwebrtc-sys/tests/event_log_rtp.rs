@@ -4,7 +4,7 @@ fn packet(uri: &str, extension: &[u8]) -> (Vec<u8>, Vec<RtcEventRtpExtension>) {
     // Two-byte extensions also accommodate the 28-byte HDR color-space value.
     let mut bytes = vec![0x90, 96, 0, 7, 0, 0, 0, 19, 0, 0, 0, 23];
     let size = (2 + extension.len()).div_ceil(4) * 4;
-    bytes.extend_from_slice(&[0x10, 0, (size / 4 >> 8) as u8, (size / 4) as u8]);
+    bytes.extend_from_slice(&[0x10, 0, ((size / 4) >> 8) as u8, (size / 4) as u8]);
     bytes.extend_from_slice(&[1, extension.len() as u8]);
     bytes.extend_from_slice(extension);
     bytes.resize(16 + size, 0);
@@ -484,8 +484,11 @@ fn full_dependency_descriptor_uses_and_returns_typed_external_structure() {
     push_bits(&mut bits, 359, 16);
     bits.resize(bits.len().div_ceil(8) * 8, 0);
     let mut raw = vec![0xc0, 0, 20];
+    let (bytes, remainder) = bits.as_chunks::<8>();
+    assert!(remainder.is_empty());
     raw.extend(
-        bits.chunks_exact(8)
+        bytes
+            .iter()
             .map(|chunk| chunk.iter().fold(0u8, |byte, bit| (byte << 1) | bit)),
     );
     let (bytes, map) = packet(uri, &raw);

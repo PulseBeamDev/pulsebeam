@@ -1,18 +1,16 @@
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
 struct Factory {
-    contexts: Arc<Mutex<Vec<VideoCodecCreationContext>>>,
-    drops: Arc<AtomicUsize>,
-    releases: Arc<AtomicUsize>,
+    contexts: Shared<CallbackState<Vec<VideoCodecCreationContext>>>,
+    drops: Shared<CallbackCount>,
+    releases: Shared<CallbackCount>,
     reject: bool,
 }
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
     }
 }
 impl VideoDecoderFactoryProvider for Factory {
@@ -34,14 +32,14 @@ impl VideoDecoderFactoryProvider for Factory {
         &self,
         context: VideoCodecCreationContext,
     ) -> Result<Box<dyn VideoDecoder>, CodecError> {
-        self.contexts.lock().unwrap().push(context);
+        self.contexts.update(|contexts| contexts.push(context));
         if self.reject {
             return Err(CodecError::ConstructionFailed);
         }
         Ok(Box::new(Decoder(self.releases.clone())))
     }
 }
-struct Decoder(Arc<AtomicUsize>);
+struct Decoder(Shared<CallbackCount>);
 impl VideoDecoder for Decoder {
     fn release_value(&mut self) -> Result<i32, CodecError> {
         self.release()?;
@@ -54,7 +52,7 @@ impl VideoDecoder for Decoder {
         Err(CodecError::InvalidFrame)
     }
     fn release(&mut self) -> Result<(), CodecError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         Ok(())
     }
     fn info(&self) -> VideoDecoderInfo {
@@ -66,9 +64,9 @@ impl VideoDecoder for Decoder {
 }
 #[test]
 fn standalone_decoder_owns_selected_registration_and_exact_creation_context() {
-    let contexts = Arc::new(Mutex::new(Vec::new()));
-    let drops = Arc::new(AtomicUsize::new(0));
-    let releases = Arc::new(AtomicUsize::new(0));
+    let contexts = Shared::<CallbackState<Vec<VideoCodecCreationContext>>>::default();
+    let drops = Shared::<CallbackCount>::default();
+    let releases = Shared::<CallbackCount>::default();
     let factory = VideoDecoderFactoryHandle::from_provider(Factory {
         contexts: contexts.clone(),
         drops: drops.clone(),
@@ -85,15 +83,18 @@ fn standalone_decoder_owns_selected_registration_and_exact_creation_context() {
     drop(factory);
     drop(environment);
     drop(format);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
-    assert_eq!(contexts.lock().unwrap()[0].format.fields(), fields);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
+    assert_eq!(
+        contexts.read(|contexts| contexts[0].format.fields()),
+        fields
+    );
     let info = decoder.info().unwrap();
     assert_eq!(info.fields().implementation_name, b"provider\0info");
     // The deprecated SDK default is a distinct method from GetDecoderInfo.
     assert_eq!(decoder.implementation_name_bytes().unwrap(), b"unknown");
     assert_eq!(decoder.release(), 29);
     assert_eq!(decoder.release(), 29); // Explicit calls are not cached success.
-    assert_eq!(releases.load(Ordering::SeqCst), 2);
+    assert_eq!(releases.get(Ordering::SeqCst), 2);
     assert!(decoder.configure(&OwnedVideoDecoderSettings::default()));
     assert_eq!(
         decoder.info().unwrap().fields().implementation_name,
@@ -101,24 +102,18 @@ fn standalone_decoder_owns_selected_registration_and_exact_creation_context() {
     );
     assert_eq!(decoder.release(), 29);
     drop(decoder);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
+    assert_eq!(releases.get(Ordering::SeqCst), 3);
     assert_eq!(info.fields().implementation_name, b"provider\0info");
-    assert!(
-        contexts.lock().unwrap()[0]
-            .environment
-            .timestamp()
-            .microseconds()
-            .is_ok()
-    );
+    assert!(contexts.read(|contexts| contexts[0].environment.timestamp().microseconds().is_ok()));
 }
 #[test]
 fn caller_creation_rejection_returns_null_without_builtin_fallback() {
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let factory = VideoDecoderFactoryHandle::from_provider(Factory {
-        contexts: Arc::new(Mutex::new(Vec::new())),
+        contexts: Shared::default(),
         drops: drops.clone(),
-        releases: Arc::new(AtomicUsize::new(0)),
+        releases: Shared::default(),
         reject: true,
     })
     .unwrap();
@@ -131,7 +126,7 @@ fn caller_creation_rejection_returns_null_without_builtin_fallback() {
     );
     assert_eq!(factory.failure_observer().unwrap().failure(), None);
     drop(factory);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
 }
 #[test]
 fn observed_builtin_vp8_product_uses_real_sdk_creation_and_info() {

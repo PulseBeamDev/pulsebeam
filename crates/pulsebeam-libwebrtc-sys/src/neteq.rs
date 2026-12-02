@@ -394,8 +394,10 @@ mod tests {
         let clock = Clock::from_provider(provider.clone());
         let environment = Environment::builder().clock_handle(&clock).build().unwrap();
         let calls = provider.0.load(Ordering::SeqCst);
-        let mut config = NetEqConfig::default();
-        config.sample_rate_hz = 16000;
+        let mut config = NetEqConfig {
+            sample_rate_hz: 16000,
+            ..NetEqConfig::default()
+        };
         let mut engine = NetEq::failed(&environment, &config);
         assert!(engine.is_failed());
         assert!(!ffi::neteq_is_stock(engine.inner()));

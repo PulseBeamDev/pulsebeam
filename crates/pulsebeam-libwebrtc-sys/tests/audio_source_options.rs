@@ -28,15 +28,19 @@ fn native_option_values_preserve_all_fields_presence_and_binary_configuration() 
     assert!(description.contains("ns: 0"));
     assert!(!description.contains("adaptor_config"));
 
-    let mut empty_config = AudioSourceOptions::default();
-    empty_config.audio_network_adaptor_config = Some(vec![]);
+    let empty_config = AudioSourceOptions {
+        audio_network_adaptor_config: Some(vec![]),
+        ..Default::default()
+    };
     assert_ne!(empty_config, AudioSourceOptions::default());
     let mut copied = AudioSourceOptions::default();
     copied.set_all(&empty_config);
     assert_eq!(copied.audio_network_adaptor_config, Some(vec![]));
-    let mut explicit = AudioSourceOptions::default();
-    explicit.audio_jitter_buffer_min_delay_ms = Some(0);
-    explicit.echo_cancellation = Some(false);
+    let explicit = AudioSourceOptions {
+        audio_jitter_buffer_min_delay_ms: Some(0),
+        echo_cancellation: Some(false),
+        ..Default::default()
+    };
     copied.set_all(&explicit);
     assert_eq!(copied.audio_jitter_buffer_min_delay_ms, Some(0));
     assert_eq!(copied.echo_cancellation, Some(false));

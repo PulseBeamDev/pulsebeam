@@ -1,11 +1,12 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
     Clock, ClockProvider, ClockTimeBounds, Environment, FiniteTimestamp, MAX_CONTROLLED_TIME,
     ManualClock, NtpTime, SimulatedClock, TimeValueError, Timestamp,
 };
 use std::{
     sync::{
-        Arc, Barrier,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        Barrier,
+        atomic::{AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -19,11 +20,11 @@ fn bounds(minimum: i64, maximum: i64) -> ClockTimeBounds {
 }
 struct Provider {
     time: AtomicI64,
-    calls: AtomicUsize,
+    calls: CallbackCount,
 }
 impl ClockProvider for Provider {
     fn current_time(&self) -> FiniteTimestamp {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.increment(Ordering::SeqCst);
         FiniteTimestamp::from_microseconds(self.time.load(Ordering::SeqCst)).unwrap()
     }
     fn convert_timestamp_to_ntp_time(&self, timestamp: Timestamp) -> NtpTime {
@@ -40,11 +41,11 @@ fn bounds_are_validated_and_existing_unrestricted_provider_values_are_preserved(
         ),
         Err(TimeValueError::OutOfRange)
     );
-    let provider = Arc::new(Provider {
+    let provider = Shared::new(Provider {
         time: AtomicI64::new(0),
-        calls: AtomicUsize::new(0),
+        calls: CallbackCount::default(),
     });
-    let clock = Clock::from_provider(provider.clone());
+    let clock = Clock::from_provider(provider.clone().into_arc());
     assert_eq!(clock.time_bounds(), ClockTimeBounds::all_finite());
     for time in [i64::MIN + 1, -1, 0, 1, i64::MAX - 1] {
         provider.time.store(time, Ordering::SeqCst);
@@ -60,12 +61,12 @@ fn bounds_are_validated_and_existing_unrestricted_provider_values_are_preserved(
 
 #[test]
 fn bounded_provider_retains_native_ownership_and_latches_out_of_range_reads() {
-    let provider = Arc::new(Provider {
+    let provider = Shared::new(Provider {
         time: AtomicI64::new(20),
-        calls: AtomicUsize::new(0),
+        calls: CallbackCount::default(),
     });
-    let weak = Arc::downgrade(&provider);
-    let clock = Clock::from_bounded_provider(provider.clone(), bounds(10, 30));
+    let weak = provider.downgrade();
+    let clock = Clock::from_bounded_provider(provider.clone().into_arc(), bounds(10, 30));
     let mut environment = Environment::builder().clock_handle(&clock).build().unwrap();
     let mut retained = environment.clone();
     assert_eq!(retained.clock_time_bounds(), bounds(10, 30));
@@ -84,10 +85,10 @@ fn bounded_provider_retains_native_ownership_and_latches_out_of_range_reads() {
     provider.time.store(31, Ordering::SeqCst);
     assert_eq!(retained.timestamp().microseconds().unwrap(), 20);
     assert!(clock.has_failed());
-    let calls = provider.calls.load(Ordering::SeqCst);
+    let calls = provider.calls.get(Ordering::SeqCst);
     provider.time.store(25, Ordering::SeqCst);
     assert_eq!(clock.time_in_microseconds(), 20);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(provider.calls.get(Ordering::SeqCst), calls);
     assert!(!clock.current_ntp_time().unwrap().is_valid());
     drop(provider);
     drop(clock);
@@ -129,7 +130,7 @@ fn failure_before_first_success_always_uses_an_in_range_fallback() {
         let out_of_range = Clock::from_bounded_provider(
             Provider {
                 time: AtomicI64::new(100),
-                calls: AtomicUsize::new(0),
+                calls: CallbackCount::default(),
             },
             range,
         );
@@ -141,13 +142,13 @@ fn failure_before_first_success_always_uses_an_in_range_fallback() {
 #[test]
 fn already_entered_callbacks_cannot_publish_out_of_range_time_after_failure() {
     struct RacingProvider {
-        calls: AtomicUsize,
+        calls: CallbackCount,
         entered: Barrier,
         release: Barrier,
     }
     impl ClockProvider for RacingProvider {
         fn current_time(&self) -> FiniteTimestamp {
-            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.calls.increment(Ordering::SeqCst) == 0 {
                 self.entered.wait();
                 self.release.wait();
                 FiniteTimestamp::from_microseconds(23).unwrap()
@@ -159,12 +160,12 @@ fn already_entered_callbacks_cannot_publish_out_of_range_time_after_failure() {
             NtpTime::from_raw(0)
         }
     }
-    let provider = Arc::new(RacingProvider {
-        calls: AtomicUsize::new(0),
+    let provider = Shared::new(RacingProvider {
+        calls: CallbackCount::default(),
         entered: Barrier::new(2),
         release: Barrier::new(2),
     });
-    let clock = Clock::from_bounded_provider(provider.clone(), bounds(17, 30));
+    let clock = Clock::from_bounded_provider(provider.clone().into_arc(), bounds(17, 30));
     let concurrent = clock.clone();
     let reader = std::thread::spawn(move || concurrent.time_in_microseconds());
     provider.entered.wait();
@@ -173,7 +174,7 @@ fn already_entered_callbacks_cannot_publish_out_of_range_time_after_failure() {
     provider.release.wait();
     assert_eq!(reader.join().unwrap(), 23);
     assert_eq!(clock.time_in_microseconds(), 23);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.calls.get(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -221,7 +222,7 @@ fn bounded_simulated_advances_and_environment_copies_keep_the_durable_range() {
 #[test]
 fn bounded_simulated_concurrent_advances_check_and_mutate_atomically() {
     let clock = SimulatedClock::bounded(Timestamp::zero(), bounds(0, 100)).unwrap();
-    let successes = Arc::new(AtomicUsize::new(0));
+    let successes = Shared::<CallbackCount>::default();
     let workers: Vec<_> = (0..4)
         .map(|_| {
             let clock = clock.clone();
@@ -229,7 +230,7 @@ fn bounded_simulated_concurrent_advances_check_and_mutate_atomically() {
             std::thread::spawn(move || {
                 for _ in 0..100 {
                     if clock.advance_microseconds(1).is_ok() {
-                        successes.fetch_add(1, Ordering::SeqCst);
+                        successes.increment(Ordering::SeqCst);
                     }
                     assert!(
                         clock
@@ -243,7 +244,7 @@ fn bounded_simulated_concurrent_advances_check_and_mutate_atomically() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(successes.load(Ordering::SeqCst), 100);
+    assert_eq!(successes.get(Ordering::SeqCst), 100);
     assert_eq!(clock.time_in_microseconds(), 100);
 }
 

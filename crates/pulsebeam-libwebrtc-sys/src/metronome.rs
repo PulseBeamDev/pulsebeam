@@ -101,51 +101,6 @@ impl fmt::Display for MetronomeTickError {
 }
 impl std::error::Error for MetronomeTickError {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    struct Field;
-    impl Drop for Field {
-        fn drop(&mut self) {
-            panic!("payload field cleanup");
-        }
-    }
-    struct Payload(Field);
-    impl Drop for Payload {
-        fn drop(&mut self) {
-            panic!("payload cleanup");
-        }
-    }
-    struct HostileProvider(Arc<AtomicUsize>);
-    impl MetronomeProvider for HostileProvider {
-        fn tick_period(&self) -> TimeDelta {
-            std::panic::panic_any(Payload(Field));
-        }
-    }
-    impl Drop for HostileProvider {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            std::panic::panic_any(Payload(Field));
-        }
-    }
-    #[test]
-    fn hostile_period_and_final_provider_drop_remain_contained() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let metronome = Metronome::from_provider(HostileProvider(drops.clone()));
-        let bridge = metronome.bridge();
-        assert_eq!(metronome_tick_period(&bridge), i64::MAX);
-        assert!(metronome.has_failed());
-        assert_eq!(metronome_tick_period(&bridge), i64::MAX);
-        drop(metronome);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-        drop(bridge);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(!crate::provider_panic::callback_active());
-    }
-}
-
 pub(crate) struct RustMetronome(Option<Metronome>);
 pub(crate) fn metronome_present(source: &RustMetronome) -> bool {
     source.0.is_some()
@@ -196,5 +151,50 @@ pub(crate) fn metronome_request_tick(
     .is_err()
     {
         handle.0.failed.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Field;
+    impl Drop for Field {
+        fn drop(&mut self) {
+            panic!("payload field cleanup");
+        }
+    }
+    struct Payload(Field);
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            panic!("payload cleanup");
+        }
+    }
+    struct HostileProvider(Arc<AtomicUsize>);
+    impl MetronomeProvider for HostileProvider {
+        fn tick_period(&self) -> TimeDelta {
+            std::panic::panic_any(Payload(Field));
+        }
+    }
+    impl Drop for HostileProvider {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::panic::panic_any(Payload(Field));
+        }
+    }
+    #[test]
+    fn hostile_period_and_final_provider_drop_remain_contained() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let metronome = Metronome::from_provider(HostileProvider(drops.clone()));
+        let bridge = metronome.bridge();
+        assert_eq!(metronome_tick_period(&bridge), i64::MAX);
+        assert!(metronome.has_failed());
+        assert_eq!(metronome_tick_period(&bridge), i64::MAX);
+        drop(metronome);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(bridge);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!crate::provider_panic::callback_active());
     }
 }

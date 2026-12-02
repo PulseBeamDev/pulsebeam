@@ -1,3 +1,4 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::{
     AudioEncoderCodecType, AudioEncoderError, AudioEncoderFactory, AudioEncoderOptions,
     AudioEncoderOutput, AudioNetworkAdaptationStatistics, CodecError, Environment, SdpAudioFormat,
@@ -228,28 +229,29 @@ fn opus_bitrate_trial_guard_rejects_only_the_affected_targets() {
 
 #[test]
 fn native_provider_copies_memoize_the_first_field_trial_group() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::Ordering;
     #[derive(Clone)]
-    struct ChangingTrials(Arc<AtomicUsize>);
+    struct ChangingTrials(Shared<CallbackCount>);
     impl pulsebeam_webrtc_sys::FieldTrialsView for ChangingTrials {
         fn lookup(&self, key: &str) -> String {
             if key != "WebRTC-Audio-OpusBitrateMultipliers" {
                 return String::new();
             }
-            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.0.increment(Ordering::SeqCst) == 0 {
                 "Enabled-1-1".into()
             } else {
                 "Enabled-1-1e35".into()
             }
         }
-        fn create_copy(&self) -> Arc<dyn pulsebeam_webrtc_sys::FieldTrialsView> {
-            Arc::new(self.clone())
+        #[allow(
+            clippy::disallowed_types,
+            reason = "FieldTrialsView::create_copy requires an Arc at the SDK boundary"
+        )]
+        fn create_copy(&self) -> std::sync::Arc<dyn pulsebeam_webrtc_sys::FieldTrialsView> {
+            std::sync::Arc::new(self.clone())
         }
     }
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = Shared::<CallbackCount>::default();
     let environment = Environment::builder()
         .field_trials(ChangingTrials(calls.clone()))
         .build()
@@ -269,7 +271,7 @@ fn native_provider_copies_memoize_the_first_field_trial_group() {
         copy.lookup("WebRTC-Audio-OpusBitrateMultipliers"),
         "Enabled-1-1"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.get(Ordering::SeqCst), 1);
     encoder.set_target_bitrate(6000).unwrap();
     assert_eq!(encoder.target_bitrate_bps(), 6000);
 }
@@ -358,11 +360,13 @@ fn allocation_preserves_current_sdk_fields_and_checks_target_domain() {
         .create(&environment, &format, &options)
         .unwrap()
         .unwrap();
-    let mut allocation = BitrateAllocationUpdate::default();
-    allocation.round_trip_time = TimeDelta::minus_infinity();
-    allocation.packet_loss_ratio = f64::NAN;
-    allocation.cwnd_reduce_ratio = f64::INFINITY;
-    allocation.packet_overhead = pulsebeam_webrtc_sys::DataSize::PositiveInfinity;
+    let mut allocation = BitrateAllocationUpdate {
+        round_trip_time: TimeDelta::minus_infinity(),
+        packet_loss_ratio: f64::NAN,
+        cwnd_reduce_ratio: f64::INFINITY,
+        packet_overhead: pulsebeam_webrtc_sys::DataSize::PositiveInfinity,
+        ..Default::default()
+    };
     encoder.on_received_uplink_allocation(allocation).unwrap();
     allocation.target_bitrate = DataRate::BitsPerSecond(-1);
     assert_eq!(

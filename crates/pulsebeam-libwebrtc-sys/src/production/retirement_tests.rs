@@ -1,6 +1,7 @@
 //! Actual graph-role dispatch and reservation error/ordinary Drop regressions.
 use super::*;
 use crate::{ControlledWorld, FieldTrialsView, RtcConfiguration};
+use native_test_support::poll_native_until;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -45,24 +46,14 @@ fn new_marker() -> (Arc<Marker>, Arc<AtomicBool>, Arc<Mutex<Option<ThreadId>>>) 
 }
 fn await_release(released: &AtomicBool) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !released.load(Ordering::SeqCst) {
-        assert!(
-            Instant::now() < deadline,
-            "retired graph retained its creation environment"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    loop {
-        if let Ok(world) = ControlledWorld::acquire(947, Duration::from_secs(3)) {
-            drop(world);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "graph role/production lease outlived retirement"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    poll_native_until(deadline, || released.load(Ordering::SeqCst).then_some(()))
+        .expect("retired graph retained its creation environment");
+    poll_native_until(deadline, || {
+        ControlledWorld::acquire(947, Duration::from_secs(3))
+            .ok()
+            .map(drop)
+    })
+    .expect("graph role/production lease outlived retirement");
 }
 
 #[test]
@@ -156,8 +147,10 @@ fn reservation_failure_releases_constructed_factory_and_ordinary_drop_joins_unus
         let handoff_used = retirement.state.handoff_used.clone();
         // An ordinary binding error must not consume or detach the reserved
         // one-shot worker. It remains idle until normal owner destruction.
-        let mut invalid = RtcConfiguration::default();
-        invalid.ice_candidate_pool_size = -1;
+        let invalid = RtcConfiguration {
+            ice_candidate_pool_size: -1,
+            ..RtcConfiguration::default()
+        };
         assert!(actor.create_peer_with_configuration(invalid).is_err());
         if closed {
             actor.shutdown().unwrap();
@@ -210,13 +203,8 @@ fn caller_owned_native_queue_survives_migrated_actor_final_drop() {
         .expect("actor final Drop blocked on a disjoint caller-owned queue");
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !released.load(Ordering::SeqCst) {
-        assert!(
-            Instant::now() < deadline,
-            "caller queue retained the actor environment after its final Drop"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    poll_native_until(deadline, || released.load(Ordering::SeqCst).then_some(()))
+        .expect("caller queue retained the actor environment after its final Drop");
     assert!(weak.upgrade().is_none());
     let (alive_tx, alive_rx) = mpsc::channel();
     assert!(queue.post(move || alive_tx.send(()).unwrap()));

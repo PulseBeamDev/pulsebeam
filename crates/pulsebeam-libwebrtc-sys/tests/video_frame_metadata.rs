@@ -71,47 +71,51 @@ fn common_metadata_preserves_native_value_domains_and_order() {
 
 #[test]
 fn codec_specific_metadata_preserves_full_storage_and_independent_codec() {
-    let mut vp8 = RtpVideoHeaderVp8::default();
-    vp8.non_reference = true;
-    vp8.picture_id = i16::MIN;
-    vp8.tl0_pic_idx = i16::MAX;
-    vp8.temporal_idx = 217;
-    vp8.layer_sync = true;
-    vp8.key_idx = i32::MIN;
-    vp8.partition_id = i32::MAX;
-    vp8.beginning_of_partition = true;
+    let vp8 = RtpVideoHeaderVp8 {
+        non_reference: true,
+        picture_id: i16::MIN,
+        tl0_pic_idx: i16::MAX,
+        temporal_idx: 217,
+        layer_sync: true,
+        key_idx: i32::MIN,
+        partition_id: i32::MAX,
+        beginning_of_partition: true,
+    };
 
-    let mut vp9 = RtpVideoHeaderVp9::default();
-    vp9.inter_pic_predicted = true;
-    vp9.flexible_mode = true;
-    vp9.beginning_of_frame = true;
-    vp9.end_of_frame = true;
-    vp9.ss_data_available = false;
-    vp9.non_ref_for_inter_layer_pred = true;
-    vp9.picture_id = i16::MIN;
-    vp9.max_picture_id = i16::MAX;
-    vp9.tl0_pic_idx = -1234;
-    vp9.temporal_idx = 219;
-    vp9.spatial_idx = 220;
-    vp9.temporal_up_switch = true;
-    vp9.inter_layer_predicted = true;
-    vp9.gof_idx = 221;
-    // Full metadata domains; these counts are not safe for all consumers.
-    vp9.num_ref_pics = u8::MAX;
-    vp9.pid_diff = [0, u8::MAX, 17];
-    vp9.ref_picture_id = [i16::MIN, i16::MAX, -27];
-    vp9.num_spatial_layers = usize::MAX;
-    vp9.first_active_layer = usize::MAX - 1;
-    vp9.spatial_layer_resolution_present = true;
-    vp9.width = std::array::from_fn(|i| 60000 + i as u16);
-    vp9.height = std::array::from_fn(|i| 50000 + i as u16);
-    vp9.gof.num_frames_in_gof = usize::MAX;
-    vp9.gof.temporal_idx = std::array::from_fn(|i| i as u8);
-    vp9.gof.temporal_up_switch = std::array::from_fn(|i| i % 2 == 0);
-    vp9.gof.num_ref_pics = std::array::from_fn(|i| 255 - i as u8);
-    vp9.gof.pid_diff = std::array::from_fn(|i| [i as u8, 255 - i as u8, 91]);
-    vp9.gof.pid_start = u16::MAX;
-    vp9.end_of_picture = false;
+    let vp9 = RtpVideoHeaderVp9 {
+        inter_pic_predicted: true,
+        flexible_mode: true,
+        beginning_of_frame: true,
+        end_of_frame: true,
+        ss_data_available: false,
+        non_ref_for_inter_layer_pred: true,
+        picture_id: i16::MIN,
+        max_picture_id: i16::MAX,
+        tl0_pic_idx: -1234,
+        temporal_idx: 219,
+        spatial_idx: 220,
+        temporal_up_switch: true,
+        inter_layer_predicted: true,
+        gof_idx: 221,
+        // Full metadata domains; these counts are not safe for all consumers.
+        num_ref_pics: u8::MAX,
+        pid_diff: [0, u8::MAX, 17],
+        ref_picture_id: [i16::MIN, i16::MAX, -27],
+        num_spatial_layers: usize::MAX,
+        first_active_layer: usize::MAX - 1,
+        spatial_layer_resolution_present: true,
+        width: std::array::from_fn(|i| 60000 + i as u16),
+        height: std::array::from_fn(|i| 50000 + i as u16),
+        gof: Vp9GofInfo {
+            num_frames_in_gof: usize::MAX,
+            temporal_idx: std::array::from_fn(|i| i as u8),
+            temporal_up_switch: std::array::from_fn(|i| i % 2 == 0),
+            num_ref_pics: std::array::from_fn(|i| 255 - i as u8),
+            pid_diff: std::array::from_fn(|i| [i as u8, 255 - i as u8, 91]),
+            pid_start: u16::MAX,
+        },
+        end_of_picture: false,
+    };
     let h264 = RtpVideoHeaderH264 {
         nalu_type: u8::MAX,
         packetization_type: H264PacketizationType(3),
@@ -152,8 +156,10 @@ fn codec_specific_metadata_preserves_full_storage_and_independent_codec() {
 
 #[test]
 fn native_header_init_and_gof_operations_preserve_untouched_storage() {
-    let mut vp8 = RtpVideoHeaderVp8::default();
-    vp8.partition_id = 99;
+    let mut vp8 = RtpVideoHeaderVp8 {
+        partition_id: 99,
+        ..Default::default()
+    };
     vp8.init();
     assert_eq!(vp8, RtpVideoHeaderVp8::default());
     assert!(vp8.sdk_equals(&vp8.clone()));
@@ -172,14 +178,18 @@ fn native_header_init_and_gof_operations_preserve_untouched_storage() {
     assert_eq!(vp9.gof.pid_start, 19);
     assert_eq!(vp9.gof.pid_diff[254], [20, 21, 22]);
 
-    let mut target = Vp9GofInfo::default();
-    target.num_frames_in_gof = usize::MAX;
-    target.pid_start = 123;
+    let mut target = Vp9GofInfo {
+        num_frames_in_gof: usize::MAX,
+        pid_start: 123,
+        ..Default::default()
+    };
     target.pid_diff[0] = [51, 52, 53];
     target.temporal_idx[254] = 211;
-    let mut source = Vp9GofInfo::default();
-    source.num_frames_in_gof = 1;
-    source.pid_start = 456;
+    let mut source = Vp9GofInfo {
+        num_frames_in_gof: 1,
+        pid_start: 456,
+        ..Default::default()
+    };
     source.temporal_idx[0] = 9;
     source.temporal_up_switch[0] = true;
     source.num_ref_pics[0] = 2;
@@ -259,8 +269,10 @@ fn native_equality_consumes_only_its_actual_selected_prefixes() {
     other.set_dependencies(Some(vec![]));
     assert_eq!(other.equals(&VideoFrameMetadata::new()), Ok(false));
 
-    let mut gof = Vp9GofInfo::default();
-    gof.num_frames_in_gof = usize::MAX;
+    let mut gof = Vp9GofInfo {
+        num_frames_in_gof: usize::MAX,
+        ..Default::default()
+    };
     let mut other_gof = gof.clone();
     other_gof.pid_start = 1;
     assert_eq!(gof.sdk_equals(&other_gof), Ok(false));
@@ -283,9 +295,11 @@ fn native_equality_consumes_only_its_actual_selected_prefixes() {
     other_gof.num_ref_pics[0] = 0;
     assert_eq!(gof.sdk_equals(&other_gof), Ok(false));
 
-    let mut spatial = RtpVideoHeaderVp9::default();
-    spatial.ss_data_available = true;
-    spatial.num_spatial_layers = usize::MAX;
+    let mut spatial = RtpVideoHeaderVp9 {
+        ss_data_available: true,
+        num_spatial_layers: usize::MAX,
+        ..Default::default()
+    };
     assert_eq!(spatial.sdk_equals(&spatial), Ok(true)); // resolution absent
     spatial.spatial_layer_resolution_present = true;
     assert!(matches!(

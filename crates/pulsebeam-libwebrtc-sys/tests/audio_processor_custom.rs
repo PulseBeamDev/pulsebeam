@@ -1,8 +1,6 @@
+use native_test_support::{CallbackCount, CallbackFlag, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
 fn stream() -> AudioProcessingStream {
     AudioProcessingStream {
@@ -25,8 +23,8 @@ fn initialize(p: &mut AudioProcessingModule) {
 }
 
 struct Post {
-    reject: Arc<AtomicBool>,
-    drops: Arc<AtomicUsize>,
+    reject: CallbackFlag,
+    drops: Shared<CallbackCount>,
 }
 impl AudioProcessingCustomProcessorProvider for Post {
     fn initialize(&mut self, rate: i32, channels: i32) -> Result<(), String> {
@@ -39,7 +37,7 @@ impl AudioProcessingCustomProcessorProvider for Post {
         for sample in audio.samples_mut() {
             *sample += 250.0;
         }
-        if self.reject.swap(false, Ordering::SeqCst) {
+        if self.reject.replace(false, Ordering::SeqCst) {
             Err("reject this frame".into())
         } else {
             Ok(())
@@ -51,16 +49,16 @@ impl AudioProcessingCustomProcessorProvider for Post {
 }
 impl Drop for Post {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
     }
 }
 
 #[test]
 fn capture_post_changes_native_pcm_after_environment_retirement() {
     let env = Environment::builder().build().unwrap();
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let processor = AudioProcessingCustomProcessor::from_provider(Post {
-        reject: Arc::new(AtomicBool::new(false)),
+        reject: CallbackFlag::new(false),
         drops: drops.clone(),
     });
     let observer = processor.failure_observer();
@@ -70,7 +68,7 @@ fn capture_post_changes_native_pcm_after_environment_retirement() {
         .unwrap();
     initialize(&mut apm);
     drop(env);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
     // The standalone owner is deliberately !Send. Installation is the separate
     // consuming SDK handoff; do not widen that contract just to move this test.
     let mut pcm = vec![1000; 167];
@@ -81,7 +79,7 @@ fn capture_post_changes_native_pcm_after_environment_retirement() {
     assert_eq!(&pcm[..160], &[1250; 160]);
     assert_eq!(&pcm[160..], &[1000; 7]);
     drop(apm);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
     assert_eq!(observer.failure(), None);
 }
 
@@ -90,8 +88,8 @@ fn rejected_capture_and_render_callbacks_preserve_public_pcm_and_allow_later_fra
     for render in [false, true] {
         let env = Environment::builder().build().unwrap();
         let processor = AudioProcessingCustomProcessor::from_provider(Post {
-            reject: Arc::new(AtomicBool::new(true)),
-            drops: Arc::new(AtomicUsize::new(0)),
+            reject: CallbackFlag::new(true),
+            drops: Shared::<CallbackCount>::default(),
         });
         let observer = processor.failure_observer();
         let builder = BuiltinAudioProcessorBuilder::default();
@@ -166,8 +164,8 @@ fn analyzer_failure_is_not_successful_unchanged_audio() {
     );
 }
 
-struct EchoFactory(Arc<AtomicUsize>);
-struct Echo(Arc<AtomicUsize>);
+struct EchoFactory(Shared<CallbackCount>);
+struct Echo(Shared<CallbackCount>);
 impl EchoControlFactoryProvider for EchoFactory {
     fn create<'a>(
         &mut self,
@@ -206,7 +204,7 @@ impl EchoControlProvider for Echo {
     ) -> Result<(), String> {
         assert_eq!(audio.as_read().bands(), 1);
         audio.channel_mut(0).unwrap().fill(123.0);
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         Ok(())
     }
     fn process_capture_with_linear(
@@ -240,7 +238,7 @@ impl EchoControlProvider for Echo {
 #[test]
 fn caller_echo_factory_is_selected_even_with_config_echo_disabled() {
     let env = Environment::builder().build().unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = Shared::<CallbackCount>::default();
     let factory = EchoControlFactory::from_provider(EchoFactory(calls.clone()));
     let observer = factory.failure_observer().unwrap();
     let mut apm = BuiltinAudioProcessorBuilder::default()
@@ -258,7 +256,7 @@ fn caller_echo_factory_is_selected_even_with_config_echo_disabled() {
         AudioProcessingStatus::OK
     );
     assert_eq!(capture, vec![123; 160]);
-    assert!(calls.load(Ordering::SeqCst) > 0);
+    assert!(calls.get(Ordering::SeqCst) > 0);
     drop(apm);
     assert_eq!(observer.failure(), None);
 }

@@ -225,13 +225,19 @@ pub fn run() -> Observation {
     let stereo = &outputs[19].frame.samples;
     assert!(
         stereo
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .all(|s| s[0] > 1000 && s[1].abs() < 100),
         "both sources must contribute to the native stereo sum"
     );
     let single = &outputs[39].frame.samples;
     assert!(
-        single.chunks_exact(2).all(|s| s[0] > 0 && s[0] == s[1]),
+        single
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|s| s[0] > 0 && s[0] == s[1]),
         "remaining mono source must survive as native stereo output"
     );
     Observation { outputs, events }

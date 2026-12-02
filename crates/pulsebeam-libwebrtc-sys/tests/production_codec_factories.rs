@@ -1,13 +1,11 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
-struct Encoder(Arc<AtomicUsize>);
+struct Encoder(Shared<CallbackCount>);
 impl Drop for Encoder {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
     }
 }
 impl VideoEncoderFactoryProvider for Encoder {
@@ -37,7 +35,7 @@ impl VideoEncoderFactoryProvider for Encoder {
 }
 #[test]
 fn explicitly_selected_actor_factories_keep_capabilities_and_registration_through_migration() {
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let encoder = VideoEncoderFactoryHandle::from_provider(Encoder(drops.clone())).unwrap();
     let decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
     let audio_encoder = AudioEncoderFactory::builtin().unwrap();
@@ -53,7 +51,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
     drop(decoder);
     drop(audio_encoder);
     drop(audio_decoder);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
     let peer = session.create_peer(PeerConfiguration::default()).unwrap();
     std::thread::spawn(move || {
         let capabilities = session
@@ -88,7 +86,7 @@ fn explicitly_selected_actor_factories_keep_capabilities_and_registration_throug
     })
     .join()
     .unwrap();
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
 }
 #[test]
 fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
@@ -117,7 +115,7 @@ fn absent_audio_choice_selects_stock_pcm_and_conflicting_input_is_rejected() {
 }
 #[test]
 fn public_builder_provider_conveniences_install_the_selected_registration() {
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let decoder = VideoDecoderFactoryHandle::builtin().unwrap();
     let session = ProductionSession::builder(ProductionSessionConfig::default())
         .video_decoder_factory(&decoder)
@@ -125,16 +123,16 @@ fn public_builder_provider_conveniences_install_the_selected_registration() {
         .unwrap()
         .build()
         .unwrap();
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
     drop(session);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
     let factory = PeerConnectionFactory::builder()
         .video_decoder_factory(decoder)
         .video_encoder_provider(Encoder(drops.clone()))
         .unwrap()
         .build()
         .unwrap();
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
     drop(factory);
-    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert_eq!(drops.get(Ordering::SeqCst), 2);
 }

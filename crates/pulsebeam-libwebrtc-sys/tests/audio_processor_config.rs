@@ -189,7 +189,7 @@ fn gc2_uses_actual_fp_operations_not_an_arbitrary_db_cap() {
 
 #[test]
 fn gc2_exact_admitted_boundary_runs_native_history_and_refuses_next_float() {
-    let boundary = 90.308_998_699_194_36_f32;
+    let boundary = 90.309_f32;
     let mut c = AudioProcessorConfig::default();
     c.gain_controller2.enabled = true;
     c.gain_controller2.adaptive_digital.enabled = true;

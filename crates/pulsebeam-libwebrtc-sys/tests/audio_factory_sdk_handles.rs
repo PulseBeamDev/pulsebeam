@@ -1,5 +1,6 @@
 //! Persistent standalone SDK caller factories. Real PCM products and owning
 //! contexts, not peer/NetEq installation or caller-codec adaptation evidence.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioCodecInfo, AudioCodecPairId, AudioCodecSpec, AudioDecoder, AudioDecoderCreationContext,
     AudioDecoderFactory, AudioDecoderFactoryProvider, AudioDecoderFactoryRegistration,
@@ -8,13 +9,7 @@ use pulsebeam_webrtc_sys::{
     AudioFactoryOperation, CallerAudioDecoderFactory, CallerAudioEncoderFactory, CodecError,
     Environment, ManualClock, OwnedAudioEncoderOptions, SdpAudioFormat,
 };
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
 fn pcm() -> SdpAudioFormat {
     SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1)
 }
@@ -36,41 +31,40 @@ fn error(operation: AudioFactoryOperation, kind: AudioFactoryFailureKind) -> Aud
 }
 #[derive(Default)]
 struct EncoderEvidence {
-    calls: Mutex<Vec<&'static str>>,
-    contexts: Mutex<Vec<AudioEncoderCreationContext>>,
-    drops: AtomicUsize,
-    handles: Mutex<Option<(CallerAudioEncoderFactory, CallerAudioEncoderFactory)>>,
-    reentries: Mutex<Vec<AudioFactoryError>>,
+    calls: CallbackState<Vec<&'static str>>,
+    contexts: CallbackState<Vec<AudioEncoderCreationContext>>,
+    drops: CallbackCount,
+    handles: CallbackState<Option<(CallerAudioEncoderFactory, CallerAudioEncoderFactory)>>,
+    reentries: CallbackState<Vec<AudioFactoryError>>,
 }
 struct EncoderProvider {
-    evidence: Arc<EncoderEvidence>,
+    evidence: Shared<EncoderEvidence>,
     queries: usize,
 }
 impl Drop for EncoderProvider {
     fn drop(&mut self) {
-        self.evidence.drops.fetch_add(1, Ordering::SeqCst);
+        self.evidence.drops.increment(Ordering::SeqCst);
     }
 }
 impl AudioEncoderFactoryProvider for EncoderProvider {
     fn supported_encoders(&mut self) -> Vec<AudioCodecSpec> {
-        self.evidence.calls.lock().unwrap().push("discovery");
+        self.evidence.calls.update(|calls| calls.push("discovery"));
         vec![declaration()]
     }
     fn query_encoder(&mut self, format: &SdpAudioFormat) -> Option<AudioCodecInfo> {
-        self.evidence.calls.lock().unwrap().push("query");
+        self.evidence.calls.update(|calls| calls.push("query"));
         if format.name == b"panic" {
             panic!("persistent Query");
         }
         if format.name == b"reenter" {
-            let handles = self.evidence.handles.lock().unwrap();
-            let (same, other) = handles.as_ref().unwrap();
-            let first = same.query_encoder(&pcm()).unwrap_err();
-            let second = other.supported_encoders().unwrap_err();
-            self.evidence
-                .reentries
-                .lock()
-                .unwrap()
-                .extend([first, second]);
+            self.evidence.handles.read(|handles| {
+                let (same, other) = handles.as_ref().unwrap();
+                let first = same.query_encoder(&pcm()).unwrap_err();
+                let second = other.supported_encoders().unwrap_err();
+                self.evidence
+                    .reentries
+                    .update(|errors| errors.extend([first, second]));
+            });
         }
         self.queries += 1;
         (self.queries % 2 == 1).then(|| declaration().info)
@@ -79,8 +73,10 @@ impl AudioEncoderFactoryProvider for EncoderProvider {
         &mut self,
         context: AudioEncoderCreationContext,
     ) -> Result<Option<AudioEncoder>, CodecError> {
-        self.evidence.calls.lock().unwrap().push("create");
-        self.evidence.contexts.lock().unwrap().push(context.clone());
+        self.evidence.calls.update(|calls| calls.push("create"));
+        self.evidence
+            .contexts
+            .update(|contexts| contexts.push(context.clone()));
         match context.format.name.as_slice() {
             b"none" => Ok(None),
             b"error" => Err(CodecError::ConstructionFailed),
@@ -92,8 +88,8 @@ impl AudioEncoderFactoryProvider for EncoderProvider {
         }
     }
 }
-fn encoder_registration() -> (AudioEncoderFactoryRegistration, Arc<EncoderEvidence>) {
-    let evidence = Arc::new(EncoderEvidence::default());
+fn encoder_registration() -> (AudioEncoderFactoryRegistration, Shared<EncoderEvidence>) {
+    let evidence = Shared::new(EncoderEvidence::default());
     (
         AudioEncoderFactoryRegistration::from_provider(EncoderProvider {
             evidence: evidence.clone(),
@@ -104,19 +100,19 @@ fn encoder_registration() -> (AudioEncoderFactoryRegistration, Arc<EncoderEviden
 }
 #[derive(Default)]
 struct DecoderEvidence {
-    calls: Mutex<Vec<&'static str>>,
-    contexts: Mutex<Vec<AudioDecoderCreationContext>>,
-    pairs: Mutex<Vec<Option<AudioCodecPairId>>>,
-    drops: AtomicUsize,
-    handles: Mutex<Option<(CallerAudioDecoderFactory, CallerAudioDecoderFactory)>>,
-    reentries: Mutex<Vec<AudioFactoryError>>,
+    calls: CallbackState<Vec<&'static str>>,
+    contexts: CallbackState<Vec<AudioDecoderCreationContext>>,
+    pairs: CallbackState<Vec<Option<AudioCodecPairId>>>,
+    drops: CallbackCount,
+    handles: CallbackState<Option<(CallerAudioDecoderFactory, CallerAudioDecoderFactory)>>,
+    reentries: CallbackState<Vec<AudioFactoryError>>,
 }
 struct DecoderProvider {
-    evidence: Arc<DecoderEvidence>,
+    evidence: Shared<DecoderEvidence>,
 }
 impl Drop for DecoderProvider {
     fn drop(&mut self) {
-        self.evidence.drops.fetch_add(1, Ordering::SeqCst);
+        self.evidence.drops.increment(Ordering::SeqCst);
     }
 }
 impl DecoderProvider {
@@ -124,7 +120,9 @@ impl DecoderProvider {
         &mut self,
         context: AudioDecoderCreationContext,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.evidence.contexts.lock().unwrap().push(context.clone());
+        self.evidence
+            .contexts
+            .update(|contexts| contexts.push(context.clone()));
         match context.format.name.as_slice() {
             b"none" => Ok(None),
             b"error" => Err(CodecError::ConstructionFailed),
@@ -137,18 +135,21 @@ impl DecoderProvider {
 }
 impl AudioDecoderFactoryProvider for DecoderProvider {
     fn supported_decoders(&mut self) -> Vec<AudioCodecSpec> {
-        self.evidence.calls.lock().unwrap().push("discovery");
+        self.evidence.calls.update(|calls| calls.push("discovery"));
         vec![declaration()]
     }
     fn is_supported_decoder(&mut self, format: &SdpAudioFormat) -> bool {
-        self.evidence.calls.lock().unwrap().push("support");
+        self.evidence.calls.update(|calls| calls.push("support"));
         if format.name == b"reenter" {
-            let handles = self.evidence.handles.lock().unwrap();
-            let (same, other) = handles.as_ref().unwrap();
-            self.evidence.reentries.lock().unwrap().extend([
-                same.is_supported_decoder(&pcm()).unwrap_err(),
-                other.supported_decoders().unwrap_err(),
-            ]);
+            self.evidence.handles.read(|handles| {
+                let (same, other) = handles.as_ref().unwrap();
+                self.evidence.reentries.update(|errors| {
+                    errors.extend([
+                        same.is_supported_decoder(&pcm()).unwrap_err(),
+                        other.supported_decoders().unwrap_err(),
+                    ])
+                });
+            });
         }
         false
     }
@@ -156,7 +157,7 @@ impl AudioDecoderFactoryProvider for DecoderProvider {
         &mut self,
         context: AudioDecoderCreationContext,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.evidence.calls.lock().unwrap().push("current");
+        self.evidence.calls.update(|calls| calls.push("current"));
         self.product(context)
     }
     fn create_with_codec_pair_id(
@@ -164,13 +165,15 @@ impl AudioDecoderFactoryProvider for DecoderProvider {
         context: AudioDecoderCreationContext,
         pair: Option<AudioCodecPairId>,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.evidence.calls.lock().unwrap().push("compatibility");
-        self.evidence.pairs.lock().unwrap().push(pair);
+        self.evidence
+            .calls
+            .update(|calls| calls.push("compatibility"));
+        self.evidence.pairs.update(|pairs| pairs.push(pair));
         self.product(context)
     }
 }
-fn decoder_registration() -> (AudioDecoderFactoryRegistration, Arc<DecoderEvidence>) {
-    let evidence = Arc::new(DecoderEvidence::default());
+fn decoder_registration() -> (AudioDecoderFactoryRegistration, Shared<DecoderEvidence>) {
+    let evidence = Shared::new(DecoderEvidence::default());
     (
         AudioDecoderFactoryRegistration::from_provider(DecoderProvider {
             evidence: evidence.clone(),
@@ -185,11 +188,11 @@ fn persistent_encoder_retains_registration_and_exact_per_call_inputs_after_migra
     let (registration, evidence) = encoder_registration();
     let factory = registration.sdk_factory();
     let alias = factory.clone();
-    assert!(evidence.calls.lock().unwrap().is_empty()); // No constructor callback.
+    assert!(evidence.calls.read(Vec::is_empty)); // No constructor callback.
     let observer = factory.failure_observer();
     drop(registration);
     drop(factory);
-    assert_eq!(evidence.drops.load(Ordering::SeqCst), 0);
+    assert_eq!(evidence.drops.get(Ordering::SeqCst), 0);
     let clock = ManualClock::new(Duration::from_millis(13)).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
     let clock2 = ManualClock::new(Duration::from_millis(31)).unwrap();
@@ -245,24 +248,24 @@ fn persistent_encoder_retains_registration_and_exact_per_call_inputs_after_migra
     })
     .join()
     .unwrap();
-    assert_eq!(evidence.drops.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        *evidence.calls.lock().unwrap(),
-        vec!["discovery", "query", "query", "create", "create"]
-    );
-    let contexts = evidence.contexts.lock().unwrap();
-    assert_eq!(
-        contexts[0].environment.timestamp().microseconds().unwrap(),
-        13000
-    );
-    assert_eq!(
-        contexts[1].environment.timestamp().microseconds().unwrap(),
-        31000
-    );
-    assert_eq!(contexts[0].options.payload_type(), i32::MAX);
-    assert_eq!(contexts[0].options.codec_pair_id().unwrap(), expected_pair);
-    assert_eq!(contexts[1].options.payload_type(), -1);
-    assert!(contexts[1].options.codec_pair_id().is_none());
+    assert_eq!(evidence.drops.get(Ordering::SeqCst), 1);
+    evidence
+        .calls
+        .read(|calls| assert_eq!(calls, &["discovery", "query", "query", "create", "create"]));
+    evidence.contexts.read(|contexts| {
+        assert_eq!(
+            contexts[0].environment.timestamp().microseconds().unwrap(),
+            13000
+        );
+        assert_eq!(
+            contexts[1].environment.timestamp().microseconds().unwrap(),
+            31000
+        );
+        assert_eq!(contexts[0].options.payload_type(), i32::MAX);
+        assert_eq!(contexts[0].options.codec_pair_id().unwrap(), expected_pair);
+        assert_eq!(contexts[1].options.payload_type(), -1);
+        assert!(contexts[1].options.codec_pair_id().is_none());
+    });
     assert_eq!(observer.failure(), None);
 }
 #[test]
@@ -272,7 +275,7 @@ fn persistent_decoder_preserves_both_overloads_pairs_contexts_and_frame_retentio
     let (registration, evidence) = decoder_registration();
     let factory = registration.sdk_factory();
     drop(registration);
-    assert!(evidence.calls.lock().unwrap().is_empty());
+    assert!(evidence.calls.read(Vec::is_empty));
     assert_eq!(factory.supported_decoders().unwrap(), vec![declaration()]);
     let format = declaration().format;
     assert!(!factory.is_supported_decoder(&format).unwrap());
@@ -290,10 +293,9 @@ fn persistent_decoder_preserves_both_overloads_pairs_contexts_and_frame_retentio
             .unwrap()
             .is_some()
     );
-    assert_eq!(
-        *evidence.pairs.lock().unwrap(),
-        vec![Some(pair.clone()), None]
-    );
+    evidence
+        .pairs
+        .read(|pairs| assert_eq!(pairs, &[Some(pair.clone()), None]));
     // Generate genuine PCM payload, not a substitute wire-codec fixture.
     let encoder = AudioEncoderFactory::builtin()
         .unwrap()
@@ -317,23 +319,25 @@ fn persistent_decoder_preserves_both_overloads_pairs_contexts_and_frame_retentio
     drop(environment);
     drop(clock);
     drop(pair);
-    assert_eq!(evidence.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.drops.get(Ordering::SeqCst), 1);
+    evidence.calls.read(|calls| {
+        assert_eq!(
+            calls,
+            &[
+                "discovery",
+                "support",
+                "current",
+                "compatibility",
+                "compatibility"
+            ]
+        )
+    });
     assert_eq!(
-        *evidence.calls.lock().unwrap(),
-        vec![
-            "discovery",
-            "support",
-            "current",
-            "compatibility",
-            "compatibility"
-        ]
-    );
-    assert_eq!(
-        evidence.contexts.lock().unwrap()[0]
+        evidence.contexts.read(|contexts| contexts[0]
             .environment
             .timestamp()
             .microseconds()
-            .unwrap(),
+            .unwrap()),
         9000
     );
     std::thread::spawn(move || {
@@ -379,7 +383,7 @@ fn receipts_do_not_turn_callback_rejection_into_null_or_contaminate_later_operat
         Some(declaration().info)
     );
     assert_eq!(factory.failure_observer().failure(), Some(first));
-    assert_eq!(evidence.calls.lock().unwrap().len(), 4);
+    assert_eq!(evidence.calls.read(Vec::len), 4);
     let (registration, _) = decoder_registration();
     let factory = registration.sdk_factory();
     assert!(
@@ -405,52 +409,60 @@ fn same_registration_reentry_via_same_or_different_sdk_handle_is_pre_mutex() {
     let (registration, evidence) = encoder_registration();
     let first = registration.sdk_factory();
     let other = registration.sdk_factory();
-    *evidence.handles.lock().unwrap() = Some((first.clone(), other.clone()));
+    evidence
+        .handles
+        .update(|slot| *slot = Some((first.clone(), other.clone())));
     assert!(
         first
             .query_encoder(&SdpAudioFormat::new(b"reenter".to_vec(), 0, 0))
             .unwrap()
             .is_some()
     );
-    assert_eq!(
-        *evidence.reentries.lock().unwrap(),
-        vec![
-            error(
-                AudioFactoryOperation::QueryEncoder,
-                AudioFactoryFailureKind::ReentrantCall
-            ),
-            error(
-                AudioFactoryOperation::SupportedEncoders,
-                AudioFactoryFailureKind::ReentrantCall
-            )
-        ]
-    );
-    evidence.handles.lock().unwrap().take(); // Break application's temporary strong cycle.
+    evidence.reentries.read(|reentries| {
+        assert_eq!(
+            reentries,
+            &[
+                error(
+                    AudioFactoryOperation::QueryEncoder,
+                    AudioFactoryFailureKind::ReentrantCall
+                ),
+                error(
+                    AudioFactoryOperation::SupportedEncoders,
+                    AudioFactoryFailureKind::ReentrantCall
+                )
+            ]
+        )
+    });
+    evidence.handles.update(Option::take); // Break application's temporary strong cycle.
     assert!(!first.failure_observer().is_disabled());
     assert_eq!(first.query_encoder(&pcm()).unwrap(), None);
     let (registration, evidence) = decoder_registration();
     let first = registration.sdk_factory();
     let other = registration.sdk_factory();
-    *evidence.handles.lock().unwrap() = Some((first.clone(), other.clone()));
+    evidence
+        .handles
+        .update(|slot| *slot = Some((first.clone(), other.clone())));
     assert!(
         !first
             .is_supported_decoder(&SdpAudioFormat::new(b"reenter".to_vec(), 0, 0))
             .unwrap()
     );
-    assert_eq!(
-        *evidence.reentries.lock().unwrap(),
-        vec![
-            error(
-                AudioFactoryOperation::IsSupportedDecoder,
-                AudioFactoryFailureKind::ReentrantCall
-            ),
-            error(
-                AudioFactoryOperation::SupportedDecoders,
-                AudioFactoryFailureKind::ReentrantCall
-            )
-        ]
-    );
-    evidence.handles.lock().unwrap().take();
+    evidence.reentries.read(|reentries| {
+        assert_eq!(
+            reentries,
+            &[
+                error(
+                    AudioFactoryOperation::IsSupportedDecoder,
+                    AudioFactoryFailureKind::ReentrantCall
+                ),
+                error(
+                    AudioFactoryOperation::SupportedDecoders,
+                    AudioFactoryFailureKind::ReentrantCall
+                )
+            ]
+        )
+    });
+    evidence.handles.update(Option::take);
     assert_eq!(first.supported_decoders().unwrap(), vec![declaration()]);
 }
 #[test]
@@ -476,13 +488,13 @@ fn persistent_callback_panic_disables_clones_and_preserves_original_failure_obse
             AudioFactoryFailureKind::Disabled
         ))
     );
-    assert_eq!(evidence.calls.lock().unwrap().len(), 1);
+    assert_eq!(evidence.calls.read(Vec::len), 1);
     drop(registration);
     drop(factory);
     drop(alias);
     assert_eq!(observer.failure(), Some(first));
     assert!(observer.is_disabled());
-    assert_eq!(evidence.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.drops.get(Ordering::SeqCst), 1);
     let (registration, evidence) = decoder_registration();
     let factory = registration.sdk_factory();
     let environment = Environment::builder().build().unwrap();
@@ -506,7 +518,7 @@ fn persistent_callback_panic_disables_clones_and_preserves_original_failure_obse
             AudioFactoryFailureKind::Disabled
         ))
     );
-    assert_eq!(evidence.calls.lock().unwrap().len(), 1);
+    assert_eq!(evidence.calls.read(Vec::len), 1);
 }
 #[test]
 fn persistent_concurrent_calls_keep_independent_receipts_and_serialized_provider_state() {
@@ -548,7 +560,7 @@ fn persistent_concurrent_calls_keep_independent_receipts_and_serialized_provider
     for thread in threads {
         thread.join().unwrap();
     }
-    assert_eq!(evidence.calls.lock().unwrap().len(), 12);
+    assert_eq!(evidence.calls.read(Vec::len), 12);
     assert!(!factory.failure_observer().is_disabled());
     assert_eq!(factory.supported_encoders().unwrap(), vec![declaration()]);
 }

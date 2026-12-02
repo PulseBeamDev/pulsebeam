@@ -1,8 +1,6 @@
+use native_test_support::{CallbackCount, CallbackFlag, CallbackPhase, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Trace {
@@ -22,12 +20,18 @@ enum Trace {
 }
 #[derive(Default)]
 struct State {
-    trace: Mutex<Vec<Trace>>,
-    mode: AtomicU8,
-    drops: AtomicUsize,
-    panic_drop: AtomicBool,
+    trace: CallbackState<Vec<Trace>>,
+    mode: CallbackPhase,
+    drops: CallbackCount,
+    panic_drop: CallbackFlag,
 }
-struct Recorder(Arc<State>);
+impl State {
+    fn saw(&self, event: &Trace) -> bool {
+        self.trace.read(|events| events.contains(event))
+    }
+}
+
+struct Recorder(Shared<State>);
 fn audio(op: AudioProcessingDumpOperation, a: AudioProcessingDumpSamples<'_>) -> Trace {
     use AudioProcessingDumpSamples as A;
     match a {
@@ -94,13 +98,13 @@ impl AudioProcessingDumpProvider for Recorder {
             E::RuntimeSetting(s) => Trace::Runtime(s),
             E::Config(c) => Trace::Config(c.clone()),
         };
-        self.0.trace.lock().unwrap().push(trace);
-        let mode = self.0.mode.load(Ordering::Acquire);
+        self.0.trace.update(|events| events.push(trace));
+        let mode = self.0.mode.get(Ordering::Acquire);
         if ((mode == 1 || mode == 2 || mode == 6) && op == O::CaptureInput)
             || (mode == 3 && op == O::Initialize)
             || (mode == 4 && op == O::RenderStream)
         {
-            self.0.mode.store(0, Ordering::Release);
+            self.0.mode.set(0, Ordering::Release);
             if mode == 2 {
                 panic!("dump callback panic");
             }
@@ -114,18 +118,18 @@ impl AudioProcessingDumpProvider for Recorder {
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.0.drops.fetch_add(1, Ordering::Release);
-        if self.0.panic_drop.load(Ordering::Acquire) {
+        self.0.drops.increment(Ordering::Release);
+        if self.0.panic_drop.get(Ordering::Acquire) {
             panic!("dump provider drop panic");
         }
     }
 }
 fn dump() -> (
     AudioProcessingDump,
-    Arc<State>,
+    Shared<State>,
     AudioProcessingDumpFailureObserver,
 ) {
-    let state = Arc::new(State::default());
+    let state = Shared::<State>::default();
     let dump = AudioProcessingDump::from_provider(Recorder(state.clone()));
     let observer = dump.failure_observer();
     (dump, state, observer)
@@ -150,7 +154,7 @@ fn unique_dump_observes_actual_capture_config_optional_state_and_runtime_values(
     let mut p = processor(2.0);
     let (d, state, observer) = dump();
     p.attach_aec_dump(d).unwrap();
-    assert_eq!(state.drops.load(Ordering::Acquire), 0);
+    assert_eq!(state.drops.get(Ordering::Acquire), 0);
     let mut pcm = vec![1000; 160];
     pcm.extend([777; 7]);
     assert_eq!(
@@ -159,7 +163,7 @@ fn unique_dump_observes_actual_capture_config_optional_state_and_runtime_values(
     );
     assert_eq!(&pcm[..160], &[2000; 160]);
     assert_eq!(&pcm[160..], &[777; 7]);
-    let trace = state.trace.lock().unwrap().clone();
+    let trace = state.trace.read(Clone::clone);
     assert!(trace.iter().any(|e| matches!(e, Trace::Config(c) if c.pre_amplifier_enabled && c.pre_amplifier_fixed_gain_factor == 2.0 && c.api_config_string == p.configuration().to_native_string().as_bytes())));
     assert!(
         trace
@@ -201,7 +205,7 @@ fn unique_dump_observes_actual_capture_config_optional_state_and_runtime_values(
             .unwrap()
     );
     p.process_interleaved(stream(1), &mut pcm).unwrap();
-    let trace = state.trace.lock().unwrap().clone();
+    let trace = state.trace.read(Clone::clone);
     assert!(trace.contains(&Trace::Runtime(
         AudioProcessingRuntimeSetting::CompressionGainDb(19)
     )));
@@ -215,7 +219,7 @@ fn unique_dump_observes_actual_capture_config_optional_state_and_runtime_values(
         keypress: true
     })));
     drop(p);
-    assert_eq!(state.drops.load(Ordering::Acquire), 1);
+    assert_eq!(state.drops.get(Ordering::Acquire), 1);
     assert_eq!(observer.failure_count(), 0);
     assert_eq!(observer.failure(), None);
 }
@@ -235,7 +239,7 @@ fn float_mono_and_render_pointer_overloads_preserve_channel_rows_and_native_dime
         AudioProcessingStatus::OK
     );
     assert_eq!(&output[320..], &[9.0; 7]);
-    let trace = state.trace.lock().unwrap().clone();
+    let trace = state.trace.read(Clone::clone);
     // The pin emits one MonoView callback per capture channel, not a
     // combined AudioFrameView. Preserve the actual overload and row order.
     let inputs: Vec<_> = trace
@@ -274,28 +278,14 @@ fn float_mono_and_render_pointer_overloads_preserve_channel_rows_and_native_dime
             .unwrap(),
         AudioProcessingStatus::OK
     );
-    assert!(state.trace.lock().unwrap().contains(&Trace::Audio(
-        O::RenderStream,
-        3,
-        2,
-        160,
-        vec![],
-        input
-    )));
+    assert!(state.saw(&Trace::Audio(O::RenderStream, 3, 2, 160, vec![], input)));
     let mut integers = vec![1; 160];
     integers.extend([2; 160]);
     p.process_reverse_interleaved(stream(2), &mut integers)
         .unwrap();
     // This pin actually swaps these two arguments for int16 render callbacks.
     // Preserve the native callback values, never infer/repair stream metadata.
-    assert!(state.trace.lock().unwrap().contains(&Trace::Audio(
-        O::RenderStream,
-        0,
-        160,
-        2,
-        integers,
-        vec![]
-    )));
+    assert!(state.saw(&Trace::Audio(O::RenderStream, 0, 160, 2, integers, vec![])));
 }
 
 #[test]
@@ -305,7 +295,7 @@ fn callback_refusal_and_panics_are_local_errors_without_pcm_publication_or_stale
         let mut p = processor(2.0);
         let (d, state, observer) = dump();
         p.attach_aec_dump(d).unwrap();
-        state.mode.store(mode, Ordering::Release);
+        state.mode.set(mode, Ordering::Release);
         let original = vec![1000; 167];
         let mut pcm = original.clone();
         assert_eq!(
@@ -315,7 +305,7 @@ fn callback_refusal_and_panics_are_local_errors_without_pcm_publication_or_stale
         assert_eq!(pcm, original);
         // SDK void callbacks cannot abort DSP. It really produced 2000, but
         // the wrapper withheld that result instead of claiming successful PCM.
-        assert!(state.trace.lock().unwrap().contains(&Trace::Audio(
+        assert!(state.saw(&Trace::Audio(
             O::CaptureOutput,
             0,
             1,
@@ -352,19 +342,19 @@ fn planar_and_analyze_failures_do_not_publish_successful_audio_or_status() {
     let input = vec![0.125; 160];
     let original = vec![7.25; 169];
     let mut output = original.clone();
-    state.mode.store(1, Ordering::Release);
+    state.mode.set(1, Ordering::Release);
     assert_eq!(
         p.process_planar(stream(1), &input, stream(1), &mut output),
         Err(AudioProcessorError::CallbackFailed)
     );
     assert_eq!(output, original);
-    state.mode.store(4, Ordering::Release);
+    state.mode.set(4, Ordering::Release);
     assert_eq!(
         p.process_reverse_planar(stream(1), &input, stream(1), &mut output),
         Err(AudioProcessorError::CallbackFailed)
     );
     assert_eq!(output, original);
-    state.mode.store(4, Ordering::Release);
+    state.mode.set(4, Ordering::Release);
     assert_eq!(
         p.analyze_reverse_planar(stream(1), &input),
         Err(AudioProcessorError::CallbackFailed)
@@ -383,7 +373,7 @@ fn planar_and_analyze_failures_do_not_publish_successful_audio_or_status() {
 fn attach_failure_does_not_roll_back_ownership_and_drop_panics_are_observable() {
     let mut p = processor(1.0);
     let (d, first, observer) = dump();
-    first.mode.store(3, Ordering::Release);
+    first.mode.set(3, Ordering::Release);
     assert_eq!(
         p.attach_aec_dump(d),
         Err(AudioProcessorError::CallbackFailed)
@@ -394,18 +384,18 @@ fn attach_failure_does_not_roll_back_ownership_and_drop_panics_are_observable() 
     );
     let mut pcm = vec![1000; 160];
     p.process_interleaved(stream(1), &mut pcm).unwrap();
-    assert!(first.trace.lock().unwrap().contains(&Trace::Capture));
-    first.panic_drop.store(true, Ordering::Release);
+    assert!(first.saw(&Trace::Capture));
+    first.panic_drop.set(true, Ordering::Release);
     let (second_dump, second, second_observer) = dump();
     assert_eq!(
         p.attach_aec_dump(second_dump),
         Err(AudioProcessorError::CallbackFailed)
     );
-    assert_eq!(first.drops.load(Ordering::Acquire), 1);
+    assert_eq!(first.drops.get(Ordering::Acquire), 1);
     assert_eq!(observer.failure_count(), 2);
     p.process_interleaved(stream(1), &mut pcm).unwrap();
-    assert!(second.trace.lock().unwrap().contains(&Trace::Capture));
-    second.panic_drop.store(true, Ordering::Release);
+    assert!(second.saw(&Trace::Capture));
+    second.panic_drop.set(true, Ordering::Release);
     assert_eq!(
         p.detach_aec_dump(),
         Err(AudioProcessorError::CallbackFailed)
@@ -415,12 +405,12 @@ fn attach_failure_does_not_roll_back_ownership_and_drop_panics_are_observable() 
         AudioProcessingDumpOperation::Destroy
     );
     p.detach_aec_dump().unwrap();
-    assert_eq!(second.drops.load(Ordering::Acquire), 1);
+    assert_eq!(second.drops.get(Ordering::Acquire), 1);
     let (last_dump, last, last_observer) = dump();
-    last.panic_drop.store(true, Ordering::Release);
+    last.panic_drop.set(true, Ordering::Release);
     p.attach_aec_dump(last_dump).unwrap();
     drop(p);
-    assert_eq!(last.drops.load(Ordering::Acquire), 1);
+    assert_eq!(last.drops.get(Ordering::Acquire), 1);
     assert_eq!(
         last_observer.failure().unwrap().operation,
         AudioProcessingDumpOperation::Destroy
@@ -430,9 +420,9 @@ fn attach_failure_does_not_roll_back_ownership_and_drop_panics_are_observable() 
 #[test]
 fn unattached_owner_drop_is_contained_and_native_config_values_preserve_bytes_and_nan() {
     let (d, state, observer) = dump();
-    state.panic_drop.store(true, Ordering::Release);
+    state.panic_drop.set(true, Ordering::Release);
     drop(d);
-    assert_eq!(state.drops.load(Ordering::Acquire), 1);
+    assert_eq!(state.drops.get(Ordering::Acquire), 1);
     assert_eq!(observer.failure_count(), 1);
     let mut a = AudioProcessingDumpConfig::default();
     assert!(!a.aec_enabled);

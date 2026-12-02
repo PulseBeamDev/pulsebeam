@@ -197,8 +197,10 @@ fn legacy_server_uri_and_plan_b_remain_native_options() {
 #[test]
 fn certificate_resources_survive_native_readback_and_actor_migration() {
     let certificate = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
-    let mut config = RtcConfiguration::default();
-    config.always_negotiate_data_channels = true;
+    let mut config = RtcConfiguration {
+        always_negotiate_data_channels: true,
+        ..Default::default()
+    };
     config.options.certificates.push(certificate.clone());
     let mut actor = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
     let peer = actor

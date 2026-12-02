@@ -1,15 +1,17 @@
 #![cfg(all(feature = "native", target_os = "linux"))]
 //! Native option ownership and explicit limitations, without opening hardware.
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicI64, Ordering};
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize whole native tests and recover after a test panics"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct ClockSource {
-    time: Arc<AtomicI64>,
-    drops: Arc<AtomicUsize>,
+    time: Shared<AtomicI64>,
+    drops: Shared<CallbackCount>,
 }
 impl ClockProvider for ClockSource {
     fn current_time(&self) -> FiniteTimestamp {
@@ -21,13 +23,13 @@ impl ClockProvider for ClockSource {
 }
 impl Drop for ClockSource {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
     }
 }
-struct NeverAllocate(Arc<AtomicUsize>);
+struct NeverAllocate(Shared<CallbackCount>);
 impl DesktopMemoryFactory for NeverAllocate {
     fn create_shared_memory(&mut self, _: usize) -> Option<DesktopMemory> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         None
     }
 }
@@ -35,8 +37,8 @@ impl DesktopMemoryFactory for NeverAllocate {
 #[test]
 fn desktop_options_keep_actual_selected_clock_and_reject_unconsumed_memory_factory() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let time = Arc::new(AtomicI64::new(42_000));
-    let drops = Arc::new(AtomicUsize::new(0));
+    let time = Shared::new(AtomicI64::new(42_000));
+    let drops = Shared::<CallbackCount>::default();
     let clock = Clock::from_provider(ClockSource {
         time: time.clone(),
         drops: drops.clone(),
@@ -68,7 +70,7 @@ fn desktop_options_keep_actual_selected_clock_and_reject_unconsumed_memory_facto
         PeerErrorKind::InvalidParameter
     );
     assert_eq!(copy.settings().unwrap(), settings);
-    let requests = Arc::new(AtomicUsize::new(0));
+    let requests = Shared::<CallbackCount>::default();
     let memory = DesktopMemoryFactoryHandle::new(NeverAllocate(requests.clone()));
     for kind in [
         DesktopCaptureKind::Screen,
@@ -82,25 +84,25 @@ fn desktop_options_keep_actual_selected_clock_and_reject_unconsumed_memory_facto
         assert_eq!(error.kind, PeerErrorKind::UnsupportedOperation);
         assert!(error.message.contains("do not consume SharedMemoryFactory"));
     }
-    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.get(Ordering::SeqCst), 0);
     assert!(!memory.has_failed());
     assert_eq!(options.clock_time_us().unwrap(), 42_000);
     let utility = options.clock().unwrap();
     drop((factory, clock, options));
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
     time.store(43_000, Ordering::SeqCst);
     assert_eq!(copy.clock_time_us().unwrap(), 43_000);
     assert_eq!(utility.current_time().microseconds().unwrap(), 43_000);
     drop(copy);
-    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.get(Ordering::SeqCst), 0);
     drop(utility);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
 }
 
-struct Observer(Arc<AtomicUsize>);
+struct Observer(Shared<CallbackCount>);
 impl CameraInitializationObserver for Observer {
     fn on_initialized(&mut self, _: CameraInitializationStatus) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
     }
 }
 
@@ -126,7 +128,7 @@ fn camera_option_copies_preserve_selection_without_unsafe_pipewire_init_or_fallb
             .kind,
         PeerErrorKind::InvalidState
     );
-    let calls = Arc::new(AtomicUsize::new(0));
+    let calls = Shared::<CallbackCount>::default();
     let observer = CameraInitializationObserverHandle::new(Observer(calls.clone()));
     if selected.allow_pipewire == Some(true) {
         let error = options.initialize(Some(&observer)).err().unwrap();
@@ -166,7 +168,7 @@ fn camera_option_copies_preserve_selection_without_unsafe_pipewire_init_or_fallb
         None,
         "unsupported initialization must not synthesize SDK success"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.get(Ordering::SeqCst), 0);
     assert!(!observer.has_failed());
     assert_eq!(options.settings().unwrap(), selected);
     drop(factory);

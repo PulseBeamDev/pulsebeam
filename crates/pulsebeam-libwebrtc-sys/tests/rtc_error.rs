@@ -7,7 +7,8 @@ fn native_rtc_error_factories_fields_and_assignment() {
     assert!(RtcError::default().is_ok());
     assert!(RtcError::success().is_ok());
     assert_eq!(RtcError::new(RtcErrorType::SyntaxError).message(), "");
-    let factories: [(fn(&str) -> RtcError, RtcErrorType); 11] = [
+    type Factory = fn(&str) -> RtcError;
+    let factories: [(Factory, RtcErrorType); 11] = [
         (
             |message| RtcError::invalid_parameter(message),
             RtcErrorType::InvalidParameter,

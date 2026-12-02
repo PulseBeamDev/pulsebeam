@@ -1,30 +1,4 @@
 //! Reusable owning SDK environment composition.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn sdk_factory_defaults_are_fresh_but_selected_utilities_preserve_identity() {
-        let factory = EnvironmentFactory::new();
-        let first = factory.create().unwrap();
-        let second = factory.create().unwrap();
-        assert!(!ffi::environment_queue_factory_identity_matches(
-            first.native(),
-            second.native()
-        ));
-        let selected = EnvironmentFactory::from_environment(&first).unwrap();
-        let copy = selected.clone().create().unwrap();
-        assert!(ffi::environment_queue_factory_identity_matches(
-            first.native(),
-            copy.native()
-        ));
-        assert!(ffi::environment_clock_identity_matches(
-            first.native(),
-            copy.native()
-        ));
-        fn shared<T: Send + Sync>() {}
-        shared::<EnvironmentFactory>();
-    }
-}
 use super::*;
 
 fn bounds(value: crate::ClockTimeBounds, monotonic: bool) -> ffi::FfiClockTimeBounds {
@@ -305,5 +279,32 @@ impl EnvironmentFactory {
         self.clock_handle.take();
         self.queues.take();
         self.randomness.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sdk_factory_defaults_are_fresh_but_selected_utilities_preserve_identity() {
+        let factory = EnvironmentFactory::new();
+        let first = factory.create().unwrap();
+        let second = factory.create().unwrap();
+        assert!(!ffi::environment_queue_factory_identity_matches(
+            first.native(),
+            second.native()
+        ));
+        let selected = EnvironmentFactory::from_environment(&first).unwrap();
+        let copy = selected.clone().create().unwrap();
+        assert!(ffi::environment_queue_factory_identity_matches(
+            first.native(),
+            copy.native()
+        ));
+        assert!(ffi::environment_clock_identity_matches(
+            first.native(),
+            copy.native()
+        ));
+        fn shared<T: Send + Sync>() {}
+        shared::<EnvironmentFactory>();
     }
 }

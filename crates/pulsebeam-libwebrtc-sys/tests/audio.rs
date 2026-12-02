@@ -1,8 +1,13 @@
-use std::{net::Ipv4Addr, thread, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[path = "support/non_trickle.rs"]
 mod non_trickle;
 
+use native_test_support::poll_native_until;
 use pulsebeam_webrtc_sys::{
     AudioFrameError, AudioPcmFrame, Environment, ManualClock, OperationId, PeerConfiguration,
     PeerConnection, PeerConnectionEvent, PeerConnectionFactory, PeerErrorKind,
@@ -408,14 +413,13 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
                 )
             );
         }
-        if let Some(frame) = sink.try_next_frame() {
-            if frame
+        if let Some(frame) = sink.try_next_frame()
+            && frame
                 .samples
                 .iter()
                 .any(|sample| sample.unsigned_abs() > 2000)
-            {
-                received = Some(frame);
-            }
+        {
+            received = Some(frame);
         }
         // A playout pull may produce concealment before the first RTP packet.
         // Wait for an actual native source observation, not merely any PCM frame.
@@ -485,17 +489,17 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
     assert_eq!(dtmf.duration_ms(), 40);
     assert_eq!(dtmf.inter_tone_gap_ms(), 30);
     assert_eq!(dtmf.comma_delay_ms(), 30);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut tones = Vec::new();
-    while tones.len() < 8 && std::time::Instant::now() < deadline {
+    let _ = poll_native_until(deadline, || {
         while let Some(event) = dtmf.take_tone_change() {
             tones.push((event.tone, event.remaining_tones));
         }
         while let Some(packet) = network.next_packet() {
             network.deliver(packet.id).unwrap();
         }
-        thread::sleep(Duration::from_millis(1));
-    }
+        (tones.len() >= 8).then_some(())
+    });
     assert_eq!(
         tones,
         vec![
@@ -515,12 +519,12 @@ fn decoded_audio_sink_receives_headless_pcm_over_negotiated_peer() {
     assert!(dtmf.register_observer(std::num::NonZeroUsize::new(1).unwrap()));
     assert_eq!(dtmf.insert_tones("", 40, 30), Ok(true));
     assert_eq!(dtmf.comma_delay_ms(), 2000);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut dropped = 0;
-    while dropped == 0 && std::time::Instant::now() < deadline {
-        dropped += dtmf.take_dropped_tone_changes();
-        thread::sleep(Duration::from_millis(1));
-    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let dropped = poll_native_until(deadline, || {
+        let dropped = dtmf.take_dropped_tone_changes();
+        (dropped != 0).then_some(dropped)
+    })
+    .unwrap_or_default();
     assert_eq!(dropped, 1);
     assert_eq!(
         dtmf.take_tone_change().unwrap(),

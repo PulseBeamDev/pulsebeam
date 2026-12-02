@@ -1,3 +1,4 @@
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::{
     AudioCodecPairId, AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioSpeechType,
     CodecError, DecodableAudioFrame, Environment, FieldTrials, SdpAudioFormat,
@@ -245,7 +246,7 @@ fn frame_shared_readers_race_decode_but_only_one_attempt_enters_native() {
         .create(&env, &SdpAudioFormat::new(b"PCMA".to_vec(), 8000, 1))
         .unwrap()
         .unwrap();
-    let frame = std::sync::Arc::new(
+    let frame = Shared::new(
         decoder
             .parse_payload(vec![0xd5; 160], 0)
             .unwrap()

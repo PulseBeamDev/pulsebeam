@@ -1,7 +1,8 @@
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 
-struct Factory(Arc<Mutex<Vec<Option<String>>>>);
+struct Factory(Shared<CallbackState<Vec<Option<String>>>>);
 impl VideoEncoderFactory for Factory {
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         vec![VideoCodecFormat::new("VP8")]
@@ -15,7 +16,7 @@ impl VideoEncoderFactory for Factory {
         mode: Option<&str>,
         _: Option<VideoResolution>,
     ) -> CodecSupport {
-        self.0.lock().unwrap().push(mode.map(str::to_owned));
+        self.0.update(|calls| calls.push(mode.map(str::to_owned)));
         CodecSupport {
             supported: mode.is_none(),
             power_efficient: mode == Some(""),
@@ -32,7 +33,7 @@ impl Drop for PanickingPayload {
         panic!("panic-payload destructor");
     }
 }
-struct PanickingFactory(Arc<std::sync::atomic::AtomicUsize>);
+struct PanickingFactory(Shared<CallbackCount>);
 impl VideoEncoderFactory for PanickingFactory {
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         std::panic::panic_any(PanickingPayload)
@@ -51,14 +52,14 @@ impl VideoEncoderFactory for PanickingFactory {
 }
 impl Drop for PanickingFactory {
     fn drop(&mut self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         panic!("factory destructor");
     }
 }
 
 #[test]
 fn factory_callback_and_destructor_panics_do_not_cross_cxx() {
-    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dropped = Shared::<CallbackCount>::default();
     let factory = VideoEncoderFactoryHandle::new(PanickingFactory(dropped.clone())).unwrap();
     assert!(factory.try_supported_format_values().is_err());
     // Failure stays observable rather than becoming a fabricated empty list.
@@ -70,10 +71,10 @@ fn factory_callback_and_destructor_panics_do_not_cross_cxx() {
             .supported
     );
     drop(factory);
-    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(dropped.get(Ordering::SeqCst), 1);
 }
 
-struct PanickingDecoderFactory(Arc<std::sync::atomic::AtomicUsize>);
+struct PanickingDecoderFactory(Shared<CallbackCount>);
 impl VideoDecoderFactory for PanickingDecoderFactory {
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         std::panic::panic_any(PanickingPayload)
@@ -92,13 +93,13 @@ impl VideoDecoderFactory for PanickingDecoderFactory {
 }
 impl Drop for PanickingDecoderFactory {
     fn drop(&mut self) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         panic!("decoder factory destructor");
     }
 }
 #[test]
 fn decoder_factory_panics_do_not_cross_cxx() {
-    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dropped = Shared::<CallbackCount>::default();
     let factory = VideoDecoderFactoryHandle::new(PanickingDecoderFactory(dropped.clone())).unwrap();
     assert!(factory.try_supported_format_values().is_err());
     assert!(factory.try_supported_format_values().is_err());
@@ -108,12 +109,12 @@ fn decoder_factory_panics_do_not_cross_cxx() {
             .supported
     );
     drop(factory);
-    assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(dropped.get(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn actual_factory_query_preserves_absent_present_empty_and_present_mode() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Shared::<CallbackState<Vec<Option<String>>>>::default();
     let factory = VideoEncoderFactoryHandle::new(Factory(calls.clone())).unwrap();
     let format = VideoCodecFormat::new("VP8");
     assert_eq!(factory.supported_format_values()[0].fields().name, b"VP8");
@@ -127,8 +128,7 @@ fn actual_factory_query_preserves_absent_present_empty_and_present_mode() {
     let specified = factory.query_support(&format, Some("L1T1"), None);
     assert!(!specified.supported);
     assert!(!specified.power_efficient);
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![None, Some("".into()), Some("L1T1".into())]
-    );
+    calls.read(|calls| {
+        assert_eq!(*calls, vec![None, Some("".into()), Some("L1T1".into())]);
+    });
 }

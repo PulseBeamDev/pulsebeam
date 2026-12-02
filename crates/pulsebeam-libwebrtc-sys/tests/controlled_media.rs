@@ -4,17 +4,19 @@ mod isolated;
 #[path = "support/mixed_h264.rs"]
 mod mixed_h264;
 
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     time::Duration,
 };
 
-static CONTROLLED_TEST: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize process-wide controlled-world tests even after a test panics"
+)]
+static CONTROLLED_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct UnavailableVp8;
 impl VideoDecoderFactory for UnavailableVp8 {
@@ -106,36 +108,41 @@ struct WireCapture {
 
 #[derive(Default)]
 struct DrivenMetronome {
-    now_us: AtomicU64,
-    requests: AtomicUsize,
-    periods: AtomicUsize,
-    pending: Mutex<Vec<(u64, MetronomeTick)>>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "publish the 64-bit virtual clock independently of the pending-tick lock"
+    )]
+    now_us: std::sync::atomic::AtomicU64,
+    requests: CallbackCount,
+    periods: CallbackCount,
+    pending: CallbackState<Vec<(u64, MetronomeTick)>>,
 }
-struct DrivenProvider(Arc<DrivenMetronome>);
+struct DrivenProvider(Shared<DrivenMetronome>);
 impl MetronomeProvider for DrivenProvider {
     fn tick_period(&self) -> TimeDelta {
-        self.0.periods.fetch_add(1, Ordering::Relaxed);
+        self.0.periods.increment(Ordering::Relaxed);
         TimeDelta::from_millis(10).unwrap()
     }
     fn request_call_on_next_tick(&mut self, tick: MetronomeTick) {
         assert!(TaskQueueContext::current().unwrap().is_current());
-        self.0.requests.fetch_add(1, Ordering::Relaxed);
+        self.0.requests.increment(Ordering::Relaxed);
         let deadline = self.0.now_us.load(Ordering::Relaxed) + 10_000;
-        self.0.pending.lock().unwrap().push((deadline, tick));
+        self.0
+            .pending
+            .update(|pending| pending.push((deadline, tick)));
     }
 }
 impl DrivenMetronome {
     fn drive(&self, time: Duration) {
         let now = time.as_micros() as u64;
         self.now_us.store(now, Ordering::Relaxed);
-        let ready: Vec<_> = {
-            let mut pending = self.pending.lock().unwrap();
+        let ready = self.pending.update(|pending| {
             let (ready, remaining): (Vec<_>, Vec<_>) = pending
                 .drain(..)
                 .partition(|(deadline, _)| *deadline <= now);
             *pending = remaining;
             ready
-        };
+        });
         for (_, tick) in ready {
             tick.signal().unwrap();
         }
@@ -145,7 +152,7 @@ impl DrivenMetronome {
 #[derive(Default)]
 struct Observations {
     impaired: bool,
-    metronomes: Vec<Arc<DrivenMetronome>>,
+    metronomes: Vec<Shared<DrivenMetronome>>,
     link_sequence: u64,
     pending_packets: Vec<(Duration, u64, bool)>,
     retired: bool,
@@ -194,7 +201,7 @@ impl Observations {
                 let sequence = self.link_sequence;
                 // Fixed-seed external fixture policy, not a library policy.
                 let random = sequence.wrapping_mul(6364136223846793005).wrapping_add(159);
-                if sequence % 23 == 0 {
+                if sequence.is_multiple_of(23) {
                     network.drop_packet(packet.id).unwrap();
                     self.trace
                         .events
@@ -202,7 +209,7 @@ impl Observations {
                 } else {
                     let deadline = now + Duration::from_millis(5 + (random >> 32) % 26);
                     self.pending_packets
-                        .push((deadline, packet.id, sequence % 13 == 0));
+                        .push((deadline, packet.id, sequence.is_multiple_of(13)));
                     self.trace.events.push(format!(
                         "{}:link:{sequence}:schedule:{}",
                         now.as_micros(),
@@ -288,12 +295,6 @@ impl Observations {
                     }
                     PeerConnectionEvent::SignalingStateChanged(state) => {
                         format!("signaling:{state:?}")
-                    }
-                    PeerConnectionEvent::IceConnectionStateChanged(state) => {
-                        format!("ice-connection:{state:?}")
-                    }
-                    PeerConnectionEvent::StandardizedIceConnectionStateChanged(state) => {
-                        format!("standardized-ice-connection:{state:?}")
                     }
                     PeerConnectionEvent::Track(transceiver) => {
                         let receiver = transceiver.receiver();
@@ -616,28 +617,28 @@ impl DeclaredOpusSource {
 
 #[derive(Default)]
 struct InstalledLog {
-    active_outputs: AtomicUsize,
-    headers: Arc<Mutex<Vec<Vec<u8>>>>,
-    incoming: Mutex<Option<RtcEvent>>,
-    outgoing: Mutex<Option<RtcEvent>>,
-    configs: Mutex<Vec<RtcEventStreamConfig>>,
-    creations: AtomicUsize,
-    drops: AtomicUsize,
-    stops: AtomicUsize,
+    active_outputs: CallbackCount,
+    headers: Shared<CallbackState<Vec<Vec<u8>>>>,
+    incoming: CallbackState<Option<RtcEvent>>,
+    outgoing: CallbackState<Option<RtcEvent>>,
+    configs: CallbackState<Vec<RtcEventStreamConfig>>,
+    creations: CallbackCount,
+    drops: CallbackCount,
+    stops: CallbackCount,
 }
-struct InstalledLogFactory(Arc<InstalledLog>);
+struct InstalledLogFactory(Shared<InstalledLog>);
 struct InstalledLogger {
-    audit: Arc<InstalledLog>,
-    output: Mutex<Option<EventLogOutput>>,
+    audit: Shared<InstalledLog>,
+    output: CallbackState<Option<EventLogOutput>>,
 }
-struct InstalledOutput(Arc<Mutex<Vec<Vec<u8>>>>);
+struct InstalledOutput(Shared<CallbackState<Vec<Vec<u8>>>>);
 impl RtcEventLogFactory for InstalledLogFactory {
     fn create(&self, environment: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
         assert!(environment.timestamp().microseconds().unwrap() >= 10_000_000);
-        self.0.creations.fetch_add(1, Ordering::SeqCst);
+        self.0.creations.increment(Ordering::SeqCst);
         Box::new(InstalledLogger {
             audit: self.0.clone(),
-            output: Mutex::new(None),
+            output: CallbackState::default(),
         })
     }
 }
@@ -646,32 +647,36 @@ impl EventLogOutputSink for InstalledOutput {
         true
     }
     fn write(&mut self, bytes: &[u8]) -> bool {
-        self.0.lock().unwrap().push(bytes.to_vec());
+        self.0.update(|headers| headers.push(bytes.to_vec()));
         true
     }
 }
 impl RtcEventLogger for InstalledLogger {
     fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        let mut selected = self.output.lock().unwrap();
-        if selected.is_some() {
-            return false;
-        }
-        *selected = Some(output);
-        self.audit.active_outputs.fetch_add(1, Ordering::SeqCst);
-        true
+        let mut output = Some(output);
+        self.output.update(|selected| {
+            if selected.is_some() {
+                return false;
+            }
+            *selected = output.take();
+            self.audit.active_outputs.increment(Ordering::SeqCst);
+            true
+        })
     }
     fn stop(&self) {
-        if let Some(mut output) = self.output.lock().unwrap().take() {
-            output.flush();
-            self.audit.active_outputs.fetch_sub(1, Ordering::SeqCst);
-        }
-        self.audit.stops.fetch_add(1, Ordering::SeqCst);
+        self.output.update(|selected| {
+            if let Some(mut output) = selected.take() {
+                output.flush();
+                self.audit.active_outputs.decrement(Ordering::SeqCst);
+            }
+        });
+        self.audit.stops.increment(Ordering::SeqCst);
     }
     fn log(&self, event: RtcEvent) {
         let (packet, slot) = match event.data() {
             RtcEventData::AudioSendStreamConfig(config)
             | RtcEventData::AudioReceiveStreamConfig(config) => {
-                self.audit.configs.lock().unwrap().push(config);
+                self.audit.configs.update(|configs| configs.push(config));
                 return;
             }
             RtcEventData::RtpPacketIncoming(packet) => (packet, &self.audit.incoming),
@@ -684,21 +689,25 @@ impl RtcEventLogger for InstalledLogger {
         {
             return;
         }
-        let mut retained = slot.lock().unwrap();
-        if retained.is_none() {
-            // This caller log writes the actual native event's header bytes,
-            // not a fabricated packet or the stock logger's serialization.
-            if let Some(output) = self.output.lock().unwrap().as_mut() {
-                assert!(output.write(&packet.raw_header));
+        let mut event = Some(event);
+        slot.update(|retained| {
+            if retained.is_none() {
+                // This caller log writes the actual native event's header bytes,
+                // not a fabricated packet or the stock logger's serialization.
+                self.output.update(|selected| {
+                    if let Some(output) = selected.as_mut() {
+                        assert!(output.write(&packet.raw_header));
+                    }
+                });
+                *retained = event.take();
             }
-            *retained = Some(event);
-        }
+        });
     }
 }
 impl Drop for InstalledLogger {
     fn drop(&mut self) {
         self.stop();
-        self.audit.drops.fetch_add(1, Ordering::SeqCst);
+        self.audit.drops.increment(Ordering::SeqCst);
     }
 }
 
@@ -708,15 +717,15 @@ fn run_media(addresses: [IpAddr; 2], impaired: bool) -> Trace {
 fn run_media_with_metronomes(
     addresses: [IpAddr; 2],
     impaired: bool,
-    metronomes: Option<&[Arc<DrivenMetronome>; 2]>,
+    metronomes: Option<&[Shared<DrivenMetronome>; 2]>,
 ) -> Trace {
     run_media_with_logs(addresses, impaired, metronomes, None)
 }
 fn run_media_with_logs(
     addresses: [IpAddr; 2],
     impaired: bool,
-    metronomes: Option<&[Arc<DrivenMetronome>; 2]>,
-    logs: Option<&[Arc<InstalledLog>; 2]>,
+    metronomes: Option<&[Shared<DrivenMetronome>; 2]>,
+    logs: Option<&[Shared<InstalledLog>; 2]>,
 ) -> Trace {
     eprintln!("CONTROLLED_MEDIA_BEGIN");
     let trace = {
@@ -1313,11 +1322,11 @@ fn run_media_with_logs(
                 .any(|frame| frame.peer_id == peers[1].controlled_id()
                     && frame.frame.buffer.as_bytes()[1024] > 200)
         );
-        for who in 0..2 {
+        for peer in &peers {
             assert!(
                 observations.trace.audio[audio_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peers[who].controlled_id()),
+                    .any(|frame| frame.peer_id == peer.controlled_id()),
                 "unrelated audio interrupted"
             );
         }
@@ -1470,11 +1479,11 @@ fn run_media_with_logs(
                 .iter()
                 .any(|frame| frame.peer_id == peers[0].controlled_id())
         );
-        for who in 0..2 {
+        for peer in &peers {
             assert!(
                 observations.trace.video[other_video_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peers[who].controlled_id()),
+                    .any(|frame| frame.peer_id == peer.controlled_id()),
                 "audio mode change interrupted unrelated video"
             );
         }
@@ -1534,11 +1543,11 @@ fn run_media_with_logs(
                 > before,
             "closed encoded transformer must restore native packet delivery"
         );
-        for who in 0..2 {
+        for peer in &peers {
             assert!(
                 observations.trace.audio[resume_begin..]
                     .iter()
-                    .any(|frame| frame.peer_id == peers[who].controlled_id())
+                    .any(|frame| frame.peer_id == peer.controlled_id())
             );
         }
         assert_eq!(
@@ -1549,8 +1558,8 @@ fn run_media_with_logs(
         // Close with accepted signaling, encoded input and network work still
         // queued. Every observed operation must terminate exactly once, without
         // decoding or emitting media after close.
-        for who in 0..2 {
-            audio_sources[who]
+        for source in &audio_sources {
+            source
                 .push_opus_at(
                     &OpusInputFrame {
                         data: vec![3 << 3, 0xff, 0xfe],
@@ -1642,10 +1651,7 @@ fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
     let _guard = CONTROLLED_TEST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let logs = [
-        Arc::new(InstalledLog::default()),
-        Arc::new(InstalledLog::default()),
-    ];
+    let logs = [Shared::default(), Shared::default()];
     run_media_with_logs(
         [
             Ipv4Addr::new(10, 79, 0, 1).into(),
@@ -1658,25 +1664,21 @@ fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
     for (who, log) in logs.iter().enumerate() {
         // The fixture also retires one unnegotiated peer on the first factory.
         let creations = 1 + usize::from(who == 0);
-        assert_eq!(log.creations.load(Ordering::SeqCst), creations);
-        assert_eq!(log.drops.load(Ordering::SeqCst), creations);
-        assert!(log.stops.load(Ordering::SeqCst) >= creations);
-        assert_eq!(log.active_outputs.load(Ordering::SeqCst), 0);
-        let configs = log.configs.lock().unwrap();
-        assert!(
-            configs.iter().any(
-                |config| config.rtp_extensions.iter().any(|extension| extension.uri
-                    == "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
-                    && (1..=255).contains(&extension.id))
-            )
-        );
-        drop(configs);
+        assert_eq!(log.creations.get(Ordering::SeqCst), creations);
+        assert_eq!(log.drops.get(Ordering::SeqCst), creations);
+        assert!(log.stops.get(Ordering::SeqCst) >= creations);
+        assert_eq!(log.active_outputs.get(Ordering::SeqCst), 0);
+        log.configs.read(|configs| {
+            assert!(configs.iter().any(|config| {
+                config.rtp_extensions.iter().any(|extension| {
+                    extension.uri == "urn:ietf:params:rtp-hdrext:ssrc-audio-level"
+                        && (1..=255).contains(&extension.id)
+                })
+            }));
+        });
         for (incoming, slot) in [(true, &log.incoming), (false, &log.outgoing)] {
             let event = slot
-                .lock()
-                .unwrap()
-                .take()
-                .expect("native RTP event was not delivered");
+                .update(|retained| retained.take().expect("native RTP event was not delivered"));
             let copy = event.try_clone().unwrap();
             drop(event);
             let packet = match copy.data() {
@@ -1686,10 +1688,12 @@ fn selected_logs_receive_native_rtp_and_extension_values_at_owned_outputs() {
             };
             assert_eq!(packet.raw_header.len(), packet.header_length);
             assert!(packet.payload_length > 0);
-            assert!(
-                log.headers.lock().unwrap().contains(&packet.raw_header),
-                "selected output did not receive the native event bytes"
-            );
+            log.headers.read(|headers| {
+                assert!(
+                    headers.contains(&packet.raw_header),
+                    "selected output did not receive the native event bytes"
+                );
+            });
             let source = if incoming { 1 - who } else { who };
             let extension = copy
                 .rtp_extension(RtcEventRtpExtensionKind::AudioLevel)
@@ -2812,23 +2816,22 @@ fn controlled_metronomes_deliver_real_media_and_retire_pending_ticks() {
     ];
     let mut traces = Vec::new();
     for _ in 0..2 {
-        let metronomes = [
-            Arc::new(DrivenMetronome::default()),
-            Arc::new(DrivenMetronome::default()),
-        ];
+        let metronomes = [Shared::default(), Shared::default()];
         traces.push(run_media_with_metronomes(
             addresses,
             false,
             Some(&metronomes),
         ));
         for source in &metronomes {
-            assert!(source.periods.load(Ordering::Relaxed) > 0);
-            assert!(source.requests.load(Ordering::Relaxed) > 0);
+            assert!(source.periods.get(Ordering::Relaxed) > 0);
+            assert!(source.requests.get(Ordering::Relaxed) > 0);
         }
         let pending: Vec<_> = metronomes
             .iter()
             .flat_map(|source| {
-                std::mem::take(&mut *source.pending.lock().unwrap())
+                source
+                    .pending
+                    .update(std::mem::take)
                     .into_iter()
                     .map(|(_, tick)| tick)
             })

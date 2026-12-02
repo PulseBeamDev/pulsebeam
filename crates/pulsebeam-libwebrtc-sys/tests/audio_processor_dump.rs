@@ -1,26 +1,24 @@
 //! Matching-artifact coverage of the protobuf-enabled stock dump implementation.
 #![cfg(unix)]
+use native_test_support::{CallbackCount, CallbackFlag, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     fs::{self, File},
     io::Write,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     time::Duration,
 };
 
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        static NEXT: CallbackCount = CallbackCount::new();
         let path = std::env::temp_dir().join(format!(
             "pulsebeam-apm-dump-{}-{}",
             std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            NEXT.increment(Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
         Self(path)
@@ -179,12 +177,16 @@ fn owning_file_preserves_position_and_worker_survives_processor_destruction() {
     let path = dir.0.join("owned-file");
     let mut file = File::create(&path).unwrap();
     file.write_all(b"kept").unwrap();
-    let completed = Arc::new(AtomicBool::new(false));
+    let completed = Shared::<CallbackFlag>::default();
     let flag = completed.clone();
     let queue = worker();
     assert!(queue.post(move || {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a queued callback deliberately overlaps native dump teardown"
+        )]
         std::thread::sleep(Duration::from_millis(20));
-        flag.store(true, Ordering::Release);
+        flag.set(true, Ordering::Release);
     }));
     {
         let mut p = processor(false);
@@ -194,7 +196,7 @@ fn owning_file_preserves_position_and_worker_survives_processor_destruction() {
         );
         capture(&mut p);
     } // Module/dumper barrier completes before the moved queue is destroyed.
-    assert!(completed.load(Ordering::Acquire));
+    assert!(completed.get(Ordering::Acquire));
     let bytes = fs::read(path).unwrap();
     assert_eq!(&bytes[..4], b"kept");
     assert_eq!(streams(&bytes[4..]).len(), 1);
@@ -240,7 +242,7 @@ fn native_zero_budget_is_successful_creation_not_invented_recording() {
     p.detach_aec_dump().unwrap();
     assert!(fs::read(path).unwrap().is_empty());
     // A readonly FILE is also safe when the native budget proves no writes.
-    let readonly = File::open(&dir.0.join("empty")).unwrap();
+    let readonly = File::open(dir.0.join("empty")).unwrap();
     assert!(
         p.create_and_attach_aec_dump_file(readonly, 0, worker())
             .unwrap()

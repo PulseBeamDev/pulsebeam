@@ -1,9 +1,9 @@
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::{
     Clock, ClockProvider, ClockTimeBounds, Environment, FiniteTimestamp, ManualClock, NtpTime,
     SimulatedClock, Timestamp,
 };
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicI64, Ordering},
     mpsc,
 };
@@ -27,8 +27,9 @@ impl ClockProvider for Provider {
 
 #[test]
 fn first_negative_time_is_preserved_and_backwards_time_latches_across_native_copies() {
-    let provider = Arc::new(Provider(AtomicI64::new(-10)));
-    let clock = Clock::from_monotonic_bounded_provider(provider.clone(), bounds(-100, 100));
+    let provider = Shared::new(Provider(AtomicI64::new(-10)));
+    let clock =
+        Clock::from_monotonic_bounded_provider(provider.clone().into_arc(), bounds(-100, 100));
     assert!(clock.is_monotonic());
     assert_eq!(clock.time_in_microseconds(), -10);
     let mut environment = Environment::builder().clock_handle(&clock).build().unwrap();
@@ -70,7 +71,11 @@ fn existing_rewindable_clocks_do_not_acquire_monotonic_evidence() {
 fn ntp_failure_cannot_publish_fallback_before_an_already_entered_negative_read() {
     struct Blocking {
         entered: mpsc::Sender<()>,
-        release: Mutex<mpsc::Receiver<()>>,
+        #[allow(
+            clippy::disallowed_types,
+            reason = "the test deliberately parks the native clock callback until the driver releases it"
+        )]
+        release: std::sync::Mutex<mpsc::Receiver<()>>,
     }
     impl ClockProvider for Blocking {
         fn current_time(&self) -> FiniteTimestamp {
@@ -87,7 +92,11 @@ fn ntp_failure_cannot_publish_fallback_before_an_already_entered_negative_read()
     let clock = Clock::from_monotonic_bounded_provider(
         Blocking {
             entered,
-            release: Mutex::new(wait),
+            #[allow(
+                clippy::disallowed_types,
+                reason = "share the receiver for the deliberate callback rendezvous"
+            )]
+            release: std::sync::Mutex::new(wait),
         },
         bounds(-100, 100),
     );

@@ -1,5 +1,6 @@
 //! Actual standalone SDK decoder virtuals. Explicit internal legacy refusal is
 //! privately witnessed in the module; no public legacy or installed parity.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioDecoder, AudioDecoderError, AudioDecoderFactory, AudioDecoderFrameProduct,
     AudioDecoderFrameProvider, AudioDecoderProductError, AudioDecoderProductFailureKind,
@@ -7,13 +8,7 @@ use pulsebeam_webrtc_sys::{
     AudioEncoderFactory, CallerAudioDecoder, DecodableAudioFrame, DecodedAudio, Environment,
     ManualClock, SdpAudioFormat,
 };
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
 #[derive(Clone, Copy)]
 enum Mode {
     Normal,
@@ -30,26 +25,26 @@ enum Mode {
 }
 #[derive(Default)]
 struct Evidence {
-    calls: Mutex<Vec<&'static str>>,
-    bytes: Mutex<Vec<Vec<u8>>>,
-    drops: Mutex<Vec<&'static str>>,
-    plcs: AtomicUsize,
+    calls: CallbackState<Vec<&'static str>>,
+    bytes: CallbackState<Vec<Vec<u8>>>,
+    drops: CallbackState<Vec<&'static str>>,
+    plcs: CallbackCount,
 }
 struct Provider {
     native: AudioDecoder,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
     mode: Mode,
 }
 impl Drop for Provider {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.drops.lock().unwrap().push("decoder");
+        self.evidence.drops.update(|drops| drops.push("decoder"));
     }
 }
 impl AudioDecoderProvider for Provider {
     fn sample_rate_hz(&mut self) -> i32 {
-        self.evidence.calls.lock().unwrap().push("rate");
+        self.evidence.calls.update(|calls| calls.push("rate"));
         match self.mode {
             Mode::GetterPanic => panic!("SDK rate callback"),
             Mode::RawMetadata => i32::MIN,
@@ -57,7 +52,7 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn channels(&mut self) -> usize {
-        self.evidence.calls.lock().unwrap().push("channels");
+        self.evidence.calls.update(|calls| calls.push("channels"));
         if matches!(self.mode, Mode::RawMetadata) {
             usize::MAX
         } else {
@@ -65,7 +60,7 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn error_code(&mut self) -> i32 {
-        self.evidence.calls.lock().unwrap().push("error-code");
+        self.evidence.calls.update(|calls| calls.push("error-code"));
         if matches!(self.mode, Mode::RawMetadata) {
             i32::MIN
         } else {
@@ -73,7 +68,7 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn reset(&mut self) -> Result<(), AudioDecoderError> {
-        self.evidence.calls.lock().unwrap().push("reset");
+        self.evidence.calls.update(|calls| calls.push("reset"));
         if matches!(self.mode, Mode::ResetError) {
             Err(AudioDecoderError::NativeInvariant)
         } else {
@@ -82,8 +77,10 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn packet_duration(&mut self, encoded: &[u8]) -> i32 {
-        self.evidence.calls.lock().unwrap().push("duration");
-        self.evidence.bytes.lock().unwrap().push(encoded.to_vec());
+        self.evidence.calls.update(|calls| calls.push("duration"));
+        self.evidence
+            .bytes
+            .update(|bytes| bytes.push(encoded.to_vec()));
         if matches!(self.mode, Mode::RawMetadata) {
             i32::MIN
         } else {
@@ -91,8 +88,10 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn redundant_packet_duration(&mut self, encoded: &[u8]) -> i32 {
-        self.evidence.calls.lock().unwrap().push("redundant");
-        self.evidence.bytes.lock().unwrap().push(encoded.to_vec());
+        self.evidence.calls.update(|calls| calls.push("redundant"));
+        self.evidence
+            .bytes
+            .update(|bytes| bytes.push(encoded.to_vec()));
         if matches!(self.mode, Mode::RawMetadata) {
             -1
         } else {
@@ -100,8 +99,10 @@ impl AudioDecoderProvider for Provider {
         }
     }
     fn packet_has_fec(&mut self, encoded: &[u8]) -> bool {
-        self.evidence.calls.lock().unwrap().push("fec");
-        self.evidence.bytes.lock().unwrap().push(encoded.to_vec());
+        self.evidence.calls.update(|calls| calls.push("fec"));
+        self.evidence
+            .bytes
+            .update(|bytes| bytes.push(encoded.to_vec()));
         self.native.packet_info(encoded).unwrap().has_fec
     }
     fn parse_payload(
@@ -109,8 +110,10 @@ impl AudioDecoderProvider for Provider {
         encoded: Vec<u8>,
         timestamp: u32,
     ) -> Result<Vec<AudioDecoderProviderParseResult>, AudioDecoderError> {
-        self.evidence.calls.lock().unwrap().push("parse");
-        self.evidence.bytes.lock().unwrap().push(encoded.clone());
+        self.evidence.calls.update(|calls| calls.push("parse"));
+        self.evidence
+            .bytes
+            .update(|bytes| bytes.push(encoded.clone()));
         match self.mode {
             Mode::EmptyParse => return Ok(Vec::new()), // Actual caller disposition, not a PCMU packet-decoding claim.
             Mode::ParseError => return Err(AudioDecoderError::InvalidPayload),
@@ -148,8 +151,8 @@ impl AudioDecoderProvider for Provider {
         prefix: &[i16],
         _: usize,
     ) -> Result<Vec<i16>, AudioDecoderError> {
-        self.evidence.calls.lock().unwrap().push("plc");
-        self.evidence.plcs.fetch_add(1, Ordering::SeqCst);
+        self.evidence.calls.update(|calls| calls.push("plc"));
+        self.evidence.plcs.increment(Ordering::SeqCst);
         match self.mode {
             Mode::PlcError => return Err(AudioDecoderError::InvalidCapacity),
             Mode::PlcPanic => panic!("SDK PLC callback"),
@@ -165,12 +168,12 @@ impl AudioDecoderProvider for Provider {
 struct Frame {
     native: DecodableAudioFrame,
     environment: Environment,
-    evidence: Arc<Evidence>,
+    evidence: Shared<Evidence>,
 }
 impl Drop for Frame {
     fn drop(&mut self) {
         assert_eq!(self.environment.timestamp().microseconds().unwrap(), 17000);
-        self.evidence.drops.lock().unwrap().push("frame");
+        self.evidence.drops.update(|drops| drops.push("frame"));
     }
 }
 impl AudioDecoderFrameProvider for Frame {
@@ -184,7 +187,7 @@ impl AudioDecoderFrameProvider for Frame {
         self.native.decode()
     }
 }
-fn setup(mode: Mode) -> (CallerAudioDecoder, Vec<u8>, Arc<Evidence>) {
+fn setup(mode: Mode) -> (CallerAudioDecoder, Vec<u8>, Shared<Evidence>) {
     let clock = ManualClock::new(Duration::from_millis(17)).unwrap();
     let environment = Environment::builder().clock(&clock).build().unwrap();
     let format = SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1);
@@ -208,7 +211,7 @@ fn setup(mode: Mode) -> (CallerAudioDecoder, Vec<u8>, Arc<Evidence>) {
         .create(&environment, &format)
         .unwrap()
         .unwrap();
-    let evidence = Arc::new(Evidence::default());
+    let evidence = Shared::new(Evidence::default());
     let decoder = CallerAudioDecoder::from_provider(
         &environment,
         Provider {
@@ -243,22 +246,23 @@ fn real_sdk_named_metadata_reset_and_packet_members_dispatch_independently() {
     // its ordinary PacketDuration, even though this payload has no FEC.
     assert_eq!(decoder.redundant_packet_duration_via_sdk(&payload), Ok(160));
     assert_eq!(decoder.packet_has_fec_via_sdk(&payload), Ok(false));
-    assert_eq!(
-        *evidence.calls.lock().unwrap(),
-        vec![
-            "rate",
-            "channels",
-            "error-code",
-            "reset",
-            "duration",
-            "redundant",
-            "fec"
-        ]
-    );
-    assert_eq!(
-        *evidence.bytes.lock().unwrap(),
-        vec![payload.clone(), payload.clone(), payload]
-    );
+    evidence.calls.read(|calls| {
+        assert_eq!(
+            calls,
+            &[
+                "rate",
+                "channels",
+                "error-code",
+                "reset",
+                "duration",
+                "redundant",
+                "fec"
+            ]
+        )
+    });
+    evidence
+        .bytes
+        .read(|bytes| assert_eq!(bytes, &[payload.clone(), payload.clone(), payload]));
 }
 #[test]
 fn sdk_parse_roundtrips_exact_nullable_metadata_and_preserves_frames_after_decoder_retirement() {
@@ -273,10 +277,10 @@ fn sdk_parse_roundtrips_exact_nullable_metadata_and_preserves_frames_after_decod
     assert_eq!(parsed[1].timestamp, 0);
     assert_eq!(parsed[1].priority, i32::MAX);
     assert!(parsed[1].frame.is_none());
-    assert_eq!(*evidence.calls.lock().unwrap(), vec!["parse"]);
-    assert_eq!(*evidence.bytes.lock().unwrap(), vec![payload]);
+    evidence.calls.read(|calls| assert_eq!(calls, &["parse"]));
+    evidence.bytes.read(|bytes| assert_eq!(bytes, &[payload]));
     drop(decoder);
-    assert!(evidence.drops.lock().unwrap().is_empty());
+    assert!(evidence.drops.read(Vec::is_empty));
     std::thread::spawn(move || {
         let frame = parsed[0].frame.as_ref().unwrap();
         assert_eq!(frame.duration_via_sdk(), Ok(160));
@@ -294,7 +298,9 @@ fn sdk_parse_roundtrips_exact_nullable_metadata_and_preserves_frames_after_decod
     })
     .join()
     .unwrap();
-    assert_eq!(*evidence.drops.lock().unwrap(), vec!["frame", "decoder"]);
+    evidence
+        .drops
+        .read(|drops| assert_eq!(drops, &["frame", "decoder"]));
     assert_eq!(observer.failure(), None);
 }
 #[test]
@@ -340,7 +346,7 @@ fn sdk_plc_preserves_prefix_no_output_and_explicit_capacity_failure_receipts() {
         .generate_plc_via_sdk(usize::MAX, &mut prefix, 0)
         .unwrap(); // Actual PCM no-output, not fabricated PLC.
     assert_eq!(prefix, vec![-12, 3, 32767]);
-    assert_eq!(evidence.plcs.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.plcs.get(Ordering::SeqCst), 1);
     assert_eq!(
         decoder.generate_plc_via_sdk(80, &mut prefix, usize::MAX),
         Err(error(
@@ -348,7 +354,7 @@ fn sdk_plc_preserves_prefix_no_output_and_explicit_capacity_failure_receipts() {
             AudioDecoderProductFailureKind::InvalidCapacity
         ))
     );
-    assert_eq!(evidence.plcs.load(Ordering::SeqCst), 1);
+    assert_eq!(evidence.plcs.get(Ordering::SeqCst), 1);
     assert_eq!(prefix, vec![-12, 3, 32767]);
     for mode in [Mode::PlcError, Mode::PlcPanic, Mode::ShortPlc] {
         let (decoder, _, _) = setup(mode);

@@ -82,6 +82,7 @@ rust_test(
     name = "unit_tests",
     crate = ":pulsebeam-webrtc-sys",
     args = ["--test-threads=1"],
+    deps = [":native_test_support"],
     rustc_flags = select({":asan_selected": ASAN_FLAGS, "//conditions:default": []}),
     compile_data = select({":asan_selected": ["@webrtc_upstream//:clang_tools", "@webrtc_upstream//:clang++"], "//conditions:default": []}),
 )
@@ -90,14 +91,14 @@ rust_library(
     name = "native_test_support",
     testonly = True,
     crate_root = "tests/common/callbacks.rs",
-    srcs = ["tests/common/callbacks.rs"],
+    srcs = ["tests/common/callbacks.rs", "tests/common/signals.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
 )
 
 RUNTIME_TARGETS = runtime_tests(
     sources = glob(["tests/*.rs"], exclude = ["tests/device_smoke.rs", "tests/camera_callbacks.rs", "tests/desktop_callbacks.rs"]),
-    support = glob(["tests/common/**/*.rs", "tests/support/**/*.rs", "tests/installed_packet_socket/**/*.rs", "tests/production_sdk_wake_drop/**/*.rs"], exclude = ["tests/common/callbacks.rs"]),
+    support = glob(["tests/common/**/*.rs", "tests/support/**/*.rs", "tests/installed_packet_socket/**/*.rs", "tests/production_sdk_wake_drop/**/*.rs"], exclude = ["tests/common/callbacks.rs", "tests/common/signals.rs"]),
     fixtures = glob(["tests/fixtures/*.opus", "tests/fixtures/*.vp8"]),
 )
 

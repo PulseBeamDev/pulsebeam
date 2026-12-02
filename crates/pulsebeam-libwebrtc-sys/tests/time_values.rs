@@ -109,7 +109,7 @@ fn floating_constructors_preserve_precision_truncation_and_infinity() {
     assert!(Timestamp::plus_infinity().nanoseconds_f64().is_infinite());
     assert_eq!(Timestamp::minus_infinity().seconds_f32(), f32::NEG_INFINITY);
     // A native float multiplication is not widening-first double arithmetic.
-    let input = 123_456.789_f32;
+    let input = 123_456.79_f32;
     assert_eq!(
         Timestamp::from_seconds_f32(input)
             .unwrap()

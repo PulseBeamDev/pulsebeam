@@ -1,21 +1,19 @@
 //! One standalone application procedure, without a PeerConnectionFactory.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
 
 #[path = "support/standalone_mixing.rs"]
 mod mixing;
-use std::{
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-struct Output(Arc<Mutex<Vec<u8>>>);
+struct Output(Shared<CallbackState<Vec<u8>>>);
 impl EventLogOutputSink for Output {
     fn is_active(&self) -> bool {
         true
     }
     fn write(&mut self, bytes: &[u8]) -> bool {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.0.update(|output| output.extend_from_slice(bytes));
         true
     }
 }
@@ -117,7 +115,7 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Obs
         .create(&environment, &format)
         .unwrap()
         .expect("native PCMU decoder");
-    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let bytes = Shared::<CallbackState<Vec<u8>>>::default();
     let mut logger = RtcEventLogFactoryHandle::builtin()
         .create(&environment)
         .unwrap();
@@ -214,7 +212,7 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Obs
         progress();
     }
     drop(logger);
-    assert!(!bytes.lock().unwrap().is_empty(), "actual stock log output");
+    assert!(!bytes.read(Vec::is_empty), "actual stock log output");
     Observation {
         processed,
         mixed,

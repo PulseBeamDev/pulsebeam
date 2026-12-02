@@ -1,4 +1,5 @@
 //! Standalone dispatch fixtures, not SDK factory/peer installation qualification.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     AudioCodecInfo, AudioCodecPairId, AudioCodecSpec, AudioDecoder, AudioDecoderCreationContext,
     AudioDecoderFactory, AudioDecoderFactoryProvider, AudioDecoderFactoryRegistration,
@@ -7,14 +8,7 @@ use pulsebeam_webrtc_sys::{
     AudioFactoryOperation, CodecError, Environment, ManualClock, OwnedAudioEncoderOptions,
     SdpAudioFormat,
 };
-use std::{
-    cell::Cell,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{cell::Cell, sync::atomic::Ordering, time::Duration};
 
 fn format() -> SdpAudioFormat {
     SdpAudioFormat::new(b"PCMU".to_vec(), 8000, 1)
@@ -30,15 +24,17 @@ fn raw_spec() -> AudioCodecSpec {
     info.max_bitrate_bps = -1;
     AudioCodecSpec { format, info }
 }
+type EncoderCreationContexts = Shared<CallbackState<Vec<AudioEncoderCreationContext>>>;
+
 struct EncoderProvider {
     native: AudioEncoderFactory,
-    queries: Arc<AtomicUsize>,
-    contexts: Arc<Mutex<Vec<AudioEncoderCreationContext>>>,
-    drops: Arc<AtomicUsize>,
+    queries: Shared<CallbackCount>,
+    contexts: EncoderCreationContexts,
+    drops: Shared<CallbackCount>,
 }
 impl Drop for EncoderProvider {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
     }
 }
 impl AudioEncoderFactoryProvider for EncoderProvider {
@@ -48,13 +44,14 @@ impl AudioEncoderFactoryProvider for EncoderProvider {
     fn query_encoder(&mut self, _format: &SdpAudioFormat) -> Option<AudioCodecInfo> {
         // A real mutable query may reject after success. Standalone dispatch
         // preserves it; this is not admitted into the unsafe voice-engine path.
-        (self.queries.fetch_add(1, Ordering::SeqCst) == 0).then(|| raw_spec().info)
+        (self.queries.increment(Ordering::SeqCst) == 0).then(|| raw_spec().info)
     }
     fn create(
         &mut self,
         context: AudioEncoderCreationContext,
     ) -> Result<Option<AudioEncoder>, CodecError> {
-        self.contexts.lock().unwrap().push(context.clone());
+        self.contexts
+            .update(|contexts| contexts.push(context.clone()));
         match context.format.name.as_slice() {
             b"error" => Err(CodecError::ConstructionFailed),
             b"panic" => panic!("encoder factory callback"),
@@ -68,13 +65,13 @@ impl AudioEncoderFactoryProvider for EncoderProvider {
 }
 fn encoder_registration() -> (
     AudioEncoderFactoryRegistration,
-    Arc<AtomicUsize>,
-    Arc<Mutex<Vec<AudioEncoderCreationContext>>>,
-    Arc<AtomicUsize>,
+    Shared<CallbackCount>,
+    EncoderCreationContexts,
+    Shared<CallbackCount>,
 ) {
-    let queries = Arc::new(AtomicUsize::new(0));
-    let contexts = Arc::new(Mutex::new(Vec::new()));
-    let drops = Arc::new(AtomicUsize::new(0));
+    let queries = Shared::<CallbackCount>::default();
+    let contexts = EncoderCreationContexts::default();
+    let drops = Shared::<CallbackCount>::default();
     let registration = AudioEncoderFactoryRegistration::from_provider(EncoderProvider {
         native: AudioEncoderFactory::builtin().unwrap(),
         queries: queries.clone(),
@@ -109,7 +106,7 @@ fn caller_discovery_query_create_are_independent_and_keep_owned_inputs() {
         .create(&environment, &format(), &options)
         .unwrap()
         .unwrap();
-    assert_eq!(queries.load(Ordering::SeqCst), 2); // No implicit caller Query.
+    assert_eq!(queries.get(Ordering::SeqCst), 2); // No implicit caller Query.
     assert_eq!(options.payload_type(), 200);
     let unknown = SdpAudioFormat::new(b"unknown".to_vec(), 1, 1);
     assert!(
@@ -141,9 +138,9 @@ fn caller_discovery_query_create_are_independent_and_keep_owned_inputs() {
     drop(environment);
     drop(clock);
     drop(options);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    let context = contexts.lock().unwrap().remove(0);
-    contexts.lock().unwrap().clear();
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
+    let context = contexts.update(|contexts| contexts.remove(0));
+    contexts.update(|contexts| contexts.clear());
     assert_eq!(context.options.codec_pair_id().unwrap(), id);
     drop(id);
     std::thread::spawn(move || {
@@ -186,17 +183,17 @@ fn callback_panic_disables_registration_without_turning_failure_into_unsupported
             kind: AudioFactoryFailureKind::Disabled,
         })
     );
-    assert_eq!(queries.load(Ordering::SeqCst), 0);
-    assert_eq!(contexts.lock().unwrap().len(), 1);
+    assert_eq!(queries.get(Ordering::SeqCst), 0);
+    assert_eq!(contexts.read(Vec::len), 1);
     assert_eq!(observer.failure(), Some(first));
     assert!(observer.is_disabled());
     drop(registration);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
     assert_eq!(observer.failure(), Some(first));
 }
 
 struct Reentrant {
-    registration: Arc<Mutex<Option<AudioEncoderFactoryRegistration>>>,
+    registration: Shared<CallbackState<Option<AudioEncoderFactoryRegistration>>>,
 }
 impl AudioEncoderFactoryProvider for Reentrant {
     fn supported_encoders(&mut self) -> Vec<AudioCodecSpec> {
@@ -205,11 +202,7 @@ impl AudioEncoderFactoryProvider for Reentrant {
     fn query_encoder(&mut self, _format: &SdpAudioFormat) -> Option<AudioCodecInfo> {
         assert_eq!(
             self.registration
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .supported_encoders(),
+                .read(|slot| slot.as_ref().unwrap().supported_encoders()),
             Err(AudioFactoryError {
                 operation: AudioFactoryOperation::SupportedEncoders,
                 kind: AudioFactoryFailureKind::ReentrantCall
@@ -226,11 +219,11 @@ impl AudioEncoderFactoryProvider for Reentrant {
 }
 #[test]
 fn same_registration_reentry_returns_error_before_locking_and_can_recover() {
-    let slot = Arc::new(Mutex::new(None));
+    let slot: Shared<CallbackState<Option<AudioEncoderFactoryRegistration>>> = Shared::default();
     let registration = AudioEncoderFactoryRegistration::from_provider(Reentrant {
         registration: slot.clone(),
     });
-    *slot.lock().unwrap() = Some(registration.clone());
+    slot.update(|slot| *slot = Some(registration.clone()));
     let observer = registration.failure_observer();
     assert_eq!(registration.query_encoder(&format()), Ok(None));
     assert!(!observer.is_disabled());
@@ -240,7 +233,7 @@ fn same_registration_reentry_returns_error_before_locking_and_can_recover() {
     );
     assert!(registration.supported_encoders().unwrap().is_empty());
     // Break the application's strong-reference cycle before testing destruction.
-    slot.lock().unwrap().take();
+    slot.update(Option::take);
     drop(registration);
 }
 
@@ -295,8 +288,8 @@ fn mutable_send_only_provider_is_serialized_across_caller_threads() {
 }
 
 struct LegacyDecoder {
-    pairs: Arc<Mutex<Vec<Option<AudioCodecPairId>>>>,
-    contexts: Arc<Mutex<Vec<AudioDecoderCreationContext>>>,
+    pairs: Shared<CallbackState<Vec<Option<AudioCodecPairId>>>>,
+    contexts: Shared<CallbackState<Vec<AudioDecoderCreationContext>>>,
 }
 impl AudioDecoderFactoryProvider for LegacyDecoder {
     fn supported_decoders(&mut self) -> Vec<AudioCodecSpec> {
@@ -310,8 +303,9 @@ impl AudioDecoderFactoryProvider for LegacyDecoder {
         context: AudioDecoderCreationContext,
         pair: Option<AudioCodecPairId>,
     ) -> Result<Option<AudioDecoder>, CodecError> {
-        self.pairs.lock().unwrap().push(pair);
-        self.contexts.lock().unwrap().push(context.clone());
+        self.pairs.update(|pairs| pairs.push(pair));
+        self.contexts
+            .update(|contexts| contexts.push(context.clone()));
         AudioDecoderFactory::builtin()
             .unwrap()
             .create(&context.environment, &context.format)
@@ -319,8 +313,8 @@ impl AudioDecoderFactoryProvider for LegacyDecoder {
 }
 #[test]
 fn decoder_current_default_forwards_absence_and_legacy_keeps_exact_pair_copy() {
-    let pairs = Arc::new(Mutex::new(Vec::new()));
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let pairs = Shared::<CallbackState<Vec<Option<AudioCodecPairId>>>>::default();
+    let contexts = Shared::<CallbackState<Vec<AudioDecoderCreationContext>>>::default();
     let registration = AudioDecoderFactoryRegistration::from_provider(LegacyDecoder {
         pairs: pairs.clone(),
         contexts: contexts.clone(),
@@ -346,12 +340,12 @@ fn decoder_current_default_forwards_absence_and_legacy_keeps_exact_pair_copy() {
             .unwrap()
             .is_some()
     );
-    assert_eq!(*pairs.lock().unwrap(), vec![None, Some(id.clone()), None]);
+    pairs.read(|pairs| assert_eq!(pairs, &[None, Some(id.clone()), None]));
     drop(registration);
     drop(environment);
     drop(id);
-    let context = contexts.lock().unwrap().remove(0);
-    contexts.lock().unwrap().clear();
+    let context = contexts.update(|contexts| contexts.remove(0));
+    contexts.update(|contexts| contexts.clear());
     std::thread::spawn(move || {
         assert_eq!(context.format, format());
         assert_eq!(decoder.sample_rate_hz(), 8000);

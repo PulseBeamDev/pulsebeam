@@ -1,9 +1,7 @@
 //! Test-only reversible transform. This is not a secure encryption algorithm.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 use std::thread::{self, ThreadId};
 
 #[derive(Debug)]
@@ -18,29 +16,29 @@ pub struct Call {
 }
 #[derive(Default)]
 pub struct Trace {
-    pub calls: Mutex<Vec<Call>>,
-    pub encoder_drops: AtomicUsize,
-    pub decoder_drops: AtomicUsize,
+    pub calls: CallbackState<Vec<Call>>,
+    pub encoder_drops: CallbackCount,
+    pub decoder_drops: CallbackCount,
 }
 pub struct Cipher {
-    trace: Arc<Trace>,
+    trace: Shared<Trace>,
     encrypt: bool,
 }
 impl Cipher {
-    pub fn encoder(trace: Arc<Trace>) -> Self {
+    pub fn encoder(trace: Shared<Trace>) -> Self {
         Self {
             trace,
             encrypt: true,
         }
     }
-    pub fn decoder(trace: Arc<Trace>) -> Self {
+    pub fn decoder(trace: Shared<Trace>) -> Self {
         Self {
             trace,
             encrypt: false,
         }
     }
     fn record(&self, media: MediaType, ssrc: u32, csrcs: &[u32], additional: &[u8], input: &[u8]) {
-        self.trace.calls.lock().unwrap().push(Call {
+        let call = Call {
             encrypt: self.encrypt,
             media,
             thread: thread::current().id(),
@@ -48,15 +46,16 @@ impl Cipher {
             csrcs: csrcs.to_vec(),
             additional: additional.to_vec(),
             input: input.to_vec(),
-        });
+        };
+        self.trace.calls.update(|calls| calls.push(call));
     }
 }
 impl Drop for Cipher {
     fn drop(&mut self) {
         if self.encrypt {
-            self.trace.encoder_drops.fetch_add(1, Ordering::SeqCst);
+            self.trace.encoder_drops.increment(Ordering::SeqCst);
         } else {
-            self.trace.decoder_drops.fetch_add(1, Ordering::SeqCst);
+            self.trace.decoder_drops.increment(Ordering::SeqCst);
         }
     }
 }

@@ -151,9 +151,10 @@ fn capabilities_children_and_fec_are_independent_ordered_sdk_copies() {
     assert!(value.fec().is_empty());
     let mut codec = RtpCodecCapability::default();
     codec.set_preferred_payload_type(Some(i32::MAX));
-    let header = HeaderCapability::with_raw_preferences(b"e\xff\0", 255, true, Direction::Other(-2));
+    let header =
+        HeaderCapability::with_raw_preferences(b"e\xff\0", 255, true, Direction::Other(-2));
     value.set_codecs(&[codec.clone(), codec.clone()]);
-    value.set_header_extensions(&[header.clone()]);
+    value.set_header_extensions(std::slice::from_ref(&header));
     let fec = [
         FecMechanism::Flexfec,
         FecMechanism::Other(i32::MIN),

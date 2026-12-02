@@ -1,13 +1,11 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 
-struct Source(i16, Arc<AtomicUsize>);
+struct Source(i16, Shared<CallbackCount>);
 impl Drop for Source {
     fn drop(&mut self) {
-        self.1.fetch_add(1, Ordering::SeqCst);
+        self.1.increment(Ordering::SeqCst);
     }
 }
 impl AudioMixerSourceProvider for Source {
@@ -37,11 +35,11 @@ impl AudioMixerSourceProvider for Source {
 struct Mixer {
     sources: Vec<AudioMixerSourceToken>,
     retired: Option<AudioMixerSourceToken>,
-    drops: Arc<AtomicUsize>,
+    drops: Shared<CallbackCount>,
 }
 impl Drop for Mixer {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
     }
 }
 impl AudioMixerProvider for Mixer {
@@ -86,8 +84,8 @@ impl AudioMixerProvider for Mixer {
 
 #[test]
 fn selected_caller_mixer_drives_native_sources_and_retires_scoped_tokens() {
-    let source_drops = Arc::new(AtomicUsize::new(0));
-    let mixer_drops = Arc::new(AtomicUsize::new(0));
+    let source_drops = Shared::<CallbackCount>::default();
+    let mixer_drops = Shared::<CallbackCount>::default();
     let source = AudioMixerSource::from_provider(Source(1000, source_drops.clone()));
     let mut mixer = AudioMixer::from_provider(Mixer {
         sources: Vec::new(),
@@ -103,14 +101,14 @@ fn selected_caller_mixer_drives_native_sources_and_retires_scoped_tokens() {
     assert_eq!(frame.data_view().unwrap(), &[1000; 160]);
     assert!(mixer.remove_source(&source).unwrap());
     drop(source);
-    assert_eq!(source_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(source_drops.get(Ordering::SeqCst), 1);
     let second = AudioMixerSource::from_provider(Source(2000, source_drops.clone()));
     assert!(mixer.add_source(&second).unwrap());
     drop(second);
-    assert_eq!(source_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(source_drops.get(Ordering::SeqCst), 1);
     assert_eq!(mixer.mix(1).unwrap().data_view().unwrap(), &[2000; 160]);
     drop(mixer);
-    assert_eq!(source_drops.load(Ordering::SeqCst), 2);
-    assert_eq!(mixer_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(source_drops.get(Ordering::SeqCst), 2);
+    assert_eq!(mixer_drops.get(Ordering::SeqCst), 1);
     assert_eq!(observer.failure(), None);
 }

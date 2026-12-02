@@ -4158,6 +4158,67 @@ fn event_from_ffi(event: ffi::FfiPeerEvent, peer: &Rc<PeerInner>) -> Option<Peer
     }
 }
 
+fn sdp_type(value: u8) -> SessionDescriptionType {
+    match value {
+        0 => SessionDescriptionType::Offer,
+        1 => SessionDescriptionType::ProvisionalAnswer,
+        2 => SessionDescriptionType::Answer,
+        3 => SessionDescriptionType::Rollback,
+        _ => unreachable!("native adapter returned an invalid SDP type"),
+    }
+}
+
+fn connection_state(value: u8) -> ConnectionState {
+    match value {
+        0 => ConnectionState::New,
+        1 => ConnectionState::Connecting,
+        2 => ConnectionState::Connected,
+        3 => ConnectionState::Disconnected,
+        4 => ConnectionState::Failed,
+        5 => ConnectionState::Closed,
+        _ => unreachable!("native adapter returned an invalid connection state"),
+    }
+}
+
+fn signaling_state(value: u8) -> SignalingState {
+    match value {
+        0 => SignalingState::Stable,
+        1 => SignalingState::HaveLocalOffer,
+        2 => SignalingState::HaveLocalProvisionalAnswer,
+        3 => SignalingState::HaveRemoteOffer,
+        4 => SignalingState::HaveRemoteProvisionalAnswer,
+        5 => SignalingState::Closed,
+        _ => unreachable!("native adapter returned an invalid signaling state"),
+    }
+}
+
+fn gathering_state(value: u8) -> IceGatheringState {
+    match value {
+        0 => IceGatheringState::New,
+        1 => IceGatheringState::Gathering,
+        2 => IceGatheringState::Complete,
+        _ => unreachable!("native adapter returned an invalid ICE gathering state"),
+    }
+}
+
+pub(crate) fn error_kind(value: u8) -> PeerErrorKind {
+    match value {
+        1 => PeerErrorKind::UnsupportedOperation,
+        2 => PeerErrorKind::UnsupportedParameter,
+        3 => PeerErrorKind::InvalidParameter,
+        4 => PeerErrorKind::InvalidRange,
+        5 => PeerErrorKind::Syntax,
+        6 => PeerErrorKind::InvalidState,
+        7 => PeerErrorKind::InvalidModification,
+        8 => PeerErrorKind::Network,
+        9 => PeerErrorKind::ResourceExhausted,
+        10 => PeerErrorKind::Internal,
+        11 => PeerErrorKind::Operation,
+        255 => PeerErrorKind::Closed,
+        _ => PeerErrorKind::Internal,
+    }
+}
+
 #[cfg(test)]
 mod retention_tests {
     use super::*;
@@ -4301,66 +4362,5 @@ mod retention_tests {
             ));
             assert!(peer.try_next_event().is_none());
         }
-    }
-}
-
-fn sdp_type(value: u8) -> SessionDescriptionType {
-    match value {
-        0 => SessionDescriptionType::Offer,
-        1 => SessionDescriptionType::ProvisionalAnswer,
-        2 => SessionDescriptionType::Answer,
-        3 => SessionDescriptionType::Rollback,
-        _ => unreachable!("native adapter returned an invalid SDP type"),
-    }
-}
-
-fn connection_state(value: u8) -> ConnectionState {
-    match value {
-        0 => ConnectionState::New,
-        1 => ConnectionState::Connecting,
-        2 => ConnectionState::Connected,
-        3 => ConnectionState::Disconnected,
-        4 => ConnectionState::Failed,
-        5 => ConnectionState::Closed,
-        _ => unreachable!("native adapter returned an invalid connection state"),
-    }
-}
-
-fn signaling_state(value: u8) -> SignalingState {
-    match value {
-        0 => SignalingState::Stable,
-        1 => SignalingState::HaveLocalOffer,
-        2 => SignalingState::HaveLocalProvisionalAnswer,
-        3 => SignalingState::HaveRemoteOffer,
-        4 => SignalingState::HaveRemoteProvisionalAnswer,
-        5 => SignalingState::Closed,
-        _ => unreachable!("native adapter returned an invalid signaling state"),
-    }
-}
-
-fn gathering_state(value: u8) -> IceGatheringState {
-    match value {
-        0 => IceGatheringState::New,
-        1 => IceGatheringState::Gathering,
-        2 => IceGatheringState::Complete,
-        _ => unreachable!("native adapter returned an invalid ICE gathering state"),
-    }
-}
-
-pub(crate) fn error_kind(value: u8) -> PeerErrorKind {
-    match value {
-        1 => PeerErrorKind::UnsupportedOperation,
-        2 => PeerErrorKind::UnsupportedParameter,
-        3 => PeerErrorKind::InvalidParameter,
-        4 => PeerErrorKind::InvalidRange,
-        5 => PeerErrorKind::Syntax,
-        6 => PeerErrorKind::InvalidState,
-        7 => PeerErrorKind::InvalidModification,
-        8 => PeerErrorKind::Network,
-        9 => PeerErrorKind::ResourceExhausted,
-        10 => PeerErrorKind::Internal,
-        11 => PeerErrorKind::Operation,
-        255 => PeerErrorKind::Closed,
-        _ => PeerErrorKind::Internal,
     }
 }

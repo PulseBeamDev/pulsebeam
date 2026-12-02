@@ -1,14 +1,8 @@
 //! Real PCM capture -> selected stock audio codec -> NetEq/raw playout with caller-owned progress.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use serde::Serialize;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    net::IpAddr,
-    rc::Rc,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{cell::RefCell, collections::HashMap, net::IpAddr, rc::Rc, time::Duration};
 
 #[path = "pcm_periodic.rs"]
 mod periodic;
@@ -21,20 +15,22 @@ struct EncodedFrameObservation {
     data: Vec<u8>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EncodedAudit {
-    frames: Mutex<Vec<EncodedFrameObservation>>,
+    frames: Shared<CallbackState<Vec<EncodedFrameObservation>>>,
 }
 
 impl FrameTransformerProvider for EncodedAudit {
     fn transform(&self, frame: TransformableMediaFrame, completion: FrameTransformCompletion) {
         assert!(matches!(&frame, TransformableMediaFrame::Audio(_)));
         assert_eq!(frame.direction(), TransformableFrameDirection::Sender);
-        self.frames.lock().unwrap().push(EncodedFrameObservation {
-            ssrc: frame.ssrc(),
-            rtp_timestamp: frame.rtp_timestamp(),
-            payload_type: frame.payload_type(),
-            data: frame.data().to_vec(),
+        self.frames.update(|frames| {
+            frames.push(EncodedFrameObservation {
+                ssrc: frame.ssrc(),
+                rtp_timestamp: frame.rtp_timestamp(),
+                payload_type: frame.payload_type(),
+                data: frame.data().to_vec(),
+            });
         });
         // Observe the actual plaintext encoder output, then return the same
         // owning SDK frame without changing its data, metadata or callback.
@@ -54,7 +50,7 @@ struct Call<R: SessionRuntime> {
     connected: [bool; 2],
     receivers: [Option<SessionReceiverId>; 2],
     answer_transceiver: Option<SessionTransceiverId>,
-    encoded: [Arc<EncodedAudit>; 2],
+    encoded: [EncodedAudit; 2],
     transformers: [Option<SessionFrameTransformerId>; 2],
     events: Vec<String>,
 }
@@ -63,15 +59,14 @@ impl<R: SessionRuntime> Call<R> {
     fn new(
         runtimes: [R; 2],
         processing: Option<&AudioProcessorConfig>,
-        reports: Option<&Arc<periodic::Audit>>,
+        reports: Option<&Shared<periodic::Audit>>,
     ) -> Self {
         let mut index = 0;
         let mut sessions = runtimes.map(|runtime| {
             let mut builder = Session::with_runtime(runtime, SessionConfig::default());
             if let Some(config) = processing {
-                builder = builder.audio_processor_builder(
-                    BuiltinAudioProcessorBuilder::new().config(config.clone()),
-                );
+                builder = builder
+                    .audio_processor_builder(BuiltinAudioProcessorBuilder::new().config(*config));
             }
             if let Some(audit) = reports {
                 builder = builder.event_log_factory(periodic::Factory {
@@ -94,15 +89,16 @@ impl<R: SessionRuntime> Call<R> {
             connected: [false; 2],
             receivers: [None; 2],
             answer_transceiver: None,
-            encoded: std::array::from_fn(|_| Arc::new(EncodedAudit::default())),
+            encoded: Default::default(),
             transformers: [None; 2],
             events: Vec::new(),
         }
     }
 
     fn observe_sender(&mut self, index: usize, sender: SessionSenderId) {
+        let audit = Shared::new(self.encoded[index].clone()).into_arc();
         let transformer = self.sessions[index]
-            .create_frame_transformer(self.encoded[index].clone(), usize::MAX)
+            .create_frame_transformer(audit, usize::MAX)
             .unwrap();
         self.sessions[index]
             .set_sender_frame_transformer(sender, Some(transformer))
@@ -381,17 +377,27 @@ fn has_tone(samples: &[i16], period: usize) -> bool {
     energy > 1_000_000 && dot > energy / 2 && opposite < -half_energy / 2
 }
 
+struct PcmCase<'a> {
+    codec_name: &'a str,
+    decoded_sample_rate_hz: u32,
+    processing: Option<&'a AudioProcessorConfig>,
+    capture_blocks: usize,
+}
+
 fn application<R: SessionRuntime>(
     runtimes: [R; 2],
-    codec_name: &str,
-    decoded_sample_rate_hz: u32,
-    processing: Option<&AudioProcessorConfig>,
-    capture_blocks: usize,
-    reports: Option<&Arc<periodic::Audit>>,
+    case: PcmCase<'_>,
+    reports: Option<&Shared<periodic::Audit>>,
     finish: impl FnOnce(Call<R>) -> Vec<String>,
     mut progress: impl FnMut(Duration),
     mut now: impl FnMut() -> Duration,
 ) -> Observation {
+    let PcmCase {
+        codec_name,
+        decoded_sample_rate_hz,
+        processing,
+        capture_blocks,
+    } = case;
     let mut call = Call::new(runtimes, processing, reports);
     if reports.is_some() {
         for index in 0..2 {
@@ -534,16 +540,13 @@ fn application<R: SessionRuntime>(
         }
     }
     let encoded = call.encoded.clone();
-    for index in 0..2 {
+    for (index, audit) in encoded.iter().enumerate() {
         let stats = call.sessions[index]
             .frame_transformer_statistics(call.transformers[index].unwrap())
             .unwrap();
         assert_eq!(stats.in_flight, 0);
         assert_eq!(stats.delivered, stats.completed);
-        assert_eq!(
-            stats.delivered as usize,
-            encoded[index].frames.lock().unwrap().len()
-        );
+        assert_eq!(stats.delivered as usize, audit.frames.read(Vec::len));
         assert_eq!(
             [
                 stats.abandoned,
@@ -558,7 +561,7 @@ fn application<R: SessionRuntime>(
     }
     let events = finish(call);
     assert_eq!(now(), before_close, "teardown advanced virtual time");
-    let encoded = encoded.map(|audit| audit.frames.lock().unwrap().clone());
+    let encoded = encoded.map(|audit| audit.frames.read(Clone::clone));
     for frames in &encoded {
         assert!(frames.len() >= 3);
         assert!(
@@ -642,7 +645,7 @@ fn run_codec_case(
             .map(|endpoint| world.runtime().unwrap().with_endpoint(endpoint).unwrap());
         let packets = RefCell::new(Vec::new());
         let mut sent_rtp = [0usize; 2];
-        let reports = observe_periodic.then(|| Arc::new(periodic::Audit::default()));
+        let reports = observe_periodic.then(Shared::default);
         let queue = queued_teardown.then(|| {
             Rc::new(
                 world
@@ -653,10 +656,12 @@ fn run_codec_case(
         let mut queue_teardown = None;
         let mut observation = application(
             runtimes,
-            codec_name,
-            decoded_sample_rate_hz,
-            processing,
-            capture_blocks,
+            PcmCase {
+                codec_name,
+                decoded_sample_rate_hz,
+                processing,
+                capture_blocks,
+            },
             reports.as_ref(),
             |call| {
                 let Some(queue) = queue else {
@@ -774,10 +779,18 @@ fn run_codec_case(
     observation
 }
 
+#[allow(
+    dead_code,
+    reason = "only the short PCM and processing test crates use this entry point"
+)]
 pub fn check_replay(processing: Option<&AudioProcessorConfig>, trace_variable: &str) {
     check_short_replay(processing, trace_variable, false);
 }
 
+#[allow(
+    dead_code,
+    reason = "only the queued PCM teardown test crate uses this entry point"
+)]
 pub fn check_queued_teardown_replay(trace_variable: &str) {
     check_short_replay(None, trace_variable, true);
 }
@@ -874,10 +887,18 @@ fn check_short_replay(
     );
 }
 
+#[allow(
+    dead_code,
+    reason = "only the periodic Opus test crate uses this entry point"
+)]
 pub fn check_sustained_replay(impaired: bool, trace_variable: &str) {
     check_codec_sustained_replay("opus", 48000, impaired, trace_variable);
 }
 
+#[allow(
+    dead_code,
+    reason = "only the periodic and PCM codec test crates use this entry point"
+)]
 pub fn check_codec_sustained_replay(
     codec_name: &str,
     decoded_sample_rate_hz: u32,

@@ -1,5 +1,5 @@
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, Mutex};
 
 #[test]
 fn owning_rates_and_info_preserve_full_storage_without_consumer_clamping() {
@@ -45,7 +45,7 @@ struct State {
     rates: Vec<VideoRateControlFields>,
     aliases: Vec<EncodedImageCallback>,
 }
-struct Factory(Arc<Mutex<State>>);
+struct Factory(Shared<CallbackState<State>>);
 impl VideoEncoderFactory for Factory {
     fn supported_formats(&self) -> Vec<VideoCodecFormat> {
         vec![VideoCodecFormat::new("H264")]
@@ -65,7 +65,7 @@ impl VideoEncoderFactory for Factory {
         Ok(Box::new(Encoder(self.0.clone())))
     }
 }
-struct Encoder(Arc<Mutex<State>>);
+struct Encoder(Shared<CallbackState<State>>);
 impl VideoEncoder for Encoder {
     fn initialize(&mut self, _: VideoEncoderSettings) -> Result<(), CodecError> {
         panic!("lossy initialization")
@@ -77,7 +77,7 @@ impl VideoEncoder for Encoder {
     ) -> Result<i32, CodecError> {
         assert_eq!(codec.fields().width, 16);
         assert_eq!(settings.encoder_thread_limit, Some(2));
-        self.0.lock().unwrap().initializes += 1;
+        self.0.update(|state| state.initializes += 1);
         Ok(0)
     }
     fn encode(
@@ -106,17 +106,18 @@ impl VideoEncoder for Encoder {
         metadata.rtp_timestamp = 123;
         image.set_metadata(&metadata).unwrap();
         let result = callback.encoded(&image, None)?;
-        let mut state = self.0.lock().unwrap();
-        state.raw_ids.push(frame.metadata().id);
-        state.results.push(result);
-        state.aliases.push(callback);
+        self.0.update(|state| {
+            state.raw_ids.push(frame.metadata().id);
+            state.results.push(result);
+            state.aliases.push(callback);
+        });
         Ok(73)
     }
     fn set_rates(&mut self, _: VideoRateControl) -> Result<(), CodecError> {
         panic!("lossy rates")
     }
     fn set_rates_value(&mut self, rates: OwnedVideoRateControl) -> Result<(), CodecError> {
-        self.0.lock().unwrap().rates.push(rates.fields());
+        self.0.update(|state| state.rates.push(rates.fields()));
         Ok(())
     }
     fn release(&mut self) -> Result<(), CodecError> {
@@ -151,7 +152,7 @@ impl EncodedImageCallbackProvider for Output {
 }
 #[test]
 fn captive_encoder_dispatch_and_pending_callback_retirement_survive_migration() {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Shared::<CallbackState<State>>::default();
     let factory = VideoEncoderFactoryHandle::new(Factory(state.clone())).unwrap();
     let mut session = ProductionSession::builder(ProductionSessionConfig::default())
         .video_encoder_factory(&factory)
@@ -161,7 +162,7 @@ fn captive_encoder_dispatch_and_pending_callback_retirement_survive_migration() 
         .create_video_encoder(&SdpVideoFormat::from(&VideoCodecFormat::new("H264")))
         .unwrap();
     let callback = session
-        .create_encoded_image_callback(Arc::new(Output))
+        .create_encoded_image_callback(Shared::new(Output).into_arc())
         .unwrap();
     assert_eq!(
         session
@@ -213,20 +214,20 @@ fn captive_encoder_dispatch_and_pending_callback_retirement_survive_migration() 
             session.encode_video_frame(encoder, frame, None).unwrap(),
             73
         );
-        assert_eq!(state.lock().unwrap().raw_ids, [417]);
+        state.read(|state| assert_eq!(state.raw_ids, [417]));
         assert_eq!(
             session
                 .register_video_encoder_callback(encoder, None)
                 .unwrap(),
             0
         );
-        assert!(state.lock().unwrap().aliases[0].is_retired());
+        assert!(state.read(|state| state.aliases[0].is_retired()));
         session.shutdown().unwrap();
-        assert!(
-            state.lock().unwrap().aliases[0]
+        assert!(state.read(|state| {
+            state.aliases[0]
                 .encoded(&EncodedImage::default(), None)
                 .is_err()
-        );
+        }));
     })
     .join()
     .unwrap();
@@ -234,7 +235,7 @@ fn captive_encoder_dispatch_and_pending_callback_retirement_survive_migration() 
 
 #[test]
 fn selected_native_encoder_dispatches_full_input_rates_output_and_retirement() {
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Shared::<CallbackState<State>>::default();
     let factory = VideoEncoderFactoryHandle::new(Factory(state.clone())).unwrap();
     let environment = Environment::builder().build().unwrap();
     let mut product = factory
@@ -283,8 +284,7 @@ fn selected_native_encoder_dispatches_full_input_rates_output_and_retirement() {
     let rates = OwnedVideoRateControl::new(allocation.fields(), 30.0, None).unwrap();
     product.set_rates(&rates);
     assert_eq!(product.encode(&frame, None), 73);
-    {
-        let state = state.lock().unwrap();
+    state.read(|state| {
         assert_eq!(state.initializes, 1);
         assert_eq!(state.raw_ids, [417]);
         assert_eq!(
@@ -296,16 +296,16 @@ fn selected_native_encoder_dispatches_full_input_rates_output_and_retirement() {
             }
         );
         assert!(!state.rates.is_empty());
-    }
+    });
     assert_eq!(product.register_callback(None), 0);
-    assert!(state.lock().unwrap().aliases[0].is_retired());
+    assert!(state.read(|state| state.aliases[0].is_retired()));
     drop(output);
     drop(product);
     drop(factory);
     drop(environment);
-    assert!(
-        state.lock().unwrap().aliases[0]
+    assert!(state.read(|state| {
+        state.aliases[0]
             .encoded(&EncodedImage::default(), None)
             .is_err()
-    );
+    }));
 }

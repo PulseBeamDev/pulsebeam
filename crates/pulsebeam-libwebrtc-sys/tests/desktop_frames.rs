@@ -1,10 +1,8 @@
 #![cfg(all(feature = "native", target_os = "linux"))]
 //! SDK CPU/shared-frame consumers, not evidence of physical desktop capture.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::Ordering;
 #[path = "common/panic_payload.rs"]
 mod panic_payload;
 
@@ -150,17 +148,17 @@ fn direct_layout_validation_refuses_out_of_bounds_without_mutation() {
     assert_eq!(frame.info(), before);
 }
 
-struct Token(Arc<AtomicUsize>);
+struct Token(Shared<CallbackCount>);
 impl Drop for Token {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
     }
 }
 
 #[test]
 fn owning_shared_frame_retains_storage_and_supports_signed_rows() {
     for (stride, offset) in [(12, 0), (-12, 12)] {
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = Shared::<CallbackCount>::default();
         let mut memory = DesktopMemory::heap(24, -37).unwrap();
         memory.retain(Token(drops.clone()));
         memory.write(0, &pixels()[..8]).unwrap();
@@ -191,12 +189,12 @@ fn owning_shared_frame_retains_storage_and_supports_signed_rows() {
         let copy = frame.try_clone().unwrap();
         assert_eq!(copy.packed_pixels().unwrap(), expected);
         assert!(copy.info().shared_memory.is_none());
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.get(Ordering::SeqCst), 0);
         drop(frame);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.get(Ordering::SeqCst), 1);
         assert_eq!(copy.packed_pixels().unwrap(), expected);
     }
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let mut short = DesktopMemory::heap(15, 0).unwrap();
     short.retain(Token(drops.clone()));
     assert_eq!(
@@ -207,7 +205,7 @@ fn owning_shared_frame_retains_storage_and_supports_signed_rows() {
         PeerErrorKind::InvalidParameter
     );
     assert_eq!(
-        drops.load(Ordering::SeqCst),
+        drops.get(Ordering::SeqCst),
         1,
         "constructor failure consumes the allocation and dependencies"
     );
@@ -222,18 +220,18 @@ enum Mode {
 }
 struct MemoryFactory {
     mode: Mode,
-    requested: Arc<Mutex<Vec<usize>>>,
-    factory_drops: Arc<AtomicUsize>,
-    product_drops: Arc<AtomicUsize>,
+    requested: Shared<CallbackState<Vec<usize>>>,
+    factory_drops: Shared<CallbackCount>,
+    product_drops: Shared<CallbackCount>,
 }
 impl Drop for MemoryFactory {
     fn drop(&mut self) {
-        self.factory_drops.fetch_add(1, Ordering::SeqCst);
+        self.factory_drops.increment(Ordering::SeqCst);
     }
 }
 impl DesktopMemoryFactory for MemoryFactory {
     fn create_shared_memory(&mut self, size: usize) -> Option<DesktopMemory> {
-        self.requested.lock().unwrap().push(size);
+        self.requested.update(|requested| requested.push(size));
         let capacity = match self.mode {
             Mode::Accept => size,
             Mode::Reject => return None,
@@ -250,9 +248,9 @@ impl DesktopMemoryFactory for MemoryFactory {
 #[test]
 fn actual_sdk_shared_frame_factory_distinguishes_rejection_and_quarantine() {
     for mode in [Mode::Accept, Mode::Reject, Mode::Short, Mode::Panic] {
-        let requested = Arc::new(Mutex::new(Vec::new()));
-        let factory_drops = Arc::new(AtomicUsize::new(0));
-        let product_drops = Arc::new(AtomicUsize::new(0));
+        let requested = Shared::<CallbackState<Vec<usize>>>::default();
+        let factory_drops = Shared::<CallbackCount>::default();
+        let product_drops = Shared::<CallbackCount>::default();
         let handle = DesktopMemoryFactoryHandle::new(MemoryFactory {
             mode,
             requested: requested.clone(),
@@ -261,7 +259,7 @@ fn actual_sdk_shared_frame_factory_distinguishes_rejection_and_quarantine() {
         });
         let frame =
             DesktopFrame::from_shared_memory_factory(2, 2, DesktopFrame::ARGB, &handle).unwrap();
-        assert_eq!(*requested.lock().unwrap(), vec![16]);
+        requested.read(|requested| assert_eq!(*requested, vec![16]));
         assert_eq!(
             handle.has_failed(),
             matches!(mode, Mode::Short | Mode::Panic)
@@ -271,11 +269,11 @@ fn actual_sdk_shared_frame_factory_distinguishes_rejection_and_quarantine() {
             assert_eq!(frame.packed_pixels().unwrap(), vec![83; 16]);
             assert_eq!(frame.info().shared_memory.unwrap().id, -19);
             drop(handle);
-            assert_eq!(factory_drops.load(Ordering::SeqCst), 1);
-            assert_eq!(product_drops.load(Ordering::SeqCst), 0);
+            assert_eq!(factory_drops.get(Ordering::SeqCst), 1);
+            assert_eq!(product_drops.get(Ordering::SeqCst), 0);
             assert_eq!(frame.packed_pixels().unwrap(), vec![83; 16]);
             drop(frame);
-            assert_eq!(product_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(product_drops.get(Ordering::SeqCst), 1);
         } else {
             assert!(!matches!(mode, Mode::Accept));
             if handle.has_failed() {
@@ -284,16 +282,18 @@ fn actual_sdk_shared_frame_factory_distinguishes_rejection_and_quarantine() {
                         .unwrap()
                         .is_none()
                 );
-                assert_eq!(
-                    *requested.lock().unwrap(),
-                    vec![16],
-                    "quarantined provider must not be called again"
-                );
+                requested.read(|requested| {
+                    assert_eq!(
+                        *requested,
+                        vec![16],
+                        "quarantined provider must not be called again"
+                    );
+                });
             }
             drop(handle);
-            assert_eq!(factory_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(factory_drops.get(Ordering::SeqCst), 1);
             assert_eq!(
-                product_drops.load(Ordering::SeqCst),
+                product_drops.get(Ordering::SeqCst),
                 usize::from(matches!(mode, Mode::Short))
             );
         }

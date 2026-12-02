@@ -111,7 +111,7 @@ fn application<R: SessionRuntime>(runtime: R) -> Observation {
     let mut control_config = AudioProcessorConfig::default();
     control_config.noise_suppression.enabled = false;
     control_config.noise_suppression.level = ApmNoiseSuppressionLevel::VeryHigh;
-    let mut suppressed_config = control_config.clone();
+    let mut suppressed_config = control_config;
     suppressed_config.noise_suppression.enabled = true;
     let mut control =
         AudioProcessingModule::builtin_with_config(&environment, &control_config).unwrap();

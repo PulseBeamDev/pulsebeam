@@ -1,19 +1,26 @@
-//! Standalone caller-product source coverage; execution is still deferred.
+//! Standalone caller-product coverage.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::BTreeMap;
+
+#[derive(Debug, PartialEq)]
+enum PacketOverload {
+    Plain,
+    At(Timestamp),
+    WithInfo(RtpReceivedPacketInfo),
+    Empty,
+}
+
+#[derive(Debug, PartialEq)]
+struct PacketCall {
+    overload: PacketOverload,
+    header: RtpHeaderValues,
+    payload: Vec<u8>,
+}
 
 #[derive(Default)]
 struct Calls {
-    packets: Vec<(
-        u8,
-        RtpHeaderValues,
-        Vec<u8>,
-        Option<Timestamp>,
-        Option<RtpReceivedPacketInfo>,
-    )>,
+    packets: Vec<PacketCall>,
     codecs: BTreeMap<i32, SdpAudioFormat>,
     registration: Option<(i32, SdpAudioFormat)>,
     controls: Vec<(&'static str, i128)>,
@@ -30,29 +37,23 @@ enum AudioBehavior {
     InvalidShape,
 }
 struct Engine {
-    calls: Arc<Mutex<Calls>>,
+    calls: Shared<CallbackState<Calls>>,
     audio: AudioBehavior,
     panic_drop: bool,
 }
 impl Engine {
     fn control(&self, name: &'static str, value: i128) {
-        self.calls.lock().unwrap().controls.push((name, value));
+        self.calls
+            .update(|calls| calls.controls.push((name, value)));
     }
-    fn packet(
-        &self,
-        overload: u8,
-        header: &RtpHeaderValues,
-        payload: &[u8],
-        time: Option<Timestamp>,
-        info: Option<&RtpReceivedPacketInfo>,
-    ) {
-        self.calls.lock().unwrap().packets.push((
-            overload,
-            header.clone(),
-            payload.to_vec(),
-            time,
-            info.cloned(),
-        ));
+    fn packet(&self, overload: PacketOverload, header: &RtpHeaderValues, payload: &[u8]) {
+        self.calls.update(|calls| {
+            calls.packets.push(PacketCall {
+                overload,
+                header: header.clone(),
+                payload: payload.to_vec(),
+            });
+        });
     }
 }
 fn format() -> SdpAudioFormat {
@@ -78,11 +79,11 @@ fn network_stats() -> NetEqNetworkStatistics {
 }
 impl NetEqProvider for Engine {
     fn insert_packet(&mut self, h: &RtpHeaderValues, p: &[u8]) -> NetEqReturnCode {
-        self.packet(0, h, p, None, None);
+        self.packet(PacketOverload::Plain, h, p);
         NetEqReturnCode(41)
     }
     fn insert_packet_at(&mut self, h: &RtpHeaderValues, p: &[u8], t: Timestamp) -> NetEqReturnCode {
-        self.packet(1, h, p, Some(t), None);
+        self.packet(PacketOverload::At(t), h, p);
         NetEqReturnCode(-42)
     }
     fn insert_packet_with_info(
@@ -91,11 +92,11 @@ impl NetEqProvider for Engine {
         p: &[u8],
         info: &RtpReceivedPacketInfo,
     ) -> NetEqReturnCode {
-        self.packet(2, h, p, None, Some(info));
+        self.packet(PacketOverload::WithInfo(info.clone()), h, p);
         NetEqReturnCode(43)
     }
     fn insert_empty_packet(&mut self, h: &RtpHeaderValues) {
-        self.packet(3, h, &[], None, None);
+        self.packet(PacketOverload::Empty, h, &[]);
     }
     fn get_audio(
         &mut self,
@@ -104,11 +105,10 @@ impl NetEqProvider for Engine {
         mut rate: Option<NetEqOutput<'_, i32>>,
         operation: Option<NetEqOperation>,
     ) -> NetEqReturnCode {
-        {
-            let mut calls = self.calls.lock().unwrap();
+        self.calls.update(|calls| {
             calls.overrides.push(operation);
             calls.outputs.push((muted.is_some(), rate.is_some()));
-        }
+        });
         // Native output parameters are output-only, not input/output slots.
         assert!(muted.as_ref().is_none_or(|v| v.written_value().is_none()));
         assert!(rate.as_ref().is_none_or(|v| v.written_value().is_none()));
@@ -128,7 +128,9 @@ impl NetEqProvider for Engine {
             }
             AudioBehavior::Success => {}
         }
-        self.calls.lock().unwrap().prior_sample = frame.data().ok().map(|v| v[7500]);
+        self.calls.update(|calls| {
+            calls.prior_sample = frame.data().ok().map(|v| v[7500]);
+        });
         frame
             .update_frame(
                 137,
@@ -156,10 +158,11 @@ impl NetEqProvider for Engine {
         NetEqReturnCode::OK
     }
     fn set_codecs(&mut self, codecs: &BTreeMap<i32, SdpAudioFormat>) {
-        self.calls.lock().unwrap().codecs = codecs.clone();
+        self.calls.update(|calls| calls.codecs = codecs.clone());
     }
     fn register_payload_type(&mut self, pt: i32, format: &SdpAudioFormat) -> bool {
-        self.calls.lock().unwrap().registration = Some((pt, format.clone()));
+        self.calls
+            .update(|calls| calls.registration = Some((pt, format.clone())));
         true
     }
     fn create_decoder(&mut self, pt: i32) -> bool {
@@ -259,14 +262,14 @@ impl NetEqProvider for Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.calls.lock().unwrap().drops += 1;
+        self.calls.update(|calls| calls.drops += 1);
         if self.panic_drop {
             panic!("contained caller destructor panic");
         }
     }
 }
-fn product(audio: AudioBehavior, panic_drop: bool) -> (NetEq, Arc<Mutex<Calls>>) {
-    let calls = Arc::new(Mutex::new(Calls::default()));
+fn product(audio: AudioBehavior, panic_drop: bool) -> (NetEq, Shared<CallbackState<Calls>>) {
+    let calls = Shared::<CallbackState<Calls>>::default();
     let environment = Environment::builder().build().unwrap();
     let config = NetEqConfig {
         sample_rate_hz: -91,
@@ -336,21 +339,33 @@ fn all_packet_overloads_preserve_distinct_inputs_without_stock_policy() {
         Ok(NetEqReturnCode(43))
     );
     engine.insert_empty_packet(&header);
-    assert_eq!(
-        calls.lock().unwrap().packets,
-        vec![
-            (0, header.clone(), vec![1, 0, 255], None, None),
-            (
-                1,
-                header.clone(),
-                vec![],
-                Some(Timestamp::plus_infinity()),
-                None
-            ),
-            (2, header.clone(), vec![2], None, Some(info)),
-            (3, header, vec![], None, None),
-        ]
-    );
+    calls.read(|calls| {
+        assert_eq!(
+            calls.packets,
+            vec![
+                PacketCall {
+                    overload: PacketOverload::Plain,
+                    header: header.clone(),
+                    payload: vec![1, 0, 255],
+                },
+                PacketCall {
+                    overload: PacketOverload::At(Timestamp::plus_infinity()),
+                    header: header.clone(),
+                    payload: vec![],
+                },
+                PacketCall {
+                    overload: PacketOverload::WithInfo(info),
+                    header: header.clone(),
+                    payload: vec![2],
+                },
+                PacketCall {
+                    overload: PacketOverload::Empty,
+                    header,
+                    payload: vec![],
+                },
+            ]
+        );
+    });
     assert!(!engine.is_failed());
 }
 
@@ -409,27 +424,28 @@ fn codec_control_statistics_and_compatibility_surface_is_complete() {
     engine.disable_nack();
     assert_eq!(engine.nack_list(i64::MIN), vec![u16::MAX, 0, 51]);
     assert_eq!(engine.sync_buffer_size_ms(), 17);
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.codecs, codecs);
-    assert_eq!(calls.registration, Some((-107, format())));
-    assert_eq!(
-        calls.controls,
-        vec![
-            ("create", i32::MAX as i128),
-            ("remove", 255),
-            ("remove_all", 0),
-            ("max_packets", usize::MAX as i128),
-            ("fast", 1),
-            ("min_delay", i32::MIN as i128),
-            ("max_delay", i32::MAX as i128),
-            ("base_delay", -113),
-            ("reset_stats", 1),
-            ("flush", 0),
-            ("nack", usize::MAX as i128),
-            ("no_nack", 0),
-            ("rtt", i64::MIN as i128),
-        ]
-    );
+    calls.read(|calls| {
+        assert_eq!(calls.codecs, codecs);
+        assert_eq!(calls.registration, Some((-107, format())));
+        assert_eq!(
+            calls.controls,
+            vec![
+                ("create", i32::MAX as i128),
+                ("remove", 255),
+                ("remove_all", 0),
+                ("max_packets", usize::MAX as i128),
+                ("fast", 1),
+                ("min_delay", i32::MIN as i128),
+                ("max_delay", i32::MAX as i128),
+                ("base_delay", -113),
+                ("reset_stats", 1),
+                ("flush", 0),
+                ("nack", usize::MAX as i128),
+                ("no_nack", 0),
+                ("rtt", i64::MIN as i128),
+            ]
+        );
+    });
 }
 
 #[test]
@@ -457,12 +473,11 @@ fn direct_frame_view_preserves_owner_storage_and_nonstock_rate_channel_output() 
     );
     assert_eq!(frame.data_view().unwrap(), &[101; 441 * 16]);
     assert_eq!(frame.data()[7500], 71);
-    assert_eq!(calls.lock().unwrap().prior_sample, Some(119));
-    assert_eq!(
-        calls.lock().unwrap().overrides,
-        vec![Some(NetEqOperation(i32::MIN))]
-    );
-    assert_eq!(calls.lock().unwrap().outputs, vec![(true, true)]);
+    calls.read(|calls| {
+        assert_eq!(calls.prior_sample, Some(119));
+        assert_eq!(calls.overrides, vec![Some(NetEqOperation(i32::MIN))]);
+        assert_eq!(calls.outputs, vec![(true, true)]);
+    });
     assert!(!engine.is_failed());
     assert_eq!(engine.failure_observer().unwrap().failure(), None);
 }
@@ -483,10 +498,7 @@ fn native_failure_keeps_partial_frame_mutations_and_unwritten_optional_outputs()
         engine.get_audio(&mut frame, None, None, None),
         Ok(NetEqReturnCode(-53))
     );
-    assert_eq!(
-        calls.lock().unwrap().outputs,
-        vec![(true, true), (false, false)]
-    );
+    calls.read(|calls| assert_eq!(calls.outputs, vec![(true, true), (false, false)]));
     assert!(!engine.is_failed());
 }
 
@@ -528,10 +540,12 @@ fn panic_and_invalid_success_latch_failure_without_replacing_the_engine() {
             NetEqLifetimeStatistics::default()
         );
         engine.flush_buffers();
-        assert!(calls.lock().unwrap().controls.is_empty());
-        assert!(calls.lock().unwrap().packets.is_empty());
+        calls.read(|calls| {
+            assert!(calls.controls.is_empty());
+            assert!(calls.packets.is_empty());
+        });
         drop(engine);
-        assert_eq!(calls.lock().unwrap().drops, 1);
+        assert_eq!(calls.read(|calls| calls.drops), 1);
         assert_eq!(observer.failure(), Some(failure));
     }
 }
@@ -541,6 +555,6 @@ fn destructor_panic_is_contained_and_durable_observer_survives_product() {
     let (engine, calls) = product(AudioBehavior::NativeFailure, true);
     let observer = engine.failure_observer().unwrap();
     drop(engine);
-    assert_eq!(calls.lock().unwrap().drops, 1);
+    assert_eq!(calls.read(|calls| calls.drops), 1);
     assert_eq!(observer.failure(), Some(NetEqFailure::Panicked));
 }

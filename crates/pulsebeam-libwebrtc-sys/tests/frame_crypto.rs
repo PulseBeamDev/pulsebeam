@@ -1,6 +1,7 @@
 //! Source fixtures for native frame crypto providers and captive identities, unrun.
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 #[path = "support/frame_crypto.rs"]
 mod support;
@@ -48,12 +49,12 @@ fn native_decryption_results_preserve_full_status_size_domain_and_is_ok() {
 #[test]
 fn encryptor_sdk_aliases_retain_provider_and_preserve_callback_inputs() {
     send_sync::<FrameEncryptor>();
-    let trace = Arc::new(Trace::default());
+    let trace = Shared::<Trace>::default();
     let encryptor = FrameEncryptor::from_provider(Cipher::encoder(trace.clone()));
     let alias = encryptor.clone();
     assert!(encryptor.same_resource(&alias));
     drop(encryptor);
-    assert_eq!(trace.encoder_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(trace.encoder_drops.get(Ordering::SeqCst), 0);
     assert!(matches!(
         alias.encrypt(MediaType::Audio, 1, &[], &[], usize::MAX),
         Err(FrameCryptoOperationError::OutputCapacityTooLarge {
@@ -62,7 +63,7 @@ fn encryptor_sdk_aliases_retain_provider_and_preserve_callback_inputs() {
         })
     ));
     assert_eq!(alias.failure(), None);
-    assert!(trace.calls.lock().unwrap().is_empty());
+    assert!(trace.calls.read(Vec::is_empty));
     thread::spawn(move || {
         assert_eq!(
             alias.max_ciphertext_byte_size(MediaType::Other(i32::MIN), 3),
@@ -93,12 +94,14 @@ fn encryptor_sdk_aliases_retain_provider_and_preserve_callback_inputs() {
     })
     .join()
     .unwrap();
-    assert_eq!(trace.encoder_drops.load(Ordering::SeqCst), 1);
-    let calls = trace.calls.lock().unwrap();
-    assert_eq!(calls[0].media, MediaType::Other(i32::MIN));
-    assert_eq!(calls[0].ssrc, u32::MAX);
-    assert_eq!(calls[0].additional, b"ad\0\xff");
-    assert_eq!(calls[0].input, [0, 127, 255]);
+    assert_eq!(trace.encoder_drops.get(Ordering::SeqCst), 1);
+    trace.calls.read(|calls| {
+        assert!(calls[0].encrypt);
+        assert_eq!(calls[0].media, MediaType::Other(i32::MIN));
+        assert_eq!(calls[0].ssrc, u32::MAX);
+        assert_eq!(calls[0].additional, b"ad\0\xff");
+        assert_eq!(calls[0].input, [0, 127, 255]);
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +241,7 @@ fn unsafe_provider_results_poison_without_silent_success_or_size_clamping() {
 
 #[test]
 fn actor_installs_native_providers_retains_released_aliases_and_binds_one_receiver() {
-    let trace = Arc::new(Trace::default());
+    let trace = Shared::<Trace>::default();
     let mut session = ProductionSession::builder(ProductionSessionConfig::default())
         .encoded_audio()
         .build()
@@ -299,8 +302,8 @@ fn actor_installs_native_providers_retains_released_aliases_and_binds_one_receiv
         .unwrap();
     session.release_frame_encryptor(encryptor).unwrap();
     session.release_frame_decryptor(decryptor).unwrap();
-    assert_eq!(trace.encoder_drops.load(Ordering::SeqCst), 0);
-    assert_eq!(trace.decoder_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(trace.encoder_drops.get(Ordering::SeqCst), 0);
+    assert_eq!(trace.decoder_drops.get(Ordering::SeqCst), 0);
     assert!(session.frame_encryptor_failure(encryptor).is_err());
     let restored_encoder = session.sender_frame_encryptor(sender).unwrap().unwrap();
     let restored_decoder = session.receiver_frame_decryptor(receiver).unwrap().unwrap();
@@ -348,13 +351,13 @@ fn actor_installs_native_providers_retains_released_aliases_and_binds_one_receiv
     })
     .join()
     .unwrap();
-    assert_eq!(trace.encoder_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(trace.decoder_drops.load(Ordering::SeqCst), 1);
-    let calls = trace.calls.lock().unwrap();
-    assert!(calls.iter().all(|call| call.thread != caller_thread));
-    assert_eq!(calls[1].csrcs, [0, u32::MAX]);
-    assert_eq!(calls[1].additional, b"aad\0");
-    drop(calls);
+    assert_eq!(trace.encoder_drops.get(Ordering::SeqCst), 1);
+    assert_eq!(trace.decoder_drops.get(Ordering::SeqCst), 1);
+    trace.calls.read(|calls| {
+        assert!(calls.iter().all(|call| call.thread != caller_thread));
+        assert_eq!(calls[1].csrcs, [0, u32::MAX]);
+        assert_eq!(calls[1].additional, b"aad\0");
+    });
     drop(session);
 }
 

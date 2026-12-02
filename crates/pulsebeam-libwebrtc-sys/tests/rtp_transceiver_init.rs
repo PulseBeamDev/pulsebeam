@@ -1,6 +1,7 @@
 //! Standalone init-value ownership and complete child-value contracts.
+use native_test_support::Shared;
 use pulsebeam_webrtc_sys::*;
-use std::{sync::Arc, thread};
+use std::thread;
 
 fn send_sync<T: Send + Sync>() {}
 
@@ -52,7 +53,7 @@ fn init_defaults_copy_assignment_and_complete_owned_children() {
     }
     children[0].set_rid(b"snapshot-mutated");
     assert_eq!(assigned.send_encodings()[0].rid_bytes(), b"rid\0\xff");
-    let assigned = Arc::new(assigned);
+    let assigned = Shared::new(assigned);
     let other = assigned.clone();
     thread::spawn(move || {
         assert_eq!(other.direction().raw(), i32::MIN);
