@@ -1,39 +1,25 @@
 use std::time::Duration;
 
-use pulsebeam_link::{
-    LinkControl, LinkTime, NetworkClass, NetworkPeer, NodeRouteKey, PeerRole, SecretCredential,
-};
+use pulsebeam_core::identity::PublicationId;
+use pulsebeam_link::{LinkControl, LinkTime, NodeRouteKey};
 
 use super::*;
-use crate::{entity::ConnectionId, shard::worker::ShardFrame};
 
 #[test]
 fn repair_ingress_requires_exact_acknowledged_demand_until_handoff() {
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
-    let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-    let mut association = |port| {
-        let credential = SecretCredential::generate().unwrap();
-        link.open_network(
-            NetworkPeer {
-                endpoint: ([127, 0, 0, 1], port).into(),
-                expected_peer: credential.fingerprint(),
-                credential,
-                role: PeerRole::Initiator,
-                class: NetworkClass::Lan,
-            },
-            crate::link::ReverseCodec,
-        )
-        .unwrap()
-    };
+    let mut link = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let mut association = || link.reserve_network_id().unwrap();
     let route = RepairRoute {
         ingress: FabricIngress {
-            association: association(17001),
+            association: association(),
             key: NodeRouteKey::from_bytes([1, 2, 0, 3]),
             purpose: pulsebeam_link::FabricPurpose::RepairOnly,
         },
-        publication: ConnectionId::from_bytes([7; 16])
-            .fixture_publication(TrackKind::Data, "repair"),
+        publication: PublicationKey::Data(
+            PublicationId::try_from_bytes([7, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap(),
+        ),
         source: NonZeroU64::MIN,
         branch: NonZeroU64::MIN,
         major: pulsebeam_core::fabric::MAJOR,
@@ -42,7 +28,7 @@ fn repair_ingress_requires_exact_acknowledged_demand_until_handoff() {
     };
     let other = RepairRoute {
         ingress: FabricIngress {
-            association: association(17002),
+            association: association(),
             ..route.ingress
         },
         ..route

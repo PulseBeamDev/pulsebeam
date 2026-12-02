@@ -70,48 +70,8 @@ pub(crate) struct DataPublisher {
     pub incarnation: NonZeroU64,
 }
 
-/// One destination of a live receive route. Association and full key are
-/// supplied by Link; the remaining identity comes from the installed plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiveNetworkChild {
-    pub ingress: pulsebeam_link::FabricIngress,
-    pub destination: NodeRouteAddress,
-    pub publication: PublicationKey,
-    pub incarnation: NonZeroU64,
-    pub major: u8,
-    pub revision: u8,
-    pub sequence_anchor: u64,
-    pub emission: local::Emission,
-    pub window: Option<pulsebeam_core::fabric::wan::Window>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct NetworkPacket {
-    pub(crate) window: pulsebeam_core::fabric::wan::Window,
-    pub(crate) position: u64,
-    pub(crate) packet: local::OwnedPacket,
-    pub(crate) omitted: Option<pulsebeam_core::fabric::wan::OmissionRun>,
-    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
-}
-
-impl From<pulsebeam_link::wan::Received<local::OwnedPacket, pulsebeam_core::fabric::wan::Window>>
-    for NetworkPacket
-{
-    fn from(
-        input: pulsebeam_link::wan::Received<
-            local::OwnedPacket,
-            pulsebeam_core::fabric::wan::Window,
-        >,
-    ) -> Self {
-        Self {
-            window: input.route.descriptor(),
-            position: input.position,
-            packet: input.packet,
-            omitted: None,
-            capture: None,
-        }
-    }
-}
+pub(crate) use pulsebeam_fabric::wan::NetworkPacket;
+pub(crate) type LiveNetworkChild = pulsebeam_fabric::wan::LiveNetworkChild<NodeRouteAddress>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NetworkDataExpectation {

@@ -11,6 +11,7 @@ pub mod regional;
 mod remote;
 pub mod selector;
 pub mod source_selection;
+pub mod wan;
 
 use std::{
     collections::{HashMap, VecDeque},

@@ -73,7 +73,7 @@ pub(crate) struct DataHandoff {
     pub(crate) completed: Option<RepairRequest>,
 }
 
-pub type OwnedPacket = FabricPacket<Box<[u8]>>;
+pub use pulsebeam_fabric::wan::OwnedPacket;
 pub(crate) enum DataWrite {
     Written,
     Rejected,

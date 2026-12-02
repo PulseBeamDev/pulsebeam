@@ -4089,6 +4089,8 @@ version = "0.3.2"
 dependencies = [
  "pulsebeam-clock",
  "pulsebeam-core",
+ "pulsebeam-link",
+ "pulsebeam-proto",
  "pulsebeam-runtime",
  "serde",
  "serde_json",
