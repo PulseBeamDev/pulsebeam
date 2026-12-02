@@ -32,6 +32,7 @@ use crate::participant::effect::{
 use crate::participant::event::{
     DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
 };
+use crate::participant::publisher_authority::RtcPublisherGrant;
 use crate::participant::reverse::{ReverseInput, ReversePacket};
 use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
@@ -186,6 +187,7 @@ struct BoundFabricIngress {
     fanout: TrackHandle,
     ingress: RtpIngressShadow,
     publisher_source: Option<FabricSourceHandle>,
+    publisher_grant: Option<RtcPublisherGrant>,
     geometry_refresh_at: Option<Instant>,
     loss_measurement: FabricLossMeasurement,
     #[cfg(test)]
@@ -529,11 +531,15 @@ impl Connection {
                         return;
                     };
                     self.authorization_revision = revision;
-                    self.authorization_expiry = Some(
-                        pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(
-                            expiry_seconds,
-                        ),
+                    let expiry = pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(
+                        expiry_seconds,
                     );
+                    self.authorization_expiry = Some(expiry);
+                    for binding in self.media_ingress.values() {
+                        if let Some(grant) = &binding.publisher_grant {
+                            grant.renew(expiry);
+                        }
+                    }
                     self.renewal_pending = false;
                 } else if revision == self.authorization_revision
                     && expiry.is_none()
@@ -938,6 +944,7 @@ impl Connection {
                     }
                     RtcDrainResult::Closed => {
                         self.transport.set_drain_result(None);
+                        self.media_ingress.clear();
                         // Controller is responsible to clean up tracks.
                         events.exit();
                         return ConnectionTurn::Exited;
@@ -1876,7 +1883,7 @@ impl Connection {
         publication: PublicationKey,
         ingress: RtpIngressShadow,
     ) -> bool {
-        self.bind_fabric_media(publication, ingress, None)
+        self.bind_fabric_media(publication, ingress, None, None)
     }
 
     pub(crate) fn attach_fabric_media_source(
@@ -1890,14 +1897,25 @@ impl Connection {
         } = command;
         let primary_ssrc = ingress.primary_ssrc();
         let mid = ingress.mid()?;
-        if !self.fabric_source_authorized(source)
-            || !self.bind_fabric_media(publication, ingress, Some(source))
-        {
+        if !self.fabric_source_authorized(source) {
+            return None;
+        }
+        let (grant, authority) = self
+            .authorization_expiry
+            .filter(|_| {
+                self.signaling_profile == SignalingProtocol::Whip
+                    && publication.kind() == TrackKind::Audio
+                    && self.native_handoff.is_none()
+            })
+            .map(RtcPublisherGrant::pair)
+            .unzip();
+        if !self.bind_fabric_media(publication, ingress, Some(source), grant) {
             return None;
         }
         Some(AttachedRtpIngress {
             primary_ssrc,
             sender_report: self.transport.claim_fabric_sender_report(primary_ssrc, mid),
+            authority,
         })
     }
 
@@ -1906,6 +1924,7 @@ impl Connection {
         publication: PublicationKey,
         ingress: RtpIngressShadow,
         publisher_source: Option<FabricSourceHandle>,
+        publisher_grant: Option<RtcPublisherGrant>,
     ) -> bool {
         if publication.kind() == TrackKind::Data || !self.media_ingress_authorized() {
             return false;
@@ -1923,6 +1942,7 @@ impl Connection {
             fanout,
             ingress,
             publisher_source,
+            publisher_grant,
             geometry_refresh_at: None,
             loss_measurement: FabricLossMeasurement::default(),
             #[cfg(test)]
@@ -1939,8 +1959,18 @@ impl Connection {
         !self.native_terminal && self.media_ingress_authorized()
     }
 
-    pub(crate) fn fence_fabric_media(&mut self, source: FabricSourceHandle) {
-        self.fenced_fabric_sources.insert(source);
+    pub(crate) fn fence_fabric_media(&mut self, source: FabricSourceHandle) -> bool {
+        if !self.fenced_fabric_sources.insert(source) {
+            return false;
+        }
+        for binding in self.media_ingress.values() {
+            if binding.publisher_source == Some(source)
+                && let Some(grant) = &binding.publisher_grant
+            {
+                grant.fence();
+            }
+        }
+        true
     }
 
     pub(crate) fn fabric_source_authorized(&self, source: FabricSourceHandle) -> bool {
@@ -2133,7 +2163,7 @@ impl Connection {
             Event::EncodingRetired { ssrc, .. } => {
                 if let Some(binding) = self.media_ingress.get(&ssrc) {
                     if let Some(source) = binding.publisher_source {
-                        if self.fenced_fabric_sources.insert(source) {
+                        if self.fence_fabric_media(source) {
                             events.fence_fabric_source(source);
                         }
                     } else {

@@ -253,9 +253,17 @@ impl ShardCore {
                 Some(encoding),
             )?;
             let incarnation = runtime.fabric_incarnation(source)?;
-            (runtime
-                .bind_fabric_media_identity(source, publisher, identity, primary, reference, None)
-                && runtime.set_quic_media_binding(source, association, enabled))
+            (runtime.bind_fabric_media_identity(
+                source,
+                publisher,
+                identity,
+                reference,
+                crate::participant::effect::AttachedRtpIngress {
+                    primary_ssrc: primary,
+                    sender_report: None,
+                    authority: None,
+                },
+            ) && runtime.set_quic_media_binding(source, association, enabled))
             .then_some((source, incarnation))
         })();
         if result.is_none() {
@@ -1274,9 +1282,16 @@ impl ShardExecution {
                 .is_some_and(|(association, now)| {
                     registry.quic_owner_authorized(publisher, association, now)
                 }),
-            Some(FabricOwner::Local(publisher)) => registry
-                .resolve_mut(publisher)
-                .is_some_and(|owner| owner.fabric_source_authorized(handoff.branch.source())),
+            Some(FabricOwner::Local(publisher)) => {
+                let source = handoff.branch.source();
+                if let Some(authority) = runtime.rtc_publisher_authority(source, publisher) {
+                    authority.authorizes_now()
+                } else {
+                    registry
+                        .resolve_mut(publisher)
+                        .is_some_and(|owner| owner.fabric_source_authorized(source))
+                }
+            }
             Some(FabricOwner::Shard(_) | FabricOwner::Network) => true,
             None => false,
         };
@@ -2490,26 +2505,18 @@ impl ShardExecution {
         let Some(owner) = self.registry.resolve_mut(publisher) else {
             return false;
         };
-        use crate::participant::effect::{AttachRtpIngress, AttachedRtpIngress};
-        let Some(AttachedRtpIngress {
-            primary_ssrc,
-            sender_report,
-        }) = owner.attach_fabric_media_source(AttachRtpIngress {
+        use crate::participant::effect::AttachRtpIngress;
+        let Some(attachment) = owner.attach_fabric_media_source(AttachRtpIngress {
             publication,
             source,
             ingress,
-        })
-        else {
+        }) else {
             return false;
         };
-        if !self.runtime.bind_fabric_media_identity(
-            source,
-            publisher,
-            identity,
-            primary_ssrc,
-            reference,
-            sender_report,
-        ) {
+        if !self
+            .runtime
+            .bind_fabric_media_identity(source, publisher, identity, reference, attachment)
+        {
             owner.detach_fabric_media_source(source);
             return false;
         }
@@ -2961,6 +2968,13 @@ impl ShardExecution {
                     self.registry
                         .quic_owner_authorized(publisher, association, now)
                 });
+        }
+        if let Some(authority) = self.runtime.rtc_publisher_authority(source, publisher) {
+            if !authority.authorizes_now() {
+                self.runtime.fence_local_fabric_source(source, publisher);
+                return false;
+            }
+            return true;
         }
         if !self.fabric_io_authorized(publisher) {
             self.runtime.retire_fabric_participant(publisher);

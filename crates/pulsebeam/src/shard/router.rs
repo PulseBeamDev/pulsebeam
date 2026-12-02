@@ -123,6 +123,7 @@ struct FabricSource {
     fanout: SourceFanout,
     reliable_installation: Option<pulsebeam_rtc::DataChannelInstallation>,
     publisher_clock: Option<Box<crate::rtp::publisher_clock::PublisherClock>>,
+    rtc_publisher: Option<crate::participant::publisher_authority::RtcPublisherAuthority>,
     publisher_timing: Option<(
         u64,
         pulsebeam_runtime::time::Instant,
@@ -637,6 +638,7 @@ impl ShardRuntime {
             fanout: SourceFanout::new(emission),
             reliable_installation: None,
             publisher_clock: None,
+            rtc_publisher: None,
             publisher_timing: None,
             quic_media: None,
             spatial_monitor: None,
@@ -797,6 +799,7 @@ impl ShardRuntime {
             fanout: SourceFanout::new(emission),
             reliable_installation: None,
             publisher_clock: None,
+            rtc_publisher: None,
             publisher_timing: None,
             quic_media: None,
             spatial_monitor: None,
@@ -966,6 +969,7 @@ impl ShardRuntime {
                 fanout,
                 reliable_installation: None,
                 publisher_clock: None,
+                rtc_publisher: None,
                 publisher_timing: None,
                 quic_media: None,
                 spatial_monitor: None,
@@ -1598,6 +1602,18 @@ impl ShardRuntime {
             return None;
         }
         self.publication_id(bound.track)
+    }
+
+    pub(super) fn rtc_publisher_authority(
+        &self,
+        source: FabricSourceHandle,
+        publisher: ParticipantHandle,
+    ) -> Option<&crate::participant::publisher_authority::RtcPublisherAuthority> {
+        let bound = self.fabric_sources.get(source)?;
+        if bound.ingress.owner() != FabricOwner::Local(publisher) {
+            return None;
+        }
+        bound.rtc_publisher.as_ref()
     }
 
     pub(super) fn fence_local_fabric_source(
@@ -2337,12 +2353,11 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
         identity: pulsebeam_core::fabric::media_source::MediaIdentity,
-        primary_ssrc: u32,
         reference: Option<(
             pulsebeam_runtime::time::Instant,
             crate::clock::reference::Estimate,
         )>,
-        deferred: Option<pulsebeam_rtc::SenderReport>,
+        attachment: crate::participant::effect::AttachedRtpIngress,
     ) -> bool {
         use pulsebeam_clock::time::{Binding, ClockRate, DomainId, Generation};
         let Some(bound) = self.fabric_sources.get_mut(source) else {
@@ -2356,7 +2371,10 @@ impl ShardRuntime {
         else {
             return false;
         };
-        if participant != publisher || !bound.fanout.bind_media_identity(identity) {
+        if participant != publisher
+            || bound.rtc_publisher.is_some()
+            || !bound.fanout.bind_media_identity(identity)
+        {
             return false;
         }
         use pulsebeam_core::fabric::Profile;
@@ -2371,15 +2389,16 @@ impl ShardRuntime {
                     domain: DomainId(incarnation.get()),
                     generation: Generation(0),
                 },
-                primary_ssrc,
+                attachment.primary_ssrc,
                 rate,
                 now,
                 &reference,
-                deferred,
+                attachment.sender_report,
             )
         {
             bound.publisher_clock = Some(Box::new(clock));
         }
+        bound.rtc_publisher = attachment.authority;
         true
     }
 
