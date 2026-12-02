@@ -131,19 +131,19 @@ pub(super) fn plan<'a>(
             std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().add(offer),
         }
     }
-    for lease in leases.filter(|lease| lease.source.origin != Some(router.local)) {
+    for lease in leases.filter(|lease| lease.value.source.origin != Some(router.local)) {
         let Some((endpoint, _)) =
-            media_permit::source_name(lease.source.room.project, &lease.descriptor)
+            media_permit::source_name(lease.value.source.room.project, &lease.value.descriptor)
         else {
             continue;
         };
-        let key = Key::new(endpoint, lease.source.publisher.publication);
+        let key = Key::new(endpoint, lease.value.source.publisher.publication);
         let offer = Offer {
-            source: lease.source,
-            descriptor: &lease.descriptor,
-            permit: &lease.permit,
-            issued_ms: lease.issued_ms,
-            expires: lease.permit_deadline,
+            source: lease.value.source,
+            descriptor: &lease.value.descriptor,
+            permit: &lease.value.permit,
+            issued_ms: lease.lifetime.issued_ms,
+            expires: lease.lifetime.permit_deadline,
             cursor: Some(lease),
         };
         match groups.entry(key) {
@@ -175,19 +175,19 @@ pub(super) fn plan<'a>(
                 return None;
             }
             let target = offer.source.origin?;
-            children.retain(|lease| offer.source.same_window(lease.source));
+            children.retain(|lease| offer.source.same_window(lease.value.source));
             let mut visited = offer
                 .cursor
-                .map_or_else(Vec::new, |lease| lease.visited.clone());
+                .map_or_else(Vec::new, |lease| lease.value.visited.clone());
             visited.push(router.local);
             let budget = (HOPS + 1).checked_sub(u8::try_from(visited.len()).ok()?)?;
             let request = Request {
                 target,
-                border: offer.cursor.and_then(|lease| lease.border),
+                border: offer.cursor.and_then(|lease| lease.value.border),
                 budget,
                 attempt: offer
                     .cursor
-                    .map_or_else(|| attempt_for(target), |lease| lease.attempt),
+                    .map_or_else(|| attempt_for(target), |lease| lease.value.attempt),
                 payload: &[],
             };
             let pin_ingress = protect
@@ -197,7 +197,9 @@ pub(super) fn plan<'a>(
                 && media_branch::supports_protection(offer.source, offer.descriptor);
             let (upstream, border) = router.via(request, |member, request| {
                 if visited.contains(&member)
-                    || children.iter().any(|lease| lease.visited.contains(&member))
+                    || children
+                        .iter()
+                        .any(|lease| lease.value.visited.contains(&member))
                 {
                     return None;
                 }
@@ -559,7 +561,11 @@ impl Receives {
                         if network != upstream.network {
                             outputs.entry(network).or_default().insert(
                                 lease.ack.window.ssrc(),
-                                (input, lease.ack, deadline.min(lease.permit_deadline)),
+                                (
+                                    input,
+                                    lease.ack,
+                                    deadline.min(lease.lifetime.permit_deadline),
+                                ),
                             );
                         }
                     }

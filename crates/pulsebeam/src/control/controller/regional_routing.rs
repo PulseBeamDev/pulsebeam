@@ -614,7 +614,7 @@ impl Routing {
                             .transit_label_retired(edge.network, label)
                             && let Some(frame) = frames::Frame::BranchRetired(label).encode()
                         {
-                            router.links.send(from, frame, lease.expires);
+                            router.links.send(from, frame, lease.lifetime.expires);
                         }
                     }
                 }

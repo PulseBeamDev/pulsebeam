@@ -490,7 +490,7 @@ fn check_branch(
     let lease = leases.iter().next().unwrap();
     assert_eq!(lease.downstream.network, edge.network);
     assert_eq!(lease.ack, ack);
-    assert_eq!(lease.source, source);
+    assert_eq!(lease.value.source, source);
     leases.expire(now + Duration::from_secs(1), wall + Duration::from_secs(1));
     assert_eq!(leases.iter().count(), 0);
     assert_eq!(leases.protected().count(), 0);

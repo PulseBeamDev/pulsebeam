@@ -29,6 +29,7 @@ rust_test(
     name = "unit_tests",
     srcs = [
         "tests/local_path.rs",
+        "tests/media/branch_lease.rs",
         "tests/media/dependency.rs",
         "tests/media/expectations.rs",
         "tests/media/gaps.rs",

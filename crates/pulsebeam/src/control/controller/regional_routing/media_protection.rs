@@ -53,11 +53,11 @@ struct Permit<'a> {
 impl<'a> From<&'a Lease> for Permit<'a> {
     fn from(lease: &'a Lease) -> Self {
         Self {
-            source: lease.source,
-            descriptor: &lease.descriptor,
-            signed: &lease.permit,
-            issued_ms: lease.issued_ms,
-            expires: lease.expires,
+            source: lease.value.source,
+            descriptor: &lease.value.descriptor,
+            signed: &lease.value.permit,
+            issued_ms: lease.lifetime.issued_ms,
+            expires: lease.lifetime.expires,
         }
     }
 }
@@ -100,7 +100,7 @@ impl<'a> TransitPlan<'a> {
         if upstream.network == downstream.network {
             return None;
         }
-        let mut visited = lease.visited.clone();
+        let mut visited = lease.value.visited.clone();
         visited.push(router.local);
         Some(Self {
             lease,

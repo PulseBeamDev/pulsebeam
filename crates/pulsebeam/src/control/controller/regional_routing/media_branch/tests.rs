@@ -113,31 +113,26 @@ impl Fixture {
             window,
         };
         let branch = Lease {
-            source,
-            descriptor,
-            permit,
             ack,
             downstream: Edge { link, network },
-            visited: vec![downstream],
-            border: None,
-            attempt: 0,
-            expires: now + TTL,
-            issued_ms: 100_000,
-            wall_expiry_ms: 103_000,
-            permit_deadline: accepted_deadline,
+            lifetime: Lifetime {
+                expires: now + TTL,
+                issued_ms: 100_000,
+                wall_expiry_ms: 103_000,
+                permit_deadline: accepted_deadline,
+            },
             protection: None,
+            value: Offer {
+                source,
+                descriptor,
+                permit,
+                visited: vec![downstream],
+                border: None,
+                attempt: 0,
+            },
         };
         let mut leases = Leases::default();
-        leases.inner.insert(
-            (
-                downstream,
-                origin,
-                source.scope(),
-                source.window_start,
-                None,
-            ),
-            branch,
-        );
+        assert!(leases.install(origin, branch).is_some());
         let mut sends = OriginSends::default();
         assert!(
             sends
@@ -199,8 +194,17 @@ impl Fixture {
             .step(&mut self.actor, self.origin, &self.leases, now, wall);
     }
 
-    fn branch(&mut self) -> &mut Lease {
-        self.leases.inner.values_mut().next().unwrap()
+    fn branch(&self) -> &Lease {
+        self.leases.iter().next().unwrap()
+    }
+
+    fn replace_branches(&mut self, mut change: impl FnMut(&mut Lease)) {
+        let mut replacement = Leases::default();
+        for mut branch in self.leases.iter().cloned() {
+            change(&mut branch);
+            assert!(replacement.install(self.origin, branch).is_some());
+        }
+        self.leases = replacement;
     }
 }
 
@@ -210,7 +214,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
     let now = f.now;
     let wall = f.wall;
     let peer = f.branch().downstream.network;
-    let source = f.branch().source;
+    let source = f.branch().value.source;
     let claim = media_permit::live_publisher(&f.actor, source, wall)
         .unwrap()
         .claim;
@@ -239,19 +243,18 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         ..active.ack
     };
     let awaiting = Lease {
-        source: next,
-        descriptor,
-        permit,
         ack,
         downstream,
-        visited: active.visited.clone(),
-        border: None,
-        attempt: 0,
-        expires: active.expires,
-        issued_ms: active.issued_ms,
-        wall_expiry_ms: active.wall_expiry_ms,
-        permit_deadline: active.permit_deadline,
+        lifetime: active.lifetime,
         protection: None,
+        value: Offer {
+            source: next,
+            descriptor,
+            permit,
+            visited: active.value.visited.clone(),
+            border: None,
+            attempt: 0,
+        },
     };
     let pending = SendPermit {
         source: next,
@@ -273,16 +276,7 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
         .insert_test_route(peer, pending, f.accepted_deadline, pending_tx, true)
         .unwrap();
     receipt.send(true).unwrap();
-    f.leases.inner.insert(
-        (
-            downstream.link.member,
-            f.origin,
-            next.scope(),
-            next.window_start,
-            None,
-        ),
-        awaiting,
-    );
+    assert!(f.leases.install(f.origin, awaiting).is_some());
     let demand = Demand {
         label: NonZeroU32::MIN,
         incarnation: source.publisher.incarnation,
@@ -304,11 +298,11 @@ fn regional_origin_retains_only_installed_authority_during_view_refresh() {
     );
     assert!(media_permit::issue(&f.actor, &f.tree, f.origin, &f.key, source, wall).is_none());
     let later_deadline = f.accepted_deadline + Duration::from_secs(1);
-    for branch in f.leases.inner.values_mut() {
-        branch.expires = later_deadline;
-        branch.permit_deadline = later_deadline;
-        branch.wall_expiry_ms = 104_000;
-    }
+    f.replace_branches(|branch| {
+        branch.lifetime.expires = later_deadline;
+        branch.lifetime.permit_deadline = later_deadline;
+        branch.lifetime.wall_expiry_ms = 104_000;
+    });
     f.step(now, wall);
     assert!(
         f.tx.is_live(),
@@ -334,7 +328,7 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
         (
             "publisher authorization expiry",
             (|f: &mut Fixture| {
-                let source = f.branch().source;
+                let source = f.branch().value.source;
                 let publisher = media_permit::live_publisher(&f.actor, source, f.wall).unwrap();
                 let endpoint = publisher.endpoint;
                 f.actor.core.registry.update_authorization(
@@ -353,7 +347,7 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
             }) as Invalidate,
         ),
         ("known lineage retirement", |f: &mut Fixture| {
-            let source = f.branch().source;
+            let source = f.branch().value.source;
             let live = media_permit::live_publisher(&f.actor, source, f.wall).unwrap();
             let (endpoint, claim) = (live.endpoint, live.claim);
             f.actor
@@ -364,16 +358,22 @@ fn regional_origin_fences_ineligible_and_changed_grants_during_view_refresh() {
             (f.now, f.wall)
         }),
         ("changed route window", |f: &mut Fixture| {
-            let branch = f.branch();
-            branch.ack.window = branch
-                .ack
-                .window
-                .repair_window(branch.source.sequence_anchor, NonZeroU32::new(2).unwrap())
-                .unwrap();
+            f.replace_branches(|branch| {
+                branch.ack.window = branch
+                    .ack
+                    .window
+                    .repair_window(
+                        branch.value.source.sequence_anchor,
+                        NonZeroU32::new(2).unwrap(),
+                    )
+                    .unwrap();
+            });
             (f.now, f.wall)
         }),
         ("downstream boot", |f: &mut Fixture| {
-            f.branch().downstream.link.member.generation = NonZeroU64::new(2).unwrap();
+            f.replace_branches(|branch| {
+                branch.downstream.link.member.generation = NonZeroU64::new(2).unwrap();
+            });
             (f.now, f.wall)
         }),
         ("association cutoff", |f: &mut Fixture| {

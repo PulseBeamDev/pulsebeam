@@ -3,11 +3,12 @@
 //! arbitrary downstream hop. No transit is installed by decoding this frame.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     num::NonZeroU32,
     time::{Duration, SystemTime},
 };
 
+use pulsebeam_fabric::media::branch_lease::{self, Attachment, Authorized, Lifetime, Receipt};
 use pulsebeam_link::NetworkId;
 use pulsebeam_proto::state::Track;
 use pulsebeam_runtime::time::Instant;
@@ -94,83 +95,95 @@ pub(super) struct Edge {
     pub(super) network: NetworkId,
 }
 
-pub(super) struct Lease {
+impl Attachment for Edge {
+    type Association = NetworkId;
+
+    fn association(&self) -> NetworkId {
+        self.network
+    }
+}
+
+impl Receipt for WanLiveRouteAck {
+    fn ssrc(&self) -> NonZeroU32 {
+        self.window.ssrc()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Offer {
     pub(super) source: WanSourceWindow,
     pub(super) descriptor: Track,
     pub(super) permit: Box<[u8]>,
-    pub(super) ack: WanLiveRouteAck,
-    pub(super) downstream: Edge,
     pub(super) visited: Vec<Member>,
     pub(super) border: Option<(Member, Member)>,
     pub(super) attempt: u8,
-    pub(super) expires: Instant,
-    pub(super) issued_ms: u64,
-    wall_expiry_ms: u64,
-    pub(super) permit_deadline: Instant,
-    pub(super) protection: Option<ProtectionPath>,
 }
 
-impl Lease {
-    fn verify(
-        tree: &RegionTree,
-        local: Member,
-        downstream: Edge,
-        request: Request<'_>,
-        now: Instant,
-        wall: SystemTime,
-    ) -> Option<Self> {
-        let Wire {
-            row,
-            ack,
-            visited,
-            protection,
-        } = serde_json::from_slice(request.payload).ok()?;
-        let path = permit_check::path_header(
-            visited.len(),
-            request.budget,
-            HOPS,
-            visited.last().copied() == Some(downstream.link.member),
-        )?
-        .check(valid_path(tree, local, request.target, &visited))?;
-        let ack = ack.decode()?;
-        if protection.as_ref().is_some_and(|path| {
-            request.border.is_some() || !path.matches_hop(tree, local, request.target, &visited)
-        }) {
-            return None;
-        }
-        let descriptor = row.descriptor()?;
-        let (endpoint, track) = media_permit::source_name(ack.room.project, &descriptor)?;
-        let permit = media_permit::verify(
-            tree,
-            request.target,
-            endpoint,
-            track,
-            &descriptor,
-            &row.permit,
-            wall,
-        )
-        .map(|permit| (permit, permit.lifetime, permit.source.matches_ack(ack)));
-        let (permit, ttl_ms) = permit_check::permit_check(path, permit)?;
-        if protection.is_some() && !supports_protection(permit.source, &descriptor) {
-            return None;
-        }
-        let permit_deadline = now.checked_add(Duration::from_millis(ttl_ms))?;
-        Some(Self {
-            source: permit.source,
-            descriptor,
-            permit: row.permit,
-            ack,
-            downstream,
-            visited,
-            border: request.border,
-            attempt: request.attempt,
+pub(super) type Lease = Authorized<Edge, WanLiveRouteAck, ProtectionPath, Offer>;
+
+fn verify(
+    tree: &RegionTree,
+    local: Member,
+    downstream: Edge,
+    request: Request<'_>,
+    now: Instant,
+    wall: SystemTime,
+) -> Option<Lease> {
+    let Wire {
+        row,
+        ack,
+        visited,
+        protection,
+    } = serde_json::from_slice(request.payload).ok()?;
+    let path = permit_check::path_header(
+        visited.len(),
+        request.budget,
+        HOPS,
+        visited.last().copied() == Some(downstream.link.member),
+    )?
+    .check(valid_path(tree, local, request.target, &visited))?;
+    let ack = ack.decode()?;
+    if protection.as_ref().is_some_and(|path| {
+        request.border.is_some() || !path.matches_hop(tree, local, request.target, &visited)
+    }) {
+        return None;
+    }
+    let descriptor = row.descriptor()?;
+    let (endpoint, track) = media_permit::source_name(ack.room.project, &descriptor)?;
+    let permit = media_permit::verify(
+        tree,
+        request.target,
+        endpoint,
+        track,
+        &descriptor,
+        &row.permit,
+        wall,
+    )
+    .map(|permit| (permit, permit.lifetime, permit.source.matches_ack(ack)));
+    let (permit, ttl_ms) = permit_check::permit_check(path, permit)?;
+    if protection.is_some() && !supports_protection(permit.source, &descriptor) {
+        return None;
+    }
+    let permit_deadline = now.checked_add(Duration::from_millis(ttl_ms))?;
+    Some(Lease {
+        ack,
+        downstream,
+        lifetime: Lifetime {
             expires: permit_deadline.min(now.checked_add(TTL)?),
             issued_ms: permit.issued_ms,
             wall_expiry_ms: permit.expires_ms,
             permit_deadline,
-            protection,
-        })
-    }
+        },
+        protection,
+        value: Offer {
+            source: permit.source,
+            descriptor,
+            permit: row.permit,
+            visited,
+            border: request.border,
+            attempt: request.attempt,
+        },
+    })
 }
 
 pub(super) fn supports_protection(source: WanSourceWindow, descriptor: &Track) -> bool {
@@ -200,16 +213,31 @@ fn valid_path(tree: &RegionTree, local: Member, origin: Member, visited: &[Membe
         })
 }
 
-// Ordinary demand can aggregate to one receive; protected legs are keyed by
-// the additional exact downstream window and never feed ordinary aggregation.
-type BranchKey = (Member, Member, relay::Key, u64, Option<NonZeroU32>);
+type BranchScope = (Member, Member, relay::Key, u64);
 
-#[derive(Default)]
 pub(super) struct Leases {
-    inner: BTreeMap<BranchKey, Lease>,
+    inner: branch_lease::Leases<BranchScope, Lease>,
+}
+
+impl Default for Leases {
+    fn default() -> Self {
+        Self {
+            inner: branch_lease::Leases::new(relay::LIMIT),
+        }
+    }
 }
 
 impl Leases {
+    fn install(&mut self, target: Member, lease: Lease) -> Option<&Lease> {
+        let scope = (
+            lease.downstream.link.member,
+            target,
+            lease.value.source.scope(),
+            lease.value.source.window_start,
+        );
+        self.inner.install(scope, lease)
+    }
+
     pub(super) fn receive(
         &mut self,
         tree: &RegionTree,
@@ -227,89 +255,41 @@ impl Leases {
                 .ok()
                 .and_then(WireWanLiveRouteAck::decode)
             {
-                for leg in [None, Some(ack.window.ssrc())] {
-                    let key = (
+                self.inner.withdraw(
+                    (
                         from.link.member,
                         request.target,
                         relay::Key::new(ack.room, ack.publication, false),
                         ack.window.start(),
-                        leg,
-                    );
-                    if self.inner.get(&key).is_some_and(|lease| {
-                        lease.downstream.link == from.link
-                            && lease.downstream.network == from.network
-                            && lease.ack == ack
-                    }) {
-                        self.inner.remove(&key);
-                    }
-                }
+                    ),
+                    &from,
+                    &ack,
+                );
             }
             return None;
         }
-        let mut lease = Lease::verify(tree, local, from, request, now, wall)?;
-        let key = (
-            from.link.member,
-            request.target,
-            lease.source.scope(),
-            lease.source.window_start,
-            lease.protection.as_ref().map(|_| lease.ack.window.ssrc()),
-        );
-        if self.inner.iter().any(|(other, current)| {
-            &key != other
-                && (key.4.is_some() || other.4.is_some())
-                && current.downstream.network == from.network
-                && current.ack.window.ssrc() == lease.ack.window.ssrc()
-        }) {
-            return None;
-        }
-        if let Some(current) = self.inner.get(&key) {
-            if lease.issued_ms < current.issued_ms
-                || current.protection != lease.protection
-                || (lease.protection.is_some()
-                    && (current.ack != lease.ack
-                        || current.downstream.link != from.link
-                        || current.downstream.network != from.network))
-            {
-                return None;
-            }
-            if lease.issued_ms == current.issued_ms
-                && lease.wall_expiry_ms == current.wall_expiry_ms
-            {
-                lease.permit_deadline = lease.permit_deadline.min(current.permit_deadline);
-                lease.expires = lease.expires.min(lease.permit_deadline);
-            }
-        } else if self.inner.len() >= relay::LIMIT {
-            return None;
-        }
-        self.inner.insert(key, lease);
-        self.inner.get(&key)
+        let lease = verify(tree, local, from, request, now, wall)?;
+        self.install(request.target, lease)
     }
 
     pub(super) fn withdraw_member(&mut self, member: Member) {
-        self.inner.retain(|_, lease| {
-            lease.source.origin != Some(member)
+        self.inner.retain(|lease| {
+            lease.value.source.origin != Some(member)
                 && lease.downstream.link.member != member
-                && !lease.visited.contains(&member)
+                && !lease.value.visited.contains(&member)
         });
     }
 
     pub(super) fn expire(&mut self, now: Instant, wall: SystemTime) {
-        let wall = media_permit::unix_millis(wall);
-        self.inner.retain(|_, lease| {
-            now < lease.expires && wall.is_some_and(|wall| wall < lease.wall_expiry_ms)
-        });
+        self.inner.expire(now, media_permit::unix_millis(wall));
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Lease> {
-        self.inner
-            .values()
-            .filter(|lease| lease.protection.is_none())
+        self.inner.ordinary()
     }
 
     pub(super) fn protected(&self) -> impl Iterator<Item = &Lease> {
-        self.inner
-            .values()
-            .filter(|lease| lease.protection.is_some())
+        self.inner.protected()
     }
 }
 
@@ -363,13 +343,13 @@ impl OriginSends {
             for lease in leases
                 .iter()
                 .chain(leases.protected())
-                .filter(|lease| lease.source.origin == Some(local))
+                .filter(|lease| lease.value.source.origin == Some(local))
             {
-                let Some(publisher) = media_permit::live_publisher(actor, lease.source, wall)
+                let Some(publisher) = media_permit::live_publisher(actor, lease.value.source, wall)
                 else {
                     continue;
                 };
-                if track_descriptor(publisher.track).as_ref() != Some(&lease.descriptor) {
+                if track_descriptor(publisher.track).as_ref() != Some(&lease.value.descriptor) {
                     continue;
                 }
                 // Local receipt coverage can outlive a peer's view, but cannot
@@ -391,13 +371,13 @@ impl OriginSends {
                 };
                 let protected_wire_bps = lease.protection.as_ref().map(ProtectionPath::wire_bps);
                 let expires = if protected_wire_bps.is_some() {
-                    lease.expires
+                    lease.lifetime.expires
                 } else {
-                    lease.permit_deadline
+                    lease.lifetime.permit_deadline
                 }
                 .min(until);
                 let permit = SendPermit {
-                    source: lease.source,
+                    source: lease.value.source,
                     ack: lease.ack,
                     protected_wire_bps,
                     regional: Some(RegionalGrant {

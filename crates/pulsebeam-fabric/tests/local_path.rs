@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "media/branch_lease.rs"]
+mod branch_lease;
 #[path = "media/dependency.rs"]
 mod media_dependency;
 #[path = "media/expectations.rs"]
