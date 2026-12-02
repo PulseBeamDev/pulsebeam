@@ -117,6 +117,8 @@ impl Writer {
     }
 }
 
+pub use super::tcp_write::{WriteCompletion, WriteFrame, WriteOutcome, WriterExit, drive_writer};
+
 pub fn split(connection: Connection, max_frame_bytes: usize) -> io::Result<(Reader, Writer)> {
     let (reader, writer) = pulsebeam_tcp::split(connection, max_frame_bytes)?;
     Ok((Reader(reader), Writer(writer)))

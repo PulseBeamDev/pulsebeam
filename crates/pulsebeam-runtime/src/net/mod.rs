@@ -1,4 +1,5 @@
 pub mod tcp;
+mod tcp_write;
 mod tx_staging;
 mod udp_rx;
 mod udp_tx;

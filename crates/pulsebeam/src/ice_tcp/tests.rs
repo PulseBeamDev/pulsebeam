@@ -90,11 +90,35 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         // An idle authenticated flow is not a stalled partial frame.
         pulsebeam_runtime::time::sleep(Duration::from_millis(120)).await;
         assert!(flow.is_open());
-        assert!(flow.try_send(b"reply"));
+        let ticket = Handoff {
+            participant: slotmap::SlotMap::with_key().insert(()),
+            branch: crate::shard::router::FabricLocalBranch::from_scope(
+                pulsebeam_rtc::MediaScope::new(std::num::NonZeroU128::MIN),
+            )
+            .unwrap(),
+            ingress: None,
+            id: 7,
+        };
+        assert!(flow.try_send_frame(b"reply", Some(ticket)));
         assert_eq!(&read.recv().await.unwrap().unwrap()[..], b"reply");
+        let Some(TcpIngress::WriteCompleted {
+            route: completed,
+            completion,
+        }) = inbox.receiver.recv().await
+        else {
+            panic!("missing write completion");
+        };
+        assert_eq!(completed, route);
+        assert_eq!(
+            completion,
+            WriteCompletion {
+                ticket,
+                outcome: tcp::WriteOutcome::Written
+            }
+        );
         drop(flow);
         assert!(
-            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
+            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == route)
         );
 
         use pulsebeam_runtime::io::{AsyncReadExt, AsyncWriteExt};
@@ -124,11 +148,25 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         let replacement = flow.route;
         drop(flow);
         assert!(
-            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == replacement)
+            matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == replacement)
         );
         assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
         service.finish().await.unwrap();
     });
+}
+
+#[cfg(not(feature = "sim"))]
+async fn drive_adopted<W>(
+    writer: W,
+    outgoing: mpsc::Receiver<WriteFrame<Handoff>>,
+    read: impl Future<Output = io::Result<()>>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    send: impl AsyncFnMut(&mut W, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let exit = tcp::drive_writer(writer, outgoing, read, cancel, timeout, send, |_| false).await;
+    assert!(exit.completions.is_empty());
+    exit.result
 }
 
 #[cfg(not(feature = "sim"))]
@@ -390,7 +428,7 @@ fn full_inbox_releases_socket_before_fifo_close_and_shutdown_cancels_notice_wait
                     assert_eq!(packet.packet, expected);
                 }
                 assert!(
-                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
+                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == route)
                 );
                 service.finish().await.unwrap();
             }
@@ -441,7 +479,7 @@ fn admission_caps_and_first_stun_deadline_release_capacity() {
                 let route = flow.as_ref().unwrap().route;
                 drop(flow);
                 assert!(
-                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route)
+                    matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == route)
                 );
             } else {
                 assert!(matches!(first_read.recv().await, Ok(None) | Err(_)));
@@ -547,7 +585,7 @@ fn stalled_partial_reader_and_writer_close_with_virtual_time() {
             } else {
                 client.write_all(&[0]).await.unwrap();
             }
-            assert!(matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed }) if closed == route));
+            assert!(matches!(inbox.receiver.recv().await, Some(TcpIngress::Closed { route: closed, .. }) if closed == route));
             assert!(!flow.is_open());
             service.finish().await.unwrap();
         }

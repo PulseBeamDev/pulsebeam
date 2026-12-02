@@ -910,7 +910,7 @@ impl ShardCore {
         let route = match &event {
             TcpIngress::Adopt { flow, .. } => flow.route,
             TcpIngress::Frame(packet) => packet.route,
-            TcpIngress::Closed { route } => *route,
+            TcpIngress::WriteCompleted { route, .. } | TcpIngress::Closed { route, .. } => *route,
         };
         if route.address.shard() != self.execution.shard_id {
             return;
@@ -934,7 +934,15 @@ impl ShardCore {
             TcpIngress::Frame(packet) => {
                 participant.enqueue_tcp(packet);
             }
-            TcpIngress::Closed { .. } => participant.retire_tcp_flow(route),
+            TcpIngress::WriteCompleted { completion, .. } => {
+                participant.complete_tcp_write(route, completion);
+            }
+            TcpIngress::Closed { completions, .. } => {
+                participant.retire_tcp_flow(route);
+                for completion in completions {
+                    participant.complete_tcp_write(route, completion);
+                }
+            }
         }
         self.execution.dirty.mark(key, participant);
     }

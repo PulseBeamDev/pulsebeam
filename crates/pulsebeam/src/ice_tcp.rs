@@ -4,13 +4,14 @@
 mod tests;
 
 use crate::{
-    control::ufrag::IceUfrag, route::NodeTransportAddress, shard::demux::extract_stun_server_ufrag,
+    control::ufrag::IceUfrag, participant::batcher::Handoff, route::NodeTransportAddress,
+    shard::demux::extract_stun_server_ufrag,
 };
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{
         ReceiveTime,
-        tcp::{self, TcpListener, TcpStream},
+        tcp::{self, TcpListener, TcpStream, WriteCompletion, WriteFrame},
     },
     role::{self, IdleRole},
     sync::{self, CancellationToken, Semaphore, mpsc, oneshot},
@@ -153,7 +154,7 @@ pub(crate) struct FlowRoute {
 #[derive(Debug)]
 pub(crate) struct TcpFlow {
     pub route: FlowRoute,
-    outbound: mpsc::Sender<Vec<u8>>,
+    outbound: mpsc::Sender<WriteFrame<Handoff>>,
     cancel: CancellationToken,
     max_frame_bytes: usize,
 }
@@ -163,10 +164,18 @@ impl TcpFlow {
         !self.cancel.is_cancelled() && !self.outbound.is_closed()
     }
 
+    #[cfg(test)]
     pub(crate) fn try_send(&self, packet: &[u8]) -> bool {
+        self.try_send_frame(packet, None)
+    }
+
+    pub(crate) fn try_send_frame(&self, packet: &[u8], ticket: Option<Handoff>) -> bool {
         if packet.len() > self.max_frame_bytes
             || self.cancel.is_cancelled()
-            || self.outbound.try_send(packet.to_vec()).is_err()
+            || self
+                .outbound
+                .try_send(WriteFrame::new(packet.to_vec(), ticket))
+                .is_err()
         {
             self.cancel.cancel();
             metrics::counter!("ice_tcp_egress_close", "reason" => "full_or_closed").increment(1);
@@ -188,7 +197,7 @@ pub(crate) fn fixture(
     local: SocketAddr,
     remote: SocketAddr,
     capacity: usize,
-) -> (TcpFlow, mpsc::Receiver<Vec<u8>>) {
+) -> (TcpFlow, mpsc::Receiver<WriteFrame<Handoff>>) {
     let (outbound, receiver) = mpsc::channel(capacity);
     (
         TcpFlow {
@@ -229,9 +238,20 @@ pub(crate) enum TcpIngress {
         reply: oneshot::Sender<bool>,
     },
     Frame(TcpPacket),
+    WriteCompleted {
+        route: FlowRoute,
+        completion: WriteCompletion<Handoff>,
+    },
     Closed {
         route: FlowRoute,
+        completions: Vec<WriteCompletion<Handoff>>,
     },
+}
+
+struct TerminalFlow {
+    route: FlowRoute,
+    sender: InboxSender,
+    completions: Vec<WriteCompletion<Handoff>>,
 }
 
 #[derive(Clone)]
@@ -433,11 +453,11 @@ async fn accept_loop(
                         }
                     }
                     let _ = done.try_send(ip);
-                    if let Some((route, sender)) = terminal {
+                    if let Some(TerminalFlow { route, sender, completions }) = terminal {
                         pulsebeam_runtime::select! {
                             biased;
                             _ = stop.cancelled() => {},
-                            _ = sender.channel.send(TcpIngress::Closed { route }) => {},
+                            _ = sender.channel.send(TcpIngress::Closed { route, completions }) => {},
                         }
                     }
                     // Keep the task slot while Closed waits, bounding terminal notices even when sockets release admission.
@@ -467,7 +487,7 @@ async fn flow(
     active: std::sync::Arc<Semaphore>,
     pending: AdmissionPermit,
     shutdown: &CancellationToken,
-    terminal: &mut Option<(FlowRoute, InboxSender)>,
+    terminal: &mut Option<TerminalFlow>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let socket_local = canonical(stream.local_addr()?);
@@ -528,7 +548,11 @@ async fn flow(
                 reply,
             })
             .map_err(|_| io::Error::other("ICE-TCP adoption inbox full or closed"))?;
-        *terminal = Some((route, sender.clone()));
+        *terminal = Some(TerminalFlow {
+            route,
+            sender: sender.clone(),
+            completions: Vec::new(),
+        });
         if !adopted.await.unwrap_or(false) {
             return Err(io::Error::other("ICE-TCP adoption rejected"));
         }
@@ -540,6 +564,7 @@ async fn flow(
         result = time::timeout(limits.first_stun_timeout, handshake) => result??,
     };
     let (route, sender, outgoing, _active) = adopted;
+    let writer_inbox = sender.clone();
     let read = async move {
         let mut nulls = 0usize;
         loop {
@@ -575,43 +600,30 @@ async fn flow(
             }
         }
     };
-    drive_adopted(
+    let exit = tcp::drive_writer(
         writer,
         outgoing,
         read,
         &cancel,
         limits.stalled_io_timeout,
         async |writer: &mut tcp::Writer, packet| writer.send(packet).await,
+        |completion| {
+            writer_inbox
+                .channel
+                .try_send(TcpIngress::WriteCompleted { route, completion })
+                .is_ok()
+        },
     )
-    .await
-}
-
-// The writer, in-flight send and queue are all owned by this incarnation.
-// Leaving the select retires them together, rather than retrying on a new flow.
-async fn drive_adopted<W>(
-    mut writer: W,
-    mut outgoing: mpsc::Receiver<Vec<u8>>,
-    read: impl Future<Output = io::Result<()>>,
-    cancel: &CancellationToken,
-    stalled_io_timeout: Duration,
-    mut send: impl AsyncFnMut(&mut W, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let write = async {
-        while let Some(packet) = outgoing.recv().await {
-            match time::timeout(stalled_io_timeout, send(&mut writer, &packet)).await {
-                Ok(result) => result?,
-                Err(error) => {
-                    metrics::counter!("ice_tcp_stalled_write_close").increment(1);
-                    return Err(io::Error::other(error));
-                }
-            }
-        }
-        Ok::<(), io::Error>(())
-    };
-    pulsebeam_runtime::select! {
-        biased;
-        _ = cancel.cancelled() => Ok(()),
-        result = read => result,
-        result = write => result,
+    .await;
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.completions = exit.completions;
     }
+    if exit
+        .result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+    {
+        metrics::counter!("ice_tcp_stalled_write_close").increment(1);
+    }
+    exit.result
 }

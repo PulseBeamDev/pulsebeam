@@ -615,6 +615,14 @@ impl Connection {
         self.transport.retire_tcp_flow(route);
     }
 
+    pub(crate) fn complete_tcp_write(
+        &mut self,
+        route: crate::ice_tcp::FlowRoute,
+        completion: pulsebeam_runtime::net::tcp::WriteCompletion<super::batcher::Handoff>,
+    ) {
+        self.transport.complete_tcp_write(route, completion);
+    }
+
     pub(crate) fn enqueue_tcp(&mut self, packet: crate::ice_tcp::TcpPacket) -> bool {
         self.transport.enqueue_tcp(packet)
     }
@@ -882,6 +890,11 @@ impl Connection {
                         control_blocked = true;
                     }
                 }
+            }
+            if self.transport.awaiting_tcp_write() {
+                // Completion or flow retirement wakes this exact owner.
+                // RTC reports an immediate wake while the offer is outstanding.
+                return None;
             }
             if self.transport.needs_drain() {
                 match self.poll_rtc(now, events, &mut work_budget) {

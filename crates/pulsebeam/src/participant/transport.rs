@@ -11,7 +11,10 @@ use pulsebeam_rtc::{
     AcceptedConnection, AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput,
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
-use pulsebeam_runtime::net::RecvPacketBatch;
+use pulsebeam_runtime::net::{
+    RecvPacketBatch,
+    tcp::{WriteCompletion, WriteOutcome},
+};
 use pulsebeam_runtime::time::Instant;
 use pulsebeam_steer::ownership::{Change, Update, owns};
 
@@ -264,6 +267,7 @@ pub(crate) struct RtcDriver {
     input_observation: Option<InputObservation>,
     udp_packets: OwnedPacketQueue,
     scoped_media: Option<ScopedMedia>,
+    pending_tcp_write: Option<(FlowRoute, Handoff)>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
     pending_tcp: VecDeque<TcpPacket>,
     pending_ingress: VecDeque<PendingIngress>,
@@ -318,6 +322,7 @@ impl RtcDriver {
             input_observation: None,
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
             scoped_media: None,
+            pending_tcp_write: None,
             tcp_flows: HashMap::new(),
             pending_tcp: VecDeque::new(),
             pending_ingress: VecDeque::new(),
@@ -477,10 +482,16 @@ impl RtcDriver {
                 }
             }
             TransmitTarget::IceTcp { remote, .. } => {
-                let accepted = tcp_frame_payload(&scoped.transmit.payload).is_some_and(|payload| {
-                    !payload.is_empty() && self.send_tcp(remote, scoped.tcp_flow, payload)
-                });
-                self.resolve_handoff(handoff.id, accepted);
+                let queued = tcp_frame_payload(&scoped.transmit.payload)
+                    .filter(|payload| !payload.is_empty())
+                    .and_then(|payload| {
+                        self.send_tcp(remote, scoped.tcp_flow, payload, Some(handoff))
+                    });
+                if let Some(route) = queued {
+                    self.pending_tcp_write = Some((route, handoff));
+                } else {
+                    self.resolve_handoff(handoff.id, false);
+                }
             }
         }
     }
@@ -499,7 +510,13 @@ impl RtcDriver {
             )
     }
 
-    fn send_tcp(&mut self, remote: SocketAddr, flow: Option<TcpFlowId>, payload: &[u8]) -> bool {
+    fn send_tcp(
+        &mut self,
+        remote: SocketAddr,
+        flow: Option<TcpFlowId>,
+        payload: &[u8],
+        receipt: Option<Handoff>,
+    ) -> Option<FlowRoute> {
         let Some(handle) = self
             .tcp_flows
             .get(&remote)
@@ -507,15 +524,34 @@ impl RtcDriver {
         else {
             metrics::counter!("participant_tcp_egress_dropped_bytes", "reason" => "missing_flow")
                 .increment(payload.len() as u64);
-            return false;
+            return None;
         };
         let route = handle.route;
-        if handle.try_send(payload) {
-            return true;
+        if handle.try_send_frame(payload, receipt) {
+            return Some(route);
         }
         tracing::debug!(%remote, id = ?route.id, "ICE-TCP egress full or closed; retiring flow");
         self.retire_tcp_flow(route);
-        false
+        None
+    }
+
+    pub(crate) fn complete_tcp_write(
+        &mut self,
+        route: FlowRoute,
+        completion: WriteCompletion<Handoff>,
+    ) {
+        if self.pending_tcp_write == Some((route, completion.ticket)) {
+            self.pending_tcp_write = None;
+            self.resolve_handoff(
+                completion.ticket.id,
+                completion.outcome == WriteOutcome::Written,
+            );
+            self.rtc_needs_drain = true;
+        }
+    }
+
+    pub(super) fn awaiting_tcp_write(&self) -> bool {
+        self.pending_tcp_write.is_some()
     }
 
     pub(super) fn network_pending(&self) -> bool {
@@ -631,7 +667,7 @@ impl RtcDriver {
                             Some(payload) => {
                                 // Deferred replies belong to the original socket, even after EOF.
                                 let flow = self.tcp_flow_for(local, remote);
-                                self.send_tcp(remote, flow, payload);
+                                let _ = self.send_tcp(remote, flow, payload, None);
                             }
                             None => self.rtc.abort(),
                         }
@@ -1390,6 +1426,7 @@ impl RtcDriver {
         self.udp_packets.discard();
         self.pending_tcp.clear();
         self.tcp_flows.clear();
+        self.pending_tcp_write = None;
         self.rtc.abort();
         self.rtc_needs_drain = true;
     }
@@ -1466,7 +1503,7 @@ mod tests {
                 replacement_route
             );
             assert!(transport.tcp_flows.get(&remote).unwrap().try_send(b"new"));
-            assert_eq!(replacement_output.try_recv().unwrap(), b"new");
+            assert_eq!(replacement_output.try_recv().unwrap().payload(), b"new");
             for _ in 0..pulsebeam_runtime::net::BATCH_SIZE {
                 assert!(transport.udp_packets.push_back(remote, vec![1]));
             }
