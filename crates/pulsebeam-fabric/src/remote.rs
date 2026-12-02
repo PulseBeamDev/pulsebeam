@@ -40,6 +40,13 @@ enum Message<P, F, T> {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveSubscriberError {
+    Closed,
+    SourceNotLocal,
+    DestinationAlreadyPrepared,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accepted {
     Ingress(Published),
@@ -115,6 +122,79 @@ impl<P, F, T> Incoming<P, F, T> {
 }
 
 impl<P, F, T> LocalFabric<P, F, T> {
+    /// Move one directly attached reader to a peer with no prepared replica
+    /// of its sources. Setup must exclusively own both resolvers. Existing
+    /// worker lanes and unrelated peer groups do not move or get rebound.
+    /// On failure the reader and all its pending work remain local.
+    #[allow(
+        clippy::expect_used,
+        reason = "all bindings and peer capacity are checked before cutover"
+    )]
+    pub fn move_local_subscriber(
+        &mut self,
+        subscriber: Subscriber,
+        destination: &mut Self,
+        route: MeshRoute<Transfer<P, F, T>>,
+        reverse: MeshRoute<Transfer<P, F, T>>,
+    ) -> Result<(), MoveSubscriberError> {
+        if !self.subscribers.contains_key(&subscriber) {
+            return Err(MoveSubscriberError::Closed);
+        }
+        if destination.subscribers.contains_key(&subscriber) {
+            return Err(MoveSubscriberError::DestinationAlreadyPrepared);
+        }
+        let mut interests = Vec::new();
+        for (&subscription, binding) in &self.bindings {
+            if binding.subscriber != subscriber {
+                continue;
+            }
+            if binding.peer_group.is_some()
+                || self
+                    .sources
+                    .get(&binding.source)
+                    .is_none_or(|state| state.replica)
+            {
+                return Err(MoveSubscriberError::SourceNotLocal);
+            }
+            if destination.sources.contains_key(&binding.source) {
+                return Err(MoveSubscriberError::DestinationAlreadyPrepared);
+            }
+            interests.push((binding.source, subscription));
+        }
+        let inbox = self
+            .subscribers
+            .remove(&subscriber)
+            .expect("checked subscriber");
+        destination.subscribers.insert(subscriber, inbox);
+        for (source, subscription) in interests {
+            let binding = self
+                .bindings
+                .remove(&subscription)
+                .expect("checked binding");
+            let owner = self.sources.get_mut(&source).expect("local source");
+            owner
+                .destinations
+                .retain(|entry| entry.subscription != subscription);
+            self.provision_replica(source, destination)
+                .expect("fresh receiver");
+            destination.bindings.insert(subscription, binding);
+            destination
+                .sources
+                .get_mut(&source)
+                .expect("new replica")
+                .destinations
+                .push(Destination {
+                    subscriber,
+                    subscription,
+                });
+            let retired = self
+                .prepare_peer(source, destination, route.clone(), reverse.clone())
+                .expect("one remote group replaces one direct destination");
+            debug_assert!(retired.is_empty());
+        }
+        Ok(())
+    }
+
     /// Set up a receive-only source incarnation on an exclusive peer. The
     /// existing subscriber API installs authorized interests on this replica.
     pub fn provision_replica(

@@ -258,6 +258,141 @@ fn consumer_and_prepared_publication_route_survive_owner_handoff() {
     .expect("local runtime");
 }
 
+#[test]
+fn move_one_direct_reader_keeps_the_other_local_and_fences_old_routes() {
+    let cap = NonZeroUsize::MIN;
+    let two = NonZeroUsize::new(2).expect("two workers and two readers");
+    let (mesh, inboxes) = WorkerMesh::new(two, cap);
+    let [mut reverse, mut stopped_at_peer] =
+        <[_; 2]>::try_from(inboxes).ok().expect("worker lanes");
+    let route = || mesh.prepare(1).expect("destination's worker lane");
+    let back = || mesh.prepare(0).expect("source's worker lane");
+    let mut origin = Fabric::default();
+    let mut peer = Fabric::default();
+    let source = origin.provision_best_effort_source(two, |packet| Payload(packet.0.clone()));
+    let moving = origin.provision_subscriber();
+    let staying = origin.provision_subscriber();
+    let moved_interest = subscribe(&mut origin, moving, source, cap);
+    subscribe(&mut origin, staying, source, cap);
+    let mut a = Consumer {
+        subscriber: moving,
+        endpoint: 1,
+    };
+    let mut b = Consumer {
+        subscriber: staying,
+        endpoint: 2,
+    };
+    let mut tx = TxStaging::new(cap);
+
+    assert_eq!(
+        source
+            .publish(&mut origin, packet(1))
+            .expect("both direct")
+            .admitted,
+        2
+    );
+    moved_interest
+        .feedback(&mut origin, Feedback::Checkpoint(10))
+        .expect("pending local feedback");
+    let mut occupied = Fabric::default();
+    origin
+        .provision_replica(source, &mut occupied)
+        .expect("occupied route");
+    assert_eq!(
+        origin.move_local_subscriber(moving, &mut occupied, route(), back()),
+        Err(pulsebeam_fabric::MoveSubscriberError::DestinationAlreadyPrepared)
+    );
+    assert_eq!(moving.is_readable(&origin), Ok(true));
+
+    origin
+        .move_local_subscriber(moving, &mut peer, route(), back())
+        .expect("move just one reader");
+    assert_eq!(moving.is_readable(&origin), Err(Closed));
+    assert_eq!(moving.try_recv(&mut origin), Err(Closed));
+    assert!(matches!(
+        moved_interest.feedback(&mut origin, Feedback::Checkpoint(11)),
+        Err(TrySendError::Closed(Feedback::Checkpoint(11)))
+    ));
+    assert_eq!(
+        source.try_feedback(&mut origin),
+        Ok(Some(FeedbackEvent {
+            subscription: moved_interest,
+            update: Feedback::Checkpoint(10)
+        }))
+    );
+
+    let expect_output = |tx: &mut TxStaging<Output>, endpoint, value| {
+        assert_eq!(
+            tx.take_staged(),
+            Some(Output {
+                endpoint,
+                payload: packet(value)
+            })
+        );
+    };
+    b.step(&mut origin, &mut tx);
+    expect_output(&mut tx, 2, 1);
+    assert_eq!(
+        source
+            .publish(&mut origin, packet(2))
+            .expect("one direct and one mesh transfer")
+            .admitted,
+        2
+    );
+    b.step(&mut origin, &mut tx);
+    expect_output(&mut tx, 2, 2);
+    let transfer = stopped_at_peer.try_recv().expect("prepared destination");
+    let Err(TrySendError::Full(deferred)) = peer.accept_transfer(transfer) else {
+        panic!("old admitted delivery keeps its capacity");
+    };
+    a.step(&mut peer, &mut tx);
+    expect_output(&mut tx, 1, 1);
+    assert!(matches!(
+        peer.accept_transfer(deferred),
+        Ok(Accepted::Publication(_))
+    ));
+    a.step(&mut peer, &mut tx);
+    expect_output(&mut tx, 1, 2);
+    assert_eq!(moving.try_recv(&mut peer), Ok(None));
+    moved_interest
+        .feedback(&mut peer, Feedback::Checkpoint(12))
+        .expect("new route, same interest");
+    assert_eq!(
+        origin
+            .accept_transfer(reverse.try_recv().expect("reverse lane"))
+            .expect("accept exact feedback"),
+        Accepted::Feedback
+    );
+    assert_eq!(
+        source.try_feedback(&mut origin),
+        Ok(Some(FeedbackEvent {
+            subscription: moved_interest,
+            update: Feedback::Checkpoint(12)
+        }))
+    );
+
+    source
+        .publish(&mut origin, packet(3))
+        .expect("forward before replacement");
+    let stale = stopped_at_peer.try_recv().expect("old group packet");
+    let retired = moved_interest
+        .close(&mut peer)
+        .expect("retire exact interest");
+    assert!(retired.delivery.is_empty());
+    let replacement = peer.provision_subscriber();
+    subscribe(&mut peer, replacement, source, cap);
+    let _ = origin
+        .prepare_peer(source, &mut peer, route(), back())
+        .expect("fresh peer group");
+    assert!(matches!(
+        peer.accept_transfer(stale),
+        Err(TrySendError::Closed(_))
+    ));
+    assert_eq!(replacement.try_recv(&mut peer), Ok(None));
+    b.step(&mut origin, &mut tx);
+    expect_output(&mut tx, 2, 3);
+}
+
 struct Classified {
     source: Source,
     payload: Payload,

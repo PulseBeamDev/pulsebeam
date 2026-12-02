@@ -15,7 +15,9 @@ use std::{
 
 pub use pulsebeam_runtime::collections::TrySendError;
 use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging};
-pub use remote::{Accepted, PreparedIngress, PreparedTx, RetiredFeedback, Transfer, TxTarget};
+pub use remote::{
+    Accepted, MoveSubscriberError, PreparedIngress, PreparedTx, RetiredFeedback, Transfer, TxTarget,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Id(u64);
