@@ -23,7 +23,7 @@ pub(super) fn selector_from_wire(
         participant: parse(spec.participant_id.as_deref())?,
         kind: match spec.kind {
             Some(kind) => Component::Literal(super::native::track_kind(kind)?),
-            None => Some(Component::Any),
+            None => Component::Any,
         },
         track: parse(spec.track_id.as_deref())?,
     })
