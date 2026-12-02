@@ -876,43 +876,43 @@ impl ShardWorker {
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
         }
-        if self.recv_batch.is_empty() {
-            if let Ok(batch) = udp.try_receive() {
-                let mode = batch.mode();
-                use super::demux::{UdpDestination, classify_udp};
-                let quic_shards = if self.quic.is_some() {
-                    self.router.frame_txs.len()
-                } else {
-                    0
-                };
-                let mut native_budget = SHARD_UDP_BATCH_BUDGET;
-                for (destination, datagram) in
-                    batch.classify(|payload| classify_udp(payload, quic_shards))
-                {
-                    match destination {
-                        UdpDestination::Rtc => {
-                            net::append_udp(&mut self.recv_batch, mode, datagram);
-                        }
-                        UdpDestination::Quic(shard) if native_budget != 0 => {
-                            native_budget = native_budget.saturating_sub(1);
-                            if shard != self.router.shard_id {
-                                self.router.send_frame(
-                                    shard,
-                                    ShardFrame::QuicIngress {
-                                        shard,
-                                        datagram: OwnedUdpDatagram::new(datagram),
-                                    },
-                                );
-                            } else if let Some(quic) = &mut self.quic {
-                                quic.receive(local, datagram, now, &mut self.core)?;
-                            }
-                        }
-                        _ => {}
+        if self.recv_batch.is_empty()
+            && let Ok(batch) = udp.try_receive()
+        {
+            let mode = batch.mode();
+            use super::demux::{UdpDestination, classify_udp};
+            let quic_shards = if self.quic.is_some() {
+                self.router.frame_txs.len()
+            } else {
+                0
+            };
+            let mut native_budget = SHARD_UDP_BATCH_BUDGET;
+            for (destination, datagram) in
+                batch.classify(|payload| classify_udp(payload, quic_shards))
+            {
+                match destination {
+                    UdpDestination::Rtc => {
+                        net::append_udp(&mut self.recv_batch, mode, datagram);
                     }
+                    UdpDestination::Quic(shard) if native_budget != 0 => {
+                        native_budget = native_budget.saturating_sub(1);
+                        if shard != self.router.shard_id {
+                            self.router.send_frame(
+                                shard,
+                                ShardFrame::QuicIngress {
+                                    shard,
+                                    datagram: OwnedUdpDatagram::new(datagram),
+                                },
+                            );
+                        } else if let Some(quic) = &mut self.quic {
+                            quic.receive(local, datagram, now, &mut self.core)?;
+                        }
+                    }
+                    _ => {}
                 }
-                if native_budget == 0 {
-                    self.tick_budget_hit("quic_udp");
-                }
+            }
+            if native_budget == 0 {
+                self.tick_budget_hit("quic_udp");
             }
         }
         let received = self.recv_batch.len();

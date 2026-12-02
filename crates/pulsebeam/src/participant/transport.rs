@@ -464,13 +464,11 @@ impl RtcDriver {
         handoff: Handoff,
         authorized: bool,
     ) -> Option<WriterRetirement> {
-        let Some(scoped) = self.scoped_media.take_if(|media| {
+        let scoped = self.scoped_media.take_if(|media| {
             media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
-        }) else {
-            return None;
-        };
+        })?;
         if !authorized || !self.rtc.handoff_pending(handoff.id) {
             self.resolve_handoff(handoff.id, false);
             return None;

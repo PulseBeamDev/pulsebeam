@@ -919,7 +919,7 @@ impl ShardCore {
         }
         match &event {
             TcpIngress::WriteCompleted { completion, .. } => {
-                self.execution.finish_tcp_write(completion.ticket)
+                self.execution.finish_tcp_write(completion.ticket);
             }
             TcpIngress::Closed { completions, .. } => {
                 for completion in completions {
