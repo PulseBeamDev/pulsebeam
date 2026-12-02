@@ -1,21 +1,32 @@
 //! Prepared peer routes. Setup resolves worker placement; lane messages name
 //! installed group and binding incarnations, not physical workers.
 
-use std::collections::{HashMap, HashSet};
-
-use pulsebeam_runtime::{collections::LocalBuffer, rt::mesh::MeshRoute};
-
-use super::{
-    Binding, Destination, FeedbackSlot, Id, Inbox, LocalFabric, PreparedSource, Published, Source,
-    SubscribeError, Subscriber, Subscription, TrySendError, enqueue,
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroUsize,
 };
 
-/// Owned value in transit to an installed group or exact feedback binding.
+use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging, rt::mesh::MeshRoute};
+
+use super::{
+    Binding, Closed, Destination, FeedbackSlot, Id, Inbox, LocalFabric, PreparedSource, Published,
+    Source, SubscribeError, Subscriber, Subscription, TrySendError, enqueue,
+};
+
+/// Owned work in a worker's inbound lane. No variant names a physical worker.
 #[derive(Debug)]
-pub struct Transfer<P, F>(Message<P, F>);
+pub struct Transfer<P, F, T>(Message<P, F, T>);
 
 #[derive(Debug)]
-enum Message<P, F> {
+enum Message<P, F, T> {
+    Ingress {
+        source: Source,
+        packet: P,
+    },
+    Tx {
+        target: TxTarget,
+        output: T,
+    },
     Publication {
         source: Source,
         group: Id,
@@ -31,8 +42,48 @@ enum Message<P, F> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accepted {
+    Ingress(Published),
     Publication(Published),
     Feedback,
+    Staged(TxTarget),
+}
+
+/// Logical TX staging incarnation. Admission is not physical submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TxTarget(Id);
+
+/// Prepared path from protocol classification to the source owner.
+pub struct PreparedIngress<P, F, T> {
+    source: Source,
+    route: MeshRoute<Transfer<P, F, T>>,
+}
+
+impl<P, F, T> PreparedIngress<P, F, T> {
+    pub fn try_send(&self, packet: P) -> Result<(), TrySendError<P>> {
+        self.route
+            .try_send(Transfer(Message::Ingress {
+                source: self.source,
+                packet,
+            }))
+            .map_err(|error| map_error(error, ingress_value))
+    }
+}
+
+/// Prepared path to a remote logical staging buffer.
+pub struct PreparedTx<P, F, T> {
+    target: TxTarget,
+    route: MeshRoute<Transfer<P, F, T>>,
+}
+
+impl<P, F, T> PreparedTx<P, F, T> {
+    pub fn try_stage(&self, output: T) -> Result<(), TrySendError<T>> {
+        self.route
+            .try_send(Transfer(Message::Tx {
+                target: self.target,
+                output,
+            }))
+            .map_err(|error| map_error(error, tx_value))
+    }
 }
 
 /// Feedback already admitted by the source's previous binding. It does not
@@ -43,27 +94,27 @@ pub struct RetiredFeedback<F> {
     pub updates: LocalBuffer<F>,
 }
 
-pub(super) struct Peer<P, F> {
+pub(super) struct Peer<P, F, T> {
     source: Source,
     group: Id,
-    route: MeshRoute<Transfer<P, F>>,
+    route: MeshRoute<Transfer<P, F, T>>,
     subscriptions: HashSet<Subscription>,
 }
 
-pub(super) struct Incoming<P, F> {
+pub(super) struct Incoming<P, F, T> {
     group: Id,
     destinations: Vec<Destination>,
-    reverse: MeshRoute<Transfer<P, F>>,
+    reverse: MeshRoute<Transfer<P, F, T>>,
 }
 
-impl<P, F> Incoming<P, F> {
+impl<P, F, T> Incoming<P, F, T> {
     pub(super) fn remove(&mut self, subscription: Subscription) {
         self.destinations
             .retain(|dest| dest.subscription != subscription);
     }
 }
 
-impl<P, F> LocalFabric<P, F> {
+impl<P, F, T> LocalFabric<P, F, T> {
     /// Set up a receive-only source incarnation on an exclusive peer. The
     /// existing subscriber API installs authorized interests on this replica.
     pub fn provision_replica(
@@ -99,8 +150,8 @@ impl<P, F> LocalFabric<P, F> {
         &mut self,
         source: Source,
         receiver: &mut Self,
-        route: MeshRoute<Transfer<P, F>>,
-        reverse: MeshRoute<Transfer<P, F>>,
+        route: MeshRoute<Transfer<P, F, T>>,
+        reverse: MeshRoute<Transfer<P, F, T>>,
     ) -> Result<Vec<RetiredFeedback<F>>, SubscribeError> {
         let origin = self
             .sources
@@ -181,13 +232,72 @@ impl<P, F> LocalFabric<P, F> {
         Ok(retired)
     }
 
-    /// Admit to worker-local storage without relaying. A wholly blocked
-    /// recipient returns the envelope so the driver can retry or resolve it.
+    /// Prepare ingress on the exclusive source owner, not on a receive replica.
+    pub fn prepare_ingress(
+        &self,
+        source: Source,
+        route: MeshRoute<Transfer<P, F, T>>,
+    ) -> Result<PreparedIngress<P, F, T>, Closed> {
+        self.sources
+            .get(&source)
+            .filter(|state| !state.replica)
+            .ok_or(Closed)?;
+        Ok(PreparedIngress { source, route })
+    }
+
+    pub fn provision_tx(&mut self, capacity: NonZeroUsize) -> TxTarget {
+        let target = TxTarget(Id::allocate());
+        self.tx.insert(target, TxStaging::new(capacity));
+        target
+    }
+
+    pub fn prepare_tx(
+        &self,
+        target: TxTarget,
+        route: MeshRoute<Transfer<P, F, T>>,
+    ) -> Result<PreparedTx<P, F, T>, Closed> {
+        self.tx.get(&target).ok_or(Closed)?;
+        Ok(PreparedTx { target, route })
+    }
+
+    pub fn tx_staging(&mut self, target: TxTarget) -> Option<&mut TxStaging<T>> {
+        self.tx.get_mut(&target)
+    }
+
+    /// Return pending staged output to the exclusive owner for resolution.
+    pub fn retire_tx(&mut self, target: TxTarget) -> Option<TxStaging<T>> {
+        self.tx.remove(&target)
+    }
+
+    fn stage_output(&mut self, target: TxTarget, output: T) -> Result<(), TrySendError<T>> {
+        let Some(staging) = self.tx.get_mut(&target) else {
+            return Err(TrySendError::Closed(output));
+        };
+        staging.try_stage(output)
+    }
+
+    /// Admit a worker transfer. Classified ingress publishes once at its
+    /// source; all other variants terminate at worker-local storage.
+    /// A wholly blocked target returns the envelope for retry or resolution.
     pub fn accept_transfer(
         &mut self,
-        input: Transfer<P, F>,
-    ) -> Result<Accepted, TrySendError<Transfer<P, F>>> {
+        input: Transfer<P, F, T>,
+    ) -> Result<Accepted, TrySendError<Transfer<P, F, T>>> {
         match input.0 {
+            Message::Ingress { source, packet } => source
+                .publish(self, packet)
+                .map(Accepted::Ingress)
+                .map_err(|error| {
+                    map_error(error, |packet| {
+                        Transfer(Message::Ingress { source, packet })
+                    })
+                }),
+            Message::Tx { target, output } => self
+                .stage_output(target, output)
+                .map(|()| Accepted::Staged(target))
+                .map_err(|error| {
+                    map_error(error, |output| Transfer(Message::Tx { target, output }))
+                }),
             Message::Publication {
                 source,
                 group,
@@ -241,7 +351,7 @@ impl<P, F> LocalFabric<P, F> {
         else {
             return Err(TrySendError::Closed(packet));
         };
-        dispatch::<P, F>(
+        dispatch::<P, F, T>(
             &mut self.bindings,
             &mut self.subscribers,
             &incoming.destinations,
@@ -303,11 +413,11 @@ impl<P, F> LocalFabric<P, F> {
     }
 }
 
-pub(super) fn dispatch<P, F>(
+pub(super) fn dispatch<P, F, T>(
     bindings: &mut HashMap<Subscription, Binding<P>>,
     subscribers: &mut HashMap<Subscriber, Inbox>,
     destinations: &[Destination],
-    peers: &[Peer<P, F>],
+    peers: &[Peer<P, F, T>],
     copy: Option<fn(&P) -> P>,
     packet: P,
 ) -> Result<Published, TrySendError<P>> {
@@ -355,15 +465,15 @@ pub(super) fn dispatch<P, F>(
     })
 }
 
-enum Target<'a, P, F> {
+enum Target<'a, P, F, T> {
     Local(&'a Destination),
-    Peer(&'a Peer<P, F>),
+    Peer(&'a Peer<P, F, T>),
 }
 
-fn send<P, F>(
+fn send<P, F, T>(
     bindings: &mut HashMap<Subscription, Binding<P>>,
     subscribers: &mut HashMap<Subscriber, Inbox>,
-    target: Target<'_, P, F>,
+    target: Target<'_, P, F, T>,
     packet: P,
 ) -> Result<(), TrySendError<P>> {
     match target {
@@ -398,7 +508,7 @@ impl Published {
     clippy::unreachable,
     reason = "the transfer was constructed as Publication"
 )]
-fn publication_value<P, F>(transfer: Transfer<P, F>) -> P {
+fn publication_value<P, F, T>(transfer: Transfer<P, F, T>) -> P {
     let Message::Publication { packet, .. } = transfer.0 else {
         unreachable!()
     };
@@ -409,11 +519,30 @@ fn publication_value<P, F>(transfer: Transfer<P, F>) -> P {
     clippy::unreachable,
     reason = "the transfer was constructed as Feedback"
 )]
-fn feedback_value<P, F>(transfer: Transfer<P, F>) -> F {
+fn feedback_value<P, F, T>(transfer: Transfer<P, F, T>) -> F {
     let Message::Feedback { update, .. } = transfer.0 else {
         unreachable!()
     };
     update
+}
+
+#[allow(
+    clippy::unreachable,
+    reason = "the transfer was constructed as Ingress"
+)]
+fn ingress_value<P, F, T>(transfer: Transfer<P, F, T>) -> P {
+    let Message::Ingress { packet, .. } = transfer.0 else {
+        unreachable!()
+    };
+    packet
+}
+
+#[allow(clippy::unreachable, reason = "the transfer was constructed as Tx")]
+fn tx_value<P, F, T>(transfer: Transfer<P, F, T>) -> T {
+    let Message::Tx { output, .. } = transfer.0 else {
+        unreachable!()
+    };
+    output
 }
 
 fn map_error<T, U>(error: TrySendError<T>, map: impl FnOnce(T) -> U) -> TrySendError<U> {

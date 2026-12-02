@@ -13,9 +13,9 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use pulsebeam_runtime::collections::LocalBuffer;
 pub use pulsebeam_runtime::collections::TrySendError;
-pub use remote::{Accepted, RetiredFeedback, Transfer};
+use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging};
+pub use remote::{Accepted, PreparedIngress, PreparedTx, RetiredFeedback, Transfer, TxTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Id(u64);
@@ -123,10 +123,10 @@ struct Destination {
     subscription: Subscription,
 }
 
-struct PreparedSource<P, F> {
+struct PreparedSource<P, F, T> {
     destinations: Vec<Destination>,
-    peers: Vec<remote::Peer<P, F>>,
-    incoming: Option<remote::Incoming<P, F>>,
+    peers: Vec<remote::Peer<P, F, T>>,
+    incoming: Option<remote::Incoming<P, F, T>>,
     replica: bool,
     limit: usize,
     copy: Option<fn(&P) -> P>,
@@ -159,17 +159,19 @@ pub struct Retired<P, F> {
 
 /// Exclusive local distribution state. A handle is an identity, not an
 /// address to shared state. Send and receive operate only on this resolver.
-pub struct LocalFabric<P, F> {
-    sources: HashMap<Source, PreparedSource<P, F>>,
+pub struct LocalFabric<P, F, T = ()> {
+    sources: HashMap<Source, PreparedSource<P, F, T>>,
+    tx: HashMap<TxTarget, TxStaging<T>>,
     subscribers: HashMap<Subscriber, Inbox>,
     bindings: HashMap<Subscription, Binding<P>>,
     feedback: HashMap<Subscription, FeedbackSlot<F>>,
 }
 
-impl<P, F> Default for LocalFabric<P, F> {
+impl<P, F, T> Default for LocalFabric<P, F, T> {
     fn default() -> Self {
         Self {
             sources: HashMap::new(),
+            tx: HashMap::new(),
             subscribers: HashMap::new(),
             bindings: HashMap::new(),
             feedback: HashMap::new(),
@@ -177,7 +179,7 @@ impl<P, F> Default for LocalFabric<P, F> {
     }
 }
 
-impl<P, F> LocalFabric<P, F> {
+impl<P, F, T> LocalFabric<P, F, T> {
     /// A single destination; no payload replication is required.
     pub fn provision_source(&mut self) -> Source {
         self.provision(NonZeroUsize::MIN, None)
@@ -240,9 +242,9 @@ impl<P, F> LocalFabric<P, F> {
 impl Subscriber {
     /// Install authorized interest on this reader. The returned handle is for
     /// exact-binding feedback and lifecycle only.
-    pub fn subscribe<P, F>(
+    pub fn subscribe<P, F, T>(
         &self,
-        local: &mut LocalFabric<P, F>,
+        local: &mut LocalFabric<P, F, T>,
         interest: AuthorizedInterest,
     ) -> Result<Subscription, SubscribeError> {
         if interest.subscriber != *self {
@@ -298,15 +300,15 @@ impl Subscriber {
 
     /// Report whether the reader can take a delivery without consuming it or
     /// changing the position of any ready binding.
-    pub fn is_readable<P, F>(&self, local: &LocalFabric<P, F>) -> Result<bool, Closed> {
+    pub fn is_readable<P, F, T>(&self, local: &LocalFabric<P, F, T>) -> Result<bool, Closed> {
         Ok(!local.subscribers.get(self).ok_or(Closed)?.ready.is_empty())
     }
 
     /// Take one owned delivery when the consumer has room to retain it. Visit
     /// just the next ready binding; a still-ready binding goes to the tail.
-    pub fn try_recv<P, F>(
+    pub fn try_recv<P, F, T>(
         &self,
-        local: &mut LocalFabric<P, F>,
+        local: &mut LocalFabric<P, F, T>,
     ) -> Result<Option<Delivery<P>>, Closed> {
         let inbox = local.subscribers.get_mut(self).ok_or(Closed)?;
         let Some(subscription) = inbox.ready.pop_front() else {
@@ -327,9 +329,9 @@ impl Subscriber {
 impl Source {
     /// Admit a packet to its prepared local destinations and peer groups.
     /// Mesh admission means one worker transfer, never remote delivery or TX.
-    pub fn publish<P, F>(
+    pub fn publish<P, F, T>(
         &self,
-        local: &mut LocalFabric<P, F>,
+        local: &mut LocalFabric<P, F, T>,
         packet: P,
     ) -> Result<Published, TrySendError<P>> {
         let Some(source) = local.sources.get(self).filter(|source| !source.replica) else {
@@ -345,9 +347,9 @@ impl Source {
         )
     }
 
-    pub fn try_feedback<P, F>(
+    pub fn try_feedback<P, F, T>(
         &self,
-        local: &mut LocalFabric<P, F>,
+        local: &mut LocalFabric<P, F, T>,
     ) -> Result<Option<Feedback<F>>, Closed> {
         let inbox = &mut local.sources.get_mut(self).ok_or(Closed)?.feedback;
         let Some(subscription) = inbox.ready.pop_front() else {
@@ -395,9 +397,9 @@ fn enqueue<P>(
 
 impl Subscription {
     /// Submit a typed update to the exact binding, even before delivery.
-    pub fn feedback<P, F>(
+    pub fn feedback<P, F, T>(
         &self,
-        local: &mut LocalFabric<P, F>,
+        local: &mut LocalFabric<P, F, T>,
         update: F,
     ) -> Result<(), TrySendError<F>> {
         let Some(binding) = local.bindings.get(self) else {
@@ -409,7 +411,7 @@ impl Subscription {
         local.admit_feedback(binding.source, None, *self, update)
     }
 
-    pub fn close<P, F>(&self, local: &mut LocalFabric<P, F>) -> Option<Retired<P, F>> {
+    pub fn close<P, F, T>(&self, local: &mut LocalFabric<P, F, T>) -> Option<Retired<P, F>> {
         let binding = local.bindings.remove(self)?;
         if let Some(source) = local.sources.get_mut(&binding.source) {
             source

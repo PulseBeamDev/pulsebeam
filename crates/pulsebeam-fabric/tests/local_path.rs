@@ -1,6 +1,11 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::num::NonZeroUsize;
+use std::{
+    future::{Future, poll_fn},
+    num::NonZeroUsize,
+    pin::pin,
+    task::Poll,
+};
 
 use pulsebeam_fabric::{
     Accepted, Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Published, Source,
@@ -35,13 +40,15 @@ struct Output {
     payload: Payload,
 }
 
+type Fabric = LocalFabric<Payload, Feedback, Output>;
+
 struct Consumer {
     subscriber: Subscriber,
     endpoint: u16,
 }
 
 impl Consumer {
-    fn step(&mut self, fabric: &mut LocalFabric<Payload, Feedback>, tx: &mut TxStaging<Output>) {
+    fn step(&mut self, fabric: &mut Fabric, tx: &mut TxStaging<Output>) {
         if tx.is_full() {
             return;
         }
@@ -76,7 +83,7 @@ fn classify(routes: &[(u8, Source)], key: u8, payload: Payload) -> Classified {
 }
 
 fn subscribe(
-    fabric: &mut LocalFabric<Payload, Feedback>,
+    fabric: &mut Fabric,
     subscriber: Subscriber,
     source: Source,
     capacity: NonZeroUsize,
@@ -222,13 +229,13 @@ fn classified_input_through_exact_binding_to_bounded_logical_tx() {
 #[test]
 fn an_unrelated_installation_cannot_resolve_the_handle() {
     let cap = NonZeroUsize::MIN;
-    let mut original: LocalFabric<Payload, Feedback> = LocalFabric::default();
+    let mut original: Fabric = LocalFabric::default();
     let stale = original.provision_source();
     let stale_reader = original.provision_subscriber();
     let stale_sub = subscribe(&mut original, stale_reader, stale, cap);
     drop(original);
 
-    let mut replacement = LocalFabric::default();
+    let mut replacement = Fabric::default();
     let subscriber = replacement.provision_subscriber();
     let Err(TrySendError::Closed(unaccepted)) = stale.publish(&mut replacement, packet(11)) else {
         panic!("retired lifetime must not be resolved");
@@ -626,10 +633,129 @@ fn driver_visits_only_actionable_owners_and_keeps_deferred_input() {
 }
 
 #[test]
+fn identical_delivery_and_driver_work_across_placements() {
+    rt::block_on(async {
+        // No remote viewers, all remote viewers, and one local group with
+        // multiple remote viewers. Each layout delivers the same four outputs.
+        for (placement, expected_mesh) in [([0, 0, 0, 0], 0), ([1, 1, 2, 2], 2), ([0, 1, 1, 2], 2)]
+        {
+            let cap = NonZeroUsize::MIN;
+            let (mesh, mut lanes) =
+                WorkerMesh::new(NonZeroUsize::new(3).expect("three workers"), cap);
+            let mut owners: [Fabric; 3] = std::array::from_fn(|_| Fabric::default());
+            let [origin, peers @ ..] = &mut owners;
+            let source = origin
+                .provision_best_effort_source(NonZeroUsize::new(4).expect("four targets"), |p| {
+                    Payload(p.0.clone())
+                });
+            for peer in peers {
+                origin
+                    .provision_replica(source, peer)
+                    .expect("receive replica");
+            }
+            let mut consumers = placement
+                .into_iter()
+                .zip(11..)
+                .map(|(worker, endpoint)| {
+                    let owner = &mut owners[worker];
+                    let subscriber = owner.provision_subscriber();
+                    subscribe(owner, subscriber, source, cap);
+                    (
+                        worker,
+                        Consumer {
+                            subscriber,
+                            endpoint,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let [origin, peers @ ..] = &mut owners;
+            for (index, peer) in (1..).zip(peers) {
+                assert!(
+                    origin
+                        .prepare_peer(
+                            source,
+                            peer,
+                            mesh.prepare(index).expect("peer lane"),
+                            mesh.prepare(0).expect("source lane")
+                        )
+                        .expect("prepared placement")
+                        .is_empty()
+                );
+            }
+            source
+                .publish(&mut owners[0], packet(42))
+                .expect("one packet");
+            let mut transfers = 0;
+            let mut mesh_wakes = 0;
+            let mut redundant_wakes = 0;
+            for (index, lane) in lanes.iter_mut().enumerate() {
+                let mut ready = Readiness::<()>::default();
+                if index != 0 && placement.contains(&index) {
+                    assert_eq!(ready.wait(Some(lane)).await, Wake::Readable);
+                    mesh_wakes += 1;
+                    let input = lane.try_recv().expect("one owned transfer");
+                    transfers += 1;
+                    assert!(matches!(
+                        owners[index].accept_transfer(input),
+                        Ok(Accepted::Publication(_))
+                    ));
+                }
+                redundant_wakes += {
+                    let mut again = pin!(ready.wait(Some(lane)));
+                    poll_fn(|cx| Poll::Ready(usize::from(again.as_mut().poll(cx).is_ready()))).await
+                };
+                assert!(matches!(lane.try_recv(), Err(TryRecvError::Empty)));
+            }
+            let mut driver = Readiness::default();
+            for (index, (worker, consumer)) in consumers.iter().enumerate() {
+                assert!(driver.register(index));
+                assert!(
+                    driver.update(
+                        index,
+                        Work {
+                            read: consumer
+                                .subscriber
+                                .is_readable(&owners[*worker])
+                                .expect("live consumer"),
+                            ..Work::default()
+                        }
+                    )
+                );
+            }
+            let mut visits = 0;
+            let mut outputs = Vec::new();
+            while let Some((index, Ready { read: true, .. })) = driver.take(Instant::now()) {
+                visits += 1;
+                let (worker, consumer) = &mut consumers[index];
+                let mut staging = TxStaging::new(cap);
+                consumer.step(&mut owners[*worker], &mut staging);
+                outputs.push(staging.take_staged().expect("consumer output"));
+                assert_eq!(consumer.subscriber.is_readable(&owners[*worker]), Ok(false));
+            }
+            assert_eq!(
+                outputs,
+                (11..15)
+                    .map(|endpoint| Output {
+                        endpoint,
+                        payload: packet(42)
+                    })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                (visits, transfers, mesh_wakes, redundant_wakes),
+                (4, expected_mesh, expected_mesh, 0)
+            );
+        }
+    })
+    .expect("local runtime");
+}
+
+#[test]
 fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
     async fn frame(
-        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
-    ) -> Transfer<Payload, Feedback> {
+        lane: &mut MeshInbox<Transfer<Payload, Feedback, Output>>,
+    ) -> Transfer<Payload, Feedback, Output> {
         let mut readiness = Readiness::<()>::default();
         assert_eq!(readiness.wait(Some(lane)).await, Wake::Readable);
         let publication = lane.try_recv().expect("readiness did not dequeue");
@@ -638,8 +764,8 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
     }
 
     async fn dispatch_frame(
-        owner: &mut LocalFabric<Payload, Feedback>,
-        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
+        owner: &mut Fabric,
+        lane: &mut MeshInbox<Transfer<Payload, Feedback, Output>>,
     ) -> usize {
         let Accepted::Publication(result) = owner
             .accept_transfer(frame(lane).await)
@@ -650,12 +776,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         result.admitted
     }
 
-    fn expect_tx(
-        owner: &mut LocalFabric<Payload, Feedback>,
-        reader: Subscriber,
-        endpoint: u16,
-        value: u8,
-    ) {
+    fn expect_tx(owner: &mut Fabric, reader: Subscriber, endpoint: u16, value: u8) {
         let mut consumer = Consumer {
             subscriber: reader,
             endpoint,
@@ -677,7 +798,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         let workers = NonZeroUsize::new(3).expect("origin and two peer workers");
         let (mesh, inboxes) = WorkerMesh::new(workers, cap);
         let Ok([mut lane_a, mut lane_b, mut lane_origin]) = <[_; 3]>::try_from(inboxes) else {
-            panic!("two inbound owners");
+            panic!("three inbound owners");
         };
         let reverse = mesh.prepare(2).expect("origin lane");
         let mut origin = LocalFabric::default();
@@ -687,6 +808,13 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
             NonZeroUsize::new(3).expect("three targets"),
             |p: &Payload| Payload(p.0.clone()),
         );
+        let ingress = origin
+            .prepare_ingress(source, reverse.clone())
+            .expect("classified source owner");
+        let tx_target = b.provision_tx(cap);
+        let tx_route = b
+            .prepare_tx(tx_target, mesh.prepare(1).expect("egress lane"))
+            .expect("logical TX route");
         let local = origin.provision_subscriber();
         subscribe(&mut origin, local, source, cap);
         origin
@@ -760,14 +888,24 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
             Accepted::Feedback
         );
 
+        let classified = classify(&[(7, source)], 7, packet(1));
+        assert_eq!(classified.source, source);
+        ingress
+            .try_send(classified.payload)
+            .expect("classified ingress mesh admission");
+        let Err(TrySendError::Full(unaccepted)) = ingress.try_send(packet(2)) else {
+            panic!("the full ingress lane returns the exact packet");
+        };
+        assert_eq!(unaccepted, packet(2));
+        assert_eq!(local.is_readable(&origin), Ok(false));
         assert_eq!(
-            source
-                .publish(&mut origin, packet(1))
-                .expect("three targets"),
-            Published {
+            origin
+                .accept_transfer(frame(&mut lane_origin).await)
+                .expect("ingress dispatches at source"),
+            Accepted::Ingress(Published {
                 admitted: 3,
                 ..Published::default()
-            }
+            })
         );
         expect_tx(&mut origin, local, 10, 1);
         assert_eq!(a1.is_readable(&a), Ok(false));
@@ -778,7 +916,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         // worker progress. One transfer then fans out to both first-worker readers.
         assert_eq!(
             source
-                .publish(&mut origin, packet(2))
+                .publish(&mut origin, unaccepted)
                 .expect("independent peers"),
             Published {
                 admitted: 2,
@@ -856,7 +994,59 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
             .expect("new prepared group");
         assert_eq!(dispatch_frame(&mut a, &mut lane_a).await, 2);
         expect_tx(&mut a, a1, 11, 4);
-        expect_tx(&mut a, replacement, 13, 4);
+        assert_eq!(dispatch_frame(&mut b, &mut lane_b).await, 1);
+        expect_tx(&mut b, b1, 21, 4);
+        let mut consumer = Consumer {
+            subscriber: replacement,
+            endpoint: 13,
+        };
+        let mut staging = TxStaging::new(cap);
+        consumer.step(&mut a, &mut staging);
+        let output = staging
+            .take_staged()
+            .expect("same consumer staged local output");
+        tx_route.try_stage(output).expect("TX transfer");
+        assert_eq!(replacement.is_readable(&a), Ok(false));
+        assert_eq!(
+            b.tx_staging(tx_target)
+                .expect("logical staging")
+                .take_staged(),
+            None
+        );
+        assert_eq!(
+            b.accept_transfer(frame(&mut lane_b).await)
+                .expect("stage on egress owner"),
+            Accepted::Staged(tx_target)
+        );
+        // The destination still owns the first datagram. A later one remains
+        // with the caller rather than bypassing staging or overwriting it.
+        let second = Output {
+            endpoint: 13,
+            payload: packet(5),
+        };
+        tx_route.try_stage(second).expect("egress lane");
+        let Err(TrySendError::Full(pending)) = b.accept_transfer(frame(&mut lane_b).await) else {
+            panic!("staging full");
+        };
+        let mut retired = b.retire_tx(tx_target).expect("retire logical staging");
+        assert_eq!(
+            retired.take_staged(),
+            Some(Output {
+                endpoint: 13,
+                payload: packet(4)
+            })
+        );
+        let new_target = b.provision_tx(cap);
+        assert!(matches!(
+            b.accept_transfer(pending),
+            Err(TrySendError::Closed(_))
+        ));
+        assert_eq!(
+            b.tx_staging(new_target)
+                .expect("replacement staging")
+                .take_staged(),
+            None
+        );
     })
     .expect("local runtime");
 }
