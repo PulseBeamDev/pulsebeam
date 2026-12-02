@@ -1,18 +1,25 @@
-mod media;
-
-pub(crate) use media::{MediaGaps, MediaInterest};
-
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 use pulsebeam_core::fabric::{Profile, wan::Window};
 use pulsebeam_link::FabricIngress;
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use super::local::{Emission, RepairFragment, RepairRequest};
+use super::{
+    LiveNetworkChild,
+    local::{Emission, RepairFragment, RepairRequest},
+};
 use crate::entity::{PublicationKey, TrackKind};
 
 const PENDING_LIMIT: usize = 32;
 pub(crate) const MAX_REPAIR_LIFETIME: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MediaInterest {
+    pub(crate) parent: LiveNetworkChild,
+    pub(crate) branch: NonZeroU64,
+    pub(crate) position: u64,
+    pub(crate) expires: Instant,
+}
 
 pub(crate) const fn supports_media_refresh(profile: Profile) -> bool {
     matches!(profile, Profile::H264 | Profile::Vp9)

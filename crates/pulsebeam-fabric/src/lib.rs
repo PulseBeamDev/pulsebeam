@@ -3,6 +3,7 @@
 //! Logical publication, delivery and feedback without edge policy.
 
 pub mod interest;
+pub mod media;
 mod remote;
 pub mod selector;
 pub mod source_selection;

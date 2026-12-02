@@ -246,7 +246,7 @@ struct NetworkChild {
     ingress: NonZeroU64,
     spec: LiveNetworkChild,
     lifetime: pulsebeam_link::BindingCutoff,
-    media_gaps: crate::route::fabric::network_repair::MediaGaps,
+    media_gaps: pulsebeam_fabric::media::MediaGaps,
 }
 
 impl Drop for NetworkChild {
@@ -1415,11 +1415,13 @@ impl ShardRuntime {
                 && child.spec.ingress == ingress
                 && child.lifetime.is_live()
         })?;
-        let (position, expires) = path
-            .media_gaps
-            .observe(position, omitted, now, |candidate| {
-                bound.fanout.has_media_position(candidate)
-            })?;
+        let (position, expires) = path.media_gaps.observe(
+            position,
+            omitted.and_then(|run| run.positions(position)),
+            now,
+            crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME,
+            |candidate| bound.fanout.has_media_position(candidate),
+        )?;
         Some(crate::route::fabric::network_repair::MediaInterest {
             parent: path.spec,
             branch: path.ingress,

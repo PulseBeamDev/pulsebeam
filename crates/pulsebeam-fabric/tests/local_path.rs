@@ -1,5 +1,8 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "media/gaps.rs"]
+mod media_gaps;
+
 use std::{
     future::{Future, poll_fn},
     num::NonZeroUsize,

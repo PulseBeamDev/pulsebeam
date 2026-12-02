@@ -21,7 +21,7 @@ rust_library(
 
 rust_test(
     name = "unit_tests",
-    srcs = ["tests/local_path.rs"],
+    srcs = ["tests/local_path.rs", "tests/media/gaps.rs"],
     crate_root = "tests/local_path.rs",
     edition = crate_edition(),
     lint_config = ":lints",
