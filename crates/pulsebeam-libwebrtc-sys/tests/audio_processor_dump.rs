@@ -14,7 +14,7 @@ use std::{
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
-        static NEXT: CallbackCount = CallbackCount::new();
+        static NEXT: CallbackCount = CallbackCount::new(0);
         let path = std::env::temp_dir().join(format!(
             "pulsebeam-apm-dump-{}-{}",
             std::process::id(),

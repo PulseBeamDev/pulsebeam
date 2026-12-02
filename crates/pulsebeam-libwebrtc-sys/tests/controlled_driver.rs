@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, net::Ipv4Addr, sync::Mutex, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 #[path = "support/isolated.rs"]
 mod isolated;
@@ -11,7 +11,11 @@ fn native_thread_ids() -> BTreeSet<std::ffi::OsString> {
         .collect()
 }
 
-static DRIVER_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "controlled-world and native thread-count checks need an exclusive process"
+)]
+static DRIVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use pulsebeam_webrtc_sys::{
     ControlledPeerDriver, ControlledSimulatedNetwork, DataChannelConfiguration, DataChannelEvent,
@@ -371,10 +375,10 @@ fn peers_share_a_caller_pumped_thread_and_reject_threaded_configurations() {
                 .find_map(|_| {
                     driver.pump(64);
                     while let Some(event) = peer.try_next_event() {
-                        if let PeerConnectionEvent::OperationComplete(done) = event {
-                            if done.operation_id == rejected {
-                                return Some(done);
-                            }
+                        if let PeerConnectionEvent::OperationComplete(done) = event
+                            && done.operation_id == rejected
+                        {
+                            return Some(done);
                         }
                     }
                     None

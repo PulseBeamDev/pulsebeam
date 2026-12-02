@@ -1,35 +1,41 @@
 //! SDK aliases are owning, thread-safe values, not Rc driver owners.
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex},
     thread::{self, ThreadId},
     time::Duration,
 };
 
 struct ProviderLifetime {
-    drops: Arc<Mutex<Vec<ThreadId>>>,
+    drops: Shared<CallbackState<Vec<ThreadId>>>,
     panic_on_drop: bool,
 }
 impl Drop for ProviderLifetime {
     fn drop(&mut self) {
-        self.drops.lock().unwrap().push(thread::current().id());
+        self.drops
+            .update(|drops| drops.push(thread::current().id()));
         assert!(!self.panic_on_drop, "injected native dependency drop panic");
     }
 }
-struct Trials(Arc<ProviderLifetime>);
+struct Trials(Shared<ProviderLifetime>);
 impl FieldTrialsView for Trials {
     fn lookup(&self, _: &str) -> String {
         String::new()
     }
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
-        Arc::new(Self(self.0.clone()))
+    #[allow(
+        clippy::disallowed_types,
+        reason = "FieldTrialsView requires an Arc return"
+    )]
+    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
+        Shared::new(Self(self.0.clone())).into_arc()
     }
 }
-struct Capture(Arc<Mutex<Option<Environment>>>);
+struct Capture(Shared<CallbackState<Option<Environment>>>);
 impl RtcEventLogFactory for Capture {
     fn create(&self, context: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
-        *self.0.lock().unwrap() = Some(context.environment().clone());
+        let environment = context.environment().clone();
+        self.0.update(|slot| *slot = Some(environment));
         Box::new(NoOutput)
     }
 }
@@ -42,30 +48,31 @@ impl RtcEventLogger for NoOutput {
     fn log(&self, _: RtcEvent) {}
 }
 struct Output {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    drops: Arc<Mutex<Vec<ThreadId>>>,
+    bytes: Shared<CallbackState<Vec<u8>>>,
+    drops: Shared<CallbackState<Vec<ThreadId>>>,
 }
 impl EventLogOutputSink for Output {
     fn is_active(&self) -> bool {
         true
     }
     fn write(&mut self, bytes: &[u8]) -> bool {
-        self.bytes.lock().unwrap().extend_from_slice(bytes);
+        self.bytes.update(|log| log.extend_from_slice(bytes));
         true
     }
 }
 impl Drop for Output {
     fn drop(&mut self) {
-        self.drops.lock().unwrap().push(thread::current().id());
+        self.drops
+            .update(|drops| drops.push(thread::current().id()));
     }
 }
 
 fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
     let creator = thread::current().id();
-    let provider_drops = Arc::new(Mutex::new(Vec::new()));
-    let output_drops = Arc::new(Mutex::new(Vec::new()));
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::new(Mutex::new(None));
+    let provider_drops = Shared::new(CallbackState::default());
+    let output_drops = Shared::new(CallbackState::default());
+    let bytes = Shared::new(CallbackState::default());
+    let captured = Shared::new(CallbackState::default());
     let world = ControlledWorld::acquire(923, Duration::from_secs(7)).unwrap();
     let network = world.create_network().unwrap();
     let endpoint = network
@@ -73,7 +80,7 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
         .unwrap();
     let runtime = world.runtime().unwrap().with_endpoint(&endpoint).unwrap();
     let mut session = Session::with_runtime(runtime, SessionConfig::default())
-        .field_trials(Trials(Arc::new(ProviderLifetime {
+        .field_trials(Trials(Shared::new(ProviderLifetime {
             drops: provider_drops.clone(),
             panic_on_drop,
         })))
@@ -82,9 +89,7 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
         .unwrap();
     session.create_peer(PeerConfiguration::default()).unwrap();
     let environment = captured
-        .lock()
-        .unwrap()
-        .take()
+        .update(Option::take)
         .expect("installed SDK factory context");
     let mut logger = RtcEventLogFactoryHandle::builtin()
         .create(&environment)
@@ -120,13 +125,13 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
     drop(session);
     drop(endpoint);
     drop(network);
-    assert!(provider_drops.lock().unwrap().is_empty());
+    assert!(provider_drops.read(Vec::is_empty));
 
     // This thread is an explicit test caller, not a library executor. It only
     // releases an SDK-supported Send+Sync value; it never pumps managed work.
     thread::spawn(move || drop(alias)).join().unwrap();
-    assert!(provider_drops.lock().unwrap().is_empty());
-    assert!(output_drops.lock().unwrap().is_empty());
+    assert!(provider_drops.read(Vec::is_empty));
+    assert!(output_drops.read(Vec::is_empty));
     if pending_stop {
         assert_eq!(stop.as_mut().unwrap().try_take(), None);
         // No preparatory pump: the final creator scope must make finite native
@@ -138,9 +143,9 @@ fn exercise_native_alias_teardown(pending_stop: bool, panic_on_drop: bool) {
         assert_eq!(world.now(), Duration::from_secs(7));
         drop(world);
     }
-    assert_eq!(&*provider_drops.lock().unwrap(), &[creator]);
-    assert_eq!(&*output_drops.lock().unwrap(), &[creator]);
-    assert!(!bytes.lock().unwrap().is_empty(), "real SDK log output");
+    provider_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
+    output_drops.read(|drops| assert_eq!(drops.as_slice(), &[creator]));
+    assert!(!bytes.read(Vec::is_empty), "real SDK log output");
 
     // Final native-dependent teardown must restore the process hooks.
     let next = ControlledWorld::acquire(924, Duration::from_secs(9)).unwrap();

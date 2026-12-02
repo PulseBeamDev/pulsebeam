@@ -1,26 +1,25 @@
 #[path = "support/isolated.rs"]
 mod isolated;
 
+use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::atomic::Ordering, time::Duration};
 
-static SERIAL: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize tests that exercise process-wide runtime admission and randomness"
+)]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Default)]
 struct Observed {
-    requests: Mutex<Vec<(Vec<u8>, QueuePriority)>>,
-    tasks: Mutex<Vec<TaskQueueTask>>,
-    deleted: AtomicUsize,
-    dropped: AtomicUsize,
-    fail: AtomicBool,
+    requests: CallbackState<Vec<(Vec<u8>, QueuePriority)>>,
+    tasks: CallbackState<Vec<TaskQueueTask>>,
+    deleted: CallbackCount,
+    dropped: CallbackCount,
+    fail: CallbackFlag,
 }
-struct Provider(Arc<Observed>);
+struct Provider(Shared<Observed>);
 impl TaskQueueFactoryProvider for Provider {
     fn create_task_queue(
         &self,
@@ -28,29 +27,27 @@ impl TaskQueueFactoryProvider for Provider {
         priority: QueuePriority,
     ) -> Box<dyn TaskQueueProvider> {
         assert!(
-            !self.0.fail.load(Ordering::SeqCst),
+            !self.0.fail.get(Ordering::SeqCst),
             "selected factory failed"
         );
         self.0
             .requests
-            .lock()
-            .unwrap()
-            .push((name.to_vec(), priority));
+            .update(|requests| requests.push((name.to_vec(), priority)));
         Box::new(Queue(self.0.clone(), name.to_vec()))
     }
 }
 impl Drop for Provider {
     fn drop(&mut self) {
-        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.dropped.increment(Ordering::SeqCst);
     }
 }
-struct Queue(Arc<Observed>, Vec<u8>);
+struct Queue(Shared<Observed>, Vec<u8>);
 impl TaskQueueProvider for Queue {
     fn queue_name(&self) -> Vec<u8> {
         self.1.clone()
     }
     fn post_task(&self, task: TaskQueueTask, _: TaskQueueLocation) {
-        self.0.tasks.lock().unwrap().push(task);
+        self.0.tasks.update(|tasks| tasks.push(task));
     }
     fn post_delayed_task(
         &self,
@@ -62,7 +59,7 @@ impl TaskQueueProvider for Queue {
         self.post_task(task, location);
     }
     fn delete(&self) {
-        self.0.deleted.fetch_add(1, Ordering::SeqCst);
+        self.0.deleted.increment(Ordering::SeqCst);
     }
 }
 
@@ -70,7 +67,7 @@ impl TaskQueueProvider for Queue {
 fn utility_and_products_retain_native_provider_and_rust_only_resources() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let lease = RandomnessLease::acquire(0x7400).unwrap();
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let source = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
     let mut environment = Environment::builder()
         .task_queue_factory(&source)
@@ -91,34 +88,33 @@ fn utility_and_products_retain_native_provider_and_rust_only_resources() {
         .create_queue_bytes(b"owned\0\xff", QueuePriority::Audio)
         .unwrap();
     assert_eq!(queue.name_bytes(), b"owned\0\xff");
-    assert_eq!(
-        *observed.requests.lock().unwrap(),
-        vec![(b"owned\0\xff".to_vec(), QueuePriority::Audio)]
-    );
+    observed.requests.read(|requests| {
+        assert_eq!(requests, &[(b"owned\0\xff".to_vec(), QueuePriority::Audio)]);
+    });
     drop(utility);
-    let completed = Arc::new(AtomicBool::new(false));
+    let completed = Shared::<CallbackFlag>::default();
     let result = completed.clone();
-    assert!(queue.post(move || result.store(true, Ordering::SeqCst)));
-    assert!(!completed.load(Ordering::SeqCst));
-    let task = observed.tasks.lock().unwrap().pop().unwrap();
+    assert!(queue.post(move || result.set(true, Ordering::SeqCst)));
+    assert!(!completed.get(Ordering::SeqCst));
+    let task = observed.tasks.update(Vec::pop).unwrap();
     assert!(task.execute());
-    assert!(completed.load(Ordering::SeqCst));
-    assert_eq!(observed.dropped.load(Ordering::SeqCst), 0);
+    assert!(completed.get(Ordering::SeqCst));
+    assert_eq!(observed.dropped.get(Ordering::SeqCst), 0);
     assert!(matches!(
         RandomnessLease::acquire(0x7401),
         Err(RandomnessLeaseError::AlreadyAcquired)
     ));
     queue.close();
-    assert_eq!(observed.deleted.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.deleted.get(Ordering::SeqCst), 1);
     drop(queue);
-    assert_eq!(observed.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.dropped.get(Ordering::SeqCst), 1);
     drop(RandomnessLease::acquire(0x7401).unwrap());
 }
 
 #[test]
 fn provider_utility_reinstalls_exact_names_priorities_and_failure_diagnostics() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let source = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
     let mut environment = Environment::builder()
         .task_queue_factory(&source)
@@ -144,22 +140,21 @@ fn provider_utility_reinstalls_exact_names_priorities_and_failure_diagnostics() 
         for name in [&[][..], &b"native\0\xff"[..]] {
             let mut queue = second.create_queue_bytes(name, priority).unwrap();
             assert_eq!(queue.name_bytes(), name);
-            assert_eq!(
-                observed.requests.lock().unwrap().last(),
-                Some(&(name.to_vec(), priority))
-            );
+            observed.requests.read(|requests| {
+                assert_eq!(requests.last(), Some(&(name.to_vec(), priority)));
+            });
             queue.close();
         }
     }
     assert!(!second.has_failed());
-    observed.fail.store(true, Ordering::SeqCst);
+    observed.fail.set(true, Ordering::SeqCst);
     assert!(matches!(
         second.create_queue("failure", QueuePriority::Normal),
         Err(BuildEnvironmentError::NativeConstructionFailed)
     ));
     assert!(second.has_failed());
     drop(second);
-    assert_eq!(observed.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.dropped.get(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -193,7 +188,7 @@ fn cooperative_utility_keeps_original_creator_scheduler_deadlines_and_identity()
         .create_queue_bytes(b"cooperative\0\xff", QueuePriority::High)
         .unwrap();
     let identity = queue.identity().unwrap();
-    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed = Shared::<CallbackState<Vec<_>>>::default();
     let result = observed.clone();
     assert!(
         queue
@@ -202,7 +197,7 @@ fn cooperative_utility_keeps_original_creator_scheduler_deadlines_and_identity()
                 assert_eq!(current.identity(), identity);
                 assert!(current.is_current());
                 assert_eq!(current.name_bytes(), b"cooperative\0\xff");
-                result.lock().unwrap().push(1);
+                result.update(|values| values.push(1));
             })
             .unwrap()
     );
@@ -214,7 +209,7 @@ fn cooperative_utility_keeps_original_creator_scheduler_deadlines_and_identity()
     rebound.close();
     manual.advance(Duration::from_millis(10)).unwrap();
     assert_eq!(source.pump(1).unwrap().dispatched, 1);
-    assert_eq!(*observed.lock().unwrap(), vec![1]);
+    observed.read(|values| assert_eq!(values, &[1]));
     assert_eq!(second.next_deadline(), None);
     assert_eq!(manual.now(), Duration::from_millis(1010));
 }
@@ -235,9 +230,9 @@ fn public_cooperative_queue_is_not_run_by_native_lifecycle_yields() {
     let queue = utility
         .create_queue("caller-owned", QueuePriority::Normal)
         .unwrap();
-    let completed = Arc::new(AtomicBool::new(false));
+    let completed = Shared::<CallbackFlag>::default();
     let result = completed.clone();
-    assert!(queue.post(move || result.store(true, Ordering::SeqCst)));
+    assert!(queue.post(move || result.set(true, Ordering::SeqCst)));
     let rebound = Environment::builder()
         .task_queue_factory(&utility)
         .build()
@@ -259,7 +254,7 @@ fn public_cooperative_queue_is_not_run_by_native_lifecycle_yields() {
     drop(factory);
     // Native construction/retirement may yield to engine lifecycle queues, but
     // never to public queues, including ones returned through an SDK utility.
-    assert!(!completed.load(Ordering::SeqCst));
+    assert!(!completed.get(Ordering::SeqCst));
     assert_eq!(manual.now(), Duration::from_secs(1));
     #[cfg(target_os = "linux")]
     assert_eq!(
@@ -267,7 +262,7 @@ fn public_cooperative_queue_is_not_run_by_native_lifecycle_yields() {
         before
     );
     assert_eq!(driver.pump(1).dispatched, 1);
-    assert!(completed.load(Ordering::SeqCst));
+    assert!(completed.get(Ordering::SeqCst));
 }
 
 #[test]
@@ -307,13 +302,13 @@ fn controlled_world_rejects_production_utilities_and_public_queue_creation() {
         stock.create_queue("forbidden", QueuePriority::Normal),
         Err(BuildEnvironmentError::NativeConstructionFailed)
     ));
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let provider = TaskQueueFactory::from_provider(Provider(observed.clone())).unwrap();
     assert!(matches!(
         provider.create_queue("forbidden-provider", QueuePriority::Normal),
         Err(BuildEnvironmentError::NativeConstructionFailed)
     ));
-    assert!(observed.requests.lock().unwrap().is_empty());
+    assert!(observed.requests.read(Vec::is_empty));
     assert!(!provider.has_failed());
     assert_eq!(world.now(), Duration::from_secs(1));
 }
@@ -332,7 +327,7 @@ fn standalone_production_queue_reserves_execution_through_native_deletion() {
     drop(ControlledWorld::acquire(0x7406, Duration::from_secs(1)).unwrap());
 }
 
-struct Capture(Arc<Mutex<Vec<TaskQueueFactory>>>);
+struct Capture(Shared<CallbackState<Vec<TaskQueueFactory>>>);
 struct Logger;
 impl RtcEventLogFactory for Capture {
     fn create(&self, context: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
@@ -341,9 +336,7 @@ impl RtcEventLogFactory for Capture {
             "EnabledPeer"
         );
         self.0
-            .lock()
-            .unwrap()
-            .push(context.environment().task_queue_factory().unwrap());
+            .update(|contexts| contexts.push(context.environment().task_queue_factory().unwrap()));
         Box::new(Logger)
     }
 }
@@ -358,7 +351,7 @@ impl RtcEventLogger for Logger {
 fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let lease = RandomnessLease::acquire(0x7403).unwrap();
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let contexts = Shared::<CallbackState<Vec<TaskQueueFactory>>>::default();
     let environment = Environment::builder().randomness(&lease).build().unwrap();
     let factory = PeerConnectionFactory::builder()
         .environment(environment)
@@ -373,9 +366,7 @@ fn actual_peer_creation_utility_outlives_native_peer_factory_and_context() {
         )
         .unwrap();
     let utility = contexts
-        .lock()
-        .unwrap()
-        .pop()
+        .update(Vec::pop)
         .expect("selected native event log factory was not called");
     peer.close().unwrap();
     drop(peer);

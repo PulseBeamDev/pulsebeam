@@ -1,11 +1,8 @@
+use native_test_support::{CallbackFlag, CallbackState, Shared};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{atomic::Ordering, mpsc},
     time::Duration,
 };
 
@@ -15,7 +12,11 @@ use pulsebeam_webrtc_sys::{
     WorkerThread,
 };
 
-static GLOBAL_HOOKS: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "these tests share the process-wide native SDK hook"
+)]
+static GLOBAL_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn cooperative_environment_runs_ready_work_in_deadline_order() {
@@ -27,7 +28,7 @@ fn cooperative_environment_runs_ready_work_in_deadline_order() {
         .unwrap();
     let first = factory.create_queue("first", Default::default()).unwrap();
     let second = factory.create_queue("second", Default::default()).unwrap();
-    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed = Shared::<CallbackState<Vec<_>>>::default();
 
     for (queue, delay, value) in [
         (&first, Duration::from_millis(5), 3),
@@ -37,21 +38,21 @@ fn cooperative_environment_runs_ready_work_in_deadline_order() {
     ] {
         let observed = observed.clone();
         queue
-            .post_delayed(delay, move || observed.lock().unwrap().push(value))
+            .post_delayed(delay, move || observed.update(|values| values.push(value)))
             .unwrap();
     }
 
     assert_eq!(environment.now(), Duration::from_secs(10));
     assert_eq!(environment.clone().now(), Duration::from_secs(10));
     assert_eq!(factory.run_ready(), 2);
-    assert_eq!(*observed.lock().unwrap(), [1, 2]);
+    observed.read(|values| assert_eq!(*values, [1, 2]));
     assert_eq!(factory.next_deadline(), Some(Duration::from_millis(10_002)));
 
     clock.advance(Duration::from_millis(2)).unwrap();
     assert_eq!(factory.run_ready(), 1);
     clock.advance(Duration::from_millis(3)).unwrap();
     assert_eq!(factory.run_ready(), 1);
-    assert_eq!(*observed.lock().unwrap(), [1, 2, 4, 3]);
+    observed.read(|values| assert_eq!(*values, [1, 2, 4, 3]));
     assert_eq!(factory.next_deadline(), None);
 }
 
@@ -92,13 +93,13 @@ fn seeded_randomness_is_repeatable_exclusive_and_retained_by_roots() {
 fn early_queue_and_thread_drop_cancel_pending_work() {
     let clock = ManualClock::new(Duration::ZERO).unwrap();
     let factory = TaskQueueFactory::cooperative(&clock).unwrap();
-    let ran = Arc::new(AtomicBool::new(false));
+    let ran = Shared::<CallbackFlag>::default();
     {
         let mut queue = factory.create_queue("dropped", Default::default()).unwrap();
         let ran = ran.clone();
         queue
             .post_delayed(Duration::from_secs(1), move || {
-                ran.store(true, Ordering::Release)
+                ran.set(true, Ordering::Release)
             })
             .unwrap();
         queue.close();
@@ -107,22 +108,22 @@ fn early_queue_and_thread_drop_cancel_pending_work() {
     }
     clock.advance(Duration::from_secs(1)).unwrap();
     assert_eq!(factory.run_ready(), 0);
-    assert!(!ran.load(Ordering::Acquire));
+    assert!(!ran.get(Ordering::Acquire));
 
-    let ran = Arc::new(AtomicBool::new(false));
+    let ran = Shared::<CallbackFlag>::default();
     {
         let mut thread = WorkerThread::start().unwrap();
         let ran = ran.clone();
         thread
             .post_delayed(Duration::from_secs(60), move || {
-                ran.store(true, Ordering::Release)
+                ran.set(true, Ordering::Release)
             })
             .unwrap();
         thread.close();
         thread.close();
         assert!(!thread.post(|| panic!("closed thread ran work")));
     }
-    assert!(!ran.load(Ordering::Acquire));
+    assert!(!ran.get(Ordering::Acquire));
 
     // Socket-server construction and idempotent Rust cleanup are covered too.
     drop(NetworkThread::start().unwrap());
@@ -156,9 +157,9 @@ fn cooperative_factory_rejects_wrong_thread_and_default_queues_execute() {
     let queue = factory
         .create_queue("serialized", Default::default())
         .unwrap();
-    let ran = Arc::new(AtomicBool::new(false));
+    let ran = Shared::<CallbackFlag>::default();
     let observed = ran.clone();
-    assert!(queue.post(move || observed.store(true, Ordering::Release)));
+    assert!(queue.post(move || observed.set(true, Ordering::Release)));
     let other_factory = factory.clone();
     std::thread::spawn(move || {
         assert_eq!(other_factory.run_ready(), 0);
@@ -173,9 +174,9 @@ fn cooperative_factory_rejects_wrong_thread_and_default_queues_execute() {
     })
     .join()
     .unwrap();
-    assert!(!ran.load(Ordering::Acquire));
+    assert!(!ran.get(Ordering::Acquire));
     assert_eq!(factory.pump(1).unwrap().dispatched, 1);
-    assert!(ran.load(Ordering::Acquire));
+    assert!(ran.get(Ordering::Acquire));
 
     let default_factory = TaskQueueFactory::default_threaded().unwrap();
     let default_queue = default_factory
@@ -197,9 +198,9 @@ fn shared_clock_rejects_foreign_queue_creators_without_stalling_driver() {
     let factory = TaskQueueFactory::cooperative(&clock).unwrap();
     let driver = ControlledPeerDriver::new(&clock).unwrap();
     let queue = factory.create_queue("caller", Default::default()).unwrap();
-    let ran = Arc::new(AtomicBool::new(false));
+    let ran = Shared::<CallbackFlag>::default();
     let observed = ran.clone();
-    assert!(queue.post(move || observed.store(true, Ordering::Release)));
+    assert!(queue.post(move || observed.set(true, Ordering::Release)));
     let other_clock = clock.clone();
     std::thread::spawn(move || {
         assert!(matches!(
@@ -210,7 +211,7 @@ fn shared_clock_rejects_foreign_queue_creators_without_stalling_driver() {
     .join()
     .unwrap();
     assert_eq!(driver.pump(1).dispatched, 1);
-    assert!(ran.load(Ordering::Acquire));
+    assert!(ran.get(Ordering::Acquire));
     assert_eq!(driver.next_deadline(), None);
     drop(queue);
     drop(factory);

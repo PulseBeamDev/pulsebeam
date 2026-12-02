@@ -1,23 +1,15 @@
-//! Source fixtures for direct owning SDK capability installation, unrun.
+//! Direct owning SDK capability installation.
+
+#[path = "support/native_wake.rs"]
+mod native_wake;
+
+use native_wake::wait_for_readiness;
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{Arc, Condvar, Mutex},
-    task::{Context, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct Notification {
-    ready: Mutex<bool>,
-    changed: Condvar,
-}
-impl Wake for Notification {
-    fn wake(self: Arc<Self>) {
-        *self.ready.lock().unwrap() = true;
-        self.changed.notify_one();
-    }
-}
 fn finish_offer(
     session: &mut ProductionSession,
     peer: SessionPeerId,
@@ -32,27 +24,11 @@ fn finish_offer(
                 return done.result.unwrap().unwrap();
             }
         }
-        let notification = Arc::new(Notification::default());
-        let waker = Waker::from(notification.clone());
-        if session
-            .poll_ready(&mut Context::from_waker(&waker))
-            .is_ready()
-        {
-            continue;
-        }
-        let mut ready = notification.ready.lock().unwrap();
-        while !*ready {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "native capability offer did not complete"
-            );
-            ready = notification
-                .changed
-                .wait_timeout(ready, remaining)
-                .unwrap()
-                .0;
-        }
+        wait_for_readiness(
+            session,
+            || deadline,
+            "native capability offer did not complete",
+        );
     }
 }
 

@@ -1,6 +1,10 @@
 use pulsebeam_webrtc_sys::*;
-use std::{cell::Cell, net::Ipv4Addr, rc::Rc, sync::Mutex, time::Duration};
-static CONTROLLED: Mutex<()> = Mutex::new(());
+use std::{cell::Cell, net::Ipv4Addr, rc::Rc, time::Duration};
+#[allow(
+    clippy::disallowed_types,
+    reason = "only one controlled native SDK world may run in the process"
+)]
+static CONTROLLED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn finish(
     world: &ControlledWorld,
     peer: &PeerConnection,
@@ -9,10 +13,10 @@ fn finish(
     for _ in 0..10_000 {
         world.pump(256);
         while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(done) = event {
-                if done.operation_id == id {
-                    return done.result.unwrap();
-                }
+            if let PeerConnectionEvent::OperationComplete(done) = event
+                && done.operation_id == id
+            {
+                return done.result.unwrap();
             }
         }
     }

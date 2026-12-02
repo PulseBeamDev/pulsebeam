@@ -11,10 +11,10 @@ fn finish(
 ) -> Option<SessionDescription> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap() {
-            if done.operation_id == id {
-                return done.result.unwrap();
-            }
+        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap()
+            && done.operation_id == id
+        {
+            return done.result.unwrap();
         }
         assert!(Instant::now() < deadline, "actor SDP timeout");
         thread::yield_now();

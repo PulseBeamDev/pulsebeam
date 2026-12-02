@@ -1,30 +1,28 @@
+use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     cell::{Cell, RefCell},
     net::Ipv4Addr,
     num::NonZeroI32,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     time::Duration,
 };
 
 #[derive(Default)]
 struct Observed {
-    drops: AtomicUsize,
-    reject: AtomicBool,
-    events: Mutex<Option<PacketSocketEvents>>,
-    sends: Mutex<Vec<(Vec<u8>, AsyncSocketPacketOptions)>>,
+    drops: CallbackCount,
+    reject: CallbackFlag,
+    events: CallbackState<Option<PacketSocketEvents>>,
+    sends: CallbackState<Vec<(Vec<u8>, AsyncSocketPacketOptions)>>,
 }
 struct Socket {
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
     error: Cell<i32>,
     on_drop: Option<Box<dyn FnOnce()>>,
 }
 impl Socket {
-    fn new(observed: Arc<Observed>) -> Self {
+    fn new(observed: Shared<Observed>) -> Self {
         Self {
             observed,
             error: Cell::new(-11),
@@ -34,7 +32,7 @@ impl Socket {
 }
 impl Drop for Socket {
     fn drop(&mut self) {
-        self.observed.drops.fetch_add(1, Ordering::SeqCst);
+        self.observed.drops.increment(Ordering::SeqCst);
         if let Some(callback) = self.on_drop.take() {
             callback();
         }
@@ -53,9 +51,7 @@ impl PacketSocket for Socket {
     fn send(&self, bytes: &[u8], options: &AsyncSocketPacketOptions) -> i32 {
         self.observed
             .sends
-            .lock()
-            .unwrap()
-            .push((bytes.to_vec(), options.clone()));
+            .update(|sends| sends.push((bytes.to_vec(), options.clone())));
         -17
     }
     fn send_to(
@@ -99,7 +95,7 @@ impl ListenSocket for Listener {
         address(31337)
     }
 }
-struct Factory(Arc<Observed>);
+struct Factory(Shared<Observed>);
 impl PacketSocketFactoryImplementation for Factory {
     fn create_udp_socket(
         &self,
@@ -113,8 +109,10 @@ impl PacketSocketFactoryImplementation for Factory {
             "EnabledOwned"
         );
         assert_eq!(context.state(), Err(PacketSocketEventError::NotReady));
-        *self.0.events.lock().unwrap() = Some(context.events());
-        (!self.0.reject.load(Ordering::SeqCst))
+        self.0
+            .events
+            .update(|events| *events = Some(context.events()));
+        (!self.0.reject.get(Ordering::SeqCst))
             .then(|| Box::new(Socket::new(self.0.clone())) as Box<dyn PacketSocket>)
     }
     fn create_server_tcp_socket(
@@ -162,7 +160,7 @@ struct Fixture {
     driver: ControlledPeerDriver,
     environment: Environment,
     factory: PacketSocketFactory,
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -174,7 +172,7 @@ impl Fixture {
             .field_trials(FieldTrials::parse("Socket-Test/EnabledOwned/").unwrap())
             .build()
             .unwrap();
-        let observed = Arc::new(Observed::default());
+        let observed = Shared::<Observed>::default();
         let factory = PacketSocketFactory::from_provider(Factory(observed.clone()));
         Self {
             driver,
@@ -250,13 +248,15 @@ fn actual_native_members_preserve_results_and_retained_context_retires() {
         socket.send_to(&bytes, &address(31338), &options).unwrap(),
         -17
     );
-    assert_eq!(
-        *fixture.observed.sends.lock().unwrap(),
-        vec![(bytes.clone(), options.clone()), (bytes, options)]
-    );
+    fixture.observed.sends.read(|sends| {
+        assert_eq!(
+            *sends,
+            vec![(bytes.clone(), options.clone()), (bytes, options)]
+        );
+    });
     assert_eq!(socket.close().unwrap(), -19);
     drop(socket);
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 1);
     assert_eq!(context.state(), Err(PacketSocketEventError::Retired));
     assert_eq!(
         context.notify_connected(),
@@ -391,9 +391,9 @@ fn accepted_native_product_is_linear_and_outlives_its_listener() {
     let child = adopted.borrow_mut().take().unwrap();
     let child_context = child.context().clone();
     assert_eq!(child.state().unwrap(), PacketSocketState::BOUND);
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 0);
     drop(child);
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 1);
     assert_eq!(child_context.state(), Err(PacketSocketEventError::Retired));
     assert!(!ticket.cancel());
     assert_eq!(ticket.status(), PacketSocketAcceptStatus::Delivered);
@@ -438,7 +438,7 @@ fn cancelled_product_drop_during_run_pruning_retires_listener_before_delivery() 
     assert_eq!(delivered.get(), 0);
     assert!(listener.borrow().is_none());
     assert_eq!(context.state(), Err(PacketSocketEventError::Retired));
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -475,16 +475,16 @@ fn cancelled_product_drop_during_submission_returns_the_unconsumed_socket() {
         .expect("retired listener admitted a new socket");
     assert_eq!(error.error, PacketSocketEventError::Retired);
     assert_eq!(cancelled.status(), PacketSocketAcceptStatus::Cancelled);
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 1);
     drop(error.socket);
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 2);
     assert!(!fixture.driver.pump(32).blocked);
 }
 
 #[test]
 fn rejected_creation_retires_events_without_stock_substitution() {
     let fixture = Fixture::new();
-    fixture.observed.reject.store(true, Ordering::SeqCst);
+    fixture.observed.reject.set(true, Ordering::SeqCst);
     assert!(
         fixture
             .factory
@@ -492,11 +492,11 @@ fn rejected_creation_retires_events_without_stock_substitution() {
             .unwrap()
             .is_none()
     );
-    let events = fixture.observed.events.lock().unwrap().take().unwrap();
+    let events = fixture.observed.events.update(Option::take).unwrap();
     assert_eq!(
         events.post_connected(),
         Err(PacketSocketEventError::Retired)
     );
-    assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 0);
     assert!(!fixture.factory.has_failed());
 }

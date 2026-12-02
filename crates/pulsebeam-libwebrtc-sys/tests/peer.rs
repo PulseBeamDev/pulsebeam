@@ -1,3 +1,4 @@
+use native_test_support::pause_for_native_callback;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     thread,
@@ -393,7 +394,7 @@ fn gather_from_simulated_stun(client_ip: IpAddr, server_ip: IpAddr, mapped_ip: I
         clock.advance(std::time::Duration::from_millis(1)).unwrap();
         // ICE allocator phases use RTC worker-thread timers outside the
         // simulated packet clock.
-        thread::sleep(std::time::Duration::from_millis(1));
+        pause_for_native_callback();
     }
     assert!(responded, "no STUN Binding Request reached the fixture");
     assert!(
@@ -573,7 +574,11 @@ fn explicit_worker_must_be_an_alias_of_the_selected_network_thread() {
         Err(error) => error,
     };
     assert_eq!(error.kind, PeerErrorKind::UnsupportedOperation);
-    assert!(error.message.contains("must alias the selected network thread"));
+    assert!(
+        error
+            .message
+            .contains("must alias the selected network thread")
+    );
 
     let network = pulsebeam_webrtc_sys::NetworkThread::start().unwrap();
     let worker_alias = network.worker_alias();

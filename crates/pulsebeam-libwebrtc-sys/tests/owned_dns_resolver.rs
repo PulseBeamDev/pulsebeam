@@ -1,36 +1,38 @@
 //! Actual SDK resolver/result dispatch, independent of ICE hostname policy.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
     cell::Cell,
     net::Ipv4Addr,
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI32, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
 #[path = "common/panic_payload.rs"]
 mod panic_payload;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize whole controlled fixtures, including teardown after panics"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Default)]
 struct Observed {
-    starts: Mutex<Vec<(bool, SocketAddress, AddressFamily)>>,
-    pending: Mutex<Option<DnsResolutionCompletion>>,
-    address: Mutex<Option<SocketAddress>>,
+    starts: CallbackState<Vec<(bool, SocketAddress, AddressFamily)>>,
+    pending: CallbackState<Option<DnsResolutionCompletion>>,
+    address: CallbackState<Option<SocketAddress>>,
     error: AtomicI32,
-    resolver_drops: AtomicUsize,
-    result_drops: AtomicUsize,
+    resolver_drops: CallbackCount,
+    result_drops: CallbackCount,
 }
-struct Answer(Arc<Observed>);
+struct Answer(Shared<Observed>);
 impl AsyncDnsResolverResult for Answer {
     fn resolved_address(&self, family: AddressFamily) -> Option<SocketAddress> {
         if family != AddressFamily::Ipv4 {
             return None;
         }
-        let mut address = self.0.address.lock().unwrap().clone()?;
+        let mut address = self.0.address.read(Clone::clone)?;
         address.set_resolved_ip(Ipv4Addr::new(10, 83, 0, 2));
         Some(address)
     }
@@ -40,11 +42,11 @@ impl AsyncDnsResolverResult for Answer {
 }
 impl Drop for Answer {
     fn drop(&mut self) {
-        self.0.result_drops.fetch_add(1, Ordering::SeqCst);
+        self.0.result_drops.increment(Ordering::SeqCst);
     }
 }
 struct Resolver {
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
     result: DnsResolverResult,
 }
 impl Resolver {
@@ -57,16 +59,12 @@ impl Resolver {
     ) {
         self.observed
             .starts
-            .lock()
-            .unwrap()
-            .push((explicit, address.clone(), family));
-        *self.observed.address.lock().unwrap() = Some(address);
+            .update(|starts| starts.push((explicit, address.clone(), family)));
+        self.observed.address.update(|saved| *saved = Some(address));
         assert!(
             self.observed
                 .pending
-                .lock()
-                .unwrap()
-                .replace(completion)
+                .update(|pending| pending.replace(completion))
                 .is_none()
         );
     }
@@ -90,10 +88,10 @@ impl AsyncDnsResolver for Resolver {
 }
 impl Drop for Resolver {
     fn drop(&mut self) {
-        self.observed.resolver_drops.fetch_add(1, Ordering::SeqCst);
+        self.observed.resolver_drops.increment(Ordering::SeqCst);
     }
 }
-struct Factory(Arc<Observed>);
+struct Factory(Shared<Observed>);
 impl PacketSocketFactoryImplementation for Factory {
     fn create_udp_socket(
         &self,
@@ -149,7 +147,7 @@ struct Fixture {
     driver: ControlledPeerDriver,
     environment: Environment,
     factory: PacketSocketFactory,
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -161,7 +159,7 @@ impl Fixture {
             .field_trials(FieldTrials::parse("Owned-DNS/Selected/").unwrap())
             .build()
             .unwrap();
-        let observed = Arc::new(Observed::default());
+        let observed = Shared::<Observed>::default();
         let factory = PacketSocketFactory::from_provider(Factory(observed.clone()));
         Self {
             driver,
@@ -176,7 +174,7 @@ impl Fixture {
             .unwrap()
     }
     fn complete(&self) -> Result<(), DnsResolutionCompletionError> {
-        let completion = self.observed.pending.lock().unwrap().take().unwrap();
+        let completion = self.observed.pending.update(Option::take).unwrap();
         std::thread::spawn(move || completion.complete())
             .join()
             .unwrap()
@@ -212,14 +210,16 @@ fn both_native_start_overloads_post_to_origin_and_results_outlive_resolver() {
             resolver.start(&address, || {}),
             Err(DnsResolverOperationError::AlreadyStarted)
         ));
-        assert_eq!(
-            *fixture.observed.starts.lock().unwrap(),
-            vec![(
-                family.is_some(),
-                address.clone(),
-                family.unwrap_or(address.family())
-            )]
-        );
+        fixture.observed.starts.read(|starts| {
+            assert_eq!(
+                starts.as_slice(),
+                &[(
+                    family.is_some(),
+                    address.clone(),
+                    family.unwrap_or(address.family())
+                )]
+            );
+        });
         fixture.observed.error.store(-37, Ordering::SeqCst);
         fixture.complete().unwrap();
         assert_eq!(
@@ -236,8 +236,8 @@ fn both_native_start_overloads_post_to_origin_and_results_outlive_resolver() {
 
         let result = resolver.result().unwrap();
         drop(resolver);
-        assert_eq!(fixture.observed.resolver_drops.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.observed.result_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.observed.resolver_drops.get(Ordering::SeqCst), 1);
+        assert_eq!(fixture.observed.result_drops.get(Ordering::SeqCst), 0);
         assert!(matches!(
             context.result(),
             Err(DnsResolverOperationError::Retired)
@@ -277,7 +277,7 @@ fn both_native_start_overloads_post_to_origin_and_results_outlive_resolver() {
             IpAddress::from(Ipv4Addr::new(10, 83, 0, 2))
         );
         drop(result);
-        assert_eq!(fixture.observed.result_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.observed.result_drops.get(Ordering::SeqCst), 1);
         assert!(!context.has_failed());
         assert!(!fixture.factory.has_failed());
     }
@@ -337,10 +337,10 @@ fn late_cross_thread_completion_observes_actual_retirement() {
 
 #[test]
 fn callback_and_capture_panics_latch_on_query_without_disabling_recipe() {
-    struct Capture(Arc<AtomicUsize>);
+    struct Capture(Shared<CallbackCount>);
     impl Drop for Capture {
         fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.0.increment(Ordering::SeqCst);
             panic_payload::raise();
         }
     }
@@ -348,7 +348,7 @@ fn callback_and_capture_panics_latch_on_query_without_disabling_recipe() {
     for cancel in [false, true] {
         let fixture = Fixture::new();
         let resolver = fixture.resolver();
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = Shared::<CallbackCount>::default();
         let capture = Capture(drops.clone());
         let query = resolver
             .start(&SocketAddress::from_host(b"panic.invalid", 53), move || {
@@ -367,12 +367,12 @@ fn callback_and_capture_panics_latch_on_query_without_disabling_recipe() {
             fixture.complete().unwrap();
         }
         fixture.pump();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.get(Ordering::SeqCst), 1);
         assert!(query.has_failed());
         assert_eq!(query.was_delivered(), !cancel);
         assert!(!resolver.has_failed());
         assert!(!fixture.factory.has_failed());
         drop(fixture.resolver());
-        assert_eq!(fixture.observed.resolver_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.observed.resolver_drops.get(Ordering::SeqCst), 1);
     }
 }

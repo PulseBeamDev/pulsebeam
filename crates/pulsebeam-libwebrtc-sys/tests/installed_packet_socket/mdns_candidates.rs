@@ -4,32 +4,34 @@ use super::*;
 const NAME: &[u8] = b"caller-controlled-ice.local";
 #[derive(Default)]
 struct Observed {
-    names: Mutex<Vec<(IpAddress, MdnsNameCompletion)>>,
-    removed: AtomicUsize,
-    dropped: AtomicUsize,
+    names: CallbackState<Vec<(IpAddress, MdnsNameCompletion)>>,
+    removed: CallbackCount,
+    dropped: CallbackCount,
 }
-struct Responder(Arc<Observed>);
+struct Responder(Shared<Observed>);
 impl MdnsResponderProvider for Responder {
     fn create_name(&self, address: IpAddress, completion: MdnsNameCompletion) {
         // A selected caller implementation supplies the name. No network mDNS
         // protocol is claimed; delivery must still pass through the SDK port's
         // actual asynchronous name callback before a candidate is published.
-        self.0.names.lock().unwrap().push((address, completion));
+        self.0
+            .names
+            .update(|names| names.push((address, completion)));
     }
     fn remove_name(&self, _: IpAddress, completion: MdnsRemovalCompletion) {
-        self.0.removed.fetch_add(1, Ordering::SeqCst);
+        self.0.removed.increment(Ordering::SeqCst);
         assert!(completion.complete(true));
     }
 }
 impl Drop for Responder {
     fn drop(&mut self) {
-        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.dropped.increment(Ordering::SeqCst);
     }
 }
 struct MdnsManagers {
     ip: Ipv4Addr,
-    link: Arc<Link>,
-    observed: Arc<Observed>,
+    link: Shared<Link>,
+    observed: Shared<Observed>,
 }
 struct MdnsManager {
     inner: Manager,
@@ -58,7 +60,7 @@ impl NetworkManagerFactoryProvider for MdnsManagers {
         // The SDK does not attach the manager's provider to returned networks.
         // This is the same actual network identity the SDK allocator consumes.
         network.set_mdns_responder(Some(&responder));
-        self.link.manager_created.fetch_add(1, Ordering::SeqCst);
+        self.link.manager_created.increment(Ordering::SeqCst);
         Some(Box::new(MdnsManager {
             inner: Manager {
                 network,
@@ -111,7 +113,7 @@ fn wait_for_name(
 ) {
     for _ in 0..2_000 {
         events.extend(std::iter::from_fn(|| peer.try_next_event()));
-        if !observed.names.lock().unwrap().is_empty() {
+        if !observed.names.read(Vec::is_empty) {
             return;
         }
         harness.step();
@@ -125,7 +127,7 @@ fn sdk_port_waits_for_selected_mdns_obfuscates_host_candidates_and_cancels_retir
     let certificate = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
     let harness = Harness::new();
     let ip = Ipv4Addr::new(10, 84, 0, 1);
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let sockets = PacketSocketFactory::from_provider(Sockets {
         ip,
         link: harness.link.clone(),
@@ -168,7 +170,7 @@ fn sdk_port_waits_for_selected_mdns_obfuscates_host_candidates_and_cancels_retir
             .any(|event| matches!(event, PeerConnectionEvent::IceCandidate(_))),
         "host candidates must wait for actual name completion"
     );
-    let pending = std::mem::take(&mut *observed.names.lock().unwrap());
+    let pending = observed.names.update(std::mem::take);
     assert!(!pending.is_empty());
     for (address, completion) in &pending {
         assert_eq!(*address, IpAddress::from(ip));
@@ -221,7 +223,7 @@ fn sdk_port_waits_for_selected_mdns_obfuscates_host_candidates_and_cancels_retir
     let mut unfinished_events = Vec::new();
     start_gathering(&harness, &unfinished, &mut unfinished_events);
     wait_for_name(&harness, &observed, &mut unfinished, &mut unfinished_events);
-    let unfinished_names = std::mem::take(&mut *observed.names.lock().unwrap());
+    let unfinished_names = observed.names.update(std::mem::take);
     assert!(!unfinished_names.is_empty());
     assert!(
         !unfinished_events
@@ -231,7 +233,7 @@ fn sdk_port_waits_for_selected_mdns_obfuscates_host_candidates_and_cancels_retir
     peer.close().unwrap();
     unfinished.close().unwrap();
     drop((channel, unfinished_channel, peer, unfinished, factory));
-    assert_eq!(observed.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.dropped.get(Ordering::SeqCst), 1);
     for (address, completion) in &unfinished_names {
         assert_eq!(
             completion.complete(*address, NAME),
@@ -240,12 +242,12 @@ fn sdk_port_waits_for_selected_mdns_obfuscates_host_candidates_and_cancels_retir
         assert!(!completion.cancel());
     }
     assert_eq!(
-        harness.link.manager_created.load(Ordering::SeqCst),
-        harness.link.manager_dropped.load(Ordering::SeqCst)
+        harness.link.manager_created.get(Ordering::SeqCst),
+        harness.link.manager_dropped.get(Ordering::SeqCst)
     );
     assert_eq!(
-        harness.link.created.load(Ordering::SeqCst),
-        harness.link.dropped.load(Ordering::SeqCst)
+        harness.link.created.get(Ordering::SeqCst),
+        harness.link.dropped.get(Ordering::SeqCst)
     );
     assert!(!sockets.has_failed() && !managers.has_failed());
 }

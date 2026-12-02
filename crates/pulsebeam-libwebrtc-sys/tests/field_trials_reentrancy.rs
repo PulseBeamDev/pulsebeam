@@ -1,10 +1,11 @@
-use std::sync::{Arc, Mutex, Weak};
+use native_test_support::{CallbackState, Shared};
+use std::sync::Weak;
 
 use pulsebeam_webrtc_sys::{Environment, FieldTrialsSnapshot, FieldTrialsView};
 
 #[derive(Clone)]
 struct NestedLookup {
-    snapshot: Arc<Mutex<Weak<FieldTrialsSnapshot>>>,
+    snapshot: Shared<CallbackState<Weak<FieldTrialsSnapshot>>>,
 }
 
 impl FieldTrialsView for NestedLookup {
@@ -12,31 +13,35 @@ impl FieldTrialsView for NestedLookup {
         match key {
             "Leaf" => "EnabledNested".into(),
             "Parent" => {
-                let snapshot = self.snapshot.lock().unwrap().upgrade().unwrap();
+                let snapshot = self.snapshot.read(|snapshot| snapshot.upgrade().unwrap());
                 snapshot.lookup("Leaf")
             }
             _ => String::new(),
         }
     }
 
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
-        Arc::new(self.clone())
+    #[allow(
+        clippy::disallowed_types,
+        reason = "FieldTrialsView returns an SDK-owned shared callback"
+    )]
+    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
+        std::sync::Arc::new(self.clone())
     }
 }
 
 #[test]
 fn immutable_nested_lookup_does_not_hold_the_native_cache_lock() {
-    let target = Arc::new(Mutex::new(Weak::new()));
+    let target = Shared::<CallbackState<Weak<FieldTrialsSnapshot>>>::default();
     let environment = Environment::builder()
         .field_trials(NestedLookup {
             snapshot: target.clone(),
         })
         .build()
         .unwrap();
-    let snapshot = Arc::new(environment.field_trials());
-    *target.lock().unwrap() = Arc::downgrade(&snapshot);
+    let snapshot = Shared::new(environment.field_trials());
+    target.update(|target| *target = snapshot.downgrade());
     // The environment and snapshot copies share one native memoization cache.
-    let copy = snapshot.as_ref().clone();
+    let copy = (*snapshot).clone();
     drop(environment);
     assert_eq!(copy.lookup("Parent"), "EnabledNested");
     assert_eq!(snapshot.lookup("Parent"), "EnabledNested");
@@ -44,5 +49,5 @@ fn immutable_nested_lookup_does_not_hold_the_native_cache_lock() {
     // Provider copies retain only a weak snapshot reference, not an owner cycle.
     drop(copy);
     drop(snapshot);
-    assert!(target.lock().unwrap().upgrade().is_none());
+    assert!(target.read(|target| target.upgrade().is_none()));
 }

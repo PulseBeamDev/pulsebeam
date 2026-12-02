@@ -1,42 +1,34 @@
+#[path = "support/native_wake.rs"]
+mod native_wake;
+
+use native_test_support::{CallbackFlag, CallbackState, Shared};
+use native_wake::wait_for_readiness;
 use pulsebeam_webrtc_sys::*;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
-    sync::atomic::{AtomicBool, Ordering},
-    sync::{Arc, Condvar, Mutex},
+    sync::atomic::Ordering,
     task::{Context, Wake, Waker},
     thread,
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct Notification(Mutex<bool>, Condvar);
-impl Wake for Notification {
-    fn wake(self: Arc<Self>) {
-        *self.0.lock().unwrap() = true;
-        self.1.notify_one();
-    }
-}
 fn wait(session: &mut ProductionSession) {
-    let notification = Arc::new(Notification::default());
-    let waker = Waker::from(notification.clone());
-    if session
-        .poll_ready(&mut Context::from_waker(&waker))
-        .is_ready()
-    {
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut notified = notification.0.lock().unwrap();
-    while !*notified {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "native connectivity readiness did not wake the actor"
-        );
-        notified = notification.1.wait_timeout(notified, remaining).unwrap().0;
-    }
+    wait_for_readiness(
+        session,
+        || Instant::now() + Duration::from_secs(15),
+        "native connectivity readiness did not wake the actor",
+    );
 }
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this standalone test observes real SDK timing and sources that do not signal readiness"
+)]
+fn wait_native_tick() {
+    thread::sleep(Duration::from_millis(1));
+}
+
 #[derive(Default)]
 struct Events {
     complete: HashMap<(SessionPeerId, OperationId), Option<SessionDescription>>,
@@ -140,21 +132,29 @@ impl Events {
 }
 
 struct NetworkDrop {
-    owner: Arc<Mutex<Option<ProductionSession>>>,
-    finished: Arc<AtomicBool>,
-    rejected: Arc<Mutex<Option<PeerErrorKind>>>,
+    owner: Shared<CallbackState<Option<ProductionSession>>>,
+    finished: Shared<CallbackFlag>,
+    rejected: Shared<CallbackState<Option<PeerErrorKind>>>,
     peer: SessionPeerId,
 }
 impl Wake for NetworkDrop {
-    fn wake(self: Arc<Self>) {
-        if let Some(mut session) = self.owner.lock().unwrap().take() {
-            *self.rejected.lock().unwrap() = session
-                .set_data_channel_message_observation(self.peer, false)
-                .err()
-                .map(|e| e.kind);
-            drop(session);
-            self.finished.store(true, Ordering::SeqCst);
-        }
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the standard Wake interface gives the native callback shared ownership"
+    )]
+    fn wake(self: std::sync::Arc<Self>) {
+        self.owner.update(|owner| {
+            if let Some(mut session) = owner.take() {
+                self.rejected.update(|rejected| {
+                    *rejected = session
+                        .set_data_channel_message_observation(self.peer, false)
+                        .err()
+                        .map(|e| e.kind);
+                });
+                drop(session);
+                self.finished.set(true, Ordering::SeqCst);
+            }
+        });
     }
 }
 #[test]
@@ -222,8 +222,14 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         events.finish(&mut session, peers, peers[0], id);
         let incoming = loop {
             events.drain(&mut session, peers);
-            if let Some((_, incoming, _)) = events.channels.iter().find(|(peer, _, label)| *peer == peers[1] && label == &expected_label) {
-                if session.channel_state(outgoing).unwrap() == DataChannelState::Open && session.channel_state(*incoming).unwrap() == DataChannelState::Open { break *incoming; }
+            if let Some((_, incoming, _)) = events
+                .channels
+                .iter()
+                .find(|(peer, _, label)| *peer == peers[1] && label == &expected_label)
+                && session.channel_state(outgoing).unwrap() == DataChannelState::Open
+                && session.channel_state(*incoming).unwrap() == DataChannelState::Open
+            {
+                break *incoming;
             }
             wait(&mut session);
         };
@@ -253,7 +259,9 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         while events.messages.len() < 2 {
             events.drain(&mut session, peers);
             assert!(Instant::now() < deadline, "missing native send/receive observation");
-            if events.messages.len() < 2 { thread::sleep(Duration::from_millis(1)); }
+            if events.messages.len() < 2 {
+                wait_native_tick();
+            }
         }
         assert_eq!(events.messages.len(), 2);
         for (peer, logged) in &events.messages {
@@ -268,7 +276,7 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         while events.usage.len() < 2 {
             events.drain(&mut session, peers);
             assert!(Instant::now() < deadline, "no actual scheduled SDK usage reports");
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         assert!(events.renegotiation.contains(&peers[0]));
         let operation = session.request_stats(peers[1]).unwrap();
@@ -304,7 +312,8 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         loop {
             events.drain(&mut session, peers);
             if events.messages.iter().filter(|(_, m)| m.message == reverse).count() == 2 { break; }
-            assert!(Instant::now() < deadline); thread::sleep(Duration::from_millis(1));
+            assert!(Instant::now() < deadline);
+            wait_native_tick();
         }
         let mut reverse_delivered = false;
         while let Some(event) = session.try_channel_event(outgoing).unwrap() { if let DataChannelEvent::Message(m) = event { assert_eq!(m, reverse); reverse_delivered = true; } }
@@ -315,7 +324,8 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
             assert_eq!(session.send(outgoing, DataChannelMessage::binary(i.to_le_bytes())).unwrap(), DataChannelSendResult::Sent);
         }
         while session.channel_counters(incoming).unwrap().messages_received < before + 200 {
-            assert!(Instant::now() < deadline); thread::sleep(Duration::from_millis(1));
+            assert!(Instant::now() < deadline);
+            wait_native_tick();
         }
         for peer in peers { session.set_data_channel_message_observation(peer, false).unwrap(); }
         let copied = events.messages.len();
@@ -327,7 +337,8 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         let disabled = DataChannelMessage::binary(b"disabled observer still delivers".to_vec());
         assert_eq!(session.send(outgoing, disabled.clone()).unwrap(), DataChannelSendResult::Sent);
         while session.channel_counters(incoming).unwrap().messages_received == before {
-            assert!(Instant::now() < deadline); thread::sleep(Duration::from_millis(1));
+            assert!(Instant::now() < deadline);
+            wait_native_tick();
         }
         events.drain(&mut session, peers);
         assert!(!events.messages.iter().any(|(_, m)| m.message == disabled));
@@ -336,25 +347,52 @@ fn migrated_actor_preserves_native_channel_configuration_metadata_and_text_bytes
         assert!(disabled_delivered);
         for channel in [outgoing, incoming] { while session.try_channel_event(channel).unwrap().is_some() {} }
         session.set_data_channel_message_observation(peers[0], true).unwrap();
-        let owner = Arc::new(Mutex::new(Some(session)));
-        let finished = Arc::new(AtomicBool::new(false));
-        let rejected = Arc::new(Mutex::new(None));
-        let waker = Waker::from(Arc::new(NetworkDrop { owner: owner.clone(), finished: finished.clone(), rejected: rejected.clone(), peer: peers[0] }));
-        {
-            let mut guard = owner.lock().unwrap();
-            let session = guard.as_mut().unwrap();
+        let owner = Shared::new(CallbackState::default());
+        owner.update(|owner| *owner = Some(session));
+        let finished = Shared::<CallbackFlag>::default();
+        let rejected = Shared::<CallbackState<Option<PeerErrorKind>>>::default();
+        let waker = Waker::from(
+            Shared::new(NetworkDrop {
+                owner: owner.clone(),
+                finished: finished.clone(),
+                rejected: rejected.clone(),
+                peer: peers[0],
+            })
+            .into_arc(),
+        );
+        owner.update(|owner| {
+            let session = owner.as_mut().unwrap();
             while session.poll_ready(&mut Context::from_waker(&waker)).is_ready() {}
-            session.send_async(outgoing, DataChannelMessage::binary(b"native-network-final-owner".to_vec())).unwrap();
+            session
+                .send_async(
+                    outgoing,
+                    DataChannelMessage::binary(b"native-network-final-owner".to_vec()),
+                )
+                .unwrap();
+        });
+        while !finished.get(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "network callback did not retire final actor"
+            );
+            wait_native_tick();
         }
-        while !finished.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline, "network callback did not retire final actor"); thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(*rejected.lock().unwrap(), Some(PeerErrorKind::UnsupportedOperation), "did not enter the actual SDK network role");
-        assert!(owner.lock().unwrap().is_none());
+        assert_eq!(
+            rejected.read(|kind| *kind),
+            Some(PeerErrorKind::UnsupportedOperation),
+            "did not enter the actual SDK network role"
+        );
+        assert!(owner.read(Option::is_none));
         loop {
             match ControlledWorld::acquire(1337, Duration::from_secs(2)) {
                 Ok(world) => { drop(world); break; }
-                Err(_) => { assert!(Instant::now() < deadline, "network-role deferred graph did not retire"); thread::sleep(Duration::from_millis(1)); }
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "network-role deferred graph did not retire"
+                    );
+                    wait_native_tick();
+                }
             }
         }
         (snapshot.report, legacy)
@@ -651,7 +689,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
         assert!(info.role().is_some());
         assert!(info.tls_version().is_some());
         assert!(info.ssl_cipher_suite().is_some());
-        assert!(info.remote_ssl_certificates().unwrap().len() > 0);
+        assert!(!info.remote_ssl_certificates().unwrap().is_empty());
         let connected_sctp = session.sctp_information(sctp).unwrap();
         assert_eq!(connected_sctp.state, SctpTransportState::Connected);
         assert_eq!(connected_sctp.dtls_transport, Some(dtls));
@@ -795,9 +833,15 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
             session.ice_option(ice, IceSocketOption::Dscp).unwrap(),
             Some(0)
         );
-        let mut options = IcePacketOptions::default();
-        options.packet_id = 734;
-        options.info_signaled_after_sent.packet_type = PacketType::StunMessage;
+        let defaults = IcePacketOptions::default();
+        let options = IcePacketOptions {
+            packet_id: 734,
+            info_signaled_after_sent: IcePacketInfo {
+                packet_type: PacketType::StunMessage,
+                ..defaults.info_signaled_after_sent
+            },
+            ..defaults
+        };
         let packet = b"\xf1actual-ice\0\xff";
         let rejected = session.send_ice_packet(ice, packet, &options, 1).unwrap();
         assert_eq!(rejected.return_value, -1);
@@ -816,25 +860,25 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
         let (mut received, mut sent_metadata) = (false, false);
         while !received || !sent_metadata {
             while let Some(e) = session.take_ice_packet_event(peer_ice).unwrap() {
-                if let IcePacketEvent::Received(value) = e {
-                    if value.payload == packet {
-                        assert_eq!(value.source, pair.local.properties().address);
-                        assert_eq!(value.decryption, IcePacketDecryption::NotDecrypted);
-                        received = true;
-                    }
+                if let IcePacketEvent::Received(value) = e
+                    && value.payload == packet
+                {
+                    assert_eq!(value.source, pair.local.properties().address);
+                    assert_eq!(value.decryption, IcePacketDecryption::NotDecrypted);
+                    received = true;
                 }
             }
             while let Some(e) = session.take_ice_packet_event(ice).unwrap() {
-                if let IcePacketEvent::Sent(value) = e {
-                    if value.packet_id == 734 {
-                        assert_eq!(
-                            value.info.packet_type,
-                            PacketType::Data,
-                            "native ICE overwrites caller metadata"
-                        );
-                        assert!(value.send_time_ms >= 0);
-                        sent_metadata = true;
-                    }
+                if let IcePacketEvent::Sent(value) = e
+                    && value.packet_id == 734
+                {
+                    assert_eq!(
+                        value.info.packet_type,
+                        PacketType::Data,
+                        "native ICE overwrites caller metadata"
+                    );
+                    assert!(value.send_time_ms >= 0);
+                    sent_metadata = true;
                 }
             }
             assert!(
@@ -875,7 +919,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
                 break;
             }
             assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         assert!(session.take_dropped_ice_packet_events(peer_ice).unwrap() >= 3);
         assert_eq!(session.take_dropped_ice_packet_events(peer_ice).unwrap(), 0);
@@ -1135,7 +1179,7 @@ fn migrated_actor_owns_dtmf_transport_aliases_and_revocable_ice() {
             .iter()
             .all(|certificate| !certificate.der.is_empty())
     );
-    assert!(info.remote_ssl_certificates().unwrap().len() > 0);
+    assert!(!info.remote_ssl_certificates().unwrap().is_empty());
     assert_eq!(connected_sctp.state, SctpTransportState::Connected);
     assert!(!connected_sctp.native_string().is_empty());
 }
@@ -1147,13 +1191,12 @@ fn received_rtx(
 ) -> usize {
     let mut count = 0;
     while let Some(event) = session.take_ice_packet_event(ice).unwrap() {
-        if let IcePacketEvent::Received(packet) = event {
-            if packet.payload.len() > 12
-                && packet.payload[0] >> 6 == 2
-                && types.contains(&(packet.payload[1] & 0x7f))
-            {
-                count += 1;
-            }
+        if let IcePacketEvent::Received(packet) = event
+            && packet.payload.len() > 12
+            && packet.payload[0] >> 6 == 2
+            && types.contains(&(packet.payload[1] & 0x7f))
+        {
+            count += 1;
         }
     }
     count
@@ -1224,7 +1267,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
         {
             events.drain(&mut session, peers);
             assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         events.drain(&mut session, peers);
         let audio = events
@@ -1259,7 +1302,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
                 0,
                 "default unexpectedly probed without any media"
             );
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         session
             .reconfigure_bandwidth_estimation(
@@ -1277,7 +1320,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
                 Instant::now() < deadline,
                 "native reconfiguration did not emit RTX padding before media"
             );
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         assert_eq!(session.take_dropped_ice_packet_events(ice).unwrap(), 0);
         session.attach_encoded_audio(audio).unwrap();
@@ -1293,7 +1336,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
                 break;
             }
             assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         let replacement = session.create_opus_source(1).unwrap();
         let track = session
@@ -1327,7 +1370,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
                 Instant::now() < deadline,
                 "replacement source never reached native transport"
             );
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         assert!(session.set_sender_track(sender, None).unwrap());
         assert!(session.sender_track_reference(sender).unwrap().is_none());
@@ -1345,7 +1388,7 @@ fn migrated_actor_reconfigures_real_padding_probes_and_replaces_audio_tracks() {
                 session.try_audio_frame(audio).unwrap().is_none(),
                 "detached native source still delivered media"
             );
-            thread::sleep(Duration::from_millis(1));
+            wait_native_tick();
         }
         session.unregister_ice_packet_observer(ice).unwrap();
         session.close_peer(peers[0]).unwrap();

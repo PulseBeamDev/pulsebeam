@@ -110,17 +110,17 @@ impl Call {
 
 #[derive(Default)]
 struct Observed {
-    queue: Mutex<Vec<u8>>,
-    codec: Mutex<Vec<u8>>,
-    callback_returning: AtomicBool,
-    selector_dropped: AtomicBool,
-    drop_after_callback: AtomicBool,
+    queue: CallbackState<Vec<u8>>,
+    codec: CallbackState<Vec<u8>>,
+    callback_returning: CallbackFlag,
+    selector_dropped: CallbackFlag,
+    drop_after_callback: CallbackFlag,
 }
 struct DropFromSelector {
     owner: Option<mpsc::Receiver<ProductionSession>>,
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
 }
 impl VideoEncoderSelectorProvider for DropFromSelector {
     fn on_current_encoder(&mut self, format: SdpVideoFormat) {
@@ -129,8 +129,10 @@ impl VideoEncoderSelectorProvider for DropFromSelector {
         };
         let queue = TaskQueueContext::current()
             .expect("installed selector did not run on an actual SDK queue");
-        *self.observed.queue.lock().unwrap() = queue.name_bytes().to_vec();
-        *self.observed.codec.lock().unwrap() = format.fields().name;
+        let name = queue.name_bytes().to_vec();
+        self.observed.queue.update(|queue| *queue = name);
+        let codec = format.fields().name;
+        self.observed.codec.update(|name| *name = codec);
         // The frame-cadence adapter posts OnFrame to VideoEncoderQueue; it
         // never waits for encoding. The initiating push therefore returns
         // before the caller publishes its final actor owner here. This channel
@@ -141,9 +143,7 @@ impl VideoEncoderSelectorProvider for DropFromSelector {
         // Hold the real selector callback open after final-owner retirement.
         // Closing the native send stream must wait for this queue to return.
         self.release.recv_timeout(Duration::from_secs(10)).unwrap();
-        self.observed
-            .callback_returning
-            .store(true, Ordering::SeqCst);
+        self.observed.callback_returning.set(true, Ordering::SeqCst);
     }
     fn on_available_bitrate(&mut self, _: DataRate) -> Option<SdpVideoFormat> {
         None
@@ -154,30 +154,28 @@ impl VideoEncoderSelectorProvider for DropFromSelector {
 }
 impl Drop for DropFromSelector {
     fn drop(&mut self) {
-        self.observed.drop_after_callback.store(
-            self.observed.callback_returning.load(Ordering::SeqCst),
+        self.observed.drop_after_callback.set(
+            self.observed.callback_returning.get(Ordering::SeqCst),
             Ordering::SeqCst,
         );
-        self.observed.selector_dropped.store(true, Ordering::SeqCst);
+        self.observed.selector_dropped.set(true, Ordering::SeqCst);
     }
 }
 
 #[test]
 fn installed_selector_drops_final_actor_on_actual_codec_queue_without_self_join() {
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let released = Arc::new(AtomicBool::new(false));
-    let marker = Arc::new(Marker(released.clone()));
-    let weak = Arc::downgrade(&marker);
+    let _serial = serial_guard();
+    let (trials, released, weak) = Trials::tracked();
     let encoder = VideoEncoderFactoryHandle::builtin().unwrap();
     let decoder = VideoDecoderFactoryHandle::builtin_vp8().unwrap();
     let actor = ProductionSession::builder(Default::default())
-        .field_trials(Trials(marker))
+        .field_trials(trials)
         .video_encoder_factory(&encoder)
         .video_decoder_factory(&decoder)
         .build()
         .unwrap();
     drop((encoder, decoder));
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let (owner_tx, owner_rx) = mpsc::channel();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -227,24 +225,28 @@ fn installed_selector_drops_final_actor_on_actual_codec_queue_without_self_join(
     entered_rx
         .recv_timeout(Duration::from_secs(15))
         .expect("final actor Drop self-joined its actual SDK codec callback");
-    assert_eq!(*observed.queue.lock().unwrap(), b"VideoEncoderQueue");
-    assert_eq!(*observed.codec.lock().unwrap(), b"VP8");
-    assert!(!observed.selector_dropped.load(Ordering::SeqCst));
-    assert!(!released.load(Ordering::SeqCst));
+    observed
+        .queue
+        .read(|name| assert_eq!(name.as_slice(), b"VideoEncoderQueue"));
+    observed
+        .codec
+        .read(|name| assert_eq!(name.as_slice(), b"VP8"));
+    assert!(!observed.selector_dropped.get(Ordering::SeqCst));
+    assert!(!released.get(Ordering::SeqCst));
     assert!(
         ControlledWorld::acquire(951, Duration::from_secs(3)).is_err(),
         "production lease released before the actual codec callback returned"
     );
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !observed.selector_dropped.load(Ordering::SeqCst) || !released.load(Ordering::SeqCst) {
+    while !observed.selector_dropped.get(Ordering::SeqCst) || !released.get(Ordering::SeqCst) {
         assert!(
             Instant::now() < deadline,
             "codec callback retirement retained its selected graph"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        pause_for_native_callback();
     }
-    assert!(observed.drop_after_callback.load(Ordering::SeqCst));
+    assert!(observed.drop_after_callback.get(Ordering::SeqCst));
     // Selector destruction is permitted on another thread, unlike encoded
     // event-log output destruction. Do not invent encoder-queue affinity here.
     assert_eq!(failure.failure(), None);
@@ -258,6 +260,6 @@ fn installed_selector_drops_final_actor_on_actual_codec_queue_without_self_join(
             Instant::now() < deadline,
             "codec retirement retained its SDK roles/production lease"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        pause_for_native_callback();
     }
 }

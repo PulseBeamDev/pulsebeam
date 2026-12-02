@@ -1,9 +1,7 @@
+use native_test_support::{CallbackCount, CallbackState, Shared, poll_native_until};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 #[path = "common/panic_payload.rs"]
@@ -12,27 +10,25 @@ mod panic_payload;
 #[derive(Default)]
 struct Observed {
     panic_drop: bool,
-    factory_drops: AtomicUsize,
-    factory_drop_threads: Mutex<Vec<std::thread::ThreadId>>,
-    monitor_drop_threads: Mutex<Vec<std::thread::ThreadId>>,
-    created: AtomicUsize,
-    starts: AtomicUsize,
-    stops: AtomicUsize,
-    info: AtomicUsize,
-    drops: AtomicUsize,
-    changes: Mutex<Option<NetworkChangeNotifier>>,
-    threads: Mutex<Vec<std::thread::ThreadId>>,
+    factory_drops: CallbackCount,
+    factory_drop_threads: CallbackState<Vec<std::thread::ThreadId>>,
+    monitor_drop_threads: CallbackState<Vec<std::thread::ThreadId>>,
+    created: CallbackCount,
+    starts: CallbackCount,
+    stops: CallbackCount,
+    info: CallbackCount,
+    drops: CallbackCount,
+    changes: CallbackState<Option<NetworkChangeNotifier>>,
+    threads: CallbackState<Vec<std::thread::ThreadId>>,
 }
-struct Factory(Arc<Observed>);
-struct Monitor(Arc<Observed>);
+struct Factory(Shared<Observed>);
+struct Monitor(Shared<Observed>);
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.0.factory_drops.fetch_add(1, Ordering::SeqCst);
+        self.0.factory_drops.increment(Ordering::SeqCst);
         self.0
             .factory_drop_threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
+            .update(|threads| threads.push(std::thread::current().id()));
         if self.0.panic_drop {
             panic_payload::raise();
         }
@@ -49,45 +45,46 @@ impl NetworkMonitorFactory for Factory {
             !changes.notify(),
             "notification before Start must be rejected"
         );
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.created.increment(Ordering::SeqCst);
         self.0
             .threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
-        *self.0.changes.lock().unwrap() = Some(changes);
+            .update(|threads| threads.push(std::thread::current().id()));
+        self.0.changes.update(|saved| *saved = Some(changes));
         Some(Box::new(Monitor(self.0.clone())))
     }
 }
 impl NetworkMonitor for Monitor {
     fn start(&self) {
-        self.0.starts.fetch_add(1, Ordering::SeqCst);
+        self.0.starts.increment(Ordering::SeqCst);
         self.0
             .threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
-        assert!(self.0.changes.lock().unwrap().as_ref().unwrap().notify());
+            .update(|threads| threads.push(std::thread::current().id()));
+        assert!(
+            self.0
+                .changes
+                .read(|changes| changes.as_ref().unwrap().notify())
+        );
     }
     fn stop(&self) {
-        self.0.stops.fetch_add(1, Ordering::SeqCst);
+        self.0.stops.increment(Ordering::SeqCst);
         self.0
             .threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
-        assert!(!self.0.changes.lock().unwrap().as_ref().unwrap().notify());
+            .update(|threads| threads.push(std::thread::current().id()));
+        assert!(
+            !self
+                .0
+                .changes
+                .read(|changes| changes.as_ref().unwrap().notify())
+        );
         if self.0.panic_drop {
             panic_payload::raise();
         }
     }
     fn interface_info(&self, _name: &[u8]) -> NetworkInterfaceInfo {
-        self.0.info.fetch_add(1, Ordering::SeqCst);
+        self.0.info.increment(Ordering::SeqCst);
         self.0
             .threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
+            .update(|threads| threads.push(std::thread::current().id()));
         NetworkInterfaceInfo {
             adapter_type: NetworkAdapterType::Ethernet,
             underlying_type_for_vpn: NetworkAdapterType::Unknown,
@@ -101,10 +98,8 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         self.0
             .monitor_drop_threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
-        self.0.drops.fetch_add(1, Ordering::SeqCst);
+            .update(|threads| threads.push(std::thread::current().id()));
+        self.0.drops.increment(Ordering::SeqCst);
         if self.0.panic_drop {
             panic_payload::raise();
         }
@@ -116,17 +111,17 @@ fn finish(
     operation: OperationId,
 ) -> Option<SessionDescription> {
     let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
+    poll_native_until(deadline, || {
         while let Some(event) = session.try_peer_event(peer).unwrap() {
-            if let SessionEvent::OperationComplete(done) = event {
-                if done.operation_id == operation {
-                    return done.result.unwrap();
-                }
+            if let SessionEvent::OperationComplete(done) = event
+                && done.operation_id == operation
+            {
+                return Some(done.result.unwrap());
             }
         }
-        assert!(Instant::now() < deadline, "operation did not finish");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+        None
+    })
+    .expect("operation did not finish")
 }
 #[test]
 fn actor_monitor_owns_provider_and_retires_cross_thread_notifications() {
@@ -145,7 +140,7 @@ fn pinned_linux_sdk_monitor_option_does_not_disable_the_installed_monitor() {
 fn run_monitor(panic_drop: bool, disable_network_monitor: bool) {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<NetworkChangeNotifier>();
-    let observed = Arc::new(Observed {
+    let observed = Shared::new(Observed {
         panic_drop,
         ..Observed::default()
     });
@@ -169,19 +164,18 @@ fn run_monitor(panic_drop: bool, disable_network_monitor: bool) {
         let operation = session.set_local_description(peer, offer).unwrap();
         finish(&mut session, peer, operation);
         let deadline = Instant::now() + Duration::from_secs(15);
-        while observed_actor.starts.load(Ordering::SeqCst) == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "native network monitor was not started"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        poll_native_until(deadline, || {
+            (observed_actor.starts.get(Ordering::SeqCst) != 0).then_some(())
+        })
+        .expect("native network monitor was not started");
         session
     })
     .join()
     .unwrap();
-    assert_eq!(observed.created.load(Ordering::SeqCst), 1);
-    let changes = observed.changes.lock().unwrap().as_ref().unwrap().clone();
+    assert_eq!(observed.created.get(Ordering::SeqCst), 1);
+    let changes = observed
+        .changes
+        .read(|changes| changes.as_ref().unwrap().clone());
     assert!(
         std::thread::spawn({
             let changes = changes.clone();
@@ -191,13 +185,10 @@ fn run_monitor(panic_drop: bool, disable_network_monitor: bool) {
         .unwrap()
     );
     let deadline = Instant::now() + Duration::from_secs(15);
-    while observed.info.load(Ordering::SeqCst) == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "interface metadata not requested"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    poll_native_until(deadline, || {
+        (observed.info.get(Ordering::SeqCst) != 0).then_some(())
+    })
+    .expect("interface metadata not requested");
     let close_thread = std::thread::spawn(move || {
         let mut session = session;
         session.shutdown().unwrap();
@@ -206,31 +197,35 @@ fn run_monitor(panic_drop: bool, disable_network_monitor: bool) {
     })
     .join()
     .unwrap();
-    assert_eq!(observed.stops.load(Ordering::SeqCst), 1);
-    assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
-    assert_eq!(observed.factory_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.stops.get(Ordering::SeqCst), 1);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 1);
+    assert_eq!(observed.factory_drops.get(Ordering::SeqCst), 1);
     assert!(!changes.notify());
     std::thread::spawn(move || assert!(!changes.notify()))
         .join()
         .unwrap();
-    let threads = observed.threads.lock().unwrap();
-    assert!(
-        threads.iter().all(|thread| *thread == threads[0]),
-        "creation/start/metadata/stop must share the native network sequence"
-    );
-    let monitor_drop_threads = observed.monitor_drop_threads.lock().unwrap();
-    let factory_drop_threads = observed.factory_drop_threads.lock().unwrap();
-    assert_eq!(
-        monitor_drop_threads.as_slice(),
-        &[threads[0]],
-        "the monitor adapter retires its product on its network creation sequence"
-    );
-    assert_ne!(
-        monitor_drop_threads[0], close_thread,
-        "migration must not move native-owned product destruction to the actor caller"
-    );
-    assert_ne!(
-        factory_drop_threads[0], close_thread,
-        "the native manager retains the factory registration through its own teardown"
-    );
+    let network_thread = observed.threads.read(|threads| {
+        assert!(
+            threads.iter().all(|thread| *thread == threads[0]),
+            "creation/start/metadata/stop must share the native network sequence"
+        );
+        threads[0]
+    });
+    observed.monitor_drop_threads.read(|threads| {
+        assert_eq!(
+            threads.as_slice(),
+            &[network_thread],
+            "the monitor adapter retires its product on its network creation sequence"
+        );
+        assert_ne!(
+            threads[0], close_thread,
+            "migration must not move native-owned product destruction to the actor caller"
+        );
+    });
+    observed.factory_drop_threads.read(|threads| {
+        assert_ne!(
+            threads[0], close_thread,
+            "the native manager retains the factory registration through its own teardown"
+        );
+    });
 }

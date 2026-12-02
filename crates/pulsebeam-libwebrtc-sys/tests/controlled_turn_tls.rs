@@ -3,14 +3,13 @@
 mod tools;
 #[path = "support/turnserver.rs"]
 mod turnserver;
+use native_test_support::{Shared, pause_for_native_callback, pause_for_native_progress};
 use std::{
     collections::BTreeMap,
     fs,
     io::{Cursor, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Child, Stdio},
-    sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
@@ -36,17 +35,18 @@ fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
         std::env::temp_dir().join(format!("pulsebeam-controlled-tls-{}", std::process::id()));
     fs::create_dir_all(&temp).unwrap();
     let (ca_pem, cert_der, key_der) = certificate(&temp);
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(oxitls_rustcrypto_provider::provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert_der)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
-            )
-            .unwrap();
-    let mut server = ServerConnection::new(Arc::new(config)).unwrap();
+    let config = ServerConfig::builder_with_provider(
+        Shared::new(oxitls_rustcrypto_provider::provider()).into_arc(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert_der)],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+    )
+    .unwrap();
+    let mut server = ServerConnection::new(Shared::new(config).into_arc()).unwrap();
     let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
     let queues = TaskQueueFactory::cooperative(&clock).unwrap();
     let environment = Environment::builder()
@@ -84,10 +84,10 @@ fn turn_tls_exchanges_handshake_and_encrypted_turn_request_via_simulator() {
         driver.run_ready();
         queues.run_ready();
         while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = event {
-                if result.operation_id == operation {
-                    offer = Some(result.result.unwrap().unwrap());
-                }
+            if let PeerConnectionEvent::OperationComplete(result) = event
+                && result.operation_id == operation
+            {
+                offer = Some(result.result.unwrap().unwrap());
             }
         }
         if offer.is_some() {
@@ -217,7 +217,7 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
             break;
         }
         assert!(Instant::now() < startup, "coturn did not listen");
-        thread::sleep(Duration::from_millis(10));
+        pause_for_native_progress(Duration::from_millis(10));
     }
 
     let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
@@ -259,10 +259,10 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
         driver.run_ready();
         queues.run_ready();
         while let Some(event) = peer.try_next_event() {
-            if let PeerConnectionEvent::OperationComplete(result) = event {
-                if result.operation_id == offer_operation {
-                    offer = Some(result.result.unwrap().unwrap());
-                }
+            if let PeerConnectionEvent::OperationComplete(result) = event
+                && result.operation_id == offer_operation
+            {
+                offer = Some(result.result.unwrap().unwrap());
             }
         }
         if offer.is_some() {
@@ -324,7 +324,7 @@ fn caller_delivered_turn_tls_authenticates_and_gathers_relay_candidate() {
             break;
         }
         if iteration % 25 == 0 {
-            thread::sleep(Duration::from_millis(1));
+            pause_for_native_callback();
         }
         clock.advance(Duration::from_millis(1)).unwrap();
     }
@@ -405,8 +405,8 @@ impl TurnTlsPump<'_> {
             }
         }
         self.ticks += 1;
-        if self.ticks % 25 == 0 {
-            thread::sleep(Duration::from_millis(1));
+        if self.ticks.is_multiple_of(25) {
+            pause_for_native_callback();
         }
         self.clock.advance(Duration::from_millis(1)).unwrap();
     }
@@ -517,7 +517,7 @@ fn two_caller_pumped_peers_connect_over_relay_only_turn_tls() {
             break;
         }
         assert!(Instant::now() < startup, "coturn did not listen");
-        thread::sleep(Duration::from_millis(10));
+        pause_for_native_progress(Duration::from_millis(10));
     }
     let clock = ManualClock::new(Duration::from_secs(1)).unwrap();
     let queues = TaskQueueFactory::cooperative(&clock).unwrap();

@@ -93,8 +93,8 @@ impl CallbackCount {
         clippy::disallowed_types,
         reason = "fixture identifiers may need a process-wide independent counter"
     )]
-    pub const fn new() -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(0))
+    pub const fn new(value: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(value))
     }
 
     pub fn increment(&self, order: Ordering) -> usize {
@@ -144,7 +144,7 @@ impl CallbackOnce {
 
 /// Wait one native polling interval in a driver loop that keeps its own deadline.
 pub fn pause_for_native_callback() {
-    sleep_native(Duration::from_millis(1));
+    pause_for_native_progress(Duration::from_millis(1));
 }
 
 /// Poll a real SDK callback or make driver progress without holding an observation lock.
@@ -158,14 +158,15 @@ pub fn poll_native_until<T>(deadline: Instant, mut probe: impl FnMut() -> Option
         if remaining.is_zero() {
             return None;
         }
-        sleep_native(remaining.min(Duration::from_millis(1)));
+        pause_for_native_progress(remaining.min(Duration::from_millis(1)));
     }
 }
 
+/// Give a native SDK thread or local fixture process time to advance.
 #[allow(
     clippy::disallowed_methods,
-    reason = "external native callbacks advance on real SDK threads"
+    reason = "external native threads and processes progress independently of virtual time"
 )]
-fn sleep_native(duration: Duration) {
+pub fn pause_for_native_progress(duration: Duration) {
     std::thread::sleep(duration);
 }

@@ -2,6 +2,7 @@
 //! then use the retained capability in real TLS handshakes. This does not claim
 //! that the rejecting capture factory itself transports TURN or runs SDK TLS.
 use super::*;
+use native_test_support::CallbackFlag;
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, ServerConfig,
     ServerConnection, SignatureScheme,
@@ -15,16 +16,15 @@ use std::{
     fmt, fs,
     io::{Cursor, Read, Write},
     path::PathBuf,
-    sync::atomic::AtomicBool,
 };
 #[path = "../support/tls_certificate.rs"]
 mod tls_certificate;
 
 #[derive(Default)]
-struct Captured(Mutex<Vec<PacketSocketTcpOptions>>);
+struct Captured(CallbackState<Vec<PacketSocketTcpOptions>>);
 struct CaptureSockets {
     udp: Sockets,
-    captured: Arc<Captured>,
+    captured: Shared<Captured>,
 }
 impl PacketSocketFactoryImplementation for CaptureSockets {
     fn create_udp_socket(
@@ -53,7 +53,7 @@ impl PacketSocketFactoryImplementation for CaptureSockets {
         _: SocketAddress,
         options: PacketSocketTcpOptions,
     ) -> Option<Box<dyn PacketSocket>> {
-        self.captured.0.lock().unwrap().push(options);
+        self.captured.0.update(|captured| captured.push(options));
         None // Explicit rejection, not a fake TLS socket or successful I/O.
     }
     fn create_client_udp_socket(
@@ -77,28 +77,28 @@ impl PacketSocketFactoryImplementation for CaptureSockets {
 
 #[derive(Default)]
 struct Calls {
-    leaf: AtomicUsize,
-    chain: AtomicUsize,
-    drops: AtomicUsize,
-    panic: AtomicBool,
+    leaf: CallbackCount,
+    chain: CallbackCount,
+    drops: CallbackCount,
+    panic: CallbackFlag,
 }
 struct Selected {
     der: Vec<u8>,
-    calls: Arc<Calls>,
+    calls: Shared<Calls>,
 }
 impl TlsCertificateVerifier for Selected {
     fn verify(&self, certificate: &TlsCertificate) -> bool {
-        self.calls.leaf.fetch_add(1, Ordering::SeqCst);
+        self.calls.leaf.increment(Ordering::SeqCst);
         assert!(
-            !self.calls.panic.load(Ordering::SeqCst),
+            !self.calls.panic.get(Ordering::SeqCst),
             "selected verifier failure"
         );
         certificate.to_der() == self.der
     }
     fn verify_chain(&self, chain: &TlsCertificateChain) -> bool {
-        self.calls.chain.fetch_add(1, Ordering::SeqCst);
+        self.calls.chain.increment(Ordering::SeqCst);
         assert!(
-            !self.calls.panic.load(Ordering::SeqCst),
+            !self.calls.panic.get(Ordering::SeqCst),
             "selected verifier failure"
         );
         chain
@@ -108,7 +108,7 @@ impl TlsCertificateVerifier for Selected {
 }
 impl Drop for Selected {
     fn drop(&mut self) {
-        self.calls.drops.fetch_add(1, Ordering::SeqCst);
+        self.calls.drops.increment(Ordering::SeqCst);
     }
 }
 
@@ -116,7 +116,11 @@ struct RetainedVerifier {
     native: SocketTlsVerifier,
     leaf: TlsCertificate,
     leaf_mode: bool,
-    signatures: Arc<WebPkiServerVerifier>,
+    #[allow(
+        clippy::disallowed_types,
+        reason = "rustls builds the signature verifier as an Arc"
+    )]
+    signatures: std::sync::Arc<WebPkiServerVerifier>,
 }
 impl fmt::Debug for RetainedVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -204,27 +208,32 @@ impl Credentials {
         }
     }
     fn handshake(&self, native: &SocketTlsVerifier, leaf_mode: bool) -> bool {
-        let crypto = Arc::new(oxitls_rustcrypto_provider::provider());
+        let crypto = Shared::new(oxitls_rustcrypto_provider::provider()).into_arc();
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(
                 TlsCertificate::from_pem(&self.ca).unwrap().to_der(),
             ))
             .unwrap();
-        let signatures =
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto.clone())
-                .build()
-                .unwrap();
+        let signatures = WebPkiServerVerifier::builder_with_provider(
+            Shared::new(roots).into_arc(),
+            crypto.clone(),
+        )
+        .build()
+        .unwrap();
         let client = ClientConfig::builder_with_provider(crypto.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(RetainedVerifier {
-                native: native.clone(),
-                leaf: self.leaf.clone(),
-                leaf_mode,
-                signatures,
-            }))
+            .with_custom_certificate_verifier(
+                Shared::new(RetainedVerifier {
+                    native: native.clone(),
+                    leaf: self.leaf.clone(),
+                    leaf_mode,
+                    signatures,
+                })
+                .into_arc(),
+            )
             .with_no_client_auth();
         let server = ServerConfig::builder_with_provider(crypto)
             .with_safe_default_protocol_versions()
@@ -236,11 +245,11 @@ impl Credentials {
             )
             .unwrap();
         let mut client = ClientConnection::new(
-            Arc::new(client),
+            Shared::new(client).into_arc(),
             ServerName::try_from("relay.test").unwrap().to_owned(),
         )
         .unwrap();
-        let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+        let mut server = ServerConnection::new(Shared::new(server).into_arc()).unwrap();
         for _ in 0..64 {
             let mut wire = Vec::new();
             while client.wants_write() {
@@ -294,7 +303,7 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
     let harness = Harness::new();
     for custom in [false, true] {
         let ip = Ipv4Addr::new(10, 84, 0, 1);
-        let captured = Arc::new(Captured::default());
+        let captured = Shared::<Captured>::default();
         let sockets = PacketSocketFactory::from_provider(CaptureSockets {
             udp: Sockets {
                 ip,
@@ -317,12 +326,17 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
             .socket_factory(&sockets)
             .build()
             .unwrap();
-        let calls = Arc::new(Calls::default());
-        let selected = Arc::new(Selected {
+        let calls = Shared::<Calls>::default();
+        let selected = Shared::new(Selected {
             der: credentials.der.clone(),
             calls: calls.clone(),
-        });
-        let weak = Arc::downgrade(&selected);
+        })
+        .into_arc();
+        #[allow(
+            clippy::disallowed_types,
+            reason = "witness whether the SDK keeps the exact installed verifier alive"
+        )]
+        let weak = std::sync::Arc::downgrade(&selected);
         let mut dependencies = PeerConnectionDependencies::default();
         if custom {
             dependencies.tls_certificate_verifier = Some(selected.clone());
@@ -355,12 +369,12 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
             &mut events,
         );
         for _ in 0..2_000 {
-            if !captured.0.lock().unwrap().is_empty() {
+            if !captured.0.read(Vec::is_empty) {
                 break;
             }
             harness.step();
         }
-        let options = std::mem::take(&mut *captured.0.lock().unwrap());
+        let options = captured.0.update(std::mem::take);
         assert!(
             !options.is_empty(),
             "actual SDK TURN port did not reach selected TCP creator"
@@ -374,8 +388,8 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
         peer.close().unwrap();
         drop((channel, peer, factory, sockets, managers, captured));
         assert_eq!(
-            harness.link.created.load(Ordering::SeqCst),
-            harness.link.dropped.load(Ordering::SeqCst)
+            harness.link.created.get(Ordering::SeqCst),
+            harness.link.dropped.get(Ordering::SeqCst)
         );
         let aliases: Vec<_> = options
             .into_iter()
@@ -383,7 +397,7 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
             .collect();
         if custom {
             assert!(weak.upgrade().is_some());
-            assert_eq!(calls.drops.load(Ordering::SeqCst), 0);
+            assert_eq!(calls.drops.get(Ordering::SeqCst), 0);
         } else {
             assert!(weak.upgrade().is_none());
         }
@@ -392,25 +406,23 @@ fn sdk_selected_ca_and_rust_verifier_aliases_authenticate_tls_after_peer_retirem
         }
         assert!(aliases.iter().all(|alias| !alias.has_failed()));
         if custom {
-            assert!(
-                calls.leaf.load(Ordering::SeqCst) > 0 && calls.chain.load(Ordering::SeqCst) > 0
-            );
-            calls.panic.store(true, Ordering::SeqCst);
+            assert!(calls.leaf.get(Ordering::SeqCst) > 0 && calls.chain.get(Ordering::SeqCst) > 0);
+            calls.panic.set(true, Ordering::SeqCst);
             assert!(
                 !credentials.handshake(&aliases[0], false),
                 "provider panic must reject the real TLS handshake"
             );
-            let attempts = calls.chain.load(Ordering::SeqCst);
+            let attempts = calls.chain.get(Ordering::SeqCst);
             assert!(aliases.iter().all(SocketTlsVerifier::has_failed));
             assert!(!credentials.handshake(&aliases[0], false));
             assert_eq!(
-                calls.chain.load(Ordering::SeqCst),
+                calls.chain.get(Ordering::SeqCst),
                 attempts,
                 "poisoned shared backing must not reenter the provider"
             );
         }
         drop(aliases);
         assert!(weak.upgrade().is_none());
-        assert_eq!(calls.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.drops.get(Ordering::SeqCst), 1);
     }
 }

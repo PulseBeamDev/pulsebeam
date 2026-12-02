@@ -1,7 +1,10 @@
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
-struct Source(Arc<Mutex<Vec<std::thread::ThreadId>>>);
+type RetirementLog = Shared<CallbackState<Vec<ThreadId>>>;
+
+struct Source(RetirementLog);
 impl MetronomeProvider for Source {
     fn tick_period(&self) -> TimeDelta {
         TimeDelta::from_millis(10).unwrap()
@@ -9,15 +12,16 @@ impl MetronomeProvider for Source {
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        self.0.lock().unwrap().push(std::thread::current().id());
+        self.0
+            .update(|retired| retired.push(std::thread::current().id()));
     }
 }
 #[test]
 fn actor_factory_retains_both_providers_through_migration() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Metronome>();
-    let encode = Arc::new(Mutex::new(Vec::new()));
-    let decode = Arc::new(Mutex::new(Vec::new()));
+    let encode = RetirementLog::default();
+    let decode = RetirementLog::default();
     let encode_handle = Metronome::from_provider(Source(encode.clone()));
     let decode_handle = Metronome::from_provider(Source(decode.clone()));
     let session = ProductionSession::builder(ProductionSessionConfig::default())
@@ -26,8 +30,8 @@ fn actor_factory_retains_both_providers_through_migration() {
         .build()
         .unwrap();
     drop((encode_handle, decode_handle));
-    assert!(encode.lock().unwrap().is_empty());
-    assert!(decode.lock().unwrap().is_empty());
+    assert!(encode.read(Vec::is_empty));
+    assert!(decode.read(Vec::is_empty));
     let actor = std::thread::spawn(move || {
         let owner = std::thread::current().id();
         let mut session = session;
@@ -37,8 +41,8 @@ fn actor_factory_retains_both_providers_through_migration() {
     })
     .join()
     .unwrap();
-    let encode = encode.lock().unwrap();
-    let decode = decode.lock().unwrap();
+    let encode = encode.read(Clone::clone);
+    let decode = decode.read(Clone::clone);
     assert_eq!(encode.len(), 1);
     assert_eq!(decode.len(), 1);
     assert_eq!(
@@ -58,8 +62,8 @@ fn native_factory_retires_providers_on_the_supplied_network_worker_role() {
     let (tx, rx) = std::sync::mpsc::channel();
     assert!(worker.post(move || tx.send(std::thread::current().id()).unwrap()));
     let worker_id = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-    let encode = Arc::new(Mutex::new(Vec::new()));
-    let decode = Arc::new(Mutex::new(Vec::new()));
+    let encode = RetirementLog::default();
+    let decode = RetirementLog::default();
     let encode_handle = Metronome::from_provider(Source(encode.clone()));
     let decode_handle = Metronome::from_provider(Source(decode.clone()));
     let factory = PeerConnectionFactory::builder()
@@ -70,9 +74,9 @@ fn native_factory_retires_providers_on_the_supplied_network_worker_role() {
         .build()
         .unwrap();
     drop((encode_handle, decode_handle));
-    assert!(encode.lock().unwrap().is_empty());
-    assert!(decode.lock().unwrap().is_empty());
+    assert!(encode.read(Vec::is_empty));
+    assert!(decode.read(Vec::is_empty));
     drop(factory);
-    assert_eq!(*encode.lock().unwrap(), [worker_id]);
-    assert_eq!(*decode.lock().unwrap(), [worker_id]);
+    encode.read(|retired| assert_eq!(*retired, [worker_id]));
+    decode.read(|retired| assert_eq!(*retired, [worker_id]));
 }

@@ -1,15 +1,10 @@
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     EventLogEnvironment, EventLogError, EventLogOutput, EventLogOutputPeriod, EventLogOutputSink,
     PeerConfiguration, ProductionSession, ProductionSessionConfig, RtcEvent, RtcEventLogFactory,
     RtcEventLogger,
 };
-use std::{
-    panic::panic_any,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{panic::panic_any, sync::atomic::Ordering};
 
 // Catching the original panic is insufficient if its payload's destructor
 // can unwind out of the generated Rust/C++ trampoline a second time.
@@ -20,7 +15,7 @@ impl Drop for PanicPayload {
     }
 }
 struct Sink {
-    drops: Arc<AtomicUsize>,
+    drops: Shared<CallbackCount>,
     panic_write: bool,
 }
 impl EventLogOutputSink for Sink {
@@ -36,14 +31,14 @@ impl EventLogOutputSink for Sink {
 }
 impl Drop for Sink {
     fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::SeqCst);
+        self.drops.increment(Ordering::SeqCst);
         panic_any(PanicPayload);
     }
 }
 
 #[test]
 fn output_callback_and_destructor_panics_do_not_cross_native_boundary() {
-    let drops = Arc::new(AtomicUsize::new(0));
+    let drops = Shared::<CallbackCount>::default();
     let mut output = EventLogOutput::from_sink(Sink {
         drops: drops.clone(),
         panic_write: true,
@@ -54,59 +49,59 @@ fn output_callback_and_destructor_panics_do_not_cross_native_boundary() {
     assert!(!output.write(b"deactivated"));
     output.flush();
     drop(output);
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(drops.get(Ordering::SeqCst), 1);
 }
 
 #[derive(Default)]
 struct Counts {
-    factory_drops: AtomicUsize,
-    logger_drops: AtomicUsize,
-    stops: AtomicUsize,
-    sink_drops: Arc<AtomicUsize>,
+    factory_drops: CallbackCount,
+    logger_drops: CallbackCount,
+    stops: CallbackCount,
+    sink_drops: Shared<CallbackCount>,
 }
-struct Factory(Arc<Counts>);
+struct Factory(Shared<Counts>);
 impl RtcEventLogFactory for Factory {
     fn create(&self, _: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
         Box::new(Logger {
             counts: self.0.clone(),
-            output: Mutex::new(None),
+            output: CallbackState::default(),
         })
     }
 }
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.0.factory_drops.fetch_add(1, Ordering::SeqCst);
+        self.0.factory_drops.increment(Ordering::SeqCst);
         panic_any(PanicPayload);
     }
 }
 struct Logger {
-    counts: Arc<Counts>,
-    output: Mutex<Option<EventLogOutput>>,
+    counts: Shared<Counts>,
+    output: CallbackState<Option<EventLogOutput>>,
 }
 impl RtcEventLogger for Logger {
     fn start(&self, output: EventLogOutput, _: EventLogOutputPeriod) -> bool {
-        *self.output.lock().unwrap() = Some(output);
+        self.output.update(|current| *current = Some(output));
         true
     }
     fn stop(&self) {
-        self.counts.stops.fetch_add(1, Ordering::SeqCst);
+        self.counts.stops.increment(Ordering::SeqCst);
         // The sink destructor also panics. Its native boundary must contain
         // that panic before this cleanup callback deliberately panics.
-        drop(self.output.lock().unwrap().take());
+        self.output.update(|output| drop(output.take()));
         panic_any(PanicPayload);
     }
     fn log(&self, _: RtcEvent) {}
 }
 impl Drop for Logger {
     fn drop(&mut self) {
-        self.counts.logger_drops.fetch_add(1, Ordering::SeqCst);
+        self.counts.logger_drops.increment(Ordering::SeqCst);
         panic_any(PanicPayload);
     }
 }
 
 #[test]
 fn installed_logger_cleanup_and_factory_destruction_survive_actor_migration() {
-    let counts = Arc::new(Counts::default());
+    let counts = Shared::<Counts>::default();
     let mut session = ProductionSession::builder(ProductionSessionConfig::default())
         .event_log_factory(Factory(counts.clone()))
         .build()
@@ -128,8 +123,8 @@ fn installed_logger_cleanup_and_factory_destruction_survive_actor_migration() {
             session.stop_peer_event_log(peer),
             Err(EventLogError::ProviderFailed)
         );
-        assert!(observed.stops.load(Ordering::SeqCst) >= 1);
-        assert_eq!(observed.sink_drops.load(Ordering::SeqCst), 1);
+        assert!(observed.stops.get(Ordering::SeqCst) >= 1);
+        assert_eq!(observed.sink_drops.get(Ordering::SeqCst), 1);
         // A cleanup panic latches logger failure, not a fabricated successful
         // subsequent start. Rejection still destroys the consumed output.
         assert_eq!(
@@ -143,12 +138,12 @@ fn installed_logger_cleanup_and_factory_destruction_survive_actor_migration() {
             ),
             Err(EventLogError::ProviderFailed)
         );
-        assert_eq!(observed.sink_drops.load(Ordering::SeqCst), 2);
+        assert_eq!(observed.sink_drops.get(Ordering::SeqCst), 2);
         session.shutdown().unwrap();
         drop(session);
     })
     .join()
     .unwrap();
-    assert_eq!(counts.factory_drops.load(Ordering::SeqCst), 1);
-    assert_eq!(counts.logger_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.factory_drops.get(Ordering::SeqCst), 1);
+    assert_eq!(counts.logger_drops.get(Ordering::SeqCst), 1);
 }

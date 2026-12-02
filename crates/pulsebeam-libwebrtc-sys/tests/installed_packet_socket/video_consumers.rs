@@ -6,21 +6,21 @@ type Origin = (FieldTrialsSnapshot, ClockTimeBounds, i64);
 
 #[derive(Default)]
 struct FecObserved {
-    created: AtomicUsize,
-    dropped: AtomicUsize,
-    origins: Mutex<Vec<Origin>>,
-    callbacks: Mutex<Vec<FecProtectionCallback>>,
-    methods: Mutex<Vec<(bool, bool)>>,
-    encoding: Mutex<Vec<FecEncodingData>>,
-    rates: Mutex<Vec<FecRateUpdate>>,
-    encoded: Mutex<Vec<(usize, FecEncodedFrameType)>>,
-    mask_queries: AtomicUsize,
-    protection: Mutex<Vec<Result<FecProtectionResponse, FecProtectionCallbackError>>>,
+    created: CallbackCount,
+    dropped: CallbackCount,
+    origins: CallbackState<Vec<Origin>>,
+    callbacks: CallbackState<Vec<FecProtectionCallback>>,
+    methods: CallbackState<Vec<(bool, bool)>>,
+    encoding: CallbackState<Vec<FecEncodingData>>,
+    rates: CallbackState<Vec<FecRateUpdate>>,
+    encoded: CallbackState<Vec<(usize, FecEncodedFrameType)>>,
+    mask_queries: CallbackCount,
+    protection: CallbackState<Vec<Result<FecProtectionResponse, FecProtectionCallbackError>>>,
 }
-struct FecFactory(Arc<FecObserved>);
+struct FecFactory(Shared<FecObserved>);
 struct FecProduct {
-    observed: Arc<FecObserved>,
-    callback: Mutex<Option<FecProtectionCallback>>,
+    observed: Shared<FecObserved>,
+    callback: CallbackState<Option<FecProtectionCallback>>,
     _environment: FecControllerEnvironment,
 }
 impl FecControllerFactoryProvider for FecFactory {
@@ -28,15 +28,17 @@ impl FecControllerFactoryProvider for FecFactory {
         &mut self,
         environment: FecControllerEnvironment,
     ) -> FecControllerCreation {
-        self.0.origins.lock().unwrap().push((
-            environment.field_trials(),
-            environment.environment().clock_time_bounds(),
-            environment.time_us(),
-        ));
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.origins.update(|origins| {
+            origins.push((
+                environment.field_trials(),
+                environment.environment().clock_time_bounds(),
+                environment.time_us(),
+            ));
+        });
+        self.0.created.increment(Ordering::SeqCst);
         FecControllerCreation::Provider(Box::new(FecProduct {
             observed: self.0.clone(),
-            callback: Mutex::new(None),
+            callback: CallbackState::default(),
             _environment: environment,
         }))
     }
@@ -46,22 +48,24 @@ impl FecController for FecProduct {
         if let Some(callback) = &callback {
             self.observed
                 .callbacks
-                .lock()
-                .unwrap()
-                .push(callback.clone());
+                .update(|callbacks| callbacks.push(callback.clone()));
         }
-        *self.callback.lock().unwrap() = callback;
+        self.callback.update(|current| *current = callback);
     }
     fn set_protection_method(&self, fec: bool, nack: bool) {
-        self.observed.methods.lock().unwrap().push((fec, nack));
+        self.observed
+            .methods
+            .update(|methods| methods.push((fec, nack)));
     }
     fn set_encoding_data(&self, data: FecEncodingData) {
-        self.observed.encoding.lock().unwrap().push(data);
+        self.observed
+            .encoding
+            .update(|encoding| encoding.push(data));
     }
     fn update_fec_rates(&self, update: FecRateUpdate) -> u32 {
         let bitrate = update.estimated_bitrate_bps;
-        self.observed.rates.lock().unwrap().push(update);
-        let callback = self.callback.lock().unwrap().clone();
+        self.observed.rates.update(|rates| rates.push(update));
+        let callback = self.callback.read(Clone::clone);
         if let Some(callback) = callback {
             // This is a live SDK controller invocation on its worker. Release
             // all provider locks first. Do not mutate retransmission policy
@@ -72,35 +76,39 @@ impl FecController for FecProduct {
                 fec_mask_type: FecMaskType::Random,
             };
             let result = callback.request(params, params);
-            self.observed.protection.lock().unwrap().push(result);
+            self.observed
+                .protection
+                .update(|protection| protection.push(result));
         }
         bitrate
     }
     fn update_with_encoded_data(&self, length: usize, kind: FecEncodedFrameType) {
-        self.observed.encoded.lock().unwrap().push((length, kind));
+        self.observed
+            .encoded
+            .update(|encoded| encoded.push((length, kind)));
     }
     fn use_loss_vector_mask(&self) -> bool {
-        self.observed.mask_queries.fetch_add(1, Ordering::SeqCst);
+        self.observed.mask_queries.increment(Ordering::SeqCst);
         false
     }
 }
 impl Drop for FecProduct {
     fn drop(&mut self) {
-        self.observed.dropped.fetch_add(1, Ordering::SeqCst);
+        self.observed.dropped.increment(Ordering::SeqCst);
     }
 }
 
 #[derive(Default)]
 struct AllocatorObserved {
-    created: AtomicUsize,
-    dropped: AtomicUsize,
-    origins: Mutex<Vec<Origin>>,
-    codecs: Mutex<Vec<VideoCodecConfiguration>>,
-    allocations: Mutex<Vec<(VideoBitrateAllocationParameters, VideoBitrateAllocation)>>,
+    created: CallbackCount,
+    dropped: CallbackCount,
+    origins: CallbackState<Vec<Origin>>,
+    codecs: CallbackState<Vec<VideoCodecConfiguration>>,
+    allocations: CallbackState<Vec<(VideoBitrateAllocationParameters, VideoBitrateAllocation)>>,
 }
-struct AllocatorFactory(Arc<AllocatorObserved>);
+struct AllocatorFactory(Shared<AllocatorObserved>);
 struct AllocatorProduct {
-    observed: Arc<AllocatorObserved>,
+    observed: Shared<AllocatorObserved>,
     _environment: VideoBitrateAllocatorEnvironment,
 }
 impl VideoBitrateAllocatorFactoryProvider for AllocatorFactory {
@@ -109,13 +117,15 @@ impl VideoBitrateAllocatorFactoryProvider for AllocatorFactory {
         environment: VideoBitrateAllocatorEnvironment,
         codec: VideoCodecConfiguration,
     ) -> VideoBitrateAllocatorProduct {
-        self.0.origins.lock().unwrap().push((
-            environment.field_trials(),
-            environment.environment().clock_time_bounds(),
-            environment.time_us(),
-        ));
-        self.0.codecs.lock().unwrap().push(codec);
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.origins.update(|origins| {
+            origins.push((
+                environment.field_trials(),
+                environment.environment().clock_time_bounds(),
+                environment.time_us(),
+            ));
+        });
+        self.0.codecs.update(|codecs| codecs.push(codec));
+        self.0.created.increment(Ordering::SeqCst);
         VideoBitrateAllocatorProduct::Provider(Box::new(AllocatorProduct {
             observed: self.0.clone(),
             _environment: environment,
@@ -133,15 +143,13 @@ impl VideoBitrateAllocator for AllocatorProduct {
             });
         self.observed
             .allocations
-            .lock()
-            .unwrap()
-            .push((parameters, allocation));
+            .update(|allocations| allocations.push((parameters, allocation)));
         allocation
     }
 }
 impl Drop for AllocatorProduct {
     fn drop(&mut self) {
-        self.observed.dropped.fetch_add(1, Ordering::SeqCst);
+        self.observed.dropped.increment(Ordering::SeqCst);
     }
 }
 
@@ -171,12 +179,12 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
     let cert_b = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
     let harness = Harness::new();
     let input = EncodedVideoInput::new_for_format(VideoCodecFormat::new("VP8")).unwrap();
-    let fec_observed = Arc::new(FecObserved::default());
+    let fec_observed = Shared::<FecObserved>::default();
     let fec = FecControllerFactory::from_provider(FecFactory(fec_observed.clone()));
-    let allocator_observed = Arc::new(AllocatorObserved::default());
+    let allocator_observed = Shared::<AllocatorObserved>::default();
     let allocator =
         VideoBitrateAllocatorFactory::from_provider(AllocatorFactory(allocator_observed.clone()));
-    let estimator_observed = Arc::new(EstimatorObserved::default());
+    let estimator_observed = Shared::<EstimatorObserved>::default();
     let estimator =
         NetworkStateEstimatorFactory::from_provider(EstimatorFactory(estimator_observed.clone()));
     let controller = NetworkControllerFactory::goog_cc(
@@ -306,33 +314,28 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
                     decoded += 1;
                 }
             }
-            if let Some(rate) = source.latest_rate_control() {
-                if rate.target_bitrate_bps == SELECTED_RATE
-                    && rate.target_layer_bitrates_bps[0][0] == Some(SELECTED_RATE)
-                {
-                    applied_rate = Some(rate);
-                }
+            if let Some(rate) = source.latest_rate_control()
+                && rate.target_bitrate_bps == SELECTED_RATE
+                && rate.target_layer_bitrates_bps[0][0] == Some(SELECTED_RATE)
+            {
+                applied_rate = Some(rate);
             }
         }
         if index >= 60
             && decoded > 0
             && applied_rate.is_some()
-            && estimator_observed
-                .feedback
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|feedback| !feedback.packet_feedbacks.is_empty())
-            && fec_observed
-                .protection
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|result| {
+            && estimator_observed.feedback.read(|reported| {
+                reported
+                    .iter()
+                    .any(|feedback| !feedback.packet_feedbacks.is_empty())
+            })
+            && fec_observed.protection.read(|protection| {
+                protection.iter().any(|result| {
                     result
                         .as_ref()
                         .is_ok_and(|response| response.sent_video_rate_bps > 0)
                 })
+            })
         {
             break;
         }
@@ -345,76 +348,63 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
     let applied =
         applied_rate.expect("selected allocator output must reach native encoder SetRates");
     assert!(applied.bitrate_bps > 0 && applied.layer_bitrates_bps[0][0].unwrap_or(0) > 0);
-    assert!(
-        allocator_observed
-            .allocations
-            .lock()
-            .unwrap()
+    assert!(allocator_observed.allocations.read(|allocations| {
+        allocations
             .iter()
             .any(|(_, allocation)| allocation.sum_bps() == Some(SELECTED_RATE))
-    );
-    assert!(
-        allocator_observed
-            .codecs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|codec| codec.codec_type == VideoCodecType::Vp8
-                && codec.width == 32
-                && codec.height == 32)
-    );
-    assert!(fec_observed.created.load(Ordering::SeqCst) > 0);
-    assert!(!fec_observed.methods.lock().unwrap().is_empty());
-    assert!(
-        fec_observed
-            .encoding
-            .lock()
-            .unwrap()
+    }));
+    assert!(allocator_observed.codecs.read(|codecs| {
+        codecs.iter().any(|codec| {
+            codec.codec_type == VideoCodecType::Vp8 && codec.width == 32 && codec.height == 32
+        })
+    }));
+    assert!(fec_observed.created.get(Ordering::SeqCst) > 0);
+    assert!(!fec_observed.methods.read(Vec::is_empty));
+    assert!(fec_observed.encoding.read(|encoding| {
+        encoding
             .iter()
             .any(|data| data.width == 32 && data.height == 32 && data.max_payload_size > 0)
-    );
-    assert!(
-        fec_observed
-            .encoded
-            .lock()
-            .unwrap()
+    }));
+    assert!(fec_observed.encoded.read(|encoded| {
+        encoded
             .iter()
             .any(|(length, kind)| *length > 0 && *kind == FecEncodedFrameType::Key)
-    );
-    assert!(fec_observed.mask_queries.load(Ordering::SeqCst) > 0);
-    assert!(!fec_observed.rates.lock().unwrap().is_empty());
-    let protection = fec_observed.protection.lock().unwrap();
-    assert!(!protection.is_empty());
-    assert!(
-        protection.iter().all(|result| result
-            .as_ref()
-            .is_ok_and(|response| response.native_result == 0)),
-        "all live protection requests must reach the SDK sender: {protection:?}"
-    );
-    assert!(protection.iter().any(|result| {
-        result
-            .as_ref()
-            .is_ok_and(|response| response.sent_video_rate_bps > 0)
     }));
-    drop(protection);
-    assert!(
-        estimator_observed
-            .feedback
-            .lock()
-            .unwrap()
+    assert!(fec_observed.mask_queries.get(Ordering::SeqCst) > 0);
+    assert!(!fec_observed.rates.read(Vec::is_empty));
+    fec_observed.protection.read(|protection| {
+        assert!(!protection.is_empty());
+        assert!(
+            protection.iter().all(|result| result
+                .as_ref()
+                .is_ok_and(|response| response.native_result == 0)),
+            "all live protection requests must reach the SDK sender: {protection:?}"
+        );
+        assert!(protection.iter().any(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|response| response.sent_video_rate_bps > 0)
+        }));
+    });
+    assert!(estimator_observed.feedback.read(|reported| {
+        reported
             .iter()
             .any(|feedback| !feedback.packet_feedbacks.is_empty())
-    );
-    assert_origins(&fec_observed.origins.lock().unwrap(), &harness);
-    assert_origins(&allocator_observed.origins.lock().unwrap(), &harness);
+    }));
+    fec_observed
+        .origins
+        .read(|origins| assert_origins(origins, &harness));
+    allocator_observed
+        .origins
+        .read(|origins| assert_origins(origins, &harness));
     let stats_operation = alice.request_stats().unwrap();
     let mut stats = None;
     for _ in 0..2_000 {
         while let Some(event) = alice.try_next_event() {
-            if let PeerConnectionEvent::Stats(snapshot) = event {
-                if snapshot.operation_id == stats_operation {
-                    stats = Some(snapshot);
-                }
+            if let PeerConnectionEvent::Stats(snapshot) = event
+                && snapshot.operation_id == stats_operation
+            {
+                stats = Some(snapshot);
             }
         }
         if stats.is_some() {
@@ -438,13 +428,9 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
         .collect();
     assert!(!primary_ssrcs.is_empty());
     assert!(
-        harness
-            .link
-            .rtp_headers
-            .lock()
-            .unwrap()
+        harness.link.rtp_headers.read(|headers| headers
             .iter()
-            .any(|(_, ssrc, _)| primary_ssrcs.contains(ssrc)),
+            .any(|(_, ssrc, _)| primary_ssrcs.contains(ssrc))),
         "native sender stats must match actual primary RTP on the selected socket"
     );
     alice.close().unwrap();
@@ -462,31 +448,38 @@ fn actual_video_sender_consumes_selected_fec_allocator_and_real_transport_feedba
         input,
     ));
     assert_eq!(
-        fec_observed.created.load(Ordering::SeqCst),
-        fec_observed.dropped.load(Ordering::SeqCst)
+        fec_observed.created.get(Ordering::SeqCst),
+        fec_observed.dropped.get(Ordering::SeqCst)
     );
     assert_eq!(
-        allocator_observed.created.load(Ordering::SeqCst),
-        allocator_observed.dropped.load(Ordering::SeqCst)
+        allocator_observed.created.get(Ordering::SeqCst),
+        allocator_observed.dropped.get(Ordering::SeqCst)
     );
     assert_eq!(
-        estimator_observed.created.load(Ordering::SeqCst),
-        estimator_observed.dropped.load(Ordering::SeqCst)
+        estimator_observed.created.get(Ordering::SeqCst),
+        estimator_observed.dropped.get(Ordering::SeqCst)
     );
     let params = FecProtectionParams::default();
-    let callbacks = fec_observed.callbacks.lock().unwrap();
-    assert!(!callbacks.is_empty());
-    assert!(callbacks.iter().all(
-        |callback| callback.request(params, params) == Err(FecProtectionCallbackError::Retired)
-    ));
-    drop(callbacks);
+    fec_observed.callbacks.read(|callbacks| {
+        assert!(!callbacks.is_empty());
+        assert!(
+            callbacks
+                .iter()
+                .all(|callback| callback.request(params, params)
+                    == Err(FecProtectionCallbackError::Retired))
+        );
+    });
     // Retained actual creation-trial views remain callable after sender/factory
     // teardown; they do not retain either sender or its protection capability.
-    assert_origins(&fec_observed.origins.lock().unwrap(), &harness);
-    assert_origins(&allocator_observed.origins.lock().unwrap(), &harness);
+    fec_observed
+        .origins
+        .read(|origins| assert_origins(origins, &harness));
+    allocator_observed
+        .origins
+        .read(|origins| assert_origins(origins, &harness));
     assert_eq!(
-        harness.link.created.load(Ordering::SeqCst),
-        harness.link.dropped.load(Ordering::SeqCst)
+        harness.link.created.get(Ordering::SeqCst),
+        harness.link.dropped.get(Ordering::SeqCst)
     );
     assert!(
         !fec.has_failed()

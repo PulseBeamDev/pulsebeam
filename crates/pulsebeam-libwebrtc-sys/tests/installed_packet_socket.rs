@@ -1,21 +1,19 @@
 //! Real SDK ICE/DTLS/SCTP over a caller-routed general socket factory.
 //! No endpoint packet provider, physical socket, or fabricated protocol reply.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    cell::Cell,
-    collections::VecDeque,
-    net::Ipv4Addr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+    cell::Cell, collections::VecDeque, net::Ipv4Addr, sync::atomic::Ordering, time::Duration,
 };
 
 #[path = "support/tools.rs"]
 mod tools;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize whole controlled-world fixtures, including teardown after panics"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[path = "installed_packet_socket/mdns_candidates.rs"]
 mod mdns_candidates;
@@ -26,25 +24,24 @@ mod video_consumers;
 
 #[derive(Default)]
 struct Link {
-    sockets: Mutex<Vec<(SocketAddress, PacketSocketEvents)>>,
-    packets: Mutex<VecDeque<(SocketAddress, ReceivedIpPacket)>>,
-    options: Mutex<Vec<AsyncSocketPacketOptions>>,
-    next_port: AtomicUsize,
-    created: AtomicUsize,
-    dropped: AtomicUsize,
-    delivered: AtomicUsize,
-    rtp_headers: Mutex<Vec<(SocketAddress, u32, u8)>>,
-    nonfinite_remaining: AtomicUsize,
-    nonfinite_submitted: AtomicUsize,
-    manager_created: AtomicUsize,
-    manager_dropped: AtomicUsize,
-    starts: AtomicUsize,
-    stops: AtomicUsize,
+    sockets: CallbackState<Vec<(SocketAddress, PacketSocketEvents)>>,
+    packets: CallbackState<VecDeque<(SocketAddress, ReceivedIpPacket)>>,
+    options: CallbackState<Vec<AsyncSocketPacketOptions>>,
+    next_port: CallbackCount,
+    created: CallbackCount,
+    dropped: CallbackCount,
+    delivered: CallbackCount,
+    rtp_headers: CallbackState<Vec<(SocketAddress, u32, u8)>>,
+    nonfinite_submitted: CallbackCount,
+    manager_created: CallbackCount,
+    manager_dropped: CallbackCount,
+    starts: CallbackCount,
+    stops: CallbackCount,
 }
 struct Udp {
     context: PacketSocketContext,
     local: SocketAddress,
-    link: Arc<Link>,
+    link: Shared<Link>,
     closed: Cell<bool>,
     error: Cell<i32>,
 }
@@ -68,20 +65,20 @@ impl PacketSocket for Udp {
             return -1;
         }
         if bytes.len() >= 12 && bytes[0] & 0xc0 == 0x80 && !(192..=223).contains(&bytes[1]) {
-            self.link.rtp_headers.lock().unwrap().push((
-                self.local.clone(),
-                u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
-                bytes[1] & 0x7f,
-            ));
+            self.link.rtp_headers.update(|headers| {
+                headers.push((
+                    self.local.clone(),
+                    u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+                    bytes[1] & 0x7f,
+                ));
+            });
         }
         let mut packet = ReceivedIpPacket::new(bytes.to_vec(), self.local.clone());
         packet.arrival_time = Some(self.context.environment().timestamp());
         self.link
             .packets
-            .lock()
-            .unwrap()
-            .push_back((remote, packet));
-        self.link.options.lock().unwrap().push(options.clone());
+            .update(|packets| packets.push_back((remote, packet)));
+        self.link.options.update(|sent| sent.push(options.clone()));
         let mut info = options.info_signaled_after_sent.clone();
         self.context
             .copy_socket_information(bytes.len(), &mut info)
@@ -124,15 +121,13 @@ impl Drop for Udp {
     fn drop(&mut self) {
         self.link
             .sockets
-            .lock()
-            .unwrap()
-            .retain(|(address, _)| *address != self.local);
-        self.link.dropped.fetch_add(1, Ordering::SeqCst);
+            .update(|sockets| sockets.retain(|(address, _)| *address != self.local));
+        self.link.dropped.increment(Ordering::SeqCst);
     }
 }
 struct Sockets {
     ip: Ipv4Addr,
-    link: Arc<Link>,
+    link: Shared<Link>,
 }
 impl PacketSocketFactoryImplementation for Sockets {
     fn create_udp_socket(
@@ -154,16 +149,16 @@ impl PacketSocketFactoryImplementation for Sockets {
         let port = if local.port() != 0 {
             local.port()
         } else {
-            40000 + u16::try_from(self.link.next_port.fetch_add(1, Ordering::SeqCst)).unwrap()
+            40000 + u16::try_from(self.link.next_port.increment(Ordering::SeqCst)).unwrap()
         };
         assert!(min == 0 || port >= min);
         assert!(max == 0 || port <= max);
         let local = SocketAddress::new(self.ip, port);
-        let mut sockets = self.link.sockets.lock().unwrap();
-        assert!(!sockets.iter().any(|(address, _)| *address == local));
-        sockets.push((local.clone(), context.events()));
-        drop(sockets);
-        self.link.created.fetch_add(1, Ordering::SeqCst);
+        self.link.sockets.update(|sockets| {
+            assert!(!sockets.iter().any(|(address, _)| *address == local));
+            sockets.push((local.clone(), context.events()));
+        });
+        self.link.created.increment(Ordering::SeqCst);
         Some(Box::new(Udp {
             context,
             local,
@@ -211,12 +206,12 @@ impl PacketSocketFactoryImplementation for Sockets {
 }
 struct Managers {
     ip: Ipv4Addr,
-    link: Arc<Link>,
+    link: Shared<Link>,
 }
 struct Manager {
     network: Network,
     signals: NetworkManagerSignals,
-    link: Arc<Link>,
+    link: Shared<Link>,
 }
 impl NetworkManagerFactoryProvider for Managers {
     fn create(&self, context: NetworkManagerContext) -> Option<Box<dyn NetworkManager>> {
@@ -235,7 +230,7 @@ impl NetworkManagerFactoryProvider for Managers {
             NetworkAdapterType::Ethernet,
         );
         network.add_ip(self.ip);
-        self.link.manager_created.fetch_add(1, Ordering::SeqCst);
+        self.link.manager_created.increment(Ordering::SeqCst);
         Some(Box::new(Manager {
             network,
             signals: context.signals(),
@@ -248,11 +243,11 @@ impl NetworkManagerFactoryProvider for Managers {
 }
 impl NetworkManager for Manager {
     fn start_updating(&self) {
-        self.link.starts.fetch_add(1, Ordering::SeqCst);
+        self.link.starts.increment(Ordering::SeqCst);
         assert!(self.signals.notify_networks_changed());
     }
     fn stop_updating(&self) {
-        self.link.stops.fetch_add(1, Ordering::SeqCst);
+        self.link.stops.increment(Ordering::SeqCst);
     }
     fn networks(&self) -> Vec<Network> {
         vec![self.network.share()]
@@ -266,7 +261,7 @@ impl NetworkManager for Manager {
 }
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.link.manager_dropped.fetch_add(1, Ordering::SeqCst);
+        self.link.manager_dropped.increment(Ordering::SeqCst);
     }
 }
 struct Harness {
@@ -274,14 +269,15 @@ struct Harness {
     // before the final driver/world owner drains creator-side retirement.
     environment: Environment,
     queues: TaskQueueFactory,
-    link: Arc<Link>,
+    link: Shared<Link>,
     driver: ControlledPeerDriver,
     world: ControlledWorld,
+    nonfinite_remaining: Cell<usize>,
 }
 impl Harness {
     fn new() -> Self {
         let world = ControlledWorld::acquire(0x84, Duration::from_secs(1)).unwrap();
-        let link = Arc::new(Link::default());
+        let link = Shared::<Link>::default();
         let runtime = world.runtime().unwrap();
         let mut selected = runtime.environment_factory().unwrap();
         selected
@@ -304,6 +300,7 @@ impl Harness {
             driver,
             environment,
             link,
+            nonfinite_remaining: Cell::new(0),
         }
     }
     fn factory(
@@ -380,36 +377,27 @@ impl Harness {
     fn step(&self) {
         assert!(!self.driver.pump(1024).blocked);
         assert!(!self.queues.pump(1024).unwrap().blocked);
-        let packets = std::mem::take(&mut *self.link.packets.lock().unwrap());
+        let packets = self.link.packets.update(std::mem::take);
         for (destination, mut packet) in packets {
             // RFC 5761 demultiplexing of actual encrypted RTP headers. Alter
             // only first delivery metadata, never bytes, auth tags or replies.
             let rtp = packet.payload.len() >= 12
                 && packet.payload[0] & 0xc0 == 0x80
                 && !(192..=223).contains(&packet.payload[1]);
-            if rtp
-                && self
-                    .link
-                    .nonfinite_remaining
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                        remaining.checked_sub(1)
-                    })
-                    .is_ok()
-            {
+            if rtp && let Some(remaining) = self.nonfinite_remaining.get().checked_sub(1) {
+                self.nonfinite_remaining.set(remaining);
                 packet.arrival_time = Some(Timestamp::plus_infinity());
-                self.link.nonfinite_submitted.fetch_add(1, Ordering::SeqCst);
+                self.link.nonfinite_submitted.increment(Ordering::SeqCst);
             }
-            let events = self
-                .link
-                .sockets
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(address, _)| *address == destination)
-                .map(|(_, events)| events.clone());
+            let events = self.link.sockets.read(|sockets| {
+                sockets
+                    .iter()
+                    .find(|(address, _)| *address == destination)
+                    .map(|(_, events)| events.clone())
+            });
             if let Some(events) = events {
                 events.post_received(packet).unwrap();
-                self.link.delivered.fetch_add(1, Ordering::SeqCst);
+                self.link.delivered.increment(Ordering::SeqCst);
             }
         }
         // Only the caller advances time. Queued receive/sent events run on the
@@ -500,7 +488,7 @@ fn selected_general_factory_carries_native_data_channel_traffic_and_retires_prod
     let mut bob = factory_b
         .create_peer_connection_with_configuration(configuration(certificate_b))
         .unwrap();
-    let mut alice_channel = alice
+    let alice_channel = alice
         .create_data_channel(
             "selected-general-sockets",
             DataChannelConfiguration::default(),
@@ -588,7 +576,7 @@ fn selected_general_factory_carries_native_data_channel_traffic_and_retires_prod
         alice_connected && bob_connected,
         "real SDK ICE/DTLS did not connect"
     );
-    let mut bob_channel = bob_channel.expect("real SCTP did not announce a remote data channel");
+    let bob_channel = bob_channel.expect("real SCTP did not announce a remote data channel");
     assert_eq!(alice_channel.state(), DataChannelState::Open);
     assert_eq!(bob_channel.state(), DataChannelState::Open);
     let from_alice = DataChannelMessage::binary([0, 255, 17, 0]);
@@ -621,30 +609,26 @@ fn selected_general_factory_carries_native_data_channel_traffic_and_retires_prod
     }
     assert_eq!(received_a, vec![from_bob]);
     assert_eq!(received_b, vec![from_alice]);
-    assert!(harness.link.delivered.load(Ordering::SeqCst) > 0);
-    assert!(!harness.link.options.lock().unwrap().is_empty());
+    assert!(harness.link.delivered.get(Ordering::SeqCst) > 0);
+    assert!(!harness.link.options.read(Vec::is_empty));
     let late_events: Vec<_> = harness
         .link
         .sockets
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(_, events)| events.clone())
-        .collect();
+        .read(|sockets| sockets.iter().map(|(_, events)| events.clone()).collect());
     alice.close().unwrap();
     bob.close().unwrap();
     drop((alice_channel, bob_channel, alice, bob, factory_a, factory_b));
     assert_eq!(
-        harness.link.created.load(Ordering::SeqCst),
-        harness.link.dropped.load(Ordering::SeqCst)
+        harness.link.created.get(Ordering::SeqCst),
+        harness.link.dropped.get(Ordering::SeqCst)
     );
-    assert_eq!(harness.link.manager_created.load(Ordering::SeqCst), 2);
-    assert_eq!(harness.link.manager_dropped.load(Ordering::SeqCst), 2);
+    assert_eq!(harness.link.manager_created.get(Ordering::SeqCst), 2);
+    assert_eq!(harness.link.manager_dropped.get(Ordering::SeqCst), 2);
     assert_eq!(
-        harness.link.starts.load(Ordering::SeqCst),
-        harness.link.stops.load(Ordering::SeqCst)
+        harness.link.starts.get(Ordering::SeqCst),
+        harness.link.stops.get(Ordering::SeqCst)
     );
-    assert!(harness.link.sockets.lock().unwrap().is_empty());
+    assert!(harness.link.sockets.read(Vec::is_empty));
     assert!(
         late_events
             .iter()
@@ -656,14 +640,14 @@ fn selected_general_factory_carries_native_data_channel_traffic_and_retires_prod
 
 #[derive(Default)]
 struct EstimatorObserved {
-    created: AtomicUsize,
-    dropped: AtomicUsize,
-    queried: AtomicUsize,
-    routes: AtomicUsize,
-    feedback: Mutex<Vec<TransportPacketsFeedback>>,
+    created: CallbackCount,
+    dropped: CallbackCount,
+    queried: CallbackCount,
+    routes: CallbackCount,
+    feedback: CallbackState<Vec<TransportPacketsFeedback>>,
 }
-struct EstimatorFactory(Arc<EstimatorObserved>);
-struct Estimator(Arc<EstimatorObserved>);
+struct EstimatorFactory(Shared<EstimatorObserved>);
+struct Estimator(Shared<EstimatorObserved>);
 impl NetworkStateEstimatorFactoryProvider for EstimatorFactory {
     fn create(
         &mut self,
@@ -675,26 +659,26 @@ impl NetworkStateEstimatorFactoryProvider for EstimatorFactory {
             trials.lookup("WebRTC-Bwe-InjectedCongestionController"),
             "Enabled"
         );
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.created.increment(Ordering::SeqCst);
         Some(Box::new(Estimator(self.0.clone())))
     }
 }
 impl NetworkStateEstimator for Estimator {
     fn get_current_estimate(&mut self) -> Option<NetworkStateEstimate> {
-        self.0.queried.fetch_add(1, Ordering::SeqCst);
+        self.0.queried.increment(Ordering::SeqCst);
         // Preserve native optional absence, not a made-up bandwidth estimate.
         None
     }
     fn on_transport_packets_feedback(&mut self, feedback: TransportPacketsFeedback) {
-        self.0.feedback.lock().unwrap().push(feedback);
+        self.0.feedback.update(|reported| reported.push(feedback));
     }
     fn on_route_change(&mut self, _: NetworkRouteChange) {
-        self.0.routes.fetch_add(1, Ordering::SeqCst);
+        self.0.routes.increment(Ordering::SeqCst);
     }
 }
 impl Drop for Estimator {
     fn drop(&mut self) {
-        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.dropped.increment(Ordering::SeqCst);
     }
 }
 
@@ -704,7 +688,7 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
     let certificate_a = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
     let certificate_b = Certificate::generate(CertificateKeyParams::default(), None).unwrap();
     let harness = Harness::new();
-    let observed = Arc::new(EstimatorObserved::default());
+    let observed = Shared::<EstimatorObserved>::default();
     let estimator = NetworkStateEstimatorFactory::from_provider(EstimatorFactory(observed.clone()));
     // RFC 8888 is explicitly disabled in the actual environment and SDP below.
     // Ordinary negotiated transport-wide feedback still reaches native GoogCC.
@@ -827,7 +811,7 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
         Some(harness.environment.clock_time_bounds())
     );
     assert_eq!(before.rtp_arrival_rejections, 0);
-    harness.link.nonfinite_remaining.store(3, Ordering::SeqCst);
+    harness.nonfinite_remaining.set(3);
     let mut decoded_tone = false;
     for index in 0..300u32 {
         source
@@ -848,7 +832,7 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
                 }
             }
         }
-        if index >= 50 && decoded_tone && !observed.feedback.lock().unwrap().is_empty() {
+        if index >= 50 && decoded_tone && !observed.feedback.read(Vec::is_empty) {
             break;
         }
     }
@@ -857,8 +841,8 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
         "finite RTP must reach the actual Opus decoder, not merely a Track event or PLC silence"
     );
     let after = bob.call_admission_stats().unwrap();
-    assert_eq!(harness.link.nonfinite_remaining.load(Ordering::SeqCst), 0);
-    assert_eq!(harness.link.nonfinite_submitted.load(Ordering::SeqCst), 3);
+    assert_eq!(harness.nonfinite_remaining.get(), 0);
+    assert_eq!(harness.link.nonfinite_submitted.get(Ordering::SeqCst), 3);
     // Pinned WebRtcVoiceReceiveChannel::OnPacketReceived replaces nonfinite
     // socket arrival metadata with env_.clock().CurrentTime() before invoking
     // Call::Receiver(). This transport test must not claim direct Call-guard
@@ -872,18 +856,15 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
         alice.call_admission_stats().unwrap().rtp_arrival_rejections,
         0
     );
-    assert!(observed.created.load(Ordering::SeqCst) >= 1);
-    assert!(observed.queried.load(Ordering::SeqCst) > 0);
+    assert!(observed.created.get(Ordering::SeqCst) >= 1);
+    assert!(observed.queried.get(Ordering::SeqCst) > 0);
     // RtpTransportControllerSend records the initial connected route without
     // notifying the network controller; only a later route change is forwarded.
     // Actual nonempty transport feedback below is the installed-consumer proof.
     assert!(
-        observed
-            .feedback
-            .lock()
-            .unwrap()
+        observed.feedback.read(|reported| reported
             .iter()
-            .any(|feedback| !feedback.packet_feedbacks.is_empty()),
+            .any(|feedback| !feedback.packet_feedbacks.is_empty())),
         "installed estimator must consume real feedback, not only construction/process calls"
     );
     assert!(!estimator.has_failed());
@@ -906,12 +887,12 @@ fn upstream_normalizes_socket_arrivals_and_selected_estimator_consumes_real_feed
         factory_b,
     ));
     assert_eq!(
-        observed.created.load(Ordering::SeqCst),
-        observed.dropped.load(Ordering::SeqCst)
+        observed.created.get(Ordering::SeqCst),
+        observed.dropped.get(Ordering::SeqCst)
     );
     assert_eq!(
-        harness.link.created.load(Ordering::SeqCst),
-        harness.link.dropped.load(Ordering::SeqCst)
+        harness.link.created.get(Ordering::SeqCst),
+        harness.link.dropped.get(Ordering::SeqCst)
     );
     assert!(!controller.has_failed() && !estimator.has_failed());
     assert!(!sockets_a.has_failed() && !sockets_b.has_failed());

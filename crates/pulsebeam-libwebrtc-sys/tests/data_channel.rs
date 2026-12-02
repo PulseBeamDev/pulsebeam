@@ -1,17 +1,20 @@
-use std::{net::Ipv4Addr, sync::Mutex, time::Duration};
+use std::{net::Ipv4Addr, time::Duration};
 
-// Each fixture exclusively owns the SDK's process-global seeded randomness.
-static SERIAL: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "each fixture exclusively owns the SDK's process-wide seeded randomness"
+)]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[path = "support/non_trickle.rs"]
+#[path = "support/gathered_sdp.rs"]
 mod non_trickle;
 
 use pulsebeam_webrtc_sys::{
     ControlledPeerDriver, ControlledSimulatedNetwork, DataChannel, DataChannelConfiguration,
-    DataChannelCounters, DataChannelError, DataChannelEvent, DataChannelMessage, DataChannelMessageKind,
-    DataChannelSendError, DataChannelSendResult, DataChannelState, Environment, ManualClock,
-    OperationId, PeerConfiguration, PeerConnection, PeerConnectionEvent, PeerConnectionFactory,
-    PeerErrorKind, RandomnessLease, SessionDescription, TaskQueueFactory,
+    DataChannelCounters, DataChannelError, DataChannelEvent, DataChannelMessage,
+    DataChannelMessageKind, DataChannelSendError, DataChannelSendResult, DataChannelState,
+    Environment, ManualClock, OperationId, PeerConfiguration, PeerConnection, PeerConnectionEvent,
+    PeerConnectionFactory, PeerErrorKind, RandomnessLease, SessionDescription, TaskQueueFactory,
 };
 
 struct Pair {
@@ -483,11 +486,10 @@ fn owned_receive_inbox_bounds_count_and_bytes_without_closing_native_channel() {
     assert!(limits.max_messages > 0 && limits.max_bytes >= 64 * 1024);
     let mut delivered = 0u32;
     for size in [4, 64 * 1024, 0] {
-        let capacity = if size == 0 {
-            limits.max_messages
-        } else {
-            limits.max_messages.min(limits.max_bytes / size)
-        };
+        let capacity = limits
+            .max_bytes
+            .checked_div(size)
+            .map_or(limits.max_messages, |count| limits.max_messages.min(count));
         let total = capacity + 3;
         for index in 0..total {
             let mut payload = vec![0xa5; size];
@@ -929,11 +931,11 @@ fn native_channel_metadata_and_stats_retain_bytes_across_actual_exchange() {
     let mut snapshot = None;
     for _ in 0..10_000 {
         pair.progress_transport_only();
-        if let Some(PeerConnectionEvent::Stats(value)) = pair.bob.try_next_event() {
-            if value.operation_id == operation {
-                snapshot = Some(value);
-                break;
-            }
+        if let Some(PeerConnectionEvent::Stats(value)) = pair.bob.try_next_event()
+            && value.operation_id == operation
+        {
+            snapshot = Some(value);
+            break;
         }
     }
     assert!(snapshot.expect("native stats result").records.iter().any(|record| matches!(record,

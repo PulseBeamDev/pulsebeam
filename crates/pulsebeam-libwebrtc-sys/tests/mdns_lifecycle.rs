@@ -1,20 +1,16 @@
 //! Actual SDK responder callbacks and manager-scope retirement, not a fake
 //! mDNS protocol or proof of candidate obfuscation on a physical interface.
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
-use std::{
-    cell::RefCell,
-    net::Ipv4Addr,
-    rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{cell::RefCell, net::Ipv4Addr, rc::Rc, sync::atomic::Ordering, time::Duration};
 #[path = "common/panic_payload.rs"]
 mod panic_payload;
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize whole controlled fixtures, including teardown after panics"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 thread_local! {
     // Test-only same-role handoff of the actual product created by the native
     // manager callback. No ID lookup, fabricated SDK identity or cross-role loan.
@@ -22,25 +18,29 @@ thread_local! {
 }
 #[derive(Default)]
 struct Observed {
-    names: Mutex<Vec<(IpAddress, MdnsNameCompletion)>>,
-    removals: Mutex<Vec<(IpAddress, MdnsRemovalCompletion)>>,
-    drops: AtomicUsize,
+    names: CallbackState<Vec<(IpAddress, MdnsNameCompletion)>>,
+    removals: CallbackState<Vec<(IpAddress, MdnsRemovalCompletion)>>,
+    drops: CallbackCount,
 }
-struct Responder(Arc<Observed>);
+struct Responder(Shared<Observed>);
 impl MdnsResponderProvider for Responder {
     fn create_name(&self, address: IpAddress, completion: MdnsNameCompletion) {
-        self.0.names.lock().unwrap().push((address, completion));
+        self.0
+            .names
+            .update(|requests| requests.push((address, completion)));
     }
     fn remove_name(&self, address: IpAddress, completion: MdnsRemovalCompletion) {
-        self.0.removals.lock().unwrap().push((address, completion));
+        self.0
+            .removals
+            .update(|requests| requests.push((address, completion)));
     }
 }
 impl Drop for Responder {
     fn drop(&mut self) {
-        self.0.drops.fetch_add(1, Ordering::SeqCst);
+        self.0.drops.increment(Ordering::SeqCst);
     }
 }
-struct Managers(Arc<Observed>);
+struct Managers(Shared<Observed>);
 struct Manager(MdnsResponder);
 impl NetworkManagerFactoryProvider for Managers {
     fn create(&self, context: NetworkManagerContext) -> Option<Box<dyn NetworkManager>> {
@@ -68,7 +68,7 @@ impl NetworkManager for Manager {
 struct Fixture {
     factory: Option<PeerConnectionFactory>,
     responder: MdnsResponder,
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
     registration: NetworkManagerFactory,
     _endpoint: NetworkEndpoint,
     _network: ControlledSimulatedNetwork,
@@ -81,7 +81,7 @@ impl Fixture {
         let endpoint = network
             .register_endpoint(Ipv4Addr::new(10, 85, 0, 1).into())
             .unwrap();
-        let observed = Arc::new(Observed::default());
+        let observed = Shared::<Observed>::default();
         let registration = NetworkManagerFactory::from_provider(Managers(observed.clone()));
         let factory = world
             .peer_factory_builder()
@@ -109,10 +109,10 @@ impl Fixture {
         assert!(!self.world.pump(256).blocked);
     }
     fn name(&self) -> (IpAddress, MdnsNameCompletion) {
-        self.observed.names.lock().unwrap().pop().unwrap()
+        self.observed.names.update(Vec::pop).unwrap()
     }
     fn remove(&self) -> (IpAddress, MdnsRemovalCompletion) {
-        self.observed.removals.lock().unwrap().pop().unwrap()
+        self.observed.removals.update(Vec::pop).unwrap()
     }
 }
 fn address() -> IpAddress {
@@ -184,10 +184,10 @@ fn native_callbacks_preserve_binary_names_and_retry_mismatched_completion() {
     assert!(!fixture.registration.has_failed());
 }
 
-struct Capture(Arc<AtomicUsize>, bool);
+struct Capture(Shared<CallbackCount>, bool);
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
         if self.1 {
             panic_payload::raise();
         }
@@ -199,7 +199,7 @@ fn completion_cancel_and_queued_delivery_retirement_release_actual_captures() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     for retire in [false, true] {
         let mut fixture = Fixture::new();
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = Shared::<CallbackCount>::default();
         let capture = Capture(drops.clone(), false);
         fixture
             .responder
@@ -213,7 +213,7 @@ fn completion_cancel_and_queued_delivery_retirement_release_actual_captures() {
             completion.complete(address(), b"queued.local").unwrap();
             drop(fixture.factory.take());
             assert!(fixture.responder.is_retired());
-            assert_eq!(fixture.observed.drops.load(Ordering::SeqCst), 1);
+            assert_eq!(fixture.observed.drops.get(Ordering::SeqCst), 1);
             assert_eq!(
                 fixture.responder.create_name(address(), |_, _| {}),
                 Err(MdnsOperationError::Retired)
@@ -222,12 +222,12 @@ fn completion_cancel_and_queued_delivery_retirement_release_actual_captures() {
                 fixture.responder.remove_name(address(), |_| {}),
                 Err(MdnsOperationError::Retired)
             );
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(drops.get(Ordering::SeqCst), 1);
         } else {
             assert!(completion.cancel());
             assert!(!completion.cancel());
             assert_eq!(
-                drops.load(Ordering::SeqCst),
+                drops.get(Ordering::SeqCst),
                 0,
                 "foreign-safe cancellation only posts role-local cleanup"
             );
@@ -237,7 +237,7 @@ fn completion_cancel_and_queued_delivery_retirement_release_actual_captures() {
             Err(MdnsCompletionError::Inactive)
         );
         fixture.pump();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.get(Ordering::SeqCst), 1);
         assert!(!fixture.responder.has_failed());
         assert!(!fixture.registration.has_failed());
     }
@@ -267,7 +267,7 @@ fn callback_reentry_and_hostile_capture_drop_do_not_disable_healthy_provider() {
     assert_eq!(*removed.borrow(), vec![true]);
 
     for cancel in [false, true] {
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = Shared::<CallbackCount>::default();
         let capture = Capture(drops.clone(), true);
         fixture
             .responder
@@ -280,7 +280,7 @@ fn callback_reentry_and_hostile_capture_drop_do_not_disable_healthy_provider() {
             completion.complete(address(), b"hostile.local").unwrap();
         }
         fixture.pump();
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.get(Ordering::SeqCst), 1);
         assert!(
             fixture.responder.has_failed(),
             "callback/capture failure remains observable"

@@ -1,21 +1,25 @@
+use native_test_support::{CallbackState, Shared};
 use pulsebeam_webrtc_sys::{
     Environment, EventLogEnvironment, EventLogOutput, EventLogOutputPeriod, FieldTrials,
     ManualClock, PeerConfiguration, PeerConnectionFactory, ProductionSession,
     ProductionSessionConfig, RandomnessLease, RandomnessLeaseError, RtcEvent, RtcEventLogFactory,
     RtcEventLogger,
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
-static RANDOMNESS: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "native RNG leases are process-wide"
+)]
+static RANDOMNESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-struct Factory(Arc<Mutex<Vec<EventLogEnvironment>>>);
+type CapturedEnvironments = Shared<CallbackState<Vec<EventLogEnvironment>>>;
+
+struct Factory(CapturedEnvironments);
 struct Logger;
 impl RtcEventLogFactory for Factory {
     fn create(&self, environment: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
-        self.0.lock().unwrap().push(environment);
+        self.0.update(|contexts| contexts.push(environment));
         Box::new(Logger)
     }
 }
@@ -33,7 +37,7 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
     let seed = 404;
     let lease = RandomnessLease::acquire(seed).unwrap();
     let clock = ManualClock::new(Duration::from_secs(10)).unwrap();
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let contexts = CapturedEnvironments::default();
     let environment = Environment::builder()
         .clock(&clock)
         .randomness(&lease)
@@ -49,7 +53,7 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
         .create_peer_connection(PeerConfiguration::default())
         .unwrap();
     assert_eq!(
-        contexts.lock().unwrap().len(),
+        contexts.read(Vec::len),
         1,
         "selected factory was not called"
     );
@@ -62,7 +66,7 @@ fn installed_creation_context_retains_rust_leases_after_native_peer_retirement()
         RandomnessLease::acquire(seed).err(),
         Some(RandomnessLeaseError::AlreadyAcquired)
     );
-    let context = contexts.lock().unwrap().pop().unwrap();
+    let context = contexts.update(|contexts| contexts.pop().unwrap());
     let alias = context.clone();
     let environment = context.environment().clone();
     drop(context);
@@ -93,7 +97,7 @@ fn actor_selection_retains_randomness_through_migration_and_final_utility_releas
     let _exclusive = RANDOMNESS.lock().unwrap();
     let seed = 405;
     let lease = RandomnessLease::acquire(seed).unwrap();
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let contexts = CapturedEnvironments::default();
     let builder = ProductionSession::builder(ProductionSessionConfig::default())
         .randomness(&lease)
         .event_log_factory(Factory(contexts.clone()));
@@ -114,7 +118,7 @@ fn actor_selection_retains_randomness_through_migration_and_final_utility_releas
     actor.shutdown().unwrap();
     drop(actor);
 
-    let mut captured = std::mem::take(&mut *contexts.lock().unwrap());
+    let mut captured = contexts.update(std::mem::take);
     assert_eq!(
         captured.len(),
         2,

@@ -1,12 +1,12 @@
+use native_test_support::{
+    CallbackCount, CallbackFlag, CallbackState, Shared, pause_for_native_callback,
+};
 use pulsebeam_webrtc_sys::*;
 #[path = "common/panic_payload.rs"]
 mod panic_payload;
 use std::{
     net::{Ipv4Addr, UdpSocket},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -22,37 +22,39 @@ enum Mode {
 }
 struct Observed {
     mode: Mode,
-    created: AtomicUsize,
-    requests: AtomicUsize,
-    dropped: AtomicUsize,
-    factory_dropped: AtomicUsize,
-    gathered: std::sync::atomic::AtomicBool,
-    threads: Mutex<Vec<std::thread::ThreadId>>,
-    pending: Mutex<Vec<(SocketAddress, LocalNetworkPermissionCompletion)>>,
+    created: CallbackCount,
+    requests: CallbackCount,
+    dropped: CallbackCount,
+    factory_dropped: CallbackCount,
+    gathered: CallbackFlag,
+    threads: CallbackState<Vec<std::thread::ThreadId>>,
+    pending: CallbackState<Vec<(SocketAddress, LocalNetworkPermissionCompletion)>>,
 }
 impl Observed {
     fn record(&self) {
         self.threads
-            .lock()
-            .unwrap()
-            .push(std::thread::current().id());
+            .update(|threads| threads.push(std::thread::current().id()));
     }
 }
-struct Factory(Arc<Observed>);
-struct Permission(Arc<Observed>);
+struct Factory(Shared<Observed>);
+struct Permission(Shared<Observed>);
 impl LocalNetworkPermissionFactory for Factory {
-    fn create(&self) -> Arc<dyn LocalNetworkPermission> {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "LocalNetworkPermissionFactory requires an Arc return"
+    )]
+    fn create(&self) -> std::sync::Arc<dyn LocalNetworkPermission> {
         self.0.record();
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.created.increment(Ordering::SeqCst);
         if self.0.mode == Mode::PanicFactory {
             panic_payload::raise();
         }
-        Arc::new(Permission(self.0.clone()))
+        Shared::new(Permission(self.0.clone())).into_arc()
     }
 }
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.0.factory_dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.factory_dropped.increment(Ordering::SeqCst);
         if self.0.mode == Mode::PanicDrop {
             panic_payload::raise();
         }
@@ -61,7 +63,7 @@ impl Drop for Factory {
 impl Drop for Permission {
     fn drop(&mut self) {
         self.0.record();
-        self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.dropped.increment(Ordering::SeqCst);
         if self.0.mode == Mode::PanicDrop {
             panic_payload::raise();
         }
@@ -81,12 +83,10 @@ impl LocalNetworkPermission for Permission {
         completion: LocalNetworkPermissionCompletion,
     ) {
         self.0.record();
-        self.0.requests.fetch_add(1, Ordering::SeqCst);
+        self.0.requests.increment(Ordering::SeqCst);
         self.0
             .pending
-            .lock()
-            .unwrap()
-            .push((address, completion.clone()));
+            .update(|pending| pending.push((address, completion.clone())));
         if self.0.mode == Mode::PanicRequest {
             panic_payload::raise();
         }
@@ -110,25 +110,25 @@ fn finish(
                     return done.result.unwrap();
                 }
                 SessionEvent::IceGatheringStateChanged(IceGatheringState::Complete) => {
-                    observed.gathered.store(true, Ordering::SeqCst)
+                    observed.gathered.set(true, Ordering::SeqCst)
                 }
                 _ => (),
             }
         }
         assert!(Instant::now() < deadline, "operation did not finish");
-        std::thread::sleep(Duration::from_millis(1));
+        pause_for_native_callback();
     }
 }
-fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Arc<Observed>) {
-    let observed = Arc::new(Observed {
+fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Shared<Observed>) {
+    let observed = Shared::new(Observed {
         mode,
-        created: 0.into(),
-        requests: 0.into(),
-        dropped: 0.into(),
-        factory_dropped: 0.into(),
-        gathered: false.into(),
-        threads: Mutex::new(Vec::new()),
-        pending: Mutex::new(Vec::new()),
+        created: CallbackCount::default(),
+        requests: CallbackCount::default(),
+        dropped: CallbackCount::default(),
+        factory_dropped: CallbackCount::default(),
+        gathered: CallbackFlag::default(),
+        threads: CallbackState::default(),
+        pending: CallbackState::default(),
     });
     let session = ProductionSession::new(ProductionSessionConfig::default()).unwrap();
     let observed_actor = observed.clone();
@@ -175,12 +175,12 @@ fn start(mode: Mode, port: u16) -> (ProductionSession, SessionPeerId, Arc<Observ
             IceCandidateDisposition::Accepted
         );
         let deadline = Instant::now() + Duration::from_secs(15);
-        while observed_actor.created.load(Ordering::SeqCst) == 0 {
+        while observed_actor.created.get(Ordering::SeqCst) == 0 {
             assert!(
                 Instant::now() < deadline,
                 "native did not query remote-candidate permission"
             );
-            std::thread::sleep(Duration::from_millis(1));
+            pause_for_native_callback();
         }
         (session, peer)
     })
@@ -196,25 +196,28 @@ fn retire(session: ProductionSession, peer: SessionPeerId, observed: &Observed) 
     })
     .join()
     .unwrap();
-    assert_eq!(observed.factory_dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.factory_dropped.get(Ordering::SeqCst), 1);
     if observed.mode != Mode::PanicFactory {
         assert_eq!(
-            observed.created.load(Ordering::SeqCst),
-            observed.dropped.load(Ordering::SeqCst)
+            observed.created.get(Ordering::SeqCst),
+            observed.dropped.get(Ordering::SeqCst)
         );
     }
-    let threads = observed.threads.lock().unwrap();
-    assert!(
-        threads.iter().all(|thread| *thread == threads[0]),
-        "native product callbacks and teardown must share a sequence"
-    );
-    for (address, token) in observed.pending.lock().unwrap().iter() {
-        assert_eq!(address.ip_address(), IpAddress::from(Ipv4Addr::LOCALHOST));
+    observed.threads.read(|threads| {
         assert!(
-            !token.grant(),
-            "retired native products must reject retained completions"
+            threads.iter().all(|thread| *thread == threads[0]),
+            "native product callbacks and teardown must share a sequence"
         );
-    }
+    });
+    observed.pending.read(|pending| {
+        for (address, token) in pending {
+            assert_eq!(address.ip_address(), IpAddress::from(Ipv4Addr::LOCALHOST));
+            assert!(
+                !token.grant(),
+                "retired native products must reject retained completions"
+            );
+        }
+    });
 }
 #[test]
 fn actor_permission_completes_from_another_thread_and_retains_owned_addresses() {
@@ -226,15 +229,14 @@ fn actor_permission_completes_from_another_thread_and_retains_owned_addresses() 
         .unwrap();
     let (session, peer, observed) = start(Mode::Pending, server.local_addr().unwrap().port());
     let deadline = Instant::now() + Duration::from_secs(15);
-    while observed.pending.lock().unwrap().is_empty() {
+    while observed.pending.read(Vec::is_empty) {
         assert!(
             Instant::now() < deadline,
             "permission request did not arrive"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        pause_for_native_callback();
     }
-    let token = observed.pending.lock().unwrap()[0].1.clone();
-    let address = observed.pending.lock().unwrap()[0].0.clone();
+    let (address, token) = observed.pending.read(|pending| pending[0].clone());
     std::thread::spawn(move || {
         assert!(token.grant());
         assert!(!token.deny());
@@ -265,11 +267,11 @@ fn retire_pending(mode: Mode) {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let (session, peer, observed) = start(mode, server.local_addr().unwrap().port());
     let deadline = Instant::now() + Duration::from_secs(15);
-    while observed.pending.lock().unwrap().is_empty() {
+    while observed.pending.read(Vec::is_empty) {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        pause_for_native_callback();
     }
-    let token = observed.pending.lock().unwrap()[0].1.clone();
+    let token = observed.pending.read(|pending| pending[0].1.clone());
     retire(session, peer, &observed);
     std::thread::spawn(move || assert!(!token.deny()))
         .join()
@@ -295,10 +297,10 @@ fn denial_and_provider_panics_reject_native_candidate_checks_while_skip_bypasses
                 .unwrap();
             let mut bytes = [0; 2048];
             assert!(server.recv_from(&mut bytes).unwrap().0 >= 20);
-            assert_eq!(observed.requests.load(Ordering::SeqCst), 0);
+            assert_eq!(observed.requests.get(Ordering::SeqCst), 0);
         } else {
             let deadline = Instant::now() + Duration::from_secs(15);
-            let mut gathered = observed.gathered.load(Ordering::SeqCst);
+            let mut gathered = observed.gathered.get(Ordering::SeqCst);
             let mut session = session;
             while !gathered {
                 while let Some(event) = session.try_peer_event(peer).unwrap() {
@@ -311,7 +313,7 @@ fn denial_and_provider_panics_reject_native_candidate_checks_while_skip_bypasses
                     Instant::now() < deadline,
                     "denied native gathering did not finish"
                 );
-                std::thread::sleep(Duration::from_millis(1));
+                pause_for_native_callback();
             }
             let mut bytes = [0; 2048];
             assert!(
@@ -319,7 +321,7 @@ fn denial_and_provider_panics_reject_native_candidate_checks_while_skip_bypasses
                 "denial must not send connectivity checks to the candidate"
             );
             if matches!(mode, Mode::PanicShould | Mode::PanicFactory) {
-                assert_eq!(observed.requests.load(Ordering::SeqCst), 0);
+                assert_eq!(observed.requests.get(Ordering::SeqCst), 0);
             }
             retire(session, peer, &observed);
             continue;

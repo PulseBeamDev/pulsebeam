@@ -5,12 +5,13 @@ mod tools;
 #[path = "support/turnserver.rs"]
 mod turnserver;
 
+use native_test_support::{CallbackState, Shared, pause_for_native_progress};
+
 use std::{
     fs,
     net::{IpAddr, Ipv6Addr, TcpListener, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -126,7 +127,7 @@ impl TurnServer {
             {
                 return (server, ip, port);
             }
-            thread::sleep(Duration::from_millis(10));
+            pause_for_native_progress(Duration::from_millis(10));
         }
         panic!("coturn did not listen on {ip}:{port}");
     }
@@ -288,7 +289,7 @@ fn wait_for_timeout<T>(
                 return found;
             }
         }
-        thread::sleep(Duration::from_millis(2));
+        pause_for_native_progress(Duration::from_millis(2));
     }
     panic!("timed out waiting for {label}: {events:#?}");
 }
@@ -441,16 +442,16 @@ fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
     use pulsebeam_webrtc_sys::{
         PeerConnectionDependencies, TlsCertificate, TlsCertificateChain, TlsCertificateVerifier,
     };
-    use std::sync::{Arc, Mutex};
+    type ObservedChains = Shared<CallbackState<Vec<TlsCertificateChain>>>;
     struct Verify {
         expected: Vec<u8>,
-        observed: Arc<Mutex<Vec<TlsCertificateChain>>>,
+        observed: ObservedChains,
         permit: bool,
         panic: bool,
     }
     impl TlsCertificateVerifier for Verify {
         fn verify_chain(&self, chain: &TlsCertificateChain) -> bool {
-            self.observed.lock().unwrap().push(chain.clone());
+            self.observed.update(|chains| chains.push(chain.clone()));
             if self.panic {
                 panic_payload::raise();
             }
@@ -478,14 +479,14 @@ fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
     let (_server, _ip, port) = TurnServer::start_with_tls(Some((&fixture.cert, &fixture.key)));
     let factory = PeerConnectionFactory::builder().build().unwrap();
     for (permit, panic) in [(true, false), (false, false), (true, true)] {
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let provider = Arc::new(Verify {
+        let observed = ObservedChains::default();
+        let provider = Shared::new(Verify {
             expected: expected.clone(),
             observed: observed.clone(),
             permit,
             panic,
         });
-        let weak = Arc::downgrade(&provider);
+        let weak = provider.downgrade();
         let mut peer = factory
             .create_peer_connection_with_dependencies(
                 PeerConfiguration {
@@ -498,7 +499,8 @@ fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
                     ..PeerConfiguration::default()
                 }
                 .into(),
-                PeerConnectionDependencies::default().tls_certificate_verifier(provider.clone()),
+                PeerConnectionDependencies::default()
+                    .tls_certificate_verifier(provider.clone().into_arc()),
             )
             .unwrap();
         drop(provider);
@@ -520,7 +522,7 @@ fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
             "{description:?}"
         );
         assert!(
-            !observed.lock().unwrap().is_empty(),
+            !observed.read(Vec::is_empty),
             "native TLS must invoke the verifier"
         );
         peer.close().unwrap();
@@ -529,7 +531,7 @@ fn custom_tls_verifier_owns_chain_values_and_controls_native_turn_handshake() {
             weak.upgrade().is_none(),
             "retired peer must release its provider"
         );
-        let chains = std::mem::take(&mut *observed.lock().unwrap());
+        let chains = observed.update(std::mem::take);
         let expected = expected.clone();
         std::thread::spawn(move || {
             for chain in chains {

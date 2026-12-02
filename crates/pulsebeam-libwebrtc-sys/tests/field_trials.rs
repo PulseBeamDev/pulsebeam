@@ -1,7 +1,5 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use native_test_support::{CallbackCount, Shared};
+use std::sync::atomic::Ordering;
 
 use pulsebeam_webrtc_sys::{
     Environment, FieldTrials, FieldTrialsError, FieldTrialsView, KeyExchangeGroup,
@@ -87,28 +85,32 @@ fn native_view_outlives_environment_and_is_concurrently_readable() {
 }
 
 struct Provider {
-    live: Arc<AtomicUsize>,
-    copies: Arc<AtomicUsize>,
-    lookups: Arc<AtomicUsize>,
+    live: Shared<CallbackCount>,
+    copies: Shared<CallbackCount>,
+    lookups: Shared<CallbackCount>,
 }
 impl Drop for Provider {
     fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.live.decrement(Ordering::SeqCst);
     }
 }
 impl FieldTrialsView for Provider {
     fn lookup(&self, key: &str) -> String {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.lookups.increment(Ordering::SeqCst);
         if key == "Open" {
             "EnabledCustom".into()
         } else {
             String::new()
         }
     }
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
-        self.copies.fetch_add(1, Ordering::SeqCst);
-        self.live.fetch_add(1, Ordering::SeqCst);
-        Arc::new(Self {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "FieldTrialsView returns an SDK-owned shared callback"
+    )]
+    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
+        self.copies.increment(Ordering::SeqCst);
+        self.live.increment(Ordering::SeqCst);
+        std::sync::Arc::new(Self {
             live: self.live.clone(),
             copies: self.copies.clone(),
             lookups: self.lookups.clone(),
@@ -118,36 +120,36 @@ impl FieldTrialsView for Provider {
 
 #[test]
 fn custom_provider_is_retained_copied_and_retired_after_native_owners() {
-    let live = Arc::new(AtomicUsize::new(1));
-    let copies = Arc::new(AtomicUsize::new(0));
-    let lookups = Arc::new(AtomicUsize::new(0));
-    let provider = Arc::new(Provider {
+    let live = Shared::new(CallbackCount::new(1));
+    let copies = Shared::<CallbackCount>::default();
+    let lookups = Shared::<CallbackCount>::default();
+    let provider = Shared::new(Provider {
         live: live.clone(),
         copies: copies.clone(),
         lookups: lookups.clone(),
     });
     let environment = Environment::builder()
-        .field_trials(provider.clone())
+        .field_trials(provider.clone().into_arc())
         .build()
         .unwrap();
     drop(provider);
     let environment_copy = environment.clone();
     let view = environment.field_trials();
-    assert_eq!(copies.load(Ordering::SeqCst), 1);
+    assert_eq!(copies.get(Ordering::SeqCst), 1);
     assert_eq!(view.lookup("Open"), "EnabledCustom");
     let copy = view.clone();
-    assert_eq!(copies.load(Ordering::SeqCst), 2);
+    assert_eq!(copies.get(Ordering::SeqCst), 2);
     drop(environment);
-    assert_eq!(live.load(Ordering::SeqCst), 3);
+    assert_eq!(live.get(Ordering::SeqCst), 3);
     drop(environment_copy);
-    assert_eq!(live.load(Ordering::SeqCst), 2);
+    assert_eq!(live.get(Ordering::SeqCst), 2);
     drop(view);
-    assert_eq!(live.load(Ordering::SeqCst), 1);
+    assert_eq!(live.get(Ordering::SeqCst), 1);
     let copied_lookups = lookups.clone();
     std::thread::spawn(move || {
         assert!(copy.is_enabled("Open"));
         assert_eq!(
-            copied_lookups.load(Ordering::SeqCst),
+            copied_lookups.get(Ordering::SeqCst),
             1,
             "native immutable copies share previously observed groups"
         );
@@ -156,10 +158,10 @@ fn custom_provider_is_retained_copied_and_retired_after_native_owners() {
     })
     .join()
     .unwrap();
-    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(live.get(Ordering::SeqCst), 0);
     // Both the previously observed group and the newly observed empty group
     // are cached: exactly one provider lookup for each distinct key.
-    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    assert_eq!(lookups.get(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -193,7 +195,11 @@ impl FieldTrialsView for PanickingProvider {
     fn lookup(&self, _: &str) -> String {
         panic!("provider lookup panic")
     }
-    fn create_copy(&self) -> Arc<dyn FieldTrialsView> {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "FieldTrialsView returns an SDK-owned shared callback"
+    )]
+    fn create_copy(&self) -> std::sync::Arc<dyn FieldTrialsView> {
         panic!("provider copy panic")
     }
 }

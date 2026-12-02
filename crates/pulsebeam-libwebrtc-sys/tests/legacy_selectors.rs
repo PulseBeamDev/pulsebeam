@@ -1,22 +1,24 @@
+use native_test_support::{CallbackCount, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "these selector fixtures share the process-wide native SDK state"
+)]
 static TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn finish(peer: &PeerConnection, id: OperationId) -> Option<SessionDescription> {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(PeerConnectionEvent::OperationComplete(done)) = peer.try_next_event() {
-            if done.operation_id == id {
-                return done.result.unwrap();
-            }
+        if let Some(PeerConnectionEvent::OperationComplete(done)) = peer.try_next_event()
+            && done.operation_id == id
+        {
+            return done.result.unwrap();
         }
         assert!(Instant::now() < end, "SDP callback timeout");
         thread::yield_now();
@@ -96,10 +98,10 @@ fn native_selector_rejection_does_not_admit_or_poison_stats() {
     assert!(!report(&peer, id).reports.is_empty());
 }
 
-struct RoleProbe(Arc<AtomicUsize>);
+struct RoleProbe(Shared<CallbackCount>);
 impl Drop for RoleProbe {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0.increment(Ordering::SeqCst);
     }
 }
 #[test]
@@ -115,7 +117,7 @@ fn foreign_matching_id_keeps_origin_roles_until_native_capture_retirement() {
     assert!(has_track(&report(&peer, id), b"remembered-audio"));
     assert!(original.same_resource(&transceiver.sender().track_reference().unwrap()));
 
-    let dropped = Arc::new(AtomicUsize::new(0));
+    let dropped = Shared::<CallbackCount>::default();
     let signaling = SignalingThread::start().unwrap();
     let probe = RoleProbe(dropped.clone());
     assert!(
@@ -143,14 +145,14 @@ fn foreign_matching_id_keeps_origin_roles_until_native_capture_retirement() {
     drop(source);
     drop(foreign);
     assert_eq!(
-        dropped.load(Ordering::SeqCst),
+        dropped.get(Ordering::SeqCst),
         0,
         "origin signaling role retired while accepted selection still owns it"
     );
     let snapshot = report(&peer, id);
     assert!(has_track(&snapshot, b"remembered-audio"));
     assert_eq!(
-        dropped.load(Ordering::SeqCst),
+        dropped.get(Ordering::SeqCst),
         1,
         "consumed retired selection leaked its origin role"
     );

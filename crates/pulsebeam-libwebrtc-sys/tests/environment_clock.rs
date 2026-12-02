@@ -1,38 +1,40 @@
+use native_test_support::{CallbackCount, CallbackFlag, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicI64, Ordering},
     time::Duration,
 };
 
-static SERIAL: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize tests that exercise process-wide runtime admission and randomness"
+)]
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Default)]
 struct Observed {
     time: AtomicI64,
-    conversions: Mutex<Vec<Timestamp>>,
-    fail: AtomicBool,
-    drops: AtomicUsize,
+    conversions: CallbackState<Vec<Timestamp>>,
+    fail: CallbackFlag,
+    drops: CallbackCount,
 }
-struct Provider(Arc<Observed>);
+struct Provider(Shared<Observed>);
 impl ClockProvider for Provider {
     fn current_time(&self) -> FiniteTimestamp {
-        assert!(!self.0.fail.load(Ordering::SeqCst), "selected clock failed");
+        assert!(!self.0.fail.get(Ordering::SeqCst), "selected clock failed");
         FiniteTimestamp::from_microseconds(self.0.time.load(Ordering::SeqCst)).unwrap()
     }
     fn convert_timestamp_to_ntp_time(&self, timestamp: Timestamp) -> NtpTime {
-        self.0.conversions.lock().unwrap().push(timestamp);
+        self.0.conversions.update(|seen| seen.push(timestamp));
         NtpTime::from_parts(123, 456)
     }
 }
 impl Drop for Provider {
     fn drop(&mut self) {
-        self.0.drops.fetch_add(1, Ordering::SeqCst);
+        self.0.drops.increment(Ordering::SeqCst);
     }
 }
-fn selected(observed: &Arc<Observed>) -> Clock {
+fn selected(observed: &Shared<Observed>) -> Clock {
     observed.time.store(200, Ordering::SeqCst);
     Clock::from_monotonic_bounded_provider(
         Provider(observed.clone()),
@@ -47,7 +49,7 @@ fn selected(observed: &Arc<Observed>) -> Clock {
 #[test]
 fn utility_delegates_native_clock_and_retains_provider_failure_and_bounds() {
     let _serial = SERIAL.lock().unwrap();
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let source = selected(&observed);
     let mut environment = Environment::builder()
         .clock_handle(&source)
@@ -82,15 +84,15 @@ fn utility_delegates_native_clock_and_retains_provider_failure_and_bounds() {
         .convert_timestamp_to_ntp_time(Timestamp::plus_infinity())
         .unwrap();
     assert_eq!(
-        observed.conversions.lock().unwrap().last(),
-        Some(&Timestamp::plus_infinity())
+        observed.conversions.read(|seen| seen.last().copied()),
+        Some(Timestamp::plus_infinity())
     );
-    assert_eq!(observed.drops.load(Ordering::SeqCst), 0);
-    observed.fail.store(true, Ordering::SeqCst);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 0);
+    observed.fail.set(true, Ordering::SeqCst);
     assert_eq!(utility.time_in_microseconds(), 300);
     assert!(utility.has_failed());
     drop(utility);
-    assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -123,7 +125,7 @@ fn manual_utility_keeps_native_time_and_rust_only_lease_without_progress() {
     drop(other_queues);
     drop(other);
     manual.advance(Duration::from_millis(250)).unwrap();
-    let reached = Arc::new(AtomicI64::new(0));
+    let reached = Shared::new(AtomicI64::new(0));
     let result = reached.clone();
     let queue = queues
         .create_queue("clock-utility", QueuePriority::Normal)
@@ -178,7 +180,7 @@ fn default_utility_uses_sdk_time_and_retains_system_clock_admission() {
     drop(ControlledWorld::acquire(0xc10e, Duration::from_secs(1)).unwrap());
 }
 
-struct Capture(Arc<Mutex<Vec<Clock>>>);
+struct Capture(Shared<CallbackState<Vec<Clock>>>);
 struct Logger;
 impl RtcEventLogFactory for Capture {
     fn create(&self, environment: EventLogEnvironment) -> Box<dyn RtcEventLogger> {
@@ -187,9 +189,7 @@ impl RtcEventLogFactory for Capture {
             "EnabledPeer"
         );
         self.0
-            .lock()
-            .unwrap()
-            .push(environment.environment().clock().unwrap());
+            .update(|contexts| contexts.push(environment.environment().clock().unwrap()));
         Box::new(Logger)
     }
 }
@@ -204,10 +204,10 @@ impl RtcEventLogger for Logger {
 #[test]
 fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
     let _serial = SERIAL.lock().unwrap();
-    let observed = Arc::new(Observed::default());
+    let observed = Shared::<Observed>::default();
     let source = selected(&observed);
     let lease = RandomnessLease::acquire(0xc10f).unwrap();
-    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let contexts = Shared::<CallbackState<Vec<Clock>>>::default();
     let environment = Environment::builder()
         .clock_handle(&source)
         .randomness(&lease)
@@ -227,9 +227,7 @@ fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
         )
         .unwrap();
     let utility = contexts
-        .lock()
-        .unwrap()
-        .pop()
+        .update(Vec::pop)
         .expect("native selected factory was not called");
     assert_eq!(utility.time_bounds(), source.time_bounds());
     assert!(utility.is_monotonic());
@@ -240,12 +238,12 @@ fn actual_peer_creation_clock_utility_outlives_peer_factory_and_registration() {
     drop(lease);
     observed.time.store(400, Ordering::SeqCst);
     assert_eq!(utility.time_in_microseconds(), 400);
-    assert_eq!(observed.drops.load(Ordering::SeqCst), 0);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 0);
     assert!(matches!(
         RandomnessLease::acquire(0xc110),
         Err(RandomnessLeaseError::AlreadyAcquired)
     ));
     drop(utility);
-    assert_eq!(observed.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.drops.get(Ordering::SeqCst), 1);
     drop(RandomnessLease::acquire(0xc110).unwrap());
 }

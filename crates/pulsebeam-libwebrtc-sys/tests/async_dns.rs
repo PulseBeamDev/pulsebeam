@@ -1,16 +1,18 @@
+use native_test_support::{CallbackCount, CallbackState, Shared};
 use pulsebeam_webrtc_sys::*;
 #[path = "common/panic_payload.rs"]
 mod panic_payload;
 use std::{
     net::Ipv4Addr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI32, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicI32, Ordering},
     time::Duration,
 };
 
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+#[allow(
+    clippy::disallowed_types,
+    reason = "serialize whole controlled fixtures, including teardown after panics"
+)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum DropPoint {
     #[default]
@@ -22,22 +24,22 @@ enum DropPoint {
 #[derive(Default)]
 struct Observed {
     drop_point: DropPoint,
-    factory_dropped: AtomicUsize,
-    result_dropped: AtomicUsize,
-    address: Mutex<Option<SocketAddress>>,
-    pending: Mutex<Vec<(AddressFamily, TaskQueueContext, DnsResolutionCompletion)>>,
-    calls: Mutex<Vec<(AddressFamily, SocketAddress)>>,
-    families: Mutex<Vec<AddressFamily>>,
-    query_contexts: Mutex<Vec<TaskQueueContext>>,
+    factory_dropped: CallbackCount,
+    result_dropped: CallbackCount,
+    address: CallbackState<Option<SocketAddress>>,
+    pending: CallbackState<Vec<(AddressFamily, TaskQueueContext, DnsResolutionCompletion)>>,
+    calls: CallbackState<Vec<(AddressFamily, SocketAddress)>>,
+    families: CallbackState<Vec<AddressFamily>>,
+    query_contexts: CallbackState<Vec<TaskQueueContext>>,
     error: AtomicI32,
-    errors_queried: AtomicUsize,
-    created: AtomicUsize,
-    dropped: AtomicUsize,
+    errors_queried: CallbackCount,
+    created: CallbackCount,
+    dropped: CallbackCount,
 }
-struct ResultProvider(Arc<Observed>);
+struct ResultProvider(Shared<Observed>);
 impl Drop for ResultProvider {
     fn drop(&mut self) {
-        self.0.result_dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.result_dropped.increment(Ordering::SeqCst);
         if self.0.drop_point == DropPoint::Result {
             panic_payload::raise();
         }
@@ -45,26 +47,30 @@ impl Drop for ResultProvider {
 }
 impl AsyncDnsResolverResult for ResultProvider {
     fn resolved_address(&self, family: AddressFamily) -> Option<SocketAddress> {
-        self.0.families.lock().unwrap().push(family);
+        self.0.families.update(|families| families.push(family));
         let ip = IpAddress::from(Ipv4Addr::new(10, 79, 0, 2));
         if ip.family() != family {
             return None;
         }
-        let mut address = self.0.address.lock().unwrap().clone()?;
+        let mut address = self.0.address.read(Clone::clone)?;
         address.set_resolved_ip(ip);
-        self.0.calls.lock().unwrap().push((family, address.clone()));
+        self.0
+            .calls
+            .update(|calls| calls.push((family, address.clone())));
         Some(address)
     }
     fn error(&self) -> i32 {
         if let Some(context) = TaskQueueContext::current() {
-            self.0.query_contexts.lock().unwrap().push(context);
+            self.0
+                .query_contexts
+                .update(|contexts| contexts.push(context));
         }
-        self.0.errors_queried.fetch_add(1, Ordering::SeqCst);
+        self.0.errors_queried.increment(Ordering::SeqCst);
         self.0.error.load(Ordering::SeqCst)
     }
 }
 struct Resolver {
-    observed: Arc<Observed>,
+    observed: Shared<Observed>,
     result: DnsResolverResult,
 }
 impl AsyncDnsResolver for Resolver {
@@ -74,12 +80,14 @@ impl AsyncDnsResolver for Resolver {
         family: AddressFamily,
         completion: DnsResolutionCompletion,
     ) {
-        *self.observed.address.lock().unwrap() = Some(address);
-        self.observed.pending.lock().unwrap().push((
-            family,
-            TaskQueueContext::current().expect("request must have a native queue"),
-            completion,
-        ));
+        self.observed.address.update(|saved| *saved = Some(address));
+        self.observed.pending.update(|pending| {
+            pending.push((
+                family,
+                TaskQueueContext::current().expect("request must have a native queue"),
+                completion,
+            ));
+        });
     }
     fn result(&self) -> DnsResolverResult {
         self.result.clone()
@@ -87,16 +95,16 @@ impl AsyncDnsResolver for Resolver {
 }
 impl Drop for Resolver {
     fn drop(&mut self) {
-        self.observed.dropped.fetch_add(1, Ordering::SeqCst);
+        self.observed.dropped.increment(Ordering::SeqCst);
         if self.observed.drop_point == DropPoint::Resolver {
             panic_payload::raise();
         }
     }
 }
-struct Factory(Arc<Observed>);
+struct Factory(Shared<Observed>);
 impl Drop for Factory {
     fn drop(&mut self) {
-        self.0.factory_dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.factory_dropped.increment(Ordering::SeqCst);
         if self.0.drop_point == DropPoint::Factory {
             panic_payload::raise();
         }
@@ -104,7 +112,7 @@ impl Drop for Factory {
 }
 impl AsyncDnsResolverFactoryProvider for Factory {
     fn create(&self) -> Box<dyn AsyncDnsResolver> {
-        self.0.created.fetch_add(1, Ordering::SeqCst);
+        self.0.created.increment(Ordering::SeqCst);
         Box::new(Resolver {
             observed: self.0.clone(),
             result: DnsResolverResult::from_provider(ResultProvider(self.0.clone())),
@@ -118,9 +126,10 @@ fn callable_result_preserves_family_hostname_port_and_signed_errors() {
     send_sync::<DnsResolverResult>();
     send_sync::<DnsResolutionCompletion>();
     send_sync::<AsyncDnsResolverFactory>();
-    let observed = Arc::new(Observed::default());
-    *observed.address.lock().unwrap() =
-        Some(SocketAddress::from_host(b"dns.example.invalid", 3478));
+    let observed = Shared::<Observed>::default();
+    observed.address.update(|address| {
+        *address = Some(SocketAddress::from_host(b"dns.example.invalid", 3478));
+    });
     let product = Factory(observed.clone()).create();
     let result = product.result();
     let retained = result.clone();
@@ -143,14 +152,16 @@ fn callable_result_preserves_family_hostname_port_and_signed_errors() {
         address.ip_address(),
         IpAddress::from(Ipv4Addr::new(10, 79, 0, 2))
     );
-    assert_eq!(
-        *observed.families.lock().unwrap(),
-        [
-            AddressFamily::Ipv6,
-            AddressFamily::Other(-97),
-            AddressFamily::Ipv4
-        ]
-    );
+    observed.families.read(|families| {
+        assert_eq!(
+            families.as_slice(),
+            [
+                AddressFamily::Ipv6,
+                AddressFamily::Other(-97),
+                AddressFamily::Ipv4
+            ]
+        );
+    });
     for family in [
         AddressFamily::Unspecified,
         AddressFamily::Ipv4,
@@ -251,7 +262,7 @@ fn run_native_dns(drop_point: DropPoint) {
         .unwrap()
         .to_owned();
     for retire_before_delivery in [false, true] {
-        let observed = Arc::new(Observed {
+        let observed = Shared::new(Observed {
             drop_point,
             ..Observed::default()
         });
@@ -279,11 +290,11 @@ fn run_native_dns(drop_point: DropPoint) {
         );
         for _ in 0..16 {
             world.pump(256);
-            if !observed.pending.lock().unwrap().is_empty() {
+            if !observed.pending.read(Vec::is_empty) {
                 break;
             }
         }
-        let pending = std::mem::take(&mut *observed.pending.lock().unwrap());
+        let pending = observed.pending.update(std::mem::take);
         assert!(
             !pending.is_empty(),
             "native hostname candidate resolution did not use the injected DNS factory"
@@ -299,10 +310,10 @@ fn run_native_dns(drop_point: DropPoint) {
             .iter()
             .map(|(_, context, _)| context.clone())
             .collect();
-        let original = observed.address.lock().unwrap().clone().unwrap();
+        let original = observed.address.read(Clone::clone).unwrap();
         assert_eq!(original.hostname(), b"async-dns.example.invalid");
         assert_eq!(original.port(), 3478);
-        assert_eq!(observed.errors_queried.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.errors_queried.get(Ordering::SeqCst), 0);
         if retire_before_delivery {
             drop(dns);
             peer.close().unwrap();
@@ -316,8 +327,8 @@ fn run_native_dns(drop_point: DropPoint) {
                 );
             }
             assert_eq!(
-                observed.created.load(Ordering::SeqCst),
-                observed.dropped.load(Ordering::SeqCst)
+                observed.created.get(Ordering::SeqCst),
+                observed.dropped.get(Ordering::SeqCst)
             );
         } else {
             for (_, origin, completion) in pending {
@@ -327,50 +338,49 @@ fn run_native_dns(drop_point: DropPoint) {
                     .unwrap();
             }
             assert_eq!(
-                observed.errors_queried.load(Ordering::SeqCst),
+                observed.errors_queried.get(Ordering::SeqCst),
                 0,
                 "completion must neither query nor notify inline"
             );
             for _ in 0..16 {
                 world.pump(256);
-                if observed.errors_queried.load(Ordering::SeqCst) != 0 {
+                if observed.errors_queried.get(Ordering::SeqCst) != 0 {
                     break;
                 }
             }
-            assert!(observed.errors_queried.load(Ordering::SeqCst) != 0);
-            assert_eq!(
-                *observed.families.lock().unwrap(),
-                [AddressFamily::Ipv6, AddressFamily::Ipv4].repeat(origins.len()),
-                "native candidate consumers prefer IPv6 and fall back to IPv4"
-            );
-            assert!(
-                observed
-                    .query_contexts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|query| origins
+            assert!(observed.errors_queried.get(Ordering::SeqCst) != 0);
+            observed.families.read(|families| {
+                assert_eq!(
+                    families.as_slice(),
+                    [AddressFamily::Ipv6, AddressFamily::Ipv4].repeat(origins.len()),
+                    "native candidate consumers prefer IPv6 and fall back to IPv4"
+                );
+            });
+            observed.query_contexts.read(|contexts| {
+                assert!(
+                    contexts.iter().all(|query| origins
                         .iter()
                         .any(|origin| origin.identity() == query.identity())),
-                "notification and result queries must run on the requesting native queue"
-            );
-            let calls = observed.calls.lock().unwrap();
-            assert!(
-                !calls.is_empty(),
-                "native resolver result must be queried, not converted to an unrelated snapshot"
-            );
-            assert!(
-                calls
-                    .iter()
-                    .all(|(family, address)| *family == address.family()
-                        && address.hostname() == original.hostname()
-                        && address.port() == original.port())
-            );
-            drop(calls);
+                    "notification and result queries must run on the requesting native queue"
+                );
+            });
+            observed.calls.read(|calls| {
+                assert!(
+                    !calls.is_empty(),
+                    "native resolver result must be queried, not converted to an unrelated snapshot"
+                );
+                assert!(
+                    calls
+                        .iter()
+                        .all(|(family, address)| *family == address.family()
+                            && address.hostname() == original.hostname()
+                            && address.port() == original.port())
+                );
+            });
             let dropped_with_panic = (drop_point == DropPoint::Resolver
-                && observed.dropped.load(Ordering::SeqCst) != 0)
+                && observed.dropped.get(Ordering::SeqCst) != 0)
                 || (drop_point == DropPoint::Result
-                    && observed.result_dropped.load(Ordering::SeqCst) != 0);
+                    && observed.result_dropped.get(Ordering::SeqCst) != 0);
             assert_eq!(
                 dns.has_failed(),
                 dropped_with_panic,
@@ -380,15 +390,15 @@ fn run_native_dns(drop_point: DropPoint) {
             peer.close().unwrap();
             drop(peer);
             assert_eq!(
-                observed.created.load(Ordering::SeqCst),
-                observed.dropped.load(Ordering::SeqCst)
+                observed.created.get(Ordering::SeqCst),
+                observed.dropped.get(Ordering::SeqCst)
             );
         }
         world.pump(256);
-        assert_eq!(observed.factory_dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(observed.factory_dropped.get(Ordering::SeqCst), 1);
         assert_eq!(
-            observed.result_dropped.load(Ordering::SeqCst),
-            observed.created.load(Ordering::SeqCst)
+            observed.result_dropped.get(Ordering::SeqCst),
+            observed.created.get(Ordering::SeqCst)
         );
     }
     remote.close().unwrap();

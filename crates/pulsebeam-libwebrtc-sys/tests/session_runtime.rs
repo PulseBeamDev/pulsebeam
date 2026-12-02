@@ -90,10 +90,10 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
     }
     let operation = session.create_offer(peer, false).unwrap();
     let offer = loop {
-        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap() {
-            if done.operation_id == operation {
-                break done.result.unwrap().expect("native offer");
-            }
+        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap()
+            && done.operation_id == operation
+        {
+            break done.result.unwrap().expect("native offer");
         }
         progress();
     };
@@ -101,11 +101,11 @@ fn application<R: SessionRuntime>(runtime: R, mut progress: impl FnMut()) -> Ses
     assert!(offer.sdp.contains("m=video "));
     let operation = session.set_local_description(peer, offer.clone()).unwrap();
     loop {
-        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap() {
-            if done.operation_id == operation {
-                done.result.unwrap();
-                break;
-            }
+        if let Some(SessionEvent::OperationComplete(done)) = session.try_peer_event(peer).unwrap()
+            && done.operation_id == operation
+        {
+            done.result.unwrap();
+            break;
         }
         progress();
     }
