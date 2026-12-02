@@ -1,3 +1,4 @@
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::{
     future::Future,
     io,
@@ -101,6 +102,72 @@ impl RunnableJoin {
             io::ErrorKind::Interrupted,
             "executor stopped before runnable retirement",
         )
+    }
+}
+
+#[derive(Debug)]
+pub enum RunnableRetirement {
+    /// The owner and its receive lanes were dropped, even if execution failed.
+    Joined(io::Result<()>),
+    /// The executor did not acknowledge retirement.
+    Lost,
+}
+
+/// Routes joined retirement to the logical owner without scanning idle joins.
+/// Tags are assigned by the caller and must identify exact incarnations.
+pub struct RunnableJoins<K> {
+    joins: FuturesUnordered<TaggedJoin<K>>,
+    ready: Option<(K, RunnableRetirement)>,
+}
+
+impl<K> Default for RunnableJoins<K> {
+    fn default() -> Self {
+        Self {
+            joins: FuturesUnordered::new(),
+            ready: None,
+        }
+    }
+}
+
+impl<K: Copy + Unpin> RunnableJoins<K> {
+    pub fn track(&mut self, key: K, join: RunnableJoin) {
+        self.joins.push(TaggedJoin { key, join });
+    }
+
+    /// Wait without consuming the acknowledged owner. Empty sets stay pending.
+    pub async fn readable(&mut self) {
+        if self.ready.is_none() {
+            self.ready = self.joins.next().await;
+            if self.ready.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<(K, RunnableRetirement)> {
+        self.ready
+            .take()
+            .or_else(|| self.joins.next().now_or_never().flatten())
+    }
+}
+
+struct TaggedJoin<K> {
+    key: K,
+    join: RunnableJoin,
+}
+
+impl<K: Copy + Unpin> Future for TaggedJoin<K> {
+    type Output = (K, RunnableRetirement);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let result = std::task::ready!(Pin::new(&mut self.join.0).poll(cx));
+        Poll::Ready((
+            self.key,
+            match result {
+                Ok(exit) => RunnableRetirement::Joined(exit),
+                Err(_) => RunnableRetirement::Lost,
+            },
+        ))
     }
 }
 

@@ -979,7 +979,7 @@ impl ShardWorker {
                 self.core.on_tcp_ingress(event);
             }
         }
-        Ok(())
+        self.core.rtc_owner_health()
     }
 
     /// Hand this tick's topology events to the controller without dropping

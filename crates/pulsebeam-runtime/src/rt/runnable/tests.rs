@@ -264,8 +264,8 @@ fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
                 },
             )
         };
-        let (_bootstrap_route, bootstrap) = probe();
-        let _bootstrap_join = executor.spawn_runnable_on(0, 0, bootstrap).await.unwrap();
+        let (bootstrap_route, bootstrap) = probe();
+        let bootstrap_join = executor.spawn_runnable_on(0, 0, bootstrap).await.unwrap();
         let registrar = executor.runnable_registrar();
         assert_eq!(
             registrar
@@ -290,18 +290,35 @@ fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
             registrar.try_register_on(0, probe().1).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
-        let mut joined = first.into_join();
-        assert!(joined.try_join().is_none());
-        std::future::poll_fn(|cx| {
-            assert!(std::pin::pin!(joined.wait()).poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
+        let mut joins = RunnableJoins::default();
+        joins.track(0, bootstrap_join);
+        joins.track(first_id, first.into_join());
+        assert!(joins.try_recv().is_none());
+        assert!(
+            futures_lite::future::poll_once(joins.readable())
+                .await
+                .is_none()
+        );
         route.try_send(Request::Stop).unwrap();
-        joined.wait().await.unwrap();
+        joins.readable().await;
+        let (id, result) = joins.try_recv().unwrap();
+        assert_eq!(id, first_id);
+        assert!(matches!(result, RunnableRetirement::Joined(Ok(()))));
+        assert!(joins.try_recv().is_none());
+
         let (_next_route, next) = probe();
         let second = registrar.try_register_on(0, next).unwrap();
         assert!(second.id() > first_id);
+        bootstrap_route.send(Request::Stop).await.unwrap();
+        joins.readable().await;
+        let (id, result) = joins.try_recv().unwrap();
+        assert_eq!(id, 0);
+        assert!(matches!(result, RunnableRetirement::Joined(Ok(()))));
+        assert!(
+            futures_lite::future::poll_once(joins.readable())
+                .await
+                .is_none()
+        );
         executor.finish().await.unwrap();
         assert_eq!(
             second.into_join().join().await.unwrap_err().kind(),
@@ -312,6 +329,28 @@ fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
             io::ErrorKind::Interrupted
         );
     });
+}
+
+#[test]
+fn dropped_retirement_receipt_does_not_confirm_an_exit() {
+    let (failure, failed) = oneshot::channel();
+    let (abandoned, lost) = oneshot::channel();
+    let mut joins = RunnableJoins::default();
+    joins.track(1, RunnableJoin(failed));
+    joins.track(2, RunnableJoin(lost));
+
+    drop(abandoned);
+    assert!(matches!(
+        joins.try_recv(),
+        Some((2, RunnableRetirement::Lost))
+    ));
+    failure
+        .send(Err(io::ErrorKind::Interrupted.into()))
+        .unwrap();
+    assert!(matches!(
+        joins.try_recv(),
+        Some((1, RunnableRetirement::Joined(Err(error)))) if error.kind() == io::ErrorKind::Interrupted
+    ));
 }
 
 #[test]

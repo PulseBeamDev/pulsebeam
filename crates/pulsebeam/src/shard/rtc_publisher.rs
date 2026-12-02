@@ -63,8 +63,6 @@ pub(super) struct PublisherLink {
     recycle: mailbox::Sender<PublisherOutput>,
     stop: CancellationToken,
     writers: Vec<WriterRetirement>,
-    join: RunnableJoin,
-    joined: bool,
 }
 
 impl PublisherLink {
@@ -75,7 +73,7 @@ impl PublisherLink {
         clock: Option<Snapshot>,
         output: mailbox::Sender<PublisherOutput>,
         take: impl FnOnce() -> Option<Connection>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, RunnableJoin)> {
         let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
         let (control, commands) = mailbox::bounded(INPUT_CAPACITY);
         let (recycle, return_path) = mailbox::bounded(NonZeroUsize::MIN);
@@ -103,15 +101,16 @@ impl PublisherLink {
                 exited: false,
             })
         })?;
-        Ok(Self {
-            ingress,
-            control,
-            recycle,
-            stop,
-            writers,
-            join: registration.into_join(),
-            joined: false,
-        })
+        Ok((
+            Self {
+                ingress,
+                control,
+                recycle,
+                stop,
+                writers,
+            },
+            registration.into_join(),
+        ))
     }
 
     pub(super) fn ingress(&mut self, input: RtcIngress) -> bool {
@@ -151,27 +150,6 @@ impl PublisherLink {
         self.recycle.close();
         for writer in &self.writers {
             writer.cancel();
-        }
-    }
-
-    pub(super) fn joined(&mut self) -> bool {
-        if !self.joined
-            && let Some(result) = self.join.try_join()
-        {
-            if let Err(error) = result {
-                tracing::warn!(%error, "RTC publisher owner's execution ended");
-            }
-            self.joined = true;
-        }
-        self.joined
-    }
-
-    pub(super) async fn wait_join(&mut self) {
-        if !self.joined {
-            if let Err(error) = self.join.wait().await {
-                tracing::warn!(%error, "RTC publisher owner's execution ended");
-            }
-            self.joined = true;
         }
     }
 

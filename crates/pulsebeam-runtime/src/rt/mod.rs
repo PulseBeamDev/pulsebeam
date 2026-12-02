@@ -16,7 +16,10 @@ pub use monitor::monitor;
 mod process;
 pub mod readiness;
 mod runnable;
-pub use runnable::{RunnableIo, RunnableJoin, RunnableRegistration, RunnableService};
+pub use runnable::{
+    RunnableIo, RunnableJoin, RunnableJoins, RunnableRegistration, RunnableRetirement,
+    RunnableService,
+};
 
 pub use config::{ExecutionConfig, Profile};
 pub use executor::{

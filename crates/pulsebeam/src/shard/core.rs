@@ -99,6 +99,7 @@ struct RegisteredPublisher {
     who: crate::shard::events::ParticipantBinding,
     address: NodeTransportAddress,
     link: PublisherLink,
+    joined: bool,
     retiring: bool,
     closed_announced: bool,
     dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
@@ -109,6 +110,8 @@ struct PublisherPath {
     worker: usize,
     output: mailbox::Receiver<PublisherOutput>,
     to_shard: mailbox::Sender<PublisherOutput>,
+    joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
+    lost_owner: Option<crate::entity::ConnectionId>,
     owner: Option<RegisteredPublisher>,
     deferred_promotion: Option<(ParticipantHandle, FabricSourceHandle)>,
     udp: Option<Box<GsoSendBatch>>,
@@ -130,14 +133,33 @@ impl PublisherPath {
         self.udp.as_ref()?.next_deadline(now)
     }
 
-    async fn readable(&mut self) -> bool {
-        if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.closed_announced) {
-            pulsebeam_runtime::select! {
-                () = owner.link.wait_join() => true,
-                ready = self.output.readable() => ready,
+    fn collect_retirements(&mut self) {
+        use pulsebeam_runtime::rt::RunnableRetirement;
+        while let Some((who, retirement)) = self.joins.try_recv() {
+            let Some(owner) = self.owner.as_mut().filter(|owner| {
+                owner.who.handle == who.handle && owner.who.connection_id == who.connection_id
+            }) else {
+                continue;
+            };
+            match retirement {
+                RunnableRetirement::Joined(result) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "RTC owner's execution ended");
+                    }
+                    owner.joined = true;
+                }
+                RunnableRetirement::Lost => {
+                    owner.link.stop();
+                    self.lost_owner = Some(who.connection_id);
+                }
             }
-        } else {
-            self.output.readable().await
+        }
+    }
+
+    async fn readable(&mut self) -> bool {
+        pulsebeam_runtime::select! {
+            () = self.joins.readable() => true,
+            ready = self.output.readable() => ready,
         }
     }
 }
@@ -187,6 +209,8 @@ impl ShardCore {
             worker,
             output,
             to_shard,
+            joins: Default::default(),
+            lost_owner: None,
             owner: None,
             deferred_promotion: None,
             udp: None,
@@ -808,12 +832,29 @@ impl ShardCore {
         self.updates.apply(&mut self.execution, budget)
     }
 
+    pub(super) fn rtc_owner_health(&self) -> std::io::Result<()> {
+        if let Some(connection) = self
+            .execution
+            .publisher_path
+            .as_ref()
+            .and_then(|path| path.lost_owner)
+        {
+            return Err(std::io::Error::other(format!(
+                "RTC owner {connection} lost its retirement acknowledgment"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn update_readable(&mut self) -> bool {
         let Some(path) = &mut self.execution.publisher_path else {
             return self.updates.readable().await;
         };
-        if let Some(owner) = path.owner.as_mut().filter(|owner| owner.retiring) {
-            owner.link.wait_join().await;
+        if let Some(owner) = path.owner.as_ref().filter(|owner| owner.retiring) {
+            if !owner.joined {
+                path.joins.readable().await;
+                return true;
+            }
             if let Some(writer) = owner.link.writer().or_else(|| {
                 owner
                     .dependent_writers
@@ -1303,7 +1344,7 @@ impl ShardExecution {
             .global_clock
             .as_ref()
             .map(|clock| clock.snapshot().clone());
-        let Ok(link) = PublisherLink::register(
+        let Ok((link, join)) = PublisherLink::register(
             &path.registrar,
             path.worker,
             who,
@@ -1314,10 +1355,12 @@ impl ShardExecution {
             return;
         };
         self.timers.cancel(handle);
+        path.joins.track(who, join);
         path.owner = Some(RegisteredPublisher {
             who,
             address,
             link,
+            joined: false,
             retiring: false,
             closed_announced: false,
             dependent_writers: Vec::new(),
@@ -1333,13 +1376,17 @@ impl ShardExecution {
         let Some(path) = &mut self.publisher_path else {
             return;
         };
+        path.collect_retirements();
+        if path.lost_owner.is_some() {
+            return;
+        }
         let Some(udp) = &mut path.udp else {
             return;
         };
         // Retained output is read after join, so a final authentication cannot
         // be enqueued behind the terminal marker.
         let closing = path.owner.as_mut().and_then(|owner| {
-            if owner.retiring || owner.closed_announced || !owner.link.joined() {
+            if owner.retiring || owner.closed_announced || !owner.joined {
                 return None;
             }
             owner.closed_announced = true;
@@ -2442,10 +2489,14 @@ impl ShardExecution {
         let Some(path) = &mut self.publisher_path else {
             return true;
         };
-        let Some(owner) = path.owner.as_mut().filter(|owner| owner.retiring) else {
+        path.collect_retirements();
+        if path.lost_owner.is_some() {
+            return false;
+        }
+        let Some(owner) = path.owner.as_ref().filter(|owner| owner.retiring) else {
             return true;
         };
-        if !owner.link.joined()
+        if !owner.joined
             || owner.link.writer().is_some()
             || owner
                 .dependent_writers
