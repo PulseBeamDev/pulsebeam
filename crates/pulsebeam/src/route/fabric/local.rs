@@ -28,12 +28,13 @@ use crate::keys::ParticipantHandle;
 mod reliable;
 pub(crate) use pulsebeam_fabric::media::{
     expectation::{DataExpectation, PropagationOutcome},
+    reliable::{
+        DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError, ExpectationWrite,
+        ReceiptAcceptance,
+    },
     repair::{RepairAdmission, RepairFragment, RepairRequest},
 };
-pub(crate) use reliable::{
-    DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError, ExpectationWrite,
-    PropagationStep, ReceiptAcceptance, ShardDataCohort,
-};
+pub(crate) use reliable::{PropagationStep, ShardDataCohort};
 
 slotmap::new_key_type! {
     pub struct FabricBranchHandle;
@@ -830,9 +831,13 @@ impl SourceFanout {
         if self.fenced {
             return None;
         }
-        self.expectations
-            .as_ref()?
-            .shard_repair_window(now, route, repair)
+        self.expectations.as_ref()?.shard_repair_window(
+            now,
+            route,
+            repair.binding,
+            &repair.receiver,
+            repair.request.fragment,
+        )
     }
 
     pub(crate) fn send_initial_shard_notices(

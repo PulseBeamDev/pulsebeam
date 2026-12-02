@@ -9,6 +9,7 @@ const GAP_LIMIT: usize = 16;
 
 pub mod dependency;
 pub mod expectation;
+pub mod reliable;
 pub mod repair;
 
 /// Source-scoped reduction of refresh requests from authorized branches.

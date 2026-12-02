@@ -1,6 +1,6 @@
 use std::{cmp::Ordering, num::NonZeroU64};
 
-use pulsebeam_fabric::media::expectation;
+use pulsebeam_fabric::media::{expectation, reliable::ShardNotice};
 use pulsebeam_runtime::time::Instant;
 
 use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
@@ -40,13 +40,7 @@ pub(crate) struct ShardDataReady {
     pub(crate) reference: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ShardDataExpectation {
-    pub(crate) binding: ShardBinding,
-    pub(crate) unit: local::DataExpectation,
-    pub(crate) expires: Instant,
-    pub(crate) receivers: Box<[ShardDataReceiver]>,
-}
+pub(crate) type ShardDataExpectation = ShardNotice<ShardBinding, ShardDataReceiver>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReceipt {
