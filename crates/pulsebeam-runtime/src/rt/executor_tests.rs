@@ -591,10 +591,13 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
     let mut executor = DataExecutor {
         config: ExecutionConfig::new(Profile::ThreadPerCore, 1, 1),
         started: HashSet::new(),
+        next_runnable_id: Arc::new(AtomicUsize::new(FIRST_REGISTERED_ID)),
         control: None,
         workers: vec![Worker {
-            commands,
-            slots: Arc::new(Semaphore::new(2)),
+            control: WorkerControl {
+                commands,
+                slots: Arc::new(Semaphore::new(2)),
+            },
             thread: None,
         }],
         local: JoinSet::new(),
@@ -618,6 +621,70 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
         Ok(Command::Start { id: 0, .. })
     ));
     assert!(incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
+    let (commands, mut incoming) = mpsc::channel(1);
+    let slots = Arc::new(Semaphore::new(2));
+    let registrar = RunnableRegistrar {
+        workers: Arc::new([WorkerControl {
+            commands,
+            slots: slots.clone(),
+        }]),
+        next_id: Arc::new(AtomicUsize::new(usize::MAX - 2)),
+        shutdown: CancellationToken::new(),
+    };
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let probe = || Probe {
+        inbox: mpsc::channel(1).1,
+        observed: mpsc::unbounded_channel().0,
+        dropped: dropped.clone(),
+        deadline: Instant::now(),
+        timer_fired: false,
+    };
+    let mut first = registrar.try_register_on(0, probe()).unwrap();
+    let mut started = Box::pin(first.wait_started());
+    assert!(futures::poll!(&mut started).is_pending());
+    drop(started);
+    assert_eq!(
+        registrar.try_register_on(0, probe()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(slots.available_permits(), 1);
+    let Command::Start {
+        id,
+        factory,
+        slot,
+        ready,
+    } = incoming.try_recv().unwrap()
+    else {
+        panic!("expected a start after canceling the wait");
+    };
+    assert_eq!(id, first.id());
+    ready.send(Ok(())).unwrap();
+    first.wait_started().await.unwrap();
+
+    let clone = registrar.clone();
+    let second = clone.try_register_on(0, probe()).unwrap();
+    assert_eq!(second.id(), usize::MAX - 1);
+    let second_command = incoming.try_recv().unwrap();
+    assert_eq!(
+        registrar.try_register_on(0, probe()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop((factory, slot, second_command));
+    assert_eq!(slots.available_permits(), 2);
+    assert_eq!(
+        registrar
+            .try_register_on(0, probe())
+            .unwrap_err()
+            .to_string(),
+        "runnable service IDs exhausted"
+    );
+    assert_eq!(slots.available_permits(), 2);
+    assert!(incoming.try_recv().is_err());
+    assert_eq!(dropped.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]

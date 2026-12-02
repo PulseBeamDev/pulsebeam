@@ -153,23 +153,7 @@ async fn exercise(config: ExecutionConfig) {
     // Virtual time proves wake-up at the retained deadline. The native variant
     // leaves the same deadline outstanding to avoid a wall-clock timing race.
     let deadline = Instant::now() + Duration::from_secs(if cfg!(feature = "sim") { 2 } else { 60 });
-    let owner = executor
-        .spawn_runnable_on(
-            0,
-            0,
-            Probe {
-                commands,
-                work: Some(ProtectedOutput {
-                    staged,
-                    input: accepted,
-                    feedback: pending_feedback,
-                    deadline: Some(deadline),
-                }),
-                events,
-            },
-        )
-        .await
-        .unwrap();
+    let registrar = executor.runnable_registrar();
     let neighbour = executor
         .spawn_runnable_on(
             1,
@@ -182,6 +166,24 @@ async fn exercise(config: ExecutionConfig) {
         )
         .await
         .unwrap();
+    let mut owner = registrar
+        .try_register_on(
+            0,
+            Probe {
+                commands,
+                work: Some(ProtectedOutput {
+                    staged,
+                    input: accepted,
+                    feedback: pending_feedback,
+                    deadline: Some(deadline),
+                }),
+                events,
+            },
+        )
+        .unwrap();
+    owner.wait_started().await.unwrap();
+    let owner_id = owner.id();
+    let owner = owner.into_join();
     let migration = executor.migration_handle().unwrap();
     let before = async {
         to_owner.try_send(Request::Ping(1)).unwrap();
@@ -191,7 +193,7 @@ async fn exercise(config: ExecutionConfig) {
         source
     }
     .await;
-    let (moved, neighbour_thread) = tokio::join!(migration.move_service(0, 1), async {
+    let (moved, neighbour_thread) = tokio::join!(migration.move_service(owner_id, 1), async {
         for nonce in 0..8 {
             to_neighbour.send(Request::Ping(nonce)).await.unwrap();
             assert_eq!(stationary.recv().await, Some(Event::Pulse(nonce, before)));
@@ -199,7 +201,7 @@ async fn exercise(config: ExecutionConfig) {
         before
     });
     moved.unwrap();
-    placement(&migration, 0, 1, 1).await;
+    placement(&migration, owner_id, 1, 1).await;
     placement(&migration, 1, 0, 0).await;
     to_owner.try_send(Request::Ping(2)).unwrap();
     let Some(Event::Pulse(2, destination)) = observed.recv().await else {
@@ -219,7 +221,11 @@ async fn exercise(config: ExecutionConfig) {
     to_owner.try_send(Request::Stop).unwrap();
     owner.join().await.unwrap();
     assert_eq!(
-        migration.move_service(0, 0).await.unwrap_err().kind(),
+        migration
+            .move_service(owner_id, 0)
+            .await
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::NotFound
     );
     assert!(matches!(input.try_send(45), Err(TrySendError::Closed(45))));
@@ -235,6 +241,63 @@ async fn exercise(config: ExecutionConfig) {
         neighbour.join().await.unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
+}
+
+#[test]
+fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
+    #[cfg(not(feature = "sim"))]
+    let config = ExecutionConfig::default();
+    #[cfg(feature = "sim")]
+    let config = ExecutionConfig::on_current_runtime(1);
+    run_local(test_host_ip("192.168.250.191"), async move {
+        let mut executor = DataExecutor::new_with_extra_slots(config, CancellationToken::new(), 1)
+            .await
+            .unwrap();
+        let probe = || {
+            let (send, commands) = bounded(NonZeroUsize::MIN);
+            (
+                send,
+                Probe {
+                    commands,
+                    work: None,
+                    events: mpsc::channel(1).0,
+                },
+            )
+        };
+        let (_bootstrap_route, bootstrap) = probe();
+        let _bootstrap_join = executor.spawn_runnable_on(0, 0, bootstrap).await.unwrap();
+        let registrar = executor.runnable_registrar();
+        let (route, runnable) = probe();
+        let mut first = registrar.try_register_on(0, runnable).unwrap();
+        first.wait_started().await.unwrap();
+        let first_id = first.id();
+        assert_eq!(
+            executor
+                .spawn_runnable_on(first_id, 0, probe().1)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            registrar.try_register_on(0, probe().1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        route.try_send(Request::Stop).unwrap();
+        first.into_join().join().await.unwrap();
+        let (_next_route, next) = probe();
+        let second = registrar.try_register_on(0, next).unwrap();
+        assert!(second.id() > first_id);
+        executor.finish().await.unwrap();
+        assert_eq!(
+            second.into_join().join().await.unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            registrar.try_register_on(0, probe().1).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    });
 }
 
 #[test]

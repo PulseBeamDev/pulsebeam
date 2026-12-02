@@ -1,5 +1,6 @@
 use super::{
-    ExecutionConfig, ManagedService, Profile, RunnableJoin, RunnableService, Service,
+    ExecutionConfig, ManagedService, Profile, RunnableJoin, RunnableRegistration, RunnableService,
+    Service,
     managed::ServiceFuture,
     migration_ownership::{
         MoveStamp, Runnable, Transit, accepts_move, matches_move, next_generation,
@@ -11,6 +12,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -109,6 +114,8 @@ struct Pending {
 
 type Factory = Box<dyn FnOnce() -> io::Result<ServiceFuture> + Send>;
 const CONTROL_CAPACITY: usize = 64;
+// Keep runtime-assigned IDs disjoint from caller-assigned bootstrap IDs.
+const FIRST_REGISTERED_ID: usize = 1 << (usize::BITS - 1);
 
 struct MoveRequest {
     stamp: MoveStamp,
@@ -270,7 +277,9 @@ async fn worker_loop(
     }
     let _cancel_on_exit = CancelOnExit(shutdown.clone());
     let mut residents = HashMap::<usize, Resident>::new();
-    let mut retired = HashMap::<usize, u64>::new();
+    // Only one move can be outstanding. Fence a duplicate of the outgoing move
+    // without keeping a tombstone for every runnable this worker ever hosted.
+    let mut last_departure: Option<MoveStamp> = None;
     let mut tasks = JoinSet::<Departure>::new();
     let mut samples = JoinSet::<Option<WorkerSnapshot>>::new();
     let result = loop {
@@ -305,7 +314,7 @@ async fn worker_loop(
                         install(owner, &mut residents, &mut tasks, &shutdown);
                         let _ = events.send(Event::Rejected(stamp)).await;
                     } else {
-                        retired.insert(id, stamp.generation);
+                        last_departure = Some(stamp);
                         request.delivery.send(Command::Arrive(Arrival {
                             owner,
                             rollback: Some(request.rollback),
@@ -316,7 +325,7 @@ async fn worker_loop(
                     departure.owner.retire();
                     if let Some(joined) = joined {
                         if events.send(Event::Retired { id, worker, joined, result: departure.result }).await.is_err() {
-                            break Err(io::Error::other("execution coordinator stopped during retirement"));
+                            break coordinator_stopped(&shutdown, "execution coordinator stopped during retirement");
                         }
                         continue;
                     }
@@ -328,14 +337,14 @@ async fn worker_loop(
             }
             Some(result) = samples.join_next() => {
                 match result {
-                    Ok(Some(snapshot)) => { if events.send(Event::Snapshot(snapshot)).await.is_err() { break Err(io::Error::other("execution coordinator stopped")); } }
+                    Ok(Some(snapshot)) => { if events.send(Event::Snapshot(snapshot)).await.is_err() { break coordinator_stopped(&shutdown, "execution coordinator stopped during sampling"); } }
                     Ok(None) => {}
                     Err(error) => break Err(io::Error::other(error)),
                 }
             }
             command = commands.recv() => match command {
                 Some(Command::Start {id, factory, slot, ready}) => {
-                    if residents.contains_key(&id) || retired.contains_key(&id) {
+                    if residents.contains_key(&id) {
                         let _ = ready.send(Err(io::Error::other("duplicate service identity")));
                         continue;
                     }
@@ -343,7 +352,7 @@ async fn worker_loop(
                         Ok(future) => {
                             install(Runnable::initial(id, worker, future, slot), &mut residents, &mut tasks, &shutdown);
                             if events.send(Event::Started { id, worker, ready }).await.is_err() {
-                                break Err(io::Error::other("execution coordinator stopped during start"));
+                                break coordinator_stopped(&shutdown, "execution coordinator stopped during start");
                             }
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
@@ -363,11 +372,13 @@ async fn worker_loop(
                                 break Err(io::Error::other("arrived owner does not belong to this worker"));
                             };
                             let event = if returning { Event::Rejected(stamp) } else { Event::Moved(stamp) };
-                            retired.remove(&id);
+                            if last_departure.is_some_and(|previous| previous.id == id) {
+                                last_departure = None;
+                            }
                             drop(arrival.rollback);
                             install(owner, &mut residents, &mut tasks, &shutdown);
                             if events.send(event).await.is_err() {
-                                break Err(io::Error::other("execution coordinator stopped during handoff"));
+                                break coordinator_stopped(&shutdown, "execution coordinator stopped during handoff");
                             }
                         }
                         Err(error) => {
@@ -382,7 +393,7 @@ async fn worker_loop(
                 }
                 Some(Command::Move(request)) => {
                     let stamp @ MoveStamp { id, generation, .. } = request.stamp;
-                    if retired.get(&id).is_some_and(|retired| generation <= *retired)
+                    if last_departure.is_some_and(|previous| previous.id == id && generation <= previous.generation)
                         || residents.get(&id).is_some_and(|resident| resident.moving && resident.generation == generation) { continue; }
                     let valid = residents.get(&id).is_some_and(|resident| {
                         !resident.moving && accepts_move(id, worker, resident.generation, stamp)
@@ -424,24 +435,105 @@ async fn worker_loop(
     };
     shutdown.cancel();
     commands.close();
-    while commands.try_recv().is_ok() {}
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     samples.abort_all();
     while samples.join_next().await.is_some() {}
+    // A producer may have reserved mailbox space just before close. Drain
+    // after aborting the envelopes, which can themselves hold move reservations.
+    while commands.recv().await.is_some() {}
     result
 }
 
-struct Worker {
+fn coordinator_stopped(shutdown: &CancellationToken, message: &'static str) -> io::Result<()> {
+    if shutdown.is_cancelled() {
+        Ok(())
+    } else {
+        Err(io::Error::other(message))
+    }
+}
+
+#[derive(Clone)]
+struct WorkerControl {
     commands: mpsc::Sender<Command>,
-    slots: std::sync::Arc<Semaphore>,
+    slots: Arc<Semaphore>,
+}
+
+impl WorkerControl {
+    fn reserve_slot(&self) -> io::Result<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "data worker has no service slots",
+            )
+        })
+    }
+}
+
+struct Worker {
+    control: WorkerControl,
     thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+}
+
+/// Cloneable admission access to an already running executor. Does not own its lifetime.
+#[derive(Clone)]
+pub struct RunnableRegistrar {
+    workers: Arc<[WorkerControl]>,
+    next_id: Arc<AtomicUsize>,
+    shutdown: CancellationToken,
+}
+
+impl RunnableRegistrar {
+    /// Enqueue a runnable on `worker`, reserving its initial resident slot.
+    ///
+    /// Returns `WouldBlock` if the worker's slots or control mailbox are full.
+    /// On error the runnable is dropped. On success the executor owns it, even
+    /// if the caller drops the receipt or stops waiting for installation.
+    pub fn try_register_on<R: RunnableService>(
+        &self,
+        worker: usize,
+        runnable: R,
+    ) -> io::Result<RunnableRegistration> {
+        let worker = self.workers.get(worker).ok_or_else(unknown_worker)?;
+        if self.shutdown.is_cancelled() {
+            return Err(admission_stopped());
+        }
+        let slot = worker.reserve_slot()?;
+        let command = worker.commands.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(()) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "data worker mailbox is full")
+            }
+            mpsc::error::TrySendError::Closed(()) => admission_stopped(),
+        })?;
+        let id = self
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
+        let (task, join) = RunnableTask::new(runnable);
+        let (ready, started) = oneshot::channel();
+        command.send(Command::Start {
+            id,
+            factory: Box::new(move || Ok(Box::pin(task))),
+            slot,
+            ready,
+        });
+        Ok(RunnableRegistration::new(id, started, join))
+    }
+}
+
+fn unknown_worker() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "unknown data worker")
+}
+
+fn admission_stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "data executor stopped")
 }
 
 /// Owns data workers, service tasks, execution control and their complete joins.
 pub struct DataExecutor {
     config: ExecutionConfig,
     started: HashSet<usize>,
+    next_runnable_id: Arc<AtomicUsize>,
     control: Option<MigrationHandle>,
     workers: Vec<Worker>,
     local: JoinSet<io::Result<()>>,
@@ -457,7 +549,21 @@ impl Drop for DataExecutor {
 
 impl DataExecutor {
     pub async fn new(config: ExecutionConfig, shutdown: CancellationToken) -> io::Result<Self> {
-        let shards = config.shard_count()?;
+        Self::new_with_extra_slots(config, shutdown, 0).await
+    }
+
+    /// Add resident capacity per logical worker without increasing the shard count.
+    /// The added slots share the existing pool used by starts, moves and rollback.
+    pub async fn new_with_extra_slots(
+        config: ExecutionConfig,
+        shutdown: CancellationToken,
+        extra_slots_per_worker: usize,
+    ) -> io::Result<Self> {
+        let slots_per_worker = config
+            .shard_count()?
+            .checked_add(extra_slots_per_worker)
+            .filter(|slots| *slots <= Semaphore::MAX_PERMITS)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many service slots"))?;
         #[cfg(feature = "sim")]
         if !config.is_current_runtime() {
             return Err(io::Error::other(
@@ -467,6 +573,7 @@ impl DataExecutor {
         let mut executor = Self {
             config,
             started: HashSet::new(),
+            next_runnable_id: Arc::new(AtomicUsize::new(FIRST_REGISTERED_ID)),
             control: None,
             workers: Vec::new(),
             local: JoinSet::new(),
@@ -474,6 +581,7 @@ impl DataExecutor {
             shutdown,
         };
         if config.is_current_runtime() {
+            executor.start_local_workers(slots_per_worker);
             return Ok(executor);
         }
         let count = if config.profile == Profile::WorkStealing {
@@ -485,7 +593,7 @@ impl DataExecutor {
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         for index in 0..count {
             let (commands, incoming) = mpsc::channel(CONTROL_CAPACITY);
-            let slots = std::sync::Arc::new(Semaphore::new(shards));
+            let slots = Arc::new(Semaphore::new(slots_per_worker));
             let (ready, started) = oneshot::channel();
             let stop = executor.shutdown.clone();
             let events = events.clone();
@@ -537,8 +645,7 @@ impl DataExecutor {
                 }
             };
             executor.workers.push(Worker {
-                commands,
-                slots,
+                control: WorkerControl { commands, slots },
                 thread: Some(thread),
             });
             match started.await {
@@ -568,11 +675,11 @@ impl DataExecutor {
             self.coordinator = Some(tokio::spawn(coordinate_execution(
                 self.workers
                     .iter()
-                    .map(|worker| worker.commands.clone())
+                    .map(|worker| worker.control.commands.clone())
                     .collect(),
                 self.workers
                     .iter()
-                    .map(|worker| worker.slots.clone())
+                    .map(|worker| worker.control.slots.clone())
                     .collect(),
                 events,
                 relocations,
@@ -598,17 +705,15 @@ impl DataExecutor {
         }
     }
 
-    fn start_local_workers(&mut self) -> io::Result<()> {
-        if !self.workers.is_empty() {
-            return Ok(());
-        }
-        let slots = self.config.shard_count()?;
+    fn start_local_workers(&mut self, slots: usize) {
         let (events, receiver) = mpsc::channel(CONTROL_CAPACITY);
         for worker in 0..self.config.workers {
             let (commands, incoming) = mpsc::channel(CONTROL_CAPACITY);
             self.workers.push(Worker {
-                commands,
-                slots: std::sync::Arc::new(Semaphore::new(slots)),
+                control: WorkerControl {
+                    commands,
+                    slots: Arc::new(Semaphore::new(slots)),
+                },
                 thread: None,
             });
             self.local.spawn(worker_loop(
@@ -619,11 +724,24 @@ impl DataExecutor {
             ));
         }
         self.start_coordinator(receiver, self.workers.len() > 1);
-        Ok(())
     }
 
-    /// Install an independently addressed runnable, without transferring socket
-    /// ownership or coupling its lifetime to any other runnable on this worker.
+    /// Access bounded runnable admission without borrowing the executor across a start.
+    /// Workers share their existing resident slots between registrations and handoffs.
+    pub fn runnable_registrar(&self) -> RunnableRegistrar {
+        RunnableRegistrar {
+            workers: self
+                .workers
+                .iter()
+                .map(|worker| worker.control.clone())
+                .collect(),
+            next_id: self.next_runnable_id.clone(),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+
+    /// Bootstrap an independently addressed runnable with a caller-assigned ID.
+    /// IDs with the high bit set are reserved for `RunnableRegistrar`.
     pub async fn spawn_runnable_on<R: RunnableService>(
         &mut self,
         id: usize,
@@ -631,9 +749,6 @@ impl DataExecutor {
         runnable: R,
     ) -> io::Result<RunnableJoin> {
         self.check_identity(id)?;
-        if self.config.is_current_runtime() {
-            self.start_local_workers()?;
-        }
         self.check_worker(worker)?;
         let (task, join) = RunnableTask::new(runnable);
         self.spawn_factory(id, worker, Box::new(move || Ok(Box::pin(task))))
@@ -682,14 +797,17 @@ impl DataExecutor {
         if worker < self.worker_count() {
             Ok(())
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown data worker",
-            ))
+            Err(unknown_worker())
         }
     }
 
     fn check_identity(&self, id: usize) -> io::Result<()> {
+        if id >= FIRST_REGISTERED_ID {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service identity is reserved for runnable admission",
+            ));
+        }
         // Identity remains reserved when the service leaves its initial worker.
         if self.started.contains(&id) {
             Err(io::Error::new(
@@ -707,15 +825,8 @@ impl DataExecutor {
         worker: usize,
         factory: Factory,
     ) -> io::Result<()> {
-        let worker = self
-            .workers
-            .get(worker)
-            .ok_or_else(|| io::Error::other("no data worker"))?;
-        let slot = worker
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(io::Error::other)?;
+        let worker = &self.workers.get(worker).ok_or_else(unknown_worker)?.control;
+        let slot = worker.reserve_slot()?;
         let (ready, started) = oneshot::channel();
         worker
             .commands
@@ -738,7 +849,7 @@ impl DataExecutor {
     }
 
     pub fn worker_count(&self) -> usize {
-        self.workers.len().max(1)
+        self.workers.len()
     }
 
     pub fn migration_handle(&self) -> Option<MigrationHandle> {
@@ -800,7 +911,7 @@ fn request_move(
     destination: usize,
     generation: u64,
     commands: &[mpsc::Sender<Command>],
-    slots: &[std::sync::Arc<Semaphore>],
+    slots: &[Arc<Semaphore>],
 ) -> io::Result<()> {
     if source == destination {
         return Err(io::Error::other("service already resides on destination"));
@@ -836,7 +947,7 @@ fn request_move(
 
 async fn coordinate_execution(
     commands: Vec<mpsc::Sender<Command>>,
-    slots: Vec<std::sync::Arc<Semaphore>>,
+    slots: Vec<Arc<Semaphore>>,
     mut events: mpsc::Receiver<Event>,
     mut relocations: mpsc::Receiver<Relocation>,
     observations: watch::Sender<Option<ExecutionSnapshot>>,

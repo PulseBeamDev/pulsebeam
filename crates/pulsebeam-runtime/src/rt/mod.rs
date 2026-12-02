@@ -16,11 +16,12 @@ pub use monitor::monitor;
 mod process;
 pub mod readiness;
 mod runnable;
-pub use runnable::{RunnableIo, RunnableJoin, RunnableService};
+pub use runnable::{RunnableIo, RunnableJoin, RunnableRegistration, RunnableService};
 
 pub use config::{ExecutionConfig, Profile};
 pub use executor::{
-    DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, ServiceSnapshot, WorkerSnapshot,
+    DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
+    ServiceSnapshot, WorkerSnapshot,
 };
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};

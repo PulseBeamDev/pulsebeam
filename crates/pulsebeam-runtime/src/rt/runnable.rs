@@ -72,6 +72,7 @@ impl RunnableIo {
 
 /// Acknowledges an owner's exit after its state and receive lanes are dropped.
 /// Dropping the join handle does not cancel or detach the owner.
+#[derive(Debug)]
 pub struct RunnableJoin(oneshot::Receiver<io::Result<()>>);
 
 impl RunnableJoin {
@@ -82,6 +83,54 @@ impl RunnableJoin {
                 "executor stopped before runnable retirement",
             )
         })?
+    }
+}
+
+/// Receipt for an enqueued runnable. Dropping it does not cancel the runnable.
+#[derive(Debug)]
+pub struct RunnableRegistration {
+    id: usize,
+    started: Option<oneshot::Receiver<io::Result<()>>>,
+    join: RunnableJoin,
+}
+
+impl RunnableRegistration {
+    pub(super) fn new(
+        id: usize,
+        started: oneshot::Receiver<io::Result<()>>,
+        join: RunnableJoin,
+    ) -> Self {
+        Self {
+            id,
+            started: Some(started),
+            join,
+        }
+    }
+
+    /// Executor-local identity, unchanged by moves and never reused by this executor.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Wait for the coordinator to acknowledge installation before requesting a move.
+    /// A canceled wait can be retried, but the acknowledgment can only be taken once.
+    pub async fn wait_started(&mut self) -> io::Result<()> {
+        let started = self.started.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "start already acknowledged")
+        })?;
+        let result = started.await;
+        self.started = None;
+        result.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "executor stopped before runnable installation",
+            )
+        })?
+    }
+
+    /// Keep only the joined-retirement acknowledgment.
+    pub fn into_join(self) -> RunnableJoin {
+        self.join
     }
 }
 
