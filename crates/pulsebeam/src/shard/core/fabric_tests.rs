@@ -1165,9 +1165,11 @@ impl FabricRtpFixture {
             .write_fabric_rtp(self.binding().branch, self.receiver, now, leg, metadata)
     }
 
-    pub(crate) fn receiver_handoff_staged(&mut self) -> bool {
-        let receiver = self.execution.registry.resolve_mut(self.receiver).unwrap();
-        receiver.staged_handoff().is_some()
+    pub(crate) fn staged_receiver_handoff(&mut self) -> Option<Handoff> {
+        self.execution
+            .registry
+            .resolve_mut(self.receiver)?
+            .staged_handoff()
     }
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {

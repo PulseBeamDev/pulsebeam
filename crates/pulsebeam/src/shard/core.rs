@@ -1262,17 +1262,14 @@ impl ShardExecution {
             let Some(handoff) = completion.permit else {
                 continue;
             };
-            let accepted = completion.outcome == net::UdpOutcome::Submitted;
             #[cfg(feature = "sim")]
-            if accepted {
+            if completion.outcome == net::UdpOutcome::Submitted {
                 crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
             }
-            if let Some(owner) = self.registry.resolve_transport(handoff.destination)
-                && let Some(participant) = self.registry.resolve_mut(owner)
-                && participant.resolve_handoff(handoff.id, accepted)
-            {
-                self.timers.wake(owner);
-            }
+            self.dispatch_rtc_ingress(crate::participant::transport::RtcIngress::UdpWrite {
+                ticket: handoff,
+                outcome: completion.outcome,
+            });
         }
     }
 
@@ -1303,7 +1300,7 @@ impl ShardExecution {
             && runtime.fabric_ingress_live(handoff.branch, handoff.ingress)
             && registry.resolve_mut(receiver).is_some_and(|receiver| {
                 receiver.fabric_io_authorized()
-                    && receiver.handoff_pending(handoff.id)
+                    && receiver.owns_handoff(handoff)
                     && runtime
                         .fabric_branch_video_source(handoff.branch)
                         .is_none_or(|(track, encoding)| {
@@ -3965,6 +3962,8 @@ impl ShardExecution {
     }
 
     fn dispatch_rtc_ingress(&mut self, input: crate::participant::transport::RtcIngress) {
+        use crate::participant::transport::RtcIngress;
+        let during_submission = matches!(&input, RtcIngress::UdpWrite { .. });
         let destination = input.destination();
         debug_assert_eq!(destination.shard(), self.shard_id);
         let Some(key) = self.registry.resolve_transport(destination) else {
@@ -3974,8 +3973,14 @@ impl ShardExecution {
             record_routing_drop("transport", "runtime", "local");
             return;
         };
-        participant.accept_ingress(input);
-        self.dirty.mark(key, participant);
+        if participant.accept_ingress(input) {
+            if during_submission {
+                // A socket submission can settle in the middle of the dirty phase.
+                self.timers.wake(key);
+            } else {
+                self.dirty.mark(key, participant);
+            }
+        }
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {

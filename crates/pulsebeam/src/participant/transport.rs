@@ -12,7 +12,7 @@ use pulsebeam_rtc::{
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::net::{
-    RecvPacketBatch,
+    RecvPacketBatch, UdpOutcome,
     tcp::{WriteCompletion, WriteOutcome},
 };
 use pulsebeam_runtime::time::Instant;
@@ -199,6 +199,10 @@ pub(crate) enum RtcIngress {
         source_shard: crate::id::ShardId,
     },
     Tcp(TcpIngress),
+    UdpWrite {
+        ticket: Handoff,
+        outcome: UdpOutcome,
+    },
 }
 
 impl RtcIngress {
@@ -206,6 +210,7 @@ impl RtcIngress {
         match self {
             Self::Udp { destination, .. } => *destination,
             Self::Tcp(event) => event.route().address,
+            Self::UdpWrite { ticket, .. } => ticket.destination,
         }
     }
 }
@@ -288,6 +293,7 @@ pub(crate) struct RtcDriver {
     udp_packets: OwnedPacketQueue,
     scoped_media: Option<ScopedMedia>,
     pending_tcp_write: Option<(FlowRoute, Handoff)>,
+    pending_udp_write: Option<Handoff>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
     pending_tcp: VecDeque<TcpPacket>,
     pending_ingress: VecDeque<PendingIngress>,
@@ -344,6 +350,7 @@ impl RtcDriver {
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
             scoped_media: None,
             pending_tcp_write: None,
+            pending_udp_write: None,
             tcp_flows: HashMap::new(),
             pending_tcp: VecDeque::new(),
             pending_ingress: VecDeque::new(),
@@ -429,9 +436,9 @@ impl RtcDriver {
             .unwrap_or_default()
     }
 
-    pub(crate) fn accept_ingress(&mut self, input: RtcIngress) {
+    pub(crate) fn accept_ingress(&mut self, input: RtcIngress) -> bool {
         if input.destination() != self.ingress {
-            return;
+            return false;
         }
         match input {
             RtcIngress::Udp {
@@ -461,7 +468,11 @@ impl RtcDriver {
                     }
                 }
             },
+            RtcIngress::UdpWrite { ticket, outcome } => {
+                return self.complete_udp_write(ticket, outcome);
+            }
         }
+        true
     }
 
     pub(crate) fn enqueue_ingress(
@@ -529,11 +540,13 @@ impl RtcDriver {
         }
         match scoped.transmit.target {
             TransmitTarget::Udp { remote, .. } => {
-                if !self.udp_packets.push_with_handoff(
+                if self.udp_packets.push_with_handoff(
                     remote,
                     scoped.transmit.payload.to_vec(),
                     Some(handoff),
                 ) {
+                    self.pending_udp_write = Some(handoff);
+                } else {
                     self.resolve_handoff(handoff.id, false);
                 }
             }
@@ -625,11 +638,27 @@ impl RtcDriver {
         self.rtc.stats().connection
     }
 
-    pub(super) fn handoff_pending(&self, id: u64) -> bool {
-        self.rtc.handoff_pending(id)
+    pub(super) fn owns_handoff(&self, ticket: Handoff) -> bool {
+        self.rtc.handoff_pending(ticket.id)
+            && (self.staged_handoff() == Some(ticket)
+                || self.pending_udp_write == Some(ticket)
+                || self
+                    .pending_tcp_write
+                    .is_some_and(|(_, pending)| pending == ticket))
     }
 
-    pub(super) fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
+    fn complete_udp_write(&mut self, ticket: Handoff, outcome: UdpOutcome) -> bool {
+        if self
+            .pending_udp_write
+            .take_if(|pending| *pending == ticket)
+            .is_none()
+        {
+            return false;
+        }
+        self.resolve_handoff(ticket.id, outcome == UdpOutcome::Submitted)
+    }
+
+    fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
         let resolved = self.rtc.resolve_handoff(id, accepted);
         self.rtc_needs_drain |= resolved;
         resolved
@@ -1493,6 +1522,8 @@ impl RtcDriver {
         self.pending_tcp.clear();
         self.tcp_flows.clear();
         self.pending_tcp_write = None;
+        self.pending_udp_write = None;
+        self.scoped_media = None;
         self.rtc.abort();
         self.rtc_needs_drain = true;
     }

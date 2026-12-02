@@ -613,8 +613,8 @@ impl Connection {
         self.transport.ingress()
     }
 
-    pub(crate) fn accept_ingress(&mut self, ingress: RtcIngress) {
-        self.transport.accept_ingress(ingress);
+    pub(crate) fn accept_ingress(&mut self, ingress: RtcIngress) -> bool {
+        self.transport.accept_ingress(ingress)
     }
 
     pub(crate) fn staged_handoff(&self) -> Option<super::batcher::Handoff> {
@@ -633,12 +633,8 @@ impl Connection {
         self.transport.network_pending()
     }
 
-    pub(crate) fn handoff_pending(&self, id: u64) -> bool {
-        self.transport.handoff_pending(id)
-    }
-
-    pub(crate) fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {
-        self.transport.resolve_handoff(id, accepted)
+    pub(crate) fn owns_handoff(&self, ticket: super::batcher::Handoff) -> bool {
+        self.transport.owns_handoff(ticket)
     }
 
     pub(crate) fn drain_network(&mut self, egress: &mut impl NetworkEgress) {

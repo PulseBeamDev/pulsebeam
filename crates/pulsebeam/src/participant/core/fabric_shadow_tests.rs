@@ -146,12 +146,15 @@ impl ScopedTestUdp {
 }
 
 impl Pair {
-    fn stage_receiver_handoff(&mut self, shard: &mut crate::shard::core::FabricRtpFixture) {
+    fn stage_receiver_handoff(
+        &mut self,
+        shard: &mut crate::shard::core::FabricRtpFixture,
+    ) -> crate::participant::batcher::Handoff {
         for _ in 0..200 {
             self.step(shard.receiver(), None);
-            if shard.receiver_handoff_staged() {
+            if let Some(ticket) = shard.staged_receiver_handoff() {
                 shard.queue_receiver_datagrams();
-                return;
+                return ticket;
             }
         }
         panic!("receiver did not stage a protected handoff");
@@ -3941,7 +3944,19 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     let origin = first_timestamp.unwrap();
     shard.offer(now, now, 103, packet(103, origin.wrapping_add(900), false));
     shard.write(now, &mut leg, source);
-    pair.stage_receiver_handoff(&mut shard);
+    let ticket = pair.stage_receiver_handoff(&mut shard);
+    let different_ingress = ticket
+        .ingress
+        .is_none()
+        .then_some(std::num::NonZeroU64::MIN);
+    assert!(!shard.receiver().accept_ingress(RtcIngress::UdpWrite {
+        ticket: crate::participant::batcher::Handoff {
+            ingress: different_ingress,
+            ..ticket
+        },
+        outcome: net::UdpOutcome::Submitted,
+    }));
+    assert!(shard.receiver().owns_handoff(ticket));
     shard.submit_receiver(|offered| {
         assert_eq!(offered.len(), 1);
         0
