@@ -291,7 +291,6 @@ pub(crate) struct RtcDriver {
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
     pending_tcp: VecDeque<TcpPacket>,
     pending_ingress: VecDeque<PendingIngress>,
-    pending_timeout: Option<Instant>,
     pending_mutations: VecDeque<TransportMutation>,
     signaling: SignalingWriter,
     rtc_deadline: Option<Instant>,
@@ -348,7 +347,6 @@ impl RtcDriver {
             tcp_flows: HashMap::new(),
             pending_tcp: VecDeque::new(),
             pending_ingress: VecDeque::new(),
-            pending_timeout: None,
             pending_mutations: VecDeque::new(),
             signaling: SignalingWriter::default(),
             rtc_deadline: None,
@@ -479,9 +477,6 @@ impl RtcDriver {
             batch,
             source_shard,
         });
-    }
-    pub(crate) fn enqueue_timeout(&mut self, now: Instant) {
-        self.pending_timeout = Some(now);
     }
     pub(crate) fn enqueue_mutation(&mut self, mutation: TransportMutation) -> bool {
         if self.pending_mutations.len() >= MAX_PENDING_FANOUT {
@@ -1279,9 +1274,6 @@ impl RtcDriver {
         }
         deadline.is_some()
     }
-    pub(crate) fn take_timeout(&mut self) -> Option<Instant> {
-        self.pending_timeout.take()
-    }
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.rtc_deadline
     }
@@ -1494,7 +1486,6 @@ impl RtcDriver {
         self.signaling.clear();
         self.pending_ingress.clear();
         self.pending_mutations.clear();
-        self.pending_timeout = None;
         self.input_observation = None;
         self.udp_packets.discard();
         self.pending_tcp.clear();

@@ -4975,7 +4975,6 @@ impl ShardExecution {
         let dirty = &mut self.dirty;
         self.timers.drain_expired(now, |key| {
             if let Some(participant) = registry.resolve_mut(key) {
-                participant.input(crate::participant::ParticipantInput::Timeout(now));
                 dirty.mark(key, participant);
             }
         });

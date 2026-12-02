@@ -119,7 +119,6 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
-    Timeout(Instant),
     PublicationCutoff {
         reference: u64,
         success: bool,
@@ -473,7 +472,6 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
-            ParticipantInput::Timeout(now) => self.on_timeout(now),
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
                     return;
@@ -643,10 +641,6 @@ impl Connection {
 
     pub(crate) fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
         self.transport.drain_network(egress);
-    }
-
-    fn on_timeout(&mut self, now: Instant) {
-        self.transport.enqueue_timeout(now);
     }
 
     fn on_track_published(&mut self, key: TrackHandle, track: Track) {
@@ -858,6 +852,7 @@ impl Connection {
         self.transport.service_ingress_before_drain();
         let mut work_budget = POLL_WORK_BUDGET;
         let mut control_blocked = false;
+        let mut first_drain = true;
         'drain: loop {
             if work_budget == 0 {
                 metrics::counter!("participant_poll_budget_hit").increment(1);
@@ -905,8 +900,12 @@ impl Connection {
             }
             debug_assert!(self.transport.deadline().is_some());
 
-            if let Some(deadline) = self.transport.take_timeout() {
-                self.advance_rtc_clock(deadline.max(now), now);
+            if std::mem::take(&mut first_drain)
+                && self
+                    .transport
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= now)
+            {
                 self.transport.timeout();
                 continue;
             }
@@ -970,7 +969,11 @@ impl Connection {
                 .chain(self.native_receivers.deadline())
                 .fold(deadline, Instant::min);
 
-            if let Some(rtc_now) = inline_rtc_timeout(deadline, now) {
+            if let Some(rtc_now) = self
+                .transport
+                .deadline()
+                .and_then(|deadline| inline_rtc_timeout(deadline, now))
+            {
                 self.advance_rtc_clock(rtc_now, now);
                 self.transport.timeout();
                 continue;
