@@ -4276,7 +4276,9 @@ impl ShardExecution {
             return;
         };
         if let Some(owner) = self.registered_publisher(key) {
-            owner.ingress(input);
+            if !owner.ingress(input) {
+                record_routing_drop("transport", "rtc_owner", "local");
+            }
             return;
         }
         let Some(participant) = self.registry.resolve_mut(key) else {
@@ -4360,10 +4362,12 @@ impl ShardExecution {
                                 self.refresh_after_fabric_offer(source, now, &report);
                             }
                             Err(Rejection::Conflict) => {
-                                if let Some(owner) = self.registry.resolve_mut(publisher) {
+                                self.runtime.fence_local_fabric_source(source, publisher);
+                                if let Some(owner) = self.registered_publisher(publisher) {
+                                    owner.send(PublisherControl::Fence(source));
+                                } else if let Some(owner) = self.registry.resolve_mut(publisher) {
                                     owner.fence_fabric_media(source);
                                 }
-                                self.runtime.fence_local_fabric_source(source, publisher);
                             }
                             Err(_) => (),
                         }

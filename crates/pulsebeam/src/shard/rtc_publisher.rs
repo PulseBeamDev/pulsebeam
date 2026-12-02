@@ -33,6 +33,7 @@ const PUBLICATIONS_PER_TURN: usize = 128;
 pub(super) enum PublisherControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
+    Fence(crate::shard::router::FabricSourceHandle),
     Clock(Snapshot),
 }
 
@@ -113,7 +114,7 @@ impl PublisherLink {
         })
     }
 
-    pub(super) fn ingress(&mut self, input: RtcIngress) {
+    pub(super) fn ingress(&mut self, input: RtcIngress) -> bool {
         let discardable = matches!(&input, RtcIngress::Udp { .. } | RtcIngress::AdoptTcp { .. });
         let retirement = match &input {
             RtcIngress::AdoptTcp { flow, .. } => Some(flow.retirement()),
@@ -124,8 +125,12 @@ impl PublisherLink {
                 self.writers.retain(|writer| !writer.is_retired());
                 self.writers.push(retirement);
             }
-        } else if !discardable {
-            self.stop();
+            true
+        } else {
+            if !discardable {
+                self.stop();
+            }
+            false
         }
     }
 
@@ -253,6 +258,9 @@ impl RunnableService for PublisherOwner {
                             "registered WHIP publisher was reconfigured",
                         )));
                     }
+                }
+                PublisherControl::Fence(source) => {
+                    self.connection.fence_fabric_media(source);
                 }
                 PublisherControl::Clock(clock) => self.clock = Some(clock),
             }

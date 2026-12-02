@@ -763,7 +763,7 @@ pub(super) async fn prove_whip_whep_opus(
         .frame(1)
         .context("pre-move Opus fixture")?
         .opus_packet;
-    if let Some(execution) = execution {
+    let moved_publisher = if let Some(execution) = execution {
         anyhow::ensure!(previous != expected, "distinct pre- and post-move payloads");
         let (id, worker, generation) = publisher_placement(execution, shards, None).await?;
         let destination = (0..shards)
@@ -778,7 +778,10 @@ pub(super) async fn prove_whip_whep_opus(
         let (_, worker, next_generation) =
             publisher_placement(execution, shards, Some((id, generation))).await?;
         anyhow::ensure!(worker == destination && next_generation > generation);
-    }
+        Some((execution, id))
+    } else {
+        None
+    };
     push_payload(&source, 20, expected).await?;
     let udp = udp.peaks();
     let mut first = None;
@@ -832,8 +835,24 @@ pub(super) async fn prove_whip_whep_opus(
         fault: "none",
         sample_min_frames: MIN_ENCODED_FRAMES,
     })?;
-    whep.delete().await?;
     whip.delete().await?;
+    if let Some((execution, id)) = moved_publisher {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+            while !execution.with_snapshot(|snapshot| {
+                snapshot.is_some_and(|snapshot| {
+                    snapshot
+                        .workers
+                        .iter()
+                        .all(|worker| worker.services.iter().all(|service| service.id != id))
+                })
+            }) {
+                pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("the moved WHIP owner did not retire after DELETE")?;
+    }
+    whep.delete().await?;
     receiver.close()?;
     publisher.close()?;
     Ok(())
