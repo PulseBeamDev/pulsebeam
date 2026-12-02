@@ -321,7 +321,7 @@ PROOFS = {
     "//crates/pulsebeam:mesh_path_proof": verus("crates/pulsebeam-fabric/src/mesh/search.rs",
         "shortest_paths: terminating exact minimum simple paths and reachability, including lexicographic ties"),
     "//crates/pulsebeam:protection_envelope_numeric_proof": verus(
-        "crates/pulsebeam/src/link/wan_host/egress/protection.rs",
+        "crates/pulsebeam-fabric/src/wan/protection.rs",
         "Envelope::funding: exact complete IPv6 plus UDP plus protected payload debit, capped rate accrual and strict deadline"),
     "//crates/pulsebeam:reference_snapshot_numeric_proof": verus("crates/pulsebeam/src/clock/reference/projection.rs",
         "project: checked monotone wall projection, exact qualification, aged uncertainty and expiry"),

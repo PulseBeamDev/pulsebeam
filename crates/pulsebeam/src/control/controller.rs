@@ -10923,7 +10923,7 @@ mod replacement_tests {
     ) -> impl FnMut(Box<[u8]>) -> Box<[u8]> {
         use std::num::NonZeroU64;
 
-        use crate::link::fabric_codec::FabricWanCodec;
+        use pulsebeam_fabric::wan::codec::FabricWanCodec;
         use pulsebeam_link::{LinkTime, wan};
 
         let now = now.into_std();
@@ -10946,7 +10946,7 @@ mod replacement_tests {
                         epoch_windows: 1,
                     },
                 },
-                FabricWanCodec,
+                FabricWanCodec::default(),
                 now,
             )
             .unwrap()

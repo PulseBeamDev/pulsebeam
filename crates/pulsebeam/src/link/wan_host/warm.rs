@@ -1,7 +1,9 @@
 use std::{collections::VecDeque, num::NonZeroU64};
 
 use pulsebeam_link::BindError;
-use pulsebeam_runtime::sync::{CancellationToken, oneshot, watch};
+use pulsebeam_runtime::sync::{oneshot, watch};
+
+pub(crate) use pulsebeam_fabric::wan::WarmFence as Fence;
 
 use super::*;
 use crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
@@ -18,33 +20,6 @@ enum Status {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct Fence {
-    peer: NetworkId,
-    pub(super) window: Window,
-    pub(super) authority: NonZeroU64,
-    deadline: wan::LiveDeadline,
-    revoked: CancellationToken,
-}
-
-impl Fence {
-    pub(crate) fn peer(&self) -> NetworkId {
-        self.peer
-    }
-
-    pub(super) fn is_live(&self) -> bool {
-        !self.revoked.is_cancelled()
-    }
-
-    pub(super) fn expires(&self) -> std::time::Instant {
-        self.deadline.expires()
-    }
-
-    pub(super) fn matches(&self, other: &Self) -> bool {
-        self.peer == other.peer && self.window == other.window && self.authority == other.authority
-    }
-}
-
 /// Receive-only observation of an exact, controller-authorized window. This
 /// handle owns the observation; dropping it revokes the socket-side window.
 /// An install receipt is not proof of a media packet, or of a decodable frame.
@@ -55,7 +30,7 @@ pub(crate) struct WarmReceive {
 
 impl WarmReceive {
     pub(crate) fn peer(&self) -> NetworkId {
-        self.fence.peer
+        self.fence.peer()
     }
 
     pub(crate) fn fence(&self) -> Fence {
@@ -77,7 +52,7 @@ impl WarmReceive {
     }
 
     pub(crate) fn installed(&self, now: Instant) -> Option<Window> {
-        matches!(self.status(now), Some(Status::Active { .. })).then_some(self.fence.window)
+        matches!(self.status(now), Some(Status::Active { .. })).then_some(self.fence.window())
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -92,14 +67,14 @@ impl WarmReceive {
         self.installed(now).is_some()
             && self
                 .fence
-                .deadline
+                .deadline()
                 .renew(now.into_std(), expires.into_std())
     }
 }
 
 impl Drop for WarmReceive {
     fn drop(&mut self) {
-        self.fence.revoked.cancel();
+        self.fence.revoke();
     }
 }
 
@@ -197,7 +172,7 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.fence.revoked.cancel();
+        self.fence.revoke();
     }
 }
 
@@ -207,7 +182,7 @@ impl Commands {
         fence: Fence,
         position: u64,
     ) -> Option<oneshot::Receiver<Option<CachedPacket>>> {
-        if self.peer() != fence.peer() || !fence.window.contains(position) || !fence.is_live() {
+        if self.peer() != fence.peer() || !fence.window().contains(position) || !fence.is_live() {
             return None;
         }
         let (reply, result) = oneshot::channel();
@@ -228,13 +203,7 @@ impl Commands {
         authority: NonZeroU64,
         expires: Instant,
     ) -> Result<WarmReceive, BindError> {
-        let fence = Fence {
-            peer: self.peer(),
-            window,
-            authority,
-            deadline: wan::LiveDeadline::new(expires.into_std()),
-            revoked: CancellationToken::new(),
-        };
+        let fence = Fence::new(self.peer(), window, authority, expires.into_std());
         let (status, updates) = watch::channel(Status::Staging);
         self.try_send(Command::Warm(Install {
             fence: fence.clone(),
@@ -260,10 +229,10 @@ impl Commands {
 impl WanHost {
     pub(super) fn install_warm(&mut self, now: Instant, install: Install) -> Result<(), Error> {
         let Install { fence, status } = install;
-        let window = fence.window;
+        let window = fence.window();
         let ssrc = window.ssrc();
         if !fence.is_live()
-            || fence.peer != self.id
+            || fence.peer() != self.id
             || !window.profile().is_video()
             || self.pending.contains_key(&ssrc)
             || self.receives.contains_key(&ssrc)
@@ -273,7 +242,7 @@ impl WanHost {
             return Err(Error::Binding);
         }
         let spec = WindowSpec {
-            authority: fence.authority,
+            authority: fence.authority(),
             direction: Direction::Receive,
             start: window.start(),
             ssrc,
@@ -285,7 +254,7 @@ impl WanHost {
             self.binding(),
             spec,
             window,
-            Some(fence.deadline.clone()),
+            Some(fence.deadline().clone()),
         )?;
         if let Err(error) = self.driver.activate(now.into_std(), ticket, window, spec) {
             self.driver.retire(ticket);
@@ -311,7 +280,7 @@ impl WanHost {
     pub(super) fn lookup_warm(&self, now: Instant, lookup: Lookup) {
         let packet = self
             .warm
-            .get(&lookup.fence.window.ssrc())
+            .get(&lookup.fence.window().ssrc())
             .filter(|active| active.live(now) && active.fence.matches(&lookup.fence))
             .and_then(|active| {
                 active
@@ -325,7 +294,7 @@ impl WanHost {
 
     pub(super) fn forward_warm(&mut self, now: Instant, command: Forward) {
         let Forward { fence, output } = command;
-        if let Some(active) = self.warm.get_mut(&fence.window.ssrc())
+        if let Some(active) = self.warm.get_mut(&fence.window().ssrc())
             && active.live(now)
             && active.fence.matches(&fence)
             && output.has_warm_parent(&active.fence)

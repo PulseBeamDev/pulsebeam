@@ -117,7 +117,7 @@ impl Provisioner {
             id,
             generation,
             LIMITS,
-            FabricWanCodec,
+            wan_codec(),
             Instant::now().into_std(),
             origin.into_std(),
         )
@@ -136,7 +136,7 @@ impl Provisioner {
             id,
             generation,
             LIMITS,
-            FabricWanCodec,
+            wan_codec(),
             Instant::now().into_std(),
         )
         .map_err(|_| LinkError::Security)?;

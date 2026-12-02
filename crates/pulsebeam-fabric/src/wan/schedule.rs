@@ -4,12 +4,12 @@ use std::{
     ops::{Index, IndexMut},
 };
 
-pub(in crate::link::wan_host) const PACKETS_PER_FLOW: usize = 32;
+pub const PACKETS_PER_FLOW: usize = 32;
 const QUANTUM: usize = pulsebeam_link::wan::MAX_DATAGRAM_BYTES;
 const CYCLE: [Class; 3] = [Class::Live, Class::Live, Class::Repair];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Class {
+pub enum Class {
     Audio,
     Protected,
     Live,
@@ -17,10 +17,10 @@ pub(super) enum Class {
 }
 
 impl Class {
-    pub(super) const ALL: [Self; 4] = [Self::Audio, Self::Protected, Self::Live, Self::Repair];
-    pub(super) const PRIORITY: [Self; 2] = [Self::Audio, Self::Protected];
+    pub const ALL: [Self; 4] = [Self::Audio, Self::Protected, Self::Live, Self::Repair];
+    pub const PRIORITY: [Self; 2] = [Self::Audio, Self::Protected];
 
-    pub(super) const fn precedes(self, other: Self) -> bool {
+    pub const fn precedes(self, other: Self) -> bool {
         match self {
             Self::Audio => !matches!(other, Self::Audio),
             Self::Protected => matches!(other, Self::Live | Self::Repair),
@@ -28,7 +28,7 @@ impl Class {
         }
     }
 
-    pub(super) const fn capacity(self) -> NonZeroUsize {
+    pub const fn capacity(self) -> NonZeroUsize {
         match self {
             Self::Audio => const { NonZeroUsize::new(48).unwrap() },
             Self::Protected | Self::Live => const { NonZeroUsize::new(128).unwrap() },
@@ -38,7 +38,7 @@ impl Class {
 }
 
 #[derive(Default)]
-pub(in crate::link::wan_host) struct Lanes<T>(pub(super) [T; Class::ALL.len()]);
+pub struct Lanes<T>(pub [T; Class::ALL.len()]);
 
 impl<T> Index<Class> for Lanes<T> {
     type Output = T;
@@ -66,7 +66,7 @@ impl<T> IndexMut<Class> for Lanes<T> {
     }
 }
 
-pub(super) struct Schedule<T> {
+pub struct Schedule<T> {
     lanes: Lanes<Lane<T>>,
     turn: usize,
 }
@@ -111,7 +111,7 @@ impl<T> Default for Lane<T> {
 }
 
 impl<T> Schedule<T> {
-    pub(super) fn push(&mut self, class: Class, key: NonZeroU32, bytes: usize, item: T) -> bool {
+    pub fn push(&mut self, class: Class, key: NonZeroU32, bytes: usize, item: T) -> bool {
         let lane = &mut self.lanes[class];
         if lane.packets >= class.capacity().get() || !(1..=QUANTUM).contains(&bytes) {
             return false;
@@ -128,7 +128,7 @@ impl<T> Schedule<T> {
         true
     }
 
-    pub(super) fn pick(&mut self, mut ready: impl FnMut(Class, bool) -> bool) -> Option<Class> {
+    pub fn pick(&mut self, mut ready: impl FnMut(Class, bool) -> bool) -> Option<Class> {
         for class in Class::PRIORITY {
             if ready(class, self.has_packets(class)) {
                 return Some(class);
@@ -145,11 +145,11 @@ impl<T> Schedule<T> {
         None
     }
 
-    pub(super) fn has_packets(&self, class: Class) -> bool {
+    pub fn has_packets(&self, class: Class) -> bool {
         self.lanes[class].packets != 0
     }
 
-    pub(super) fn pop(&mut self, class: Class) -> Option<T> {
+    pub fn pop(&mut self, class: Class) -> Option<T> {
         let lane = &mut self.lanes[class];
         let key = lane.active.pop_front()?;
         let flow = lane.flows.get_mut(&key)?;
@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn hot_live_flow_cannot_occupy_priority_or_repair_reserves() {
-        let flow = |label| NonZeroU32::new(label).unwrap();
+        let flow = |label| NonZeroU32::new(label).expect("fixture flow label is nonzero");
         let mut schedule = Schedule::default();
         for index in 0..PACKETS_PER_FLOW {
             assert!(schedule.push(Class::Live, flow(1), QUANTUM, index));

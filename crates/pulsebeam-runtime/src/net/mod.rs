@@ -26,7 +26,12 @@ pub use bound_udp::{
 #[cfg(feature = "sim")]
 pub use udp_sim::bind_directed_udp_socket;
 
-pub use pulsebeam_udp::{BATCH_SIZE, ReceiveTime};
+#[cfg(not(feature = "sim"))]
+pub use pulsebeam_udp::bind as bind_directed_udp_socket;
+
+pub use pulsebeam_udp::{
+    BATCH_SIZE, BindOptions, ReceiveTime, SendDatagram, SendReport, SendStop, UdpSocket,
+};
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 pub use tokio::net::UnixListener;

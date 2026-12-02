@@ -634,7 +634,7 @@ test_suite(
 verus_proof_test(
     name = "protection_envelope_numeric_proof",
     main = "qa/protection_envelope_contract.py",
-    source = "src/link/wan_host/egress/protection.rs",
+    source = "//crates/pulsebeam-fabric:src/wan/protection.rs",
 )
 
 py_test(

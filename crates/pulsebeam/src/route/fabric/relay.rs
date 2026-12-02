@@ -1,50 +1,15 @@
+#[cfg(test)]
 use pulsebeam_core::fabric::wan::OmissionRun;
 use pulsebeam_runtime::time::Instant;
 
 use super::CompiledLiveRelay;
-use super::local::OwnedPacket;
 #[cfg(test)]
 use super::{LiveNetworkChild, LiveNextHop, local::Offers};
 use crate::{link::wan_host::WanTx, route::NodeRouteAddress};
 
-use pulsebeam_fabric::wan::relay::Output;
 pub(crate) use pulsebeam_fabric::wan::relay::{BaseProjection, SendProjection};
 
 pub(crate) type LiveRelays = pulsebeam_fabric::wan::relay::LiveRelays<NodeRouteAddress, WanTx>;
-
-impl Output for WanTx {
-    fn expires(&self) -> Instant {
-        self.expires()
-    }
-
-    fn is_live(&self) -> bool {
-        self.is_live()
-    }
-
-    fn covers(&self, position: u64) -> bool {
-        self.covers(position)
-    }
-
-    fn accommodates_omission(
-        &self,
-        position: u64,
-        packet: &super::local::PacketView<'_>,
-        run: OmissionRun,
-    ) -> bool {
-        self.accommodates_omission(position, packet, run)
-    }
-
-    fn send_projected(
-        &self,
-        now: Instant,
-        deadline: Instant,
-        position: u64,
-        packet: OwnedPacket,
-        omitted: Option<OmissionRun>,
-    ) -> bool {
-        self.try_send_projected(now, deadline, position, packet, omitted)
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RepairLookup<R> {

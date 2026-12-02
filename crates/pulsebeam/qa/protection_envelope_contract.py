@@ -8,7 +8,7 @@ EXACT_DEBIT = "out.credit as int == self.replenished(now) - (protected_udp_bytes
 if __name__ == "__main__":
     run_claim(Claim(
         owner="//crates/pulsebeam:protection_envelope_numeric_proof",
-        source_path="crates/pulsebeam/src/link/wan_host/egress/protection.rs",
+        source_path="crates/pulsebeam-fabric/src/wan/protection.rs",
         function="Envelope::funding",
         postcondition=EXACT_DEBIT,
         false_postcondition=EXACT_DEBIT.replace("+ 48", "+ 40"),

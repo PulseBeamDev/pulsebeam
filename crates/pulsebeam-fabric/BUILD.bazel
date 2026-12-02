@@ -3,7 +3,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints"
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
-exports_files(["Cargo.toml", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs"])
+exports_files(["Cargo.toml", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs", "src/wan/protection.rs"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
@@ -22,7 +22,7 @@ FABRIC_VARIANTS = {
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "@crates//:serde", "@crates//:serde_json", "@crates//:tracing", "@crates//:vstd"],
+    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "//crates/pulsebeam-queue", "@crates//:metrics", "@crates//:serde", "@crates//:serde_json", "@crates//:tracing", "@crates//:vstd"],
 ) for target, (core, runtime) in FABRIC_VARIANTS.items()]
 
 rust_test(

@@ -5,18 +5,20 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    num::{NonZeroU32, NonZeroUsize},
 };
 
 use pulsebeam_core::fabric::wan::{OmissionRun, Window};
+use pulsebeam_fabric::wan::{
+    codec::FabricWanCodec,
+    socket::{self, bind_socket},
+};
 use pulsebeam_link::{
     LinkTime, LinkTx, NetworkId, ReceiveTime,
-    wan::{
-        self, Binding, Direction, Lease, Purpose, SocketOutcome, Staged, Submission, WindowSpec,
-    },
+    wan::{self, Binding, Direction, Lease, Purpose, Staged, WindowSpec},
 };
 use pulsebeam_runtime::time::Instant;
-use pulsebeam_udp::{BindOptions, SendDatagram, SendStop, UdpSocket};
+use pulsebeam_udp::UdpSocket;
 
 use crate::{
     route::fabric::{
@@ -27,7 +29,7 @@ use crate::{
     shard::worker::ShardFrame,
 };
 
-use super::{delivery_tag, fabric_codec::FabricWanCodec};
+use super::delivery_tag;
 
 mod egress;
 mod installation;
@@ -35,9 +37,11 @@ mod service;
 mod warm;
 #[cfg(test)]
 pub(crate) use egress::SendFixture;
-pub(crate) use egress::{ParentSend, PendingTx, SendParent, SendPolicy, WanTx};
 pub(crate) use installation::{ChildInstall, Commands, ReceiveCommand};
 use installation::{Command, Pending};
+pub(crate) use pulsebeam_fabric::wan::egress::{
+    ParentSend, PendingTx, SendParent, SendPolicy, WanTx,
+};
 pub(crate) use service::{MAX_EPOCH_WINDOWS, Provisioner, Service};
 pub(crate) use warm::{CachedPacket as WarmRepairPacket, Fence as WarmFence, WarmReceive};
 
@@ -174,18 +178,14 @@ pub(crate) struct WanHost {
     lease: Option<Lease>,
 }
 
-pub(crate) async fn bind_socket(address: SocketAddr) -> io::Result<UdpSocket> {
-    let mut options = BindOptions::new(address);
-    options.max_datagram_bytes = wan::MAX_DATAGRAM_BYTES;
-    options.receive_ecn = true;
-    options.nonfragmenting_max_datagram_bytes = u16::try_from(wan::MAX_DATAGRAM_BYTES)
-        .ok()
-        .and_then(NonZeroU16::new);
+fn wan_codec() -> FabricWanCodec {
     #[cfg(feature = "sim")]
-    let socket = pulsebeam_runtime::net::bind_directed_udp_socket(options).await?;
+    return FabricWanCodec::with_opus_observer(|packet, error| {
+        crate::sim_metrics::record_routing_counter("fabric_wan_opus_encode_rejected");
+        tracing::debug!(?error, source_bytes = ?packet.source_protected_bytes(), plaintext_bytes = packet.wan_plaintext_len(), "WAN Opus encoding rejected");
+    });
     #[cfg(not(feature = "sim"))]
-    let socket = pulsebeam_udp::bind(options).await?;
-    socket.activate()
+    FabricWanCodec::default()
 }
 
 impl WanHost {
@@ -206,8 +206,7 @@ impl WanHost {
             return Err(Error::Binding);
         }
         let pending_capacity = config.limits.active_windows;
-        let (driver, control) =
-            wan::Driver::with_control(config, FabricWanCodec, origin.into_std())?;
+        let (driver, control) = wan::Driver::with_control(config, wan_codec(), origin.into_std())?;
         Ok((
             Self::attach(socket, id, origin, driver, pending_capacity),
             control,
@@ -425,24 +424,15 @@ impl WanHost {
         window: Window,
         spec: WindowSpec,
     ) -> Result<Staged<Window>, Error> {
-        self.stage_send_with_deadline(now, window, spec, None)
-    }
-
-    fn stage_send_with_deadline(
-        &mut self,
-        now: Instant,
-        window: Window,
-        spec: WindowSpec,
-        deadline: Option<wan::LiveDeadline>,
-    ) -> Result<Staged<Window>, Error> {
         if spec.direction != Direction::Send {
             return Err(Error::Binding);
         }
         self.driver
-            .stage_with_deadline(now.into_std(), self.binding(), spec, window, deadline)
+            .stage(now.into_std(), self.binding(), spec, window)
             .map_err(Error::from)
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn activate_send(
         &mut self,
         now: Instant,
@@ -459,35 +449,19 @@ impl WanHost {
     }
 
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn submit(&mut self, now: Instant, prepared: wan::Prepared) -> Submission {
-        self.submit_with_reserve(now, prepared, 0)
-    }
-
-    fn submit_with_reserve(
-        &mut self,
-        now: Instant,
-        prepared: wan::Prepared,
-        reserve_bytes: usize,
-    ) -> Submission {
-        let socket = &mut self.socket;
-        let ect0 = socket.supports_ect0() && self.driver.ecn_marking_allowed();
-        let result = self.driver.submit_with_reserve(
+    pub(crate) fn submit(&mut self, now: Instant, prepared: wan::Prepared) -> wan::Submission {
+        let result = socket::submit(
+            &mut self.driver,
+            &mut self.socket,
             now.into_std(),
             prepared,
-            reserve_bytes,
-            &mut |destination, bytes| {
-                if ect0 {
-                    let report = socket.try_send_ect0(destination, bytes);
-                    socket_outcome(report, bytes.len(), true)
-                } else {
-                    send(socket, destination, bytes)
-                }
-            },
+            0,
         );
         self.sync_lease(now);
         result
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     pub(crate) fn prepare(
         &mut self,
         now: Instant,
@@ -500,6 +474,7 @@ impl WanHost {
             .map_err(Error::from)
     }
 
+    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     fn prepare_projected(
         &mut self,
         now: Instant,
@@ -508,17 +483,18 @@ impl WanHost {
         packet: &OwnedPacket,
         omitted: Option<OmissionRun>,
     ) -> Result<wan::Prepared, Error> {
-        let Some(omitted) = omitted else {
-            return self.prepare(now, staged, position, packet);
-        };
-        if staged.spec().purpose != Purpose::Live {
+        if omitted.is_some() && staged.spec().purpose != Purpose::Live {
             return Err(Error::Binding);
         }
-        self.driver
-            .prepare_with(now.into_std(), staged, position, |codec, staged, dst| {
-                codec.encode_projected(staged.descriptor(), position, packet, omitted, dst)
-            })
-            .map_err(Error::from)
+        pulsebeam_fabric::wan::codec::prepare_projected(
+            &mut self.driver,
+            now,
+            staged,
+            position,
+            packet,
+            omitted,
+        )
+        .map_err(Error::from)
     }
 
     fn select_projection(
@@ -547,7 +523,7 @@ impl WanHost {
     pub(crate) fn poll(&mut self, now: Instant) -> Result<(), Error> {
         let socket = &mut self.socket;
         let result = self.driver.tick(now.into_std(), &mut |destination, bytes| {
-            send(socket, destination, bytes)
+            socket::send(socket, destination, bytes, false)
         });
         self.fence_stale(now);
         result?;
@@ -652,7 +628,7 @@ impl WanHost {
             binding,
             bytes,
             ecn,
-            &mut |destination, payload| send(socket, destination, payload),
+            &mut |destination, payload| socket::send(socket, destination, payload, false),
             |codec, ticket, plaintext| {
                 let selected = ticket.spec().purpose == Purpose::Live
                     && (receives
@@ -993,25 +969,5 @@ fn fence_receive(route: &LiveReceive) {
 fn fence_destination(tx: &LinkTx<ShardFrame>) {
     if let Some(fence) = tx.local_cutoff() {
         fence.fence();
-    }
-}
-
-fn send(socket: &mut UdpSocket, destination: SocketAddr, payload: &[u8]) -> SocketOutcome {
-    let report = socket.try_send_batch(&[SendDatagram {
-        destination,
-        payload,
-        gso_segment_size: None,
-    }]);
-    socket_outcome(report, payload.len(), false)
-}
-
-fn socket_outcome(report: pulsebeam_udp::SendReport, bytes: usize, ect0: bool) -> SocketOutcome {
-    match (report.accepted, report.stop) {
-        (1, _) if ect0 => SocketOutcome::AcceptedEct0 { bytes },
-        (1, _) => SocketOutcome::Accepted { bytes },
-        (0, Some(SendStop::Blocked)) => SocketOutcome::WouldBlock,
-        (0, Some(stop)) if stop.is_path_mtu_error() => SocketOutcome::Mtu,
-        (0, Some(SendStop::Error(_))) => SocketOutcome::Failed,
-        _ => SocketOutcome::Unknown,
     }
 }

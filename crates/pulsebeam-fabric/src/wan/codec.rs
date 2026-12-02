@@ -4,9 +4,12 @@ use pulsebeam_core::fabric::{
     WireError,
     wan::{OmissionRun, Window},
 };
-use pulsebeam_link::CodecError;
+use pulsebeam_link::{
+    CodecError,
+    wan::{self, Driver, Prepared, Purpose, Staged},
+};
 
-use crate::route::fabric::local::OwnedPacket;
+use super::OwnedPacket;
 
 const WAN_RTP_TAG_BYTES: usize = 16;
 const _: () = assert!(
@@ -14,10 +17,19 @@ const _: () = assert!(
         == pulsebeam_link::wan::MAX_DATAGRAM_BYTES
 );
 
-pub(crate) struct FabricWanCodec;
+#[derive(Default)]
+pub struct FabricWanCodec {
+    rejected_opus: Option<fn(&OwnedPacket, &WireError)>,
+}
 
 impl FabricWanCodec {
-    pub(crate) fn encode_projected(
+    pub fn with_opus_observer(observer: fn(&OwnedPacket, &WireError)) -> Self {
+        Self {
+            rejected_opus: Some(observer),
+        }
+    }
+
+    pub fn encode_projected(
         &self,
         window: Window,
         position: u64,
@@ -30,7 +42,7 @@ impl FabricWanCodec {
             .map_err(to_codec_error)
     }
 
-    pub(crate) fn decode_live(
+    pub fn decode_live(
         &self,
         window: Window,
         plaintext: &[u8],
@@ -63,10 +75,10 @@ impl pulsebeam_link::wan::Codec<OwnedPacket> for FabricWanCodec {
         dst: &mut [u8],
     ) -> Result<usize, CodecError> {
         window.write(position, packet, dst).map_err(|error| {
-            #[cfg(feature = "sim")]
-            if packet.header().profile == pulsebeam_core::fabric::Profile::Opus {
-                crate::sim_metrics::record_routing_counter("fabric_wan_opus_encode_rejected");
-                tracing::debug!(?error, source_bytes = ?packet.source_protected_bytes(), plaintext_bytes = packet.wan_plaintext_len(), "WAN Opus encoding rejected");
+            if let Some(observe) = self.rejected_opus
+                && packet.header().profile == pulsebeam_core::fabric::Profile::Opus
+            {
+                observe(packet, &error);
             }
             to_codec_error(error)
         })
@@ -76,6 +88,25 @@ impl pulsebeam_link::wan::Codec<OwnedPacket> for FabricWanCodec {
         self.decode_live(window, plaintext, false)
             .map(|(position, (packet, _))| (position, packet))
     }
+}
+
+pub fn prepare_projected(
+    driver: &mut Driver<FabricWanCodec, Window>,
+    now: pulsebeam_runtime::time::Instant,
+    staged: Staged<Window>,
+    position: u64,
+    packet: &OwnedPacket,
+    omitted: Option<OmissionRun>,
+) -> Result<Prepared, wan::Error> {
+    let Some(omitted) = omitted else {
+        return driver.prepare(now.into_std(), staged, position, packet);
+    };
+    if staged.spec().purpose != Purpose::Live {
+        return Err(wan::Error::Scope);
+    }
+    driver.prepare_with(now.into_std(), staged, position, |codec, staged, dst| {
+        codec.encode_projected(staged.descriptor(), position, packet, omitted, dst)
+    })
 }
 
 fn to_codec_error(error: WireError) -> CodecError {

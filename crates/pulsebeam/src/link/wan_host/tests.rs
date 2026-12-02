@@ -4,6 +4,8 @@ use pulsebeam_core::fabric::{FabricPacket, Header, Profile};
 use pulsebeam_link::{Destination as LinkDestination, LinkControl, NodeRouteKey};
 use pulsebeam_runtime::{sync::oneshot, time::Duration};
 
+use pulsebeam_link::wan::Submission;
+
 use super::*;
 use crate::{
     entity::{ConnectionId, TrackKind},

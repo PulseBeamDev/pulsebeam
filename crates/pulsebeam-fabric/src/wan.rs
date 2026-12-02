@@ -10,15 +10,83 @@ use pulsebeam_core::{
     },
     identity::PublicationKey,
 };
-use pulsebeam_link::{FabricIngress, wan::Received};
+use pulsebeam_link::{
+    FabricIngress, NetworkId,
+    wan::{LiveDeadline, Received},
+};
+use pulsebeam_runtime::sync::CancellationToken;
 
 use crate::media::emission::Emission;
 
+pub mod codec;
+pub mod egress;
 pub mod live;
+mod protection;
 pub mod relay;
 pub mod repair;
+pub mod schedule;
+pub mod socket;
 
 pub type OwnedPacket = FabricPacket<Box<[u8]>>;
+
+/// A revocable parent permit for an exact admitted warm receive window.
+#[derive(Clone)]
+pub struct WarmFence {
+    peer: NetworkId,
+    window: Window,
+    authority: NonZeroU64,
+    deadline: LiveDeadline,
+    revoked: CancellationToken,
+}
+
+impl WarmFence {
+    pub fn new(
+        peer: NetworkId,
+        window: Window,
+        authority: NonZeroU64,
+        expires: std::time::Instant,
+    ) -> Self {
+        Self {
+            peer,
+            window,
+            authority,
+            deadline: LiveDeadline::new(expires),
+            revoked: CancellationToken::new(),
+        }
+    }
+
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    pub fn authority(&self) -> NonZeroU64 {
+        self.authority
+    }
+
+    pub fn deadline(&self) -> &LiveDeadline {
+        &self.deadline
+    }
+
+    pub fn revoke(&self) {
+        self.revoked.cancel();
+    }
+
+    pub fn peer(&self) -> NetworkId {
+        self.peer
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.revoked.is_cancelled()
+    }
+
+    pub fn expires(&self) -> std::time::Instant {
+        self.deadline.expires()
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.peer == other.peer && self.window == other.window && self.authority == other.authority
+    }
+}
 
 /// One destination of a live receive route. Association and full key are
 /// supplied by Link; the remaining identity comes from the installed plan.

@@ -2,7 +2,6 @@
 
 mod codec;
 mod control;
-pub(crate) mod fabric_codec;
 pub use control::Control;
 pub(crate) mod host;
 #[cfg(test)]
