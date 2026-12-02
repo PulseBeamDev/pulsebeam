@@ -128,6 +128,7 @@ struct PublisherPath {
     lost_owner: Option<crate::entity::ConnectionId>,
     owners: SecondaryMap<ParticipantHandle, RegisteredPublisher>,
     retiring: VecDeque<ParticipantHandle>,
+    writer_wake: crate::ice_tcp::WriterRetirementWake,
     deferred_promotion: VecDeque<(ParticipantHandle, FabricSourceHandle)>,
     udp: Option<Box<GsoSendBatch>>,
     udp_owner: Option<ParticipantHandle>,
@@ -267,11 +268,9 @@ impl PublisherPath {
         pulsebeam_runtime::select! {
             () = self.joins.readable() => true,
             ready = self.output.readable() => ready,
-            () = async {
-                if let Some(writer) = retired.and_then(RegisteredPublisher::active_writer) {
-                    writer.wait().await;
-                }
-            }, if retired.is_some() => true,
+            () = std::future::poll_fn(|cx| {
+                self.writer_wake.poll(cx, retired.and_then(RegisteredPublisher::active_writer))
+            }), if retired.is_some() => true,
         }
     }
 }
@@ -326,6 +325,7 @@ impl ShardCore {
             lost_owner: None,
             owners: SecondaryMap::new(),
             retiring: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
+            writer_wake: Default::default(),
             deferred_promotion: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
             udp: None,
             udp_owner: None,
@@ -1481,6 +1481,7 @@ impl ShardExecution {
     }
 
     fn flush_registered_publisher(&mut self, socket: &mut net::UdpListener) {
+        let unix_now = self.fabric_unix_time();
         let Some(path) = &mut self.publisher_path else {
             return;
         };
@@ -1490,14 +1491,23 @@ impl ShardExecution {
         }
         path.absorb_output(&mut self.pipeline);
         for _ in 0..REGISTERED_RTC_LIMIT {
+            let Some(path) = &mut self.publisher_path else {
+                break;
+            };
             let Some(udp) = path.stage_udp() else {
                 break;
             };
-            udp.flush_checked(socket, Instant::now(), |_| false);
-            if !udp.is_empty() {
+            let submission = udp.flush_checked(socket, Instant::now(), |ticket| {
+                Self::authorize_media_handoff(&self.runtime, &mut self.registry, ticket, unix_now)
+            });
+            let drained = udp.is_empty();
+            if drained {
+                path.udp_owner = None;
+            }
+            self.resolve_media_submissions(submission.completions);
+            if !drained {
                 break;
             }
-            path.udp_owner = None;
         }
     }
 

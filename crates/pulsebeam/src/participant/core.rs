@@ -681,6 +681,10 @@ impl Connection {
         self.transport.dispatch_handoff(handoff, authorized)
     }
 
+    pub(crate) fn stage_udp_handoff(&mut self, handoff: Handoff) -> bool {
+        self.transport.stage_udp_handoff(handoff)
+    }
+
     pub(crate) fn network_pending(&self) -> bool {
         self.transport.network_pending()
     }

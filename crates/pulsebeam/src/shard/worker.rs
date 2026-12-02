@@ -706,7 +706,7 @@ impl ShardWorker {
     }
 
     async fn wait_for_inputs(&mut self, io: &mut ManagedIo) -> Result<(), ShardError> {
-        if !self.shard_event_backlog.is_empty() {
+        if !self.shard_event_backlog.is_empty() || self.core.has_pending_events() {
             return Ok(());
         }
         let mut deadline = self.next_wait_deadline();

@@ -297,19 +297,23 @@ impl Demuxer {
         metrics::counter!("demux_route_addrs_evicted").increment(1);
     }
 
-    pub fn unregister(&mut self, route: TransportRoute) -> Vec<SocketAddr> {
+    pub fn unregister(&mut self, address: NodeTransportAddress) -> Vec<SocketAddr> {
+        let Some(lists) = self.route_addrs.get(&address.route).copied() else {
+            return Vec::new();
+        };
         let mut freed = ArrayVec::<SocketAddr, MAX_ADDRS_PER_ROUTE>::new();
-        loop {
-            let next = self
-                .route_addrs
-                .get(&route)
-                .and_then(|lists| lists.unauthenticated.head.or(lists.authenticated.head));
-            let Some(addr) = next else {
-                break;
-            };
-            let removed = self.remove_entry(addr);
-            debug_assert!(removed.is_some());
-            freed.push(addr);
+        for mut next in [lists.unauthenticated.head, lists.authenticated.head] {
+            while let Some(addr) = next {
+                let Some(entry) = self.addr_map.get(&addr).copied() else {
+                    debug_assert!(false, "route-local LRU must point into the cache");
+                    break;
+                };
+                next = entry.route_next;
+                if entry.address == address {
+                    self.remove_entry(addr);
+                    freed.push(addr);
+                }
+            }
         }
         freed.into_iter().collect()
     }
@@ -596,6 +600,26 @@ mod tests {
     }
 
     #[test]
+    fn late_unregister_preserves_cached_ingress_for_the_reused_slot() {
+        let mut demux = Demuxer::new();
+        let (_, retired) = address(1);
+        let current = NodeTransportAddress::new(retired.route, retired.epoch + 1);
+        let old_peer = src(1234);
+        let current_peer = src(1235);
+        demux.learn(old_peer, retired);
+        demux.learn(current_peer, current);
+        demux.authenticate(old_peer, retired);
+        demux.authenticate(current_peer, current);
+
+        assert_eq!(demux.unregister(retired), [old_peer]);
+        assert_eq!(demux.demux(&batch(old_peer, vec![0x80, 0x60, 0, 1])), None);
+        assert_eq!(
+            demux.demux(&batch(current_peer, vec![0x80, 0x60, 0, 1])),
+            Some(current)
+        );
+    }
+
+    #[test]
     fn global_cache_bound_evicts_one_provisional_entry_without_a_scan() {
         let mut demux = Demuxer::new();
         let client = |index| {
@@ -638,7 +662,7 @@ mod tests {
         assert_eq!(demux.cached(src(first + 1)), None);
         assert_eq!(demux.cached(src(next)), Some(owner));
         assert_eq!(demux.addr_map.len(), MAX_ADDRS_PER_ROUTE + 1);
-        assert_eq!(demux.unregister(owner.route).len(), MAX_ADDRS_PER_ROUTE);
+        assert_eq!(demux.unregister(owner).len(), MAX_ADDRS_PER_ROUTE);
         assert_eq!(demux.addr_map.len(), 1);
         assert_eq!(demux.route_addrs.len(), 1);
         assert_eq!(demux.cached(src(next + 1)), Some(other));

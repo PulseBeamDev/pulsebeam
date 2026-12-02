@@ -272,6 +272,13 @@ struct ScopedMedia {
     tcp_flow: Option<TcpFlowId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffDispatch {
+    Reject,
+    Inline,
+    UdpOnly,
+}
+
 struct InputObservation {
     path: AuthenticatedPath,
     source_shard: crate::id::ShardId,
@@ -600,13 +607,31 @@ impl RtcDriver {
         handoff: Handoff,
         authorized: bool,
     ) -> Option<(FlowRoute, WriterRetirement)> {
+        let dispatch = if authorized {
+            HandoffDispatch::Inline
+        } else {
+            HandoffDispatch::Reject
+        };
+        self.dispatch_scoped(handoff, dispatch)
+    }
+
+    pub(super) fn stage_udp_handoff(&mut self, handoff: Handoff) -> bool {
+        self.dispatch_scoped(handoff, HandoffDispatch::UdpOnly);
+        self.pending_udp_write == Some(handoff)
+    }
+
+    fn dispatch_scoped(
+        &mut self,
+        handoff: Handoff,
+        dispatch: HandoffDispatch,
+    ) -> Option<(FlowRoute, WriterRetirement)> {
         let scoped = self.scoped_media.take_if(|media| {
             handoff.destination == self.ingress
                 && media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
         })?;
-        if !authorized || !self.rtc.handoff_pending(handoff.id) {
+        if dispatch == HandoffDispatch::Reject || !self.rtc.handoff_pending(handoff.id) {
             self.resolve_handoff(handoff.id, false);
             return None;
         }
@@ -622,7 +647,7 @@ impl RtcDriver {
                     self.resolve_handoff(handoff.id, false);
                 }
             }
-            TransmitTarget::IceTcp { remote, .. } => {
+            TransmitTarget::IceTcp { remote, .. } if dispatch == HandoffDispatch::Inline => {
                 let queued = tcp_frame_payload(&scoped.transmit.payload)
                     .filter(|payload| !payload.is_empty())
                     .and_then(|payload| {
@@ -635,6 +660,9 @@ impl RtcDriver {
                         .get(&route.remote)
                         .map(|flow| (route, flow.retirement()));
                 }
+                self.resolve_handoff(handoff.id, false);
+            }
+            TransmitTarget::IceTcp { .. } => {
                 self.resolve_handoff(handoff.id, false);
             }
         }

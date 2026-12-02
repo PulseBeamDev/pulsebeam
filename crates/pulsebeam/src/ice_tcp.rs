@@ -20,8 +20,11 @@ use pulsebeam_runtime::{
 };
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -175,10 +178,6 @@ impl WriterRetirement {
         self.retired.is_cancelled()
     }
 
-    pub(crate) async fn wait(&self) {
-        self.retired.cancelled().await;
-    }
-
     #[cfg(test)]
     pub(crate) fn fixture() -> (Self, CancellationToken) {
         let retired = CancellationToken::new();
@@ -189,6 +188,32 @@ impl WriterRetirement {
             },
             retired,
         )
+    }
+}
+
+/// Holds the registered waiter even when the shard drops its readiness future
+/// after a single poll. Each retirement gate follows its first live writer.
+#[derive(Default)]
+pub(crate) struct WriterRetirementWake(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+
+impl WriterRetirementWake {
+    pub(crate) fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        writer: Option<&WriterRetirement>,
+    ) -> Poll<()> {
+        let Some(writer) = writer else {
+            self.0 = None;
+            return Poll::Ready(());
+        };
+        let wait = self
+            .0
+            .get_or_insert_with(|| Box::pin(writer.retired.clone().cancelled_owned()));
+        let result = wait.as_mut().poll(cx);
+        if result.is_ready() {
+            self.0 = None;
+        }
+        result
     }
 }
 

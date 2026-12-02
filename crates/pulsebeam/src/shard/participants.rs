@@ -535,7 +535,7 @@ impl ParticipantRegistry {
             binding.ingress,
             handle,
         );
-        let addrs = self.demuxer.unregister(binding.ingress.route);
+        let addrs = self.demuxer.unregister(binding.ingress);
         self.pending_close.push_back((binding.ingress, addrs));
         Some(binding)
     }

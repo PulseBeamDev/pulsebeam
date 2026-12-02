@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use pulsebeam_queue as mailbox;
 
 use crate::entity::ConnectionId;
-use crate::ice_tcp::WriterRetirement;
+use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::shard_update::{ShardUpdate, ShardUpdateOp};
 
@@ -23,6 +23,7 @@ pub(crate) struct ShardUpdateApplication {
 
 struct CutoffAcknowledgements {
     writers: Vec<WriterRetirement>,
+    wake: WriterRetirementWake,
     replies: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
 }
 
@@ -202,6 +203,7 @@ impl ShardUpdateApplication {
             if !delta.cutoff_acks.is_empty() {
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: execution.fence_tcp_writes(),
+                    wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                 });
                 if execution.finish_publisher_retirement() {
@@ -232,10 +234,9 @@ impl ShardUpdateApplication {
     }
 
     pub(crate) async fn readable(&mut self) -> bool {
-        if let Some(cutoff) = &self.pending_cutoff {
-            if let Some(writer) = cutoff.active_writer() {
-                writer.wait().await;
-            }
+        if let Some(cutoff) = &mut self.pending_cutoff {
+            let writer = cutoff.writers.iter().find(|writer| !writer.is_retired());
+            std::future::poll_fn(|cx| cutoff.wake.poll(cx, writer)).await;
             return true;
         }
         self.pending_update.is_some() || self.update_rx.readable().await
@@ -289,9 +290,31 @@ fn is_retire(op: &ShardUpdateOp) -> bool {
 mod tests {
     use super::*;
     use pulsebeam_runtime::sync::oneshot;
-    use std::{future::poll_fn, num::NonZeroUsize, pin::pin, task::Poll};
+    use std::{
+        future::Future,
+        num::NonZeroUsize,
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    struct Signal(AtomicBool);
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the standard Wake interface requires Arc"
+    )]
+    impl Wake for Signal {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
 
     #[test]
+    #[allow(
+        clippy::disallowed_types,
+        reason = "record a wake without polling the shard again"
+    )]
     fn cutoff_receipt_waits_for_physical_writer_retirement() {
         pulsebeam_runtime::testing::run_local(
             pulsebeam_runtime::testing::test_host_ip("192.168.250.195"),
@@ -305,6 +328,7 @@ mod tests {
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: vec![first, second],
+                    wake: Default::default(),
                     replies: vec![reply],
                 });
 
@@ -315,12 +339,19 @@ mod tests {
                 ));
                 stopped_first.cancel();
                 assert!(!updates.finish_cutoff());
-                {
-                    let mut ready = pin!(updates.readable());
-                    assert!(poll_fn(|cx| Poll::Ready(ready.as_mut().poll(cx).is_pending())).await);
-                    stopped_second.cancel();
-                    assert!(ready.await);
-                }
+                let signal = std::sync::Arc::new(Signal(AtomicBool::new(false)));
+                let waker = Waker::from(signal.clone());
+                assert!(
+                    pin!(updates.readable())
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                assert!(!signal.0.load(Ordering::Relaxed));
+                stopped_second.cancel();
+                assert!(
+                    signal.0.load(Ordering::Relaxed),
+                    "writer retirement wakes a parked shard"
+                );
                 assert!(updates.finish_cutoff());
                 assert_eq!(result.try_recv(), Ok(()));
             },

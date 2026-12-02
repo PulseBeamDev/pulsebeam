@@ -255,11 +255,16 @@ impl RunnableService for PublisherOwner {
         match self.connection.poll(Instant::now(), &mut sink) {
             ConnectionTurn::WakeAt(deadline) => self.wake = Some(deadline),
             ConnectionTurn::Exited => self.exited = true,
-            ConnectionTurn::ProtectedWrite { .. } | ConnectionTurn::WaitingForWrite => {
-                return Poll::Ready(Err(io::Error::other(
-                    "registered WHIP publisher produced scoped media",
-                )));
+            ConnectionTurn::ProtectedWrite { ticket, .. } => {
+                // Staging UDP does not submit it. The shard checks the
+                // ticket at the socket; scoped TCP stays inline.
+                self.wake = if self.connection.stage_udp_handoff(ticket) {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
             }
+            ConnectionTurn::WaitingForWrite => self.wake = None,
         }
         self.connection.drain_network(batch.as_mut());
         if self.exited || batch.events.has_pending() || !batch.udp.is_empty() {

@@ -119,7 +119,8 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         let retirement = flow.retirement();
         assert!(!retirement.is_retired());
         retirement.cancel();
-        retirement.wait().await;
+        let mut wake = WriterRetirementWake::default();
+        std::future::poll_fn(|cx| wake.poll(cx, Some(&retirement))).await;
         assert!(read.recv().await.unwrap().is_none());
         drop(flow);
         assert!(

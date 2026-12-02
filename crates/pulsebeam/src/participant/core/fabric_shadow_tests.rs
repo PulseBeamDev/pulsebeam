@@ -3808,7 +3808,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
                 connection.staged_handoff()
             })
             .expect("the connected receiver produces a protected datagram");
-        assert!(connection.dispatch_handoff(ticket, true).is_none());
+        assert!(connection.stage_udp_handoff(ticket));
         let mut socket_batch = GsoSendBatch::preallocated();
         connection.drain_network(&mut socket_batch);
         let now = peer.clock.monotonic;
