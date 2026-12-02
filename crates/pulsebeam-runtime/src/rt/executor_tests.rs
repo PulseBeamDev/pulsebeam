@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use super::super::ManagedIo;
+use super::super::{ManagedIo, RunnableIo};
 use super::*;
 use std::sync::{
     Arc,
@@ -21,14 +21,18 @@ impl Drop for Probe {
     }
 }
 
-impl Service for Probe {
-    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+impl Probe {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut deadline: impl FnMut(&mut Context<'_>, Instant) -> Poll<()>,
+    ) -> Poll<io::Result<()>> {
         let address = std::ptr::from_ref(self).addr();
         if let Poll::Ready(Some(value)) = self.inbox.poll_recv(cx) {
             let _ = self.observed.send((address, value));
             cx.waker().wake_by_ref();
         }
-        if !self.timer_fired && io.poll_deadline(cx, Some(self.deadline)).is_ready() {
+        if !self.timer_fired && deadline(cx, self.deadline).is_ready() {
             self.timer_fired = true;
             let _ = self.observed.send((address, 99));
         }
@@ -36,8 +40,20 @@ impl Service for Probe {
     }
 }
 
+impl Service for Probe {
+    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll(cx, |cx, deadline| io.poll_deadline(cx, Some(deadline)))
+    }
+}
+
+impl RunnableService for Probe {
+    fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll(cx, |cx, deadline| io.poll_deadline(cx, Some(deadline)))
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() {
+async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
     let shutdown = CancellationToken::new();
     let (events, mut completed) = mpsc::channel(64);
     let (source, source_rx) = mpsc::channel(8);
@@ -46,13 +62,8 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
     let source_slots = Arc::new(Semaphore::new(2));
     let dest_slots = Arc::new(Semaphore::new(2));
     let dropped = Arc::new(AtomicUsize::new(0));
-    let (send, inbox) = mpsc::channel(8);
+    let (send, inbox) = mpsc::channel(1);
     let (observed, mut reports) = mpsc::unbounded_channel();
-    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-        "127.0.0.1:0".parse().unwrap(),
-    ))
-    .await
-    .unwrap();
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(1);
     let (ready, started) = oneshot::channel();
@@ -62,16 +73,13 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
             slot: source_slots.clone().try_acquire_owned().unwrap(),
             ready,
             factory: Box::new(move || {
-                Ok(Box::pin(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline,
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                )))
+                Ok(Box::pin(RunnableTask::new(Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline,
+                    timer_fired: false,
+                })))
             }),
         })
         .await
@@ -122,9 +130,13 @@ async fn same_pinned_service_moves_with_pending_queue_timer_and_owned_cleanup() 
         }))
         .await
         .unwrap();
-    send.send(2).await.unwrap();
     let handoff = destination_rx.recv().await.unwrap();
     assert!(matches!(handoff, Command::Arrive(_)));
+    send.try_send(2).unwrap();
+    assert!(matches!(
+        send.try_send(3),
+        Err(mpsc::error::TrySendError::Full(3))
+    ));
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(reports.try_recv().is_err());
     destination.send(handoff).await.unwrap();
