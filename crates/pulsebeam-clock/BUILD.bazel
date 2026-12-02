@@ -17,7 +17,10 @@ rust_library(
     edition = "2024",
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    visibility = ["//crates/pulsebeam:__pkg__"],
+    visibility = [
+        "//crates/pulsebeam:__pkg__",
+        "//crates/pulsebeam-fabric:__pkg__",
+    ],
 )
 
 AFFINE_VECTORS = "src/domain/affine_time.vectors"

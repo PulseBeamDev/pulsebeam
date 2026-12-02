@@ -11,6 +11,7 @@ pub mod dependency;
 pub mod expectation;
 pub mod reliable;
 pub mod repair;
+pub mod timing;
 
 /// Source-scoped reduction of refresh requests from authorized branches.
 #[derive(Default)]

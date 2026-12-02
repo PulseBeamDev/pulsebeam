@@ -1,5 +1,6 @@
 use std::{cmp::Ordering, num::NonZeroU64};
 
+pub(crate) use pulsebeam_fabric::media::timing::WindowTiming;
 use pulsebeam_fabric::media::{expectation, reliable::ShardNotice};
 use pulsebeam_runtime::time::Instant;
 
@@ -83,30 +84,6 @@ pub(crate) struct LiveNetworkChild {
     pub sequence_anchor: u64,
     pub emission: local::Emission,
     pub window: Option<pulsebeam_core::fabric::wan::Window>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WindowTiming {
-    pub position: u64,
-    pub capture: pulsebeam_clock::deadline::Timing,
-}
-
-impl WindowTiming {
-    pub(crate) fn capture_for(
-        self,
-        image: &NetworkPacket,
-    ) -> Option<pulsebeam_clock::deadline::Timing> {
-        use pulsebeam_clock::time::ClockRate;
-        use pulsebeam_core::fabric::Profile;
-        let rate = match image.window.profile() {
-            Profile::Opus => ClockRate::OPUS,
-            Profile::Av1 | Profile::H264 | Profile::Vp8 | Profile::Vp9 => ClockRate::VIDEO,
-            Profile::Data => return None,
-        };
-        (self.position == image.position
-            && rate.timestamp(self.capture.instant).ok()?.0 == image.packet.header().timestamp)
-            .then_some(self.capture)
-    }
 }
 
 #[derive(Clone, Debug)]

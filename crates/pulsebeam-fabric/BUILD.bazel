@@ -22,7 +22,7 @@ FABRIC_VARIANTS = {
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = [core, runtime],
+    deps = [core, runtime, "//crates/pulsebeam-clock"],
 ) for target, (core, runtime) in FABRIC_VARIANTS.items()]
 
 rust_test(
@@ -32,12 +32,14 @@ rust_test(
         "tests/media/dependency.rs",
         "tests/media/expectations.rs",
         "tests/media/gaps.rs",
+        "tests/media/timing.rs",
     ],
     crate_root = "tests/local_path.rs",
     edition = crate_edition(),
     lint_config = ":lints",
     deps = [
         ":pulsebeam-fabric",
+        "//crates/pulsebeam-clock",
         "//crates/pulsebeam-core:pulsebeam-core",
         "//crates/pulsebeam-runtime:pulsebeam-runtime",
     ],

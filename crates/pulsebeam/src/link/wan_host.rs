@@ -886,7 +886,13 @@ impl WanHost {
                 if route.protected {
                     tracing::trace!(target: "pulsebeam_protection", position = frame.position, timestamp = frame.packet.header().timestamp, ?omitted, "protected viewer authenticated");
                 }
-                frame.capture = route.timing.and_then(|timing| timing.capture_for(&frame));
+                frame.capture = route.timing.and_then(|timing| {
+                    timing.capture_for(
+                        frame.window.profile(),
+                        frame.position,
+                        frame.packet.header().timestamp,
+                    )
+                });
                 let mut complete = true;
                 for destination in &route.destinations {
                     complete &= handoff(&destination.tx, destination.child.ingress, frame.clone());

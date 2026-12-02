@@ -4087,6 +4087,7 @@ dependencies = [
 name = "pulsebeam-fabric"
 version = "0.3.2"
 dependencies = [
+ "pulsebeam-clock",
  "pulsebeam-core",
  "pulsebeam-runtime",
 ]

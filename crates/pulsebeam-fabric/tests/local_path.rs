@@ -6,6 +6,8 @@ mod media_dependency;
 mod media_expectations;
 #[path = "media/gaps.rs"]
 mod media_gaps;
+#[path = "media/timing.rs"]
+mod media_timing;
 
 use std::{
     future::{Future, poll_fn},
