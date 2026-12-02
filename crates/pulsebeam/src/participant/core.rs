@@ -141,6 +141,7 @@ impl std::fmt::Debug for ConnectionConfig {
 }
 
 pub(crate) enum ParticipantInput {
+    NativeReady,
     PublicationCutoff {
         reference: u64,
         success: bool,
@@ -516,6 +517,7 @@ impl Connection {
 
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
+            ParticipantInput::NativeReady => self.native_ready(),
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
                     return;
@@ -2540,7 +2542,7 @@ impl Connection {
         Ok(SignalingWrite::Idle)
     }
 
-    pub(crate) fn native_ready(&mut self) {
+    fn native_ready(&mut self) {
         self.observe_native_terminal();
         if let Some(handoff) = &self.native_handoff {
             handoff.acknowledge_wakeup();

@@ -18,8 +18,9 @@ use crate::{
     id::ShardId,
     keys::ParticipantHandle,
     participant::{
-        ConnectionConfig,
+        ConnectionConfig, ParticipantInput,
         batcher::{GsoSendBatch, Handoff},
+        transport::{RtcIngress, RtcWriteResult},
     },
     shard::{
         dirty::DirtyTracker,
@@ -1249,7 +1250,6 @@ impl ShardExecution {
             if completion.outcome == net::UdpOutcome::Submitted {
                 crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
             }
-            use crate::participant::transport::{RtcIngress, RtcWriteResult};
             self.dispatch_rtc_ingress(RtcIngress::Write(RtcWriteResult::Udp {
                 ticket: handoff,
                 outcome: completion.outcome,
@@ -3958,15 +3958,14 @@ impl ShardExecution {
         address: NodeTransportAddress,
         source_shard: crate::id::ShardId,
     ) {
-        self.dispatch_rtc_ingress(crate::participant::transport::RtcIngress::Udp {
+        self.dispatch_rtc_ingress(RtcIngress::Udp {
             destination: address,
             batch,
             source_shard,
         });
     }
 
-    fn dispatch_rtc_ingress(&mut self, input: crate::participant::transport::RtcIngress) {
-        use crate::participant::transport::{RtcIngress, RtcWriteResult};
+    fn dispatch_rtc_ingress(&mut self, input: RtcIngress) {
         let during_submission = matches!(&input, RtcIngress::Write(RtcWriteResult::Udp { .. }));
         let destination = input.destination();
         debug_assert_eq!(destination.shard(), self.shard_id);
@@ -3984,6 +3983,27 @@ impl ShardExecution {
             } else {
                 self.dirty.mark(key, participant);
             }
+        }
+    }
+
+    fn dispatch_rtc_control(
+        &mut self,
+        connection: crate::entity::ConnectionId,
+        control: ParticipantInput,
+    ) {
+        if let Some(key) = self.registry.resolve_connection(connection) {
+            self.dispatch_rtc_control_to_handle(key, control);
+        }
+    }
+
+    fn dispatch_rtc_control_to_handle(
+        &mut self,
+        key: ParticipantHandle,
+        control: ParticipantInput,
+    ) {
+        if let Some(owner) = self.registry.resolve_mut(key) {
+            owner.input(control);
+            self.dirty.mark(key, owner);
         }
     }
 
@@ -4300,42 +4320,27 @@ impl ShardExecution {
                 crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
             }
             ShardCommand::NativeReady { connection_id } => {
-                if let Some(key) = self.registry.resolve_connection(connection_id)
-                    && let Some(current) = self.registry.resolve_mut(key)
-                {
-                    current.native_ready();
-                    self.dirty.mark(key, current);
-                }
+                self.dispatch_rtc_control(connection_id, ParticipantInput::NativeReady);
             }
             ShardCommand::PublicationCutoffResult {
                 connection_id,
                 reference,
                 success,
             } => {
-                if let Some(key) = self.registry.resolve_connection(connection_id)
-                    && let Some(current) = self.registry.resolve_mut(key)
-                {
-                    current.input(crate::participant::ParticipantInput::PublicationCutoff {
-                        reference,
-                        success,
-                    });
-                    self.dirty.mark(key, current);
-                }
+                self.dispatch_rtc_control(
+                    connection_id,
+                    ParticipantInput::PublicationCutoff { reference, success },
+                );
             }
             ShardCommand::AuthorizationResult {
                 connection_id,
                 revision,
                 expiry,
             } => {
-                if let Some(key) = self.registry.resolve_connection(connection_id)
-                    && let Some(current) = self.registry.resolve_mut(key)
-                {
-                    current.input(crate::participant::ParticipantInput::Authorization {
-                        revision,
-                        expiry,
-                    });
-                    self.dirty.mark(key, current);
-                }
+                self.dispatch_rtc_control(
+                    connection_id,
+                    ParticipantInput::Authorization { revision, expiry },
+                );
             }
         }
         let _ = router;
@@ -4587,13 +4592,13 @@ impl ShardExecution {
         let Some((origin, target)) = self.runtime.resolve_reverse(action) else {
             return;
         };
-        if let Some(meta) = self.registry.resolve_mut(origin) {
-            meta.input(crate::participant::ParticipantInput::Reverse {
+        self.dispatch_rtc_control_to_handle(
+            origin,
+            ParticipantInput::Reverse {
                 stream: target,
                 packet,
-            });
-            self.dirty.mark(origin, meta);
-        }
+            },
+        );
     }
 
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
