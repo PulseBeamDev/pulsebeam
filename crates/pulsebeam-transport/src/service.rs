@@ -12,7 +12,6 @@ use pulsebeam_feedback as feedback;
 const EPOCH: feedback::Epoch = feedback::Epoch(1);
 const SPACE: feedback::SpaceId = feedback::SpaceId(0);
 const HISTORY: usize = 8192;
-const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(test)]
 #[path = "service_tests.rs"]
@@ -32,10 +31,8 @@ pub enum Error {
     Oversize,
     Expired,
     SequenceWindow,
-    FeedbackUnavailable,
     UnsupportedProfile,
     PathIncapable,
-    Timeout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +77,6 @@ pub struct Health {
     pub encoder_target_bps: u64,
     pub closed: Option<Error>,
     pub staging: Staging,
-    pub pending_udp_bytes: usize,
-    pub quic: Option<crate::QuicStats>,
 }
 
 /// One bounded application/feedback frame awaiting protection or socket output.
@@ -106,13 +101,8 @@ enum Protected {
         expires_at: Time,
         fabric_application: bool,
     },
-    Feedback(Option<feedback::ReportWindow>),
+    Feedback(feedback::ReportWindow),
     FabricCapability(wire::Capability),
-}
-
-struct SocketOutput {
-    bytes: Box<[u8]>,
-    protected: Option<Protected>,
 }
 
 pub struct Transport {
@@ -128,9 +118,6 @@ pub struct Transport {
     demand: bool,
     protected: Option<Protected>,
     staged: Option<(Time, usize)>,
-    socket_output: Option<SocketOutput>,
-    retry_at: Option<Time>,
-    feedback_wait: Option<Time>,
     attempt: u64,
     highest_received: Option<u64>,
     highest_acknowledged: Option<u64>,
@@ -151,9 +138,6 @@ pub struct Transport {
 impl Transport {
     pub fn new(peer: impl Into<PeerConfig>) -> Result<Self, Error> {
         let peer = peer.into();
-        if let PeerConfig::Quic(peer) = &peer {
-            peer.tuning.validate()?;
-        }
         let sender = feedback::Sender::new(
             feedback::SenderConfig {
                 capacity: HISTORY,
@@ -209,9 +193,6 @@ impl Transport {
             demand: false,
             protected: None,
             staged: None,
-            socket_output: None,
-            retry_at: None,
-            feedback_wait: None,
             attempt: 0,
             highest_received: None,
             highest_acknowledged: None,
@@ -236,7 +217,7 @@ impl Transport {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn audit_state(&self) -> String {
         format!(
-            "now={:?} protocol={:?} drained={} protected={} demand={} feedback_wait={:?} ack={:?} received={:?} health={:?} envelope={:?} error={:?}",
+            "now={:?} protocol={:?} drained={} protected={} demand={} ack={:?} received={:?} health={:?} envelope={:?} error={:?}",
             self.now,
             self.protocol_time,
             self.drained,
@@ -247,7 +228,6 @@ impl Transport {
                 None => "none",
             },
             self.demand,
-            self.feedback_wait,
             self.highest_acknowledged,
             self.highest_received,
             self.health(),
@@ -317,12 +297,7 @@ impl Transport {
         Health {
             source_target_bps: envelope.target_media_payload_rate,
             encoder_target_bps: envelope.encoder_target_media_payload_rate,
-            quic: self.association.as_ref().and_then(Engine::quic_stats),
             bytes_in_flight: self.sender.observations().bytes_in_flight,
-            pending_udp_bytes: self
-                .socket_output
-                .as_ref()
-                .map_or(0, |pending| pending.bytes.len()),
             staging: self
                 .staged
                 .map_or_else(Staging::default, |(at, plaintext_bytes)| Staging {
@@ -336,21 +311,12 @@ impl Transport {
 
     /// Whether protocol output must be drained before accepting another UDP input.
     pub fn needs_progress(&self) -> bool {
-        !self.closed
-            && if self.socket_output.is_some() {
-                self.retry_at.is_none_or(|at| at <= self.now)
-            } else {
-                !self.drained || self.protocol_time != self.now
-            }
+        !self.closed && (!self.drained || self.protocol_time != self.now)
     }
 
     /// Whether one input can be accepted without retaining it at the host.
     pub fn input_ready(&self) -> bool {
-        !self.closed
-            && self.origin.is_some()
-            && self.drained
-            && self.protocol_time == self.now
-            && self.socket_output.is_none()
+        !self.closed && self.origin.is_some() && self.drained && self.protocol_time == self.now
     }
 
     /// Caller-owned offered demand, not a path-capacity estimate.
@@ -361,9 +327,6 @@ impl Transport {
     pub fn next_deadline(&self) -> Option<Time> {
         if self.closed {
             return None;
-        }
-        if self.socket_output.is_some() {
-            return self.retry_at;
         }
         if self.needs_progress() {
             return Some(self.now);
@@ -393,7 +356,6 @@ impl Transport {
         [
             self.protocol_deadline,
             relative,
-            self.feedback_deadline(),
             self.negotiation.as_ref().and_then(Negotiation::deadline),
         ]
         .into_iter()
@@ -470,19 +432,9 @@ impl Transport {
         let elapsed = Duration::from_nanos(now.0.checked_sub(origin.0).ok_or(Error::Time)?);
         let instant = instant.checked_add(elapsed).ok_or(Error::Time)?;
         self.now = now;
-        self.association
-            .as_mut()
-            .ok_or(Error::NotStarted)?
-            .set_time(instant);
         let mut work = 0usize;
         if budget == 0 {
             return Ok(0);
-        }
-        if self.socket_output.is_some() && self.retry_at.is_some_and(|at| at > now) {
-            return Ok(0);
-        }
-        if self.feedback_deadline().is_some_and(|at| at <= now) {
-            return Err(Error::FeedbackUnavailable);
         }
         if self
             .negotiation
@@ -504,20 +456,6 @@ impl Transport {
         let mut buffer = [0u8; 8192];
         while work < budget {
             work = work.saturating_add(1);
-            if let Some(pending) = self.socket_output.take() {
-                if !self.submit_output(&pending.bytes, pending.protected.as_ref(), elapsed, send)? {
-                    self.socket_output = Some(pending);
-                    self.retry_at = Some(Time(self.now.0.saturating_add(1_000_000)));
-                    self.drained = true;
-                    break;
-                }
-                if pending.protected.is_some() {
-                    self.staged = None;
-                }
-                self.retry_at = None;
-                self.drained = false;
-                continue;
-            }
             let output = self
                 .association
                 .as_mut()
@@ -541,15 +479,7 @@ impl Transport {
                     } else {
                         None
                     };
-                    if !self.submit_output(bytes, protected.as_ref(), elapsed, send)? {
-                        self.socket_output = Some(SocketOutput {
-                            bytes: bytes.into(),
-                            protected,
-                        });
-                        self.retry_at = Some(Time(self.now.0.saturating_add(1_000_000)));
-                        self.drained = true;
-                        break;
-                    }
+                    self.submit_output(bytes, protected.as_ref(), elapsed, send)?;
                     if protected.is_some() {
                         self.staged = None;
                     }
@@ -579,10 +509,7 @@ impl Transport {
                         ),
                     ));
                     if self.protected.is_some() {
-                        if !self.peer.is_quic() {
-                            return Err(Error::Security);
-                        }
-                        break;
+                        return Err(Error::Security);
                     }
                     if self.prepare_fabric_capability()? {
                         continue;
@@ -631,11 +558,11 @@ impl Transport {
         protected: Option<&Protected>,
         elapsed: Duration,
         send: &mut impl FnMut(Datagram<'_>) -> SendOutcome,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         if matches!(protected, Some(Protected::Data { expires_at, .. }) if *expires_at <= self.now)
         {
             self.health.expired = self.health.expired.saturating_add(1);
-            return Ok(true);
+            return Ok(());
         }
         if matches!(protected, Some(Protected::Data { .. }))
             && self
@@ -644,7 +571,7 @@ impl Transport {
                 .is_some_and(|path| !path.qualifies())
         {
             self.health.send_failed = self.health.send_failed.saturating_add(1);
-            return Ok(true);
+            return Ok(());
         }
         let commit = match protected {
             Some(Protected::Data { attempt, .. }) => {
@@ -689,9 +616,6 @@ impl Transport {
                 );
                 self.attempt = next_attempt;
                 self.health.sent = self.health.sent.saturating_add(1);
-                if self.peer.is_quic() {
-                    self.feedback_wait.get_or_insert(self.now);
-                }
             }
             if let Some(Protected::FabricCapability(capability)) = protected
                 && self
@@ -701,17 +625,14 @@ impl Transport {
             {
                 self.mark_ready(elapsed)?;
             }
-            if let Some(Protected::Feedback(Some(report))) = protected {
+            if let Some(Protected::Feedback(report)) = protected {
                 self.receiver
                     .accept(*report, report.count, elapsed)
                     .map_err(|cause| self.capacity_error("receiver.accept", cause))?;
             }
-            return Ok(true);
+            return Ok(());
         }
         self.health.send_failed = self.health.send_failed.saturating_add(1);
-        if self.peer.is_quic() {
-            return Ok(false);
-        }
         if matches!(protected, Some(Protected::Feedback(_))) {
             self.receiver
                 .defer(
@@ -720,7 +641,7 @@ impl Transport {
                 )
                 .map_err(|_| Error::Capacity)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     fn prepare_feedback(&mut self, now: Duration) -> Result<bool, Error> {
@@ -761,16 +682,6 @@ impl Transport {
                 .as_mut()
                 .ok_or(Error::NotStarted)?
                 .send_application_data(plain.get(..length).ok_or(Error::Capacity)?)?;
-            // Noq owns the serialized report after enqueue. Retire the receiver
-            // token here, not on its later UDP submission.
-            let report = if self.peer.is_quic() {
-                self.receiver
-                    .accept(report, report.count, now)
-                    .map_err(|cause| self.capacity_error("receiver.accept_queued", cause))?;
-                None
-            } else {
-                Some(report)
-            };
             self.protected = Some(Protected::Feedback(report));
             self.staged = Some((self.now, length));
             self.drained = false;
@@ -921,10 +832,6 @@ impl Transport {
         if !self.health.ready {
             return Err(Error::NotReady);
         }
-        if self.feedback_deadline().is_some_and(|at| at <= self.now) {
-            self.close_with_reason(Error::FeedbackUnavailable);
-            return Err(Error::FeedbackUnavailable);
-        }
         if !self.input_ready() || self.protected.is_some() {
             return Err(Error::Blocked);
         }
@@ -951,16 +858,7 @@ impl Transport {
                 0
             };
         }
-        self.association.as_ref().map_or_else(
-            || {
-                if self.peer.is_quic() {
-                    0
-                } else {
-                    wire::PAYLOAD_BUDGET
-                }
-            },
-            Engine::payload_capacity,
-        )
+        wire::PAYLOAD_BUDGET
     }
 
     fn on_application(
@@ -1074,18 +972,6 @@ impl Transport {
         if input.exhausted {
             return Err(self.capacity_error("sender.observations", "exhausted"));
         }
-        if self.peer.is_quic()
-            && input
-                .feedback
-                .iter()
-                .any(|sample| sample.received && sample.newly_acked)
-        {
-            self.feedback_wait = if input.bytes_in_flight == 0 {
-                None
-            } else {
-                Some(self.now)
-            };
-        }
         self.samples.clear();
         for item in &input.feedback {
             if item.received {
@@ -1136,14 +1022,6 @@ impl Transport {
         Ok(())
     }
 
-    fn feedback_deadline(&self) -> Option<Time> {
-        self.feedback_wait.map(|at| {
-            Time(
-                at.0.saturating_add(u64::try_from(FEEDBACK_TIMEOUT.as_nanos()).unwrap_or(u64::MAX)),
-            )
-        })
-    }
-
     pub fn close(&mut self) {
         self.close_with_reason(Error::Closed);
     }
@@ -1159,9 +1037,6 @@ impl Transport {
         self.receiver.abort();
         self.protected = None;
         self.staged = None;
-        self.socket_output = None;
-        self.retry_at = None;
-        self.feedback_wait = None;
         self.demand = false;
     }
 

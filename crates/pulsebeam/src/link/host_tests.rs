@@ -72,26 +72,24 @@ fn retained_input_cannot_cross_an_endpoint_replacement() {
 }
 
 #[test]
-fn busy_quic_input_does_not_block_another_peers_real_dtls_handshake() {
-    use pulsebeam_link::{QuicCredential, QuicPeer, QuicTuning};
+fn busy_dtls_input_does_not_block_another_peers_dtls_handshake() {
     let origin = Instant::now();
     let blocked_addr = "127.0.0.1:19100".parse().unwrap();
     let ready_addr = "127.0.0.1:19101".parse().unwrap();
     let server_addr = "127.0.0.1:19102".parse().unwrap();
-    let qlocal = QuicCredential::generate().unwrap();
-    let qremote = QuicCredential::generate().unwrap();
+    let blocked_local = SecretCredential::generate().unwrap();
+    let blocked_remote = SecretCredential::generate().unwrap();
     let local = SecretCredential::generate().unwrap();
     let remote = SecretCredential::generate().unwrap();
     let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
     let blocked = control
         .open_network(
-            QuicPeer {
+            NetworkPeer {
                 endpoint: blocked_addr,
-                credential: qlocal,
-                expected_peer: qremote.fingerprint(),
+                credential: blocked_local,
+                expected_peer: blocked_remote.fingerprint(),
                 role: PeerRole::Responder,
                 class: NetworkClass::Lan,
-                tuning: QuicTuning::default(),
             },
             crate::link::ReverseCodec,
         )

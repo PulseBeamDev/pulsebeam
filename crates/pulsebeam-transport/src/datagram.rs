@@ -1,4 +1,4 @@
-use crate::{Error, QuicPeer, wire};
+use crate::{Error, wire};
 use std::net::SocketAddr;
 use std::time::{Instant, SystemTime};
 
@@ -221,7 +221,6 @@ impl FabricPeer {
 pub enum PeerConfig {
     Dtls(Peer),
     Fabric(FabricPeer),
-    Quic(QuicPeer),
 }
 
 impl From<Peer> for PeerConfig {
@@ -236,29 +235,20 @@ impl From<FabricPeer> for PeerConfig {
     }
 }
 
-impl From<QuicPeer> for PeerConfig {
-    fn from(peer: QuicPeer) -> Self {
-        Self::Quic(peer)
-    }
-}
-
 impl PeerConfig {
     pub fn expected_peer(&self) -> PeerFingerprint {
         match self {
             Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.expected_peer,
-            Self::Quic(peer) => peer.expected_peer,
         }
     }
     pub fn endpoint(&self) -> SocketAddr {
         match self {
             Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.endpoint,
-            Self::Quic(peer) => peer.endpoint,
         }
     }
     pub(crate) fn class(&self) -> NetworkClass {
         match self {
             Self::Dtls(peer) | Self::Fabric(FabricPeer { dtls: peer, .. }) => peer.class,
-            Self::Quic(peer) => peer.class,
         }
     }
     pub(crate) fn fabric_path(&self) -> Option<FabricPath> {
@@ -266,9 +256,5 @@ impl PeerConfig {
             Self::Fabric(peer) => Some(peer.path),
             _ => None,
         }
-    }
-
-    pub(crate) fn is_quic(&self) -> bool {
-        matches!(self, Self::Quic(_))
     }
 }

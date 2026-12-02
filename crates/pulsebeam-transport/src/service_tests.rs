@@ -2,18 +2,18 @@ use super::*;
 use crate::tests::Pair;
 
 #[test]
-fn quic_enqueue_commits_the_receiver_report_token() {
-    // Direct receiver observations probe token ownership, not transport input readiness.
-    let mut pair = Pair::quic(false);
+fn dtls_feedback_commits_the_receiver_report_only_on_socket_acceptance() {
+    let mut pair = Pair::new(false);
     pair.connect();
     let arrival = Duration::from_nanos(pair.now.0);
+    let first = feedback::PacketId(0);
     pair.b
         .receiver
         .observe(
             EPOCH,
             feedback::Receipt {
                 space: SPACE,
-                packet: feedback::PacketId(0),
+                packet: first,
                 arrived_at: arrival,
                 ecn: None,
                 tag: 0,
@@ -21,23 +21,27 @@ fn quic_enqueue_commits_the_receiver_report_token() {
         )
         .unwrap();
     let due = arrival + pair.b.health.feedback_interval;
+    let original = pair.b.receiver.report(due).unwrap();
     assert!(pair.b.prepare_feedback(due).unwrap());
-    pair.b
-        .receiver
-        .observe(
-            EPOCH,
-            feedback::Receipt {
-                space: SPACE,
-                packet: feedback::PacketId(1),
-                arrived_at: due,
-                ecn: None,
-                tag: 1,
-            },
-        )
-        .unwrap();
+    assert_eq!(pair.b.receiver.report(due), Some(original));
+
     pair.b
         .poll(
             Time(u64::try_from(due.as_nanos()).unwrap()),
+            256,
+            |_| SendOutcome::Rejected,
+            |_| {},
+        )
+        .unwrap();
+    assert!(pair.b.receiver.report(due).is_none());
+    let retry = due + pair.b.health.feedback_interval;
+    let pending = pair.b.receiver.report(retry).unwrap();
+    assert_eq!(pending.base, first);
+    assert_eq!(pending.count, 1);
+
+    pair.b
+        .poll(
+            Time(u64::try_from(retry.as_nanos()).unwrap()),
             256,
             |datagram| SendOutcome::Accepted {
                 bytes: datagram.payload.len(),
@@ -45,11 +49,5 @@ fn quic_enqueue_commits_the_receiver_report_token() {
             |_| {},
         )
         .unwrap();
-    let next = pair
-        .b
-        .receiver
-        .report(due + pair.b.health.feedback_interval)
-        .unwrap();
-    assert_eq!(next.base, feedback::PacketId(1));
-    assert_eq!(next.count, 1);
+    assert!(pair.b.receiver.report(retry).is_none());
 }

@@ -14,8 +14,8 @@ use pulsebeam_rtc::{
     RtcConnection, SdpOffer, TransmitTarget,
 };
 use pulsebeam_transport::{
-    Credential as SecretCredential, NetworkClass, PacketKind, Peer, PeerRole, QuicCredential,
-    QuicPeer, QuicTuning, ReceiveTime, SendOutcome, Time, Transport, classify,
+    Credential as SecretCredential, Error, NetworkClass, PacketKind, Peer, PeerRole, ReceiveTime,
+    SendOutcome, Time, Transport, classify,
 };
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
@@ -61,7 +61,7 @@ fn queue(queue: &mut VecDeque<Pending>, remote: SocketAddr, bytes: &[u8], observ
     });
 }
 fn input(transport: &mut Transport, pending: &mut VecDeque<Pending>) {
-    if transport.needs_progress() || transport.health().pending_udp_bytes != 0 {
+    if !transport.input_ready() {
         return;
     }
     if let Some(packet) = pending.pop_front() {
@@ -70,68 +70,43 @@ fn input(transport: &mut Transport, pending: &mut VecDeque<Pending>) {
             .unwrap();
     }
 }
-fn engines(server: SocketAddr, client: SocketAddr, quic: bool) -> (Transport, Transport) {
-    if quic {
-        let a = QuicCredential::generate().unwrap();
-        let b = QuicCredential::generate().unwrap();
-        (
-            Transport::new(QuicPeer {
-                endpoint: client,
-                credential: a.clone(),
-                expected_peer: b.fingerprint(),
-                role: PeerRole::Responder,
-                class: NetworkClass::Lan,
-                tuning: QuicTuning::default(),
-            })
-            .unwrap(),
-            Transport::new(QuicPeer {
-                endpoint: server,
-                credential: b,
-                expected_peer: a.fingerprint(),
-                role: PeerRole::Initiator,
-                class: NetworkClass::Lan,
-                tuning: QuicTuning::default(),
-            })
-            .unwrap(),
-        )
-    } else {
-        let a = SecretCredential::generate().unwrap();
-        let b = SecretCredential::generate().unwrap();
-        (
-            Transport::new(Peer {
-                endpoint: client,
-                credential: a.clone(),
-                expected_peer: b.fingerprint(),
-                role: PeerRole::Responder,
-                class: NetworkClass::Lan,
-            })
-            .unwrap(),
-            Transport::new(Peer {
-                endpoint: server,
-                credential: b,
-                expected_peer: a.fingerprint(),
-                role: PeerRole::Initiator,
-                class: NetworkClass::Lan,
-            })
-            .unwrap(),
-        )
-    }
+fn engines(server: SocketAddr, client: SocketAddr) -> (Transport, Transport) {
+    let a = SecretCredential::generate().unwrap();
+    let b = SecretCredential::generate().unwrap();
+    (
+        Transport::new(Peer {
+            endpoint: client,
+            credential: a.clone(),
+            expected_peer: b.fingerprint(),
+            role: PeerRole::Responder,
+            class: NetworkClass::Lan,
+        })
+        .unwrap(),
+        Transport::new(Peer {
+            endpoint: server,
+            credential: b,
+            expected_peer: a.fingerprint(),
+            role: PeerRole::Initiator,
+            class: NetworkClass::Lan,
+        })
+        .unwrap(),
+    )
 }
 
 #[test]
-fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
+fn real_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
     let server_socket = socket();
-    let q_socket = socket();
+    let blocked_socket = socket();
     let d_socket = socket();
     let rtc_socket = socket();
     let server_addr = server_socket.local_addr().unwrap();
-    let q_addr = q_socket.local_addr().unwrap();
+    let blocked_addr = blocked_socket.local_addr().unwrap();
     let d_addr = d_socket.local_addr().unwrap();
     let rtc_addr = rtc_socket.local_addr().unwrap();
     let origin = Instant::now();
-    let (mut qs, mut qc) = engines(server_addr, q_addr, true);
-    let (mut ds, mut dc) = engines(server_addr, d_addr, false);
-    for engine in [&mut qs, &mut qc, &mut ds, &mut dc] {
+    let (mut blocked_server, mut blocked_client) = engines(server_addr, blocked_addr);
+    let (mut ds, mut dc) = engines(server_addr, d_addr);
+    for engine in [&mut blocked_server, &mut blocked_client, &mut ds, &mut dc] {
         engine.start(Time(0), origin).unwrap();
     }
 
@@ -164,11 +139,12 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
     let mut rtc_connected = false;
     let mut rtc_peer_connected = false;
     let mut started = None;
-    let mut q_inputs = VecDeque::new();
+    let mut blocked_inputs = VecDeque::new();
     let mut d_inputs = VecDeque::new();
-    let mut qc_inputs = VecDeque::new();
+    let mut blocked_client_inputs = VecDeque::new();
     let mut dc_inputs = VecDeque::new();
-    let mut quic_delivered = 0;
+    let mut resumed_peer_delivered = 0;
+    let mut submitted_after_block = false;
     let mut dtls_delivered = 0;
     let mut rtc_delivered = 0;
     let mut dtls_during_backpressure = false;
@@ -185,7 +161,7 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
             wall: Some(SystemTime::UNIX_EPOCH + elapsed),
         };
         let blocked = started.is_some_and(|start| tick < start + 50);
-        for engine in [&mut qs, &mut qc, &mut ds, &mut dc] {
+        for engine in [&mut blocked_server, &mut blocked_client, &mut ds, &mut dc] {
             engine
                 .poll(
                     now,
@@ -195,32 +171,34 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 )
                 .unwrap();
         }
-        qs.poll(
-            now,
-            16,
-            |datagram| {
-                assert!(datagram.payload.len() <= 1200);
-                if blocked {
-                    rejected += 1;
-                    SendOutcome::Rejected
-                } else {
-                    send(&server_socket, datagram.destination, datagram.payload)
-                }
-            },
-            |_| panic!("unsolicited reverse QUIC application"),
-        )
-        .unwrap();
-        qc.poll(
-            now,
-            16,
-            |datagram| send(&q_socket, datagram.destination, datagram.payload),
-            |application| {
-                assert_eq!(application.context, Some([1, 2, 3, 4]));
-                assert_eq!(application.payload, b"quic");
-                quic_delivered += 1;
-            },
-        )
-        .unwrap();
+        blocked_server
+            .poll(
+                now,
+                16,
+                |datagram| {
+                    assert!(datagram.payload.len() <= 1200);
+                    if blocked {
+                        rejected += 1;
+                        SendOutcome::Rejected
+                    } else {
+                        send(&server_socket, datagram.destination, datagram.payload)
+                    }
+                },
+                |_| panic!("unsolicited reverse Link application"),
+            )
+            .unwrap();
+        blocked_client
+            .poll(
+                now,
+                16,
+                |datagram| send(&blocked_socket, datagram.destination, datagram.payload),
+                |application| {
+                    assert_eq!(application.context, Some([1, 2, 3, 4]));
+                    assert_eq!(application.payload, b"resumed");
+                    resumed_peer_delivered += 1;
+                },
+            )
+            .unwrap();
         ds.poll(
             now,
             16,
@@ -285,11 +263,12 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
         if started.is_none()
             && rtc_connected
             && rtc_peer_connected
-            && [&qs, &qc, &ds, &dc]
+            && [&blocked_server, &blocked_client, &ds, &dc]
                 .iter()
                 .all(|engine| engine.health().ready && !engine.needs_progress())
         {
-            qs.try_submit([1, 2, 3, 4], b"quic", Time(u64::MAX))
+            blocked_server
+                .try_submit([1, 2, 3, 4], b"rejected", Time(u64::MAX))
                 .unwrap();
             dc.try_submit([4; 4], b"dtls", Time(u64::MAX)).unwrap();
             let writer = rtc_peer.writer(mid).unwrap();
@@ -306,11 +285,19 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
             started = Some(tick);
         }
 
+        if started.is_some() && !blocked && !submitted_after_block {
+            match blocked_server.try_submit([1, 2, 3, 4], b"resumed", Time(u64::MAX)) {
+                Ok(()) => submitted_after_block = true,
+                Err(Error::Blocked) => {}
+                Err(error) => panic!("resumed Link admission: {error:?}"),
+            }
+        }
+
         receive(&server_socket, |remote, bytes| {
             let kind = classify(bytes, false);
-            if remote == q_addr && kind == PacketKind::Quic {
+            if remote == blocked_addr && kind == PacketKind::Dtls {
                 protocol_packets[0] += 1;
-                queue(&mut q_inputs, remote, bytes, observed);
+                queue(&mut blocked_inputs, remote, bytes, observed);
             } else if remote == d_addr && kind == PacketKind::Dtls {
                 protocol_packets[1] += 1;
                 queue(&mut d_inputs, remote, bytes, observed);
@@ -340,8 +327,8 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 panic!("wrong shared-port dispatch: {remote} {kind:?}");
             }
         });
-        receive(&q_socket, |remote, bytes| {
-            queue(&mut qc_inputs, remote, bytes, observed);
+        receive(&blocked_socket, |remote, bytes| {
+            queue(&mut blocked_client_inputs, remote, bytes, observed);
         });
         receive(&d_socket, |remote, bytes| {
             queue(&mut dc_inputs, remote, bytes, observed);
@@ -356,29 +343,28 @@ fn real_quic_dtls_and_webrtc_share_udp_without_cross_peer_backpressure() {
                 ))
                 .unwrap();
         });
-        input(&mut qs, &mut q_inputs);
-        input(&mut qc, &mut qc_inputs);
+        input(&mut blocked_server, &mut blocked_inputs);
+        input(&mut blocked_client, &mut blocked_client_inputs);
         input(&mut ds, &mut d_inputs);
         input(&mut dc, &mut dc_inputs);
-        if quic_delivered == 1
+        if resumed_peer_delivered == 1
             && dtls_delivered == 1
             && rtc_delivered == 1
-            && qs.health().bytes_in_flight == 0
+            && blocked_server.health().bytes_in_flight == 0
             && dc.health().bytes_in_flight == 0
         {
             assert!(rejected > 0);
             assert!(
                 dtls_during_backpressure && rtc_during_backpressure,
-                "one QUIC peer stalled other protocol owners"
+                "one DTLS peer stalled other protocol owners"
             );
             assert!(protocol_packets.iter().all(|count| *count > 0));
-            assert_eq!(qs.health().sent, 1);
-            assert_eq!(qs.health().pending_udp_bytes, 0);
-            assert_eq!(qs.health().staging.datagrams, 0);
+            assert_eq!(blocked_server.health().sent, 1);
+            assert_eq!(blocked_server.health().staging.datagrams, 0);
             return;
         }
     }
     panic!(
-        "bounded native shared-port smoke did not settle: QUIC={quic_delivered} DTLS={dtls_delivered} RTP={rtc_delivered} started={started:?}"
+        "bounded native shared-port smoke did not settle: resumed={resumed_peer_delivered} DTLS={dtls_delivered} RTP={rtc_delivered} started={started:?}"
     );
 }

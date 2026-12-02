@@ -121,20 +121,11 @@ impl Pair {
     }
 
     fn with_key_limit(key_limit: Option<u64>) -> Self {
-        Self::configured(key_limit, false, false)
-    }
-
-    fn with_backend(quic: bool) -> Self {
-        Self::configured(None, quic, false)
-    }
-
-    fn configured(key_limit: Option<u64>, quic: bool, control: bool) -> Self {
-        Self::configured_profile(key_limit, quic, control, None)
+        Self::configured_profile(key_limit, false, None)
     }
 
     fn configured_profile(
         key_limit: Option<u64>,
-        quic: bool,
         control: bool,
         fabric: Option<FabricPath>,
     ) -> Self {
@@ -145,30 +136,7 @@ impl Pair {
         let mut b = LinkControl::new(move || LinkTime(clock.load(Ordering::Relaxed))).unwrap();
         let aa = "127.0.0.1:4000".parse().unwrap();
         let ba = "127.0.0.1:4001".parse().unwrap();
-        let (a_peer, b_peer): (PeerConfig, PeerConfig) = if quic {
-            let ca = QuicCredential::generate().unwrap();
-            let cb = QuicCredential::generate().unwrap();
-            (
-                QuicPeer {
-                    endpoint: ba,
-                    credential: ca.clone(),
-                    expected_peer: cb.fingerprint(),
-                    role: PeerRole::Initiator,
-                    class: NetworkClass::Lan,
-                    tuning: QuicTuning::default(),
-                }
-                .into(),
-                QuicPeer {
-                    endpoint: aa,
-                    credential: cb,
-                    expected_peer: ca.fingerprint(),
-                    role: PeerRole::Responder,
-                    class: NetworkClass::Wan,
-                    tuning: QuicTuning::default(),
-                }
-                .into(),
-            )
-        } else {
+        let (a_peer, b_peer) = {
             let ca = SecretCredential::generate().unwrap();
             let cb = SecretCredential::generate().unwrap();
             let profile = |peer| -> PeerConfig {
@@ -398,7 +366,7 @@ fn negotiated_fabric_link_preserves_full_images_through_rekey_and_path_shrink() 
         udp_payload_limit: 1200,
         additional_overhead: 20,
     };
-    let mut pair = Pair::configured_profile(Some(8), false, false, Some(path));
+    let mut pair = Pair::configured_profile(Some(8), false, Some(path));
     let (port, mut rx) = pair.b.create_port().unwrap();
     assert_eq!(
         pair.b
@@ -503,7 +471,7 @@ fn fabric_route_cutoff_fences_all_queued_members_and_reuse_changes_generation() 
         udp_payload_limit: 1200,
         additional_overhead: 0,
     };
-    let mut pair = Pair::configured_profile(None, false, false, Some(path));
+    let mut pair = Pair::configured_profile(None, false, Some(path));
     pair.connect();
     let (left, mut left_rx) = pair.b.create_port().unwrap();
     let (right, mut right_rx) = pair.b.create_port().unwrap();
@@ -591,13 +559,7 @@ fn fabric_route_cutoff_fences_all_queued_members_and_reuse_changes_generation() 
 
 #[test]
 fn one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload() {
-    for quic in [false, true] {
-        one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload_case(quic);
-    }
-}
-
-fn one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload_case(quic: bool) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     assert_eq!(pair.ad.health().feedback_interval, Duration::from_millis(5));
     assert_eq!(
         pair.bd.health().feedback_interval,
@@ -655,13 +617,7 @@ fn one_authenticated_wire_copy_fans_out_and_feedback_ignores_local_overload_case
 
 #[test]
 fn one_unit_poll_budgets_preserve_outbound_and_feedback_progress() {
-    for quic in [false, true] {
-        one_unit_poll_budgets_preserve_outbound_and_feedback_progress_case(quic);
-    }
-}
-
-fn one_unit_poll_budgets_preserve_outbound_and_feedback_progress_case(quic: bool) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     let (port, mut rx) = pair.b.create_port().unwrap();
     let (_, tx) = pair.route(&[(port, DeliveryTag(1))]);
     pair.budget = 1;
@@ -731,15 +687,7 @@ fn rejected_udp_attempt_is_not_committed_and_stale_queued_work_is_fenced() {
 
 #[test]
 fn receive_retirement_fences_queued_payloads_without_withholding_transport_feedback() {
-    for quic in [false, true] {
-        receive_retirement_fences_queued_payloads_without_withholding_transport_feedback_case(quic);
-    }
-}
-
-fn receive_retirement_fences_queued_payloads_without_withholding_transport_feedback_case(
-    quic: bool,
-) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     let (port, mut rx) = pair.b.create_port().unwrap();
     let (binding, key) = pair
         .b
@@ -809,7 +757,7 @@ fn provisioned_control_shares_an_authenticated_link_without_entering_media_route
 }
 
 fn control_lane_case(profile: Option<FabricPath>) {
-    let mut pair = Pair::configured_profile(None, false, true, profile);
+    let mut pair = Pair::configured_profile(None, true, profile);
     let [left, mut right] = pair.control.take().unwrap();
     assert_eq!(
         left.try_send(Box::new([1]), LinkTime(u64::MAX)),
@@ -900,17 +848,7 @@ fn automatic_key_updates_preserve_link_identity_and_flight_accounting() {
 
 #[test]
 fn association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_packets() {
-    for quic in [false, true] {
-        association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_packets_case(
-            quic,
-        );
-    }
-}
-
-fn association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_packets_case(
-    quic: bool,
-) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     let (port, mut rx) = pair.b.create_port().unwrap();
     assert_eq!(
         pair.b
@@ -982,13 +920,13 @@ fn association_replacement_reuses_pinned_identities_but_not_bindings_or_queued_p
 }
 
 #[test]
-fn replacement_wan_peer_pin_rejects_retired_quic_credential() -> Result<(), &'static str> {
-    let mut pair = Pair::with_backend(true);
+fn replacement_wan_peer_pin_rejects_retired_dtls_credential() -> Result<(), &'static str> {
+    let mut pair = Pair::new();
     pair.connect();
 
-    let replacement = QuicCredential::generate().unwrap();
-    let PeerConfig::Quic(responder) = &mut pair.b_peer else {
-        return Err("expected QUIC responder");
+    let replacement = pulsebeam_transport::Credential::generate().unwrap();
+    let PeerConfig::Dtls(responder) = &mut pair.b_peer else {
+        return Err("expected DTLS responder");
     };
     responder.expected_peer = replacement.fingerprint();
     pair.reset();
@@ -1005,8 +943,8 @@ fn replacement_wan_peer_pin_rejects_retired_quic_credential() -> Result<(), &'st
         "expected pin rejection, got {failure:?}"
     );
 
-    let PeerConfig::Quic(initiator) = &mut pair.a_peer else {
-        return Err("expected QUIC initiator");
+    let PeerConfig::Dtls(initiator) = &mut pair.a_peer else {
+        return Err("expected DTLS initiator");
     };
     initiator.credential = replacement;
     pair.reset();
@@ -1030,7 +968,7 @@ fn fabric_restart_reuses_route_label_but_never_admits_old_association_work() {
         udp_payload_limit: 1200,
         additional_overhead: 0,
     };
-    let mut pair = Pair::configured_profile(None, false, false, Some(path));
+    let mut pair = Pair::configured_profile(None, false, Some(path));
     let (port, mut rx) = pair.b.create_port().unwrap();
     let install = |pair: &mut Pair, tag| {
         pair.connect();
@@ -1090,7 +1028,7 @@ fn protected_repair_label_has_one_destination_and_cannot_compile_as_live() {
         udp_payload_limit: 1200,
         additional_overhead: 0,
     };
-    let mut pair = Pair::configured_profile(None, false, false, Some(path));
+    let mut pair = Pair::configured_profile(None, false, Some(path));
     pair.connect();
     let (live_port, mut live) = pair.b.create_port().unwrap();
     let (repair_port, mut repair) = pair.b.create_port().unwrap();
@@ -1157,7 +1095,7 @@ fn relay_cutoff_cancels_protected_output_at_either_binding() {
             udp_payload_limit: 1200,
             additional_overhead: 0,
         };
-        let mut pair = Pair::configured_profile(None, false, false, Some(path));
+        let mut pair = Pair::configured_profile(None, false, Some(path));
         pair.connect();
         let (input_port, _input) = pair.a.create_port().unwrap();
         let (output_port, mut output) = pair.b.create_port().unwrap();
@@ -1210,13 +1148,7 @@ fn relay_cutoff_cancels_protected_output_at_either_binding() {
 
 #[test]
 fn attempt_wrap_with_reordered_ciphertext_keeps_extended_feedback_identity() {
-    for quic in [false, true] {
-        attempt_wrap_with_reordered_ciphertext_keeps_extended_feedback_identity_case(quic);
-    }
-}
-
-fn attempt_wrap_with_reordered_ciphertext_keeps_extended_feedback_identity_case(quic: bool) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     let (port, mut rx) = pair.b.create_port().unwrap();
     let (_, tx) = pair.route(&[(port, DeliveryTag(1))]);
     pair.connect();
@@ -1254,13 +1186,7 @@ fn attempt_wrap_with_reordered_ciphertext_keeps_extended_feedback_identity_case(
 
 #[test]
 fn queued_expiry_and_lost_feedback_leave_no_unbounded_in_flight_state() {
-    for quic in [false, true] {
-        queued_expiry_and_lost_feedback_leave_no_unbounded_in_flight_state_case(quic);
-    }
-}
-
-fn queued_expiry_and_lost_feedback_leave_no_unbounded_in_flight_state_case(quic: bool) {
-    let mut pair = Pair::with_backend(quic);
+    let mut pair = Pair::new();
     let (port, mut rx) = pair.b.create_port().unwrap();
     let (_, tx) = pair.route(&[(port, DeliveryTag(1))]);
     pair.connect();
@@ -1280,27 +1206,6 @@ fn queued_expiry_and_lost_feedback_leave_no_unbounded_in_flight_state_case(quic:
     assert!(pair.ad.health().bytes_in_flight > 0);
     let mut batch = Vec::new();
     assert_eq!(rx.try_recv_batch(&mut batch, 10), 1);
-    if quic {
-        let now = LinkTime(
-            pair.ticks
-                .load(Ordering::Relaxed)
-                .saturating_add(2_500_000_000),
-        );
-        assert_eq!(
-            pair.ad.poll(now, 256, |_| io::SendOutcome::Rejected),
-            Err(io::Error::FeedbackUnavailable)
-        );
-        assert!(!pair.ad.health().ready);
-        assert_eq!(pair.ad.health().bytes_in_flight, 0);
-        assert!(matches!(
-            tx.try_send(Packet::Wire(Arc::from([3u8])), LinkTime(u64::MAX)),
-            Err(SendError {
-                kind: SendErrorKind::Closed,
-                ..
-            })
-        ));
-        return;
-    }
     for _ in 0..2500 {
         pair.step();
     }
