@@ -3,7 +3,8 @@
 use std::num::NonZeroUsize;
 
 use pulsebeam_fabric::{
-    Closed, Delivery, LocalFabric, Source, Subscriber, Subscription, TrySendError,
+    Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Published, Source, SubscribeError,
+    Subscriber, Subscription, TrySendError,
 };
 use pulsebeam_runtime::{net::TxStaging, rt};
 
@@ -72,7 +73,7 @@ fn subscribe(
     capacity: NonZeroUsize,
 ) -> Subscription {
     let interest = fabric
-        .authorize_interest(source, capacity, capacity)
+        .authorize_interest(source, subscriber, capacity, capacity)
         .expect("live allowed source");
     subscriber
         .subscribe(fabric, interest)
@@ -117,11 +118,17 @@ fn classified_input_through_exact_binding_to_bounded_logical_tx() {
             .expect("independent feedback");
         assert_eq!(
             source_b.try_feedback(&mut fabric),
-            Ok(Some(Feedback::Checkpoint(17)))
+            Ok(Some(FeedbackEvent {
+                subscription: sub_b,
+                update: Feedback::Checkpoint(17)
+            }))
         );
         assert_eq!(
             source_a.try_feedback(&mut fabric),
-            Ok(Some(Feedback::Checkpoint(41)))
+            Ok(Some(FeedbackEvent {
+                subscription: sub_a,
+                update: Feedback::Checkpoint(41)
+            }))
         );
         sub_a
             .feedback(&mut fabric, retry_update)
@@ -194,7 +201,10 @@ fn classified_input_through_exact_binding_to_bounded_logical_tx() {
         );
         assert_eq!(
             source_a.try_feedback(&mut fabric),
-            Ok(Some(Feedback::Checkpoint(42)))
+            Ok(Some(FeedbackEvent {
+                subscription: sub_a,
+                update: Feedback::Checkpoint(42)
+            }))
         );
     })
     .expect("local runtime");
@@ -263,16 +273,18 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
     let mut retired = sub_a.close(&mut fabric).expect("live interest");
     assert_eq!(retired.delivery.pop(), Some(packet(4)));
     assert_eq!(retired.feedback.pop(), Some(Feedback::Checkpoint(5)));
-    let replacement = subscribe(&mut fabric, reader, source_a, cap);
+    let replacement_source = fabric.provision_source();
+    let replacement = subscribe(&mut fabric, reader, replacement_source, cap);
     assert_ne!(replacement, sub_a);
     assert!(matches!(
         sub_a.feedback(&mut fabric, Feedback::Checkpoint(6)),
         Err(TrySendError::Closed(Feedback::Checkpoint(6)))
     ));
     assert_eq!(source_a.try_feedback(&mut fabric), Ok(None));
+    assert_eq!(replacement_source.try_feedback(&mut fabric), Ok(None));
     assert_eq!(reader.try_recv(&mut fabric), Ok(None));
 
-    source_a
+    replacement_source
         .publish(&mut fabric, packet(7))
         .expect("on new binding");
     assert_eq!(
@@ -282,4 +294,126 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
             payload: packet(7)
         }))
     );
+}
+
+#[test]
+fn prepared_group_dispatch_visits_only_installed_destinations() {
+    for unrelated in [0, 16_384] {
+        let cap = NonZeroUsize::MIN;
+        let mut fabric = LocalFabric::default();
+        for _ in 0..unrelated {
+            let idle = fabric.provision_source();
+            let reader = fabric.provision_subscriber();
+            subscribe(&mut fabric, reader, idle, cap);
+        }
+        let cap_two = NonZeroUsize::new(2).expect("nonzero capacity");
+        let source = fabric
+            .provision_best_effort_source(cap_two, |value: &Payload| Payload(value.0.clone()));
+        let slow = fabric.provision_subscriber();
+        let fast = fabric.provision_subscriber();
+        let unrelated_reader = fabric.provision_subscriber();
+        let grant = fabric
+            .authorize_interest(source, fast, cap, cap)
+            .expect("authorized fast reader");
+        assert_eq!(
+            unrelated_reader.subscribe(&mut fabric, grant),
+            Err(SubscribeError::WrongSubscriber)
+        );
+        let slow_binding = subscribe(&mut fabric, slow, source, cap);
+        let fast_binding = subscribe(&mut fabric, fast, source, cap);
+        let grant = fabric
+            .authorize_interest(source, unrelated_reader, cap, cap)
+            .expect("source exists");
+        assert_eq!(
+            unrelated_reader.subscribe(&mut fabric, grant),
+            Err(SubscribeError::DestinationLimit)
+        );
+
+        let outcome = source
+            .publish(&mut fabric, packet(1))
+            .expect("both paths writable");
+        assert_eq!(
+            outcome,
+            Published {
+                admitted: 2,
+                saturated: 0
+            }
+        );
+        assert_eq!(
+            fast.try_recv(&mut fabric),
+            Ok(Some(Delivery {
+                subscription: fast_binding,
+                payload: packet(1)
+            }))
+        );
+        let outcome = source
+            .publish(&mut fabric, packet(2))
+            .expect("slow path does not block the fast path");
+        assert_eq!(
+            outcome,
+            Published {
+                admitted: 1,
+                saturated: 1
+            }
+        );
+        let Err(TrySendError::Full(unaccepted)) = source.publish(&mut fabric, packet(3)) else {
+            panic!("all destinations full");
+        };
+        assert_eq!(unaccepted, packet(3));
+
+        assert_eq!(
+            fast.try_recv(&mut fabric),
+            Ok(Some(Delivery {
+                subscription: fast_binding,
+                payload: packet(2)
+            }))
+        );
+        assert_eq!(
+            slow.try_recv(&mut fabric),
+            Ok(Some(Delivery {
+                subscription: slow_binding,
+                payload: packet(1)
+            }))
+        );
+        assert_eq!(slow.try_recv(&mut fabric), Ok(None));
+        fast_binding
+            .feedback(&mut fabric, Feedback::Checkpoint(7))
+            .expect("exact fast path");
+        slow_binding
+            .feedback(&mut fabric, Feedback::Checkpoint(9))
+            .expect("exact slow path");
+        assert_eq!(
+            source.try_feedback(&mut fabric),
+            Ok(Some(FeedbackEvent {
+                subscription: fast_binding,
+                update: Feedback::Checkpoint(7)
+            }))
+        );
+        assert_eq!(
+            source.try_feedback(&mut fabric),
+            Ok(Some(FeedbackEvent {
+                subscription: slow_binding,
+                update: Feedback::Checkpoint(9)
+            }))
+        );
+
+        drop(slow_binding.close(&mut fabric).expect("retire slow path"));
+        let outcome = source
+            .publish(&mut fabric, unaccepted)
+            .expect("only fast path installed now");
+        assert_eq!(
+            outcome,
+            Published {
+                admitted: 1,
+                saturated: 0
+            }
+        );
+        assert_eq!(
+            fast.try_recv(&mut fabric),
+            Ok(Some(Delivery {
+                subscription: fast_binding,
+                payload: packet(3)
+            }))
+        );
+    }
 }

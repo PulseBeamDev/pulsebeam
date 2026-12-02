@@ -15,6 +15,7 @@ CASES = {
         "logical_subscription_resolves_without_discover_and_tracks_replacement",
         "logical_subscription_keeps_one_reservation_across_scoped_receiver_replacement",
         "fabric_receiver_offers_are_versioned_and_rotate_with_the_authenticated_source",
+        "execution_attempts_and_grants_fence_stale_work_and_expired_commits",
     ),
     "shard::core::fabric_tests": (
         "exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff",

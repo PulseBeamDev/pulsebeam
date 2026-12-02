@@ -53,10 +53,11 @@ pub struct Subscriber(Id);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Subscription(Id);
 
-/// The edge authorizes an exact source and its capacity before provisioning.
+/// The edge authorizes an exact source for one subscriber and supplies limits.
 /// This token does not confer publish or read rights.
 pub struct AuthorizedInterest {
     source: Source,
+    subscriber: Subscriber,
     delivery_capacity: NonZeroUsize,
     feedback_capacity: NonZeroUsize,
 }
@@ -65,6 +66,16 @@ pub struct AuthorizedInterest {
 pub enum SubscribeError {
     Closed,
     AlreadyBound,
+    DestinationLimit,
+    WrongSubscriber,
+}
+
+/// The outcome of local admission, not delivery or TX. A best-effort source
+/// explicitly resolves saturated destinations without retaining their copy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    pub admitted: usize,
+    pub saturated: usize,
 }
 
 /// This resolver has no installed state for the handle.
@@ -75,6 +86,12 @@ pub struct Closed;
 pub struct Delivery<P> {
     pub subscription: Subscription,
     pub payload: P,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Feedback<F> {
+    pub subscription: Subscription,
+    pub update: F,
 }
 
 #[derive(Default)]
@@ -97,6 +114,18 @@ impl Inbox {
     }
 }
 
+struct Destination {
+    subscriber: Subscriber,
+    subscription: Subscription,
+}
+
+struct PreparedSource<P> {
+    destinations: Vec<Destination>,
+    limit: usize,
+    copy: Option<fn(&P) -> P>,
+    feedback: Inbox,
+}
+
 struct Binding<P, F> {
     source: Source,
     subscriber: Subscriber,
@@ -115,7 +144,7 @@ pub struct Retired<P, F> {
 /// Exclusive local distribution state. A handle is an identity, not an
 /// address to shared state. Send and receive operate only on this resolver.
 pub struct LocalFabric<P, F> {
-    paths: HashMap<Source, Option<Subscription>>,
+    sources: HashMap<Source, PreparedSource<P>>,
     subscribers: HashMap<Subscriber, Inbox>,
     bindings: HashMap<Subscription, Binding<P, F>>,
 }
@@ -123,7 +152,7 @@ pub struct LocalFabric<P, F> {
 impl<P, F> Default for LocalFabric<P, F> {
     fn default() -> Self {
         Self {
-            paths: HashMap::new(),
+            sources: HashMap::new(),
             subscribers: HashMap::new(),
             bindings: HashMap::new(),
         }
@@ -131,9 +160,33 @@ impl<P, F> Default for LocalFabric<P, F> {
 }
 
 impl<P, F> LocalFabric<P, F> {
+    /// A single destination; no payload replication is required.
     pub fn provision_source(&mut self) -> Source {
+        self.provision(NonZeroUsize::MIN, None)
+    }
+
+    /// Prepare a bounded group with caller-defined replication. If any copy
+    /// is admitted, a full destination is reported as saturated and does not
+    /// stall the others. When all are full, publish returns the original value.
+    pub fn provision_best_effort_source(
+        &mut self,
+        limit: NonZeroUsize,
+        copy: fn(&P) -> P,
+    ) -> Source {
+        self.provision(limit, Some(copy))
+    }
+
+    fn provision(&mut self, limit: NonZeroUsize, copy: Option<fn(&P) -> P>) -> Source {
         let source = Source(Id::allocate());
-        self.paths.insert(source, None);
+        self.sources.insert(
+            source,
+            PreparedSource {
+                destinations: Vec::new(),
+                limit: limit.get(),
+                copy,
+                feedback: Inbox::default(),
+            },
+        );
         source
     }
 
@@ -147,21 +200,19 @@ impl<P, F> LocalFabric<P, F> {
     pub fn authorize_interest(
         &self,
         source: Source,
+        subscriber: Subscriber,
         delivery_capacity: NonZeroUsize,
         feedback_capacity: NonZeroUsize,
     ) -> Result<AuthorizedInterest, Closed> {
-        if !self.paths.contains_key(&source) {
+        if !self.sources.contains_key(&source) || !self.subscribers.contains_key(&subscriber) {
             return Err(Closed);
         }
         Ok(AuthorizedInterest {
             source,
+            subscriber,
             delivery_capacity,
             feedback_capacity,
         })
-    }
-
-    fn target(&self, source: Source) -> Option<Subscription> {
-        self.paths.get(&source).copied().flatten()
     }
 }
 
@@ -173,12 +224,22 @@ impl Subscriber {
         local: &mut LocalFabric<P, F>,
         interest: AuthorizedInterest,
     ) -> Result<Subscription, SubscribeError> {
-        let path = local
-            .paths
+        if interest.subscriber != *self {
+            return Err(SubscribeError::WrongSubscriber);
+        }
+        let source = local
+            .sources
             .get_mut(&interest.source)
             .ok_or(SubscribeError::Closed)?;
-        if path.is_some() {
+        if source
+            .destinations
+            .iter()
+            .any(|dest| dest.subscriber == *self)
+        {
             return Err(SubscribeError::AlreadyBound);
+        }
+        if source.destinations.len() == source.limit {
+            return Err(SubscribeError::DestinationLimit);
         }
         let inbox = local
             .subscribers
@@ -195,7 +256,11 @@ impl Subscriber {
                 feedback: LocalBuffer::new(interest.feedback_capacity),
             },
         );
-        *path = Some(subscription);
+        source.destinations.push(Destination {
+            subscriber: *self,
+            subscription,
+        });
+        source.feedback.install();
         Ok(subscription)
     }
 
@@ -222,38 +287,98 @@ impl Subscriber {
 }
 
 impl Source {
-    /// Accept into the installed path, not the consumer or TX. No path here
-    /// returns the original value as closed.
+    /// Visit only this source's installed destinations. With no installed path
+    /// return the original value as closed. Admission is not consumer or TX
+    /// completion.
+    #[allow(
+        clippy::expect_used,
+        reason = "an installed route and its capacity are exclusive to the same driver"
+    )]
     pub fn publish<P, F>(
         &self,
         local: &mut LocalFabric<P, F>,
         packet: P,
-    ) -> Result<(), TrySendError<P>> {
-        let Some(subscription) = local.target(*self) else {
+    ) -> Result<Published, TrySendError<P>> {
+        let Some(source) = local.sources.get(self) else {
             return Err(TrySendError::Closed(packet));
         };
-        let Some(binding) = local.bindings.get_mut(&subscription) else {
+        if source.destinations.is_empty() {
             return Err(TrySendError::Closed(packet));
-        };
-        let Some(inbox) = local.subscribers.get_mut(&binding.subscriber) else {
-            return Err(TrySendError::Closed(packet));
-        };
-        let was_empty = binding.delivery.is_empty();
-        binding.delivery.try_push(packet)?;
-        if was_empty {
-            inbox.ready.push_back(subscription);
         }
-        Ok(())
+        let mut outcome = Published::default();
+        let mut last = None;
+        for dest in &source.destinations {
+            let binding = local
+                .bindings
+                .get(&dest.subscription)
+                .expect("installed destination");
+            if binding.delivery.is_full() {
+                outcome.saturated = outcome.saturated.saturating_add(1);
+            } else {
+                outcome.admitted = outcome.admitted.saturating_add(1);
+                if let Some(previous) = last.replace(dest) {
+                    let copy = source.copy.expect("fanout replication provisioned");
+                    enqueue(
+                        &mut local.bindings,
+                        &mut local.subscribers,
+                        previous,
+                        copy(&packet),
+                    );
+                }
+            }
+        }
+        let Some(last) = last else {
+            return Err(TrySendError::Full(packet));
+        };
+        enqueue(&mut local.bindings, &mut local.subscribers, last, packet);
+        Ok(outcome)
     }
 
-    pub fn try_feedback<P, F>(&self, local: &mut LocalFabric<P, F>) -> Result<Option<F>, Closed> {
-        let subscription = local.target(*self).ok_or(Closed)?;
-        Ok(local
-            .bindings
-            .get_mut(&subscription)
-            .ok_or(Closed)?
-            .feedback
-            .pop())
+    pub fn try_feedback<P, F>(
+        &self,
+        local: &mut LocalFabric<P, F>,
+    ) -> Result<Option<Feedback<F>>, Closed> {
+        let inbox = &mut local.sources.get_mut(self).ok_or(Closed)?.feedback;
+        let Some(subscription) = inbox.ready.pop_front() else {
+            return Ok(None);
+        };
+        let binding = local.bindings.get_mut(&subscription).ok_or(Closed)?;
+        let update = binding.feedback.pop().ok_or(Closed)?;
+        if !binding.feedback.is_empty() {
+            inbox.ready.push_back(subscription);
+        }
+        Ok(Some(Feedback {
+            subscription,
+            update,
+        }))
+    }
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the prepared destination and buffer were just checked under exclusive ownership"
+)]
+fn enqueue<P, F>(
+    bindings: &mut HashMap<Subscription, Binding<P, F>>,
+    subscribers: &mut HashMap<Subscriber, Inbox>,
+    dest: &Destination,
+    packet: P,
+) {
+    let delivery = &mut bindings
+        .get_mut(&dest.subscription)
+        .expect("installed destination")
+        .delivery;
+    let was_empty = delivery.is_empty();
+    assert!(
+        delivery.try_push(packet).is_ok(),
+        "reserved delivery capacity"
+    );
+    if was_empty {
+        subscribers
+            .get_mut(&dest.subscriber)
+            .expect("installed subscriber")
+            .ready
+            .push_back(dest.subscription);
     }
 }
 
@@ -264,16 +389,27 @@ impl Subscription {
         local: &mut LocalFabric<P, F>,
         update: F,
     ) -> Result<(), TrySendError<F>> {
-        match local.bindings.get_mut(self) {
-            Some(binding) => binding.feedback.try_push(update),
-            None => Err(TrySendError::Closed(update)),
+        let Some(binding) = local.bindings.get_mut(self) else {
+            return Err(TrySendError::Closed(update));
+        };
+        let Some(source) = local.sources.get_mut(&binding.source) else {
+            return Err(TrySendError::Closed(update));
+        };
+        let was_empty = binding.feedback.is_empty();
+        binding.feedback.try_push(update)?;
+        if was_empty {
+            source.feedback.ready.push_back(*self);
         }
+        Ok(())
     }
 
     pub fn close<P, F>(&self, local: &mut LocalFabric<P, F>) -> Option<Retired<P, F>> {
         let binding = local.bindings.remove(self)?;
-        if let Some(path) = local.paths.get_mut(&binding.source) {
-            *path = None;
+        if let Some(source) = local.sources.get_mut(&binding.source) {
+            source
+                .destinations
+                .retain(|dest| dest.subscription != *self);
+            source.feedback.remove(*self);
         }
         if let Some(inbox) = local.subscribers.get_mut(&binding.subscriber) {
             inbox.remove(*self);
