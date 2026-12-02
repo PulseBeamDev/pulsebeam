@@ -494,6 +494,17 @@ impl RunnableRegistrar {
         worker: usize,
         runnable: R,
     ) -> io::Result<RunnableRegistration> {
+        self.try_register_on_with(worker, || runnable)
+    }
+
+    /// Reserve the resident slot, mailbox entry and logical ID before taking
+    /// the runnable from its current owner. A rejected admission does not call
+    /// `take`; an accepted admission calls it synchronously and exactly once.
+    pub fn try_register_on_with<R: RunnableService>(
+        &self,
+        worker: usize,
+        take: impl FnOnce() -> R,
+    ) -> io::Result<RunnableRegistration> {
         let worker = self.workers.get(worker).ok_or_else(unknown_worker)?;
         if self.shutdown.is_cancelled() {
             return Err(admission_stopped());
@@ -509,7 +520,7 @@ impl RunnableRegistrar {
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
-        let (task, join) = RunnableTask::new(runnable);
+        let (task, join) = RunnableTask::new(take());
         let (ready, started) = oneshot::channel();
         command.send(Command::Start {
             id,

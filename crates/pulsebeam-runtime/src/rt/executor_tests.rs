@@ -647,9 +647,17 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     let mut started = Box::pin(first.wait_started());
     assert!(futures::poll!(&mut started).is_pending());
     drop(started);
+    let mut retained = Some(probe());
     assert_eq!(
-        registrar.try_register_on(0, probe()).unwrap_err().kind(),
+        registrar
+            .try_register_on_with(0, || retained.take().unwrap())
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::WouldBlock
+    );
+    assert!(
+        retained.is_some(),
+        "an occupied mailbox must not take the runnable"
     );
     assert_eq!(slots.available_permits(), 1);
     let Command::Start {
@@ -666,7 +674,10 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     first.wait_started().await.unwrap();
 
     let clone = registrar.clone();
-    let second = clone.try_register_on(0, probe()).unwrap();
+    let second = clone
+        .try_register_on_with(0, || retained.take().unwrap())
+        .unwrap();
+    assert!(retained.is_none());
     assert_eq!(second.id(), usize::MAX - 1);
     let second_command = incoming.try_recv().unwrap();
     assert_eq!(
@@ -684,7 +695,7 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     );
     assert_eq!(slots.available_permits(), 2);
     assert!(incoming.try_recv().is_err());
-    assert_eq!(dropped.load(Ordering::SeqCst), 5);
+    assert_eq!(dropped.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
