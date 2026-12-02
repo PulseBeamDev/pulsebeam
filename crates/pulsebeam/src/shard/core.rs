@@ -1008,12 +1008,11 @@ impl ShardCore {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
+        udp: &mut net::UdpListener,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
-        self.execution
-            .poll_and_flush_dirty(udp_socket, budget, router)
+        self.execution.poll_and_flush_dirty(udp, budget, router)
     }
 
     pub(crate) fn drain_pending_close(
@@ -1198,7 +1197,7 @@ impl ShardExecution {
     fn drain_participant_network(
         &mut self,
         key: ParticipantHandle,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
+        udp: &mut net::UdpListener,
         can_submit: &mut bool,
     ) -> bool {
         self.dispatch_staged_media(key);
@@ -1216,7 +1215,7 @@ impl ShardExecution {
             if !*can_submit {
                 return true;
             }
-            self.flush_udp(udp_socket);
+            self.flush_udp(udp);
             *can_submit = self.udp_send_batch.is_empty();
             if !*can_submit {
                 return true;
@@ -1272,13 +1271,13 @@ impl ShardExecution {
             .collect()
     }
 
-    fn flush_udp(&mut self, socket: &mut pulsebeam_udp::UdpSocket) -> bool {
+    fn flush_udp(&mut self, udp: &mut net::UdpListener) -> bool {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
         let submission = self
             .udp_send_batch
-            .flush_checked(socket, Instant::now(), |handoff| {
+            .flush_checked(udp, Instant::now(), |handoff| {
                 Self::authorize_media_handoff(runtime, registry, handoff, unix_now)
             });
         self.resolve_media_submissions(submission.completions);
@@ -4996,7 +4995,7 @@ impl ShardExecution {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
+        udp: &mut net::UdpListener,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
@@ -5009,7 +5008,7 @@ impl ShardExecution {
         });
         debug_assert!(budget > 0);
         if !self.udp_send_batch.is_empty() {
-            self.flush_udp(udp_socket);
+            self.flush_udp(udp);
         }
         let mut can_submit = self.udp_send_batch.is_empty();
         self.dirty.begin_phase();
@@ -5038,7 +5037,7 @@ impl ShardExecution {
             if let Some(deadline) = participant.poll(now, &mut sink) {
                 self.timers.schedule(key, deadline);
             }
-            if self.drain_participant_network(key, udp_socket, &mut can_submit) {
+            if self.drain_participant_network(key, udp, &mut can_submit) {
                 deferred = Some(key);
                 break;
             }
@@ -5054,7 +5053,7 @@ impl ShardExecution {
             self.dirty.mark(key, participant);
         }
         if can_submit && !self.udp_send_batch.is_empty() {
-            self.flush_udp(udp_socket);
+            self.flush_udp(udp);
         }
         processed
     }
@@ -5553,13 +5552,14 @@ mod wrong_owner_tests {
                     .is_empty()
             );
 
-            let mut udp = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+            let udp = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
                 "127.0.0.1:0".parse().unwrap(),
             ))
             .await
             .unwrap()
             .activate()
             .unwrap();
+            let mut udp = net::UdpListener::new(udp);
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
             assert_eq!(core.poll_and_flush_dirty(&mut udp, 256, &router), 2);

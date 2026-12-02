@@ -1,9 +1,9 @@
 use std::{collections::VecDeque, net::SocketAddr};
 
 use arrayvec::ArrayVec;
-use pulsebeam_udp::{SendDatagram, SendReport, SendStop, UdpSocket};
+use pulsebeam_udp::{SendDatagram, SendReport, SendStop};
 
-use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE};
+use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBinding, UdpListener};
 use crate::time::Instant;
 
 /// Bounded participant staging for protected datagrams.
@@ -128,6 +128,7 @@ struct UdpEgressCounters {
 
 /// Exclusive reusable submission arena and driver-local completion state.
 pub struct UdpTxBatch<H> {
+    binding: Option<UdpBinding>,
     arena: Vec<u8>,
     packets: ArrayVec<GsoPacketMeta<H>, BATCH_SIZE>,
     counters: UdpEgressCounters,
@@ -136,6 +137,7 @@ pub struct UdpTxBatch<H> {
 impl<H: Copy> UdpTxBatch<H> {
     pub fn preallocated() -> Self {
         Self {
+            binding: None,
             arena: Vec::with_capacity(BATCH_SIZE.saturating_mul(MAX_UDP_GSO_PAYLOAD_SIZE)),
             packets: ArrayVec::new(),
             counters: UdpEgressCounters::default(),
@@ -243,17 +245,35 @@ impl<H: Copy> UdpTxBatch<H> {
     /// exclusively owns both cutoff state and the batch for this whole step.
     pub fn flush_checked(
         &mut self,
-        socket: &mut UdpSocket,
+        listener: &mut UdpListener,
         now: Instant,
         authorized: impl FnMut(H) -> bool,
     ) -> UdpSubmission<H> {
-        self.submit(now, authorized, |packets| {
-            let report = socket.try_send_batch(packets);
+        self.submit_bound(listener.binding(), now, authorized, |packets| {
+            let report = listener.socket().try_send_batch(packets);
             if let Some(SendStop::Error(error)) = report.stop.as_ref() {
                 tracing::debug!(accepted = report.accepted, offered = packets.len(), %error, "UDP submission failed");
             }
             report
         })
+    }
+
+    fn submit_bound(
+        &mut self,
+        binding: UdpBinding,
+        now: Instant,
+        authorized: impl FnMut(H) -> bool,
+        send: impl FnOnce(&[SendDatagram<'_>]) -> SendReport,
+    ) -> UdpSubmission<H> {
+        if self
+            .binding
+            .replace(binding)
+            .is_some_and(|old| old != binding)
+            && !self.is_empty()
+        {
+            return self.resolve(0, [Some(UdpOutcome::Cutoff); BATCH_SIZE]);
+        }
+        self.submit(now, authorized, send)
     }
 
     pub fn submit(
@@ -628,6 +648,55 @@ mod tests {
             [(Some(1), UdpOutcome::Cancelled)]
         );
         assert!(batch.cancel().completions.is_empty());
+    }
+
+    #[test]
+    fn retained_output_never_reaches_a_replacement_listener() {
+        let now = Instant::now();
+        let initial = UdpBinding::allocate();
+        let replacement = UdpBinding::allocate();
+        let mut queue = UdpPacketQueue::with_capacity(1);
+        let mut batch = UdpTxBatch::preallocated();
+        assert!(queue.push_with_handoff(create_test_addr(), vec![1], Some(1)));
+        assert!(batch.append_from(&mut queue));
+        let blocked = batch.submit_bound(
+            initial,
+            now,
+            |_| true,
+            |_| SendReport {
+                accepted: 0,
+                stop: Some(SendStop::Blocked),
+            },
+        );
+        assert!(blocked.completions.is_empty());
+        let cutoff = batch.submit_bound(
+            replacement,
+            now,
+            |_| true,
+            |offered| {
+                assert!(offered.is_empty(), "must not offer an old binding's output");
+                SendReport {
+                    accepted: 0,
+                    stop: None,
+                }
+            },
+        );
+        assert_eq!(outcomes(&cutoff), [(Some(1), UdpOutcome::Cutoff)]);
+        assert!(queue.push_with_handoff(create_test_addr(), vec![2], Some(2)));
+        assert!(batch.append_from(&mut queue));
+        let fresh = batch.submit_bound(
+            replacement,
+            now,
+            |_| true,
+            |offered| {
+                assert_eq!(offered.len(), 1);
+                SendReport {
+                    accepted: 1,
+                    stop: None,
+                }
+            },
+        );
+        assert_eq!(outcomes(&fresh), [(Some(2), UdpOutcome::Submitted)]);
     }
 
     fn outcomes(report: &UdpSubmission<u8>) -> Vec<(Option<u8>, UdpOutcome)> {

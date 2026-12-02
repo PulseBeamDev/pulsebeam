@@ -548,7 +548,7 @@ impl Service for ShardWorker {
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
-            self.tick(at, io.socket())?;
+            self.tick(at, io.udp())?;
             if let Some(quic) = &mut self.quic {
                 quic.poll(
                     self.router.shard_id,
@@ -735,10 +735,10 @@ impl ShardWorker {
     fn tick(
         &mut self,
         at: pulsebeam_runtime::net::ReceiveTime,
-        udp_socket: &mut pulsebeam_udp::UdpSocket,
+        udp: &mut net::UdpListener,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
-        let local = udp_socket.local_addr();
+        let local = udp.local_addr();
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
         }
@@ -877,12 +877,8 @@ impl ShardWorker {
             self.tick_budget_hit("frames");
         }
         if self.recv_batch.is_empty() {
-            let mode = if udp_socket.capabilities().max_batch_messages > 1 {
-                net::UdpMode::Batch
-            } else {
-                net::UdpMode::Scalar
-            };
-            if let Ok(batch) = udp_socket.try_recv_batch() {
+            if let Ok(batch) = udp.try_receive() {
+                let mode = batch.mode();
                 use super::demux::{UdpDestination, classify_udp};
                 let quic_shards = if self.quic.is_some() {
                     self.router.frame_txs.len()
@@ -890,12 +886,14 @@ impl ShardWorker {
                     0
                 };
                 let mut native_budget = SHARD_UDP_BATCH_BUDGET;
-                for datagram in batch.iter() {
-                    match classify_udp(datagram.payload, quic_shards) {
-                        Some(UdpDestination::Rtc) => {
+                for (destination, datagram) in
+                    batch.classify(|payload| classify_udp(payload, quic_shards))
+                {
+                    match destination {
+                        UdpDestination::Rtc => {
                             net::append_udp(&mut self.recv_batch, mode, datagram);
                         }
-                        Some(UdpDestination::Quic(shard)) if native_budget != 0 => {
+                        UdpDestination::Quic(shard) if native_budget != 0 => {
                             native_budget = native_budget.saturating_sub(1);
                             if shard != self.router.shard_id {
                                 self.router.send_frame(
@@ -930,7 +928,7 @@ impl ShardWorker {
 
         if self
             .core
-            .poll_and_flush_dirty(udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");
@@ -944,7 +942,7 @@ impl ShardWorker {
         }
         if self
             .core
-            .poll_and_flush_dirty(udp_socket, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");

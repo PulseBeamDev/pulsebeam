@@ -6,6 +6,8 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
+use crate::net::UdpListener;
+
 /// Budgeted application logic. A poll may complete a tick but must not block.
 /// Runtime-affine waits live in `ManagedIo`, not in suspended application state.
 pub trait Service: Unpin + 'static {
@@ -14,7 +16,7 @@ pub trait Service: Unpin + 'static {
 
 /// Resources belonging to one logical service across worker placements.
 pub struct ManagedIo {
-    primary: SocketSlot,
+    primary: UdpListener,
     timer: Option<Pin<Box<Sleep>>>,
     deadline: Option<Instant>,
     runnable_since: Option<Instant>,
@@ -25,45 +27,10 @@ pub struct ManagedIo {
     fail_activations: usize,
 }
 
-struct SocketSlot {
-    attached: Option<pulsebeam_udp::UdpSocket>,
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    detached: Option<pulsebeam_udp::DetachedUdpSocket>,
-}
-
-#[cfg(all(target_os = "linux", not(feature = "sim")))]
-impl SocketSlot {
-    fn detach(&mut self) {
-        if let Some(socket) = self.attached.take() {
-            self.detached = Some(socket.detach());
-        }
-    }
-
-    fn attach(&mut self) -> io::Result<()> {
-        let Some(socket) = self.detached.take() else {
-            return Ok(());
-        };
-        match socket.activate() {
-            Ok(socket) => {
-                self.attached = Some(socket);
-                Ok(())
-            }
-            Err((socket, error)) => {
-                self.detached = Some(*socket);
-                Err(error)
-            }
-        }
-    }
-}
-
 impl ManagedIo {
     pub fn new(socket: pulsebeam_udp::UdpSocket) -> Self {
         Self {
-            primary: SocketSlot {
-                attached: Some(socket),
-                #[cfg(all(target_os = "linux", not(feature = "sim")))]
-                detached: None,
-            },
+            primary: UdpListener::new(socket),
             timer: None,
             deadline: None,
             runnable_since: None,
@@ -75,16 +42,12 @@ impl ManagedIo {
         }
     }
 
+    pub fn udp(&mut self) -> &mut UdpListener {
+        &mut self.primary
+    }
+
     pub fn socket(&mut self) -> &mut pulsebeam_udp::UdpSocket {
-        // Only an attached envelope may poll application logic.
-        #[allow(
-            clippy::expect_used,
-            reason = "only attached envelopes may poll application logic"
-        )]
-        self.primary
-            .attached
-            .as_mut()
-            .expect("polling detached service")
+        self.primary.socket()
     }
 
     /// End a budgeted tick and record only runnable-to-poll delay, excluding idle waits.
@@ -110,7 +73,7 @@ impl ManagedIo {
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
         }
         std::future::poll_fn(|cx| {
-            let Some(socket) = self.primary.attached.as_ref() else {
+            let Some(socket) = self.primary.active() else {
                 return Poll::Ready(Err(io::Error::other("waiting on detached service")));
             };
             if let Poll::Ready(result) = socket.poll_readable(cx) {

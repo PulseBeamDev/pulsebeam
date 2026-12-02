@@ -86,7 +86,7 @@ struct Pair {
 
 #[cfg(feature = "transport-conformance")]
 struct ScopedTestUdp {
-    local: pulsebeam_udp::UdpSocket,
+    local: net::UdpListener,
     remote: std::net::UdpSocket,
     primary: u32,
     repair: Option<u32>,
@@ -112,6 +112,7 @@ impl ScopedTestUdp {
     fn receive(&mut self, mut receive: impl FnMut(&[u8])) -> usize {
         let cap = usize::from(
             self.local
+                .socket()
                 .nonfragmenting_max_datagram_bytes()
                 .unwrap()
                 .get(),
@@ -1781,7 +1782,7 @@ async fn filtered_fabric_dd_switch_on_installed_fid_and_nonfragmenting_socket() 
     );
     let [primary, repair] = crate::stock_rtc::answer_fid(&answer, mid.as_str());
     peer.udp = Some(ScopedTestUdp {
-        local,
+        local: net::UdpListener::new(local),
         remote,
         primary,
         repair: Some(repair),
@@ -2922,7 +2923,7 @@ impl NativeParticipantUdp {
         let remote = std::net::UdpSocket::bind(native.remote).unwrap();
         remote.set_nonblocking(true).unwrap();
         let udp = ScopedTestUdp {
-            local,
+            local: net::UdpListener::new(local),
             remote,
             primary,
             repair,
