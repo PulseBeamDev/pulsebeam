@@ -23,10 +23,13 @@ use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
 use crate::keys::ParticipantHandle;
 
 mod reliable;
-pub(crate) use pulsebeam_fabric::media::repair::{RepairAdmission, RepairFragment, RepairRequest};
+pub(crate) use pulsebeam_fabric::media::{
+    expectation::{DataExpectation, PropagationOutcome},
+    repair::{RepairAdmission, RepairFragment, RepairRequest},
+};
 pub(crate) use reliable::{
-    DataExpectation, DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError,
-    ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance, ShardDataCohort,
+    DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError, ExpectationWrite,
+    PropagationStep, ReceiptAcceptance, ShardDataCohort,
 };
 
 slotmap::new_key_type! {

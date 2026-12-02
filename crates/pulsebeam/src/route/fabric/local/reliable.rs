@@ -3,6 +3,7 @@ use std::{
     num::NonZeroU64,
 };
 
+use pulsebeam_fabric::media::expectation::{DataExpectation, PropagationOutcome};
 use pulsebeam_proto::data_record::MAX_FRAGMENTS;
 use pulsebeam_runtime::time::{Duration, Instant};
 
@@ -21,12 +22,6 @@ pub(super) const RETRY: Duration = Duration::from_millis(100);
 type Child = (FabricBranchHandle, ParticipantHandle);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DataExpectation {
-    pub(crate) unit_seq: u64,
-    pub(crate) fragment_count: u16,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ExpectationAdmission {
     First,
     Replay,
@@ -39,13 +34,6 @@ pub(crate) enum ExpectationError {
     Retired,
     Capacity,
     Conflict,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PropagationOutcome {
-    Confirmed,
-    Failed,
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

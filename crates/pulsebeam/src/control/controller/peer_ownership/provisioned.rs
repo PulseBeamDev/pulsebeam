@@ -1313,7 +1313,9 @@ impl Association {
         bytes: &[u8],
         now: Instant,
     ) {
-        use crate::route::fabric::{hop_expectations::Path, relay::PeerRepairLookup};
+        use pulsebeam_fabric::media::expectation::Path;
+
+        use crate::route::fabric::relay::PeerRepairLookup;
         let Some((route, parent)) = self.wan_publishers.repair_parent(self.network, scope, now)
         else {
             return;

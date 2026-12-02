@@ -1,10 +1,10 @@
 use std::{cmp::Ordering, num::NonZeroU64};
 
+use pulsebeam_fabric::media::expectation;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{entity::PublicationKey, id::ShardId, route::NodeRouteAddress};
 
-pub(crate) mod hop_expectations;
 pub mod local;
 pub(crate) mod network_repair;
 pub(crate) mod relay;
@@ -164,7 +164,7 @@ pub(crate) struct CompiledPublisherSend {
     pub tx: crate::link::wan_host::WanTx,
 }
 
-impl hop_expectations::Path for CompiledPublisherSend {
+impl expectation::Path for CompiledPublisherSend {
     fn matches(&self, other: &Self) -> bool {
         self.next == other.next
             && self.shard == other.shard
@@ -177,8 +177,8 @@ impl hop_expectations::Path for CompiledPublisherSend {
     }
 }
 
-pub(crate) type PublisherExpectation = hop_expectations::Notice<CompiledPublisherSend>;
-pub(crate) type PublisherExpectationStep = hop_expectations::Step<CompiledPublisherSend>;
+pub(crate) type PublisherExpectation = expectation::Notice<CompiledPublisherSend>;
+pub(crate) type PublisherExpectationStep = expectation::Step<CompiledPublisherSend>;
 
 #[derive(Debug)]
 pub(crate) struct PublisherObservation {

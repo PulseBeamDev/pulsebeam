@@ -1,19 +1,34 @@
+//! Bounded DATA expectations and exact hop acknowledgements.
+
 use std::collections::BTreeMap;
 
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use super::local::{DataExpectation, PropagationOutcome, RepairFragment};
+use super::repair::RepairFragment;
 
 const LIMIT: usize = 64;
 const WINDOW: u64 = 512;
 const RETRY: Duration = Duration::from_millis(100);
 
-pub(crate) trait Path: Clone {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataExpectation {
+    pub unit_seq: u64,
+    pub fragment_count: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropagationOutcome {
+    Confirmed,
+    Failed,
+    Unknown,
+}
+
+pub trait Path: Clone {
     fn matches(&self, other: &Self) -> bool;
     fn deadline(&self) -> Instant;
 }
 
-pub(crate) struct ExpectedUnits<P, V> {
+pub struct ExpectedUnits<P, V> {
     entries: BTreeMap<u64, Unit<P, V>>,
 }
 
@@ -33,7 +48,7 @@ struct Unit<P, V> {
 }
 
 impl<P: Copy + Eq, V> ExpectedUnits<P, V> {
-    pub(crate) fn admit(
+    pub fn admit(
         &mut self,
         now: Instant,
         parent: P,
@@ -67,19 +82,19 @@ impl<P: Copy + Eq, V> ExpectedUnits<P, V> {
         true
     }
 
-    pub(crate) fn contains(&self, parent: P, data: DataExpectation, now: Instant) -> bool {
+    pub fn contains(&self, parent: P, data: DataExpectation, now: Instant) -> bool {
         self.entries.get(&data.unit_seq).is_some_and(|entry| {
             entry.parent == parent && entry.data == data && now < entry.expires
         })
     }
 
-    pub(crate) fn parent(&self, fragment: RepairFragment, now: Instant) -> Option<P> {
+    pub fn parent(&self, fragment: RepairFragment, now: Instant) -> Option<P> {
         let entry = self.entries.get(&fragment.unit_seq)?;
         (fragment.index < entry.data.fragment_count && now < entry.expires).then_some(entry.parent)
     }
 }
 
-pub(crate) struct HopExpectations<P, R> {
+pub struct HopExpectations<P, R> {
     units: ExpectedUnits<P, Vec<Hop<R>>>,
 }
 
@@ -100,20 +115,20 @@ struct Hop<R> {
 }
 
 #[derive(Debug)]
-pub(crate) struct Notice<R> {
+pub struct Notice<R> {
     pub route: Box<R>,
     pub unit: DataExpectation,
     pub expires: Instant,
 }
 
 #[derive(Debug)]
-pub(crate) enum Step<R> {
+pub enum Step<R> {
     Send(Notice<R>),
     Settled(PropagationOutcome),
 }
 
 impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
-    pub(crate) fn seed<'a>(
+    pub fn seed<'a>(
         &mut self,
         now: Instant,
         parent: P,
@@ -137,7 +152,7 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
         })
     }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         self.units
             .entries
             .values()
@@ -145,11 +160,7 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
             .min()
     }
 
-    pub(crate) fn tick(
-        &mut self,
-        now: Instant,
-        is_live: impl FnOnce(&R) -> bool,
-    ) -> Option<Step<R>> {
+    pub fn tick(&mut self, now: Instant, is_live: impl FnOnce(&R) -> bool) -> Option<Step<R>> {
         let (unit, index, _) = self
             .units
             .entries
@@ -188,7 +199,7 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
         Some(Step::Settled(outcome))
     }
 
-    pub(crate) fn observe(
+    pub fn observe(
         &mut self,
         now: Instant,
         route: &R,
@@ -213,7 +224,7 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
         true
     }
 
-    pub(crate) fn confirmed_window(
+    pub fn confirmed_window(
         &self,
         route: &R,
         fragment: RepairFragment,
@@ -231,56 +242,5 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
                     && now < hop.expires
             })
             .map(|hop| (hop.expires, unit.data.fragment_count))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Clone)]
-    struct Route(Instant, u8);
-
-    impl Path for Route {
-        fn matches(&self, other: &Self) -> bool {
-            self.1 == other.1
-        }
-        fn deadline(&self) -> Instant {
-            self.0
-        }
-    }
-
-    #[test]
-    fn replay_does_not_add_or_confirm_a_replacement_hop() {
-        let now = Instant::now();
-        let expires = now + Duration::from_secs(1);
-        let original = Route(expires, 1);
-        let replacement = Route(expires, 2);
-        let data = DataExpectation {
-            unit_seq: 12,
-            fragment_count: 2,
-        };
-        let fragment = RepairFragment {
-            unit_seq: data.unit_seq,
-            index: 1,
-        };
-        let mut publisher = HopExpectations::default();
-        assert!(publisher.seed(now, (), data, expires, std::iter::once(&original)));
-        assert!(!publisher.observe(now, &original, data, PropagationOutcome::Confirmed));
-        assert!(publisher.seed(now, (), data, expires, std::iter::once(&replacement)));
-        assert!(
-            matches!(publisher.tick(now, |_| true), Some(Step::Send(notice)) if notice.route.matches(&original))
-        );
-        assert!(!publisher.observe(now, &replacement, data, PropagationOutcome::Confirmed));
-        assert!(publisher.observe(now, &original, data, PropagationOutcome::Confirmed));
-        assert_eq!(
-            publisher.confirmed_window(&original, fragment, now),
-            Some((expires, 2))
-        );
-        assert_eq!(
-            publisher.confirmed_window(&replacement, fragment, now),
-            None
-        );
-        assert!(publisher.deadline().is_none());
     }
 }

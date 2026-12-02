@@ -10,7 +10,10 @@ use crate::route::fabric::{
     ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
-use pulsebeam_fabric::media::{MediaGaps, RefreshGate};
+use pulsebeam_fabric::media::{
+    MediaGaps, RefreshGate,
+    expectation::{ExpectedUnits, HopExpectations, Path},
+};
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
 use std::{collections::HashMap, num::NonZeroU64};
@@ -302,9 +305,7 @@ enum FabricIngress {
         refresh: Option<FabricRefresh>,
         destinations: Vec<ShardFabricDestination>,
         publisher_sends: Vec<PublisherHop>,
-        data_expectations: Option<
-            Box<crate::route::fabric::hop_expectations::HopExpectations<(), CompiledPublisherSend>>,
-        >,
+        data_expectations: Option<Box<HopExpectations<(), CompiledPublisherSend>>>,
     },
     Shard {
         binding: ShardBinding,
@@ -324,9 +325,7 @@ enum FabricIngress {
         members: Vec<ParticipantHandle>,
         wan_transit: bool,
         relays: LiveRelays,
-        expected_parents: Option<
-            Box<crate::route::fabric::hop_expectations::ExpectedUnits<LiveNetworkChild, ()>>,
-        >,
+        expected_parents: Option<Box<ExpectedUnits<LiveNetworkChild, ()>>>,
     },
 }
 
@@ -1948,7 +1947,6 @@ impl ShardRuntime {
         route: &CompiledPublisherSend,
         update: crate::route::fabric::target_demand::VersionedUpdate,
     ) -> bool {
-        use crate::route::fabric::hop_expectations::Path;
         let Some(bound) = self.fabric_sources.get_mut(source) else {
             return false;
         };
@@ -3206,7 +3204,6 @@ impl ShardRuntime {
         route: &CompiledPublisherSend,
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
-        use crate::route::fabric::hop_expectations::Path;
         route.tx.is_live()
             && publisher_sends
                 .iter()

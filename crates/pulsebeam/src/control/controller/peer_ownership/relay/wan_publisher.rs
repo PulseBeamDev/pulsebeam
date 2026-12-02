@@ -4,6 +4,7 @@ use std::{
     task::Poll,
 };
 
+use pulsebeam_fabric::media::expectation::Path;
 use pulsebeam_link::{BindingCutoff, NetworkId, NodeRouteKey};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
@@ -19,7 +20,6 @@ use crate::{
     route::fabric::{
         CompiledPublisherSend, LiveNextHop, PublisherExpectation, PublisherObservation,
         PublisherSendChange,
-        hop_expectations::Path,
         relay::{PeerRepairLookup, RepairLookup},
     },
 };
