@@ -3,6 +3,7 @@
 mod config;
 mod executor;
 mod managed;
+pub mod mesh;
 /// Affine service ownership across native worker handoffs.
 mod migration_ownership {
     include!("migration_ownership.rs");
