@@ -44,7 +44,7 @@ impl Drop for RestoreReference {
 }
 
 fn reference_sample() -> Option<i64> {
-    REFERENCE_AVAILABLE.get().then(crate::sim_clock::unix_nanos)
+    REFERENCE_AVAILABLE.get().then(crate::sim_unix_nanos)
 }
 
 pub(in crate::tests::native_runtime::provisioned) async fn run_enrolled_fixture_node(

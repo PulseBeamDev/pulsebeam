@@ -23,7 +23,7 @@ fn emit(
     observed: &Value,
     target: u8,
     switch: Option<(usize, u8)>,
-    fault: Fault<'_>,
+    fault: Fault,
 ) {
     let path = dir.join(format!("{}-{}-{name}.rtp", case.codec, case.mode));
     let mut output = BufWriter::new(File::create(path).unwrap());

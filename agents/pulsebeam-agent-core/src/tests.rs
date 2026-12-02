@@ -1,5 +1,4 @@
 use alloc::{
-    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec,
@@ -970,39 +969,6 @@ fn activate_connection(
     agent
         .handle(HostEvent::Rtc(RtcEvent::AnswerApplied { generation }))
         .unwrap();
-}
-
-fn finish_connect(
-    agent: &mut Agent,
-    generation: Generation,
-    operation: OperationId,
-    cid: ChannelId,
-) -> OperationId {
-    activate_connection(agent, generation, operation, cid);
-    match next_effect(agent) {
-        Effect::DataChannel(DataChannelEffect::Send {
-            operation,
-            generation: actual_generation,
-            channel,
-            binary,
-            payload,
-        }) => {
-            assert_eq!(actual_generation, generation);
-            assert_eq!(channel, cid);
-            assert!(binary);
-            assert!(!payload.is_empty());
-            operation
-        }
-        effect => panic!("expected signaling send, got {effect:?}"),
-    }
-}
-
-pub(super) fn connected_agent() -> (Agent, Generation, ChannelId, OperationId) {
-    let mut agent = Agent::new(config()).unwrap();
-    let cid = channel(9);
-    let (generation, operation) = begin_connect(&mut agent, desired(1), cid);
-    let send = finish_connect(&mut agent, generation, operation, cid);
-    (agent, generation, cid, send)
 }
 
 fn acknowledge_send(

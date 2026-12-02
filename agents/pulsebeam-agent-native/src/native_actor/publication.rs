@@ -1,7 +1,8 @@
 use super::*;
+#[cfg(test)]
+use agent_core::PublicationInputIntent;
 use agent_core::{
-    PublicationInputControl, PublicationInputIntent, PublicationInputOperation, ResourceCommand,
-    ResourceResult, TrackSpec,
+    PublicationInputControl, PublicationInputOperation, ResourceCommand, ResourceResult, TrackSpec,
 };
 
 pub(super) struct PublicationLease {
@@ -200,6 +201,7 @@ pub(super) struct InputLease {
     pub(super) operation: PublicationInputOperation,
     pub(super) closed: Arc<Signal>,
     pub(super) feedback: broadcast::Sender<ProducerFeedback>,
+    #[cfg(test)]
     pub(super) target: watch::Receiver<Option<InputTarget>>,
     pub(super) commands: mpsc::Sender<Command>,
     pub(super) changed: Arc<Notify>,
@@ -266,14 +268,6 @@ impl PublicationInput {
         }
     }
 
-    pub async fn set_limits(
-        &self,
-        limits: Vec<EncodingLimits>,
-    ) -> Result<Vec<EncodingState>, Error> {
-        let target = self.target()?;
-        target.source.set_limits(limits, target.control).await
-    }
-
     pub async fn submit(&self, frame: InputFrame) -> Result<(), Error> {
         let target = self.target()?;
         target.source.submit(frame, target.control).await
@@ -281,24 +275,6 @@ impl PublicationInput {
 
     pub async fn capture_time_us(&self) -> Result<i64, Error> {
         self.target()?.source.capture_time_us().await
-    }
-
-    pub async fn close(&self) -> Result<(), Error> {
-        if self.is_closed() {
-            return Ok(());
-        }
-        self.inner.closed.close();
-        self.inner.changed.notify_one();
-        let (response, result) = oneshot::channel();
-        self.inner
-            .commands
-            .send(Command::ClosePublicationInput {
-                operation: self.inner.operation.clone(),
-                response,
-            })
-            .await
-            .map_err(|_| Error::Closed)?;
-        result.await.map_err(|_| Error::Closed)?
     }
 }
 
@@ -567,10 +543,10 @@ where
                 })
             {
                 producer.binding = None;
-                if let Some(lease) = producer.lease.upgrade() {
-                    if let Some(input_id) = operation.input() {
-                        lease.release_pipe_reservation(owner, input_id);
-                    }
+                if let Some(lease) = producer.lease.upgrade()
+                    && let Some(input_id) = operation.input()
+                {
+                    lease.release_pipe_reservation(owner, input_id);
                 }
             }
         }
@@ -605,6 +581,7 @@ where
                 })
     }
 
+    #[cfg(test)]
     pub(super) fn claim_publication(&mut self, spec: TrackSpec) -> Result<Publication, Error> {
         let ResourceResult::Publication { owner, .. } = self
             .core
@@ -625,6 +602,7 @@ where
         Ok(Publication { inner })
     }
 
+    #[cfg(test)]
     pub(super) fn register_input(&mut self, owner: u64) -> Result<PublicationInput, Error> {
         let ResourceResult::PublicationInput { operation, .. } =
             self.core.resource(ResourceCommand::BeginPublicationInput {
@@ -639,10 +617,10 @@ where
             ));
         };
         self.clear_input_target(owner);
-        if let Some(previous) = self.inputs.remove(&owner) {
-            if let Some(lease) = previous.lease.upgrade() {
-                lease.closed.close();
-            }
+        if let Some(previous) = self.inputs.remove(&owner)
+            && let Some(lease) = previous.lease.upgrade()
+        {
+            lease.closed.close();
         }
         let (target_tx, target) = watch::channel(None);
         let (feedback, _) = broadcast::channel(EVENTS);
@@ -865,12 +843,11 @@ where
             let slot = previous.source.slot();
             let identity = previous.source.identity();
             previous.source.inner.closed.close();
-            if let Some(peer) = &mut self.peer {
-                if let Err(error) = peer.close_source(slot, &identity) {
-                    if error.kind != rtc::PeerErrorKind::Closed {
-                        self.fail(error.into());
-                    }
-                }
+            if let Some(peer) = &mut self.peer
+                && let Err(error) = peer.close_source(slot, &identity)
+                && error.kind != rtc::PeerErrorKind::Closed
+            {
+                self.fail(error.into());
             }
             if self
                 .sources

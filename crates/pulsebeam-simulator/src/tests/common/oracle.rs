@@ -1,6 +1,6 @@
 use super::client::ClientObservation;
 use anyhow::{Result, ensure};
-use pulsebeam::entity::{ConnectionId, ParticipantId, PublicationKey, RoomId, TrackKind};
+use pulsebeam::entity::{ConnectionId, ParticipantId, PublicationKey, TrackKind};
 use pulsebeam_agent_native::agent_core::{
     ConnectionState, MediaKind, Publication, TopicRegistrations,
 };
@@ -26,10 +26,6 @@ pub struct ExpectedParticipant {
 }
 
 impl ExpectedParticipant {
-    pub fn room_id(&self) -> Result<RoomId> {
-        Ok(RoomId::new(self.room)?)
-    }
-
     pub fn bind_media(&mut self, catalog: &[Publication]) -> Result<bool> {
         self.media.clear();
         for (enabled, kind, label) in [

@@ -297,20 +297,15 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
     };
     let offer = subscriber_observation::Record::Expectation(expectation);
     assert_eq!(
-        receiver.handle_control(
-            ids.generation(),
-            signaling,
-            wrap(1, endpoint, offer.clone()),
-            now
-        ),
+        receiver.handle_control(ids.generation(), signaling, wrap(1, endpoint, offer), now),
         Err(Error::Binding)
     );
     assert_eq!(
-        receiver.handle_control(generation, rx.id, wrap(1, endpoint, offer.clone()), now),
+        receiver.handle_control(generation, rx.id, wrap(1, endpoint, offer), now),
         Err(Error::Binding)
     );
     assert_eq!(
-        receiver.handle_control(generation, signaling, wrap(9, endpoint, offer.clone()), now),
+        receiver.handle_control(generation, signaling, wrap(9, endpoint, offer), now),
         Err(Error::Binding)
     );
     let different = SubscriberBinding {
@@ -342,7 +337,7 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
         response,
         assembled: Some(assembled),
     } = receiver
-        .handle_control(generation, signaling, wrap(1, endpoint, offer.clone()), now)
+        .handle_control(generation, signaling, wrap(1, endpoint, offer), now)
         .unwrap()
     else {
         panic!("assembled only after matching expectation")
@@ -378,18 +373,13 @@ fn reliable_control_dispatch_uses_only_the_exact_active_receiver_lease() {
     assert_eq!(receiver.next_receipt_control(LIFETIME), Ok(None));
     assert!(receiver.close(generation, rx.id));
     assert_eq!(
-        receiver.handle_control(
-            generation,
-            signaling,
-            wrap(1, endpoint, offer.clone()),
-            LIFETIME
-        ),
+        receiver.handle_control(generation, signaling, wrap(1, endpoint, offer), LIFETIME),
         Err(Error::Binding)
     );
 
     let mut interrupted = ReceiveChannel::new_reliable(rx, None, owned, signaling).unwrap();
     assert!(matches!(
-        interrupted.handle_control(generation, signaling, wrap(1, endpoint, offer.clone()), now),
+        interrupted.handle_control(generation, signaling, wrap(1, endpoint, offer), now),
         Ok(ReceiverControl::Expected {
             assembled: None,
             ..

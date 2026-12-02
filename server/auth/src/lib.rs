@@ -65,7 +65,8 @@ pub fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N], String> {
         return Err("invalid fixture hex length".to_owned());
     }
     let mut decoded = [0u8; N];
-    for (target, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    let (pairs, _) = value.as_bytes().as_chunks::<2>();
+    for (target, pair) in decoded.iter_mut().zip(pairs) {
         let text = std::str::from_utf8(pair).map_err(|_| "invalid fixture hex")?;
         *target = u8::from_str_radix(text, 16).map_err(|_| "invalid fixture hex")?;
     }
@@ -90,7 +91,7 @@ mod tests {
             ApiSigningKey, DEVELOPMENT_PROJECT_ID, KeyRegistry, KeyRegistryEntry, TokenError,
             authenticate_participant_token as verify_participant_token,
         },
-        identity::{ApiKeyId, ParticipantId, ProjectId, RoomId},
+        identity::{ApiKeyId, ProjectId, RoomId},
     };
 
     #[test]

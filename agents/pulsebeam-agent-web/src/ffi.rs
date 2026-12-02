@@ -17,6 +17,11 @@ use std::sync::Arc;
 
 use agent_core::ffi::{AgentState, ErrorCode, ErrorInfo};
 
+// UniFFI's object ABI uses Arc even for objects confined to the browser thread.
+fn new_ffi_object<T: uniffi::FfiConverterArc<crate::UniFfiTag>>(value: T) -> Arc<T> {
+    Arc::new(value)
+}
+
 macro_rules! state_cursor {
     ($name:ident, $state:ident) => {
         state_cursor!($name, $state, $name);
@@ -98,7 +103,7 @@ impl Agent {
                 config.token,
                 config.log_level.unwrap_or_default().into(),
             )?;
-            Ok(Arc::new(Self { runtime }))
+            Ok(new_ffi_object(Self { runtime }))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

@@ -506,19 +506,18 @@ impl VideoSource {
                             .iter()
                             .any(|requested| *requested);
                         for (index, (encoding, source)) in sources.iter_mut().enumerate() {
-                            if feedback.encoding_keyframes_requested.get(index) == Some(&true)
-                                || (feedback.keyframe_requested && !indexed)
+                            if (feedback.encoding_keyframes_requested.get(index) == Some(&true)
+                                || (feedback.keyframe_requested && !indexed))
+                                && source.request("v0", encoding)
                             {
-                                if source.request("v0", encoding) {
-                                    // A rapid repeat can mean the codec saw a delta after skipping
-                                    // our response. Answer that retry on adjacent captures to
-                                    // break the phase lock without doubling normal keyframes.
-                                    let previous = response_capture[index].replace(sequence);
-                                    repeat_keyframe[index] |= matches!(
-                                        previous.map(|capture| sequence - capture),
-                                        Some(1 | 2)
-                                    );
-                                }
+                                // A rapid repeat can mean the codec saw a delta after skipping
+                                // our response. Answer that retry on adjacent captures to
+                                // break the phase lock without doubling normal keyframes.
+                                let previous = response_capture[index].replace(sequence);
+                                repeat_keyframe[index] |= matches!(
+                                    previous.map(|capture| sequence - capture),
+                                    Some(1 | 2)
+                                );
                             }
                         }
                     }

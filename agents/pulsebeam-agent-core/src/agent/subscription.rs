@@ -288,6 +288,7 @@ fn is_receiver_resource(
         (Resource::Reception(_), wire::TrackKind::Audio | wire::TrackKind::Video) => {
             publication_id.is_some()
         }
+        #[cfg(test)]
         (Resource::DataSubscription(id), wire::TrackKind::Data) => {
             publication_id.is_some_and(|track| track == id)
         }

@@ -2577,37 +2577,34 @@ impl Agent {
                         })
                     {
                         self.intent_dirty = true;
-                        if active.signaling_channel == channel {
-                            self.intent_dirty = true;
-                        } else if let Some(error) = active
-                            .data_preparations
-                            .get(&channel)
-                            .and_then(|value| value.as_ref().err())
-                            .cloned()
-                        {
-                            if let Some(physical) = active
+                        if active.signaling_channel != channel
+                            && let Some(error) = active
+                                .data_preparations
+                                .get(&channel)
+                                .and_then(|value| value.as_ref().err())
+                                .cloned()
+                            && let Some(physical) = active
                                 .payloads
                                 .get_mut(&channel)
                                 .filter(|physical| physical.state == native::PayloadState::Active)
-                            {
-                                physical.state = native::PayloadState::Closing;
-                                if let Some(offer) = physical.offer {
-                                    active.state.report_logical_receiver(&physical.resource, offer,
-                                        pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
-                                            pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::InternalFailure as i32, ..Default::default() }
-                                        ))?;
-                                } else {
-                                    active.state.stage(physical.resource.clone(), None)?;
-                                }
-                                self.intent_dirty = true;
-                                self.effects
-                                    .push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
-                                        generation,
-                                        channel,
-                                    }));
-                                self.notifications
-                                    .push_back(Notification::ServerError(error));
+                        {
+                            physical.state = native::PayloadState::Closing;
+                            if let Some(offer) = physical.offer {
+                                active.state.report_logical_receiver(&physical.resource, offer,
+                                    pulsebeam_proto::state::logical_receiver_report::Outcome::Failure(
+                                        pulsebeam_proto::state::Failure { code: pulsebeam_proto::state::FailureCode::InternalFailure as i32, ..Default::default() }
+                                    ))?;
+                            } else {
+                                active.state.stage(physical.resource.clone(), None)?;
                             }
+                            self.intent_dirty = true;
+                            self.effects
+                                .push_back(Effect::Rtc(RtcEffect::CloseDataChannel {
+                                    generation,
+                                    channel,
+                                }));
+                            self.notifications
+                                .push_back(Notification::ServerError(error));
                         }
                     }
                 }

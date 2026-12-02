@@ -18,6 +18,7 @@ pub(crate) enum Resource {
         track_id: String,
     },
     Reception(MediaSlot),
+    #[cfg(test)]
     DataSubscription(String),
     LogicalReception(MediaSlot),
     LogicalData(TrackSelector),
@@ -29,7 +30,9 @@ impl Resource {
         match self {
             Self::Publication { .. } => "publication",
             Self::Reception(_) | Self::LogicalReception(_) => "media_subscription",
-            Self::DataSubscription(_) | Self::LogicalData(_) => "data_subscription",
+            #[cfg(test)]
+            Self::DataSubscription(_) => "data_subscription",
+            Self::LogicalData(_) => "data_subscription",
             Self::SubscriptionSelector(_) => "subscription_selector",
         }
     }
@@ -62,6 +65,7 @@ impl Resource {
                 MediaSlot::RemoteVideo(_) => subscription.kind == wire::TrackKind::Video as i32,
                 _ => false,
             },
+            #[cfg(test)]
             (
                 Self::DataSubscription(track),
                 Some(wire::resource_spec::Declaration::Subscription(subscription)),
@@ -105,6 +109,7 @@ impl Resource {
                 name.len()
             }
             Self::Reception(_) | Self::LogicalReception(_) | Self::SubscriptionSelector(_) => 0,
+            #[cfg(test)]
             Self::DataSubscription(track) => track.len(),
             Self::LogicalData(selector) => selector
                 .room
@@ -1445,10 +1450,6 @@ impl NativeState {
         self.validate_source_identity(track)
     }
 
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
-    }
-
     pub(crate) fn target_spec(&self, resource: &Resource) -> Option<&wire::ResourceSpec> {
         self.targets.get(resource).map(|target| &target.spec)
     }
@@ -1503,7 +1504,8 @@ impl NativeState {
         &self.tracks
     }
 
-    pub(crate) fn initial_complete(&self) -> bool {
+    #[cfg(test)]
+    fn initial_complete(&self) -> bool {
         self.initial_complete
     }
 
@@ -1618,7 +1620,8 @@ impl NativeState {
         .then_some(live)
     }
 
-    pub(crate) fn converged(&self, resource: &Resource) -> bool {
+    #[cfg(test)]
+    fn converged(&self, resource: &Resource) -> bool {
         let Some(target) = self.targets.get(resource) else {
             return false;
         };

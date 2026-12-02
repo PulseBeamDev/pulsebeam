@@ -175,7 +175,7 @@ mod platform {
             if !self.is_live() {
                 return Err(ErrorInfo::new(ErrorCode::Closed, "Capture source is closed").into());
             }
-            let pipe = Arc::new(Pipe {
+            let pipe = crate::ffi::new_ffi_object(Pipe {
                 runtime: runtime.attach_publication_pipe(owner)?,
             });
             let mut pipes = self.pipes.borrow_mut();

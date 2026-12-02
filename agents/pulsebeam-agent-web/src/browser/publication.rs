@@ -47,17 +47,17 @@ impl BrowserPipe {
                 },
             )
             .await
-            .map_err(|error| error.into_js())?;
+            .map_err(super::LocalOperationError::into_js)?;
         if self.closed.get() {
             return Err(operation_error_value(ffi::ErrorInfo::new(
                 ffi::ErrorCode::Closed,
                 "Pipe closed during input installation",
             )));
         }
-        if let Some(state) = self.actor.pipe_state(self.input) {
-            if let Ok(notification) = self.observer.prepare(state, false) {
-                notification.notify();
-            }
+        if let Some(state) = self.actor.pipe_state(self.input)
+            && let Ok(notification) = self.observer.prepare(state, false)
+        {
+            notification.notify();
         }
         Ok(())
     }

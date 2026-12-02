@@ -1,4 +1,4 @@
-use super::{Agent, Arc, ErrorCode, ErrorInfo, WebAgentError};
+use super::{Agent, Arc, ErrorCode, ErrorInfo, WebAgentError, new_ffi_object};
 use agent_core::ffi;
 
 use crate::receiver_preference::JitterBufferTarget;
@@ -72,7 +72,8 @@ impl RoomRef {
 
     pub fn participant(&self, id: String) -> Result<Arc<Participant>, WebAgentError> {
         agent_core::validate_participant_id(&id).map_err(|_| invalid_address())?;
-        Ok(Arc::new(Participant {
+        Ok(new_ffi_object(Participant {
+            #[cfg(target_arch = "wasm32")]
             agent: self.agent.clone(),
             room: self.room.clone(),
             id,
@@ -82,6 +83,7 @@ impl RoomRef {
 
 #[derive(uniffi::Object)]
 pub struct Participant {
+    #[cfg(target_arch = "wasm32")]
     pub(super) agent: Arc<Agent>,
     room: String,
     id: String,

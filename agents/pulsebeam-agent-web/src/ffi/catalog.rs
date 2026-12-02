@@ -1,4 +1,4 @@
-use super::{Arc, ErrorCode, ErrorInfo, WebAgentError, video::RoomRef};
+use super::{Arc, ErrorCode, ErrorInfo, WebAgentError, new_ffi_object, video::RoomRef};
 use agent_core::ffi;
 
 #[uniffi::export]
@@ -14,7 +14,7 @@ impl RoomRef {
                 .agent
                 .runtime
                 .open_watch(self.room.clone(), options.unwrap_or_default())?;
-            Ok(Arc::new(Catalog {
+            Ok(new_ffi_object(Catalog {
                 runtime,
                 room: self,
             }))
@@ -53,7 +53,7 @@ impl Catalog {
         #[cfg(target_arch = "wasm32")]
         {
             let cursor = self.runtime.open_updates()?;
-            Ok(Arc::new(CatalogUpdates {
+            Ok(new_ffi_object(CatalogUpdates {
                 cursor,
                 room: self.room.clone(),
             }))
@@ -119,7 +119,7 @@ impl CatalogWatchState {
                 page.participants()
                     .into_iter()
                     .map(|entry| {
-                        Arc::new(CatalogParticipant {
+                        new_ffi_object(CatalogParticipant {
                             entry,
                             room: room.clone(),
                         })

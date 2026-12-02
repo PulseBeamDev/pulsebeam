@@ -4509,16 +4509,6 @@ impl ClientContext {
             Err(error) => Err(error.into()),
         }
     }
-
-    async fn replace_desired(&mut self, mut desired: DesiredState) -> anyhow::Result<()> {
-        desired.revision = self.desired.revision.saturating_add(1);
-        let mut declared = desired.clone();
-        declared.audio = AudioSubscription::default();
-        declared.video.clear();
-        self.agent.replace_desired(declared).await?;
-        self.desired = desired;
-        Ok(())
-    }
 }
 
 // Keep application recipes across reconnect, never generation-scoped native

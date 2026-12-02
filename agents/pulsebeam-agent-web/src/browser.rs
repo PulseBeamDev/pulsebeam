@@ -7,9 +7,9 @@ use std::{
 
 use agent_core::{
     AgentConfig, ChannelId, DataChannelBinding, DataChannelEffect, DataChannelEvent,
-    DataChannelReliability, DataChannelSpec, Effect, Failure, Generation, HostEvent, HttpEffect,
-    HttpEvent, HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot, OfferResources,
-    OperationId, RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
+    DataChannelReliability, DataChannelSpec, Effect, Generation, HostEvent, HttpEffect, HttpEvent,
+    HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot, OfferResources, OperationId,
+    RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
 };
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
@@ -116,7 +116,6 @@ struct PublicationInputRequest {
 struct LocalTrackState {
     track: MediaStreamTrack,
     config: SenderConfig,
-    source_id: String,
     after_generation: Option<Generation>,
     input_operation: Option<agent_core::PublicationInputOperation>,
 }
@@ -183,7 +182,12 @@ fn prepared_data_channel(
                     value.is_finite() && value.fract() == 0.0 && (1.0..=65_536.0).contains(value)
                 })
                 .ok_or_else(|| "invalid browser SCTP capacity".to_owned())?;
-            Some(capacity as u32)
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the browser value was checked to be integral and in 1..=65536"
+            )]
+            let capacity = capacity as u32;
+            Some(capacity)
         }
     };
     Ok(agent_core::PreparedDataChannel {
@@ -296,16 +300,6 @@ impl Host for BrowserHost {
             return;
         };
         inner.execute(effect);
-    }
-
-    fn host_failed(&self, failure: &Failure) {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
-        };
-        inner.report_error(format!(
-            "host failure ({:?}): {}",
-            failure.class, failure.message
-        ));
     }
 
     fn shutdown(&self) {
@@ -769,6 +763,7 @@ impl BrowserRuntime {
                 resources.extend(self.inner.prepare_resource_state(owner, &state, true));
             }
         }
+        // Preparing a publication mutably borrows these observers again.
         let owners = self
             .inner
             .publication_observers
@@ -776,11 +771,9 @@ impl BrowserRuntime {
             .keys()
             .copied()
             .collect::<Vec<_>>();
-        publications.extend(
-            owners
-                .into_iter()
-                .filter_map(|owner| self.inner.prepare_current_publication(owner)),
-        );
+        for owner in owners {
+            publications.extend(self.inner.prepare_current_publication(owner));
+        }
         resources.extend(self.inner.prepare_current_resources());
         for notification in publications {
             notification.notify();
@@ -981,7 +974,7 @@ impl RuntimeInner {
         let actor = self.actor.borrow();
         actor
             .as_ref()
-            .map_or_else(agent_core::Snapshot::default, |actor| actor.snapshot())
+            .map_or_else(agent_core::Snapshot::default, ActorHandle::snapshot)
     }
 
     fn agent_state(&self) -> agent_core::ffi::AgentState {
@@ -1214,8 +1207,9 @@ impl RuntimeInner {
         if inputs
             .get(operation.slot())
             .is_some_and(|input| input.input_operation.as_ref() == Some(operation))
+            && let Some(input) = inputs.remove(operation.slot())
         {
-            inputs.remove(operation.slot()).unwrap().track.stop();
+            input.track.stop();
         }
     }
 
@@ -1315,7 +1309,6 @@ impl RuntimeInner {
             return Ok(());
         }
         let previous = if let Some(track) = &track {
-            let source_id = track.id();
             let track = MediaStreamTrack::clone(track);
             track.set_enabled(false);
             if let Err(error) = set_property(
@@ -1341,7 +1334,6 @@ impl RuntimeInner {
                 LocalTrackState {
                     track,
                     config,
-                    source_id,
                     input_operation: Some(operation.clone()),
                     after_generation: binding.after_generation,
                 },
@@ -1410,14 +1402,13 @@ impl RuntimeInner {
             })
             .collect();
         for (generation, sender) in senders {
-            if let Some(operation) = operation {
-                if !self
+            if let Some(operation) = operation
+                && !self
                     .input_current(operation)
                     .await
                     .map_err(|error| error.message)?
-                {
-                    return Ok(());
-                }
+            {
+                return Ok(());
             }
             let eligible = state.as_ref().filter(|state| {
                 state
@@ -1428,14 +1419,13 @@ impl RuntimeInner {
             if !self.peers.borrow().contains_key(&generation.get()) {
                 continue;
             }
-            if let Some(operation) = operation {
-                if !self
+            if let Some(operation) = operation
+                && !self
                     .input_current(operation)
                     .await
                     .map_err(|error| error.message)?
-                {
-                    return Ok(());
-                }
+            {
+                return Ok(());
             }
             result?;
         }
@@ -1522,6 +1512,7 @@ impl RuntimeInner {
         }
         if let Some(error) = &turn.error {
             let class = match error.source {
+                #[cfg(test)]
                 TurnErrorSource::Command => "validation",
                 TurnErrorSource::HostEvent => "protocol",
             };
@@ -2504,12 +2495,14 @@ impl BrowserRuntime {
                 .and_then(|actor| actor.read_owned_data(owner))
             {
                 Ok(None) => {
-                    *self
-                        .inner
-                        .data_reads
-                        .borrow_mut()
-                        .get_mut(&owner)
-                        .expect("reserved read") = Some(cx.waker().clone());
+                    let mut reads = self.inner.data_reads.borrow_mut();
+                    let Some(waker) = reads.get_mut(&owner) else {
+                        return Poll::Ready(Err(ErrorInfo::new(
+                            ErrorCode::Internal,
+                            "Missing data read reservation",
+                        )));
+                    };
+                    *waker = Some(cx.waker().clone());
                     Poll::Pending
                 }
                 result => Poll::Ready(result),

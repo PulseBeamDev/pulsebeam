@@ -498,12 +498,6 @@ impl VideoQuality {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum SourceInputTier {
-    Full,
-    T0T1,
-}
-
 #[derive(Clone, Copy)]
 pub enum UdpDelay {
     Arm {
@@ -841,7 +835,6 @@ pub enum Step {
         participant: &'static str,
         protected: &'static [(&'static str, &'static str)],
         competing: &'static [(&'static str, &'static str)],
-        competing_tier: SourceInputTier,
         capacity_bps: u64,
         max_backlog: Duration,
     },
@@ -3738,7 +3731,6 @@ async fn execute_plan(
                 participant,
                 protected,
                 competing,
-                competing_tier,
                 capacity_bps,
                 max_backlog,
             } => {
@@ -3804,18 +3796,14 @@ async fn execute_plan(
                     required_backlog < *max_backlog,
                     "{description}: protected input train requires {required_backlog:?}, exceeds {max_backlog:?}"
                 );
-                let temporal_limit = match competing_tier {
-                    SourceInputTier::Full => None,
-                    SourceInputTier::T0T1 => Some(1),
-                };
+                const COMPETING_MAX_TEMPORAL_ID: u8 = 1;
                 let mut competing_vcl = 0;
                 let mut burst = 1024;
                 for (publisher, encoding) in *competing {
-                    let input = load(publisher, encoding, temporal_limit)?;
+                    let input = load(publisher, encoding, Some(COMPETING_MAX_TEMPORAL_ID))?;
                     tracing::info!(
                         publisher,
                         encoding,
-                        ?competing_tier,
                         admitted = input.offers.len(),
                         elapsed,
                         "actual admitted competing source input"
@@ -3833,7 +3821,7 @@ async fn execute_plan(
                 );
                 anyhow::ensure!(
                     competing_bps > *capacity_bps as f64,
-                    "{description}: competing {competing_tier:?} coded slices alone {competing_bps} do not exceed {capacity_bps}; protected load {minimum_bps}, minimum backlog {required_backlog:?}"
+                    "{description}: competing T0/T1 coded slices alone {competing_bps} do not exceed {capacity_bps}; protected load {minimum_bps}, minimum backlog {required_backlog:?}"
                 );
                 anyhow::ensure!(
                     burst as f64 * 8.0 / (*capacity_bps as f64) < max_backlog.as_secs_f64(),
@@ -3842,7 +3830,6 @@ async fn execute_plan(
                 tracing::info!(
                     minimum_bps,
                     competing_bps,
-                    ?competing_tier,
                     burst,
                     ?required_backlog,
                     capacity_bps,
@@ -5037,15 +5024,14 @@ async fn execute_plan(
                                 "{description}: message identity is not the publisher's authoritative track: {message:?}"
                             );
                             seen.insert(message.participant_id.clone());
-                            if *mode == TopicMode::Latest {
-                                if let Some(previous) = latest_sequence
+                            if *mode == TopicMode::Latest
+                                && let Some(previous) = latest_sequence
                                     .insert(message.publication_id.clone(), message.sequence)
-                                {
-                                    anyhow::ensure!(
-                                        message.sequence > previous,
-                                        "{description}: latest sequence regressed or duplicated"
-                                    );
-                                }
+                            {
+                                anyhow::ensure!(
+                                    message.sequence > previous,
+                                    "{description}: latest sequence regressed or duplicated"
+                                );
                             }
                         }
                         _ => {}

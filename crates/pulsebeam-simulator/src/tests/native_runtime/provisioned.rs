@@ -2124,7 +2124,7 @@ async fn prove_payload(
         // The uncaptured unit must be timestamped between the scheduled send
         // and observed delivery, using the known simulated UTC/TAI relation.
         let canonical_tick = || {
-            let utc_ns = i128::from(crate::sim_clock::unix_nanos());
+            let utc_ns = i128::from(crate::sim_unix_nanos());
             let elapsed_tai = utc_ns + 37_000_000_000 - 8_000_082_000;
             u32::try_from((elapsed_tai * 90_000 / 1_000_000_000).rem_euclid(1 << 32)).unwrap()
         };

@@ -919,7 +919,8 @@ fn the_seed_selects_the_generated_scenarios() {
 macro_rules! case_check {
     ($reached:expr, $condition:expr, $($detail:tt)+) => {{
         let claim = stringify!($condition);
-        if !$condition {
+        let passed = $condition;
+        if !passed {
             return Err(CaseError::Assert(claim, format!($($detail)+)));
         }
         $reached.0.insert(claim.to_owned());

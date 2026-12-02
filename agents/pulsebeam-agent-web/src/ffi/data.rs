@@ -1,5 +1,5 @@
 use super::{
-    Agent, Arc, ErrorCode, ErrorInfo, WebAgentError,
+    Agent, Arc, ErrorCode, ErrorInfo, WebAgentError, new_ffi_object,
     video::{Participant, RoomRef},
 };
 use agent_core::{TrackSpec, ffi};
@@ -24,7 +24,7 @@ impl Agent {
         track_spec(label.clone(), ffi::DataDelivery::default())
             .validate()
             .map_err(|_| ErrorInfo::new(ErrorCode::InvalidArgument, "Invalid data track label"))?;
-        Ok(Arc::new(LocalDataTrack {
+        Ok(new_ffi_object(LocalDataTrack {
             #[cfg(target_arch = "wasm32")]
             agent: self,
             label,
@@ -51,7 +51,7 @@ impl LocalDataTrack {
                 options.capture_clock,
                 options.record_dd.unwrap_or(false),
             )?;
-            Ok(Arc::new(DataPublication {
+            Ok(new_ffi_object(DataPublication {
                 agent: self.agent.clone(),
                 owner,
                 observer,
@@ -76,7 +76,7 @@ pub struct RemoteDataTrack {
 impl Participant {
     pub fn data(&self, label: String) -> Result<Arc<RemoteDataTrack>, WebAgentError> {
         let selector = self.selector(label)?;
-        Ok(Arc::new(RemoteDataTrack {
+        Ok(new_ffi_object(RemoteDataTrack {
             #[cfg(target_arch = "wasm32")]
             agent: self.agent.clone(),
             selector,
@@ -97,7 +97,7 @@ impl RemoteDataTrack {
                 .agent
                 .runtime
                 .claim_data_subscription(self.selector.clone())?;
-            Ok(Arc::new(DataSubscription {
+            Ok(new_ffi_object(DataSubscription {
                 agent: self.agent.clone(),
                 owner,
                 observer,
@@ -112,7 +112,7 @@ impl RemoteDataTrack {
 impl RoomRef {
     #[uniffi::method(default(filter = None))]
     pub fn data(self: Arc<Self>, filter: Option<agent_core::TrackFilter>) -> Arc<DataSetRef> {
-        Arc::new(DataSetRef {
+        new_ffi_object(DataSetRef {
             room: self,
             filter: filter.unwrap_or_default(),
         })
@@ -141,7 +141,7 @@ impl DataSetRef {
                 .agent
                 .runtime
                 .claim_data_set(self.room.room.clone(), self.filter.clone())?;
-            Ok(Arc::new(DataSubscription {
+            Ok(new_ffi_object(DataSubscription {
                 agent: self.room.agent.clone(),
                 owner,
                 observer,

@@ -1528,7 +1528,7 @@ fn mixed_raw_frame(
         let y = index / width_px;
         *pixel = if x >= width_px / 2 {
             if phase == 0 { 60 } else { 180 }
-        } else if (x / 32 + y / 32 + pattern) % 2 == 0 {
+        } else if (x / 32 + y / 32 + pattern).is_multiple_of(2) {
             55
         } else {
             175
@@ -2630,12 +2630,12 @@ async fn run_peer(
     );
     owned_data.room.close().await?;
     anyhow::ensure!(
-        matches!(owned_data.room.next().await?, None) && !owned_data.participant.is_closed(),
+        owned_data.room.next().await?.is_none() && !owned_data.participant.is_closed(),
         "cursor close ended independent demand"
     );
     agent.close().await?;
     anyhow::ensure!(
-        matches!(pending_data.await?, None),
+        pending_data.await?.is_none(),
         "terminal Agent close did not finish a pending data read"
     );
 

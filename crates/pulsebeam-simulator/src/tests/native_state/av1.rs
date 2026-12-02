@@ -388,9 +388,10 @@ fn push_stock(source: &VideoSource, frame: u32) -> anyhow::Result<()> {
     const WIDTH: usize = 1280;
     const HEIGHT: usize = 720;
     let mut pixels = vec![128; WIDTH * HEIGHT * 3 / 2];
-    for (y, row) in pixels[..WIDTH * HEIGHT].chunks_exact_mut(WIDTH).enumerate() {
+    let (rows, _) = pixels[..WIDTH * HEIGHT].as_chunks_mut::<WIDTH>();
+    for (y, row) in rows.iter_mut().enumerate() {
         for (x, pixel) in row.iter_mut().enumerate() {
-            *pixel = if (x / 64 + y / 48 + frame as usize / 4) % 2 == 0 {
+            *pixel = if (x / 64 + y / 48 + frame as usize / 4).is_multiple_of(2) {
                 52
             } else {
                 172

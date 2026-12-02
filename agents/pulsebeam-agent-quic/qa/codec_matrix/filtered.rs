@@ -17,22 +17,23 @@ use serde_json::Value;
 use wire_capture::{Cursor, PacketKind};
 
 #[cfg(test)]
-use super::{CASES, pilots};
-use super::{Case, captured_payload, transitive_ancestors};
+use super::{CASES, pilots, transitive_ancestors};
+use super::{Case, captured_payload};
 
-#[derive(Clone, Copy)]
-pub(super) enum Fault<'a> {
+pub(super) enum Fault {
     None,
-    Refused(&'a [usize]),
+    #[cfg(test)]
+    Refused(Vec<usize>),
     Lost(usize),
 }
 
+#[cfg(test)]
 fn replay(
     case: &Case<'_>,
     observed: &Value,
     initial_target: u8,
     switch: Option<(usize, u8)>,
-    fault: Fault<'_>,
+    fault: Fault,
 ) -> Vec<usize> {
     replay_output(
         case,
@@ -49,7 +50,7 @@ pub(super) fn replay_output(
     observed: &Value,
     initial_target: u8,
     switch: Option<(usize, u8)>,
-    fault: Fault<'_>,
+    fault: Fault,
     mut observe_rtp: impl FnMut(u64, u32, bool, &[u8], &[u8]),
 ) -> Vec<usize> {
     let units = observed["wire_units"].as_array().unwrap();
@@ -104,7 +105,8 @@ pub(super) fn replay_output(
         let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
         let current_target = branch.selected_target().index();
         branch.offer(sequence, frame, Some(&evidence), |enqueue| {
-            if matches!(fault, Fault::Refused(exclude) if exclude.contains(&packet.index)) {
+            #[cfg(test)]
+            if matches!(&fault, Fault::Refused(exclude) if exclude.contains(&packet.index)) {
                 return false;
             }
             let entry = enqueue == Enqueue::Enter;
@@ -304,7 +306,9 @@ pub(super) struct FamilyTrace {
     pub target: u8,
     pub restart_packet: usize,
     pub lost_packet: usize,
+    #[cfg(test)]
     pub reference: Value,
+    #[cfg(test)]
     pub first: usize,
 }
 
@@ -328,7 +332,9 @@ pub(super) fn family_trace(case: &Case<'_>, observed: &Value) -> FamilyTrace {
             .as_u64()
             .unwrap() as usize,
         lost_packet: reference["loss"]["lost_packet"].as_u64().unwrap() as usize,
+        #[cfg(test)]
         reference,
+        #[cfg(test)]
         first,
     }
 }
@@ -423,7 +429,7 @@ fn pilot_filtered_switch_and_lower_reference_loss() {
         assert_eq!(selected, expected, "{} restart switch", case.mode);
 
         let dropped: Vec<usize> = serde_json::from_value(observed["lost_packets"].clone()).unwrap();
-        let selected = replay(case, &observed, 1, None, Fault::Refused(&dropped));
+        let selected = replay(case, &observed, 1, None, Fault::Refused(dropped));
         let mut want: Vec<_> = expected.into_iter().filter(|i| *i >= restart).collect();
         let intact_prefix = observed["lost_lower"]["frames"]
             .as_array()

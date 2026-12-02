@@ -1,20 +1,24 @@
 //! Captured RTP replay at the QUIC ordering and encoded-unit seams.
 
+#[cfg(test)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
 
+use pulsebeam_agent_quic::media::units::Codec;
+#[cfg(test)]
 use pulsebeam_agent_quic::media::{
     H264, Packet as MediaPacket, PacketBudget, av1,
     descriptor::{Publisher, Reader},
     jitter::{Buffer, GapReason, Input, Limits, Output, Push},
-    units::{Codec, Depacketizer, Dependency, Event, Framing, OrderedPacket, Unit},
+    units::{Depacketizer, Dependency, Event, Framing, OrderedPacket, Unit},
     vp8, vp9,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+#[cfg(test)]
 use wire_capture::{Cursor, Packet, PacketKind};
 
 #[path = "codec_matrix/filtered.rs"]
@@ -175,6 +179,7 @@ fn av1_wire_obu_hashes(mut data: &[u8]) -> Vec<String> {
     hashes
 }
 
+#[cfg(test)]
 fn repacketize(unit: &Unit<u8>, sequence: u32, timestamp: u32) -> Vec<MediaPacket<Vec<u8>>> {
     let budget = PacketBudget::new(620, 48).unwrap();
     match &unit.framing {
@@ -223,6 +228,7 @@ fn repacketize(unit: &Unit<u8>, sequence: u32, timestamp: u32) -> Vec<MediaPacke
     }
 }
 
+#[cfg(test)]
 fn transitive_ancestors(
     prior: &[BTreeSet<usize>],
     direct: impl IntoIterator<Item = usize>,
@@ -520,8 +526,10 @@ fn producer_repacketizes_encoder_authored_spatial_references() {
     }
 }
 
+#[cfg(test)]
 type Jitter = Buffer<u64, Packet<'static>>;
 
+#[cfg(test)]
 fn drain(buffer: &mut Jitter, now: Instant, delivered: &mut Vec<Packet<'static>>) -> usize {
     let mut lost = 0;
     while let Some(output) = buffer.poll(now).expect("monotonic receiver clock") {
@@ -536,6 +544,7 @@ fn drain(buffer: &mut Jitter, now: Instant, delivered: &mut Vec<Packet<'static>>
     lost
 }
 
+#[cfg(test)]
 fn replay(
     cursor: &mut Cursor<'static>,
     buffer: &mut Jitter,
@@ -609,6 +618,7 @@ fn assert_digest(mode: &str, name: &str, data: &[u8]) {
     );
 }
 
+#[cfg(test)]
 fn membership(delivered: &[Packet<'_>], frames: &[Vec<usize>]) -> Vec<usize> {
     let present: BTreeSet<_> = delivered.iter().map(|packet| packet.index).collect();
     frames

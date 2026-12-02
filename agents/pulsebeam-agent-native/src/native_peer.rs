@@ -1263,6 +1263,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             })
     }
 
+    #[cfg(test)]
     pub fn submit(
         &mut self,
         slot: &MediaSlot,
@@ -1314,6 +1315,7 @@ impl<R: rtc::SessionRuntime> NativePeer<R> {
             .checked_mul(1_000)
     }
 
+    #[cfg(test)]
     pub fn capture_time_us(
         &self,
         slot: &MediaSlot,

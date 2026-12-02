@@ -15,13 +15,13 @@ mod resource_state;
 pub use resource_state::*;
 
 #[cfg(any(test, feature = "sim"))]
-use crate::AgentEvent as RuntimeEvent;
+use crate::{AgentEvent as RuntimeEvent, SourceIdentity};
 
 use crate::{
     Agent as RuntimeAgent, Config, EncodingLimits, EncodingState, Error as RuntimeError, Host,
     InputFrame, MediaConfig, MediaStreamUpdate, NativeStatistics, ObservationStream,
-    ProducerFeedback, Publication as RuntimePublication, ReceiveMode, RemoteMedia, SourceIdentity,
-    StreamUpdate, Subscription as RuntimeSubscription,
+    ProducerFeedback, Publication as RuntimePublication, ReceiveMode, RemoteMedia, StreamUpdate,
+    Subscription as RuntimeSubscription,
 };
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -756,10 +756,13 @@ mod tests {
             active: true,
             track_id: String::new(),
         });
-        assert!(matches!(
-            agent.runtime.replace_foreign_desired(desired).await,
-            Err(_)
-        ));
+        assert!(
+            agent
+                .runtime
+                .replace_foreign_desired(desired)
+                .await
+                .is_err()
+        );
         assert_eq!(agent.snapshot().desired_revision, 0);
         let disconnected = || core_ffi::DesiredState::from(agent_core::DesiredState::default());
         agent

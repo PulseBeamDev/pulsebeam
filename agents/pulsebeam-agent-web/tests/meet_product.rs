@@ -58,7 +58,9 @@ async fn observe_displayed_spotlight(
     source: &str,
 ) -> TestResult<()> {
     let _: () = evaluate_json(bidi, context, "meetSpotlight.reset()").await?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(8))
+        .ok_or("spotlight test deadline overflow")?;
     loop {
         let state = sample_spotlight(bidi, context, source).await?;
         if state == "advancing" {
@@ -79,7 +81,11 @@ async fn meet_spotlight_advances_the_selected_source_and_retires_the_old_one() -
     let publisher_script = fs::read_to_string(fixture("PULSEBEAM_MEET_PUBLISHERS")?)?;
     let spotlight_script = fs::read_to_string(fixture("PULSEBEAM_MEET_SPOTLIGHT")?)?;
     let room = RoomId::new("meet-spotlight")?;
-    let expires_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 600;
+    let expires_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .checked_add(600)
+        .ok_or("test authorization expiry overflow")?;
     let token = |participant| -> TestResult<String> {
         mint_development_token(&room, &ParticipantId::new(participant)?, expires_at)
     };

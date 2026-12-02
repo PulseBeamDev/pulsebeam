@@ -3709,7 +3709,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
     let (notify, mut ready) = pulsebeam_runtime::sync::mpsc::channel(1);
     let shutdown = CancellationToken::new();
     let builder = NodeBuilder::new()
-        .sim_utc_clock(crate::sim_clock::unix_nanos)
+        .sim_utc_clock(crate::sim_unix_nanos)
         .with_current_runtime()
         .local_addr(if rtc_address.is_some() {
             "0.0.0.0:8443".parse()?

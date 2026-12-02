@@ -202,6 +202,7 @@ where
         Ok(self.subscription_handle(owner))
     }
 
+    #[cfg(test)]
     fn subscription_handle(&mut self, owner: u64) -> Subscription {
         let inner = Arc::new(SubscriptionLease {
             owner,

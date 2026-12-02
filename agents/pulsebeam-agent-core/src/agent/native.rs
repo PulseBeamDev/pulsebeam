@@ -3176,17 +3176,16 @@ impl Agent {
                 .session()
                 .and_then(|session| session.authorization.as_ref())
                 .is_some_and(|grant| grant.revision >= renewal.expected_revision)
+            && let Some(renewal) = active.pending_renewal.take()
         {
-            if let Some(renewal) = active.pending_renewal.take() {
-                let revision = renewal.credential.revision;
-                self.snapshot.accepted_credential_revision = Some(revision);
-                active.credential = renewal.credential;
-                active.state.accept_subscription_grant(revision);
-                self.bump_snapshot();
-                self.notifications.push_back(Notification::SnapshotChanged);
-                self.credential_accepted(revision);
-                self.request_reconciliation();
-            }
+            let revision = renewal.credential.revision;
+            self.snapshot.accepted_credential_revision = Some(revision);
+            active.credential = renewal.credential;
+            active.state.accept_subscription_grant(revision);
+            self.bump_snapshot();
+            self.notifications.push_back(Notification::SnapshotChanged);
+            self.credential_accepted(revision);
+            self.request_reconciliation();
         }
     }
 }

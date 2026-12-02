@@ -166,50 +166,60 @@ impl RuntimeInner {
             if inner.is_closed() || signal.as_ref().is_some_and(AbortSignal::aborted) {
                 return Err(closed_error());
             }
-            inner.observations.borrow_mut().beginning += 1;
+            {
+                let mut observations = inner.observations.borrow_mut();
+                observations.beginning =
+                    observations.beginning.checked_add(1).ok_or_else(|| {
+                        LocalOperationError::runtime("Too many pending media observations")
+                            .into_js()
+                    })?;
+            }
             let result = inner.input_resource(command).await;
             let (sender, mut receiver) = oneshot::channel();
-            let mut observations = inner.observations.borrow_mut();
-            observations.beginning -= 1;
-            let result = match result {
-                Ok(ResourceResult::MediaObservation(id)) => {
-                    if inner.is_closed() {
-                        let weak = Rc::downgrade(&inner);
-                        spawn_local(async move {
-                            if let Some(inner) = weak.upgrade() {
-                                let _ = inner
-                                    .input_resource(ResourceCommand::Release {
-                                        owner: id.request(),
-                                    })
-                                    .await;
-                            }
-                        });
-                        Err(closed_error())
-                    } else {
-                        let control = observations.early.remove(&id);
-                        observations.entries.insert(
-                            id,
-                            Entry {
-                                control: None,
-                                reply: Some(sender),
-                                lease: Weak::new(),
-                                attempting: false,
-                            },
-                        );
-                        Ok((id, control))
+            let result = {
+                let mut observations = inner.observations.borrow_mut();
+                debug_assert!(observations.beginning > 0);
+                observations.beginning = observations.beginning.saturating_sub(1);
+                let result = match result {
+                    Ok(ResourceResult::MediaObservation(id)) => {
+                        if inner.is_closed() {
+                            let weak = Rc::downgrade(&inner);
+                            spawn_local(async move {
+                                if let Some(inner) = weak.upgrade() {
+                                    let _ = inner
+                                        .input_resource(ResourceCommand::Release {
+                                            owner: id.request(),
+                                        })
+                                        .await;
+                                }
+                            });
+                            Err(closed_error())
+                        } else {
+                            let control = observations.early.remove(&id);
+                            observations.entries.insert(
+                                id,
+                                Entry {
+                                    control: None,
+                                    reply: Some(sender),
+                                    lease: Weak::new(),
+                                    attempting: false,
+                                },
+                            );
+                            Ok((id, control))
+                        }
                     }
+                    Ok(_) => Err(LocalOperationError::runtime(
+                        "Core did not begin a media observation",
+                    )
+                    .into_js()),
+                    Err(_) if inner.is_closed() => Err(closed_error()),
+                    Err(error) => Err(error.into_js()),
+                };
+                if observations.beginning == 0 {
+                    observations.early.clear();
                 }
-                Ok(_) => Err(LocalOperationError::runtime(
-                    "Core did not begin a media observation",
-                )
-                .into_js()),
-                Err(_) if inner.is_closed() => Err(closed_error()),
-                Err(error) => Err(error.into_js()),
+                result
             };
-            if observations.beginning == 0 {
-                observations.early.clear();
-            }
-            drop(observations);
             let (id, control) = result?;
             if let Some(control) = control {
                 inner.observation_control(control);
@@ -231,7 +241,7 @@ impl RuntimeInner {
                     inner.cancel_observation(id).await;
                     return Err(closed_error());
                 }
-                let result = match poll_fn(|cx| {
+                let Some(result) = poll_fn(|cx| {
                     if let Poll::Ready(result) = Pin::new(&mut receiver).poll(cx) {
                         return Poll::Ready(Some(result));
                     }
@@ -241,13 +251,10 @@ impl RuntimeInner {
                     Poll::Pending
                 })
                 .await
-                {
-                    Some(result) => result,
-                    None => {
-                        drop(listener);
-                        inner.cancel_observation(id).await;
-                        return Err(closed_error());
-                    }
+                else {
+                    drop(listener);
+                    inner.cancel_observation(id).await;
+                    return Err(closed_error());
                 };
                 drop(listener);
                 if signal.aborted() {
@@ -492,15 +499,13 @@ impl RuntimeInner {
     }
 
     async fn fail_observation(&self, control: MediaObservationControl, error: JsValue) {
-        let mut entry = self
+        let entry = self
             .observations
             .borrow_mut()
             .entries
             .remove(&control.observation);
-        if let Some(entry) = entry.as_mut() {
-            if let Some(reply) = entry.reply.take() {
-                let _ = reply.send(Err(error));
-            }
+        if let Some(reply) = entry.and_then(|entry| entry.reply) {
+            let _ = reply.send(Err(error));
         }
         self.release_observation(control).await;
     }
@@ -557,13 +562,12 @@ impl RuntimeInner {
             }
             if let Some(actor) = actor.clone() {
                 spawn_local(async move {
-                    if let Some(control) = entry.control {
-                        if let Ok(completion) = actor
+                    if let Some(control) = entry.control
+                        && let Ok(completion) = actor
                             .send_resource(ResourceCommand::EndMediaObservation { control })
                             .await
-                        {
-                            let _ = completion.await;
-                        }
+                    {
+                        let _ = completion.await;
                     }
                     if let Ok(completion) = actor
                         .send_resource(ResourceCommand::Release {

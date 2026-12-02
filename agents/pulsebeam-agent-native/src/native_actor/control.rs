@@ -345,6 +345,7 @@ impl Control {
         self.with(|core| core.publication_state(owner))
     }
 
+    #[cfg(test)]
     pub(super) fn publication_state(
         &self,
         owner: u64,
@@ -604,15 +605,15 @@ impl Control {
                 continue;
             };
             if observed_owner == owner {
-                if result.is_ok() {
-                    if let Some(state) = final_state.clone() {
-                        released_notification = observer.prepare(state, true).ok();
-                    }
+                if result.is_ok()
+                    && let Some(state) = final_state.clone()
+                {
+                    released_notification = observer.prepare(state, true).ok();
                 }
-            } else if let Ok(state) = core.publication_state(observed_owner) {
-                if let Ok(notification) = observer.prepare(state, false) {
-                    publications.push(notification);
-                }
+            } else if let Ok(state) = core.publication_state(observed_owner)
+                && let Ok(notification) = observer.prepare(state, false)
+            {
+                publications.push(notification);
             }
         }
         drop(registry);
@@ -735,6 +736,7 @@ impl Control {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn send_data(
         &self,
         spec: agent_core::TrackSpec,
@@ -759,10 +761,6 @@ impl Control {
         notification
     }
 
-    pub(super) fn is_publishing(&self, slot: &MediaSlot) -> bool {
-        self.with(|core| core.is_publishing(slot))
-    }
-
     pub(super) fn source_readiness(&self, slot: &MediaSlot) -> SourceReadiness {
         self.with(|core| core.source_preparation(slot).readiness)
     }
@@ -776,13 +774,6 @@ impl Control {
 
     pub(super) fn has_pipe(&self, input: agent_core::PublicationInputId) -> bool {
         self.with(|core| core.pipe_state(input).is_some())
-    }
-
-    pub(super) fn has_input(&self, owner: u64) -> bool {
-        self.with(|core| {
-            core.publication_state(owner)
-                .is_ok_and(|state| state.input_attached)
-        })
     }
 }
 

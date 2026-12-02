@@ -68,7 +68,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
         assert!(
             crate::rtc_preparation::prepare_bootstrap_bindings(
                 bindings.clone(),
-                &[assigned.clone()],
+                core::slice::from_ref(&assigned),
                 &capabilities
             )
             .unwrap()[&slot]
@@ -98,7 +98,7 @@ fn media_allocation_fences_callbacks_and_retires_superseded_physical_facts() {
             else {
                 panic!("incomplete bootstrap retirement");
             };
-            assert_eq!(mids, [assigned.mid.clone()]);
+            assert_eq!(mids.as_slice(), core::slice::from_ref(&assigned.mid));
             agent
                 .handle(HostEvent::Rtc(RtcEvent::MediaPrepared {
                     generation,

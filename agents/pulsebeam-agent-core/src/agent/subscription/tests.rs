@@ -487,11 +487,10 @@ fn unresolved_and_denied_selector_never_inherits_another_receiver() {
                 let Some(desired) = record.desired else {
                     continue;
                 };
-                if let Some(state::desired_state::Value::Present(spec)) = desired.value {
-                    if matches!(&spec.declaration, Some(state::resource_spec::Declaration::LogicalSubscription(source)) if source.source.as_ref().is_some_and(|address| address.participant_id == "bob"))
-                    {
-                        lookup = Some((record.owned, desired.revision));
-                    }
+                if let Some(state::desired_state::Value::Present(spec)) = desired.value
+                    && matches!(&spec.declaration, Some(state::resource_spec::Declaration::LogicalSubscription(source)) if source.source.as_ref().is_some_and(|address| address.participant_id == "bob"))
+                {
+                    lookup = Some((record.owned, desired.revision));
                 }
             }
             if lookup.is_some() {

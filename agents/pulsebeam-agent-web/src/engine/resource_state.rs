@@ -6,6 +6,7 @@ pub(crate) enum ResourceKind {
     Audio,
     DataPublication,
     DataSubscription,
+    #[cfg(target_arch = "wasm32")]
     MediaCollection,
 }
 
@@ -15,6 +16,7 @@ pub(crate) enum ResourceState {
     Audio(ffi::AudioSubscriptionState),
     DataPublication(ffi::DataPublicationState),
     DataSubscription(ffi::DataSubscriptionState),
+    #[cfg(target_arch = "wasm32")]
     MediaCollection(agent_core::AdmittedMediaSnapshot),
 }
 
@@ -37,6 +39,7 @@ impl ResourceKind {
                 .data_subscription_state(owner)
                 .ok()
                 .map(ResourceState::DataSubscription),
+            #[cfg(target_arch = "wasm32")]
             Self::MediaCollection => agent
                 .media_collection_state(owner)
                 .ok()
@@ -52,6 +55,7 @@ impl ResourceState {
             Self::Audio(state) => state.closed = true,
             Self::DataPublication(state) => state.closed = true,
             Self::DataSubscription(state) => state.closed = true,
+            #[cfg(target_arch = "wasm32")]
             Self::MediaCollection(state) => {
                 state.status = agent_core::CollectionStatus::Closed;
                 state.tracks.clear();

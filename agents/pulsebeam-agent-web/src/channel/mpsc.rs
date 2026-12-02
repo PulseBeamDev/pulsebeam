@@ -114,6 +114,7 @@ impl<T> Sender<T> {
         shared.closed || !shared.receiver_present
     }
 
+    #[cfg(test)]
     pub fn sender_count(&self) -> usize {
         self.shared.lock().sender_count
     }
@@ -233,15 +234,15 @@ impl<T> Future for Send<T> {
             }
 
             if shared.queue.len() >= shared.capacity {
-                let mut index = 0;
-                while index < shared.waiting_senders.len() {
-                    if shared.waiting_senders[index].0 == this.token {
-                        shared.waiting_senders[index].1.clone_from(cx.waker());
-                        this.value = Some(value);
-                        this.awaiting = true;
-                        return Poll::Pending;
-                    }
-                    index += 1;
+                if let Some((_, waker)) = shared
+                    .waiting_senders
+                    .iter_mut()
+                    .find(|(token, _)| *token == this.token)
+                {
+                    waker.clone_from(cx.waker());
+                    this.value = Some(value);
+                    this.awaiting = true;
+                    return Poll::Pending;
                 }
 
                 shared
@@ -274,13 +275,12 @@ impl<T> Drop for Send<T> {
         }
         let mut shared = self.shared.lock();
         shared_invariants(&shared);
-        let mut index = 0;
-        while index < shared.waiting_senders.len() {
-            if shared.waiting_senders[index].0 == self.token {
-                shared.waiting_senders.remove(index);
-                break;
-            }
-            index += 1;
+        if let Some(index) = shared
+            .waiting_senders
+            .iter()
+            .position(|(token, _)| *token == self.token)
+        {
+            shared.waiting_senders.remove(index);
         }
         shared_invariants(&shared);
     }

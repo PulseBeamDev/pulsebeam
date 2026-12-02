@@ -120,13 +120,14 @@ impl ProducerInput {
             .pipe_reservation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input_id);
-        let (target_tx, target) = watch::channel(None);
+        let (target_tx, _) = watch::channel(None);
         let (feedback, _) = broadcast::channel(EVENTS);
         let inner = Arc::new(InputLease {
             operation: operation.clone(),
             closed: Arc::new(Signal::default()),
             feedback,
-            target,
+            #[cfg(test)]
+            target: target_tx.subscribe(),
             commands: self.inner.commands.clone(),
             changed: self.inner.changed.clone(),
         });
@@ -498,6 +499,7 @@ where
 
     pub(super) fn submit_media(&mut self, command: MediaCommand) {
         match command {
+            #[cfg(test)]
             MediaCommand::Publication(submission) => {
                 let result = if !self.input_submission_current(&submission.control) {
                     Err(Error::Closed)

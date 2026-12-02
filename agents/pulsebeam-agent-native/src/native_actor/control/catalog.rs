@@ -95,10 +95,10 @@ impl Control {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&owner)
             .and_then(|(_, weak)| weak.upgrade());
-        if let Some(observer) = observer {
-            if let Ok(notification) = observer.prepare(state, true) {
-                let _ = notification.notify();
-            }
+        if let Some(observer) = observer
+            && let Ok(notification) = observer.prepare(state, true)
+        {
+            let _ = notification.notify();
         }
     }
 }

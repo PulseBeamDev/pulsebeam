@@ -33,12 +33,15 @@ pub fn mint_development_token(
     participant: &ParticipantId,
     expires_at: u64,
 ) -> TestResult<String> {
-    Ok(pulsebeam_server::sign_participant_token(
-        &pulsebeam_server::insecure_dev_api_key().unwrap(),
-            &serde_json::from_value(serde_json::json!([{"rooms":[room.as_str()],"allow":["join","publish","discover","subscribe"]}])).unwrap(),
-        participant.as_str(),
-        expires_at,
-    )?.token)
+    let key = pulsebeam_server::insecure_dev_api_key()?;
+    let grants = serde_json::from_value(serde_json::json!([{
+        "rooms": [room.as_str()],
+        "allow": ["join", "publish", "discover", "subscribe"]
+    }]))?;
+    Ok(
+        pulsebeam_server::sign_participant_token(&key, &grants, participant.as_str(), expires_at)?
+            .token,
+    )
 }
 
 pub struct StaticServer {
@@ -117,6 +120,14 @@ pub fn capabilities() -> TestResult<ChromeCapabilities> {
     }
     Ok(capabilities)
 }
+#[expect(
+    clippy::print_stderr,
+    reason = "browser fixture progress must be captured in test logs without a tracing subscriber"
+)]
+pub(super) fn fixture_log(message: std::fmt::Arguments<'_>) {
+    eprintln!("{message}");
+}
+
 pub async fn managed_driver(
     capabilities: ChromeCapabilities,
 ) -> thirtyfour::error::WebDriverResult<WebDriver> {
@@ -129,7 +140,7 @@ pub async fn managed_driver(
     let binary = Path::new(&binary)
         .canonicalize()
         .map_err(|error| thirtyfour::error::WebDriverError::ParseError(error.to_string()))?;
-    eprintln!("browser-session: launch");
+    fixture_log(format_args!("browser-session: launch"));
     thirtyfour::manager::WebDriverManager::builder()
         .driver_binary(thirtyfour::manager::BrowserKind::Chrome, binary)
         .stdio(thirtyfour::manager::StdioMode::Inherit)

@@ -22,4 +22,10 @@ mod sim_rand;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+fn sim_unix_nanos() -> i64 {
+    i64::try_from(sim_clock::unix_time().as_nanos())
+        .expect("simulated UTC fits in the media clock era")
+}
+
 fn main() {}

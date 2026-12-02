@@ -393,6 +393,7 @@ enum Command {
         limits: Vec<EncodingLimits>,
         response: oneshot::Sender<Result<Vec<EncodingState>, Error>>,
     },
+    #[cfg(test)]
     CaptureTime {
         slot: MediaSlot,
         identity: SourceIdentity,
@@ -446,21 +447,18 @@ enum Command {
         owner: u64,
         response: oneshot::Sender<Result<PublicationInput, Error>>,
     },
-    #[cfg(test)]
-    ClosePublicationInput {
-        operation: agent_core::PublicationInputOperation,
-        response: oneshot::Sender<Result<(), Error>>,
-    },
     Resource {
         command: agent_core::ResourceCommand,
         response: oneshot::Sender<Result<agent_core::ResourceResult, Error>>,
     },
 }
 enum MediaCommand {
+    #[cfg(test)]
     Publication(Submission),
     Producer(producer::ProducerSubmission),
 }
 
+#[cfg(test)]
 struct Submission {
     control: Arc<agent_core::PublicationInputControl>,
     slot: MediaSlot,
@@ -837,6 +835,7 @@ struct SourceLease {
     closed: Arc<Signal>,
     leases_changed: Arc<Notify>,
     commands: mpsc::Sender<Command>,
+    #[cfg(test)]
     media: mpsc::Sender<MediaCommand>,
 }
 impl Drop for SourceLease {
@@ -859,6 +858,7 @@ impl PhysicalSource {
     fn is_closed(&self) -> bool {
         self.inner.closed.is_closed()
     }
+    #[cfg(test)]
     async fn submit(
         &self,
         frame: InputFrame,
@@ -912,6 +912,7 @@ impl PhysicalSource {
     /// Read the owning graph's actual native capture clock. Anchor a relative
     /// video timeline here once, then add its strictly increasing capture offsets.
     /// Replaced or retired source handles cannot read a newer graph's clock.
+    #[cfg(test)]
     async fn capture_time_us(&self) -> Result<i64, Error> {
         if self.is_closed() {
             return Err(Error::Closed);
@@ -1397,6 +1398,7 @@ where
                 };
                 let _ = response.send(result);
             }
+            #[cfg(test)]
             Command::CaptureTime {
                 slot,
                 identity,
@@ -1531,27 +1533,18 @@ where
                     let _ = response.send(result);
                 }
             }
-            #[cfg(test)]
-            Command::ClosePublicationInput {
-                operation,
-                response,
-            } => {
-                let result = self.close_input(operation);
-                let _ = response.send(result);
-            }
             Command::Resource { command, response } => {
                 let release = match &command {
                     agent_core::ResourceCommand::Release { owner } => Some(*owner),
                     _ => None,
                 };
                 let result = self.core.resource(command).map_err(Error::Core);
-                if result.is_ok() {
-                    if let Some(lease) = release
+                if result.is_ok()
+                    && let Some(lease) = release
                         .and_then(|owner| self.publications.get(&owner))
                         .and_then(Weak::upgrade)
-                    {
-                        lease.closed.close();
-                    }
+                {
+                    lease.closed.close();
                 }
                 if result.is_ok()
                     && let Some(lease) = release
@@ -1588,6 +1581,7 @@ where
             closed: Arc::new(Signal::default()),
             leases_changed: self.leases_changed.clone(),
             commands: self.command_tx.clone(),
+            #[cfg(test)]
             media: self.media_tx.clone(),
         });
         self.sources.insert(
@@ -3226,10 +3220,10 @@ mod tests {
                     );
                     let progress = world.pump(64);
                     assert!(!progress.blocked);
-                    if progress.dispatched == 0 {
-                        if let Some(next) = world.next_deadline() {
-                            world.advance(next.saturating_sub(world.now())).unwrap();
-                        }
+                    if progress.dispatched == 0
+                        && let Some(next) = world.next_deadline()
+                    {
+                        world.advance(next.saturating_sub(world.now())).unwrap();
                     }
                     tokio::task::yield_now().await;
                 }

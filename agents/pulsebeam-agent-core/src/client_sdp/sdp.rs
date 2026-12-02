@@ -238,10 +238,10 @@ impl Document {
             return Err(Error::Malformed("BUNDLE"));
         }
         let mut live = media.iter().filter(|m| !m.section.stopped);
-        if let Some(first) = live.next() {
-            if live.any(|m| !m.transport.same_peer(&first.transport)) {
-                return Err(Error::TransportChange);
-            }
+        if let Some(first) = live.next()
+            && live.any(|m| !m.transport.same_peer(&first.transport))
+        {
+            return Err(Error::TransportChange);
         }
         Ok(Self {
             origin,
@@ -546,17 +546,15 @@ fn parse_media(
             if rtx.name == "rtx"
                 && offered.contains(rtx_pt)
                 && rtx.fmtp.get("apt").and_then(|v| v.parse::<u8>().ok()) == Some(*payload)
-            {
-                if rtx.clock_rate != parameters.clock_rate
+                && (rtx.clock_rate != parameters.clock_rate
                     || repair
                         .replace(RepairCodec {
                             payload_type: *rtx_pt,
                             clock_rate: rtx.clock_rate,
                         })
-                        .is_some()
-                {
-                    return Err(Error::Malformed("RTX"));
-                }
+                        .is_some())
+            {
+                return Err(Error::Malformed("RTX"));
             }
         }
         selected.push(Codec {

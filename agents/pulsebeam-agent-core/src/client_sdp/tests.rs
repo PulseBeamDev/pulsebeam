@@ -598,7 +598,10 @@ fn allocation_lowers_only_actual_sections_and_reconciles_cancelled_physical_hist
         .prepare_abandoned_allocation(failed, &cleanup, &["abandoned".into()])
         .unwrap();
     assert!(candidate.bindings().publications.is_empty());
-    assert_eq!(candidate.bindings().receptions, [preserved.clone()]);
+    assert_eq!(
+        candidate.bindings().receptions.as_slice(),
+        core::slice::from_ref(&preserved)
+    );
     assert_eq!(
         executor.finish(failed, true),
         Ok(ApplyOutcome::AppliedButCancelled)

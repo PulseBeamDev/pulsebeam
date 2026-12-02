@@ -20,7 +20,7 @@ use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSour
 use thirtyfour::bidi::{BiDi, BrowsingContextId};
 
 use super::{TestResult, evaluate_json, mint_development_token};
-use crate::destination::DestinationServer;
+use crate::{destination::DestinationServer, support::fixture_log};
 
 const ROOM: &str = "quic-browser-smoke";
 const BROWSER: &str = "shipped-browser";
@@ -37,15 +37,16 @@ pub async fn start_destination() -> TestResult<(DestinationServer, QuicEndpoint,
     let metrics = std::net::TcpListener::bind("127.0.0.1:0")?;
     metrics.set_nonblocking(true)?;
     let metrics_address = metrics.local_addr()?;
-    let destination = DestinationServer::bind_configured("127.0.0.1:0".parse()?, move |node, address| {
-        let metrics = TcpListener::from_std(metrics)?;
-        let listener = TcpListener::from_std(listener)?;
-        tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
-        Ok(node
-            .with_internal_metrics_listener(metrics)
-            .with_native_quic("localhost".into(), quic))
-    })
-    .await?;
+    let destination =
+        DestinationServer::bind_configured("127.0.0.1:0".parse()?, move |node, address| {
+            let metrics = TcpListener::from_std(metrics)?;
+            let listener = TcpListener::from_std(listener)?;
+            tokio::task::spawn_local(serve_placement_tls(listener, acceptor, address));
+            Ok(node
+                .with_internal_metrics_listener(metrics)
+                .with_native_quic("localhost".into(), quic))
+        })
+        .await?;
     Ok((destination, endpoint, metrics_address))
 }
 
@@ -304,9 +305,9 @@ async fn drive(agent: &mut Agent, browser_done: &Cell<bool>) -> TestResult<()> {
                         .into_iter()
                         .map(|(id, mime)| {
                             RtpSource::native_quic_baseline(id.clone(), ROOM.into(), mime)
-                                .expect("browser fixture format")
                         })
-                        .collect(),
+                        .collect::<Option<_>>()
+                        .ok_or("unsupported browser fixture RTP format")?,
                     audio: AudioSubscription {
                         pinned: vec![voice.clone()],
                         ..Default::default()
@@ -351,10 +352,14 @@ async fn drive(agent: &mut Agent, browser_done: &Cell<bool>) -> TestResult<()> {
                 if browser_done.get() { continue; }
                 if frame == 200 {
                     let ready = pins.as_ref().map(|(voice, camera)| (agent.opus_receiver_ready(voice), agent.h264_receiver_ready(camera)));
-                    eprintln!("QUIC smoke: state={:?} admitted_audio={opus_admitted} admitted_video={video_admitted} receive_ready={ready:?} received={got:?}", agent.snapshot().connection);
+                    fixture_log(format_args!(
+                        "QUIC smoke: state={:?} admitted_audio={opus_admitted} admitted_video={video_admitted} receive_ready={ready:?} received={got:?}",
+                        agent.snapshot().connection
+                    ));
                 }
                 let timestamp: u32 = frame.try_into()?;
-                let sample = audio.frame(frame % audio.len()).ok_or("missing stock Opus packet")?;
+                let index = frame.checked_rem(audio.len()).ok_or("stock Opus corpus is empty")?;
+                let sample = audio.frame(index).ok_or("missing stock Opus packet")?;
                 match agent.send_opus("voice", timestamp.wrapping_mul(960), opus_admitted == 0, sample.opus_packet) {
                     Ok(()) => opus_admitted = opus_admitted.saturating_add(1),
                     Err(OpusSendError::NotReady | OpusSendError::Datagram(DatagramAdmission::ControlTurn | DatagramAdmission::Full)) => {},

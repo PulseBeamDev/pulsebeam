@@ -1322,16 +1322,14 @@ impl TrackResources {
             .last_control
             .as_ref()
             .is_some_and(|control| control.operation == *operation)
+            && let Some(revision) = entry.last_control_configuration_revision
+            && revision == entry.desired_revision
+            && (revision > entry.evaluated_revision || entry.accepted_revision == revision)
         {
-            if let Some(revision) = entry.last_control_configuration_revision
-                && revision == entry.desired_revision
-                && (revision > entry.evaluated_revision || entry.accepted_revision == revision)
-            {
-                entry.evaluated_revision = revision;
-                entry.accepted_revision = entry.last_control_accepted_revision;
-                entry.accepted_enabled = entry.last_control_accepted_enabled;
-                entry.rejected_revision = Some(revision);
-            }
+            entry.evaluated_revision = revision;
+            entry.accepted_revision = entry.last_control_accepted_revision;
+            entry.accepted_enabled = entry.last_control_accepted_enabled;
+            entry.rejected_revision = Some(revision);
         }
         entry.present = Some(false);
         entry.pending_input = false;

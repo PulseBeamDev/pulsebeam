@@ -456,7 +456,6 @@ pub(super) fn connected() -> (Agent, Generation, ChannelId, Vec<Target>) {
     let connected = connected_with_tracks(
         Agent::new(config()).unwrap(),
         scoped_desired(1),
-        "publisher",
         "video-track",
         "audio-track",
     );
@@ -539,13 +538,12 @@ pub(super) fn connected_with(
     agent: Agent,
     initial: DesiredState,
 ) -> (Agent, Generation, ChannelId, Vec<Target>, Vec<Target>) {
-    connected_with_tracks(agent, initial, "remote-user", "video-one", "audio-one")
+    connected_with_tracks(agent, initial, "video-one", "audio-one")
 }
 
 fn connected_with_tracks(
     agent: Agent,
     initial: DesiredState,
-    participant_id: &str,
     video_track: &str,
     audio_track: &str,
 ) -> (Agent, Generation, ChannelId, Vec<Target>, Vec<Target>) {

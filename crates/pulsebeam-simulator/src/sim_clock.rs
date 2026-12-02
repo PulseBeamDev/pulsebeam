@@ -73,9 +73,8 @@ fn sim_elapsed() -> Duration {
     turmoil::sim_elapsed().unwrap_or(Duration::ZERO)
 }
 
-pub(crate) fn unix_nanos() -> i64 {
-    let now = Duration::from_secs(SIM_EPOCH_SECS).saturating_add(sim_elapsed());
-    i64::try_from(now.as_nanos()).expect("simulated UTC fits in the media clock era")
+pub(crate) fn unix_time() -> Duration {
+    Duration::from_secs(SIM_EPOCH_SECS).saturating_add(sim_elapsed())
 }
 
 fn timespec(secs: u64, nanos: u32) -> libc::timespec {
@@ -92,8 +91,8 @@ fn sim_monotonic() -> libc::timespec {
 }
 
 fn sim_realtime() -> libc::timespec {
-    let elapsed = sim_elapsed();
-    timespec(SIM_EPOCH_SECS + elapsed.as_secs(), elapsed.subsec_nanos())
+    let now = unix_time();
+    timespec(now.as_secs(), now.subsec_nanos())
 }
 
 /// # Safety

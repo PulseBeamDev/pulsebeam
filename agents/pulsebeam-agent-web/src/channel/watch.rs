@@ -1,6 +1,10 @@
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
+use core::task::Waker;
+#[cfg(test)]
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -19,11 +23,13 @@ struct Shared<T: Clone> {
     value: T,
     version: u64,
     sender_count: usize,
+    #[cfg(test)]
     next_waiter_id: usize,
     waiters: VecDeque<(usize, Waker)>,
     closed: bool,
 }
 
+#[cfg(test)]
 pub struct Changed<'a, T: Clone> {
     receiver: &'a mut Receiver<T>,
     waiter_id: usize,
@@ -35,6 +41,7 @@ pub fn channel<T: Clone>(initial: T) -> (Sender<T>, Receiver<T>) {
         value: initial,
         version: 0,
         sender_count: 1,
+        #[cfg(test)]
         next_waiter_id: 0,
         waiters: VecDeque::new(),
         closed: false,
@@ -124,6 +131,7 @@ impl<T: Clone> Drop for Sender<T> {
     }
 }
 
+#[cfg(test)]
 impl<T: Clone> Receiver<T> {
     pub fn current(&self) -> T {
         self.shared.lock().value.clone()
@@ -151,6 +159,7 @@ impl<T: Clone> Clone for Receiver<T> {
     }
 }
 
+#[cfg(test)]
 impl<'a, T: Clone> Future for Changed<'a, T> {
     type Output = Option<u64>;
 
@@ -203,6 +212,7 @@ impl<'a, T: Clone> Future for Changed<'a, T> {
     }
 }
 
+#[cfg(test)]
 impl<'a, T: Clone> Drop for Changed<'a, T> {
     fn drop(&mut self) {
         if !self.registered {
@@ -214,14 +224,10 @@ impl<'a, T: Clone> Drop for Changed<'a, T> {
     }
 }
 
+#[cfg(test)]
 fn unregister_waiter<T: Clone>(shared: &mut Shared<T>, waiter_id: usize) {
-    let mut index = 0;
-    while index < shared.waiters.len() {
-        if shared.waiters[index].0 == waiter_id {
-            shared.waiters.remove(index);
-            break;
-        }
-        index += 1;
+    if let Some(index) = shared.waiters.iter().position(|(id, _)| *id == waiter_id) {
+        shared.waiters.remove(index);
     }
 }
 

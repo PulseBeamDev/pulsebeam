@@ -296,6 +296,7 @@ impl NativeSource {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn push<R: rtc::SessionRuntime>(
         &self,
         session: &mut rtc::Session<R>,

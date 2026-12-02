@@ -18,10 +18,10 @@ use thirtyfour::{prelude::ChromiumLikeCapabilities, testing::run_browser_test};
 
 const LOAD: &str = include_str!("contracts/load-web.js");
 
-fn root() -> PathBuf {
+fn root() -> TestResult<PathBuf> {
     std::env::var_os("PULSEBEAM_WEB_FIXTURE_ROOT")
-        .expect("declared SDK browser assets")
-        .into()
+        .map(PathBuf::from)
+        .ok_or_else(|| "missing declared SDK browser assets (PULSEBEAM_WEB_FIXTURE_ROOT)".into())
 }
 
 fn authorization_expiry() -> TestResult<u64> {
@@ -133,7 +133,7 @@ async fn recovery_slice(
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn native_platform_smoke() -> TestResult<()> {
     let (destination, quic_endpoint, metrics_address) = quic::start_destination().await?;
-    let server = StaticServer::start(root()).await?;
+    let server = StaticServer::start(root()?).await?;
     let room = RoomId::new("public-web-contract")?;
     let expires_at = authorization_expiry()?;
     let sender = mint_development_token(&room, &ParticipantId::new("web-sender")?, expires_at)?;
@@ -354,7 +354,7 @@ async fn gesture_required_audio_smoke() -> TestResult<()> {
 }
 
 async fn audio_gesture(order: &str) -> TestResult<()> {
-    let server = StaticServer::start(root()).await?;
+    let server = StaticServer::start(root()?).await?;
     let mut browser = capabilities()?;
     browser.add_arg("--autoplay-policy=document-user-activation-required")?;
     let start =
@@ -384,7 +384,7 @@ async fn audio_gesture(order: &str) -> TestResult<()> {
 async fn server_restart_fences_old_agents() -> TestResult<()> {
     let destination = DestinationServer::start().await?;
     let address = destination.address();
-    let server = StaticServer::start(root()).await?;
+    let server = StaticServer::start(root()?).await?;
     let room = RoomId::new("web-adapter-restart")?;
     let expires_at = authorization_expiry()?;
     let sender = mint_development_token(&room, &ParticipantId::new("publisher")?, expires_at)?;

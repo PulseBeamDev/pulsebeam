@@ -10,12 +10,15 @@ use crate::channel::{self, mpsc, mpsc::TrySendError as MpscTrySendError, watch};
 
 use agent_core::ffi::{ErrorCode, ErrorInfo};
 use agent_core::{
-    Agent, AgentCommand, AgentConfig, AgentError, DesiredState, Effect, Failure, Generation,
-    HostEvent, Notification, Snapshot, TimerEffect, TimerEvent, TimerId, TopicSend,
+    Agent, AgentCommand, AgentConfig, AgentError, Effect, Generation, HostEvent, Notification,
+    Snapshot, TimerEffect, TimerEvent, TimerId,
 };
+#[cfg(test)]
+use agent_core::{DesiredState, Failure, TopicSend};
 
 #[derive(Clone)]
 pub(crate) enum Input {
+    #[cfg(test)]
     Command(AgentCommand),
     Event(HostEvent),
 }
@@ -65,6 +68,7 @@ pub(crate) struct TurnError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnErrorSource {
+    #[cfg(test)]
     Command,
     HostEvent,
 }
@@ -143,10 +147,12 @@ impl Driver {
 
     fn turn_at(&mut self, input: Input, now: Duration) -> Turn {
         let source = match &input {
+            #[cfg(test)]
             Input::Command(_) => TurnErrorSource::Command,
             Input::Event(_) => TurnErrorSource::HostEvent,
         };
         let error = match input {
+            #[cfg(test)]
             Input::Command(command) => self.control.agent.borrow_mut().command(command),
             Input::Event(event) => self.control.agent.borrow_mut().handle_at(event, now),
         }
@@ -156,6 +162,7 @@ impl Driver {
         self.finish_turn(error)
     }
 
+    #[cfg(test)]
     fn host_failed(&mut self, failure: Failure) -> Turn {
         let error = self
             .control
@@ -304,6 +311,7 @@ pub(crate) trait Host {
     fn monotonic_time(&self) -> Duration;
     fn publish_turn(&self, turn: &Turn);
     fn execute_effect(&self, effect: Effect);
+    #[cfg(test)]
     fn host_failed(&self, failure: &Failure);
     fn shutdown(&self);
     fn publication_claimed(
@@ -344,34 +352,18 @@ pub(crate) trait Host {
     fn progress_receiver_preferences(&self) {}
 }
 
+#[derive(Debug)]
 pub(crate) enum PublicCommand {
+    #[cfg(test)]
     ReplaceDesired(DesiredState),
-    RenewAuthorization(String),
+    #[cfg(test)]
     SetConnected(bool),
-    Reconnect,
     SetLogLevel(agent_core::LogLevel),
-}
-
-impl fmt::Debug for PublicCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReplaceDesired(desired) => formatter
-                .debug_tuple("ReplaceDesired")
-                .field(desired)
-                .finish(),
-            Self::RenewAuthorization(_) => formatter.write_str("RenewAuthorization([REDACTED])"),
-            Self::SetConnected(connected) => formatter
-                .debug_tuple("SetConnected")
-                .field(connected)
-                .finish(),
-            Self::Reconnect => formatter.write_str("Reconnect"),
-            Self::SetLogLevel(level) => formatter.debug_tuple("SetLogLevel").field(level).finish(),
-        }
-    }
 }
 
 #[derive(Debug)]
 pub(crate) enum LifecycleCommand {
+    #[cfg(test)]
     Close,
     Abort,
 }
@@ -380,6 +372,7 @@ pub(crate) enum LifecycleCommand {
 pub(crate) enum Message {
     CoreChanged,
     Public(PublicCommand),
+    #[cfg(test)]
     Topic {
         send: TopicSend,
         expected_generation: u64,
@@ -398,6 +391,7 @@ pub(crate) enum Message {
     },
     HostEvent(HostEvent),
     Lifecycle(LifecycleCommand),
+    #[cfg(test)]
     HostFailure(Failure),
 }
 
@@ -428,10 +422,6 @@ impl ActorHandle {
         self.intent(AgentCommand::Join(room))
     }
 
-    pub(crate) fn leave_room(&self) -> Result<(), ErrorInfo> {
-        self.intent(AgentCommand::LeaveRoom)
-    }
-
     pub(crate) fn renew(&self, token: String) -> Result<(), ErrorInfo> {
         self.intent(AgentCommand::RenewAuthorization(token))
     }
@@ -451,6 +441,7 @@ impl ActorHandle {
         self.schedule_core_change()
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshots(&self) -> watch::Receiver<Snapshot> {
         self.snapshots.clone()
     }
@@ -509,6 +500,7 @@ impl ActorHandle {
         self.schedule_core_change()
     }
 
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn resource_states(&self) -> Vec<(u64, ResourceState)> {
         let agent = self.control.agent.borrow();
         self.control
@@ -570,6 +562,7 @@ impl ActorHandle {
         self.send(Message::Public(message))
     }
 
+    #[cfg(test)]
     pub(crate) fn send_topic(
         &self,
         send: TopicSend,
@@ -670,6 +663,7 @@ impl ActorHandle {
         self.send(Message::HostEvent(event))
     }
 
+    #[cfg(test)]
     pub(crate) fn request_close(&self) -> Result<(), String> {
         self.control.accepting.set(false);
         self.send(Message::Lifecycle(LifecycleCommand::Close))
@@ -733,6 +727,7 @@ impl<H: Host> Actor<H> {
         }
     }
 
+    #[cfg(test)]
     fn set_connected(&mut self, connected: bool) {
         self.turn(Input::Command(if connected {
             AgentCommand::Connect
@@ -741,11 +736,13 @@ impl<H: Host> Actor<H> {
         }));
     }
 
+    #[cfg(test)]
     fn replace_desired(&mut self, mut desired: DesiredState) {
         desired.revision = self.driver.snapshot().desired_revision.saturating_add(1);
         self.turn(Input::Command(AgentCommand::ReplaceDesired(desired)));
     }
 
+    #[cfg(test)]
     fn send_topic(
         &mut self,
         send: TopicSend,
@@ -783,6 +780,7 @@ impl<H: Host> Actor<H> {
         self.turn(Input::Event(event));
     }
 
+    #[cfg(test)]
     fn host_failure(&mut self, failure: Failure) {
         self.host.host_failed(&failure);
         let turn = self.driver.host_failed(failure);
@@ -904,6 +902,7 @@ impl<H: Host> Actor<H> {
         }
     }
 
+    #[cfg(test)]
     fn close(&mut self) {
         if self.closed || !self.running {
             return;
@@ -949,17 +948,16 @@ impl<H: Host> Actor<H> {
                 self.flush_core();
             }
             Message::Public(command) => match command {
+                #[cfg(test)]
                 PublicCommand::ReplaceDesired(desired) => self.replace_desired(desired),
-                PublicCommand::RenewAuthorization(token) => {
-                    self.turn(Input::Command(AgentCommand::RenewAuthorization(token)));
-                }
+                #[cfg(test)]
                 PublicCommand::SetConnected(connected) => self.set_connected(connected),
-                PublicCommand::Reconnect => self.turn(Input::Command(AgentCommand::Reconnect)),
                 PublicCommand::SetLogLevel(level) => {
                     self.driver.set_log_level(level);
                     self.flush_core();
                 }
             },
+            #[cfg(test)]
             Message::Topic {
                 send,
                 expected_generation,
@@ -1031,9 +1029,11 @@ impl<H: Host> Actor<H> {
             }
             Message::HostEvent(event) => self.event(event),
             Message::Lifecycle(lifecycle) => match lifecycle {
+                #[cfg(test)]
                 LifecycleCommand::Close => self.close(),
                 LifecycleCommand::Abort => self.shutdown(),
             },
+            #[cfg(test)]
             Message::HostFailure(failure) => self.host_failure(failure),
         }
     }
@@ -1074,7 +1074,7 @@ pub(crate) fn spawn_actor<H: Host + 'static>(
     config: AgentConfig,
     host: H,
 ) -> Result<ActorHandle, AgentError> {
-    let mut actor = Actor::new(config.clone(), host)?;
+    let mut actor = Actor::new(config, host)?;
     let (message_tx, message_rx) = channel::mpsc::channel(32);
     let handle = actor.handle(message_tx);
 
@@ -1085,11 +1085,13 @@ pub(crate) fn spawn_actor<H: Host + 'static>(
     Ok(handle)
 }
 
+#[cfg(test)]
 pub(crate) struct SerialQueue<T> {
     items: VecDeque<T>,
     draining: bool,
 }
 
+#[cfg(test)]
 impl<T> Default for SerialQueue<T> {
     fn default() -> Self {
         Self {
@@ -1099,6 +1101,7 @@ impl<T> Default for SerialQueue<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> SerialQueue<T> {
     pub(crate) fn push(&mut self, item: T) -> bool {
         self.items.push_back(item);
@@ -1218,12 +1221,6 @@ mod tests {
         }
     }
 
-    fn retry_timer() -> (agent_core::TimerId, agent_core::Generation) {
-        let mut driver = Driver::new(config()).unwrap();
-        let turn = driver.turn(Input::Command(AgentCommand::Join("room".into())));
-        failed_offer_timer(&mut driver, turn)
-    }
-
     fn failed_offer_timer(
         driver: &mut Driver,
         turn: super::Turn,
@@ -1298,7 +1295,7 @@ mod tests {
         );
         actor.host.on_turn.borrow_mut().take();
         actor.process(receiver.try_recv().unwrap());
-        assert_eq!(actor.last_snapshot.as_ref(), Some(&handle.snapshot()));
+        assert_eq!(handle.snapshots().current(), handle.snapshot());
 
         handle
             .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
@@ -1335,7 +1332,8 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Rtc(RtcEffect::Close { .. })))
         );
-        actor.shutdown();
+        handle.abort().unwrap();
+        actor.process(receiver.try_recv().unwrap());
         assert!(handle.join("after-shutdown".into()).is_err());
         assert_eq!(
             handle.send_data(data.clone(), vec![1]).unwrap_err().code,
@@ -1355,8 +1353,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn local_resource_reservation_remains_wakeable_after_mailbox_saturation() {
+    #[tokio::test]
+    async fn local_resource_reservation_remains_wakeable_after_mailbox_saturation() {
         use agent_core::{ResourceCommand, ResourceResult, TrackSpec, ffi::ErrorCode};
 
         let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
@@ -1393,6 +1391,15 @@ mod tests {
                 .code,
             ErrorCode::Conflict
         );
+        assert!(handle.publication_state(owner).is_some());
+        assert!(receiver.try_recv().is_none());
+        let release = handle
+            .send_resource(ResourceCommand::Release { owner })
+            .await
+            .unwrap();
+        actor.process(receiver.try_recv().unwrap());
+        release.await.unwrap().unwrap();
+        assert!(handle.publication_state(owner).is_none());
     }
 
     #[test]
@@ -1914,8 +1921,10 @@ mod tests {
         let host = FakeHost::default();
         let mut actor = Actor::new(config(), host).unwrap();
 
-        let mut desired = DesiredState::default();
-        desired.connected = true;
+        let mut desired = DesiredState {
+            connected: true,
+            ..DesiredState::default()
+        };
         actor.process(Message::Public(PublicCommand::ReplaceDesired(
             desired.clone(),
         )));
@@ -1930,25 +1939,28 @@ mod tests {
     fn events_and_commands_are_serialized_and_effects_dispatched() {
         let host = FakeHost::default();
         let mut actor = Actor::new(config(), host).unwrap();
+        let (sender, receiver) = super::channel::mpsc::channel(1);
+        let handle = actor.handle(sender);
 
         actor.turn(Input::Command(AgentCommand::Join("room".into())));
         let expected_generation = actor.driver.snapshot().generation.unwrap().get();
         for generation in [expected_generation, expected_generation.saturating_add(1)] {
             let before = actor.driver.snapshot();
-            let (completion, mut receiver) = futures_channel::oneshot::channel();
-            actor.process(Message::Topic {
-                send: TopicSend {
-                    publisher: TopicPublisher {
-                        topic: "chat".into(),
-                        mode: TopicMode::Latest,
+            let mut completion = handle
+                .send_topic(
+                    TopicSend {
+                        publisher: TopicPublisher {
+                            topic: "chat".into(),
+                            mode: TopicMode::Latest,
+                        },
+                        payload: vec![1, 2, 3],
                     },
-                    payload: vec![1, 2, 3],
-                },
-                expected_generation: generation,
-                expected_data_track_id: "unbound-track".to_owned(),
-                completion,
-            });
-            assert!(receiver.try_recv().unwrap().unwrap().is_err());
+                    generation,
+                    "unbound-track".to_owned(),
+                )
+                .unwrap();
+            actor.process(receiver.try_recv().unwrap());
+            assert!(completion.try_recv().unwrap().unwrap().is_err());
             assert_eq!(actor.driver.snapshot(), before);
         }
 
@@ -1964,9 +1976,10 @@ mod tests {
             })
             .expect("connection effect emitted");
 
-        actor.process(Message::HostEvent(HostEvent::Rtc(RtcEvent::Disconnected {
-            generation,
-        })));
+        handle
+            .send_host_event(HostEvent::Rtc(RtcEvent::Disconnected { generation }))
+            .unwrap();
+        actor.process(receiver.try_recv().unwrap());
 
         let after = actor.host.effect_events();
         assert!(after.len() > 1);

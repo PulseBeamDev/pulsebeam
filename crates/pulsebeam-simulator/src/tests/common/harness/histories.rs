@@ -1113,7 +1113,7 @@ async fn recover(state: &mut Transition, handles: &PlanHandles, final_check: boo
             ensure!(
                 handle
                     .video_rx()
-                    .require_not_received_from(&bound.expected.id.as_str())
+                    .require_not_received_from(bound.expected.id.as_str())
                     .is_ok(),
                 "foreign-room decoded origin at {name}"
             );

@@ -22,7 +22,7 @@ const QOS_SEEDS: [u64; 4] = [0xDEAD_BEEF, 0x1234_5678, 0x0BAD_F00D, 0xFEED_FACE]
 /// Priority decides between 15 fps minimums whose submitted inputs cannot both fit.
 #[test]
 fn competing_native_temporal_minimums_follow_priority() {
-    use super::common::harness::{SourceInputTier, VideoSubscription};
+    use super::common::harness::VideoSubscription;
 
     // One T0/T1 source fits (about 502 kbps on the wire), but two do not
     // (about 772 kbps of coded slices alone).
@@ -75,7 +75,6 @@ fn competing_native_temporal_minimums_follow_priority() {
                     description: "The priority winner fits including its input train; both protected T0/T1 coded inputs exceed capacity",
                     participant: "viewer", protected: &[("camera", "f")],
                     competing: &[("camera", "f"), ("protected", "f")],
-                    competing_tier: SourceInputTier::T0T1,
                     capacity_bps: ONE_MINIMUM_BPS, max_backlog: Duration::from_millis(500),
                 },
                 // Allow one second for the 500ms queue and source/decoder phase edges.
