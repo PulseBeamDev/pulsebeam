@@ -883,6 +883,7 @@ rust_test(
         "node::transport_conformance::",
         "ice_tcp::tests::adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split",
         "ice_tcp::tests::first_stun_is_delivered_once_and_ack_fences_following_frames",
+        "registered_rtc_turn_keeps_its_passive_tcp_ingress_across_a_move",
         "protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_windows",
         "protected_send_receipts_charge_only_live_windows_on_the_hop",
         "warm_receive_relays_authenticated_media_without_installing_a_shard_route",

@@ -2749,6 +2749,178 @@ mod rtc_clock_tests {
     }
 
     #[test]
+    fn registered_rtc_turn_keeps_its_passive_tcp_ingress_across_a_move() {
+        use pulsebeam_runtime::{
+            rt::{DataExecutor, ExecutionConfig, RunnableIo, RunnableService},
+            sync::{CancellationToken, oneshot},
+            testing::{run_local, test_host_ip},
+        };
+        use std::{
+            future::Future,
+            num::NonZeroUsize,
+            task::{Context, Poll},
+        };
+
+        struct Resident {
+            connection: Connection,
+            ingress: pulsebeam_queue::Receiver<RtcIngress>,
+            deadline: Option<Instant>,
+        }
+
+        impl RunnableService for Resident {
+            fn poll_runnable(
+                &mut self,
+                io: &mut RunnableIo,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let ready = std::pin::pin!(self.ingress.readable()).poll(cx);
+                match ready {
+                    Poll::Ready(false) => return Poll::Ready(Ok(())),
+                    Poll::Ready(true) => {
+                        let Ok(input) = self.ingress.try_recv() else {
+                            panic!("one reader owns the ready ingress");
+                        };
+                        assert!(self.connection.accept_ingress(input));
+                    }
+                    Poll::Pending => {
+                        if io.poll_deadline(cx, self.deadline).is_pending() {
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
+                self.deadline = match self.connection.poll(Instant::now(), &mut sink) {
+                    ConnectionTurn::WakeAt(deadline) => Some(deadline),
+                    ConnectionTurn::Exited => return Poll::Ready(Ok(())),
+                    _ => panic!("only passive TCP control traffic has been admitted"),
+                };
+                io.yield_after_tick(cx);
+                Poll::Pending
+            }
+        }
+
+        async fn exercise_movable_ingress() {
+            #[cfg(all(target_os = "linux", not(feature = "sim")))]
+            let execution = ExecutionConfig::new(pulsebeam_runtime::rt::Profile::Adaptive, 2, 1);
+            #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
+            let execution = ExecutionConfig::on_current_runtime(2);
+            let executor =
+                DataExecutor::new_with_extra_slots(execution, CancellationToken::new(), 1)
+                    .await
+                    .unwrap();
+            let registrar = executor.runnable_registrar();
+            let install = |index| {
+                let (rtc, resources, binding) =
+                    crate::control::application_only_test_connection_and_binding();
+                let shard = ShardId::new(0);
+                let address =
+                    NodeTransportAddress::new(crate::route::TransportRoute::new(shard, index), 1);
+                let connection = Connection::new(
+                    ConnectionConfig {
+                        scope: crate::entity::ProjectRoomKey::fixture(
+                            entity::RoomId::new("rtc-move").unwrap(),
+                        )
+                        .into(),
+                        participant_id: crate::entity::fixture_participant_id(),
+                        connection_id: entity::ConnectionId::new(),
+                        profile: SignalingProtocol::State,
+                        authorization_expiry: None,
+                        rtc,
+                        resources,
+                    },
+                    address,
+                    8,
+                );
+                let (route_to_owner, ingress) = pulsebeam_queue::bounded(NonZeroUsize::MIN);
+                let (flow, outbound) = crate::ice_tcp::fixture(
+                    address,
+                    "127.0.0.1:6000".parse().unwrap(),
+                    "127.0.0.1:5000".parse().unwrap(),
+                    4,
+                );
+                let route = flow.route;
+                let (reply, adopted) = oneshot::channel();
+                assert!(
+                    route_to_owner
+                        .try_send(RtcIngress::AdoptTcp {
+                            flow,
+                            first_stun: crate::ice_tcp::TcpPacket::fixture(route, &binding),
+                            reply,
+                        })
+                        .is_ok()
+                );
+                let resident = Resident {
+                    connection,
+                    ingress,
+                    deadline: None,
+                };
+                (
+                    registrar.try_register_on(0, resident).unwrap(),
+                    route_to_owner,
+                    route,
+                    binding,
+                    outbound,
+                    adopted,
+                )
+            };
+            let (mut moving, moving_ingress, flow, binding, mut reply, adopted) = install(1);
+            let (
+                mut stationary,
+                stationary_ingress,
+                other_flow,
+                other_binding,
+                mut other_reply,
+                other_adopted,
+            ) = install(2);
+            moving.wait_started().await.unwrap();
+            stationary.wait_started().await.unwrap();
+            assert!(adopted.await.unwrap());
+            assert!(other_adopted.await.unwrap());
+            let response = reply.recv().await.unwrap();
+            let other_response = other_reply.recv().await.unwrap();
+            assert!(!response.payload().is_empty());
+            assert!(!other_response.payload().is_empty());
+
+            let migration = executor.migration_handle().unwrap();
+            let (moved, _) =
+                pulsebeam_runtime::join!(migration.move_service(moving.id(), 1), async {
+                    assert!(
+                        stationary_ingress
+                            .try_send(RtcIngress::TcpFrame(crate::ice_tcp::TcpPacket::fixture(
+                                other_flow,
+                                &other_binding
+                            )))
+                            .is_ok()
+                    );
+                    assert_eq!(
+                        other_reply.recv().await.unwrap().payload(),
+                        other_response.payload()
+                    );
+                });
+            moved.unwrap();
+            assert!(
+                moving_ingress
+                    .try_send(RtcIngress::TcpFrame(crate::ice_tcp::TcpPacket::fixture(
+                        flow, &binding
+                    )))
+                    .is_ok()
+            );
+            assert_eq!(reply.recv().await.unwrap().payload(), response.payload());
+            drop(moving_ingress);
+            drop(stationary_ingress);
+            moving.into_join().join().await.unwrap();
+            stationary.into_join().join().await.unwrap();
+            executor.finish().await.unwrap();
+        }
+
+        run_local(test_host_ip("192.168.250.18"), async {
+            pulsebeam_runtime::time::timeout(Duration::from_secs(5), exercise_movable_ingress())
+                .await
+                .expect("both real RTC owners should service retained ingress");
+        });
+    }
+
+    #[test]
     fn native_readiness_overflow_emits_one_terminal_exit() {
         let (rtc, mut resources, _) =
             crate::control::application_only_test_connection_and_binding();
