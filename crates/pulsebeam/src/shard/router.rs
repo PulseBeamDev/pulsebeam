@@ -214,6 +214,11 @@ struct NetworkRepair {
     ingress: crate::route::fabric::network_repair::RepairIngress,
 }
 
+pub(super) struct FabricRtpReceipt {
+    source: FabricSourceHandle,
+    local: crate::route::fabric::local::RtpReceipt,
+}
+
 pub(super) struct FabricDataAdmission<'a> {
     local: crate::route::fabric::local::DataAdmission<'a>,
     network_repairs: Option<&'a mut Vec<NetworkRepair>>,
@@ -3812,16 +3817,27 @@ impl ShardRuntime {
         handle: FabricLocalBranch,
         destination: ParticipantHandle,
         now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(
-        crate::route::fabric::local::RtpOffer<'_>,
-        crate::route::fabric::local::RtpAdmission<'_>,
-    )> {
+    ) -> Option<(crate::route::fabric::local::RtpOffer<'_>, FabricRtpReceipt)> {
         let source = self.fabric_sources.get_mut(handle.source)?;
-        source
-            .fanout
-            .prepare_rtp(now, handle.branch, destination, |ingress| {
-                source.ingress.authorizes(ingress)
-            })
+        let (offer, admission) =
+            source
+                .fanout
+                .prepare_rtp(now, handle.branch, destination, |ingress| {
+                    source.ingress.authorizes(ingress)
+                })?;
+        Some((
+            offer,
+            FabricRtpReceipt {
+                source: handle.source,
+                local: admission.into_receipt(),
+            },
+        ))
+    }
+
+    pub(super) fn accept_fabric_rtp(&mut self, receipt: FabricRtpReceipt) -> bool {
+        self.fabric_sources
+            .get_mut(receipt.source)
+            .is_some_and(|source| source.fanout.accept_rtp(receipt.local))
     }
 
     pub(super) fn admit_fabric<T, E>(

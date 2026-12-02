@@ -1456,12 +1456,13 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     let fast_copy = fanout.take(now, right, fast).unwrap();
     assert_eq!(fast_copy.payload(), b"retry");
     let fast_payload = fast_copy.payload().as_ptr();
-    let (first_sequence, first_position, first_payload) = {
-        let (offer, _not_admitted) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
+    let (first_sequence, first_position, first_payload, first_receipt) = {
+        let (offer, admission) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
         (
             offer.sequence,
             offer.evidence.output_position,
             offer.packet.payload().as_ptr(),
+            admission.into_receipt(),
         )
     };
     let (retry_offer, admission) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
@@ -1473,7 +1474,9 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
         ),
         (first_sequence, first_position, first_payload)
     );
-    admission.accept();
+    let receipt = admission.into_receipt();
+    assert!(fanout.accept_rtp(receipt));
+    assert!(!fanout.accept_rtp(first_receipt));
     let retry_at = now.checked_add(Duration::from_millis(1)).unwrap();
     let report = offer(&mut fanout, retry_at, count, b"retry").unwrap();
     let transit = fanout.transit(count.into(), 0).unwrap();
@@ -2618,11 +2621,25 @@ fn expiry_and_branch_incarnation_fence_queued_work() {
     let now = Instant::now();
     fanout.offer(now, now, 1, packet(1, b"old")).unwrap();
     assert!(fanout.take(now, original, stranger).is_none());
+    let (_, admission) = fanout
+        .prepare_rtp(now, original, receiver, |_| true)
+        .unwrap();
+    let receipt = admission.into_receipt();
     assert!(fanout.retire_branch(original));
     let replacement = fanout.install_branch(receiver, emission()).unwrap();
     assert_ne!(original, replacement);
     assert!(fanout.take(now, original, receiver).is_none());
     assert!(fanout.take(now, replacement, receiver).is_none());
+    fanout.offer(now, now, 1, packet(1, b"old")).unwrap();
+    assert!(!fanout.accept_rtp(receipt));
+    assert_eq!(
+        fanout
+            .take(now, replacement, receiver)
+            .unwrap()
+            .header()
+            .sequence,
+        1
+    );
     fanout.offer(now, now, 2, packet(2, b"current")).unwrap();
     let expired = now.checked_add(MAX_AGE).unwrap();
     assert!(fanout.take(expired, replacement, receiver).is_none());

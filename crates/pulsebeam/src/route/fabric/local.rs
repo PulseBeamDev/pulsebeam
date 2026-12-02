@@ -160,36 +160,54 @@ pub(crate) struct RtpOffer<'a> {
     pub(crate) evidence: OutputEvidence,
 }
 
-/// Only an admitted RTC write consumes the reserved front item. Dropping the
+/// Only an admitted RTC write consumes the front item. Dropping the
 /// reservation leaves both the shared image and the branch position intact.
 pub(crate) struct RtpAdmission<'a> {
     queue: &'a mut VecDeque<Queued>,
-    frozen: &'a Frozen,
-    capture: bool,
-    at: Instant,
+    receipt: RtpReceipt,
 }
 
 impl RtpAdmission<'_> {
     pub(crate) fn accept(self) {
-        let Self {
-            queue,
-            frozen,
-            capture,
-            at,
-        } = self;
-        let Some(queued) = queue.pop_front() else {
-            debug_assert!(false, "prepared RTP offer has no retained branch position");
-            return;
+        let accepted = self.receipt.accept(self.queue);
+        debug_assert!(
+            accepted,
+            "prepared RTP offer has no retained branch position"
+        );
+    }
+
+    pub(crate) fn into_receipt(self) -> RtpReceipt {
+        self.receipt
+    }
+}
+
+/// Acknowledges one live sequence on this fanout's exact branch incarnation.
+/// The live admission ledger never enqueues that sequence twice on the branch.
+pub(crate) struct RtpReceipt {
+    branch: FabricBranchHandle,
+    destination: ParticipantHandle,
+    sequence: u64,
+    capture_arrival: Option<Instant>,
+    ready_at: Option<std::time::Instant>,
+    at: Instant,
+}
+
+impl RtpReceipt {
+    fn accept(self, queue: &mut VecDeque<Queued>) -> bool {
+        let Some(queued) = queue
+            .pop_front_if(|front| front.sequence == self.sequence && front.repair_only.is_none())
+        else {
+            return false;
         };
-        if capture && let Some(arrival) = frozen.live_arrival {
-            let residence = at.saturating_duration_since(queued.queued_at);
-            let remaining = MAX_AGE.saturating_sub(at.saturating_duration_since(arrival));
+        if let Some(arrival) = self.capture_arrival {
+            let residence = self.at.saturating_duration_since(queued.queued_at);
+            let remaining = MAX_AGE.saturating_sub(self.at.saturating_duration_since(arrival));
             metrics::histogram!("fabric_rtp_branch_queue_residence_seconds")
                 .record(residence.as_secs_f64());
             metrics::histogram!("fabric_rtp_branch_handoff_remaining_seconds")
                 .record(remaining.as_secs_f64());
         }
-        if let Some(ready_at) = frozen.ready_at {
+        if let Some(ready_at) = self.ready_at {
             let enqueued = Instant::now();
             metrics::histogram!("fabric_rtp_local_enqueue_delay_us").record(
                 enqueued
@@ -205,6 +223,7 @@ impl RtpAdmission<'_> {
                     * 1e6,
             );
         }
+        true
     }
 }
 
@@ -2163,11 +2182,11 @@ impl SourceFanout {
     pub(crate) fn prepare_rtp(
         &mut self,
         now: Instant,
-        branch: FabricBranchHandle,
+        handle: FabricBranchHandle,
         destination: ParticipantHandle,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
     ) -> Option<(RtpOffer<'_>, RtpAdmission<'_>)> {
-        let branch = self.branches.get_mut(branch)?;
+        let branch = self.branches.get_mut(handle)?;
         if branch.destination != destination {
             return None;
         }
@@ -2272,12 +2291,24 @@ impl SourceFanout {
                 evidence: projected,
             },
             RtpAdmission {
+                receipt: RtpReceipt {
+                    branch: handle,
+                    destination,
+                    sequence: queued.sequence,
+                    at: now,
+                    capture_arrival: capture.and(frozen.live_arrival),
+                    ready_at: frozen.ready_at,
+                },
                 queue: &mut branch.queue,
-                frozen,
-                at: now,
-                capture: capture.is_some(),
             },
         ))
+    }
+
+    pub(crate) fn accept_rtp(&mut self, receipt: RtpReceipt) -> bool {
+        self.branches
+            .get_mut(receipt.branch)
+            .filter(|branch| branch.destination == receipt.destination)
+            .is_some_and(|branch| receipt.accept(&mut branch.queue))
     }
 
     #[cfg(test)]

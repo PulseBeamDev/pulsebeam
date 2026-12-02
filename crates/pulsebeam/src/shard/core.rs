@@ -3913,7 +3913,7 @@ impl ShardExecution {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return Ok(None);
         };
-        let Some((offer, admission)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
+        let Some((offer, receipt)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
         else {
             return Ok(None);
         };
@@ -3922,7 +3922,11 @@ impl ShardExecution {
         #[cfg(feature = "sim")]
         let sequence = offer.sequence;
         let replaced = receiver.accept_fabric_rtp(branch, offer, video_source, now)?;
-        admission.accept();
+        let settled = self.runtime.accept_fabric_rtp(receipt);
+        debug_assert!(
+            settled,
+            "inline RTC admission must still own the exact queue position"
+        );
         if let Some(capture) = capture {
             ShardCore::record_wan_capture_age(self.global_clock.as_ref(), capture, now, "handoff");
         }
