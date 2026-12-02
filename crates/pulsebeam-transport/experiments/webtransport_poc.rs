@@ -9,15 +9,12 @@
     reason = "bounded deterministic experimental fixture; failed invariants abort the measurement"
 )]
 
-use pulsebeam_transport::{
-    Error, NetworkClass, PeerRole, QuicCongestion, QuicCredential, QuicPeer, QuicTuning,
-    ReceiveTime, SendOutcome, Time, Transport, experiment::QuicOnly,
-};
+use pulsebeam_transport::Error;
 use pulsebeam_webrtc_sys::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write as _,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     time::{Duration, Instant},
 };
 
@@ -33,6 +30,7 @@ mod video;
 #[cfg(test)]
 use native_profile::NativeOptions;
 use native_profile::{ControllerLog, NativeController, NativeTrials};
+use path::{POLL_BUDGET, Session, dtls_sessions};
 
 mod corpus;
 mod measurement;
@@ -61,12 +59,6 @@ const SCENARIOS: &[Scenario] = &[
         turn_ms: 1,
     },
     Scenario {
-        name: "constrained",
-        delay_ms: 15,
-        loss: 0,
-        turn_ms: 1,
-    },
-    Scenario {
         name: "capacity_step",
         delay_ms: 15,
         loss: 0,
@@ -84,18 +76,6 @@ const SCENARIOS: &[Scenario] = &[
         loss: 0,
         turn_ms: 1,
     },
-    Scenario {
-        name: "host_turn_4ms",
-        delay_ms: 15,
-        loss: 0,
-        turn_ms: 4,
-    },
-    Scenario {
-        name: "host_stall_20ms",
-        delay_ms: 15,
-        loss: 0,
-        turn_ms: 1,
-    },
 ];
 impl Scenario {
     fn rate(self, at: u64, reverse: bool, duration: u64) -> u64 {
@@ -103,13 +83,12 @@ impl Scenario {
             return 256_000;
         }
         match self.name {
-            "constrained" => 900_000,
             "capacity_step" if at >= duration / 3 && at < duration * 2 / 3 => 600_000,
             _ => 2_500_000,
         }
     }
     fn turn(self, at: u64) -> bool {
-        at.is_multiple_of(self.turn_ms) && !(self.name == "host_stall_20ms" && at % 250 < 20)
+        at.is_multiple_of(self.turn_ms)
     }
 }
 
@@ -211,138 +190,6 @@ impl<T> Link<T> {
             Some((to, item))
         } else {
             None
-        }
-    }
-}
-
-struct Packet {
-    bytes: Vec<u8>,
-    expires: Time,
-}
-enum Session {
-    Bare(Box<QuicOnly>),
-    Overlay(Box<Transport>),
-}
-impl Session {
-    fn dtls(peer: pulsebeam_transport::Peer, origin: Instant) -> Self {
-        let mut transport = Transport::new(peer).unwrap();
-        transport.start(Time(0), origin).unwrap();
-        assert!(transport.health().quic.is_none());
-        Self::Overlay(Box::new(transport))
-    }
-    fn new(peer: QuicPeer, overlay: bool, origin: Instant) -> Self {
-        if overlay {
-            let mut transport = Transport::new(peer).unwrap();
-            transport.start(Time(0), origin).unwrap();
-            Self::Overlay(Box::new(transport))
-        } else {
-            Self::Bare(Box::new(QuicOnly::new(peer, origin).unwrap()))
-        }
-    }
-    fn ready(&self) -> bool {
-        match self {
-            Self::Bare(port) => port.ready(),
-            Self::Overlay(port) => port.health().ready,
-        }
-    }
-    fn input_ready(&self) -> bool {
-        match self {
-            Self::Bare(port) => port.input_ready(),
-            Self::Overlay(port) => port.input_ready(),
-        }
-    }
-    fn needs_progress(&self) -> bool {
-        match self {
-            Self::Bare(port) => !port.input_ready(),
-            Self::Overlay(port) => port.needs_progress(),
-        }
-    }
-    fn receive(&mut self, source: SocketAddr, bytes: &[u8], at: u64) {
-        match self {
-            Self::Bare(port) => port.receive(bytes).unwrap(),
-            Self::Overlay(port) => port
-                .receive(
-                    source,
-                    bytes,
-                    ReceiveTime {
-                        monotonic: Time(at * 1_000_000),
-                        wall: None,
-                    },
-                )
-                .unwrap(),
-        }
-    }
-    fn submit(&mut self, packet: &Packet, retain_protected: bool) -> Result<(), Error> {
-        let expires = if retain_protected {
-            Time(u64::MAX)
-        } else {
-            packet.expires
-        };
-        match self {
-            Self::Bare(port) => port.submit(&packet.bytes, expires),
-            Self::Overlay(port) => port.try_submit([0; 4], &packet.bytes, expires),
-        }
-    }
-    fn encoder_target_bps(&self) -> Option<u64> {
-        match self {
-            Self::Overlay(port) => Some(port.health().encoder_target_bps),
-            Self::Bare(_) => None,
-        }
-    }
-    fn demand(&mut self, value: bool) {
-        if let Self::Overlay(port) = self {
-            port.set_demand(value);
-        }
-    }
-    fn poll(
-        &mut self,
-        at: u64,
-        output: &mut Vec<Vec<u8>>,
-        received: &mut Vec<Vec<u8>>,
-    ) -> Result<(), Error> {
-        self.poll_budget(at, 256, output, received)
-    }
-    fn poll_budget(
-        &mut self,
-        at: u64,
-        budget: usize,
-        output: &mut Vec<Vec<u8>>,
-        received: &mut Vec<Vec<u8>>,
-    ) -> Result<(), Error> {
-        match self {
-            Self::Bare(port) => port.poll(
-                Time(at * 1_000_000),
-                budget,
-                &mut |bytes| output.push(bytes.to_vec()),
-                &mut |bytes| received.push(bytes.to_vec()),
-            ),
-            Self::Overlay(port) => port
-                .poll(
-                    Time(at * 1_000_000),
-                    budget,
-                    |datagram| {
-                        output.push(datagram.payload.to_vec());
-                        SendOutcome::Accepted {
-                            bytes: datagram.payload.len(),
-                        }
-                    },
-                    |application| received.push(application.payload.to_vec()),
-                )
-                .map(|_| ()),
-        }
-    }
-    #[cfg(test)]
-    fn losses(&self) -> u64 {
-        match self {
-            Self::Bare(port) => port.stats().lost_packets,
-            Self::Overlay(port) => port.health().quic.unwrap().lost_packets,
-        }
-    }
-    #[cfg(test)]
-    fn stalls(&self) -> u64 {
-        match self {
-            Self::Bare(port) => port.stats().inner_stall_polls,
-            Self::Overlay(port) => port.health().quic.unwrap().inner_stall_polls,
         }
     }
 }

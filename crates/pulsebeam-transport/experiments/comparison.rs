@@ -1,4 +1,4 @@
-//! The six adaptive corpus arms. Fixed/bare fixtures have no ordinary dispatch.
+//! Adaptive corpus uplinks. Fixed-input fixtures run only as controls.
 use super::*;
 use serde_json::{Value, json};
 
@@ -8,26 +8,17 @@ pub(super) const CUTOFF_MS: u64 = 7500;
 enum Arm {
     Native(NativeController),
     Udp,
-    Quic(QuicCongestion),
 }
-const ARMS: [Arm; 6] = [
+const ARMS: [Arm; 3] = [
     Arm::Native(NativeController::ScreamV2),
     Arm::Native(NativeController::Gcc),
     Arm::Udp,
-    Arm::Quic(QuicCongestion::OuterControlled),
-    Arm::Quic(QuicCongestion::Cubic),
-    Arm::Quic(QuicCongestion::Bbr3),
 ];
 impl Arm {
     fn label(self) -> &'static str {
         match self {
             Self::Native(controller) => controller.label(),
             Self::Udp => "udp_scream",
-            Self::Quic(cc) => match cc {
-                QuicCongestion::OuterControlled => "quic_outer",
-                QuicCongestion::Cubic => "quic_cubic",
-                QuicCongestion::Bbr3 => "quic_bbr3",
-            },
         }
     }
 }
@@ -152,7 +143,7 @@ impl Rung {
         ))
     }
 }
-fn fragments(unit: &corpus::Encoded, sequence: u32) -> Vec<Packet> {
+fn fragments(unit: &corpus::Encoded, sequence: u32) -> Vec<Vec<u8>> {
     let count = u16::try_from(unit.bytes.len().div_ceil(CHUNK)).unwrap();
     assert!(count > 0 && count <= 1024);
     unit.bytes
@@ -169,20 +160,17 @@ fn fragments(unit: &corpus::Encoded, sequence: u32) -> Vec<Packet> {
             bytes.extend_from_slice(&sequence.to_be_bytes());
             bytes.extend_from_slice(&unit.timestamp.to_be_bytes());
             bytes.extend_from_slice(payload);
-            Packet {
-                bytes,
-                expires: Time(u64::MAX),
-            }
+            bytes
         })
         .collect()
 }
 
-fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::MediaPath) -> Value {
+fn dtls(corpus: &corpus::Corpus, scenario: Scenario, seed: u64) -> Value {
     let addresses = [
         "127.0.0.1:41001".parse().unwrap(),
         "127.0.0.1:41002".parse().unwrap(),
     ];
-    let mut peers = path.sessions(Instant::now(), addresses);
+    let mut peers = dtls_sessions(Instant::now(), addresses);
     let mut inbound: [VecDeque<Vec<u8>>; 2] = std::array::from_fn(|_| VecDeque::new());
     let mut link = Link::new(scenario, seed, u64::MAX / 4);
     let mut epoch = 0;
@@ -194,7 +182,9 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
             let mut settled = false;
             for _ in 0..4096 {
                 let mut output = Vec::new();
-                peers[who].poll(at, &mut output, &mut Vec::new()).unwrap();
+                peers[who]
+                    .poll(at, POLL_BUDGET, &mut output, &mut Vec::new())
+                    .unwrap();
                 for bytes in output {
                     let _ = link.push(at, who, bytes.len() + 28, bytes);
                 }
@@ -248,7 +238,7 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
                     *value += 1;
                 }
             } else {
-                let budget = peers[0].encoder_target_bps().unwrap().min(2_200_000);
+                let budget = peers[0].encoder_target_bps().min(2_200_000);
                 for unit in source.encode(&corpus.frame(next), budget, request) {
                     let layer = unit.layer;
                     let packets = fragments(&unit, sequence[layer]);
@@ -271,7 +261,7 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
             for _ in 0..4096 {
                 let mut output = Vec::new();
                 let mut received = Vec::new();
-                if let Err(error) = peers[who].poll(at, &mut output, &mut received) {
+                if let Err(error) = peers[who].poll(at, POLL_BUDGET, &mut output, &mut received) {
                     failure = Some(format!("{error:?}"));
                     break;
                 }
@@ -319,13 +309,7 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
                     if let Some(layer) = need {
                         let mut bytes = b"PBK1".to_vec();
                         bytes.push(u8::try_from(layer).unwrap());
-                        match peers[who].submit(
-                            &Packet {
-                                bytes,
-                                expires: Time(u64::MAX),
-                            },
-                            true,
-                        ) {
+                        match peers[who].submit(&bytes) {
                             Ok(()) => {
                                 last_request[layer] = Some(elapsed);
                                 continue;
@@ -338,7 +322,7 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
                         }
                     }
                 } else if let Some(packet) = queue.front() {
-                    match peers[who].submit(packet, true) {
+                    match peers[who].submit(packet) {
                         Ok(()) => {
                             queue.accepted();
                             continue;
@@ -410,7 +394,7 @@ fn custom(corpus: &corpus::Corpus, scenario: Scenario, seed: u64, path: path::Me
             "incomplete_retired_by_layer": rungs.each_ref().map(|rung| rung.incomplete_retired),
             "reordered_fragments_by_layer": rungs.each_ref().map(|rung| rung.reordered),
             "transport_disposition": null, "transport_disposition_reason": "accepted send is not per-representation terminal delivery evidence"},
-        "failure": failure, "inner_cc": path.inner_cc(), "outer_cc": "rust_screamv2"})
+        "failure": failure, "outer_cc": "rust_screamv2"})
 }
 
 pub(super) fn run() {
@@ -433,16 +417,9 @@ pub(super) fn run() {
     }
     assert!((1..=3).contains(&seeds) && source <= 1);
     assert!(arm_filter.is_empty() || ARMS.iter().any(|arm| arm.label() == arm_filter));
-    let scenarios: Vec<_> = SCENARIOS
-        .iter()
-        .copied()
-        .filter(|scenario| {
-            ["clean", "capacity_step", "loss_1pct", "rtt_160ms"].contains(&scenario.name)
-        })
-        .collect();
     assert!(
         scenario_filter.is_empty()
-            || scenarios
+            || SCENARIOS
                 .iter()
                 .any(|scenario| scenario.name == scenario_filter)
     );
@@ -464,8 +441,9 @@ pub(super) fn run() {
         "sample_weighting": "equal I420 samples (Y:U:V=4:1:1)", "decoder_observation": "end of 1ms host turn, no modeled codec CPU latency",
         "repair_interval_ms": 200, "sampling_ns": 10_000_000, "deadline_ns": 180_000_000, "freeze_threshold_ns": 200_000_000,
         "bigint_encoding": "exact decimal strings for duration-weighted sums", "browser_ecn_l4s_qualified": false})).unwrap();
-    for scenario in scenarios
-        .into_iter()
+    for scenario in SCENARIOS
+        .iter()
+        .copied()
         .filter(|scenario| scenario_filter.is_empty() || scenario.name == scenario_filter)
     {
         for seed in 1..=seeds {
@@ -475,13 +453,7 @@ pub(super) fn run() {
             {
                 let mut result = match arm {
                     Arm::Native(controller) => uplink::run(&corpus, scenario, seed, controller),
-                    Arm::Udp => custom(&corpus, scenario, seed, path::MediaPath::Udp),
-                    Arm::Quic(cc) => custom(
-                        &corpus,
-                        scenario,
-                        seed,
-                        path::MediaPath::Quic { cc, overlay: true },
-                    ),
+                    Arm::Udp => dtls(&corpus, scenario, seed),
                 };
                 result["kind"] = json!("run");
                 result["schema"] = json!("rtc-uplink-v1");
@@ -515,31 +487,31 @@ mod tests {
         };
         let packets = fragments(&unit, 0);
         let mut rung = Rung::default();
-        assert!(rung.receive(&packets[2].bytes).is_none());
-        assert!(rung.receive(&packets[2].bytes).is_none());
-        assert!(rung.receive(&packets[0].bytes).is_none());
-        let (actual, timestamp, key, missing) = rung.receive(&packets[1].bytes).unwrap();
+        assert!(rung.receive(&packets[2]).is_none());
+        assert!(rung.receive(&packets[2]).is_none());
+        assert!(rung.receive(&packets[0]).is_none());
+        let (actual, timestamp, key, missing) = rung.receive(&packets[1]).unwrap();
         assert_eq!(actual, unit.bytes);
         assert_eq!(timestamp, 0);
         assert!(key && !missing);
-        assert!(rung.receive(&packets[0].bytes).is_none());
+        assert!(rung.receive(&packets[0]).is_none());
         unit.id.capture = 9;
         unit.timestamp = 27_000;
         unit.key = false;
         let next = fragments(&unit, 1);
         let mut completed = None;
         for packet in &next {
-            completed = rung.receive(&packet.bytes);
+            completed = rung.receive(packet);
         }
         assert!(
             !completed.as_ref().unwrap().3,
             "unencoded capture gaps are not missing encoded references"
         );
         let lost = fragments(&unit, 2);
-        rung.receive(&lost[0].bytes);
+        rung.receive(&lost[0]);
         let later = fragments(&unit, 3);
         for packet in &later {
-            completed = rung.receive(&packet.bytes);
+            completed = rung.receive(packet);
         }
         assert!(completed.as_ref().unwrap().3);
         assert_eq!(rung.incomplete_retired, 1);

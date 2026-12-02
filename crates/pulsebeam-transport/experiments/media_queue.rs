@@ -1,12 +1,11 @@
 //! Retain produced access units, matching native encoded-input ownership.
-//! The decode deadline measures delivery; it is not a QUIC-only discard rule.
 use super::*;
 
 struct QueuedPicture {
     capture: usize,
     epoch: u64,
     total: usize,
-    packets: VecDeque<Packet>,
+    packets: VecDeque<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,27 +22,20 @@ pub(super) struct PictureQueue {
     pub(super) admitted_pictures: u64,
 }
 impl PictureQueue {
-    pub(super) fn push_packets(&mut self, id: usize, epoch: u64, packets: Vec<Packet>) {
+    pub(super) fn push_packets(&mut self, id: usize, epoch: u64, packets: Vec<Vec<u8>>) {
         assert!(!packets.is_empty());
-        let packets: VecDeque<_> = packets
-            .into_iter()
-            .map(|mut packet| {
-                packet.expires = Time(u64::MAX);
-                packet
-            })
-            .collect();
         self.pictures.push_back(QueuedPicture {
             capture: id,
             epoch,
             total: packets.len(),
-            packets,
+            packets: packets.into(),
         });
     }
     pub(super) fn is_empty(&self) -> bool {
         self.pictures.is_empty()
     }
-    pub(super) fn front(&self) -> Option<&Packet> {
-        self.pictures.front()?.packets.front()
+    pub(super) fn front(&self) -> Option<&[u8]> {
+        self.pictures.front()?.packets.front().map(Vec::as_slice)
     }
     pub(super) fn accepted(&mut self) {
         let picture = self.pictures.front_mut().unwrap();
@@ -72,21 +64,15 @@ mod tests {
     use super::*;
     #[test]
     fn backpressure_retains_the_rest_of_an_encoded_picture_without_caller_expiry() {
-        let packets = || {
-            (0..3)
-                .map(|_| Packet {
-                    bytes: vec![1; CHUNK],
-                    expires: Time(0),
-                })
-                .collect()
-        };
+        let packets = || vec![vec![1], vec![2], vec![3]];
         let mut queue = PictureQueue::default();
         queue.push_packets(0, 0, packets());
+        assert_eq!(queue.front(), Some([1].as_slice()));
         queue.accepted();
-        let retry = queue.front().unwrap().bytes.clone();
-        assert_eq!(queue.front().unwrap().expires, Time(u64::MAX));
-        assert_eq!(queue.front().unwrap().bytes, retry);
+        assert_eq!(queue.front(), Some([2].as_slice()));
+        assert_eq!(queue.front(), Some([2].as_slice())); // retry without acceptance
         queue.accepted();
+        assert_eq!(queue.front(), Some([3].as_slice()));
         queue.accepted();
         assert!(queue.is_empty());
         assert_eq!(queue.admitted_pictures, 1);

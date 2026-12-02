@@ -1,4 +1,4 @@
-//! Matched encoded-video comparison with native WebRTC/UDP as the reference.
+//! Single-stream real-media controls for native WebRTC and DTLS/UDP.
 use super::*;
 
 const WIDTH: u32 = 320;
@@ -82,7 +82,7 @@ use super::encoder::SourceEncoder;
 use super::media_queue;
 impl media_queue::PictureQueue {
     fn push(&mut self, trace: &Trace, id: usize, epoch: u64) {
-        self.push_packets(id, epoch, fragments(trace, id, epoch));
+        self.push_packets(id, epoch, fragments(trace, id));
     }
 }
 use media_queue::PictureQueue;
@@ -197,7 +197,8 @@ struct VideoMetrics {
     duplicates: u64,
     complete_encoded: BTreeSet<usize>,
     parts: BTreeMap<usize, BTreeSet<u16>>,
-    expired_fragments: u64,
+    expired_datagrams: u64,
+    network_drops: u64,
     decoder_rejected: u64,
     reordered_encoded_discarded: u64,
     failed: Option<Error>,
@@ -509,7 +510,7 @@ fn native_video_controller(
     metrics
 }
 
-fn fragments(trace: &Trace, id: usize, epoch: u64) -> Vec<Packet> {
+fn fragments(trace: &Trace, id: usize) -> Vec<Vec<u8>> {
     let picture = &trace.pictures[id];
     let previous = trace.pictures[..id]
         .iter()
@@ -528,49 +529,18 @@ fn fragments(trace: &Trace, id: usize, epoch: u64) -> Vec<Packet> {
             bytes.extend_from_slice(&u16::try_from(count).unwrap().to_be_bytes());
             bytes.push(u8::from(picture.key));
             bytes.extend_from_slice(chunk);
-            Packet {
-                bytes,
-                expires: Time((epoch + id as u64 * FRAME_MS + DEADLINE_MS) * 1_000_000),
-            }
+            bytes
         })
         .collect()
 }
 
-fn quic_video(
-    trace: &Trace,
-    scenario: Scenario,
-    seed: u64,
-    cc: QuicCongestion,
-    overlay: bool,
-) -> VideoMetrics {
-    quic_video_mode(trace, scenario, seed, cc, overlay, MediaSource::Fixed)
-}
-
-fn quic_video_mode(
+fn dtls_video_mode(
     input: &Trace,
     scenario: Scenario,
     seed: u64,
-    cc: QuicCongestion,
-    overlay: bool,
+    poll_budget: usize,
     mode: MediaSource,
 ) -> VideoMetrics {
-    datagram_video_mode(input, scenario, seed, MediaPath::Quic { cc, overlay }, mode)
-}
-
-use super::path::MediaPath;
-
-fn datagram_video_mode(
-    input: &Trace,
-    scenario: Scenario,
-    seed: u64,
-    path: MediaPath,
-    mode: MediaSource,
-) -> VideoMetrics {
-    let overlay = path.overlay();
-    assert!(
-        mode != MediaSource::Guided || overlay,
-        "bare QUIC has no encoder-rate oracle"
-    );
     let mut trace = if mode == MediaSource::Guided {
         Trace::captures(input.duration, input.target_bps)
     } else {
@@ -580,12 +550,12 @@ fn datagram_video_mode(
         .then(|| SourceEncoder::new(INITIAL_BPS, trace.target_bps, true));
     let mut force_key = true;
     let mut last_key_request: Option<u64> = None;
-    let addresses: [SocketAddr; 2] = [
+    let addresses = [
         "127.0.0.1:41001".parse().unwrap(),
         "127.0.0.1:41002".parse().unwrap(),
     ];
     let origin = Instant::now();
-    let mut peers = path.sessions(origin, addresses);
+    let mut peers = dtls_sessions(origin, addresses);
     let mut inbound = [VecDeque::<Vec<u8>>::new(), VecDeque::new()];
     let mut link = Link::new(scenario, seed, u64::MAX / 4);
     let mut epoch = 0;
@@ -596,7 +566,9 @@ fn datagram_video_mode(
         for who in 0..2 {
             for _ in 0..4096 {
                 let mut output = Vec::new();
-                peers[who].poll(at, &mut output, &mut Vec::new()).unwrap();
+                peers[who]
+                    .poll(at, poll_budget, &mut output, &mut Vec::new())
+                    .unwrap();
                 for bytes in output {
                     let _ = link.push(at, who, bytes.len() + 28, bytes);
                 }
@@ -639,7 +611,6 @@ fn datagram_video_mode(
                 let target = u32::try_from(
                     peers[0]
                         .encoder_target_bps()
-                        .expect("guided source requires an application controller")
                         .min(u64::from(trace.target_bps)),
                 )
                 .unwrap();
@@ -681,7 +652,7 @@ fn datagram_video_mode(
             for _ in 0..4096 {
                 let mut output = Vec::new();
                 let mut received = Vec::new();
-                if let Err(error) = peers[who].poll(at, &mut output, &mut received) {
+                if let Err(error) = peers[who].poll(at, poll_budget, &mut output, &mut received) {
                     metrics.failed = Some(error);
                     break;
                 }
@@ -713,11 +684,7 @@ fn datagram_video_mode(
                     && decoder.waiting_for_key
                     && last_key_request.is_none_or(|last| elapsed.saturating_sub(last) >= 500)
                 {
-                    let request = Packet {
-                        bytes: KEYFRAME_REQUEST.to_vec(),
-                        expires: Time(u64::MAX),
-                    };
-                    match peers[who].submit(&request, true) {
+                    match peers[who].submit(KEYFRAME_REQUEST) {
                         Ok(()) => {
                             last_key_request = Some(elapsed);
                             continue;
@@ -732,7 +699,7 @@ fn datagram_video_mode(
                 if who == 0
                     && let Some(packet) = queued.front()
                 {
-                    match peers[who].submit(packet, true) {
+                    match peers[who].submit(packet) {
                         Ok(()) => {
                             queued.accepted();
                             continue;
@@ -757,6 +724,8 @@ fn datagram_video_mode(
         }
     }
     metrics.decoder_rejected = decoder.rejected;
+    metrics.expired_datagrams = peers.iter().map(Session::expired).sum();
+    metrics.network_drops = link.dropped;
     metrics.admitted_pictures = queued.admitted_pictures;
     metrics.terminal_pictures = queued.retire();
     metrics.assert_source_accounted(&trace);
@@ -775,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn native_udp_reference_and_quic_control_decode_real_media() {
+    fn native_and_dtls_udp_decode_real_media() {
         let trace = Trace::encode(6000, 1_400_000);
         let native = native_video(&trace, SCENARIOS[0], 1, true);
         assert!(
@@ -811,10 +780,6 @@ mod tests {
         assert_eq!(control.failed, None);
         assert_eq!(control.duplicates, 0);
         assert_eq!(control.invalid_identity + control.timestamp_mismatches, 0);
-        let quic = quic_video(&trace, SCENARIOS[0], 1, QuicCongestion::Cubic, false);
-        assert_eq!(quic.decoded.len(), trace.pictures.len());
-        assert_eq!(quic.invalid_identity + quic.timestamp_mismatches, 0);
-        assert_eq!(quic.failed, None);
         let gcc = native_video_controller(
             &trace,
             SCENARIOS[0],
@@ -825,39 +790,59 @@ mod tests {
         assert!(!gcc.decoded.is_empty());
         assert_eq!(gcc.native_scream_feedback, Some(false));
         assert_eq!(native.native_scream_feedback, Some(true));
-        let udp = datagram_video_mode(&trace, SCENARIOS[0], 1, MediaPath::Udp, MediaSource::Fixed);
+        let udp = dtls_video_mode(&trace, SCENARIOS[0], 1, POLL_BUDGET, MediaSource::Fixed);
         assert_eq!(udp.decoded.len(), trace.pictures.len());
         assert_eq!(udp.invalid_identity + udp.timestamp_mismatches, 0);
         assert_eq!(udp.failed, None);
-        for path in [
-            MediaPath::Udp,
-            MediaPath::Quic {
-                cc: QuicCongestion::Cubic,
-                overlay: true,
-            },
-            MediaPath::Quic {
-                cc: QuicCongestion::Bbr3,
-                overlay: true,
-            },
-        ] {
-            let guided = datagram_video_mode(&trace, SCENARIOS[0], 1, path, MediaSource::Guided);
-            guided.assert_source_accounted(&trace);
-            assert_eq!(guided.source_targets.len(), trace.pictures.len());
-            assert_eq!(guided.source_targets.first(), Some(&INITIAL_BPS));
-            assert!(
-                guided
-                    .source_targets
-                    .iter()
-                    .any(|&target| target > INITIAL_BPS)
-            );
-            assert!(!guided.source_encoded.is_empty());
-            assert!(!guided.decoded.is_empty());
-            assert_eq!(guided.invalid_identity + guided.timestamp_mismatches, 0);
-            assert_eq!(guided.expired_fragments, 0);
-            assert_eq!(guided.dependency_discarded, 0);
-            assert_eq!(guided.failed, None);
+        let guided = dtls_video_mode(&trace, SCENARIOS[0], 1, POLL_BUDGET, MediaSource::Guided);
+        guided.assert_source_accounted(&trace);
+        assert_eq!(guided.source_targets.len(), trace.pictures.len());
+        assert_eq!(guided.source_targets.first(), Some(&INITIAL_BPS));
+        assert!(
+            guided
+                .source_targets
+                .iter()
+                .any(|&target| target > INITIAL_BPS)
+        );
+        assert!(!guided.source_encoded.is_empty());
+        assert!(!guided.decoded.is_empty());
+        assert_eq!(guided.invalid_identity + guided.timestamp_mismatches, 0);
+        assert_eq!(guided.expired_datagrams, 0);
+        assert_eq!(guided.dependency_discarded, 0);
+        assert_eq!(guided.failed, None);
+    }
+
+    #[test]
+    fn dtls_coarse_host_turns_and_one_unit_polls_preserve_feedback_progress() {
+        let trace = Trace::captures(2000, 1_400_000);
+        let scenario = Scenario {
+            turn_ms: 4,
+            ..SCENARIOS[0]
+        };
+        let guided = dtls_video_mode(&trace, scenario, 1, 1, MediaSource::Guided);
+
+        assert_eq!(guided.failed, None);
+        assert_eq!(guided.network_drops, 0);
+        assert_eq!(guided.expired_datagrams, 0);
+        assert_eq!(guided.invalid_identity + guided.timestamp_mismatches, 0);
+        assert_eq!(guided.source_targets.first(), Some(&INITIAL_BPS));
+        assert!(
+            guided
+                .source_targets
+                .iter()
+                .any(|&target| target > INITIAL_BPS)
+        );
+        let after_startup: Vec<_> = guided
+            .source_encoded
+            .iter()
+            .filter(|&&id| id as u64 * FRAME_MS >= 1000)
+            .collect();
+        assert!(!after_startup.is_empty());
+        for &id in after_startup {
+            assert!(guided.decoded[&id] <= id as u64 * FRAME_MS + 180);
         }
     }
+
     #[test]
     fn completed_old_picture_is_never_submitted_after_a_newer_picture() {
         let mut trace = Trace::captures(120, 1_400_000);
@@ -874,8 +859,8 @@ mod tests {
         let mut metrics = VideoMetrics::default();
         let mut decoder = Decoder::new();
         for id in [2, 0] {
-            for packet in fragments(&trace, id, 0) {
-                metrics.receive(&trace, &packet.bytes, 100, &mut decoder);
+            for packet in fragments(&trace, id) {
+                metrics.receive(&trace, &packet, 100, &mut decoder);
             }
         }
         assert_eq!(decoder.last_input, Some(2));
@@ -895,8 +880,8 @@ mod tests {
                 f64::from(FRAME_RATE),
                 id == 0
             ));
-            for packet in fragments(&trace, id, 0) {
-                metrics.receive(&trace, &packet.bytes, 100, &mut decoder);
+            for packet in fragments(&trace, id) {
+                metrics.receive(&trace, &packet, 100, &mut decoder);
             }
         }
         assert_eq!(metrics.decoded.len(), 2);

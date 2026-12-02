@@ -10,7 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = ROOT / "crates/pulsebeam-transport/experiments"
-ARMS = {"native_screamv2", "native_gcc", "udp_scream", "quic_outer", "quic_cubic", "quic_bbr3"}
+ARMS = {"native_screamv2", "native_gcc", "udp_scream"}
 SCENARIOS = {"clean", "capacity_step", "loss_1pct", "rtt_160ms"}
 ATTRIBUTION = [
     "Cargo.toml", "Cargo.lock", "MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", "rust-toolchain.toml",
@@ -20,7 +20,7 @@ ATTRIBUTION = [
     "crates/pulsebeam-testdata/src/quality_source.rs",
     "crates/pulsebeam-testdata/scripts/generate-quality-corpus.sh",
 ] + ["crates/pulsebeam-transport/experiments/" + name for name in [
-    "comparison.rs", "corpus.rs", "decoder.rs", "encoder.rs", "measurement.rs", "native_profile.rs",
+    "comparison.rs", "corpus.rs", "decoder.rs", "encoder.rs", "measurement.rs", "media_queue.rs", "native_profile.rs",
     "path.rs", "presentation.rs", "receiver.rs", "rtp_video.rs", "uplink.rs", "webtransport_poc.rs", "results.py",
 ]]
 
@@ -97,6 +97,13 @@ def expected_keys():
     return primary | {(1, "clean", 1, arm) for arm in ARMS}
 
 
+def validate_study_runs(runs):
+    expected = expected_keys()
+    assert len(runs) == len(expected) and {key(run) for run in runs} == expected
+    for run in runs:
+        validate(run)
+
+
 def summary(run):
     result = dict(run)
     result["summary"] = {k: v for k, v in run["summary"].items() if k != "trace"}
@@ -115,13 +122,11 @@ def check():
         assert digest((ROOT / name).read_bytes()) == sha, name
     records = [json.loads(line) for line in gzip.decompress((HERE / "results.traces.jsonl.gz").read_bytes()).splitlines()]
     runs = [record for record in records if record["kind"] == "run"]
-    assert len(runs) == 78 and {key(run) for run in runs} == expected_keys()
-    for run in runs:
-        validate(run)
+    validate_study_runs(runs)
     saved = json.loads((HERE / "results.json").read_bytes())
     assert saved["schema"] == meta["schema"] and saved["source_candidate"] == meta["source_candidate"]
     assert saved["runs"] == [summary(run) for run in runs]
-    print("78 retained runs: candidate/profile attribution, coverage, pixel/time, wire and lifecycle contracts passed")
+    print(f"{len(runs)} retained runs: candidate/profile attribution, coverage, pixel/time, wire and lifecycle contracts passed")
 
 
 def pack(primary, sensitivity, evidence_path):
@@ -138,14 +143,11 @@ def pack(primary, sensitivity, evidence_path):
         runs.extend(rows[1:])
         datasets.append({"command": "./bazel run //crates/pulsebeam-transport:webtransport_poc -- " + arguments,
                          "raw_sha256": digest(raw), "header": rows[0], "runs": len(rows) - 1})
-    assert len(runs) == 78 and {key(run) for run in runs} == expected_keys()
-    for run in runs:
-        validate(run)
+    validate_study_runs(runs)
     attribution = {name: digest((ROOT / name).read_bytes()) for name in ATTRIBUTION}
     native = re.search(r'_WEBRTC = "([0-9a-f]+)"', (ROOT / ATTRIBUTION[6]).read_text()).group(1)
     rust = re.search(r"revision='([0-9a-f]+)'", (ROOT / ATTRIBUTION[7]).read_text()).group(1)
     assert native == rust
-    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
     summary_data = encoded({"schema": "rtc-comparison-evidence-v1", "source_candidate": evidence["candidate"], "runs": [summary(run) for run in runs]})
     trace_data = gzip.compress(b"".join((json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode() for record in records), mtime=0)
     codec = (HERE / "encoder.rs").read_text()
@@ -157,7 +159,6 @@ def pack(primary, sensitivity, evidence_path):
             "dirty_fingerprint": None, "verifier": evidence["id"], "commands": evidence["commands"], "datasets": datasets,
             "native_google_webrtc_revision": native, "rust_scream_source_profile_revision": rust,
             "native_applied_patches": [],
-            "noq_proto_version": next(p["version"] for p in lock["package"] if p["name"] == "noq-proto"),
             "rust_toolchain": tomllib.loads((ROOT / "rust-toolchain.toml").read_text()),
             "attribution_scope": "experiment/source/reference policies, lockfiles, native/Rust selected-profile manifests; complete source is identified by clean Git revision",
             "attribution_sha256": attribution,
@@ -176,7 +177,7 @@ def pack(primary, sensitivity, evidence_path):
                            "negotiated_media_attributes": "recorded per run without ICE credentials"}},
             "premises": {"synthetic_sources": True, "browser_ecn_l4s_qualified": False, "physical_codec_cpu_latency_modeled": False,
                          "isolated_controller_comparison": False, "native_full_receive_playout_comparison": False},
-            "variation": "source0: four conditions x three retained seeds x six arms; source1: clean seed1 sensitivity witness only"}
+            "variation": "source0: four conditions x three retained seeds x three arms; source1: clean seed1 sensitivity witness only"}
     (HERE / "results.json").write_bytes(summary_data)
     (HERE / "results.traces.jsonl.gz").write_bytes(trace_data)
     (HERE / "results.meta.json").write_bytes(encoded(meta))

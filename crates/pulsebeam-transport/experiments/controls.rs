@@ -7,10 +7,6 @@ fn scenario(name: &str) -> Scenario {
         .unwrap()
 }
 
-fn options() -> Audit {
-    Audit::default()
-}
-
 #[test]
 fn lossless_fifo_has_exact_serialization_delay_and_independent_directions() {
     let mut link = Link::new(scenario("clean"), 1, 6000);
@@ -66,75 +62,6 @@ fn measurement_handoff_preserves_outstanding_packets_and_serialization_debt() {
     assert_eq!(link.finish[0], 2_200_000);
     assert_eq!(link.pop(17), None);
     assert_eq!(link.pop(18), Some((1, 7)));
-}
-
-#[test]
-fn coarse_host_turns_and_one_unit_polls_preserve_feedback_progress() {
-    for cc in [QuicCongestion::OuterControlled, QuicCongestion::Cubic] {
-        for budget in [1, 256] {
-            let metrics = quic_run(
-                scenario("host_turn_4ms"),
-                1,
-                2000,
-                cc,
-                true,
-                Audit {
-                    poll_budget: budget,
-                    ..options()
-                },
-            );
-            assert!(
-                !metrics.closed,
-                "{cc:?}, budget={budget}: {:?}",
-                metrics.failure
-            );
-            assert_eq!(metrics.network_drops, 0);
-            let offered_after_startup = (0..metrics.frames)
-                .filter(|id| *id as u64 * FRAME_MS >= 1000)
-                .count();
-            let timely_after_startup = metrics
-                .complete
-                .iter()
-                .filter(|(id, at)| {
-                    **id as u64 * FRAME_MS >= 1000 && **at <= **id as u64 * FRAME_MS + DEADLINE_MS
-                })
-                .count();
-            assert_eq!(
-                timely_after_startup, offered_after_startup,
-                "{cc:?}, budget={budget}"
-            );
-        }
-    }
-}
-
-#[test]
-fn dropping_charged_ciphertext_fabricates_loss_on_a_lossless_high_rtt_path() {
-    let retained = quic_run(
-        scenario("rtt_160ms"),
-        1,
-        6000,
-        QuicCongestion::Cubic,
-        false,
-        options(),
-    );
-    let dropped = quic_run(
-        scenario("rtt_160ms"),
-        1,
-        6000,
-        QuicCongestion::Cubic,
-        false,
-        Audit {
-            retain_protected: false,
-            ..options()
-        },
-    );
-    assert!(!retained.closed);
-    assert_eq!(retained.network_drops, 0);
-    assert_eq!(retained.staged_expired_packets, Some(0));
-    assert_eq!(dropped.network_drops, 0);
-    assert!(dropped.staged_expired_packets.unwrap() > 0);
-    assert!(dropped.quic_losses > retained.quic_losses);
-    assert!(retained.complete.len() > dropped.complete.len());
 }
 
 #[test]

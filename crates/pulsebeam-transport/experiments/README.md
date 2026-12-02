@@ -1,13 +1,13 @@
 # Corpus RTC uplink comparison
 
-The ordinary runner compares six adaptive uplinks using one corpus capture
-ledger and one experimental decoder/selection/presentation pipeline. The
-[comparison contract](./comparison-contract.md) defines the measurement and
-migration boundaries. This is a system comparison, not an isolated controller
-benchmark or a browser compatibility qualification.
+Compare native SCReAMv2, native GCC and Rust SCReAMv2 over DTLS/UDP using
+the same corpus capture ledger and experimental decoder and presentation
+pipeline. The [comparison contract](./comparison-contract.md) defines the
+measurement boundaries. This is a system comparison, not an isolated
+controller benchmark or a browser compatibility qualification.
 
 Benchmark results are local generated output, not checked-in fixtures. The
-bounded study produces 72 primary runs and six scene-sensitivity witnesses.
+bounded study produces 36 primary runs and three scene-sensitivity witnesses.
 Inspect individual-run scalars, normalized traces and source provenance together;
 a fresh checkout contains none of these generated files. See
 [reproduction and local results](#reproduce-and-inspect-local-results).
@@ -27,7 +27,7 @@ Use the repository's normal Bazel/native SDK prerequisites:
 
 The second command emits JSONL: one `rtc-uplink-v1` metadata object followed by
 individual run objects. With no filters it runs four conditions, one seed and
-all six arms. These are bounded six-second source lifetimes with a common
+all three arms. These are bounded six-second source lifetimes with a common
 1.5-second drain, not convergence or steady-state claims.
 
 | Arm filter | Sender/controller | Transport |
@@ -35,20 +35,11 @@ all six arms. These are bounded six-second source lifetimes with a common
 | `native_screamv2` | Native raw-video simulcast, observed native SCReAMv2 | Native SRTP/UDP |
 | `native_gcc` | Native raw-video simulcast, GCC with SCReAM disabled | Native SRTP/UDP |
 | `udp_scream` | Custom aggregate source, Rust SCReAMv2 | Production certificate-pinned DTLS/UDP |
-| `quic_outer` | Same custom source and outer Rust SCReAMv2 | Noq `OuterControlled` |
-| `quic_cubic` | Same custom source and outer Rust SCReAMv2 | Noq CUBIC |
-| `quic_bbr3` | Same custom source and outer Rust SCReAMv2 | Noq BBR3 |
 
 Supported options are `--scenario=clean|capacity_step|loss_1pct|rtt_160ms`,
 `--arm=<table value>`, `--seeds=1..3` and `--source=0|1`. Each option takes one
-value, not the literal pipe-separated alternatives. The old diagnostic, bare
-QUIC, fixed-input ranking and dropper-sensitivity CLI modes have been removed.
-The separate full-native single-stream codec sanity control remains test-only.
-
-CUBIC and BBR3 are inner controllers, not replacements for the outer SCReAM.
-`OuterControlled` retains QUIC ACK/loss/recovery and permissive finite inner
-ceilings. Noq is not browser WebTransport or HTTP/3. No browser ECN or L4S claim
-is made.
+value, not the literal pipe-separated alternatives. Fixed-input fixtures and
+the separate full-native single-stream codec sanity control run only as tests.
 
 ## Interpret local results
 
@@ -144,7 +135,7 @@ receipt available, replace the placeholder path below and pack the local files:
 python3 crates/pulsebeam-transport/experiments/results.py pack /tmp/rtc-study-source0.jsonl /tmp/rtc-study-source1.jsonl /path/to/passed-study-evidence.json
 ```
 
-Use Python 3.11 or newer. Packing validates the exact 78-run set and writes the
+Use Python 3.11 or newer. Packing validates the exact 39-run set and writes the
 three ignored artifacts together. `results.json` preserves individual-run
 scalar rows. `results.traces.jsonl.gz` preserves normalized metadata/run JSONL,
 including offered captures, decoded representations, selected ticks and
@@ -170,12 +161,14 @@ Vanilla native qualification does not prove parity with every browser/version.
 ## Retained proof and cost
 
 The serial experiment owner retains whole-picture retry/retirement, encoded
-ordering/dependency, shaped-link, protocol-budget and charged-ciphertext-drop
-controls, plus the separate full-native codec sanity control. The native
+ordering/dependency and shaped-link controls. Fixed-input DTLS/UDP and
+full-native controls verify real-media decode. Guided DTLS/UDP verifies
+encoder-rate feedback and paced delivery, including with 4ms host turns and
+one unit of work per poll. The native
 three-RID capability proof uses a 2Mbit/s startup solely to establish all three
 rungs, real PLI/keyframes, aggregate capacity response and SCReAM-positive/GCC-
 negative evidence. It is not a comparison row or the runtime startup setting.
-Tiny generated scenes and old fixture drivers compile only for these controls.
+Tiny generated scenes and single-stream fixture drivers compile only for these controls.
 
 Corpus codec controls validate decoded scope/capture identity, timestamps,
 common-view image calibration and non-epoch resumption keyframes. Sparse real
@@ -184,7 +177,7 @@ quality from decoded-only quality. Projection matches an independent scalar
 box-floor oracle for every rung pair. Projection and repeated reference-error
 calculations are cached without dropping measurement coverage.
 
-The fast owner uses bounded correctness fixtures, not the 78-run research
+The fast owner uses bounded correctness fixtures, not the 39-run research
 matrix. No browser benchmark is added. Run the full study explicitly when
 research results are needed; packing and checking local output reuse those
 measurements rather than repeating the matrix. Keep test-child execution costs

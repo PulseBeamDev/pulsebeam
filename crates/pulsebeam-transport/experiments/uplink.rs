@@ -1,6 +1,7 @@
 //! Native simulcast uplink into one production receiver-only RTC connection.
 use super::*;
 use pulsebeam_rtc as rtc;
+use std::net::SocketAddr;
 
 #[path = "rtp_video.rs"]
 mod rtp_video;
@@ -423,7 +424,7 @@ pub(super) fn run(
     let controller_qualified = observed == (controller == NativeController::ScreamV2);
     let result = json!({"summary": comparison::summary(corpus, &receiver,
         u64::try_from(native.world.now().as_nanos()).unwrap() - epoch * 1_000_000, controller_qualified),
-        "wire": comparison::wire(&native.link), "inner_cc": "none", "outer_cc": controller.label(),
+        "wire": comparison::wire(&native.link), "outer_cc": controller.label(),
         "negotiation": {"receiver_only": true, "twcc": true, "rids": ["q", "h", "f"], "answer_media_attributes": native.negotiation,
             "observed_ssrc_by_layer": ssrcs.iter().map(|(layer, ssrc)| json!({"layer": layer, "ssrc": ssrc})).collect::<Vec<_>>()},
         "native_scream_feedback_observed": observed, "observed_encoding_target_samples": budgets,

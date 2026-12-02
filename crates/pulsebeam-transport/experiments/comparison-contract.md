@@ -1,9 +1,8 @@
 # RTC uplink comparison contract
 
-This is the replacement experiment's implementation contract, not a description
-of the existing CSV runner or evidence that the replacement has passed. It
-compares sender/uplink behavior with a shared experimental receiver. It does not
-compare complete native playout, SFU downlink savings, browsers or ECN/L4S.
+This experiment compares sender and uplink behavior with a shared experimental
+receiver. It does not compare complete native playout, SFU downlink savings,
+browsers or ECN/L4S. See the [runner and results guide](./README.md) for commands.
 
 ## Capture and observation records
 
@@ -103,16 +102,15 @@ and presentation missingness can coexist without contradiction.
 
 ## Versioned result set `rtc-uplink-v1`
 
-The cutover replaces the old CSVs and metadata together. Use one JSON result
-set, with an explicit schema version and the following logical sections. Do not
-interpret historical CSVs as this schema.
+Use one JSON result set with an explicit schema version and the following
+logical sections.
 
 - **Manifest:** actual candidate commit and dirty fingerprint; exact command;
   native source/profile and Rust controller identities; workload kind; corpus
   manifest/generator/asset hashes; selected source/lifetime/epochs/cadence;
   common-reference transform; codec settings; timebase/origins; horizon/drain;
   presentation/deadline/freeze policy; scenario/model version and seeds.
-- **Per-run observations:** arm/backend/inner and outer controller, actual
+- **Per-run observations:** arm and active media controller, actual
   negotiation/layer/controller-selection evidence, offered ledger, produced
   representations, decoder-ready outputs and terminal lifecycle observations.
   Unavailable fields are explicit nulls with reasons, never invented zeros.
@@ -122,53 +120,24 @@ interpret historical CSVs as this schema.
   bytes by direction; source/encode/decode/disposition counters and boundedness
   failures. Preserve individual seeds, not only pooled percentages.
 
-Six adaptive arms are native SCReAM, native GCC, custom DTLS/UDP, and custom QUIC
-OuterControlled/CUBIC/BBR3. Each has one aggregate path budget funding all active
-rungs before application selection. Native uses receiver-only production
-`RtcConnection`, negotiated TWCC, and genuine RTCP feedback/repair. The separate
-full-native single-stream codec sanity control is not a seventh comparison row.
-Fixed replay and live source adaptation are separate provenance claims.
+The three adaptive arms are native SCReAMv2, native GCC and Rust SCReAMv2
+over DTLS/UDP. Each has one aggregate path budget funding all active rungs before
+application selection. Native uses receiver-only production `RtcConnection`,
+negotiated TWCC and genuine RTCP feedback and repair. The full-native
+single-stream codec sanity control does not produce comparison rows. Fixed
+replay and live source adaptation are separate provenance claims.
 
-## Cutover map and retained proof
+## Controls and application boundary
 
-Paths below are relative to this directory unless otherwise noted. Existing
-proof is in `//crates/pulsebeam-transport:experiment_controls`; these mappings are
-migration obligations, not new passing claims.
+`//crates/pulsebeam-transport:experiment_controls` exercises the shaped link,
+whole-picture retry and cutoff accounting, receiver ordering and dependency
+gaps, real codec identity and timing, and native controller selection. The real
+media checks include fixed and feedback-guided DTLS/UDP delivery and native
+single-stream decode. Native three-RID feedback is exercised in the same
+receiver-only topology as the comparison. The presentation reducer has a
+separate `//crates/pulsebeam-transport:presentation_tests` owner.
 
-| Current file/symbol or surface | Cutover | Unique claim / retained owner |
-| --- | --- | --- |
-| `webtransport_poc.rs::{Scenario, Link}` | Keep and reuse controlled link | FIFO/direction independence, overflow without service debt, rate-boundary integration and measurement handoff: first four tests in `controls.rs`. |
-| `webtransport_poc.rs::Session` | Keep production transport driving | Correct UDP/QUIC identity and accepted-send behavior; shared by custom workload. |
-| `webtransport_poc.rs::{main, diagnostic_main}` | Replace dispatch with replacement workload only; delete `--diagnostic`, `--audit`, `--drop-protected`, truncated drain, TTL and poll-budget parser branches and diagnostic stdout CSV | No default-ranking claim depends on this CLI. |
-| `webtransport_poc.rs::{Audit, quic_run, Metrics, frame, frame_id, packets}` | Remove CLI/report behavior; isolate only the minimal fixture/driver still needed by correctness tests in `controls.rs` | `coarse_host_turns_and_one_unit_polls_preserve_feedback_progress` and `dropping_charged_ciphertext_fabricates_loss_on_a_lossless_high_rtt_path`. Production poll/retained-output contracts are not deleted. |
-| `webtransport_poc.rs::{Native, native_run}` | Preserve only shared native/session plumbing or migrate to receiver-only topology; remove padded native ranking branch | Full-native single-stream codec sanity remains separate. `fixture_padding_preserves_independently_decoded_pixels` may retain a tiny test-only fixture, not a ranking mode. |
-| `video.rs::{pixels, picture_id, Trace}` | Replace headline generated 320x180/25fps scene with corpus-derived fixed/live inputs | Keep tiny generated fixture only for `actual_codec_preserves_picture_identity_and_timestamp_without_ancillary_data` and distinct codec controls until compatible migration. |
-| `video.rs::{VideoMetrics, print, run, Arm}` | Replace decoded-only CSV/ranking and mixed fixed/bare matrix | New ledger/presentation/results contract above. Remove `--diagnostic-controls`, bare branches and fixed ranking rows; migrate unique fixed proof to tests. |
-| `video.rs::{native_video_mode, native_video_controller}` | Replace native headline full-receiver pipeline with simultaneous q/h/f sender to receiver-only RTC | Positive SCReAM/negative GCC and genuine TWCC response must be proved in the actual three-RID topology before workload expansion. Existing single-stream proof is insufficient. |
-| `video.rs::{datagram_video_mode, fragments}` and `encoder.rs::SourceEncoder` | Migrate to common corpus capture identity and aggregate layer funding | `native_udp_reference_and_quic_control_decode_real_media` preserves native fixed decode, custom UDP/QUIC fixed decode and guided-source accounting; it is not adaptive quality proof. |
-| `media_queue.rs::PictureQueue` | Preserve whole-picture retention; add explicit terminal accepted-prefix/queued-tail disposition | `backpressure_retains_the_rest_of_an_encoded_picture_without_caller_expiry`. |
-| `video.rs` receiver ordering/dependency tests | Keep or migrate assertions to new common receiver | `completed_old_picture_is_never_submitted_after_a_newer_picture` and `unencoded_capture_gaps_are_not_missing_encoded_references`. |
-| `video.rs::decode_gap_includes_startup_and_missing_tail_but_not_drain` | Replace callback-gap headline with presentation proof; retain its startup/tail/drain regression | Pure measurement tests must distinguish callback gaps from actual held/blank presentation. |
-| `native_profile.rs` and qualified controller owners | Keep source/controller selection and independent alignment proof | Native mode:always plus observed SCReAM log; GCC disabled and no SCReAM log. No new controller tuning. |
-| `results.before-validity-audit.csv`, `results.before-comparison-fairness.csv`, `results.before-native-scream.csv`, `results.before-native-scream.dropper-diagnostic.csv` | Delete during evidence cutover | Checkout consumer inspection found only experiment README references, no executable reader. History retains artifacts. |
-| `results.csv`, `results.long-rtt.csv`, `results.meta.json`, experiment README ranking tables/links | Keep generated results local and ignored; retain reproduction and interpretation guidance only | Pack scalar rows, traces and source provenance together when generating local evidence. Do not commit generated snapshots or relabel old measurements under a new native baseline. |
-| `../README.md` experiment baseline assertions | Reconcile with actual pinned/qualified native source, remove stale rankings | No root README change. |
-
-## Corpus and API migration boundary
-
-`pulsebeam-testdata::QualityVideoIdentity` currently identifies source/layer/
-epoch/frame; `QualityCorpusVideo::frame` supplies capture timestamps and
-`reference_frame` supplies same-layer decoded pixels. The existing six-second,
-30fps synthetic corpus has two 90-frame epochs. Keep its existing consumers
-compatible; introduce canonical source truth through its generator/manifest,
-not by editing generated assets. Independent post-scale layer labels currently
-prevent assuming cross-layer pixel equivalence.
-
-`ProductionSession::new_simulcast` and `EncodedVideoSource::push_simulcast`
-provide genuine ordered three-rung encoded input, not live allocation proof or
-capture identity by themselves. Source rate/keyframe feedback is observed via
-native APIs; keyframe feedback polling does not synthesize an Encode invocation.
-Use real raw source/allocation APIs for live adaptation and actual output
-observations for identity. The common receiver uses inbound MID/RID and
-`request_keyframe(ssrc)` with no outbound media registered. No production SFU
-custom-ingress feature is part of this migration.
+The native path uses inbound MID/RID and `request_keyframe(ssrc)` with no
+outbound media registered. The DTLS/UDP path uses experimental application
+framing and reverse-path repair requests. It does not add a production SFU
+ingress protocol.
