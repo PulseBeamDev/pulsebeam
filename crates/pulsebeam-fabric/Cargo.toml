@@ -20,4 +20,5 @@ pulsebeam-proto = { path = "../pulsebeam-proto" }
 pulsebeam-runtime = { path = "../pulsebeam-runtime", default-features = false }
 serde.workspace = true
 serde_json = "1.0.150"
+tracing.workspace = true
 vstd.workspace = true

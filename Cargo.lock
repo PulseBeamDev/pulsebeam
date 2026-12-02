@@ -4094,6 +4094,7 @@ dependencies = [
  "pulsebeam-runtime",
  "serde",
  "serde_json",
+ "tracing",
  "vstd",
 ]
 

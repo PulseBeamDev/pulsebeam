@@ -4,12 +4,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 
+#[cfg(test)]
+use pulsebeam_core::fabric::FabricPacket;
 use pulsebeam_core::{
     dd::evidence::{
         Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionEvidence, Qualified,
     },
     fabric::{
-        ExtensionKind, FabricPacket, Profile, WireError,
+        ExtensionKind, Profile, WireError,
         media_source::{IdentityAdmission, MediaIdentity, Rejected},
         wan::OmissionRun,
     },
@@ -26,7 +28,12 @@ use pulsebeam_fabric::media::{
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
-use super::{LiveAdmissions, LiveOffer, POSITIONS, ShardOffer};
+use pulsebeam_fabric::wan::{
+    live::{LiveWork, POSITIONS, Transit},
+    relay::OfferReport,
+};
+
+use super::{LiveAdmissions, LiveOffer, ShardOffer};
 use crate::keys::ParticipantHandle;
 
 mod reliable;
@@ -90,7 +97,7 @@ impl From<bool> for DataWrite {
     }
 }
 
-pub type PacketView<'a> = FabricPacket<&'a [u8], &'a [u8]>;
+pub use pulsebeam_fabric::wan::live::PacketView;
 
 pub struct OutputEvidence {
     pub mode: pulsebeam_core::dd::output::Mode,
@@ -110,9 +117,8 @@ struct FrameReservation {
     structure_sequence: u64,
 }
 
-pub(crate) const MAX_BRANCHES: usize = 64;
 const QUEUE_PACKETS: usize = 32;
-pub(crate) const MAX_AGE: Duration = Duration::from_millis(120);
+pub(crate) use pulsebeam_fabric::wan::live::{MAX_AGE, MAX_BRANCHES};
 const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
 const DD_REORDER_POSITIONS: u64 = 16;
 
@@ -233,6 +239,16 @@ impl Offers {
     }
 }
 
+impl OfferReport for Offers {
+    fn record(&mut self, offer: LiveOffer) {
+        Self::record(self, offer);
+    }
+
+    fn record_omissions(&mut self, count: usize) {
+        self.omitted = self.omitted.saturating_add(count);
+    }
+}
+
 /// One installed source incarnation. The owning router must discard this
 /// object on source retirement; destination retirement removes its branch.
 pub struct SourceFanout {
@@ -314,62 +330,6 @@ impl Frozen {
             now >= arrival && now.saturating_duration_since(arrival) < MAX_AGE
         })
     }
-}
-
-/// A live position validated by the installed source owner. Every branch
-/// admits the same full position and original lifetime, even on retry.
-#[derive(Clone, Copy)]
-pub(crate) struct LiveWork {
-    high: u64,
-    sequence: u64,
-    arrival: Instant,
-    expires_at: Instant,
-    hops: u8,
-}
-
-impl LiveWork {
-    fn new(high: u64, sequence: u64, arrival: Instant, hops: u8) -> Option<Self> {
-        Some(Self {
-            high,
-            sequence,
-            arrival,
-            expires_at: arrival.checked_add(MAX_AGE)?,
-            hops,
-        })
-    }
-
-    pub(crate) fn sequence(self) -> u64 {
-        self.sequence
-    }
-
-    pub(crate) fn arrival(self) -> Instant {
-        self.arrival
-    }
-
-    pub(crate) fn expires_at(self) -> Instant {
-        self.expires_at
-    }
-
-    pub(crate) fn enqueue(
-        self,
-        now: Instant,
-        admissions: &mut LiveAdmissions,
-        enqueue: impl FnOnce() -> bool,
-    ) -> LiveOffer {
-        if now < self.arrival || now >= self.expires_at {
-            return LiveOffer::Stale;
-        }
-        admissions.offer(self.high, self.sequence, enqueue)
-    }
-}
-
-pub(crate) struct Transit<'a> {
-    pub(crate) sender_ntp: Option<u64>,
-    pub work: LiveWork,
-    pub packet: PacketView<'a>,
-    pub(crate) projection: Option<ProjectionEvidence>,
-    pub(crate) h264_base: BasePacket,
-    pub ready_at: Option<std::time::Instant>,
 }
 
 struct Branch {
@@ -2271,7 +2231,7 @@ impl Branch {
         let Some(index) = self
             .missing
             .iter()
-            .position(|gap| gap.source == work.sequence && now < gap.expires)
+            .position(|gap| gap.source == work.sequence() && now < gap.expires)
         else {
             return;
         };
@@ -2289,7 +2249,7 @@ impl Branch {
         in_order: bool,
         report: &mut Offers,
     ) {
-        let sequence = work.sequence;
+        let sequence = work.sequence();
         if self.last_omitted.is_some_and(|fence| sequence <= fence)
             || self.requires_dd() && self.dd_reset.is_some_and(|fence| sequence <= fence)
         {
@@ -2323,7 +2283,8 @@ impl Branch {
         output_position: u64,
         report: &mut Offers,
     ) {
-        let LiveWork { sequence, hops, .. } = work;
+        let sequence = work.sequence();
+        let hops = work.hops();
         let queue = &mut self.queue;
         let mut filtered = None;
         let frame = evidence.and_then(|(q, status)| match status {

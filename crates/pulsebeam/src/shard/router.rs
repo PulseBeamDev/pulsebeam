@@ -1522,7 +1522,10 @@ impl ShardRuntime {
         if hops != 0
             && let Some(frozen) = bound.fanout.transit(sequence, hops)
         {
-            relays.offer(now, input, frozen, &mut report);
+            relays.offer(now, input, frozen, &mut report, || {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_routing_counter("fabric_wan_relay_projected_runs");
+            });
         }
         Ok(report)
     }
@@ -2528,6 +2531,12 @@ impl ShardRuntime {
                         &mut hop.admissions,
                         &frozen,
                         report,
+                        |_position, _timestamp| {
+                            #[cfg(feature = "sim")]
+                            crate::sim_metrics::wan_repair::select_protected_base(
+                                _position, _timestamp,
+                            );
+                        },
                     );
                     continue;
                 }
