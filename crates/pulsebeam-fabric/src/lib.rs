@@ -4,6 +4,7 @@
 
 pub mod interest;
 pub mod media;
+pub mod query;
 mod remote;
 pub mod selector;
 pub mod source_selection;

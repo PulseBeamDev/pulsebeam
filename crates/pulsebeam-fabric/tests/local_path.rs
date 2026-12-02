@@ -10,6 +10,7 @@ mod media_gaps;
 mod media_target_demand;
 #[path = "media/timing.rs"]
 mod media_timing;
+mod query;
 
 use std::{
     future::{Future, poll_fn},

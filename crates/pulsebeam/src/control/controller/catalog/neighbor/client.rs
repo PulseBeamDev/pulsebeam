@@ -7,6 +7,7 @@ use super::super::{
     responders::{DeclarationId, ReadScope, ReadStep, RoomRead},
     wire,
 };
+use pulsebeam_fabric::query::{Cancellation, Requests};
 use pulsebeam_runtime::time::Instant;
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
@@ -41,13 +42,10 @@ impl Order {
     }
 }
 
-struct Flight {
-    id: NonZeroU64,
-    order: Order,
+struct ReadPosition {
     after: Option<ParticipantId>,
     floor: Option<ParticipantId>,
     revision: Option<owner::Revision>,
-    expires: Instant,
 }
 
 pub(in crate::control::controller) struct Window {
@@ -120,9 +118,7 @@ impl RoomRead for Window {
 #[derive(Default)]
 pub(in crate::control::controller) struct Reads {
     windows: BTreeMap<WatchKey, Window>,
-    flight: Option<Flight>,
-    serial: u64,
-    last_sent: Option<WatchKey>,
+    requests: Requests<WatchKey, Order, ReadPosition>,
 }
 
 impl Reads {
@@ -131,7 +127,15 @@ impl Reads {
         order: Order,
         now: Instant,
     ) -> Option<&Window> {
-        self.windows
+        Self::active_window(&self.windows, order, now)
+    }
+
+    fn active_window(
+        windows: &BTreeMap<WatchKey, Window>,
+        order: Order,
+        now: Instant,
+    ) -> Option<&Window> {
+        windows
             .get(&order.demand.key())
             .filter(|window| now < window.expires && window.matches(order))
     }
@@ -149,14 +153,11 @@ impl Reads {
             invalidate(window.order.demand.watch);
             false
         });
-        if let Some(flight) = &self.flight
-            && (now >= flight.expires || !desired.contains(&flight.order))
+        if let Some(Cancellation::Expired(order)) =
+            self.requests.cancel(now, |order| desired.contains(&order))
         {
-            if now >= flight.expires {
-                self.windows.remove(&flight.order.demand.key());
-                invalidate(flight.order.demand.watch);
-            }
-            self.flight = None;
+            self.windows.remove(&order.demand.key());
+            invalidate(order.demand.watch);
         }
     }
 
@@ -166,54 +167,33 @@ impl Reads {
         now: Instant,
         mut send: impl FnMut(NonZeroU64, Order, Option<ParticipantId>, Option<owner::Revision>) -> bool,
     ) {
-        if self.flight.is_some() {
-            return;
-        }
-        let Some(id) = self.serial.checked_add(1).and_then(NonZeroU64::new) else {
-            return;
-        };
-        let Some(expires) = now.checked_add(REQUEST_TTL) else {
-            return;
-        };
-        let needs_read = |order: &Order| {
-            self.window(*order, now).is_none_or(|window| {
+        let windows = &self.windows;
+        let candidates = desired.iter().copied().filter_map(|order| {
+            let needs_read = Self::active_window(windows, order, now).is_none_or(|window| {
                 matches!(
                     window.next(order.demand.after.as_ref().map(ParticipantId::as_str)),
                     Ok(ReadStep::Refill)
                 )
-            })
-        };
-        let order = desired
-            .iter()
-            .filter(|order| needs_read(order))
-            .min_by_key(|order| {
-                let key = order.demand.key();
-                (self.last_sent.is_some_and(|last| key <= last), key)
-            })
-            .copied();
-        let Some(order) = order else { return };
-        let key = order.demand.key();
-        let window = self.window(order, now);
-        let after = window.map_or(order.demand.after, |view| view.refill_after(order));
-        let floor = if after != order.demand.after {
-            // The prior scan proved there were no visible rows in this skipped range.
-            window.and_then(|window| window.after)
-        } else {
-            after
-        };
-        let revision = window.map(RoomRead::revision).or(order.demand.revision);
-        if send(id, order, after, revision) {
-            self.serial = id.get();
-            self.last_sent = Some(key);
-            self.flight = Some(Flight {
-                id,
-                order,
-                after,
-                floor,
-                revision,
-                expires,
             });
-        }
+            needs_read.then_some((order.demand.key(), order))
+        });
+        self.requests
+            .dispatch(now, REQUEST_TTL, candidates, |id, order| {
+                let window = Self::active_window(windows, order, now);
+                let after = window.map_or(order.demand.after, |view| view.refill_after(order));
+                let floor = if after != order.demand.after {
+                    // The prior scan proved there were no visible rows in this skipped range.
+                    window.and_then(|window| window.after)
+                } else {
+                    after
+                };
+                let revision = window.map(RoomRead::revision).or(order.demand.revision);
+                send(id, order, after, revision).then_some(ReadPosition {
+                    after,
+                    floor,
+                    revision,
+                })
+            });
     }
 
     pub(in crate::control::controller) fn receive(
@@ -223,20 +203,16 @@ impl Reads {
         now: Instant,
         desired: &[Order],
     ) -> Option<(CurrentFuture, Result<(), wire::FailureCode>)> {
-        if self.flight.as_ref()?.id != id {
-            return None;
-        }
-        let flight = self.flight.take()?;
-        if now >= flight.expires || !desired.contains(&flight.order) {
-            return None;
-        }
-        let Flight {
+        let (
             order,
-            after,
-            floor,
-            revision,
-            ..
-        } = flight;
+            ReadPosition {
+                after,
+                floor,
+                revision,
+            },
+        ) = self
+            .requests
+            .resolve(id, now, |order| desired.contains(&order))?;
         let watch = order.demand.watch;
         let key = order.demand.key();
         let result = match result {

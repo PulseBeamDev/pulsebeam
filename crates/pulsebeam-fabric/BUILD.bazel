@@ -34,6 +34,7 @@ rust_test(
         "tests/media/gaps.rs",
         "tests/media/target_demand.rs",
         "tests/media/timing.rs",
+        "tests/query.rs",
     ],
     crate_root = "tests/local_path.rs",
     edition = crate_edition(),

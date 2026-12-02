@@ -1,7 +1,8 @@
 use super::{ConnectionId, ProjectRoomKey, owner, wire};
 use pulsebeam_core::identity::NodeId;
+use pulsebeam_fabric::query::{Coverage, CoverageError};
 use pulsebeam_runtime::time::Instant;
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::num::NonZeroU64;
 
 use crate::cluster::MAX_CATALOG_MEMBERS;
 
@@ -109,25 +110,19 @@ impl<'a> Responders<'a> {
         observations: impl IntoIterator<Item = Observation<'a>>,
         now: Instant,
     ) -> Result<Self, wire::FailureCode> {
-        let mut peers = BTreeMap::new();
-        let mut views = vec![local];
-        let mut fresh_until: Option<Instant> = None;
-        for (node, epoch) in expected {
-            if let Some((previous, _)) = peers.insert(node, (epoch, None))
-                && previous != epoch
-            {
-                return Err(wire::FailureCode::ResourceGone);
-            }
-            if peers.len() > MAX_CATALOG_MEMBERS {
-                return Err(wire::FailureCode::CapacityExceeded);
+        fn coverage_failure(error: CoverageError) -> wire::FailureCode {
+            match error {
+                CoverageError::Conflict => wire::FailureCode::ResourceGone,
+                CoverageError::Capacity => wire::FailureCode::CapacityExceeded,
             }
         }
+
+        let mut coverage =
+            Coverage::new(MAX_CATALOG_MEMBERS, expected).map_err(coverage_failure)?;
+        let mut views = vec![local];
         for observation in observations {
             let ((node, epoch), scope) = observation.peer_and_scope();
-            let Some((expected_epoch, slot)) = peers.get_mut(&node) else {
-                continue;
-            };
-            if *expected_epoch != epoch || scope != local.scope() {
+            if !coverage.expects(&node, &epoch) || scope != local.scope() {
                 continue;
             }
             let (revision, deadline) = match observation {
@@ -159,15 +154,12 @@ impl<'a> Responders<'a> {
                 ),
                 _ => continue,
             };
-            fresh_until = Some(fresh_until.map_or(deadline, |current| current.min(deadline)));
-            if slot.replace(revision).is_some() {
-                return Err(wire::FailureCode::ResourceGone);
-            }
+            coverage
+                .observe(&node, &epoch, now, deadline, revision)
+                .map_err(coverage_failure)?;
         }
-        let peers = peers
-            .into_iter()
-            .map(|(node, (epoch, revision))| ((node, epoch), revision))
-            .collect();
+        let fresh_until = coverage.fresh_until();
+        let peers = coverage.into_entries().collect();
         Ok(Self {
             views,
             fresh_until,

@@ -9,6 +9,7 @@ use std::{
 };
 
 use pulsebeam_core::identity::NodeId;
+use pulsebeam_fabric::query::DispatchBudget;
 use pulsebeam_link::{LinkTime, NetworkId, NetworkPeer, PeerControl};
 use pulsebeam_runtime::{
     sync::{mpsc, oneshot},
@@ -1592,7 +1593,7 @@ impl Association {
         let direct_interest = self.accepts_direct_interest(actor);
         let mut interests = Vec::new();
         let mut sampled = false;
-        let mut catalog_read = false;
+        let mut catalog_budget = DispatchBudget::new(1);
         for _ in 0..RECEIVE_BUDGET {
             let Some(bytes) = self.lane.try_recv() else {
                 break;
@@ -1627,9 +1628,10 @@ impl Association {
                     && let Some(declarations) = &self.declarations
                 {
                     match neighbor::decode(&bytes) {
-                        Some(neighbor::MessageOnStream::Get(id, get)) if !catalog_read => {
-                            catalog_read = true;
-                            if let Some(reply) = get.serve(id, actor, declarations, now) {
+                        Some(neighbor::MessageOnStream::Get(id, get)) => {
+                            if let Some(reply) =
+                                catalog_budget.dispatch(|| get.serve(id, actor, declarations, now))
+                            {
                                 let _ = self.lane.try_send(reply, expires_at);
                             }
                         }
