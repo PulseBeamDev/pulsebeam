@@ -3,14 +3,15 @@
 use std::num::NonZeroUsize;
 
 use pulsebeam_fabric::{
-    Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Published, Source, SubscribeError,
-    Subscriber, Subscription, TrySendError,
+    Closed, Delivery, Feedback as FeedbackEvent, LocalFabric, Publication, Published, Source,
+    SubscribeError, Subscriber, Subscription, TrySendError,
 };
 use pulsebeam_runtime::{
     net::TxStaging,
     rt::{
         self,
-        readiness::{Readiness, Ready, Work},
+        mesh::{MeshInbox, TryRecvError, WorkerMesh},
+        readiness::{Readiness, Ready, Wake, Work},
     },
     time::{Duration, Instant},
 };
@@ -347,7 +348,7 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             outcome,
             Published {
                 admitted: 2,
-                saturated: 0
+                ..Published::default()
             }
         );
         assert_eq!(
@@ -364,7 +365,8 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             outcome,
             Published {
                 admitted: 1,
-                saturated: 1
+                saturated: 1,
+                ..Published::default()
             }
         );
         let Err(TrySendError::Full(unaccepted)) = source.publish(&mut fabric, packet(3)) else {
@@ -416,7 +418,7 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             outcome,
             Published {
                 admitted: 1,
-                saturated: 0
+                ..Published::default()
             }
         );
         assert_eq!(
@@ -615,6 +617,168 @@ fn driver_visits_only_actionable_owners_and_keeps_deferred_input() {
             assert_eq!(driver.take(due), None);
             assert_eq!(visits, [2, 0, 0, 3, 1, 1]);
         }
+    })
+    .expect("local runtime");
+}
+
+#[test]
+fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
+    async fn frame(lane: &mut MeshInbox<Publication<Payload>>) -> Publication<Payload> {
+        let mut readiness = Readiness::<()>::default();
+        assert_eq!(readiness.wait(Some(lane)).await, Wake::Readable);
+        let publication = lane.try_recv().expect("readiness did not dequeue");
+        assert!(matches!(lane.try_recv(), Err(TryRecvError::Empty)));
+        publication
+    }
+
+    fn expect_tx(
+        owner: &mut LocalFabric<Payload, Feedback>,
+        reader: Subscriber,
+        endpoint: u16,
+        value: u8,
+    ) {
+        let mut consumer = Consumer {
+            subscriber: reader,
+            endpoint,
+        };
+        let mut tx = TxStaging::new(NonZeroUsize::MIN);
+        consumer.step(owner, &mut tx);
+        assert_eq!(
+            tx.take_staged(),
+            Some(Output {
+                endpoint,
+                payload: packet(value)
+            })
+        );
+        assert_eq!(reader.is_readable(owner), Ok(false));
+    }
+
+    rt::block_on(async {
+        let cap = NonZeroUsize::MIN;
+        let workers = NonZeroUsize::new(2).expect("two peer workers");
+        let (mesh, inboxes) = WorkerMesh::new(workers, cap);
+        let Ok([mut lane_a, mut lane_b]) = <[_; 2]>::try_from(inboxes) else {
+            panic!("two inbound owners");
+        };
+        let mut origin = LocalFabric::default();
+        let mut a = LocalFabric::default();
+        let mut b = LocalFabric::default();
+        let source = origin.provision_best_effort_source(
+            NonZeroUsize::new(3).expect("three targets"),
+            |p: &Payload| Payload(p.0.clone()),
+        );
+        let local = origin.provision_subscriber();
+        subscribe(&mut origin, local, source, cap);
+        origin
+            .provision_replica(source, &mut a)
+            .expect("replica on first worker");
+        origin
+            .provision_replica(source, &mut b)
+            .expect("replica on second worker");
+        let a1 = a.provision_subscriber();
+        let a2 = a.provision_subscriber();
+        let b1 = b.provision_subscriber();
+        subscribe(&mut a, a1, source, cap);
+        let replaced = subscribe(&mut a, a2, source, cap);
+        subscribe(&mut b, b1, source, cap);
+        origin
+            .prepare_peer(source, &mut a, mesh.prepare(0).expect("first lane"))
+            .expect("prepare group A");
+        origin
+            .prepare_peer(source, &mut b, mesh.prepare(1).expect("second lane"))
+            .expect("prepare group B");
+        assert!(matches!(
+            source.publish(&mut a, packet(0)),
+            Err(TrySendError::Closed(_))
+        ));
+
+        assert_eq!(
+            source
+                .publish(&mut origin, packet(1))
+                .expect("three targets"),
+            Published {
+                admitted: 3,
+                ..Published::default()
+            }
+        );
+        expect_tx(&mut origin, local, 10, 1);
+        assert_eq!(a1.is_readable(&a), Ok(false));
+        assert_eq!(
+            b.accept_publication(frame(&mut lane_b).await)
+                .expect("deliver on worker B")
+                .admitted,
+            1
+        );
+        expect_tx(&mut b, b1, 21, 1);
+
+        // While the first worker is saturated, local delivery and the other
+        // worker progress. One transfer then fans out to both first-worker readers.
+        assert_eq!(
+            source
+                .publish(&mut origin, packet(2))
+                .expect("independent peers"),
+            Published {
+                admitted: 2,
+                saturated: 1,
+                ..Published::default()
+            }
+        );
+        expect_tx(&mut origin, local, 10, 2);
+        assert_eq!(
+            a.accept_publication(frame(&mut lane_a).await)
+                .expect("one transfer")
+                .admitted,
+            2
+        );
+        expect_tx(&mut a, a1, 11, 1);
+        expect_tx(&mut a, a2, 12, 1);
+        assert_eq!(
+            b.accept_publication(frame(&mut lane_b).await)
+                .expect("other peer")
+                .admitted,
+            1
+        );
+        expect_tx(&mut b, b1, 21, 2);
+
+        source
+            .publish(&mut origin, packet(3))
+            .expect("old prepared group");
+        let stale = frame(&mut lane_a).await;
+        drop(
+            replaced
+                .close(&mut a)
+                .expect("retire one exact subscription"),
+        );
+        let replacement = a.provision_subscriber();
+        subscribe(&mut a, replacement, source, cap);
+        origin
+            .prepare_peer(source, &mut a, mesh.prepare(0).expect("first lane"))
+            .expect("replace group");
+        assert!(matches!(
+            a.accept_publication(stale),
+            Err(TrySendError::Closed(_))
+        ));
+        assert_eq!(replacement.is_readable(&a), Ok(false));
+        expect_tx(&mut origin, local, 10, 3);
+        assert_eq!(
+            b.accept_publication(frame(&mut lane_b).await)
+                .expect("other peer")
+                .admitted,
+            1
+        );
+        expect_tx(&mut b, b1, 21, 3);
+
+        source
+            .publish(&mut origin, packet(4))
+            .expect("new prepared group");
+        assert_eq!(
+            a.accept_publication(frame(&mut lane_a).await)
+                .expect("new worker group")
+                .admitted,
+            2
+        );
+        expect_tx(&mut a, a1, 11, 4);
+        expect_tx(&mut a, replacement, 13, 4);
     })
     .expect("local runtime");
 }

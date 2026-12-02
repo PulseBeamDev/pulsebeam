@@ -3,6 +3,7 @@
 //! Logical publication, delivery and feedback without edge policy.
 
 pub mod interest;
+mod remote;
 pub mod selector;
 pub mod source_selection;
 
@@ -14,6 +15,7 @@ use std::{
 
 use pulsebeam_runtime::collections::LocalBuffer;
 pub use pulsebeam_runtime::collections::TrySendError;
+pub use remote::Publication;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Id(u64);
@@ -76,6 +78,7 @@ pub enum SubscribeError {
 pub struct Published {
     pub admitted: usize,
     pub saturated: usize,
+    pub closed: usize,
 }
 
 /// This resolver has no installed state for the handle.
@@ -114,6 +117,7 @@ impl Inbox {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Destination {
     subscriber: Subscriber,
     subscription: Subscription,
@@ -121,6 +125,9 @@ struct Destination {
 
 struct PreparedSource<P> {
     destinations: Vec<Destination>,
+    peers: Vec<remote::Peer<P>>,
+    incoming: Option<remote::Incoming>,
+    replica: bool,
     limit: usize,
     copy: Option<fn(&P) -> P>,
     feedback: Inbox,
@@ -182,6 +189,9 @@ impl<P, F> LocalFabric<P, F> {
             source,
             PreparedSource {
                 destinations: Vec::new(),
+                peers: Vec::new(),
+                incoming: None,
+                replica: false,
                 limit: limit.get(),
                 copy,
                 feedback: Inbox::default(),
@@ -238,7 +248,7 @@ impl Subscriber {
         {
             return Err(SubscribeError::AlreadyBound);
         }
-        if source.destinations.len() == source.limit {
+        if source.destinations.len().saturating_add(source.peers.len()) == source.limit {
             return Err(SubscribeError::DestinationLimit);
         }
         let inbox = local
@@ -293,51 +303,24 @@ impl Subscriber {
 }
 
 impl Source {
-    /// Visit only this source's installed destinations. With no installed path
-    /// return the original value as closed. Admission is not consumer or TX
-    /// completion.
-    #[allow(
-        clippy::expect_used,
-        reason = "an installed route and its capacity are exclusive to the same driver"
-    )]
+    /// Admit a packet to its prepared local destinations and peer groups.
+    /// Mesh admission means one worker transfer, never remote delivery or TX.
     pub fn publish<P, F>(
         &self,
         local: &mut LocalFabric<P, F>,
         packet: P,
     ) -> Result<Published, TrySendError<P>> {
-        let Some(source) = local.sources.get(self) else {
+        let Some(source) = local.sources.get(self).filter(|source| !source.replica) else {
             return Err(TrySendError::Closed(packet));
         };
-        if source.destinations.is_empty() {
-            return Err(TrySendError::Closed(packet));
-        }
-        let mut outcome = Published::default();
-        let mut last = None;
-        for dest in &source.destinations {
-            let binding = local
-                .bindings
-                .get(&dest.subscription)
-                .expect("installed destination");
-            if binding.delivery.is_full() {
-                outcome.saturated = outcome.saturated.saturating_add(1);
-            } else {
-                outcome.admitted = outcome.admitted.saturating_add(1);
-                if let Some(previous) = last.replace(dest) {
-                    let copy = source.copy.expect("fanout replication provisioned");
-                    enqueue(
-                        &mut local.bindings,
-                        &mut local.subscribers,
-                        previous,
-                        copy(&packet),
-                    );
-                }
-            }
-        }
-        let Some(last) = last else {
-            return Err(TrySendError::Full(packet));
-        };
-        enqueue(&mut local.bindings, &mut local.subscribers, last, packet);
-        Ok(outcome)
+        remote::dispatch(
+            &mut local.bindings,
+            &mut local.subscribers,
+            &source.destinations,
+            &source.peers,
+            source.copy,
+            packet,
+        )
     }
 
     pub fn try_feedback<P, F>(
@@ -415,6 +398,9 @@ impl Subscription {
             source
                 .destinations
                 .retain(|dest| dest.subscription != *self);
+            if let Some(incoming) = &mut source.incoming {
+                incoming.remove(*self);
+            }
             source.feedback.remove(*self);
         }
         if let Some(inbox) = local.subscribers.get_mut(&binding.subscriber) {
