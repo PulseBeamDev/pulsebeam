@@ -1084,9 +1084,15 @@ impl ShardCore {
         receiver: ParticipantHandle,
         now: Instant,
     ) -> Option<FabricLocalBranch> {
-        self.execution
+        let ready = self
+            .execution
             .registry
-            .pop_quic_fabric_reader(receiver, now)
+            .pop_quic_fabric_reader(receiver, now);
+        #[cfg(feature = "sim")]
+        if ready.is_some() {
+            crate::sim_metrics::record_routing_counter("fabric_quic_reader_probe");
+        }
+        ready
     }
 
     pub(super) fn rearm_quic_fabric_reader(
@@ -5121,6 +5127,8 @@ impl ShardExecution {
             let Some((destination, branch)) = self.ready_rtc_fabric.take(now) else {
                 break;
             };
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("fabric_rtc_reader_probe");
             let Some(profile) = self
                 .runtime
                 .fabric_emission(branch.source())

@@ -2229,6 +2229,8 @@ impl ShardRuntime {
                 .install_filtered_branch(destination, receiver, target),
             None => bound.fanout.install_branch(destination, receiver),
         }?;
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::record_routing_counter("fabric_reader_install");
         Some(FabricLocalBranch { source, branch })
     }
 

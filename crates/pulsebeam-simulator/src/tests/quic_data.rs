@@ -400,6 +400,22 @@ fn replay(delivery: DataV1Delivery) {
 }
 
 #[test]
+fn sparse_readers_visit_only_four_live_bindings_per_transport() -> Result<()> {
+    let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
+    let mut sim = turmoil::Builder::new()
+        // The native RTC bridge binds its own explicitly allocated high ports.
+        .ephemeral_ports(32_768..=40_959)
+        .simulation_duration(Duration::from_secs(10))
+        .build();
+    sim.client(host, async move {
+        witness(Scenario::SparseReaders { host }).await?;
+        Ok(())
+    });
+    super::common::run_sim_or_timeout(&mut sim, Duration::from_secs(10))
+        .map_err(|error| anyhow::anyhow!("sparse reader simulation: {error:#}"))
+}
+
+#[test]
 fn quic_media_opus_uses_negotiated_rtp_binding_and_timing() {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     replay_scenario(host, Scenario::Opus);
@@ -3218,6 +3234,7 @@ async fn mixed_h264_exchange(
 }
 
 pub(super) mod dd_video;
+mod sparse_readers;
 pub(super) mod whole_video;
 
 const SCREEN_TRACK: &str = "screen";
@@ -3687,6 +3704,9 @@ enum Scenario {
     WholeVp9,
     SpatialVp9Bandwidth(Box<SpatialVp9Bandwidth>),
     Opus,
+    SparseReaders {
+        host: std::net::IpAddr,
+    },
     Mobility,
     FailedPath,
     MixedOpus {
@@ -3752,7 +3772,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         )?,
     ])?;
     let key = pulsebeam_server::insecure_dev_api_key()?;
-    let sign = |participant, lifetime| {
+    let sign = |participant: &str, lifetime| {
         pulsebeam_server::sign_participant_token(
             &key,
             &grants,
@@ -3840,6 +3860,11 @@ async fn witness(scenario: Scenario) -> Result<()> {
         result = &mut node => anyhow::bail!("node stopped before startup: {result:?}"),
     }
     let result = async {
+        if let Scenario::SparseReaders { host } = scenario {
+            return sparse_readers::exercise(address, edge, roots, host, |name| {
+                Ok(sign(name, 60)?.token)
+            }).await;
+        }
         if let Scenario::SpatialVp9Bandwidth(witness) = scenario {
             let SpatialVp9Bandwidth { server, companion, publish, begun, finished } = *witness;
             let other = if matches!(companion, SpatialCompanion::Layered) {
