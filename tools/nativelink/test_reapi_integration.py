@@ -4,7 +4,8 @@
 Pass --server, --binary, --host-bin-file, --runtime-root-file, --source-manifest
 and --bazel (or set the corresponding REAPI_TEST_* environment variables).
 Include server.py, config.py, resources.py, tls.py and analyze.py together in
-runfiles. Pass --openssl to select OpenSSL 3 if it is not first on PATH.
+runfiles. Pass --openssl to select the OpenSSL binary for the fixture; the
+Bazel target supplies a pinned binary.
 
 Requires Linux x86_64, unprivileged bubblewrap and /proc. Uses a temporary
 service and caches. The nested Bazel resolves its built-in module dependencies

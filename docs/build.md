@@ -113,10 +113,11 @@ that no build needs it, then run from a surviving checkout:
 This also works for output bases whose worktrees were already deleted. Clean
 only individually identified output bases, not the whole user cache directory.
 
-Local builds and tests use the disk cache without starting a service.
-On a trusted Linux x86_64 machine, `--config=nativelink` opts into the
-shared per-user NativeLink worker. Pull request CI selects that profile
-explicitly.
+On a trusted Linux x86_64 machine, eligible development builds and tests use
+the [shared per-user NativeLink worker](https://github.com/PulseBeamDev/pulsebeam/blob/main/tools/nativelink/README.md) over
+mutual TLS. Use `--config=local` to use the disk cache without starting a
+service. Pull request CI selects NativeLink explicitly; release and profile
+builds do not select it implicitly.
 
 Declared SDK/browser files, toolchains and action arguments remain part of the
 action keys. The cache does not weaken checks or make results from a different

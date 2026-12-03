@@ -132,10 +132,11 @@ outputs and whole-build caching. Bridge declarations in `src/bridge.rs`,
 adapters, dependency pins, native tooling or GN configuration changes can rebuild
 the native graph. Core, native and ASan retain distinct action/output identities.
 
-By default Siso uses shared REAPI through the automatically started [local
-NativeLink service](../../tools/nativelink/README.md). Siso uses pinned upstream
-Chromium configs and package-local backend properties for `OSFamily=Linux` and
-the exact Nix host-tools identity. REAPI's `strict_remote` prevents silent local
+Eligible Linux x86_64 development builds use the shared [local NativeLink
+service](../../tools/nativelink/README.md) over mutual TLS for Bazel and Siso.
+Use `--config=webrtc-reapi` to route only Siso through the service. The managed
+Siso transport identifies `OSFamily=Linux`, the exact Nix host tools and the
+worker runtime. REAPI's `strict_remote` prevents silent local
 compile fallback. Siso's `remote-link` policy synthesizes deterministic thin
 archives and remotely executes or caches eligible full archives and links. The
 owned Linux/x64 overlay also permits caching the Rust host CXX generator and

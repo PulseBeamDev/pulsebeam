@@ -24,7 +24,6 @@ class LauncherContractTest(unittest.TestCase):
         self.launcher = self.root / "bazel"
         self.launcher.write_text(re.sub(r"sha=[0-9a-f]{64}", "sha=" + digest, source))
         self.launcher.chmod(0o755)
-        self.set_default(0)
         (self.root / ".bazelrc").touch()
         cache = self.root / "cache"
         self.binary = cache / "pulsebeam" / cache_name / "bazelisk"
@@ -53,12 +52,6 @@ class LauncherContractTest(unittest.TestCase):
                           "Path(os.environ['AUTOSTART_LOG']).write_text('\\n'.join(sys.argv[1:]))\n"
                           "print('/nix/store/pinned-tools/bin')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\n"
                           "print(os.environ['TLS_DIR'])\n")
-
-    def set_default(self, value):
-        source = self.launcher.read_text()
-        source, count = re.subn(r"(?m)^native_default=[01]$", f"native_default={value}", source)
-        self.assertEqual(count, 1)
-        self.launcher.write_text(source)
 
     def run_launcher(self, *arguments, cwd=None, launcher=None):
         return subprocess.run([str(launcher or self.launcher), *arguments], env=self.env,
@@ -105,7 +98,7 @@ class LauncherContractTest(unittest.TestCase):
                          ["1", self.output_base, "version"])
 
     def test_normal_host_and_exact_argument_forwarding(self):
-        arguments = ["--output_base=/tmp/with spaces", "test", "//:example", "--test_arg=quote ' \""]
+        arguments = ["--output_base=/tmp/with spaces", "test", "--config=local", "//:example", "--test_arg=quote ' \""]
         result = self.run_launcher(*arguments)
         self.assertEqual(self.forwarded_arguments(result),
                          ["1", self.output_base, *arguments])
@@ -144,9 +137,12 @@ class LauncherContractTest(unittest.TestCase):
         arm_binary.parent.mkdir(exist_ok=True)
         arm_binary.write_bytes(self.binary.read_bytes())
         arm_binary.chmod(0o755)
-        self.set_default(1)
         args = ("--nosystem_rc", "build", "--config=release", "//:example")
         self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)), ["1", self.output_base, *args])
+        args = ("--nosystem_rc", "build", "//:example")
+        result = self.run_launcher(*args)
+        self.assertEqual(self.forwarded_arguments(result), ["1", self.output_base, *args])
+        self.assertIn(b"requires Linux x86_64", result.stderr)
         result = self.run_launcher("test", "--config=nativelink", "//:example")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"requires Linux x86_64", result.stderr)
@@ -219,7 +215,6 @@ class LauncherContractTest(unittest.TestCase):
         self.assertFalse(self.bootstrap.exists())
 
     def test_local_escape_never_starts_service_in_either_order(self):
-        self.set_default(1)
         for configs in (("--config=local", "--config=nativelink"), ("--config=nativelink", "--config=local")):
             args = ("--nosystem_rc", "run", *configs, "//:example", "--", "--config=nativelink")
             result = self.forwarded_arguments(self.run_launcher(*args))
@@ -233,7 +228,6 @@ class LauncherContractTest(unittest.TestCase):
 
     def test_custom_transport_never_borrows_managed_credentials(self):
         prefix = "--//crates/pulsebeam-libwebrtc-sys:"
-        self.set_default(1)
         for args in (("build", "--config=webrtc-cache", prefix + "reapi=grpc://127.0.0.1:50051"),
                      ("test", "--config=nativelink", "--remote_executor=grpcs://other:1234",
                       "--config=webrtc-reapi", prefix + "reapi", "grpc://127.0.0.1:50052"),
@@ -253,7 +247,6 @@ class LauncherContractTest(unittest.TestCase):
         self.assertFalse(self.bootstrap.exists())
 
     def test_default_full_route_is_equivalent_to_explicit_with_project_rc(self):
-        self.set_default(1)
         startup = ("--nosystem_rc", "--bazelrc", str(self.root / ".bazelrc"))
         for command in ("build", "test", "run"):
             args = ("--jobs", "7", "//:example", "--", "--config=local")
@@ -265,7 +258,6 @@ class LauncherContractTest(unittest.TestCase):
                 self.bootstrap.unlink()
 
     def test_user_rc_profiles_nonbuild_ci_and_disabled_autostart_preempt_default(self):
-        self.set_default(1)
         for args in (("--bazelrc", "custom", "build"),
                      ("--bazelrc=/dev/null", "test"), ("--ignore_all_rc_files", "run"),
                      ("--noworkspace_rc", "test"), ("test", "--config=unknown"),
@@ -295,7 +287,6 @@ class LauncherContractTest(unittest.TestCase):
         self.assertFalse(self.bootstrap.exists())
 
     def test_only_implicit_bootstrap_failure_falls_back_and_never_retries_bazel(self):
-        self.set_default(1)
         self.env["PROBE_EXIT"] = "42"
         args = ("--nosystem_rc", "test", "//:example")
         result = self.run_launcher(*args)

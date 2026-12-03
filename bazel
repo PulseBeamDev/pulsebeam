@@ -29,8 +29,8 @@ mkdir -p "$lock_dir"
 exec {worktree_lock}<>"$lock_dir/${lock_key:0:2}"
 flock --shared --nonblock --conflict-exit-code 75 "$worktree_lock"
 
-# The default is bound to the deployment qualification report.
-native_default=0
+# Operator-selected development default, not a throughput qualification.
+native_default=1
 workspace_rc=1
 system_rc=1
 home_rc=1
