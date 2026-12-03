@@ -7063,20 +7063,32 @@ mod wrong_owner_tests {
         assert!(core.execution.udp_send_batch.is_empty());
     }
 
-    #[pulsebeam_runtime::test(
-        flavor = "local",
-        start_paused = true,
-        crate = "pulsebeam_runtime::__harness"
-    )]
-    async fn registered_rtc_replacement_and_cutoff_wait_for_the_join() {
+    #[test]
+    fn registered_rtc_replacement_and_cutoff_wait_for_join_and_udp_drain() {
+        let mut sim = turmoil::Builder::new().build();
+        sim.client("replacement", async {
+            check_registered_rtc_replacement_barriers().await;
+            Ok(())
+        });
+        sim.run().unwrap();
+    }
+
+    async fn check_registered_rtc_replacement_barriers() {
         use crate::shard_update::ShardUpdateOp;
         use pulsebeam_runtime::{
-            rt::{DataExecutor, ExecutionConfig},
+            rt::{DataExecutor, ExecutionConfig, ManagedService, UdpIngress, UdpPump},
             sync::{CancellationToken, oneshot},
         };
+        use slotmap::Key;
+        use std::num::NonZeroU64;
+
+        struct IgnoreIngress;
+        impl UdpIngress for IgnoreIngress {
+            fn receive(&mut self, _: net::ListenerReceive<'_>) {}
+        }
 
         let shard = ShardId::new(0);
-        let executor = DataExecutor::new(
+        let mut executor = DataExecutor::new(
             ExecutionConfig::on_current_runtime(NonZeroUsize::MIN, NonZeroUsize::MIN),
             CancellationToken::new(),
         )
@@ -7090,7 +7102,25 @@ mod wrong_owner_tests {
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             updates,
         );
-        core.enable_registered_rtc(executor.runnable_registrar(), 0, None);
+        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        let source = socket.local_addr();
+        let (publish_port, port) = oneshot::channel();
+        executor
+            .spawn_on(0, 0, move |startup| {
+                let (pump, _, port, writer) =
+                    UdpPump::attach_with_writer(startup, socket.activate()?, IgnoreIngress)?;
+                let _ = publish_port.send((port, writer));
+                Ok(ManagedService::new(pump))
+            })
+            .await
+            .unwrap();
+        let (port, physical_writer) = port.await.unwrap();
+        let binding = port.binding();
+        core.enable_registered_rtc(executor.runnable_registrar(), 0, Some(port));
         let participant = crate::entity::fixture_participant_id();
         let scope = crate::entity::ProjectRoomKey::fixture(
             crate::entity::RoomId::new("registered-replace").unwrap(),
@@ -7129,6 +7159,51 @@ mod wrong_owner_tests {
         )
         .unwrap();
         path.joins.track(who, join);
+        let permit = Handoff {
+            destination: address,
+            branch: crate::shard::router::FabricLocalBranch::for_repair(
+                FabricSourceHandle::null(),
+                crate::route::fabric::local::RepairTarget {
+                    branch: Key::null(),
+                    destination: handle,
+                    incarnation: NonZeroU64::MIN,
+                },
+            ),
+            ingress: None,
+            id: 1,
+        };
+        let mut queue = crate::participant::batcher::OwnedPacketQueue::with_capacity(1);
+        let net::TxOffer::Queued(ticket) = queue.submit_protected(
+            net::TxPath::from_tuple(source, "127.0.0.1:5000".parse().unwrap()),
+            vec![0; 64],
+            permit,
+            net::UdpWindow {
+                send_at: None,
+                deadline: Some(Instant::now() + std::time::Duration::from_secs(3)),
+            },
+        ) else {
+            panic!("fixture ticket was not admitted");
+        };
+        let handoff = UdpHandoff { permit, ticket };
+        let mut batch = Box::new(GsoSendBatch::preallocated());
+        assert!(batch.append_from(&mut queue));
+        let receipt = path
+            .remote_udp
+            .as_ref()
+            .unwrap()
+            .try_submit(batch, move |check| check == permit)
+            .ok()
+            .unwrap();
+        path.udp_owner = Some(handle);
+        path.remote_write = Some(RegisteredUdpWrite {
+            owner: handle,
+            connection: previous,
+            handoff,
+            binding,
+            receipt,
+            result: None,
+            cutoff: false,
+        });
         path.owners.insert(
             handle,
             RegisteredRtc {
@@ -7140,7 +7215,7 @@ mod wrong_owner_tests {
                 retiring: false,
                 dependent_writers: Vec::new(),
                 pending_output: None,
-                udp_ticket: None,
+                udp_ticket: Some(handoff),
                 tcp_ticket: None,
                 whep: None,
                 pending_data_publishers: Vec::new(),
@@ -7188,21 +7263,44 @@ mod wrong_owner_tests {
         );
 
         pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+            let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+            while !path.owners.get(handle).unwrap().joined {
                 assert!(path.readable().await);
                 path.collect_retirements();
                 path.absorb_output(&mut core.execution.pipeline);
-                core.apply_updates(1);
-                match cutoff.try_recv() {
-                    Ok(()) => break,
-                    Err(TryRecvError::Empty) => continue,
-                    Err(TryRecvError::Closed) => panic!("registered retirement lost its cutoff"),
-                }
             }
         })
         .await
         .unwrap();
+        assert_eq!(core.apply_updates(1), 0);
+        assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(
+            core.execution.registry.resolve_connection(previous),
+            Some(handle)
+        );
+
+        executor
+            .spawn_on(1, 0, move |_| Ok(ManagedService::new(physical_writer)))
+            .await
+            .unwrap();
+        assert!(
+            pulsebeam_runtime::time::timeout(
+                std::time::Duration::from_secs(5),
+                core.update_readable()
+            )
+            .await
+            .unwrap()
+        );
+        let path = core.execution.registered_rtc_path.as_deref().unwrap();
+        let write = path.remote_write.as_ref().unwrap();
+        assert!(write.cutoff);
+        let drain = write.result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(drain.submission.accepted, 0);
+        assert!(matches!(drain.submission.completions.as_slice(), [done]
+            if done.ticket == Some(ticket) && done.outcome == net::UdpOutcome::Cutoff));
+        assert_eq!(core.apply_updates(1), 0);
+        assert_eq!(cutoff.try_recv(), Ok(()));
         assert_eq!(installed.try_recv(), Ok((next, next_address)));
         assert!(
             core.execution
