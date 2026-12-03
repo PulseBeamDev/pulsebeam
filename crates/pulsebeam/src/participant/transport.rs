@@ -12,7 +12,7 @@ use pulsebeam_rtc::{
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::net::{
-    RecvPacketBatch, TxPath, UdpOutcome,
+    RecvPacketBatch, TxOffer, TxPath, TxTicket, UdpOutcome,
     tcp::{WriteCompletion, WriteOutcome},
 };
 use pulsebeam_runtime::time::Instant;
@@ -213,9 +213,15 @@ pub(crate) enum RtcIngress {
     Write(RtcWriteResult),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UdpHandoff {
+    pub permit: Handoff,
+    pub ticket: TxTicket,
+}
+
 pub(crate) enum RtcWriteResult {
     Udp {
-        ticket: Handoff,
+        handoff: UdpHandoff,
         outcome: UdpOutcome,
     },
     Tcp {
@@ -233,7 +239,7 @@ impl RtcIngress {
             Self::TcpClosed { route, .. } | Self::Write(RtcWriteResult::Tcp { route, .. }) => {
                 route.address
             }
-            Self::Write(RtcWriteResult::Udp { ticket, .. }) => ticket.destination,
+            Self::Write(RtcWriteResult::Udp { handoff, .. }) => handoff.permit.destination,
         }
     }
 }
@@ -275,7 +281,7 @@ struct ScopedMedia {
 }
 
 pub(crate) enum PreparedHandoff {
-    Udp,
+    Udp(UdpHandoff),
     Tcp(Box<PreparedTcpWrite>),
 }
 
@@ -342,7 +348,7 @@ pub(crate) struct RtcDriver {
     udp_packets: OwnedPacketQueue,
     scoped_media: Option<ScopedMedia>,
     pending_tcp_write: Option<(FlowRoute, Handoff)>,
-    pending_udp_write: Option<Handoff>,
+    pending_udp_write: Option<UdpHandoff>,
     tcp_flows: HashMap<SocketAddr, TcpFlow>,
     retiring_tcp_writers: Vec<crate::ice_tcp::WriterRetirement>,
     pending_tcp: VecDeque<TcpPacket>,
@@ -542,8 +548,8 @@ impl RtcDriver {
             }
             RtcIngress::Write(result) => {
                 return match result {
-                    RtcWriteResult::Udp { ticket, outcome } => {
-                        self.complete_udp_write(ticket, outcome)
+                    RtcWriteResult::Udp { handoff, outcome } => {
+                        self.complete_udp_write(handoff, outcome)
                     }
                     RtcWriteResult::Tcp { route, completion } => {
                         self.complete_tcp_write(route, completion)
@@ -645,14 +651,18 @@ impl RtcDriver {
         if self.rtc.handoff_pending(handoff.id) {
             match scoped.transmit.target {
                 TransmitTarget::Udp { local, remote, .. } => {
-                    if self.udp_packets.push_on_path(
+                    if let TxOffer::Queued(ticket) = self.udp_packets.submit_protected(
                         TxPath::from_tuple(local, remote),
                         scoped.transmit.payload.to_vec(),
-                        Some(handoff),
+                        handoff,
                         Default::default(),
                     ) {
-                        self.pending_udp_write = Some(handoff);
-                        return Some(PreparedHandoff::Udp);
+                        let queued = UdpHandoff {
+                            permit: handoff,
+                            ticket,
+                        };
+                        self.pending_udp_write = Some(queued);
+                        return Some(PreparedHandoff::Udp(queued));
                     }
                 }
                 TransmitTarget::IceTcp { local, remote } => {
@@ -733,6 +743,11 @@ impl RtcDriver {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_udp_handoff(&self) -> Option<UdpHandoff> {
+        self.pending_udp_write
+    }
+
     pub(super) fn awaiting_udp_write(&self) -> bool {
         self.pending_udp_write.is_some()
     }
@@ -758,21 +773,23 @@ impl RtcDriver {
     pub(super) fn owns_handoff(&self, ticket: Handoff) -> bool {
         self.rtc.handoff_pending(ticket.id)
             && (self.staged_handoff() == Some(ticket)
-                || self.pending_udp_write == Some(ticket)
+                || self
+                    .pending_udp_write
+                    .is_some_and(|pending| pending.permit == ticket)
                 || self
                     .pending_tcp_write
                     .is_some_and(|(_, pending)| pending == ticket))
     }
 
-    fn complete_udp_write(&mut self, ticket: Handoff, outcome: UdpOutcome) -> bool {
+    fn complete_udp_write(&mut self, handoff: UdpHandoff, outcome: UdpOutcome) -> bool {
         if self
             .pending_udp_write
-            .take_if(|pending| *pending == ticket)
+            .take_if(|pending| *pending == handoff)
             .is_none()
         {
             return false;
         }
-        self.resolve_handoff(ticket.id, outcome == UdpOutcome::Submitted)
+        self.resolve_handoff(handoff.permit.id, outcome == UdpOutcome::Submitted)
     }
 
     fn resolve_handoff(&mut self, id: u64, accepted: bool) -> bool {

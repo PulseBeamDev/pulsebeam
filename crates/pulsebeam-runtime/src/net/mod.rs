@@ -9,7 +9,8 @@ pub use tx_staging::TxStaging;
 pub use udp_listener::{DatagramSubmission, ListenerReceive, UdpBinding, UdpListener, UdpWriter};
 pub use udp_rx::{OwnedUdpDatagram, RecvPacketBatch, Transport, UdpMode, append_udp};
 pub use udp_tx::{
-    TxPath, UdpCompletion, UdpOutcome, UdpPacketQueue, UdpSubmission, UdpTxBatch, UdpWindow,
+    TxOffer, TxPath, TxTicket, UdpCompletion, UdpOutcome, UdpPacketQueue, UdpSubmission,
+    UdpTxBatch, UdpWindow,
 };
 
 #[cfg(feature = "sim")]

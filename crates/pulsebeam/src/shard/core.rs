@@ -22,7 +22,7 @@ use crate::{
         ConnectionConfig, ParticipantInput,
         batcher::{GsoSendBatch, Handoff},
         data_fabric::{self, PublisherCommit, PublisherPreparation, PublisherSettlement},
-        transport::{RtcIngress, RtcWriteResult},
+        transport::{RtcIngress, RtcWriteResult, UdpHandoff},
     },
     shard::{
         dirty::DirtyTracker,
@@ -146,7 +146,7 @@ struct RegisteredRtc {
     retiring: bool,
     dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
     pending_output: Option<Box<RtcOutput>>,
-    udp_ticket: Option<Handoff>,
+    udp_ticket: Option<UdpHandoff>,
     tcp_ticket: Option<(crate::ice_tcp::FlowRoute, Handoff)>,
     authority: crate::participant::media_authority::MediaAuthority,
     whep: Option<WhepRoute>,
@@ -258,10 +258,10 @@ impl RegisteredRtcPath {
                     ready
                         .rtp
                         .extend(batch.rtp.drain(..).map(|event| (who.handle, event)));
-                    if let Some(ticket) = batch.ticket.take() {
+                    if let Some(handoff) = batch.udp_handoff.take() {
                         debug_assert!(owner.udp_ticket.is_none());
-                        debug_assert_eq!(ticket.destination, owner.address);
-                        owner.udp_ticket = Some(ticket);
+                        debug_assert_eq!(handoff.permit.destination, owner.address);
+                        owner.udp_ticket = Some(handoff);
                     }
                     if let Some(admission) = batch.admission.take() {
                         ready.admissions.push((who.handle, admission));
@@ -1730,13 +1730,14 @@ impl ShardExecution {
             return;
         };
         for completion in submission.completions {
-            if let Some(ticket) = completion.permit
-                && owner.udp_ticket == Some(ticket)
+            if let Some(result @ RtcWriteResult::Udp { handoff, .. }) =
+                Self::media_submission_result(completion)
+                && owner.udp_ticket == Some(handoff)
                 && let Some(batch) = &mut owner.pending_output
             {
                 owner.udp_ticket = None;
                 debug_assert!(batch.write_completion.is_none());
-                batch.write_completion = Self::media_submission_result(completion);
+                batch.write_completion = Some(result);
             }
         }
         if drained {
@@ -1974,13 +1975,14 @@ impl ShardExecution {
     }
 
     fn media_submission_result(completion: net::UdpCompletion<Handoff>) -> Option<RtcWriteResult> {
-        let ticket = completion.permit?;
+        let permit = completion.permit?;
+        let ticket = completion.ticket?;
         #[cfg(feature = "sim")]
         if completion.outcome == net::UdpOutcome::Submitted {
             crate::sim_metrics::record_fabric_udp_submission(completion.segment_size);
         }
         Some(RtcWriteResult::Udp {
-            ticket,
+            handoff: UdpHandoff { permit, ticket },
             outcome: completion.outcome,
         })
     }
@@ -2027,7 +2029,9 @@ impl ShardExecution {
         if let Some(owner) = registered.and_then(|owners| owners.get(receiver)) {
             return owner.authorizes_io()
                 && owner.who.handle == receiver
-                && (owner.udp_ticket == Some(handoff)
+                && (owner
+                    .udp_ticket
+                    .is_some_and(|queued| queued.permit == handoff)
                     || owner.tcp_ticket.is_some_and(|(route, ticket)| {
                         route.address == handoff.destination && ticket == handoff
                     }))

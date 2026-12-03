@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, net::SocketAddr};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use arrayvec::ArrayVec;
 use pulsebeam_udp::{SendDatagram, SendReport, SendStop};
@@ -10,6 +15,7 @@ use crate::time::Instant;
 pub struct UdpPacketQueue<H> {
     max_segments: usize,
     packets: VecDeque<OwnedPacket<H>>,
+    issuer: Option<TxIssuer>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,9 +34,50 @@ pub enum UdpOutcome {
     Uncertain,
 }
 
+/// Identifies protected output admitted by a producer, not the executor or socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxTicket {
+    producer: NonZeroU64,
+    sequence: NonZeroU64,
+}
+
+struct TxIssuer {
+    producer: NonZeroU64,
+    sequence: u64,
+}
+
+impl TxIssuer {
+    fn allocate() -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let producer = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .and_then(NonZeroU64::new)?;
+        Some(Self {
+            producer,
+            sequence: 0,
+        })
+    }
+
+    fn next(&mut self) -> Option<TxTicket> {
+        self.sequence = self.sequence.checked_add(1)?;
+        Some(TxTicket {
+            producer: self.producer,
+            sequence: NonZeroU64::new(self.sequence)?,
+        })
+    }
+}
+
+pub enum TxOffer {
+    Queued(TxTicket),
+    Full(Vec<u8>),
+    Rejected(Vec<u8>),
+}
+
 /// One final disposition for a submitted or discarded batch entry. A GSO
 /// aggregate has one disposition, not one per segment.
 pub struct UdpCompletion<H> {
+    pub ticket: Option<TxTicket>,
     pub permit: Option<H>,
     pub outcome: UdpOutcome,
     pub segment_size: usize,
@@ -60,6 +107,7 @@ struct OwnedPacket<H> {
     path: TxPath,
     contents: Vec<u8>,
     handoff: Option<H>,
+    ticket: Option<TxTicket>,
     window: UdpWindow,
 }
 
@@ -69,6 +117,7 @@ impl<H: Copy> UdpPacketQueue<H> {
         Self {
             max_segments,
             packets: VecDeque::with_capacity(max_segments),
+            issuer: None,
         }
     }
 
@@ -110,16 +159,52 @@ impl<H: Copy> UdpPacketQueue<H> {
         handoff: Option<H>,
         window: UdpWindow,
     ) -> bool {
+        if let Some(permit) = handoff {
+            return matches!(
+                self.submit_protected(path, contents, permit, window),
+                TxOffer::Queued(_)
+            );
+        }
         if self.is_full() || contents.is_empty() || contents.len() > MAX_UDP_PAYLOAD_SIZE {
             return false;
         }
         self.packets.push_back(OwnedPacket {
             path,
             contents,
-            handoff,
+            handoff: None,
+            ticket: None,
             window,
         });
         true
+    }
+
+    pub fn submit_protected(
+        &mut self,
+        path: TxPath,
+        contents: Vec<u8>,
+        permit: H,
+        window: UdpWindow,
+    ) -> TxOffer {
+        if contents.is_empty() || contents.len() > MAX_UDP_PAYLOAD_SIZE {
+            return TxOffer::Rejected(contents);
+        }
+        if self.is_full() || self.packets.try_reserve(1).is_err() {
+            return TxOffer::Full(contents);
+        }
+        if self.issuer.is_none() {
+            self.issuer = TxIssuer::allocate();
+        }
+        let Some(ticket) = self.issuer.as_mut().and_then(TxIssuer::next) else {
+            return TxOffer::Rejected(contents);
+        };
+        self.packets.push_back(OwnedPacket {
+            path,
+            contents,
+            handoff: Some(permit),
+            ticket: Some(ticket),
+            window,
+        });
+        TxOffer::Queued(ticket)
     }
 
     pub fn is_full(&self) -> bool {
@@ -159,6 +244,7 @@ struct GsoPacketMeta<H> {
     start: usize,
     end: usize,
     handoff: Option<H>,
+    ticket: Option<TxTicket>,
     window: UdpWindow,
 }
 
@@ -215,6 +301,7 @@ impl<H: Copy> UdpTxBatch<H> {
         }
         self.source = path.source;
         let handoff = first.handoff;
+        let ticket = first.ticket;
         let window = first.window;
         let segment_size = first.contents.len();
         let start = self.arena.len();
@@ -265,6 +352,7 @@ impl<H: Copy> UdpTxBatch<H> {
             start,
             end,
             handoff,
+            ticket,
             window,
         });
         true
@@ -429,6 +517,7 @@ impl<H: Copy> UdpTxBatch<H> {
                 continue;
             };
             result.completions.push(UdpCompletion {
+                ticket: packet.ticket,
                 permit: packet.handoff,
                 outcome,
                 segment_size: packet.segment_size,
@@ -684,6 +773,36 @@ mod tests {
         );
         assert!(!batch.wants_write(retry));
         assert!(batch.cancel().completions.is_empty());
+    }
+
+    #[test]
+    fn full_staging_does_not_consume_a_ticket_or_take_the_bytes() {
+        let mut queue = UdpPacketQueue::with_capacity(1);
+        let path = TxPath::from_tuple(create_test_addr(), create_test_addr());
+        let mut last = None;
+        for permit in 0..BATCH_SIZE {
+            let TxOffer::Queued(ticket) =
+                queue.submit_protected(path, vec![1], permit, UdpWindow::default())
+            else {
+                panic!("expected capacity for staged output");
+            };
+            last = Some(ticket);
+        }
+        let TxOffer::Full(bytes) =
+            queue.submit_protected(path, vec![2], BATCH_SIZE, UdpWindow::default())
+        else {
+            panic!("expected the caller to retain its bytes");
+        };
+        assert_eq!(bytes, [2]);
+        queue.discard();
+        let TxOffer::Queued(next) =
+            queue.submit_protected(path, bytes, BATCH_SIZE, UdpWindow::default())
+        else {
+            panic!("expected capacity after discarding");
+        };
+        let last = last.unwrap();
+        assert_eq!(next.producer, last.producer);
+        assert_eq!(next.sequence.get(), last.sequence.get() + 1);
     }
 
     #[test]

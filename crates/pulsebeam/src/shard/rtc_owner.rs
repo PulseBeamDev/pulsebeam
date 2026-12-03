@@ -17,10 +17,10 @@ use crate::{
     ice_tcp::{PreparedTcpWrite, WriterRetirement},
     participant::{
         Connection, ConnectionTurn, ParticipantInput,
-        batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
+        batcher::{AppendStatus, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
         media_authority::MediaAuthority,
-        transport::{PreparedHandoff, RtcIngress, RtcWriteResult},
+        transport::{PreparedHandoff, RtcIngress, RtcWriteResult, UdpHandoff},
     },
 };
 
@@ -88,7 +88,7 @@ pub(super) struct RtcOutput {
     pub(super) events: EventPipeline,
     pub(super) rtp: Vec<RtpOwnerEvent>,
     pub(super) udp: OwnedPacketQueue,
-    pub(super) ticket: Option<Handoff>,
+    pub(super) udp_handoff: Option<UdpHandoff>,
     pub(super) admission: Option<WhepAdmission>,
     pub(super) tcp: Option<Box<PreparedTcpWrite>>,
     pub(super) write_completion: Option<RtcWriteResult>,
@@ -151,7 +151,7 @@ impl RtcLink {
                             events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
                             rtp: Vec::new(),
                             udp: OwnedPacketQueue::with_capacity(1),
-                            ticket: None,
+                            udp_handoff: None,
                             admission: None,
                             tcp: None,
                             write_completion: None,
@@ -419,7 +419,7 @@ impl RunnableService for RtcOwner {
                 // The execution owner prepares bytes; the shard still authorizes submission.
                 self.wake = None;
                 match self.connection.prepare_handoff(ticket) {
-                    Some(PreparedHandoff::Udp) => batch.ticket = Some(ticket),
+                    Some(PreparedHandoff::Udp(handoff)) => batch.udp_handoff = Some(handoff),
                     Some(PreparedHandoff::Tcp(write)) => batch.tcp = Some(write),
                     None => self.wake = Some(Instant::now()),
                 }

@@ -3807,10 +3807,11 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
                 connection.staged_handoff()
             })
             .expect("the connected receiver produces a protected datagram");
-        assert!(matches!(
-            connection.prepare_handoff(ticket),
-            Some(crate::participant::transport::PreparedHandoff::Udp)
-        ));
+        let Some(crate::participant::transport::PreparedHandoff::Udp(handoff)) =
+            connection.prepare_handoff(ticket)
+        else {
+            panic!("expected a protected UDP handoff");
+        };
         let mut socket_batch = GsoSendBatch::preallocated();
         connection.drain_network(&mut socket_batch);
         let now = peer.clock.monotonic;
@@ -3875,11 +3876,12 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
             panic!("exactly one final receipt")
         };
         assert_eq!(receipt.permit, Some(ticket));
+        assert_eq!(receipt.ticket, Some(handoff.ticket));
         assert_eq!(receipt.outcome, net::UdpOutcome::Submitted);
         assert!(
             to_owner
                 .try_send(RtcIngress::Write(RtcWriteResult::Udp {
-                    ticket,
+                    handoff,
                     outcome: receipt.outcome
                 }))
                 .is_ok()
@@ -4162,18 +4164,39 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         .ingress
         .is_none()
         .then_some(std::num::NonZeroU64::MIN);
-    use crate::participant::transport::RtcWriteResult;
-    assert!(
-        !shard
-            .receiver()
-            .accept_ingress(RtcIngress::Write(RtcWriteResult::Udp {
-                ticket: crate::participant::batcher::Handoff {
-                    ingress: different_ingress,
-                    ..ticket
-                },
-                outcome: net::UdpOutcome::Submitted,
-            }))
-    );
+    use crate::participant::transport::{RtcWriteResult, UdpHandoff};
+    let pending = shard.receiver().transport.pending_udp_handoff().unwrap();
+    let mut unrelated = net::UdpPacketQueue::with_capacity(1);
+    let net::TxOffer::Queued(other) = unrelated.submit_protected(
+        net::TxPath::from_tuple(pair.local, pair.remote),
+        vec![0; 32],
+        ticket,
+        Default::default(),
+    ) else {
+        panic!("expected a distinct producer's ticket");
+    };
+    for handoff in [
+        UdpHandoff {
+            permit: crate::participant::batcher::Handoff {
+                ingress: different_ingress,
+                ..ticket
+            },
+            ..pending
+        },
+        UdpHandoff {
+            ticket: other,
+            ..pending
+        },
+    ] {
+        assert!(
+            !shard
+                .receiver()
+                .accept_ingress(RtcIngress::Write(RtcWriteResult::Udp {
+                    handoff,
+                    outcome: net::UdpOutcome::Submitted,
+                }))
+        );
+    }
     let (wrong_tcp, _) = crate::ice_tcp::fixture(
         ticket.destination,
         "127.0.0.1:6000".parse().unwrap(),
