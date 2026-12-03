@@ -11,7 +11,7 @@ use pulsebeam_runtime::net::RecvPacketBatch;
 use slotmap::SlotMap;
 
 use crate::{
-    entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId},
+    entity::{ConnectionId, ParticipantId},
     id::ShardId,
     participant::{Connection, ConnectionConfig, data_fabric::SubscriberLease},
     route::NodeTransportAddress,
@@ -26,15 +26,8 @@ pub(crate) use crate::keys::ParticipantHandle;
 #[derive(Clone, Copy)]
 pub(super) struct RtcBinding {
     pub(super) connection: ConnectionId,
-    pub(super) scope: ConnectionScope,
     pub(super) participant_id: ParticipantId,
     pub(super) ingress: NodeTransportAddress,
-}
-
-impl RtcBinding {
-    fn endpoint(&self) -> Option<EndpointKey> {
-        self.scope.endpoint(self.participant_id)
-    }
 }
 
 pub(crate) struct ParticipantMeta {
@@ -60,7 +53,6 @@ impl DerefMut for ParticipantMeta {
 /// Carrier-independent identities for live shard owners.
 #[derive(Default)]
 struct ParticipantIndex {
-    by_endpoint: HashMap<EndpointKey, ParticipantHandle>,
     by_connection: HashMap<ConnectionId, ParticipantHandle>,
     transports: Vec<Option<(NodeTransportAddress, ParticipantHandle)>>,
 }
@@ -69,13 +61,9 @@ impl ParticipantIndex {
     fn install(
         &mut self,
         connection: ConnectionId,
-        endpoint: Option<EndpointKey>,
         transport: NodeTransportAddress,
         handle: ParticipantHandle,
     ) {
-        if let Some(endpoint) = endpoint {
-            self.by_endpoint.insert(endpoint, handle);
-        }
         let prior = self.by_connection.insert(connection, handle);
         debug_assert!(prior.is_none(), "a connection must be materialized once");
         self.install_transport(transport, handle);
@@ -84,25 +72,15 @@ impl ParticipantIndex {
     fn remove(
         &mut self,
         connection: ConnectionId,
-        endpoint: Option<EndpointKey>,
         transport: NodeTransportAddress,
         handle: ParticipantHandle,
     ) {
-        if let Some(endpoint) = endpoint
-            && self.resolve_endpoint(endpoint) == Some(handle)
-        {
-            self.by_endpoint.remove(&endpoint);
-        }
         if self.resolve_connection(connection) == Some(handle) {
             self.by_connection.remove(&connection);
         }
         if self.resolve_transport(transport) == Some(handle) {
             self.retire_transport(transport);
         }
-    }
-
-    fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
-        self.by_endpoint.get(&endpoint).copied()
     }
 
     fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
@@ -206,19 +184,16 @@ impl ParticipantRegistry {
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-    ) -> ParticipantHandle {
-        debug_assert_eq!(ingress.shard(), self.shard_id);
+    ) -> Option<ParticipantHandle> {
         let connection_id = cfg.connection_id;
+        if !self.can_install(connection_id, ingress) {
+            return None;
+        }
         let binding = RtcBinding {
             connection: connection_id,
-            scope: cfg.scope,
             participant_id: cfg.participant_id,
             ingress,
         };
-        let endpoint = binding.endpoint();
-        if let Some(previous) = endpoint.and_then(|endpoint| self.resolve_endpoint(endpoint)) {
-            let _ = self.remove_handle(previous);
-        }
         let connection = Connection::new(cfg, ingress, self.max_gso_segments);
         let handle =
             self.participants
@@ -227,9 +202,19 @@ impl ParticipantRegistry {
                     connection,
                     queued_dirty: false,
                 }))));
-        self.index.install(connection_id, endpoint, ingress, handle);
+        self.index.install(connection_id, ingress, handle);
         tracing::info!(%connection_id, "participant added to shard");
-        handle
+        Some(handle)
+    }
+
+    fn can_install(&self, connection: ConnectionId, ingress: NodeTransportAddress) -> bool {
+        ingress.shard() == self.shard_id
+            && self.resolve_connection(connection).is_none()
+            && self
+                .index
+                .transports
+                .get(ingress.route.index())
+                .is_none_or(Option::is_none)
     }
 
     pub(super) fn insert_quic(
@@ -239,15 +224,7 @@ impl ParticipantRegistry {
         association: NonZeroU64,
         grant: QuicGrant,
     ) -> bool {
-        if grant.revision == 0
-            || ingress.shard() != self.shard_id
-            || self.resolve_connection(connection).is_some()
-            || self
-                .index
-                .transports
-                .get(ingress.route.index())
-                .is_some_and(Option::is_some)
-        {
+        if grant.revision == 0 || !self.can_install(connection, ingress) {
             return false;
         }
         let handle = self
@@ -262,7 +239,7 @@ impl ParticipantRegistry {
                 publisher_control: VecDeque::new(),
                 publisher_refresh: VecDeque::new(),
             })));
-        self.index.install(connection, None, ingress, handle);
+        self.index.install(connection, ingress, handle);
         true
     }
 
@@ -530,7 +507,7 @@ impl ParticipantRegistry {
         ingress: NodeTransportAddress,
     ) {
         self.participants.remove(handle);
-        self.index.remove(connection, None, ingress, handle);
+        self.index.remove(connection, ingress, handle);
     }
 
     pub(super) fn remove(
@@ -553,12 +530,8 @@ impl ParticipantRegistry {
     fn remove_handle(&mut self, handle: ParticipantHandle) -> Option<RtcBinding> {
         let binding = *self.rtc_binding(handle)?;
         self.participants.remove(handle)?;
-        self.index.remove(
-            binding.connection,
-            binding.endpoint(),
-            binding.ingress,
-            handle,
-        );
+        self.index
+            .remove(binding.connection, binding.ingress, handle);
         let addrs = self.demuxer.unregister(binding.ingress);
         self.pending_close.push_back((binding.ingress, addrs));
         Some(binding)
@@ -589,8 +562,13 @@ impl ParticipantRegistry {
         Some(meta.connection)
     }
 
-    pub fn resolve_endpoint(&self, endpoint: EndpointKey) -> Option<ParticipantHandle> {
-        self.index.resolve_endpoint(endpoint)
+    pub(super) fn resolve_rtc(
+        &self,
+        connection: ConnectionId,
+        transport: NodeTransportAddress,
+    ) -> Option<ParticipantHandle> {
+        let handle = self.resolve_connection(connection)?;
+        (self.rtc_binding(handle)?.ingress == transport).then_some(handle)
     }
 
     pub fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
@@ -682,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn unjoined_transports_do_not_claim_or_replace_an_endpoint() {
+    fn rtc_dispatch_and_retirement_use_exact_transport_and_connection() {
         use crate::control::{NegotiatedResources, controller::SignalingProtocol};
         use crate::entity::{ConnectionScope, ProjectRoomKey, RoomId};
         use crate::route::TransportRoute;
@@ -706,18 +684,16 @@ mod tests {
                 },
                 transport,
             );
-            (connection_id, transport, handle)
+            (connection_id, transport, handle.unwrap())
         };
         let roomless = ConnectionScope {
             project: room.project,
             room: None,
         };
         let (first, first_transport, first_handle) = install(roomless, 1);
-        let (_, _, joined_handle) = install(room.into(), 2);
+        let (joined, joined_transport, joined_handle) = install(room.into(), 2);
         let (second, second_transport, second_handle) = install(roomless, 3);
-        let endpoint = EndpointKey { room, participant };
         assert_eq!(registry.len(), 3);
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
         assert_eq!(registry.resolve_connection(first), Some(first_handle));
         assert_eq!(registry.resolve_connection(second), Some(second_handle));
         assert!(registry.remove(first, second_transport).is_none());
@@ -730,7 +706,11 @@ mod tests {
             registry.resolve_transport(second_transport),
             Some(second_handle)
         );
-        assert_eq!(registry.resolve_endpoint(endpoint), Some(joined_handle));
+        assert_eq!(registry.resolve_connection(joined), Some(joined_handle));
+        assert_eq!(
+            registry.resolve_transport(joined_transport),
+            Some(joined_handle)
+        );
     }
 
     #[test]

@@ -1,0 +1,196 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use pulsebeam_runtime::sync::oneshot;
+
+use crate::{entity::EndpointKey, id::ShardId, shard::worker::RtcPredecessor};
+
+pub(super) struct Submission {
+    pub(super) predecessor: Option<RtcPredecessor>,
+}
+
+struct LocalCutoff {
+    endpoint: EndpointKey,
+    target: RtcPredecessor,
+    applied: oneshot::Receiver<()>,
+}
+
+pub(super) struct RetiringTransports {
+    // One still-reserved transport per entry. This is only the withdrawn tail
+    // of an endpoint, never a second index of its logical incumbent.
+    withdrawn: HashMap<EndpointKey, arrayvec::ArrayVec<RtcPredecessor, 2>>,
+    local_cutoffs: Vec<VecDeque<LocalCutoff>>,
+}
+
+impl RetiringTransports {
+    pub(super) fn new(shards: usize) -> Self {
+        Self {
+            withdrawn: HashMap::new(),
+            local_cutoffs: (0..shards).map(|_| VecDeque::new()).collect(),
+        }
+    }
+
+    pub(super) fn withdraw(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
+        let tail = self.withdrawn.entry(endpoint).or_default();
+        if !tail.contains(&target) && tail.try_push(target).is_err() {
+            pulsebeam_runtime::fatal!("materialization must serialize against retiring transports");
+        }
+    }
+
+    pub(super) fn contains(&self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+        self.withdrawn
+            .get(&endpoint)
+            .is_some_and(|tail| tail.contains(&target))
+    }
+
+    pub(super) fn submission(
+        &self,
+        endpoint: EndpointKey,
+        incumbent: Option<RtcPredecessor>,
+        shard: ShardId,
+    ) -> Option<Submission> {
+        let tail = self
+            .withdrawn
+            .get(&endpoint)
+            .map_or(&[][..], |tail| tail.as_slice());
+        let predecessor = match (incumbent, tail) {
+            (incumbent, []) => incumbent.filter(|prior| prior.transport.shard() == shard),
+            (None, [prior]) if prior.transport.shard() == shard => Some(*prior),
+            // Two unresolved removals cannot identify one physical predecessor,
+            // nor can this shard verify the retirement of a foreign transport.
+            _ => return None,
+        };
+        Some(Submission { predecessor })
+    }
+
+    pub(super) fn complete(&mut self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.withdrawn.entry(endpoint)
+        else {
+            return false;
+        };
+        let tail = entry.get_mut();
+        let Some(index) = tail.iter().position(|prior| *prior == target) else {
+            return false;
+        };
+        tail.swap_remove(index);
+        if tail.is_empty() {
+            entry.remove();
+        }
+        true
+    }
+
+    pub(super) fn expect_local_cutoff(
+        &mut self,
+        endpoint: EndpointKey,
+        target: RtcPredecessor,
+        applied: oneshot::Receiver<()>,
+    ) {
+        let Some(queue) = self.local_cutoffs.get_mut(target.transport.shard().index()) else {
+            pulsebeam_runtime::fatal!("transport retirement must target a configured shard");
+        };
+        queue.push_back(LocalCutoff {
+            endpoint,
+            target,
+            applied,
+        });
+    }
+
+    pub(super) fn next_local_cutoff(
+        &mut self,
+        mut cx: Option<&mut Context<'_>>,
+    ) -> Option<(EndpointKey, RtcPredecessor, bool)> {
+        // Lifecycle cutoffs on each writer complete in generation order.
+        for queue in &mut self.local_cutoffs {
+            let Some(next) = queue.front_mut() else {
+                continue;
+            };
+            let positive = match cx.as_deref_mut() {
+                Some(cx) => match Pin::new(&mut next.applied).poll(cx) {
+                    Poll::Ready(result) => result.is_ok(),
+                    Poll::Pending => continue,
+                },
+                None => match next.applied.try_recv() {
+                    Ok(()) => true,
+                    Err(oneshot::error::TryRecvError::Closed) => false,
+                    Err(oneshot::error::TryRecvError::Empty) => continue,
+                },
+            };
+            let ready = (next.endpoint, next.target, positive);
+            queue.pop_front();
+            return Some(ready);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        entity::{ConnectionId, ProjectRoomKey, RoomId, fixture_participant_id},
+        route::{NodeTransportAddress, TransportRoute},
+    };
+
+    #[test]
+    fn an_ambiguous_retiring_tail_waits_for_an_exact_completion() {
+        let mut retiring = RetiringTransports::new(2);
+        let endpoint = EndpointKey {
+            room: ProjectRoomKey::fixture(RoomId::new("retiring-tail").unwrap()),
+            participant: fixture_participant_id(),
+        };
+        let shard = ShardId::new(0);
+        let first = RtcPredecessor {
+            connection: ConnectionId::new(),
+            transport: NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
+        };
+        let second = RtcPredecessor {
+            connection: ConnectionId::new(),
+            transport: NodeTransportAddress::new(TransportRoute::new(shard, 2), 1),
+        };
+        retiring.withdraw(endpoint, first);
+        assert_eq!(
+            retiring
+                .submission(endpoint, None, shard)
+                .unwrap()
+                .predecessor,
+            Some(first)
+        );
+        assert!(
+            retiring
+                .submission(endpoint, None, ShardId::new(1))
+                .is_none()
+        );
+        assert!(retiring.submission(endpoint, Some(second), shard).is_none());
+        retiring.withdraw(endpoint, second);
+        assert!(retiring.submission(endpoint, None, shard).is_none());
+        assert!(!retiring.complete(
+            endpoint,
+            RtcPredecessor {
+                transport: NodeTransportAddress::new(first.transport.route, 2),
+                ..first
+            }
+        ));
+        assert!(retiring.submission(endpoint, None, shard).is_none());
+        assert!(retiring.complete(endpoint, second));
+        assert_eq!(
+            retiring
+                .submission(endpoint, None, shard)
+                .unwrap()
+                .predecessor,
+            Some(first)
+        );
+        assert!(!retiring.complete(endpoint, second));
+        assert!(retiring.complete(endpoint, first));
+        assert!(
+            retiring
+                .submission(endpoint, None, shard)
+                .unwrap()
+                .predecessor
+                .is_none()
+        );
+    }
+}

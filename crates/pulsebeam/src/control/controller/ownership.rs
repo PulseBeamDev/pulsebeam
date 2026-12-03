@@ -20,7 +20,7 @@ pub(crate) mod wire;
 #[cfg(test)]
 use super::SignalingProtocol;
 use crate::{
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, RoomId},
+    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectId, ProjectRoomKey, RoomId},
     route::NodeTransportAddress,
 };
 pub(crate) use admission_credit::MAX_RESULT_BYTES;
@@ -111,6 +111,16 @@ impl PrincipalKey {
             room: authorization.room_id,
             roomless_attempt: None,
         }
+    }
+
+    pub(super) fn endpoint(&self) -> Option<EndpointKey> {
+        Some(EndpointKey {
+            room: ProjectRoomKey {
+                project: self.project,
+                room: self.room?,
+            },
+            participant: self.participant,
+        })
     }
 
     pub(super) fn roomless(mut self, proof: Proof) -> Self {

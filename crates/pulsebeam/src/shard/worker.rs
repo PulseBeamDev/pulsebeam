@@ -155,6 +155,12 @@ pub(crate) enum ShardError {
     ManagerDisconnected,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtcPredecessor {
+    pub(crate) connection: crate::entity::ConnectionId,
+    pub(crate) transport: crate::route::NodeTransportAddress,
+}
+
 /// The only imperative operations the controller may request from a shard.
 /// Topology and lifecycle changes are published through `ShardUpdate`.
 #[derive(Debug)]
@@ -172,6 +178,7 @@ pub(crate) enum ShardCommand {
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
         config: Box<ConnectionConfig>,
+        predecessor: Option<RtcPredecessor>,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
         installed: Option<
             pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
