@@ -324,7 +324,8 @@ def check_bazel(args, root, host, runtime, reapi_port, tls_dir, analyze):
         raise AssertionError(f"expected pinned Bazel 9.3.0, got {version!r}")
     endpoint = f"grpcs://127.0.0.1:{reapi_port}"
     remote = [f"--remote_executor={endpoint}", f"--remote_cache={endpoint}", "--noremote_local_fallback",
-              "--remote_download_outputs=all", f"--tls_certificate={tls_dir / tls.CA}",
+              "--remote_download_outputs=toplevel", "--remote_download_regex=bazel-out/.*/testlogs/.*",
+              f"--tls_certificate={tls_dir / tls.CA}",
               f"--tls_client_certificate={tls_dir / tls.CLIENT_CERT}", f"--tls_client_key={tls_dir / tls.CLIENT_KEY}",
               "--remote_default_exec_properties=OSFamily=Linux",
               f"--remote_default_exec_properties=pulsebeam-host-tools={host}",
