@@ -17,36 +17,17 @@ The design goal is:
 
 ## Ownership model
 
-A shard exclusively owns the mutable dataplane state assigned to it, including its:
+A shard owns its ingress routes, shared socket submission, and the applied
+routing and fanout state assigned to it. A registered RTC connection owns its
+protocol engine and timers; a registered native QUIC association owns its
+connection engine and session together. Regional forwarding has its own owner.
+The shard dispatches to the installed owner by exact identity; it does not take
+back the protocol engine when that owner runs on another worker.
 
-* ingress state;
-* participant and transport state;
-* routing state;
-* packet processing state;
-* fanout state; and
-* egress state.
-
-The scheduler may move execution of that shard between workers, but ownership moves with the shard.
-
-At most one worker may execute a shard at a time.
-
-A worker is therefore an **execution resource**, not an ownership domain.
-
-This distinction is fundamental:
-
-```text
-ownership:  participant / transport / routing / fanout / egress
-                              │
-                            shard
-                              │
-                  scheduled dynamically onto
-                              │
-                           worker
-                              │
-                            core
-```
-
-Correctness must not depend on a particular worker or CPU continuing to own a shard.
+Workers are **execution resources**, not ownership domains. At most one worker
+executes each registered service at a time. The runtime can move a service,
+including a whole shard, without changing its logical identity. Correctness must
+not depend on which worker or CPU executes it.
 
 ## Placement
 
@@ -236,8 +217,10 @@ When coherence matters, publish one snapshot.
 
 The controller owns placement, canonical topology, native signaling sessions,
 logical source resolution and authorization, and per-stream policy. It compiles
-static transport descriptions; RTC validates and atomically installs them against
-its actual live registry under the shard's single execution owner.
+static transport descriptions; the shard validates and installs them against
+its live transport registry. Replacement names the exact predecessor connection
+and transport epoch. Releasing that transport's slot requires positive removal
+acknowledgement, not just withdrawal from the logical registry.
 
 The shard retains applied policy and binding revisions, eligible source
 descriptors, route handles, local allocation, and active/staging/draining state.
@@ -248,10 +231,10 @@ without waiting for controller confirmation or transport retirement.
 
 Native signaling crosses a finite per-connection handoff. Opaque payload input
 has separate capacity from required lifecycle and actual-admission progress
-facts. The shard's single opaque writer transfers timestamped RTC admission back
-to the controller before the native projection commits. Handoff is not admission;
-admission is not peer delivery. Application media and topic payloads do not cross
-this boundary.
+facts. The transport owner reports timestamped send admission before the
+controller commits the native projection. Handoff is not admission; admission
+is not peer delivery. Application media and topic payloads do not cross this
+boundary.
 
 The controller must not become part of the per-packet critical path.
 

@@ -10,10 +10,10 @@ which does not depend on this crate.
 Bounded ownership handoff lives in [pulsebeam-queue](../pulsebeam-queue/README.md).
 Consumers that only need a queue should depend on that crate directly.
 
-This crate may contain shared primitives at the boundary on which shards run.
-Mutable packet runtime in `pulsebeam` must remain shard-owned, even when a shard
-moves between workers. Read the
-[shard-owned dataplane contract](../pulsebeam/docs/shard-owned-dataplane.md)
+This crate provides execution and handoff primitives, not packet or room policy.
+A worker runs exclusively owned application services, including shards and
+registered transport owners. Read the
+[dataplane ownership contract](../pulsebeam/docs/shard-owned-dataplane.md)
 before changing an ownership or synchronization boundary.
 
 `rt::ExecutionConfig` defaults to one adaptive worker and one logical service.

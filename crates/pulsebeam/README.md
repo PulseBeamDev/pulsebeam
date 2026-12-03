@@ -67,8 +67,9 @@ The shard owns applied bindings, eligible source descriptors, actual routes, and
 adaptive allocation. Layer selection, bandwidth filtering, demand, and physical
 handover remain local. Route activation and retirement reflect actual active,
 staging, draining, and desired streams, not merely a new controller assignment.
-RTC remains the sole owner of installed transport state, physical identity reuse,
-and cancellable data-channel progression.
+The shared shard owns installed ingress routes and final socket submission.
+Registered RTC owners drive their protocol engines and data channels; registered
+native QUIC owners drive each quiche connection and its session together.
 
 Only the designated native signaling channel crosses into control. Application
 media and topic payloads retain their direct dataplane path. Per-connection
@@ -76,9 +77,8 @@ handoff is finite and nonblocking, with native input separated from required
 lifecycle and progress facts. Capacity failure terminates the affected connection
 rather than blocking the shard or silently discarding accepted signaling.
 
-The opaque shard writer owns at most one pending output batch. Handoff does not
-advance the native cursor: the controller commits row versions only after actual,
-timestamped RTC send admission. Delayed observation does not restart the original
+Handoff does not advance the native cursor: the controller commits row versions
+only after actual, timestamped transport send admission. Delayed observation does not restart the original
 progress deadline. Pending materialization and full shard destinations are
 serviced independently so one blocked connection does not stop unrelated control
 work. These are ownership and progress contracts, not a throughput guarantee.
