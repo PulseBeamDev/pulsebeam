@@ -1530,6 +1530,12 @@ impl SourceFanout {
         self.branches.remove(handle).is_some()
     }
 
+    pub fn branch_has_pending(&self, handle: FabricBranchHandle, subscriber: Subscriber) -> bool {
+        self.branches
+            .get(handle)
+            .is_some_and(|branch| branch.destination == subscriber && !branch.queue.is_empty())
+    }
+
     /// Consume an exact live-input edge, not the queued packet. A blocked
     /// reader must re-arm from its own writability, not from a duplicate offer.
     pub fn pop_live_readiness(&mut self) -> Option<(FabricBranchHandle, Subscriber)> {

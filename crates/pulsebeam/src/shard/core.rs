@@ -998,11 +998,61 @@ impl ShardCore {
         Some(branch)
     }
 
+    pub(super) fn register_quic_fabric_reader(
+        &mut self,
+        receiver: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) {
+        let execution = &mut self.execution;
+        execution
+            .registry
+            .register_quic_fabric_reader(receiver, branch);
+        if execution
+            .runtime
+            .fabric_branch_has_pending(branch, receiver)
+        {
+            execution
+                .registry
+                .schedule_quic_fabric_reader(receiver, branch);
+        }
+    }
+
+    pub(super) fn pop_quic_fabric_reader(
+        &mut self,
+        receiver: ParticipantHandle,
+        now: Instant,
+    ) -> Option<FabricLocalBranch> {
+        self.execution
+            .registry
+            .pop_quic_fabric_reader(receiver, now)
+    }
+
+    pub(super) fn rearm_quic_fabric_reader(
+        &mut self,
+        receiver: ParticipantHandle,
+        branch: FabricLocalBranch,
+        has_protocol_work: bool,
+    ) {
+        let execution = &mut self.execution;
+        if has_protocol_work
+            || execution
+                .runtime
+                .fabric_branch_has_pending(branch, receiver)
+        {
+            execution
+                .registry
+                .rearm_quic_fabric_reader(receiver, branch);
+        }
+    }
+
     pub(super) fn retire_quic_receiver_branch(
         &mut self,
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
     ) {
+        self.execution
+            .registry
+            .retire_quic_fabric_reader(receiver, branch);
         self.execution
             .registry
             .unbind_quic_data_receiver(receiver, branch);
@@ -4939,8 +4989,9 @@ impl ShardExecution {
     }
 
     fn wake_live_quic_receivers(&mut self, source: FabricSourceHandle) {
-        while let Some((_, destination)) = self.runtime.pop_fabric_live_readiness(source) {
-            self.registry.wake_quic(destination);
+        while let Some((branch, destination)) = self.runtime.pop_fabric_live_readiness(source) {
+            self.registry
+                .schedule_quic_fabric_reader(destination, branch);
         }
     }
 
@@ -5458,7 +5509,10 @@ impl ShardExecution {
         {
             return;
         }
-        if self.registry.wake_quic(destination) {
+        if self
+            .registry
+            .schedule_quic_fabric_reader(destination, branch)
+        {
             return;
         }
         if !self.fabric_io_authorized(destination) {

@@ -349,11 +349,14 @@ impl<A: Copy + Eq> ServerAssociation<A> {
         sender.offer_with(now, |bytes| self.offer_payload(bytes, authority))
     }
 
+    pub fn datagram_writable(&self) -> bool {
+        self.admission == Admission::Admitted
+            && !self.driver.datagram_send_pending()
+            && self.application_ready()
+    }
+
     fn offer_payload(&mut self, bytes: &[u8], authority: A) -> Result<(), DatagramAdmission> {
-        if self.admission != Admission::Admitted
-            || !self.application_ready()
-            || self.driver.datagram_send_pending()
-        {
+        if !self.datagram_writable() {
             return Err(DatagramAdmission::Full);
         }
         datagram_capacity(self.driver.datagram_capacity())?;

@@ -6,6 +6,10 @@ use pulsebeam_proto::data_control::{
     publisher_observation::Record as PublisherRecord,
     subscriber_observation::Record as SubscriberRecord,
 };
+use pulsebeam_runtime::{
+    rt::readiness::{Readiness, Work},
+    time::Instant,
+};
 use slotmap::SlotMap;
 
 use crate::{
@@ -151,6 +155,7 @@ struct QuicOwner {
     association: NonZeroU64,
     grant: QuicGrant,
     fabric_changes: QuicFabricChanges,
+    fabric_readiness: Readiness<FabricLocalBranch>,
     data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
     data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
@@ -251,6 +256,7 @@ impl ParticipantRegistry {
                 association,
                 grant,
                 fabric_changes: QuicFabricChanges::Idle,
+                fabric_readiness: Readiness::default(),
                 data_receivers: BTreeMap::new(),
                 data_control: VecDeque::new(),
                 publisher_control: VecDeque::new(),
@@ -275,12 +281,77 @@ impl ParticipantRegistry {
         )
     }
 
-    pub(super) fn wake_quic(&mut self, handle: ParticipantHandle) -> bool {
-        let Some(ShardOwner::Quic(owner)) = self.participants.get(handle).map(Box::as_ref) else {
+    fn quic_owner_mut(&mut self, handle: ParticipantHandle) -> Option<&mut QuicOwner> {
+        match self.participants.get_mut(handle).map(Box::as_mut)? {
+            ShardOwner::Quic(owner) => Some(owner),
+            _ => None,
+        }
+    }
+
+    pub(super) fn register_quic_fabric_reader(
+        &mut self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) {
+        if let Some(owner) = self.quic_owner_mut(handle) {
+            owner.fabric_readiness.register(branch);
+        }
+    }
+
+    pub(super) fn retire_quic_fabric_reader(
+        &mut self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) {
+        if let Some(owner) = self.quic_owner_mut(handle) {
+            owner.fabric_readiness.retire(branch);
+        }
+    }
+
+    pub(super) fn schedule_quic_fabric_reader(
+        &mut self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) -> bool {
+        let Some(owner) = self.quic_owner_mut(handle) else {
             return false;
         };
-        self.ready_quic.insert(owner.association);
+        let association = owner.association;
+        if owner.fabric_readiness.update(
+            branch,
+            Work {
+                read: true,
+                ..Work::default()
+            },
+        ) {
+            self.ready_quic.insert(association);
+        }
         true
+    }
+
+    pub(super) fn rearm_quic_fabric_reader(
+        &mut self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) {
+        if let Some(owner) = self.quic_owner_mut(handle) {
+            owner.fabric_readiness.update(
+                branch,
+                Work {
+                    read: true,
+                    ..Work::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn pop_quic_fabric_reader(
+        &mut self,
+        handle: ParticipantHandle,
+        now: Instant,
+    ) -> Option<FabricLocalBranch> {
+        let (branch, _) = self.quic_owner_mut(handle)?.fabric_readiness.take(now)?;
+        Some(branch)
     }
 
     pub(super) fn pop_ready_quic(&mut self) -> Option<NonZeroU64> {

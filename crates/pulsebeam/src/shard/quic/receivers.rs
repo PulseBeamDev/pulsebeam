@@ -49,6 +49,7 @@ use crate::{
 };
 
 const MAX_SUBSCRIBERS: usize = 64;
+const RECEIVER_OUTPUT_BUDGET: usize = 16;
 
 pub(super) struct Subscribers {
     bindings: Bindings<PayloadBinding, u64>,
@@ -132,6 +133,7 @@ impl Subscriber {
         {
             entry.insert(reference);
             self.branch = Some(branch);
+            core.register_quic_fabric_reader(receiver, branch);
             if matches!(&self.payload, SubscriberPayload::Rtp(output)
                 if output.profile == Profile::H264 || self.target.is_some() || output.await_whole_entry)
             {
@@ -840,14 +842,24 @@ impl Installed {
             return false;
         };
         let subscribers = &mut self.subscribers;
-        let mut retry = false;
-        for (&reference, subscriber) in &mut subscribers.owned {
+        for _ in 0..RECEIVER_OUTPUT_BUDGET {
+            if !peer.datagram_writable() {
+                return false;
+            }
+            let Some(branch) = core.pop_quic_fabric_reader(receiver, now) else {
+                return false;
+            };
+            let Some(&reference) = subscribers.by_branch.get(&branch) else {
+                continue;
+            };
+            let Some(subscriber) = subscribers.owned.get_mut(&reference) else {
+                continue;
+            };
             if !subscriber.execution.enabled {
                 continue;
             }
-            let Some(branch) = subscriber.branch else {
-                continue;
-            };
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("fabric_quic_reader_visits");
             let authority = OutputAuthority {
                 revision,
                 resource: OutputResource::Subscriber {
@@ -857,6 +869,7 @@ impl Installed {
                     reliable: matches!(subscriber.binding, PayloadBinding::Data(binding) if binding.format.delivery() == Delivery::Reliable),
                 },
             };
+            let mut deferred = None;
             let (capture_clock, wire) = match &mut subscriber.payload {
                 SubscriberPayload::Data {
                     capture_clock,
@@ -870,12 +883,20 @@ impl Installed {
                         {
                             output.pending_report = None;
                         } else {
-                            retry |= output.poll_report(
+                            let runnable = output.poll_report(
                                 subscriber.binding.binding_id(),
                                 now,
                                 peer,
                                 authority,
                             );
+                            if output.pending_report.is_some() || !peer.datagram_writable() {
+                                core.rearm_quic_fabric_reader(
+                                    receiver,
+                                    branch,
+                                    output.pending_report.is_some(),
+                                );
+                                return runnable;
+                            }
                         }
                     }
                     let mut rejected_filtered = false;
@@ -898,15 +919,13 @@ impl Installed {
                                     Ok(())
                                 }
                                 Err(OutputError::Deferred { runnable }) => {
-                                    retry |= runnable;
+                                    deferred = Some(runnable);
                                     Err(())
                                 }
                             }
                         });
-                    if let Ok(consumed) = handoff {
-                        if consumed.is_some() {
-                            retry = true;
-                        } else if let Some((key, _)) = output.wire.pending.as_ref() {
+                    if let Ok(None) = handoff {
+                        if let Some((key, _)) = output.wire.pending.as_ref() {
                             rejected_filtered = key
                                 .rtp
                                 .is_some_and(|key| matches!(key.mode, output::Mode::Filtered(_)));
@@ -918,6 +937,17 @@ impl Installed {
                     }
                     if rejected_filtered {
                         core.reject_filtered_quic_rtp(branch, receiver, now);
+                    }
+                    if let Some(runnable) = deferred {
+                        core.rearm_quic_fabric_reader(receiver, branch, true);
+                        return runnable;
+                    }
+                    if handoff == Ok(Some(())) {
+                        core.rearm_quic_fabric_reader(
+                            receiver,
+                            branch,
+                            output.pending_report.is_some(),
+                        );
                     }
                     continue;
                 }
@@ -931,7 +961,7 @@ impl Installed {
                     id: &clock.id,
                     epoch: clock.epoch,
                 });
-            if core.admit_quic_receiver_data(
+            let consumed = core.admit_quic_receiver_data(
                 branch,
                 receiver,
                 now,
@@ -951,17 +981,24 @@ impl Installed {
                     }) {
                         Ok(()) => DataWrite::Written,
                         Err(OutputError::Deferred { runnable }) => {
-                            retry |= runnable;
+                            deferred = Some(runnable);
                             DataWrite::Deferred
                         }
                         Err(OutputError::Rejected) => DataWrite::Rejected,
                     }
                 },
-            ) {
-                retry = true;
+            );
+            if let Some(runnable) = deferred {
+                core.rearm_quic_fabric_reader(receiver, branch, true);
+                return runnable;
+            }
+            if consumed {
+                core.rearm_quic_fabric_reader(receiver, branch, false);
+            } else {
+                wire.discard();
             }
         }
-        retry
+        peer.datagram_writable()
     }
 }
 
@@ -1084,6 +1121,16 @@ mod tests {
         assert!(installed.subscriber_output_live(reference, 1, branch));
         assert!(!installed.subscriber_output_live(reference + 1, 1, branch));
         assert!(!installed.subscriber_output_live(reference, 2, branch));
+        core.rearm_quic_fabric_reader(receiver_handle, branch, false);
+        assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
+        for _ in 0..2 {
+            core.rearm_quic_fabric_reader(receiver_handle, branch, true);
+        }
+        assert_eq!(
+            core.pop_quic_fabric_reader(receiver_handle, now),
+            Some(branch)
+        );
+        assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         let lease = SubscriberLease {
             owned: reference,
             branch,
@@ -1103,10 +1150,12 @@ mod tests {
         assert_eq!(installed.subscribers.owned[&reference].branch, Some(branch));
         assert!(controller.fact().is_none());
 
+        core.rearm_quic_fabric_reader(receiver_handle, branch, true);
         core.quic_execution()
             .apply_plan(&TrackPlanUpdate { plan: None, ..plan });
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert!(installed.subscribers.owned[&reference].branch.is_none());
+        assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         assert!(!installed.subscriber_output_live(reference, 1, branch));
         assert!(!core.quic_execution().quic_receiver_output_live(
             receiver_handle,
@@ -1121,6 +1170,8 @@ mod tests {
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let replacement = installed.subscribers.owned[&reference].branch.unwrap();
         assert_ne!(branch, replacement);
+        core.rearm_quic_fabric_reader(receiver_handle, branch, true);
+        assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         assert!(!installed.subscriber_output_live(reference, 1, branch));
         assert!(installed.subscriber_output_live(reference, 1, replacement));
     }

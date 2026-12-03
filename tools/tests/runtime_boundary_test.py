@@ -55,8 +55,12 @@ class RuntimeBoundaryTests(unittest.TestCase):
         path = CRATES / "pulsebeam" / "src/shard/quic/receivers.rs"
         source = path.read_text()
         owner, output = source.split("fn poll_data_output(", 1)
+        output = output.split("#[cfg(test)]", 1)[0]
         self.assertIn("fn apply_fabric_receiver_changes(", owner)
         self.assertIn("subscriber.reconcile_branch(", owner)
+        self.assertIn("core.pop_quic_fabric_reader(", output)
+        self.assertIn("subscribers.by_branch.get(&branch)", output)
+        self.assertNotIn("in &mut subscribers.owned", output)
         self.assertNotIn(".install_quic_data_branch(", output)
         self.assertNotIn(".install_quic_rtp_branch(", output)
 

@@ -2185,6 +2185,20 @@ impl ShardRuntime {
             })
     }
 
+    pub(super) fn fabric_branch_has_pending(
+        &self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+    ) -> bool {
+        self.fabric_sources
+            .get(branch.source)
+            .is_some_and(|source| {
+                source
+                    .fanout
+                    .branch_has_pending(branch.branch, self.subscribers.subscriber(destination))
+            })
+    }
+
     pub(super) fn pop_fabric_live_readiness(
         &mut self,
         source: FabricSourceHandle,
