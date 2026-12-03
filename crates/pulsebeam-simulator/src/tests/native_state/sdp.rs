@@ -508,9 +508,16 @@ fn public_rtc_cross_shard() -> anyhow::Result<()> {
     prove_public_rtc(2)
 }
 
+#[test]
+fn public_rtc_ice_tcp() -> anyhow::Result<()> {
+    run_public_rtc(2, PublicRtcCase::TcpOpus)
+}
+
+#[derive(Clone, Copy)]
 enum PublicRtcCase {
     JoinedInstall,
     Media,
+    TcpOpus,
 }
 
 fn prove_public_rtc(shards: usize) -> anyhow::Result<()> {
@@ -536,9 +543,17 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
     sim.host(server, move || {
         let execution_tx = execution_tx.clone();
         async move {
-            sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
-                .udp_only()
-                .max_connections((shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()))
+            let builder =
+                sfu_node_builder(server, pulsebeam_runtime::rand::seeded_rng(seed), shards)
+                    .max_connections(
+                        (shards == 1).then(|| std::num::NonZeroUsize::new(2).unwrap()),
+                    );
+            let builder = if matches!(case, PublicRtcCase::TcpOpus) {
+                builder.tcp_only()
+            } else {
+                builder
+            };
+            builder
                 .with_runtime_control(execution_tx)
                 .run(tokio_util::sync::CancellationToken::new())
                 .await
@@ -556,16 +571,19 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 join_whip_camera(&publisher, server).await?.delete().await?;
                 publisher.close()?;
             }
-            PublicRtcCase::Media => {
-                prove_h264(&host, server, shards > 1)
-                    .await
-                    .context("WHIP/WHEP H.264")?;
+            PublicRtcCase::Media | PublicRtcCase::TcpOpus => {
+                let tcp_only = matches!(case, PublicRtcCase::TcpOpus);
+                if !tcp_only {
+                    prove_h264(&host, server, shards > 1)
+                        .await
+                        .context("WHIP/WHEP H.264")?;
+                }
                 let execution = if shards > 1 {
                     Some(execution_rx.recv().await.context("node runtime control")?)
                 } else {
                     None
                 };
-                audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref())
+                audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref(), tcp_only)
                     .await
                     .map_err(|error| anyhow::anyhow!("WHIP/WHEP Opus: {error:#}"))?;
             }

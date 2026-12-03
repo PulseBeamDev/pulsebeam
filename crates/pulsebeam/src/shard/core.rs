@@ -136,8 +136,9 @@ struct RegisteredRtc {
     joined: bool,
     retiring: bool,
     dependent_writers: Vec<crate::ice_tcp::WriterRetirement>,
-    pending_udp: Option<Box<RtcOutput>>,
+    pending_output: Option<Box<RtcOutput>>,
     udp_ticket: Option<Handoff>,
+    tcp_ticket: Option<(crate::ice_tcp::FlowRoute, Handoff)>,
     whep: Option<WhepRoute>,
 }
 
@@ -158,7 +159,6 @@ impl RegisteredRtc {
 struct RegisteredRtcPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
-    udp_only: bool,
     output: mailbox::Receiver<RtcMessage>,
     to_shard: mailbox::Sender<RtcMessage>,
     joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
@@ -172,6 +172,13 @@ struct RegisteredRtcPath {
     ready_udp: VecDeque<ParticipantHandle>,
 }
 
+#[derive(Default)]
+struct RtcOutputReady {
+    admissions:
+        arrayvec::ArrayVec<(ParticipantHandle, WhepAdmission), { RTC_OUTPUT_CAPACITY.get() }>,
+    tcp: arrayvec::ArrayVec<ParticipantHandle, REGISTERED_RTC_LIMIT>,
+}
+
 impl RegisteredRtcPath {
     fn live_owner(&mut self, handle: ParticipantHandle) -> Option<&mut RegisteredRtc> {
         self.owners.get_mut(handle).filter(|owner| owner.is_live())
@@ -179,7 +186,7 @@ impl RegisteredRtcPath {
 
     fn cancel_udp(&mut self, handle: ParticipantHandle) {
         if let Some(owner) = self.owners.get_mut(handle) {
-            owner.pending_udp = None;
+            owner.pending_output = None;
             owner.udp_ticket = None;
         }
         self.ready_udp.retain(|&key| key != handle);
@@ -191,11 +198,8 @@ impl RegisteredRtcPath {
         }
     }
 
-    fn absorb_output(
-        &mut self,
-        pipeline: &mut EventPipeline,
-    ) -> arrayvec::ArrayVec<(ParticipantHandle, WhepAdmission), { RTC_OUTPUT_CAPACITY.get() }> {
-        let mut admissions = arrayvec::ArrayVec::new();
+    fn absorb_output(&mut self, pipeline: &mut EventPipeline) -> RtcOutputReady {
+        let mut ready = RtcOutputReady::default();
         for _ in 0..RTC_OUTPUT_CAPACITY.get() {
             let Ok(message) = self.output.try_recv() else {
                 break;
@@ -225,17 +229,22 @@ impl RegisteredRtcPath {
                         owner.udp_ticket = Some(ticket);
                     }
                     if let Some(admission) = batch.admission.take() {
-                        admissions.push((who.handle, admission));
+                        ready.admissions.push((who.handle, admission));
                     }
-                    if batch.udp.is_empty() {
+                    if batch.tcp.is_some() {
+                        ready.tcp.push(who.handle);
+                    }
+                    if !batch.udp.is_empty() {
+                        self.ready_udp.push_back(who.handle);
+                    }
+                    if batch.udp.is_empty() && batch.tcp.is_none() {
                         owner.link.recycle(batch);
                     } else {
                         debug_assert!(
-                            owner.pending_udp.is_none(),
+                            owner.pending_output.is_none(),
                             "each owner has only one output credit"
                         );
-                        owner.pending_udp = Some(batch);
-                        self.ready_udp.push_back(who.handle);
+                        owner.pending_output = Some(batch);
                     }
                 }
                 RtcMessage::Batch(_) => {}
@@ -250,7 +259,7 @@ impl RegisteredRtcPath {
                 }
             }
         }
-        admissions
+        ready
     }
 
     fn stage_udp(&mut self) -> Option<ParticipantHandle> {
@@ -267,11 +276,11 @@ impl RegisteredRtcPath {
                 continue;
             };
             if !owner.is_live() {
-                owner.pending_udp = None;
+                owner.pending_output = None;
                 owner.udp_ticket = None;
                 continue;
             }
-            let Some(batch) = &mut owner.pending_udp else {
+            let Some(batch) = &mut owner.pending_output else {
                 continue;
             };
             while !udp.is_full() && udp.append_from(&mut batch.udp) {}
@@ -370,14 +379,12 @@ impl ShardCore {
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
-        udp_only: bool,
     ) {
         // One recyclable batch and one FIFO join marker per admitted owner.
         let (to_shard, output) = mailbox::bounded(RTC_OUTPUT_CAPACITY);
         self.execution.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
             registrar,
             worker,
-            udp_only,
             output,
             to_shard,
             joins: Default::default(),
@@ -1207,18 +1214,46 @@ impl ShardCore {
         if route.address.shard() != self.execution.shard_id {
             return;
         }
-        match &event {
+        match event {
             TcpIngress::WriteCompleted { completion, .. } => {
-                self.execution.finish_tcp_write(route, completion.ticket);
-            }
-            TcpIngress::Closed { completions, .. } => {
-                for completion in completions {
-                    self.execution.finish_tcp_write(route, completion.ticket);
+                if self.execution.finish_tcp_write(route, completion.ticket) {
+                    self.execution
+                        .dispatch_rtc_ingress(RtcIngress::Write(RtcWriteResult::Tcp {
+                            route,
+                            completion,
+                        }));
                 }
             }
-            _ => {}
+            TcpIngress::Closed {
+                mut completions, ..
+            } => {
+                let registered = self
+                    .execution
+                    .registry
+                    .resolve_transport(route.address)
+                    .is_some_and(|handle| {
+                        self.execution
+                            .registered_rtc_path
+                            .as_ref()
+                            .is_some_and(|path| path.owners.contains_key(handle))
+                    });
+                completions.retain(|completion| {
+                    let exact = self.execution.finish_tcp_write(route, completion.ticket);
+                    if exact && registered {
+                        self.execution.dispatch_rtc_ingress(RtcIngress::Write(
+                            RtcWriteResult::Tcp {
+                                route,
+                                completion: *completion,
+                            },
+                        ));
+                    }
+                    exact && !registered
+                });
+                self.execution
+                    .dispatch_rtc_ingress(RtcIngress::TcpClosed { route, completions });
+            }
+            _ => self.execution.dispatch_rtc_ingress(event.into()),
         }
-        self.execution.dispatch_rtc_ingress(event.into());
     }
 
     pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
@@ -1479,8 +1514,7 @@ impl ShardExecution {
             .is_some_and(|owner| match promotion {
                 RtcPromotion::Whip(source) => owner.can_register_whip_publisher(source),
                 RtcPromotion::Whep { binding, branch } => {
-                    path.udp_only
-                        && self.runtime.fabric_handoff_owner(branch, handle).is_some()
+                    self.runtime.fabric_handoff_owner(branch, handle).is_some()
                         && owner.can_register_whep(binding.publication, branch)
                 }
             })
@@ -1547,8 +1581,9 @@ impl ShardExecution {
                 joined: false,
                 retiring: false,
                 dependent_writers: Vec::new(),
-                pending_udp: None,
+                pending_output: None,
                 udp_ticket: None,
+                tcp_ticket: None,
                 whep,
             },
         );
@@ -1572,9 +1607,12 @@ impl ShardExecution {
         if path.lost_owner.is_some() {
             return;
         }
-        let admissions = path.absorb_output(&mut self.pipeline);
-        for (destination, admission) in admissions {
+        let ready = path.absorb_output(&mut self.pipeline);
+        for (destination, admission) in ready.admissions {
             self.settle_whep_admission(destination, admission);
+        }
+        for handle in ready.tcp {
+            self.submit_registered_tcp(handle, unix_now);
         }
         for _ in 0..REGISTERED_RTC_LIMIT {
             let Some(path) = &mut self.registered_rtc_path else {
@@ -1600,17 +1638,74 @@ impl ShardExecution {
             for completion in submission.completions {
                 if let Some(ticket) = completion.permit
                     && owner.udp_ticket == Some(ticket)
-                    && let Some(batch) = &mut owner.pending_udp
+                    && let Some(batch) = &mut owner.pending_output
                 {
                     owner.udp_ticket = None;
-                    debug_assert!(batch.udp_completion.is_none());
-                    batch.udp_completion = Self::media_submission_result(completion);
+                    debug_assert!(batch.write_completion.is_none());
+                    batch.write_completion = Self::media_submission_result(completion);
                 }
             }
             if drained {
                 self.recycle_submitted_rtc_udp(handle);
             } else {
                 break;
+            }
+        }
+    }
+
+    fn submit_registered_tcp(&mut self, handle: ParticipantHandle, unix_now: Option<u64>) {
+        use pulsebeam_runtime::net::tcp::{WriteCompletion, WriteOutcome};
+        let Some(owner) = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.live_owner(handle))
+        else {
+            return;
+        };
+        let Some(write) = owner
+            .pending_output
+            .as_mut()
+            .and_then(|batch| batch.tcp.take())
+        else {
+            return;
+        };
+        let route = write.route;
+        let ticket = write.ticket;
+        owner.tcp_ticket = Some((route, ticket));
+        let authorized = Self::authorize_media_handoff(
+            &self.runtime,
+            &mut self.registry,
+            ticket,
+            unix_now,
+            Some(owner),
+        );
+        if let Some(retirement) = authorized.then(|| write.submit()).flatten() {
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("rtc_whep_tcp_enqueued");
+            self.tcp_writes.insert(
+                ticket.destination,
+                ActiveTcpWrite {
+                    route,
+                    ticket,
+                    retirement,
+                },
+            );
+        } else {
+            owner.tcp_ticket = None;
+            if let Some(batch) = &mut owner.pending_output {
+                batch.write_completion = Some(RtcWriteResult::Tcp {
+                    route,
+                    completion: WriteCompletion {
+                        ticket,
+                        outcome: WriteOutcome::Cancelled,
+                    },
+                });
+            }
+        }
+        if let Some(batch) = owner.pending_output.take_if(|batch| batch.udp.is_empty()) {
+            owner.link.recycle(batch);
+            if let Some(branch) = owner.whep.as_ref().and_then(|whep| whep.branch) {
+                self.queue_whep_offer(handle, branch, Instant::now());
             }
         }
     }
@@ -1623,13 +1718,13 @@ impl ShardExecution {
         let Some(owner) = path.owners.get_mut(handle) else {
             return;
         };
-        if let Some(batch) = owner.pending_udp.take_if(|batch| batch.udp.is_empty()) {
+        if let Some(batch) = owner.pending_output.take_if(|batch| batch.udp.is_empty()) {
             debug_assert!(owner.udp_ticket.is_none());
             owner.link.recycle(batch);
             if let Some(branch) = owner.whep.as_ref().and_then(|whep| whep.branch) {
                 self.queue_whep_offer(handle, branch, Instant::now());
             }
-        } else if owner.pending_udp.is_some() {
+        } else if owner.pending_output.is_some() {
             path.ready_udp.push_back(handle);
         }
     }
@@ -1682,15 +1777,26 @@ impl ShardExecution {
         }
     }
 
-    fn finish_tcp_write(&mut self, route: crate::ice_tcp::FlowRoute, ticket: Handoff) {
-        if route.address == ticket.destination
-            && self
+    fn finish_tcp_write(&mut self, route: crate::ice_tcp::FlowRoute, ticket: Handoff) -> bool {
+        if route.address != ticket.destination
+            || !self
                 .tcp_writes
                 .get(&ticket.destination)
                 .is_some_and(|active| active.route == route && active.ticket == ticket)
         {
-            self.tcp_writes.remove(&ticket.destination);
+            return false;
         }
+        self.tcp_writes.remove(&ticket.destination);
+        if let Some(handle) = self.registry.resolve_transport(route.address)
+            && let Some(owner) = self
+                .registered_rtc_path
+                .as_mut()
+                .and_then(|path| path.owners.get_mut(handle))
+            && owner.tcp_ticket == Some((route, ticket))
+        {
+            owner.tcp_ticket = None;
+        }
+        true
     }
 
     pub(super) fn fence_tcp_writes(&mut self) -> Vec<crate::ice_tcp::WriterRetirement> {
@@ -1698,13 +1804,18 @@ impl ShardExecution {
         self.tcp_writes
             .values()
             .filter_map(|active| {
+                let registered = self
+                    .registry
+                    .resolve_transport(active.route.address)
+                    .and_then(|handle| self.registered_rtc_path.as_ref()?.owners.get(handle))
+                    .filter(|owner| owner.tcp_ticket == Some((active.route, active.ticket)));
                 if active.retirement.is_retired()
                     || Self::authorize_media_handoff(
                         &self.runtime,
                         &mut self.registry,
                         active.ticket,
                         unix_now,
-                        None,
+                        registered,
                     )
                 {
                     return None;
@@ -1788,7 +1899,10 @@ impl ShardExecution {
         if let Some(owner) = registered {
             return owner.is_live()
                 && owner.who.handle == receiver
-                && owner.udp_ticket == Some(handoff)
+                && (owner.udp_ticket == Some(handoff)
+                    || owner.tcp_ticket.is_some_and(|(route, ticket)| {
+                        route.address == handoff.destination && ticket == handoff
+                    }))
                 && owner.whep.as_ref().is_some_and(|whep| {
                     whep.branch == Some(handoff.branch) && whep.authority.authorizes_now()
                 });
@@ -4313,7 +4427,8 @@ impl ShardExecution {
             return;
         };
         if owner.is_live()
-            && owner.pending_udp.is_none()
+            && owner.pending_output.is_none()
+            && owner.tcp_ticket.is_none()
             && let Some(whep) = &mut owner.whep
             && owner.link.send(RtcControl::Rtp(Box::new(WhepOffer {
                 branch,
@@ -4816,6 +4931,7 @@ impl ShardExecution {
 
     fn dispatch_rtc_ingress(&mut self, input: RtcIngress) {
         let during_submission = matches!(&input, RtcIngress::Write(RtcWriteResult::Udp { .. }));
+        let write_completed = matches!(&input, RtcIngress::Write(_));
         let destination = input.destination();
         debug_assert_eq!(destination.shard(), self.shard_id);
         let Some(key) = self.registry.resolve_transport(destination) else {
@@ -4824,6 +4940,10 @@ impl ShardExecution {
         if let Some(owner) = self.registered_rtc(key) {
             if !owner.ingress(input) {
                 record_routing_drop("transport", "rtc_owner", "local");
+            } else if write_completed
+                && let Some(branch) = self.registered_whep(key).and_then(|whep| whep.branch)
+            {
+                self.queue_whep_offer(key, branch, Instant::now());
             }
             return;
         }

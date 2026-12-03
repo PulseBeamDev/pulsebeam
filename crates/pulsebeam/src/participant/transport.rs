@@ -20,7 +20,9 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
-use crate::ice_tcp::{FlowRoute, TcpFlow, TcpFlowId, TcpIngress, TcpPacket, WriterRetirement};
+use crate::ice_tcp::{
+    FlowRoute, PreparedTcpWrite, TcpFlow, TcpFlowId, TcpIngress, TcpPacket, WriterRetirement,
+};
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
@@ -272,11 +274,9 @@ struct ScopedMedia {
     tcp_flow: Option<TcpFlowId>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HandoffDispatch {
-    Reject,
-    Inline,
-    UdpOnly,
+pub(crate) enum PreparedHandoff {
+    Udp,
+    Tcp(Box<PreparedTcpWrite>),
 }
 
 struct InputObservation {
@@ -607,65 +607,73 @@ impl RtcDriver {
         handoff: Handoff,
         authorized: bool,
     ) -> Option<(FlowRoute, WriterRetirement)> {
-        let dispatch = if authorized {
-            HandoffDispatch::Inline
-        } else {
-            HandoffDispatch::Reject
+        if !authorized {
+            if self.take_scoped_handoff(handoff).is_some() {
+                self.resolve_handoff(handoff.id, false);
+            }
+            return None;
+        }
+        let PreparedHandoff::Tcp(write) = self.prepare_handoff(handoff)? else {
+            return None;
         };
-        self.dispatch_scoped(handoff, dispatch)
+        let route = write.route;
+        if let Some(retirement) = write.submit() {
+            return Some((route, retirement));
+        }
+        self.retire_tcp_flow(route);
+        self.complete_tcp_write(
+            route,
+            WriteCompletion {
+                ticket: handoff,
+                outcome: WriteOutcome::Cancelled,
+            },
+        );
+        None
     }
 
-    pub(super) fn stage_udp_handoff(&mut self, handoff: Handoff) -> bool {
-        self.dispatch_scoped(handoff, HandoffDispatch::UdpOnly);
-        self.pending_udp_write == Some(handoff)
-    }
-
-    fn dispatch_scoped(
-        &mut self,
-        handoff: Handoff,
-        dispatch: HandoffDispatch,
-    ) -> Option<(FlowRoute, WriterRetirement)> {
-        let scoped = self.scoped_media.take_if(|media| {
+    fn take_scoped_handoff(&mut self, handoff: Handoff) -> Option<ScopedMedia> {
+        self.scoped_media.take_if(|media| {
             handoff.destination == self.ingress
                 && media.id == handoff.id
                 && media.branch == handoff.branch
                 && media.ingress == handoff.ingress
-        })?;
-        if dispatch == HandoffDispatch::Reject || !self.rtc.handoff_pending(handoff.id) {
-            self.resolve_handoff(handoff.id, false);
-            return None;
-        }
-        match scoped.transmit.target {
-            TransmitTarget::Udp { remote, .. } => {
-                if self.udp_packets.push_with_handoff(
-                    remote,
-                    scoped.transmit.payload.to_vec(),
-                    Some(handoff),
-                ) {
-                    self.pending_udp_write = Some(handoff);
-                } else {
-                    self.resolve_handoff(handoff.id, false);
+        })
+    }
+
+    pub(super) fn prepare_handoff(&mut self, handoff: Handoff) -> Option<PreparedHandoff> {
+        let scoped = self.take_scoped_handoff(handoff)?;
+        if self.rtc.handoff_pending(handoff.id) {
+            match scoped.transmit.target {
+                TransmitTarget::Udp { remote, .. } => {
+                    if self.udp_packets.push_with_handoff(
+                        remote,
+                        scoped.transmit.payload.to_vec(),
+                        Some(handoff),
+                    ) {
+                        self.pending_udp_write = Some(handoff);
+                        return Some(PreparedHandoff::Udp);
+                    }
                 }
-            }
-            TransmitTarget::IceTcp { remote, .. } if dispatch == HandoffDispatch::Inline => {
-                let queued = tcp_frame_payload(&scoped.transmit.payload)
-                    .filter(|payload| !payload.is_empty())
-                    .and_then(|payload| {
-                        self.send_tcp(remote, scoped.tcp_flow, payload, Some(handoff))
-                    });
-                if let Some(route) = queued {
-                    self.pending_tcp_write = Some((route, handoff));
-                    return self
+                TransmitTarget::IceTcp { local, remote } => {
+                    let write = self
                         .tcp_flows
-                        .get(&route.remote)
-                        .map(|flow| (route, flow.retirement()));
+                        .get(&remote)
+                        .filter(|flow| {
+                            flow.route.local == local && Some(flow.route.id) == scoped.tcp_flow
+                        })
+                        .zip(
+                            tcp_frame_payload(&scoped.transmit.payload)
+                                .filter(|payload| !payload.is_empty()),
+                        )
+                        .and_then(|(flow, payload)| flow.prepare_write(payload, handoff));
+                    if let Some(write) = write {
+                        self.pending_tcp_write = Some((write.route, handoff));
+                        return Some(PreparedHandoff::Tcp(Box::new(write)));
+                    }
                 }
-                self.resolve_handoff(handoff.id, false);
-            }
-            TransmitTarget::IceTcp { .. } => {
-                self.resolve_handoff(handoff.id, false);
             }
         }
+        self.resolve_handoff(handoff.id, false);
         None
     }
 
@@ -688,7 +696,6 @@ impl RtcDriver {
         remote: SocketAddr,
         flow: Option<TcpFlowId>,
         payload: &[u8],
-        receipt: Option<Handoff>,
     ) -> Option<FlowRoute> {
         let Some(handle) = self
             .tcp_flows
@@ -700,7 +707,7 @@ impl RtcDriver {
             return None;
         };
         let route = handle.route;
-        if handle.try_send_frame(payload, receipt) {
+        if handle.try_send_frame(payload, None) {
             return Some(route);
         }
         tracing::debug!(%remote, id = ?route.id, "ICE-TCP egress full or closed; retiring flow");
@@ -864,7 +871,7 @@ impl RtcDriver {
                             Some(payload) => {
                                 // Deferred replies belong to the original socket, even after EOF.
                                 let flow = self.tcp_flow_for(local, remote);
-                                let _ = self.send_tcp(remote, flow, payload, None);
+                                let _ = self.send_tcp(remote, flow, payload);
                             }
                             None => self.rtc.abort(),
                         }

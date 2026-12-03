@@ -163,6 +163,20 @@ pub(crate) struct TcpFlow {
     max_frame_bytes: usize,
 }
 
+pub(crate) struct PreparedTcpWrite {
+    pub(crate) route: FlowRoute,
+    pub(crate) ticket: Handoff,
+    frame: WriteFrame<Handoff>,
+    outbound: mpsc::Sender<WriteFrame<Handoff>>,
+    retirement: WriterRetirement,
+}
+
+impl PreparedTcpWrite {
+    pub(crate) fn submit(self) -> Option<WriterRetirement> {
+        submit_frame(&self.outbound, &self.retirement.cancel, self.frame).then_some(self.retirement)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WriterRetirement {
     cancel: CancellationToken,
@@ -233,20 +247,49 @@ impl TcpFlow {
         self.try_send_frame(packet, None)
     }
 
-    pub(crate) fn try_send_frame(&self, packet: &[u8], ticket: Option<Handoff>) -> bool {
-        if packet.len() > self.max_frame_bytes
-            || self.cancel.is_cancelled()
-            || self
-                .outbound
-                .try_send(WriteFrame::new(packet.to_vec(), ticket))
-                .is_err()
-        {
+    pub(crate) fn prepare_write(&self, packet: &[u8], ticket: Handoff) -> Option<PreparedTcpWrite> {
+        if ticket.destination != self.route.address || !self.is_open() {
+            return None;
+        }
+        if packet.len() > self.max_frame_bytes {
             self.cancel.cancel();
-            metrics::counter!("ice_tcp_egress_close", "reason" => "full_or_closed").increment(1);
+            metrics::counter!("ice_tcp_egress_close", "reason" => "frame_too_large").increment(1);
+            return None;
+        }
+        Some(PreparedTcpWrite {
+            route: self.route,
+            ticket,
+            frame: WriteFrame::new(packet.to_vec(), Some(ticket)),
+            outbound: self.outbound.clone(),
+            retirement: self.retirement(),
+        })
+    }
+
+    pub(crate) fn try_send_frame(&self, packet: &[u8], ticket: Option<Handoff>) -> bool {
+        if packet.len() > self.max_frame_bytes {
+            self.cancel.cancel();
+            metrics::counter!("ice_tcp_egress_close", "reason" => "frame_too_large").increment(1);
             return false;
         }
-        true
+        submit_frame(
+            &self.outbound,
+            &self.cancel,
+            WriteFrame::new(packet.to_vec(), ticket),
+        )
     }
+}
+
+fn submit_frame(
+    outbound: &mpsc::Sender<WriteFrame<Handoff>>,
+    cancel: &CancellationToken,
+    frame: WriteFrame<Handoff>,
+) -> bool {
+    if cancel.is_cancelled() || outbound.try_send(frame).is_err() {
+        cancel.cancel();
+        metrics::counter!("ice_tcp_egress_close", "reason" => "full_or_closed").increment(1);
+        return false;
+    }
+    true
 }
 
 impl Drop for TcpFlow {

@@ -99,7 +99,15 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
             ingress: None,
             id: 7,
         };
-        assert!(flow.try_send_frame(b"reply", Some(ticket)));
+        let prepared = flow.prepare_write(b"reply", ticket).unwrap();
+        assert_eq!(prepared.route, route);
+        assert_eq!(prepared.ticket, ticket);
+        assert!(
+            pulsebeam_runtime::time::timeout(Duration::from_millis(1), read.recv())
+                .await
+                .is_err()
+        );
+        assert!(prepared.submit().is_some());
         assert_eq!(&read.recv().await.unwrap().unwrap()[..], b"reply");
         let Some(TcpIngress::WriteCompleted {
             route: completed,
@@ -116,6 +124,9 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
                 outcome: tcp::WriteOutcome::Written
             }
         );
+        let stale = flow
+            .prepare_write(b"stale", Handoff { id: 8, ..ticket })
+            .unwrap();
         let retirement = flow.retirement();
         assert!(!retirement.is_retired());
         retirement.cancel();
@@ -147,6 +158,7 @@ fn first_stun_is_delivered_once_and_ack_fences_following_frames() {
         assert_eq!(flow.route.address, route.address);
         assert_ne!(flow.route.id, route.id);
         reply.send(true).unwrap();
+        assert!(stale.submit().is_none());
         assert!(flow.try_send(b"fresh"));
         let mut wire = [0; 7];
         client.read_exact(&mut wire).await.unwrap();

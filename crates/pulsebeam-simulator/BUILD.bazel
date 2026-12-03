@@ -124,6 +124,7 @@ test_suite(
 PUBLIC_RTC_CASES = {
     "same_shard": "tests::native_state::sdp::public_rtc_same_shard",
     "cross_shard": "tests::native_state::sdp::public_rtc_cross_shard",
+    "ice_tcp": "tests::native_state::sdp::public_rtc_ice_tcp",
     "regional": "tests::native_runtime::provisioned::public_rtc::public_rtc_regional",
 }
 

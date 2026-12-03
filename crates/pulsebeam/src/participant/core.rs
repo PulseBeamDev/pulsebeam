@@ -686,8 +686,11 @@ impl Connection {
         self.transport.dispatch_handoff(handoff, authorized)
     }
 
-    pub(crate) fn stage_udp_handoff(&mut self, handoff: Handoff) -> bool {
-        self.transport.stage_udp_handoff(handoff)
+    pub(crate) fn prepare_handoff(
+        &mut self,
+        handoff: Handoff,
+    ) -> Option<super::transport::PreparedHandoff> {
+        self.transport.prepare_handoff(handoff)
     }
 
     pub(crate) fn network_pending(&self) -> bool {
@@ -1205,6 +1208,7 @@ impl Connection {
                 .is_some_and(|output| output.leg.committed_branch() == Some(branch))
             && !self.network_pending()
             && !self.transport.awaiting_udp_write()
+            && !self.transport.awaiting_tcp_write()
     }
 
     pub(crate) fn acquire_whep_authority(&mut self) -> Option<MediaAuthority> {

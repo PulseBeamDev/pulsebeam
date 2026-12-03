@@ -660,12 +660,14 @@ pub(super) async fn prove_whip_whep_opus(
     server: IpAddr,
     shards: usize,
     execution: Option<&pulsebeam_runtime::rt::MigrationHandle>,
+    tcp_only: bool,
 ) -> anyhow::Result<()> {
     use pulsebeam_rtc_simulation::{CryptoOptions, RtcConfiguration};
     let cross_shard = shards > 1;
     let registered_before = pulsebeam::sim_metrics::routing_counter("rtc_publisher_registered");
     let whep_registered_before = pulsebeam::sim_metrics::routing_counter("rtc_whep_registered");
     let whep_admitted_before = pulsebeam::sim_metrics::routing_counter("rtc_whep_rtp_admitted");
+    let whep_tcp_before = pulsebeam::sim_metrics::routing_counter("rtc_whep_tcp_enqueued");
     let factory = host.raw_peer_factory(None)?;
 
     let peer_config = || {
@@ -867,12 +869,19 @@ pub(super) async fn prove_whip_whep_opus(
         "WHIP-to-WHEP Fabric route {route}: {frames} frames, {} Fabric enqueues, UDP {udp:?}",
         counter("fabric_whep_rtp_enqueued").saturating_sub(before)
     );
-    anyhow::ensure!(
-        [udp.sent, udp.received]
-            .into_iter()
-            .all(|bytes| (31..=1_232).contains(&bytes)),
-        "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
-    );
+    if tcp_only {
+        anyhow::ensure!(
+            counter("rtc_whep_tcp_enqueued") > whep_tcp_before && udp.received == 0,
+            "expected protected WHEP egress on its registered ICE-TCP flow, not UDP {udp:?}"
+        );
+    } else {
+        anyhow::ensure!(
+            [udp.sent, udp.received]
+                .into_iter()
+                .all(|bytes| (31..=1_232).contains(&bytes)),
+            "protected WHIP/WHEP Opus exceeded the UDP limit or was not observed: {udp:?}",
+        );
+    }
 
     anyhow::ensure!(
         counter("rtc_publisher_registered").saturating_sub(registered_before)

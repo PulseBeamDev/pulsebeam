@@ -14,12 +14,12 @@ use pulsebeam_runtime::{
 
 use crate::{
     clock::reference::Snapshot,
-    ice_tcp::WriterRetirement,
+    ice_tcp::{PreparedTcpWrite, WriterRetirement},
     participant::{
         Connection, ConnectionTurn, ParticipantInput,
         batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
-        transport::{RtcIngress, RtcWriteResult},
+        transport::{PreparedHandoff, RtcIngress, RtcWriteResult},
     },
 };
 
@@ -38,7 +38,6 @@ const PUBLICATIONS_PER_TURN: usize = 128;
 
 pub(super) enum RtcControl {
     Input(ParticipantInput),
-    Write(RtcWriteResult),
     Effect(ApplyEffect),
     Fence(crate::shard::router::FabricSourceHandle),
     BindWhep {
@@ -76,7 +75,8 @@ pub(super) struct RtcOutput {
     pub(super) udp: OwnedPacketQueue,
     pub(super) ticket: Option<Handoff>,
     pub(super) admission: Option<WhepAdmission>,
-    pub(super) udp_completion: Option<RtcWriteResult>,
+    pub(super) tcp: Option<Box<PreparedTcpWrite>>,
+    pub(super) write_completion: Option<RtcWriteResult>,
     pub(super) terminal: bool,
 }
 
@@ -97,6 +97,7 @@ impl NetworkEgress for RtcOutput {
 pub(super) struct RtcLink {
     ingress: mailbox::Sender<RtcIngress>,
     control: mailbox::Sender<RtcControl>,
+    writes: mailbox::Sender<RtcWriteResult>,
     recycle: mailbox::Sender<Box<RtcOutput>>,
     stop: CancellationToken,
     writers: Vec<WriterRetirement>,
@@ -113,6 +114,8 @@ impl RtcLink {
     ) -> io::Result<(Self, RunnableJoin)> {
         let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
         let (control, commands) = mailbox::bounded(INPUT_CAPACITY);
+        // RTC offers at most one protected handoff at a time.
+        let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
         let (recycle, return_path) = mailbox::bounded(NonZeroUsize::MIN);
         let stop = CancellationToken::new();
         let mut writers = Vec::new();
@@ -124,6 +127,7 @@ impl RtcLink {
                 connection,
                 inbox,
                 commands,
+                write_results,
                 return_path,
                 output,
                 batch: Some(Box::new(RtcOutput {
@@ -132,7 +136,8 @@ impl RtcLink {
                     udp: OwnedPacketQueue::with_capacity(1),
                     ticket: None,
                     admission: None,
-                    udp_completion: None,
+                    tcp: None,
+                    write_completion: None,
                     terminal: false,
                 })),
                 clock,
@@ -145,6 +150,7 @@ impl RtcLink {
             Self {
                 ingress,
                 control,
+                writes,
                 recycle,
                 stop,
                 writers,
@@ -155,7 +161,11 @@ impl RtcLink {
 
     pub(super) fn ingress(&mut self, input: RtcIngress) -> bool {
         if let RtcIngress::Write(result) = input {
-            return self.send(RtcControl::Write(result));
+            let accepted = self.writes.try_send(result).is_ok();
+            if !accepted {
+                self.stop();
+            }
+            return accepted;
         }
         let discardable = matches!(&input, RtcIngress::Udp { .. } | RtcIngress::AdoptTcp { .. });
         let retirement = match &input {
@@ -197,6 +207,7 @@ impl RtcLink {
         self.stop.cancel();
         self.ingress.close();
         self.control.close();
+        self.writes.close();
         self.recycle.close();
         for writer in &self.writers {
             writer.cancel();
@@ -212,6 +223,7 @@ struct RtcOwner {
     connection: Connection,
     inbox: mailbox::Receiver<RtcIngress>,
     commands: mailbox::Receiver<RtcControl>,
+    write_results: mailbox::Receiver<RtcWriteResult>,
     return_path: mailbox::Receiver<Box<RtcOutput>>,
     output: mailbox::Sender<RtcMessage>,
     batch: Option<Box<RtcOutput>>,
@@ -257,8 +269,14 @@ impl RunnableService for RtcOwner {
         let completed_write = self
             .batch
             .as_mut()
-            .and_then(|batch| batch.udp_completion.take())
+            .and_then(|batch| batch.write_completion.take())
             .is_some_and(|result| self.connection.accept_ingress(RtcIngress::Write(result)));
+        let write_ready = std::pin::pin!(self.write_results.readable()).poll(cx);
+        let completed_write =
+            completed_write
+                || self.write_results.try_recv().ok().is_some_and(|result| {
+                    self.connection.accept_ingress(RtcIngress::Write(result))
+                });
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
         if !completed_write
@@ -270,6 +288,7 @@ impl RunnableService for RtcOwner {
         }
         if matches!(control_ready, Poll::Ready(false))
             || matches!(network_ready, Poll::Ready(false))
+            || matches!(write_ready, Poll::Ready(false))
         {
             return Poll::Ready(Ok(()));
         }
@@ -279,9 +298,6 @@ impl RunnableService for RtcOwner {
             };
             match command {
                 RtcControl::Input(input) => self.connection.input(input),
-                RtcControl::Write(result) => {
-                    self.connection.accept_ingress(RtcIngress::Write(result));
-                }
                 RtcControl::Effect(effect) => {
                     if self.connection.apply_routed_effect(effect).is_some() {
                         return Poll::Ready(Err(io::Error::other(
@@ -355,14 +371,13 @@ impl RunnableService for RtcOwner {
                 batch.terminal = true;
             }
             ConnectionTurn::ProtectedWrite { ticket, .. } => {
-                // Staging UDP does not submit it. The shard checks the
-                // ticket at the socket; scoped TCP stays inline.
-                self.wake = if self.connection.stage_udp_handoff(ticket) {
-                    batch.ticket = Some(ticket);
-                    None
-                } else {
-                    Some(Instant::now())
-                };
+                // The execution owner prepares bytes; the shard still authorizes submission.
+                self.wake = None;
+                match self.connection.prepare_handoff(ticket) {
+                    Some(PreparedHandoff::Udp) => batch.ticket = Some(ticket),
+                    Some(PreparedHandoff::Tcp(write)) => batch.tcp = Some(write),
+                    None => self.wake = Some(Instant::now()),
+                }
             }
             ConnectionTurn::WaitingForWrite => self.wake = None,
         }
@@ -370,6 +385,7 @@ impl RunnableService for RtcOwner {
         if self.exited
             || batch.admission.is_some()
             || batch.events.has_pending()
+            || batch.tcp.is_some()
             || !batch.udp.is_empty()
         {
             return self.publish(cx, io);
