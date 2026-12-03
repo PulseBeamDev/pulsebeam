@@ -877,14 +877,14 @@ mod tests {
 
         use crate::{
             records::{Accepted, encode_admit_result},
-            transport::{self, UDP_PAYLOAD_BYTES, listener::Listener},
+            transport::{UDP_PAYLOAD_BYTES, listener::Listener, noq_peer, routing},
         };
         use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
         use tokio::{net::UdpSocket, time};
 
         let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
         let config = ClientTls::from_der([identity.cert.der()]).unwrap();
-        let tls = transport::server_config(
+        let tls = noq_peer::server_config(
             vec![identity.cert.der().clone()],
             PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
             Arc::new(DefaultTimeProvider),
@@ -896,7 +896,7 @@ mod tests {
         let address = server.local_addr().unwrap();
         let mut admit = dial_effect();
         admit.placement.port = NonZeroU16::new(address.port()).unwrap();
-        let dcid = transport::routing::mint(0);
+        let dcid = routing::mint(0);
         admit.placement.initial_dcid = dcid;
         let generation = admit.generation;
         let mut client = udp::UdpAssociation::connect(

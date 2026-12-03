@@ -5,7 +5,7 @@ use noq_proto::{
     Connection, DatagramEvent, EcnCodepoint, Endpoint, FourTuple, ServerConfig, Transmit,
 };
 
-pub use noq_proto::ConnectionHandle;
+use noq_proto::ConnectionHandle;
 use pulsebeam_core::fabric::Profile;
 
 use crate::data_bindings::FabricOffer;
@@ -14,10 +14,10 @@ use crate::frame::{Kind, Phase};
 use crate::records::Admit;
 
 use super::control::{ControlStream, Read};
-use super::{
-    PacketScheduler, Readiness, UDP_PAYLOAD_BYTES, close, data_readiness, endpoint,
-    forward_endpoint_event, service_timeout,
+use super::noq_peer::{
+    PacketScheduler, close, data_readiness, endpoint, forward_endpoint_event, service_timeout,
 };
+use super::{Readiness, UDP_PAYLOAD_BYTES};
 
 const MAX_PRE_ADMISSION: usize = 64;
 const MAX_CONNECTIONS: usize = 256;
@@ -111,8 +111,9 @@ impl Listener {
         Ok(Self::with_endpoint(endpoint(Some(config))?))
     }
 
+    #[cfg(all(feature = "portable-scalar", not(feature = "sim")))]
     pub fn on_shard(config: ServerConfig, shard: u16) -> Result<Self, noq_proto::ConfigError> {
-        Ok(Self::with_endpoint(super::endpoint_on_shard(
+        Ok(Self::with_endpoint(super::noq_peer::endpoint_on_shard(
             config, shard,
         )?))
     }
@@ -127,14 +128,11 @@ impl Listener {
         }
     }
 
-    pub fn association_count(&self) -> usize {
-        self.ready.len()
-    }
-
     pub fn begin_turn(&mut self) {
         self.remaining = self.ready.len().min(POLL_BUDGET);
     }
 
+    #[cfg(all(feature = "portable-scalar", not(feature = "sim")))]
     pub fn deadline(&self) -> Option<Instant> {
         self.peers
             .values()
@@ -152,10 +150,6 @@ impl Listener {
                 .flatten()
             })
             .min()
-    }
-
-    pub fn get(&mut self, handle: ConnectionHandle) -> Option<&mut Association> {
-        self.peers.get_mut(&handle)
     }
 
     /// Call only after successful controller commit and admission-result write.

@@ -5,13 +5,13 @@ use pulsebeam_udp::{ReceivedDatagram, SendStop, UdpSocket};
 
 use crate::{
     quiche_driver::{ClientConfig, ConnectionDriver, ConnectionId, Error, Output, Submission},
+    quiche_edge::dispatch::PlacementCid,
     records::Datagram,
 };
 
 use super::{
     APPLICATION_DATAGRAM_BYTES, CONNECTION_ID_BYTES, DatagramAdmission, NativeDatagram,
-    UDP_PAYLOAD_BYTES, datagram_capacity, decode_native_datagram, framing,
-    routing::ROUTED_CID_BYTES, socket::Flush,
+    UDP_PAYLOAD_BYTES, datagram_capacity, decode_native_datagram, framing, socket::Flush,
 };
 
 pub mod admission;
@@ -35,7 +35,7 @@ impl ClientTransport {
         local: SocketAddr,
         remote: SocketAddr,
         authority: &str,
-        initial_dcid: [u8; ROUTED_CID_BYTES],
+        initial_dcid: PlacementCid,
     ) -> Result<Self, StartError> {
         let mut config =
             ClientConfig::new(tls.builder().map_err(StartError::Tls)?).map_err(StartError::Quic)?;

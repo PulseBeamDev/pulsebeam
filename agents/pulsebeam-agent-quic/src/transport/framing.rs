@@ -5,12 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 use noq_proto::Connection;
 use pulsebeam_core::fabric::packet::MAX_PACKET_BYTES;
 
 use crate::records::{PacketFrame, PacketFraming};
 
-use super::{APPLICATION_DATAGRAM_BYTES, DatagramAdmission, PacketScheduler};
+#[cfg(test)]
+use super::noq_peer::PacketScheduler;
+use super::{APPLICATION_DATAGRAM_BYTES, DatagramAdmission};
 
 const MAX_ACTIVE: usize = 4;
 const MAX_SLICES: usize = 16;
@@ -33,7 +36,7 @@ pub enum SendProgress {
     Idle,
     Deferred(DatagramAdmission),
     Partial,
-    /// Every frame has entered the Noq queue. This is not a delivery receipt.
+    /// Every frame has entered the transport queue. This is not a delivery receipt.
     Admitted,
 }
 
@@ -95,7 +98,8 @@ impl Sender {
 
     /// Offer at most one DATAGRAM. The scheduler checks Noq admission but
     /// does not influence this binding's fixed Whole/Slice boundaries.
-    pub fn offer(
+    #[cfg(test)]
+    pub(super) fn offer(
         &mut self,
         scheduler: &mut PacketScheduler,
         connection: &mut Connection,
@@ -352,20 +356,6 @@ impl Assembly {
         self.remaining = self.remaining.saturating_sub(data.len());
         Ok(self.remaining == 0)
     }
-}
-
-/// Pass the prefix and borrowed bytes to the active binding owner. Malformed
-/// or unbound input never creates reassembly state.
-pub fn read_frame<T>(
-    connection: &mut Connection,
-    receive: impl FnOnce(NonZeroU16, &[u8]) -> T,
-) -> Option<Result<T, ReceiveError>> {
-    let wire = connection.datagrams().recv()?;
-    Some(
-        PacketFrame::binding(&wire)
-            .map(|binding| receive(binding, &wire))
-            .ok_or(ReceiveError::Malformed),
-    )
 }
 
 #[cfg(test)]

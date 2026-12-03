@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use noq_proto::{Connection, Dir, ReadError, Side, StreamId, WriteError};
 
 use crate::{
@@ -190,15 +191,15 @@ impl ControlFrames {
     }
 }
 
-/// Compatibility adapter for the Noq listener and its witnesses. The quiche
-/// owner uses ControlFrames directly on stream zero.
+/// Noq test peer adapter for the production control framing.
+#[cfg(test)]
 pub struct ControlStream {
     id: StreamId,
     frames: ControlFrames,
 }
 
+#[cfg(test)]
 impl ControlStream {
-    #[cfg(test)]
     pub fn open(connection: &mut Connection) -> Result<Option<Self>, Error> {
         if connection.side() != Side::Client {
             return Err(Error::UnexpectedStream);

@@ -1,5 +1,16 @@
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
 use noq_proto::{EcnCodepoint, Transmit};
-use pulsebeam_udp::{BindOptions, Mode, SendStop, UdpSocket};
+use pulsebeam_udp::{BindOptions, Mode};
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
+use pulsebeam_udp::{SendStop, UdpSocket};
 use std::io;
 use std::net::SocketAddr;
 
@@ -7,7 +18,12 @@ use super::UDP_PAYLOAD_BYTES;
 
 /// One committed Noq transmit, stored with the logical owner rather than
 /// reactor-affine socket registration.
-pub struct Egress {
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
+pub(crate) struct Egress {
     bytes: Vec<u8>,
     pending: Option<Transmit>,
 }
@@ -33,13 +49,18 @@ pub async fn bind(address: SocketAddr) -> io::Result<pulsebeam_udp::BoundUdpSock
         options.nonfragmenting_max_datagram_bytes = std::num::NonZeroU16::new(UDP_PAYLOAD_BYTES);
         options.receive_ecn = true;
     } else {
-        // Without ancillary data or a DF option, cap Noq transmits in Egress
-        // and leave fragmentation policy to the OS. Never probe a larger size.
+        // Without ancillary data or a DF option, leave fragmentation policy
+        // to the OS. The QUIC owner never probes a larger size.
         options.mode = Mode::Scalar;
     }
     pulsebeam_udp::bind(options).await
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
 impl Default for Egress {
     fn default() -> Self {
         Self {
@@ -49,15 +70,12 @@ impl Default for Egress {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "sim", feature = "portable-scalar"))
+))]
 impl Egress {
-    pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    pub fn discard(&mut self) {
-        self.pending = None;
-    }
-
     /// Only invokes the encoder when egress has space. The closure writes the
     /// datagram directly into the slot used for nonblocking socket submission.
     pub fn stage(

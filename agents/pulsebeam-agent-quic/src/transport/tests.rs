@@ -6,13 +6,23 @@
 )]
 
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::num::NonZeroUsize;
+#[allow(
+    clippy::disallowed_types,
+    reason = "Noq peer fixtures use shared TLS clocks"
+)]
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use noq_proto::{ConnectionError, DatagramEvent, FourTuple, PathId};
-use rustls::pki_types::{PrivatePkcs8KeyDer, UnixTime};
+use noq_proto::{ConnectionError, ConnectionHandle, DatagramEvent, FourTuple, PathId};
+use rustls::{
+    RootCertStore,
+    pki_types::{PrivatePkcs8KeyDer, UnixTime},
+    time_provider::TimeProvider,
+};
 
-use super::*;
+use super::{noq_peer::*, *};
 
 #[derive(Debug)]
 struct Clock;
