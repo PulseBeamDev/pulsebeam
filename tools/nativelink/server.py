@@ -7,8 +7,8 @@ import json
 import os
 from pathlib import Path
 import shlex
-import stat
 
+import tls
 from config import make_config, port, positive
 from resources import cache_budget, machine_budget
 
@@ -53,19 +53,21 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--host-bin-file", required=True)
     parser.add_argument("--runtime-root-file", required=True)
-    parser.add_argument("--state", type=Path, default=Path.home() / ".cache/pulsebeam/nativelink/v1")
+    parser.add_argument("--state", type=Path, default=Path.home() / ".cache/pulsebeam/nativelink/manual")
     parser.add_argument("--cpu", type=positive)
     parser.add_argument("--memory-kb", type=positive)
     parser.add_argument("--cache-bytes", type=positive, help="eviction target per CAS tier; default: 10%% of the state filesystem")
     parser.add_argument("--reapi-port", type=port, default=50051)
     parser.add_argument("--worker-port", type=port, default=50061)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--tls-dir", type=Path, help="private directory containing CA, server and client credentials")
+    transport.add_argument("--manual-plaintext", action="store_true", help="allow unauthenticated loopback for an explicit foreground service")
     args = parser.parse_args()
     state = args.state.absolute()
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = state.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        parser.error("state must be an owned private directory (mode 0700), not a symlink")
     try:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tls.private_directory(state)
+        tls_dir = tls.validate_paths(args.tls_dir) if args.tls_dir is not None else None
         if args.cpu is None or args.memory_kb is None:
             cpu, memory_kb = machine_budget()
             args.cpu = cpu if args.cpu is None else args.cpu
@@ -74,11 +76,13 @@ def main():
             args.cache_bytes = cache_budget(state)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    lock = os.open(state / "server.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
+        lock = tls.open_private(state / "server.lock", os.O_CREAT | os.O_RDWR)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         parser.error("NativeLink is already using this state directory")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     host = Path(Path(args.host_bin_file).read_text().strip())
     runtime = Path(Path(args.runtime_root_file).read_text().strip())
     policy = runtime / "sandbox-policy.sha256"
@@ -90,7 +94,7 @@ def main():
     entrypoint.write_text(sandbox_script(host, work, runtime))
     entrypoint.chmod(0o700)
     config = make_config(str(state), args.cpu, args.memory_kb, 1, 1_048_576,
-                         args.reapi_port, args.worker_port, cache_bytes=args.cache_bytes)
+                         args.reapi_port, args.worker_port, cache_bytes=args.cache_bytes, tls_dir=tls_dir)
     worker = config["workers"][0]["local"]
     worker["entrypoint"] = str(entrypoint)
     worker["platform_properties"]["OSFamily"] = {"values": ["Linux"]}
@@ -99,11 +103,12 @@ def main():
     properties = config["schedulers"][0]["property_modifier"]["scheduler"]["cache_lookup"]["scheduler"]["simple"]["supported_platform_properties"]
     properties.update({"OSFamily": "exact", "pulsebeam-host-tools": "exact", "pulsebeam-runtime": "exact"})
     config_path = state / "config.json"
-    config_path.write_text(json.dumps(config, indent=2))
+    tls.atomic_write_private(config_path, json.dumps(config, indent=2))
     os.set_inheritable(lock, True)
-    print(f"NativeLink REAPI grpc://127.0.0.1:{args.reapi_port}, scheduler capacity {args.cpu} CPU / {args.memory_kb} KiB", flush=True)
+    scheme = "grpcs" if tls_dir is not None else "grpc"
+    print(f"NativeLink REAPI {scheme}://127.0.0.1:{args.reapi_port}, scheduler capacity {args.cpu} CPU / {args.memory_kb} KiB", flush=True)
     print(f"Cache eviction targets: {args.cache_bytes} bytes per CAS tier, {max(1, args.cache_bytes // 100)} bytes for action results", flush=True)
-    print(f"State: {state}. Stop with Ctrl-C. Trusted local clients only.", flush=True)
+    print(f"State: {state}. Stop with Ctrl-C.", flush=True)
     os.execve(os.path.abspath(args.binary), [args.binary, str(config_path)],
               {**os.environ, "PATH": str(host)})
 

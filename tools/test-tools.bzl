@@ -48,7 +48,7 @@ def _test_tools_impl(ctx):
         name = "contract_test_tools",
         nix_file = Label("//tools/host:test-tools.nix"),
         repository = "@nixpkgs",
-        build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/git", "bin/bash", "bin/readlink", "bin/stat", "bin/sha256sum", "bin/uname", "bin/mkdir", "bin/dirname", "bin/flock"])\n',
+        build_file_content = 'package(default_visibility = ["//visibility:public"])\nexports_files(["bin/git", "bin/bash", "bin/readlink", "bin/stat", "bin/sha256sum", "bin/uname", "bin/mkdir", "bin/dirname", "bin/flock", "bin/openssl"])\n',
     )
     nixpkgs_package(
         name = "codec_authoring_tools",
