@@ -1436,9 +1436,15 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             fanout.offer(at, at, u64::from(sequence), packet)
         }
     };
+    assert!(fanout.pop_live_readiness().is_none());
     for sequence in 0..count {
         let report = offer(&mut fanout, now, sequence, b"opaque").unwrap();
         assert_eq!(report.enqueued, 2);
+        if sequence == 0 {
+            assert_eq!(fanout.pop_live_readiness(), Some((left, slow)));
+        }
+        assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
+        assert!(fanout.pop_live_readiness().is_none());
         let fast_copy = fanout.take(now, right, fast).unwrap();
         assert_eq!(fast_copy.payload(), b"opaque");
         assert_eq!(
@@ -1461,6 +1467,8 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             ..Offers::default()
         }
     );
+    assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
+    assert!(fanout.pop_live_readiness().is_none());
     let fast_copy = fanout.take(now, right, fast).unwrap();
     assert_eq!(fast_copy.payload(), b"retry");
     let fast_payload = fast_copy.payload().as_ptr();
@@ -1513,6 +1521,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             ..Offers::default()
         }
     );
+    assert!(fanout.pop_live_readiness().is_none());
     assert!(fanout.take(retry_at, right, fast).is_none());
     for _ in 2..count {
         fanout.take(retry_at, left, slow).unwrap();
@@ -1534,6 +1543,14 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
         fanout.take(expires, left, slow).unwrap().payload(),
         b"fresh"
     );
+    assert!(fanout.retire_branch(left));
+    let replacement = fanout.install_branch(slow, emission()).unwrap();
+    assert_ne!(left, replacement);
+    assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
+    assert!(fanout.pop_live_readiness().is_none());
+    offer(&mut fanout, expires, successor + 1, b"replacement").unwrap();
+    assert_eq!(fanout.pop_live_readiness(), Some((replacement, slow)));
+    assert!(fanout.pop_live_readiness().is_none());
 }
 
 fn dd_switch_packet(

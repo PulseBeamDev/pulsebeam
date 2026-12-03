@@ -2185,6 +2185,19 @@ impl ShardRuntime {
             })
     }
 
+    pub(super) fn pop_fabric_live_readiness(
+        &mut self,
+        source: FabricSourceHandle,
+    ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
+        let fanout = &mut self.fabric_sources.get_mut(source)?.fanout;
+        while let Some((branch, subscriber)) = fanout.pop_live_readiness() {
+            if let Some(destination) = self.subscribers.participant(subscriber) {
+                return Some((FabricLocalBranch { source, branch }, destination));
+            }
+        }
+        None
+    }
+
     pub(super) fn retire_fabric_branch(
         &mut self,
         branch: FabricLocalBranch,

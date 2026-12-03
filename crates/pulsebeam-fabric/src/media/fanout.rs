@@ -304,6 +304,7 @@ pub struct SourceFanout {
     high: Option<u64>,
     fates: Retained<MediaFate>,
     branches: SlotMap<FabricBranchHandle, Branch>,
+    live_readiness: VecDeque<FabricBranchHandle>,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
@@ -385,6 +386,7 @@ struct Branch {
     admissions: LiveAdmissions,
     repairs: Option<Box<Repairs>>,
     queue: Cursor<Queued>,
+    live_ready_pending: bool,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
     dd_reset: Option<u64>,
@@ -423,6 +425,7 @@ impl Branch {
             admissions: LiveAdmissions::default(),
             repairs: None,
             queue: Cursor::new(QUEUE_PACKETS),
+            live_ready_pending: false,
             qualified_whole,
             filter,
             dd_reset: None,
@@ -446,6 +449,7 @@ impl SourceFanout {
             fates: Retained::default(),
             media_identity: None,
             branches: SlotMap::with_key(),
+            live_readiness: VecDeque::new(),
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
             expectations: None,
@@ -511,10 +515,12 @@ impl SourceFanout {
         if self.emission.includes(ExtensionKind::DependencyDescriptor) {
             self.evidence.get_or_insert_with(Box::default);
         }
-        Some(
-            self.branches
-                .insert(Branch::new(destination, filter, qualified_whole)),
-        )
+        let handle = self
+            .branches
+            .insert(Branch::new(destination, filter, qualified_whole));
+        self.live_readiness
+            .reserve(self.branches.len() - self.live_readiness.len());
+        Some(handle)
     }
 
     /// Replace a caller-identified uncommitted WAN VP9 candidate, never the
@@ -535,6 +541,7 @@ impl SourceFanout {
             return None;
         }
         let old = self.branches.remove(previous)?;
+        self.live_readiness.retain(|&ready| ready != previous);
         let replacement = self.install_filtered_branch(destination, self.emission, target)?;
         let next = self.branches.get_mut(replacement)?;
         next.dd_reset = old.dd_reset;
@@ -592,6 +599,7 @@ impl SourceFanout {
             );
             next.dd_reset = old.dd_reset;
         }
+        next.signal_live_readiness(replacement, true, &mut self.live_readiness);
         Some(replacement)
     }
 
@@ -1518,7 +1526,23 @@ impl SourceFanout {
     }
 
     pub fn retire_branch(&mut self, handle: FabricBranchHandle) -> bool {
+        self.live_readiness.retain(|&ready| ready != handle);
         self.branches.remove(handle).is_some()
+    }
+
+    /// Consume an exact live-input edge, not the queued packet. A blocked
+    /// reader must re-arm from its own writability, not from a duplicate offer.
+    pub fn pop_live_readiness(&mut self) -> Option<(FabricBranchHandle, Subscriber)> {
+        while let Some(handle) = self.live_readiness.pop_front() {
+            let Some(branch) = self.branches.get_mut(handle) else {
+                continue;
+            };
+            branch.live_ready_pending = false;
+            if !branch.queue.is_empty() {
+                return Some((handle, branch.destination));
+            }
+        }
+        None
     }
 
     /// Accept an owned canonical attempt from the installed source. The
@@ -1636,6 +1660,7 @@ impl SourceFanout {
         self.fenced = true;
         self.fates.clear();
         self.branches.clear();
+        self.live_readiness.clear();
     }
 
     pub fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
@@ -1860,9 +1885,11 @@ impl SourceFanout {
                 });
             let mut report = self.offer_ordered_dd(now, high);
             if late_h264 {
-                for branch in self.branches.values_mut() {
+                for (handle, branch) in &mut self.branches {
                     branch.discard_stale(now, &self.fates, |_| true);
+                    let empty = branch.queue.is_empty();
                     branch.offer_missing(now, work, ingress, &mut report);
+                    branch.signal_live_readiness(handle, empty, &mut self.live_readiness);
                 }
             }
             return Ok(report);
@@ -1875,8 +1902,9 @@ impl SourceFanout {
             dd_sample,
             ..Offers::default()
         };
-        for branch in self.branches.values_mut() {
+        for (handle, branch) in &mut self.branches {
             branch.discard_stale(now, &self.fates, |_| true);
+            let empty = branch.queue.is_empty();
             branch.offer(
                 now,
                 work,
@@ -1885,6 +1913,7 @@ impl SourceFanout {
                 sequence == high,
                 &mut report,
             );
+            branch.signal_live_readiness(handle, empty, &mut self.live_readiness);
         }
         Ok(report)
     }
@@ -1964,8 +1993,9 @@ impl SourceFanout {
             else {
                 continue;
             };
-            for branch in self.branches.values_mut() {
+            for (handle, branch) in &mut self.branches {
                 branch.discard_stale(now, &self.fates, |_| true);
+                let empty = branch.queue.is_empty();
                 if evidence.protected_omissions && !padding_only {
                     branch.reserve_missing(now, next..position.saturating_sub(skipped));
                 }
@@ -1981,6 +2011,7 @@ impl SourceFanout {
                     true,
                     &mut report,
                 );
+                branch.signal_live_readiness(handle, empty, &mut self.live_readiness);
             }
             if let Some(frozen) = self.fates.get_mut(&position) {
                 frozen.projection = vp9_projection(self.emission.profile(), qualified.as_ref());
@@ -2291,6 +2322,18 @@ impl SourceFanout {
 }
 
 impl Branch {
+    fn signal_live_readiness(
+        &mut self,
+        handle: FabricBranchHandle,
+        was_empty: bool,
+        ready: &mut VecDeque<FabricBranchHandle>,
+    ) {
+        if was_empty && !self.queue.is_empty() && !self.live_ready_pending {
+            self.live_ready_pending = true;
+            ready.push_back(handle);
+        }
+    }
+
     fn reserve_missing(&mut self, now: Instant, range: std::ops::Range<u64>) {
         if self.requires_dd()
             || range.is_empty()

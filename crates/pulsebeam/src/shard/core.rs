@@ -4938,12 +4938,22 @@ impl ShardExecution {
         }
     }
 
+    fn wake_live_quic_receivers(&mut self, source: FabricSourceHandle) {
+        while let Some((_, destination)) = self.runtime.pop_fabric_live_readiness(source) {
+            self.registry.wake_quic(destination);
+        }
+    }
+
     fn drain_fabric_rtp(&mut self, source: FabricSourceHandle, now: Instant) {
+        self.wake_live_quic_receivers(source);
         let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
             let mut iter = self.runtime.fabric_destinations(source);
             std::array::from_fn(|_| iter.next())
         };
         for (branch, destination) in branches.into_iter().flatten() {
+            if self.registry.is_quic_owner(destination) {
+                continue;
+            }
             if self.registered_whep(destination).is_none()
                 && let Some(profile) = self
                     .runtime
@@ -4976,9 +4986,6 @@ impl ShardExecution {
                 continue;
             }
             let video_source = self.runtime.fabric_branch_video_source(branch);
-            if self.registry.wake_quic(destination) {
-                continue;
-            }
             if !self
                 .registry
                 .resolve_mut(destination)
@@ -5390,6 +5397,7 @@ impl ShardExecution {
     }
 
     fn drain_fabric_data(&mut self, source: FabricSourceHandle, now: Instant) {
+        self.wake_live_quic_receivers(source);
         let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
             let mut iter = self.runtime.fabric_destinations(source);
             std::array::from_fn(|_| iter.next())
@@ -5404,7 +5412,9 @@ impl ShardExecution {
             );
         }
         for (branch, destination) in branches.into_iter().flatten() {
-            self.drain_fabric_data_branch(branch, destination, now);
+            if !self.registry.is_quic_owner(destination) {
+                self.drain_fabric_data_branch(branch, destination, now);
+            }
         }
     }
 
