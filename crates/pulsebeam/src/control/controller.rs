@@ -11031,8 +11031,8 @@ mod replacement_tests {
         ));
     }
 
-    #[test]
-    fn provisioned_admission_cannot_preempt_a_live_remote_owner_without_a_route() {
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn provisioned_admission_cannot_preempt_a_live_remote_owner_without_a_route() {
         use ownership::{
             ClaimRank,
             observations::EndpointFact,
