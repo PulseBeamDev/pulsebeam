@@ -917,7 +917,14 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
         .map(|_| member(destinations.insert(())))
         .collect();
     assert_eq!(
-        expectations.accept(now, None, unit, || oversized.iter().copied(), Vec::new),
+        expectations.accept(
+            now,
+            None,
+            unit,
+            || oversized.iter().copied(),
+            Vec::new,
+            |_| {}
+        ),
         Err(ExpectationError::Capacity)
     );
     assert_eq!(expectations.deadline(), None);
@@ -932,6 +939,7 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
             },
             || [member(destination)],
             Vec::new,
+            |_| {},
         ),
         Ok(ExpectationAdmission::First)
     );
@@ -945,7 +953,8 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
             None,
             at_cap,
             || oversized[..MAX_BRANCHES].iter().copied(),
-            Vec::new
+            Vec::new,
+            |_| {},
         ),
         Ok(ExpectationAdmission::First)
     );
@@ -955,7 +964,8 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
             None,
             at_cap,
             || -> [_; 1] { panic!("replay must not resnapshot") },
-            || panic!("replay must not resnapshot remote receivers")
+            || panic!("replay must not resnapshot remote receivers"),
+            |_| panic!("replay must not reclaim live state"),
         ),
         Ok(ExpectationAdmission::Replay)
     );

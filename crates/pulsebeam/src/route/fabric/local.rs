@@ -14,7 +14,7 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
-use pulsebeam_fabric::distribution::{Cursor, CursorPosition, Retained};
+use pulsebeam_fabric::distribution::{ChildPort, Cursor, CursorPosition, Retained};
 pub(crate) use pulsebeam_fabric::media::dependency::BasePacket;
 pub use pulsebeam_fabric::media::emission::Emission;
 use pulsebeam_fabric::media::{
@@ -37,6 +37,7 @@ use super::{LiveAdmissions, LiveOffer, ShardOffer};
 use crate::keys::ParticipantHandle;
 
 mod reliable;
+use pulsebeam_fabric::media::reliable::{ChildCohort, PortNotice, ReceiverObligation};
 pub(crate) use pulsebeam_fabric::media::{
     expectation::{DataExpectation, PropagationOutcome},
     reliable::{
@@ -45,7 +46,7 @@ pub(crate) use pulsebeam_fabric::media::{
     },
     repair::{RepairAdmission, RepairFragment, RepairRequest},
 };
-pub(crate) use reliable::{PropagationStep, ShardDataCohort};
+pub(crate) use reliable::PropagationStep;
 
 slotmap::new_key_type! {
     pub struct FabricBranchHandle;
@@ -687,7 +688,7 @@ impl SourceFanout {
         source_deadline: Option<Instant>,
         expectation: DataExpectation,
         mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
-        shards: impl FnOnce() -> Vec<ShardDataCohort>,
+        shards: impl FnOnce() -> Vec<ChildCohort>,
     ) -> Result<ExpectationAdmission, ExpectationError> {
         if self.fenced || self.emission.profile() != Profile::Data {
             return Err(ExpectationError::Binding);
@@ -704,62 +705,59 @@ impl SourceFanout {
                 })
             },
             shards,
+            |_sequence| {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_expired_shard_data_reclaimed(_sequence);
+            },
         )
     }
 
-    pub(crate) fn permits_shard_data(
+    pub(crate) fn permits_child_data(
         &self,
         now: Instant,
         unit: DataExpectation,
-        binding: super::ShardBinding,
-        route: &crate::shard_update::CompiledRoute,
+        port: ChildPort,
     ) -> bool {
         self.expectations
             .as_ref()
-            .is_some_and(|expectations| expectations.has_shard(now, unit, binding, route))
+            .is_some_and(|expectations| expectations.has_child_port(now, unit, port))
     }
 
-    pub(crate) fn record_shard_receipt(
+    pub(crate) fn record_child_receipt(
         &mut self,
         now: Instant,
-        route: &crate::shard_update::CompiledRoute,
-        receipt: super::ShardDataReceipt,
+        port: ChildPort,
+        unit: DataExpectation,
+        receiver: ReceiverObligation,
     ) -> Option<ReceiptAcceptance> {
         if self.fenced {
             return None;
         }
-        self.expectations.as_mut()?.record_shard_receipt(
-            now,
-            receipt.binding,
-            route,
-            receipt.unit,
-            receipt.branch,
-        )
+        self.expectations
+            .as_mut()?
+            .record_child_port_receipt(now, port, unit, receiver)
     }
 
-    pub(crate) fn shard_repair_window(
+    pub(crate) fn child_repair_window(
         &self,
         now: Instant,
-        route: &crate::shard_update::CompiledRoute,
-        repair: super::ShardDataRepair,
+        port: ChildPort,
+        receiver: ReceiverObligation,
+        fragment: RepairFragment,
     ) -> Option<u16> {
         if self.fenced {
             return None;
         }
-        self.expectations.as_ref()?.shard_repair_window(
-            now,
-            route,
-            repair.binding,
-            &repair.receiver,
-            repair.request.fragment,
-        )
+        self.expectations
+            .as_ref()?
+            .child_port_repair_window(now, port, receiver, fragment)
     }
 
     pub(crate) fn send_initial_shard_notices(
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        send: impl FnMut(crate::shard_update::CompiledRoute, super::ShardDataExpectation),
+        send: impl FnMut(PortNotice<'_>) -> bool,
     ) {
         if let Some(expectations) = &mut self.expectations {
             expectations.send_initial_notices(now, unit, send);
@@ -773,7 +771,7 @@ impl SourceFanout {
     pub(crate) fn tick_shard_notice(
         &mut self,
         now: Instant,
-        send: impl FnOnce(crate::shard_update::CompiledRoute, super::ShardDataExpectation),
+        send: impl FnOnce(PortNotice<'_>) -> bool,
     ) {
         if let Some(expectations) = &mut self.expectations {
             expectations.tick_notice(now, send);

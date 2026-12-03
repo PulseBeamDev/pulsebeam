@@ -1,6 +1,9 @@
 use std::num::NonZeroU64;
 
-use pulsebeam_fabric::media::{expectation, reliable::ShardNotice};
+use pulsebeam_fabric::media::{
+    expectation,
+    reliable::{ReceiverObligation, ShardNotice, WireReceiverToken},
+};
 pub(crate) use pulsebeam_fabric::media::{target_demand, timing::WindowTiming};
 use pulsebeam_runtime::time::Instant;
 
@@ -31,6 +34,22 @@ pub(crate) struct RtpSourceEncoding {
 pub(crate) struct ShardDataReceiver {
     pub(crate) connection: crate::entity::ConnectionId,
     pub(crate) branch: NonZeroU64,
+}
+
+impl ShardDataReceiver {
+    pub(crate) fn obligation(self) -> ReceiverObligation {
+        ReceiverObligation {
+            receiver: WireReceiverToken(*self.connection.as_bytes()),
+            generation: self.branch,
+        }
+    }
+
+    pub(crate) fn from_obligation(obligation: ReceiverObligation) -> Self {
+        Self {
+            connection: crate::entity::ConnectionId::from_bytes(obligation.receiver.0),
+            branch: obligation.generation,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

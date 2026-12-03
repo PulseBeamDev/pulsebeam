@@ -2,6 +2,43 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::RangeBounds;
+use std::sync::atomic::Ordering;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Id(u64);
+
+// Identity spans resolver lifetimes. Only installation allocates an ID.
+#[allow(
+    clippy::disallowed_types,
+    reason = "independent setup-only identity allocator"
+)]
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Id {
+    #[allow(
+        clippy::expect_used,
+        reason = "exhausting u64 identities is fatal; never reuse one"
+    )]
+    pub(crate) fn allocate() -> Self {
+        Self(
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    next.checked_add(1)
+                })
+                .expect("fabric IDs exhausted"),
+        )
+    }
+}
+
+/// One installation of a child delivery port, distinct from its wire address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChildPort(Id);
+
+impl ChildPort {
+    pub fn allocate() -> Self {
+        Self(Id::allocate())
+    }
+}
 
 /// Records for one source lifetime. Moving the live window forward can leave
 /// an independently retained reliable original behind until its obligation ends.

@@ -17,40 +17,15 @@ pub mod wan;
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    sync::atomic::Ordering,
 };
+
+use distribution::Id;
 
 pub use pulsebeam_runtime::collections::TrySendError;
 use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging};
 pub use remote::{
     Accepted, MoveSubscriberError, PreparedIngress, PreparedTx, RetiredFeedback, Transfer, TxTarget,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Id(u64);
-
-// Identity spans resolver lifetimes. Only installation allocates an ID.
-#[allow(
-    clippy::disallowed_types,
-    reason = "independent setup-only identity allocator"
-)]
-static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl Id {
-    #[allow(
-        clippy::expect_used,
-        reason = "exhausting u64 identities is fatal; never reuse one"
-    )]
-    fn allocate() -> Self {
-        Self(
-            NEXT_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                    next.checked_add(1)
-                })
-                .expect("fabric IDs exhausted"),
-        )
-    }
-}
 
 /// The right to publish and accept feedback for a provisioned source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

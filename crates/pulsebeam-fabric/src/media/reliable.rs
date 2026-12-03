@@ -7,26 +7,20 @@ use std::{
 
 use pulsebeam_runtime::time::{Duration, Instant};
 
+use crate::distribution::ChildPort;
+
 use super::{
     expectation::{DataExpectation, PropagationOutcome},
     repair::RepairFragment,
 };
 
-/// The edge supplies exact route identity and the receiver incarnation; the ledger
-/// never resolves addresses or widens an admitted cohort.
+/// Locally admitted obligations retain the exact binding incarnation.
 pub trait Bindings {
     type Branch: Copy + Eq;
     type Destination: Copy + Eq;
-    type Shard: Copy + Eq;
-    type Route: Clone + Eq;
-    type Receiver: Eq + Clone;
 
     const MAX_RECEIVERS: usize;
     const MAX_FRAGMENTS: u16;
-
-    fn route_is_live(route: &Self::Route) -> bool;
-    fn incarnation(receiver: &Self::Receiver) -> NonZeroU64;
-    fn reclaimed_shard_unit(_sequence: u64) {}
 }
 
 const UNIT_LIMIT: usize = 64;
@@ -111,10 +105,20 @@ struct ChildState<T: Bindings> {
     sent: bool,
 }
 
-pub struct ShardCohort<T: Bindings> {
-    pub binding: T::Shard,
-    pub route: T::Route,
-    pub receivers: Box<[T::Receiver]>,
+/// An immutable wire member coordinate, materialized by the edge for notices.
+/// It is not an in-process subscriber capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireReceiverToken(pub [u8; 16]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverObligation {
+    pub receiver: WireReceiverToken,
+    pub generation: NonZeroU64,
+}
+
+pub struct ChildCohort {
+    pub port: ChildPort,
+    pub receivers: Box<[ReceiverObligation]>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,8 +129,15 @@ pub struct ShardNotice<B, M> {
     pub receivers: Box<[M]>,
 }
 
-struct ShardState<T: Bindings> {
-    cohort: ShardCohort<T>,
+pub struct PortNotice<'a> {
+    pub port: ChildPort,
+    pub unit: DataExpectation,
+    pub expires: Instant,
+    pub receivers: &'a [ReceiverObligation],
+}
+
+struct ShardState {
+    cohort: ChildCohort,
     deliveries: Box<[Delivery]>,
 }
 
@@ -140,7 +151,7 @@ struct Open<T: Bindings> {
     expires: Instant,
     fragment_count: u16,
     children: Box<[ChildState<T>]>,
-    shards: Box<[ShardState<T>]>,
+    shards: Box<[ShardState]>,
     pending_shards: usize,
 }
 
@@ -187,7 +198,8 @@ impl<T: Bindings> Expectations<T> {
         source_deadline: Option<Instant>,
         expectation: DataExpectation,
         snapshot: impl FnOnce() -> I,
-        shards: impl FnOnce() -> Vec<ShardCohort<T>>,
+        shards: impl FnOnce() -> Vec<ChildCohort>,
+        mut observe_reclaimed: impl FnMut(u64),
     ) -> Result<ExpectationAdmission, ExpectationError> {
         let DataExpectation {
             unit_seq,
@@ -231,7 +243,7 @@ impl<T: Bindings> Expectations<T> {
             if let Some(open) = entry {
                 if now >= open.expires && !open.has_work() {
                     if !open.shards.is_empty() {
-                        T::reclaimed_shard_unit(seq);
+                        observe_reclaimed(seq);
                     }
                     *entry = None;
                 } else {
@@ -300,46 +312,34 @@ impl<T: Bindings> Expectations<T> {
         Ok(ExpectationAdmission::First)
     }
 
-    pub fn has_shard(
-        &self,
-        now: Instant,
-        unit: DataExpectation,
-        binding: T::Shard,
-        route: &T::Route,
-    ) -> bool {
+    pub fn has_child_port(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
         self.entries
             .get(&unit.unit_seq)
             .and_then(Option::as_ref)
             .is_some_and(|open| {
                 now < open.expires
                     && open.fragment_count == unit.fragment_count
-                    && open.shards.iter().any(|shard| {
-                        shard.cohort.binding == binding && shard.cohort.route == *route
-                    })
+                    && open.shards.iter().any(|shard| shard.cohort.port == port)
             })
     }
 
-    pub fn shard_repair_window(
+    pub fn child_port_repair_window(
         &self,
         now: Instant,
-        route: &T::Route,
-        binding: T::Shard,
-        receiver: &T::Receiver,
+        port: ChildPort,
+        receiver: ReceiverObligation,
         fragment: RepairFragment,
     ) -> Option<u16> {
         let open = self.entries.get(&fragment.unit_seq)?.as_ref()?;
         if now >= open.expires || fragment.index >= open.fragment_count {
             return None;
         }
-        let shard = open
-            .shards
-            .iter()
-            .find(|shard| shard.cohort.binding == binding && shard.cohort.route == *route)?;
+        let shard = open.shards.iter().find(|shard| shard.cohort.port == port)?;
         let index = shard
             .cohort
             .receivers
             .iter()
-            .position(|candidate| candidate == receiver)?;
+            .position(|&candidate| candidate == receiver)?;
         matches!(shard.deliveries.get(index), Some(Delivery::Awaiting))
             .then_some(open.fragment_count)
     }
@@ -351,7 +351,7 @@ impl<T: Bindings> Expectations<T> {
     pub fn tick_notice(
         &mut self,
         now: Instant,
-        send: impl FnOnce(T::Route, ShardNotice<T::Shard, T::Receiver>),
+        send: impl FnOnce(PortNotice<'_>) -> bool,
     ) -> Option<()> {
         let &(at, seq, index) = self.notices.first()?;
         if now < at {
@@ -364,7 +364,7 @@ impl<T: Bindings> Expectations<T> {
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        mut send: impl FnMut(T::Route, ShardNotice<T::Shard, T::Receiver>),
+        mut send: impl FnMut(PortNotice<'_>) -> bool,
     ) {
         let Some(open) = self.entries.get(&unit.unit_seq).and_then(Option::as_ref) else {
             return;
@@ -378,7 +378,7 @@ impl<T: Bindings> Expectations<T> {
         &mut self,
         now: Instant,
         key: (Instant, u64, usize),
-        send: impl FnOnce(T::Route, ShardNotice<T::Shard, T::Receiver>),
+        send: impl FnOnce(PortNotice<'_>) -> bool,
     ) -> Option<()> {
         if !self.notices.remove(&key) {
             return None;
@@ -386,26 +386,24 @@ impl<T: Bindings> Expectations<T> {
         let (_, seq, index) = key;
         let open = self.entries.get_mut(&seq)?.as_mut()?;
         let shard = &open.shards.get(index)?.cohort;
-        if now >= open.expires || !T::route_is_live(&shard.route) {
-            open.pending_shards = open.pending_shards.saturating_sub(1);
-            return Some(());
-        }
-        let retry_at = now
-            .checked_add(RETRY)
-            .map_or(open.expires, |retry| retry.min(open.expires));
-        self.notices.insert((retry_at, seq, index));
-        send(
-            shard.route.clone(),
-            ShardNotice {
-                binding: shard.binding,
+        if now < open.expires
+            && send(PortNotice {
+                port: shard.port,
                 unit: DataExpectation {
                     unit_seq: seq,
                     fragment_count: open.fragment_count,
                 },
                 expires: open.expires,
-                receivers: shard.receivers.clone(),
-            },
-        );
+                receivers: &shard.receivers,
+            })
+        {
+            let retry_at = now
+                .checked_add(RETRY)
+                .map_or(open.expires, |retry| retry.min(open.expires));
+            self.notices.insert((retry_at, seq, index));
+        } else {
+            open.pending_shards = open.pending_shards.saturating_sub(1);
+        }
         Some(())
     }
 
@@ -572,27 +570,27 @@ impl<T: Bindings> Expectations<T> {
         )
     }
 
-    pub fn record_shard_receipt(
+    pub fn record_child_port_receipt(
         &mut self,
         now: Instant,
-        binding: T::Shard,
-        route: &T::Route,
+        port: ChildPort,
         unit: DataExpectation,
-        incarnation: NonZeroU64,
+        receiver: ReceiverObligation,
     ) -> Option<ReceiptAcceptance> {
         let open = self.entries.get_mut(&unit.unit_seq)?.as_mut()?;
         if now >= open.expires || open.fragment_count != unit.fragment_count {
             return None;
         }
-        let (index, shard) =
-            open.shards.iter_mut().enumerate().find(|(_, shard)| {
-                shard.cohort.binding == binding && shard.cohort.route == *route
-            })?;
+        let (index, shard) = open
+            .shards
+            .iter_mut()
+            .enumerate()
+            .find(|(_, shard)| shard.cohort.port == port)?;
         let member = shard
             .cohort
             .receivers
             .iter()
-            .position(|receiver| T::incarnation(receiver) == incarnation)?;
+            .position(|&candidate| candidate == receiver)?;
         Self::confirm_delivery(
             &mut self.deliveries,
             now,
@@ -647,7 +645,7 @@ impl<T: Bindings> Expectations<T> {
             DeliverySlot::Shard(index, member) => {
                 let shard = open.shards.get_mut(index)?;
                 (
-                    T::incarnation(shard.cohort.receivers.get(member)?),
+                    shard.cohort.receivers.get(member)?.generation,
                     shard.deliveries.get_mut(member)?,
                 )
             }
