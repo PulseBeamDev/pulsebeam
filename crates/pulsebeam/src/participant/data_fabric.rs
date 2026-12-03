@@ -57,6 +57,8 @@ pub(crate) enum WriteError {
 
 pub(crate) type InstalledBinding<I = pulsebeam_rtc::DataChannelInstallation> = Binding<I>;
 
+pub(crate) type DataReceiverBinding = (crate::shard::router::FabricLocalBranch, InstalledBinding);
+
 pub(crate) struct ReceiverStage {
     pub(crate) source: crate::entity::PublicationKey,
     pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,

@@ -3601,40 +3601,36 @@ impl ShardExecution {
             // Imported candidates can bind their SCTP channels before the peer receive route.
             return;
         };
-        let branch =
-            (|| {
-                if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+        let attachment = (|| {
+            if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+                return None;
+            }
+            let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {
+                if !self.fabric_publisher_authorized(publisher, source) {
                     return None;
                 }
-                let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {
-                    if !self.fabric_publisher_authorized(publisher, source) {
-                        return None;
-                    }
-                    true
-                } else {
-                    self.runtime.is_shard_fabric_source(source)
-                };
-                let branch = if install_branch {
-                    self.install_fabric_branch(track, source, receiver, Emission::DATA)?
-                } else {
-                    self.runtime.remote_fabric_branch(source, receiver)?
-                };
-                let binding = prepared
-                    .prepared
-                    .bind(Endpoint::Subscriber(prepared.endpoint));
-                let clock = prepared.capture_clock.as_ref().map(|clock| {
-                    pulsebeam_proto::data_record::Clock {
-                        id: &clock.id,
-                        epoch: clock.epoch,
-                    }
-                });
-                if self.attach_fabric_data_egress(branch, receiver, binding, clock) {
-                    Some(branch)
-                } else {
-                    self.runtime.retire_fabric_branch(branch, receiver);
-                    None
-                }
-            })();
+                true
+            } else {
+                self.runtime.is_shard_fabric_source(source)
+            };
+            let branch = if install_branch {
+                self.install_fabric_branch(track, source, receiver, Emission::DATA)?
+            } else {
+                self.runtime.remote_fabric_branch(source, receiver)?
+            };
+            if self
+                .runtime
+                .fabric_handoff_owner(branch, receiver)
+                .is_none()
+            {
+                self.runtime.retire_fabric_branch(branch, receiver);
+                return None;
+            }
+            let binding = prepared
+                .prepared
+                .bind(Endpoint::Subscriber(prepared.endpoint));
+            Some((branch, binding))
+        })();
         let completed = if let Some(owner) = self.registry.resolve_mut(receiver) {
             let mut sink =
                 self.pipeline
@@ -3643,13 +3639,13 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: receiver,
                     });
-            let completed = owner.complete_native_fabric_receiver(work, branch, &mut sink);
+            let completed = owner.complete_native_fabric_receiver(work, attachment, &mut sink);
             self.dirty.mark(receiver, owner);
             completed
         } else {
             false
         };
-        let Some(branch) = branch else {
+        let Some((branch, _)) = attachment else {
             return;
         };
         if !completed {
@@ -4885,6 +4881,7 @@ impl ShardExecution {
         Ok(admitted)
     }
 
+    #[cfg(test)]
     pub(super) fn attach_fabric_data_egress(
         &mut self,
         branch: FabricLocalBranch,

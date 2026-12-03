@@ -866,20 +866,44 @@ impl Connection {
     pub(crate) fn complete_native_fabric_receiver(
         &mut self,
         work: Preparation,
-        branch: Option<crate::shard::router::FabricLocalBranch>,
+        attachment: Option<data_fabric::DataReceiverBinding>,
         events: &mut impl ParticipantSink,
     ) -> bool {
-        if self.prepared_native_fabric_receiver(work).is_none() {
-            return false;
-        }
-        let reference = work.reference;
-        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
+        use pulsebeam_proto::data_endpoint::Endpoint;
+
+        let Some(stage) = self.prepared_native_fabric_receiver(work) else {
             return false;
         };
-        let room = receiver.source_room;
+        let reference = work.reference;
+        let Some(room) = self
+            .native_receivers
+            .receivers
+            .get(&reference)
+            .map(|receiver| receiver.source_room)
+        else {
+            return false;
+        };
+        let branch = attachment.and_then(|(branch, binding)| {
+            if binding != stage.prepared.bind(Endpoint::Subscriber(stage.endpoint)) {
+                return None;
+            }
+            let clock =
+                stage
+                    .capture_clock
+                    .as_ref()
+                    .map(|clock| pulsebeam_proto::data_record::Clock {
+                        id: &clock.id,
+                        epoch: clock.epoch,
+                    });
+            let output = data_fabric::Output::from_subscriber(branch, binding, clock)?;
+            self.attach_fabric_data_output(output).then_some(branch)
+        });
         let Some(branch) = branch else {
             events.unsubscribe_owned(reference, room);
             self.fail_native_receiver(reference, ExecutionFailureKind::Conflict);
+            return false;
+        };
+        let Some(receiver) = self.native_receivers.receivers.get_mut(&reference) else {
             return false;
         };
         receiver.fabric_branch = Some(branch);
