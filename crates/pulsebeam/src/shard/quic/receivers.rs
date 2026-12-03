@@ -51,8 +51,9 @@ use crate::{
 const MAX_SUBSCRIBERS: usize = 64;
 
 pub(super) struct Subscribers {
-    bindings: Bindings<PayloadBinding, ()>,
+    bindings: Bindings<PayloadBinding, u64>,
     owned: BTreeMap<u64, Subscriber>,
+    by_branch: BTreeMap<FabricLocalBranch, u64>,
 }
 
 struct Subscriber {
@@ -68,7 +69,12 @@ struct Subscriber {
 }
 
 impl Subscriber {
-    fn withdraw_branch(&mut self, receiver: Option<ParticipantHandle>, core: &mut ShardCore) {
+    fn withdraw_branch(
+        &mut self,
+        by_branch: &mut BTreeMap<FabricLocalBranch, u64>,
+        receiver: Option<ParticipantHandle>,
+        core: &mut ShardCore,
+    ) {
         match &mut self.payload {
             SubscriberPayload::Data { wire, .. } => wire.discard(),
             SubscriberPayload::Rtp(output) => {
@@ -77,8 +83,11 @@ impl Subscriber {
                 output.pending_report = None;
             }
         }
-        if let Some((branch, receiver)) = self.branch.take().zip(receiver) {
-            core.retire_quic_receiver_branch(branch, receiver);
+        if let Some(branch) = self.branch.take() {
+            by_branch.remove(&branch);
+            if let Some(receiver) = receiver {
+                core.retire_quic_receiver_branch(branch, receiver);
+            }
         }
         self.execution.ready = false;
     }
@@ -86,6 +95,7 @@ impl Subscriber {
     fn reconcile_branch(
         &mut self,
         reference: u64,
+        by_branch: &mut BTreeMap<FabricLocalBranch, u64>,
         receiver: ParticipantHandle,
         core: &mut ShardCore,
     ) {
@@ -93,12 +103,12 @@ impl Subscriber {
             if self.execution.enabled && core.quic_rtp_branch_live(branch, receiver) {
                 return;
             }
-            self.withdraw_branch(Some(receiver), core);
+            self.withdraw_branch(by_branch, Some(receiver), core);
         }
         if !self.execution.enabled {
             return;
         }
-        self.branch = match (&self.payload, self.binding) {
+        let branch = match (&self.payload, self.binding) {
             (SubscriberPayload::Data { endpoint, .. }, PayloadBinding::Data(binding)) => core
                 .install_quic_data_branch(
                     receiver,
@@ -117,7 +127,11 @@ impl Subscriber {
                 ),
             _ => None,
         };
-        if let Some(branch) = self.branch {
+        if let Some(branch) = branch
+            && let std::collections::btree_map::Entry::Vacant(entry) = by_branch.entry(branch)
+        {
+            entry.insert(reference);
+            self.branch = Some(branch);
             if matches!(&self.payload, SubscriberPayload::Rtp(output)
                 if output.profile == Profile::H264 || self.target.is_some() || output.await_whole_entry)
             {
@@ -483,6 +497,7 @@ impl Default for Subscribers {
         Self {
             bindings: Bindings::new(MAX_SUBSCRIBERS),
             owned: BTreeMap::new(),
+            by_branch: BTreeMap::new(),
         }
     }
 }
@@ -587,7 +602,7 @@ impl Installed {
                 }
                 self.subscribers
                     .bindings
-                    .install(binding, ())
+                    .install(binding, reference)
                     .map_err(|error| match error {
                         InstallError::Capacity => ExecutionFailureKind::Capacity,
                         InstallError::Reused => ExecutionFailureKind::Conflict,
@@ -652,7 +667,7 @@ impl Installed {
                     }
                     let receiver = core.quic_owner_handle(self.transport);
                     let had_branch = subscriber.branch.is_some();
-                    subscriber.withdraw_branch(receiver, core);
+                    subscriber.withdraw_branch(&mut self.subscribers.by_branch, receiver, core);
                     if had_branch && let Some(receiver) = receiver {
                         core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
                     }
@@ -666,7 +681,7 @@ impl Installed {
             .get_mut(&reference)
             .ok_or(ExecutionFailureKind::Internal)?;
         if let Some(receiver) = core.quic_owner_handle(self.transport) {
-            subscriber.reconcile_branch(reference, receiver, core);
+            subscriber.reconcile_branch(reference, &mut self.subscribers.by_branch, receiver, core);
         }
         events.push_back(ShardEvent::OwnedSubscriptionSet {
             connection_id: self.connection,
@@ -694,12 +709,12 @@ impl Installed {
         }
         let subscriber = self.subscribers.owned.remove(&scope.binding)?;
         self.subscribers.bindings.retire(subscriber.binding);
-        if let Some((branch, receiver)) = subscriber
-            .branch
-            .zip(core.quic_owner_handle(self.transport))
-        {
-            core.retire_quic_receiver_branch(branch, receiver);
-            core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
+        if let Some(branch) = subscriber.branch {
+            self.subscribers.by_branch.remove(&branch);
+            if let Some(receiver) = core.quic_owner_handle(self.transport) {
+                core.retire_quic_receiver_branch(branch, receiver);
+                core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
+            }
         }
         fence(self, core);
         events.push_back(ShardEvent::OwnedSubscriptionRemoved {
@@ -738,22 +753,23 @@ impl Installed {
         let Ok(pli) = PictureLossIndication::decode(packet.payload) else {
             return;
         };
-        let Some((binding, _)) = self.subscribers.bindings.resolve(packet.binding) else {
+        let Some((_, reference)) = self.subscribers.bindings.resolve(packet.binding) else {
             return;
         };
-        let Some(branch) = self.subscribers.owned.values().find_map(|subscriber| {
-            let SubscriberPayload::Rtp(output) = &subscriber.payload else {
-                return None;
-            };
-            (subscriber.binding == binding
-                && subscriber.execution.enabled
-                && output.profile == pulsebeam_core::fabric::Profile::H264
-                && output.ssrc == pli.media_ssrc)
-                .then_some(subscriber.branch)
-                .flatten()
-        }) else {
+        let Some(subscriber) = self.subscribers.owned.get(reference) else {
             return;
         };
+        let (Some(branch), SubscriberPayload::Rtp(output)) =
+            (subscriber.branch, &subscriber.payload)
+        else {
+            return;
+        };
+        if !subscriber.execution.enabled
+            || output.profile != Profile::H264
+            || output.ssrc != pli.media_ssrc
+        {
+            return;
+        }
         core.request_quic_receiver_refresh(receiver, branch);
     }
 
@@ -763,14 +779,14 @@ impl Installed {
         sequence: u64,
         branch: FabricLocalBranch,
     ) -> bool {
-        self.subscribers
-            .owned
-            .get(&reference)
-            .is_some_and(|subscriber| {
-                subscriber.execution.enabled
-                    && subscriber.sequence == sequence
-                    && subscriber.branch == Some(branch)
-            })
+        self.subscribers.by_branch.get(&branch) == Some(&reference)
+            && self
+                .subscribers
+                .owned
+                .get(&reference)
+                .is_some_and(|subscriber| {
+                    subscriber.execution.enabled && subscriber.sequence == sequence
+                })
     }
 
     pub(super) fn apply_fabric_receiver_changes(
@@ -793,7 +809,7 @@ impl Installed {
                 continue;
             }
             let ready = subscriber.execution.ready;
-            subscriber.reconcile_branch(reference, receiver, core);
+            subscriber.reconcile_branch(reference, &mut self.subscribers.by_branch, receiver, core);
             if ready != subscriber.execution.ready
                 && !self
                     .handoff
@@ -1048,8 +1064,14 @@ mod tests {
             },
             sequence: 1,
         };
-        resource.reconcile_branch(reference, receiver_handle, &mut core);
+        resource.reconcile_branch(
+            reference,
+            &mut installed.subscribers.by_branch,
+            receiver_handle,
+            &mut core,
+        );
         assert!(resource.branch.is_none());
+        assert!(installed.subscribers.by_branch.is_empty());
         installed.subscribers.owned.insert(reference, resource);
 
         let plan = TrackPlanUpdate {
@@ -1059,6 +1081,9 @@ mod tests {
         assert_eq!(core.quic_execution().apply_plan(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let branch = installed.subscribers.owned[&reference].branch.unwrap();
+        assert!(installed.subscriber_output_live(reference, 1, branch));
+        assert!(!installed.subscriber_output_live(reference + 1, 1, branch));
+        assert!(!installed.subscriber_output_live(reference, 2, branch));
         let lease = SubscriberLease {
             owned: reference,
             branch,
@@ -1082,6 +1107,7 @@ mod tests {
             .apply_plan(&TrackPlanUpdate { plan: None, ..plan });
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert!(installed.subscribers.owned[&reference].branch.is_none());
+        assert!(!installed.subscriber_output_live(reference, 1, branch));
         assert!(!core.quic_execution().quic_receiver_output_live(
             receiver_handle,
             branch,
@@ -1090,5 +1116,12 @@ mod tests {
         assert!(
             matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && !execution.ready)
         );
+
+        core.quic_execution().apply_plan(&plan);
+        assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
+        let replacement = installed.subscribers.owned[&reference].branch.unwrap();
+        assert_ne!(branch, replacement);
+        assert!(!installed.subscriber_output_live(reference, 1, branch));
+        assert!(installed.subscriber_output_live(reference, 1, replacement));
     }
 }
