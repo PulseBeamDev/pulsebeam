@@ -1,7 +1,6 @@
 import {
   AgentError,
   ErrorCode,
-  VideoCodec,
   VideoSource,
   type Agent,
   type AudioSource,
@@ -21,7 +20,7 @@ export async function publishWithSwap(
 ) {
   const publication = agent
     .video("camera")
-    .publish({ enabled: true, codec: VideoCodec.H264 });
+    .publish({ enabled: true, codec: "h264" });
   try {
     const first = VideoSource.fromTrack(firstTrack);
     try {
@@ -35,6 +34,11 @@ export async function publishWithSwap(
       await first.close();
     }
 
+    if (publication.state().closed || firstTrack.readyState !== "live") {
+      throw new Error(
+        "retiring a broadcast input must preserve its publisher and caller-owned track",
+      );
+    }
     const replacement = VideoSource.fromTrack(secondTrack);
     try {
       const pipe = replacement.pipeTo(publication);
@@ -59,13 +63,13 @@ export function attachWrongKind(
   return source.pipeTo(publication);
 }
 
-export async function rejectCodecChange(publication: VideoPublication) {
+export function rejectCodecChange(publication: VideoPublication) {
   const before = publication.state();
   const mimeType = before.admission.effectiveFormat?.mimeType;
   if (!mimeType) throw new Error("expected an admitted video format");
   let rejected = false;
   try {
-    await publication.configure({ enabled: false, codec: VideoCodec.Av1 });
+    publication.configure({ enabled: false, codec: "av1" });
   } catch (error) {
     if (
       !AgentError.Operation.instanceOf(error) ||

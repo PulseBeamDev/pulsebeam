@@ -1,18 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AgentError,
   AgentStatus,
+  ErrorCode,
   LogLevel,
-  Audio,
   Data,
   usePublish,
   useSubscribe,
   useWatch,
   WatchStatus,
-  Video,
   useAgent,
   useCapture,
-  type Agent,
-  type VideoProps,
+  type PlaybackError,
   type VideoCollectionEntry,
 } from "@pulsebeam/react";
 import {
@@ -31,48 +30,28 @@ import {
 } from "@mui/material";
 import * as Icons from "lucide-react";
 import { DeviceSettings } from "./DeviceSettings";
-import { useMeetMedia } from "./MeetMediaProvider";
+import { requestMedia, useMeetMedia } from "./MeetMediaProvider";
+import { RoomAudio, RoomVideo, type PlaybackNotice } from "./RoomPlayback";
 import { useChat } from "@/hooks/chat";
 import { reactionEmojis, useReaction } from "@/hooks/reaction";
 import { useVideoLayout } from "@/hooks/video-layout";
 
-export function Room(props: {
+export function Room({
+  token,
+  endpoint,
+  room,
+  onLeave,
+}: {
   token: string;
   endpoint: string;
   room: string;
   onLeave(): void;
 }) {
-  const agent = useAgent({
-    endpoint: props.endpoint,
-    token: props.token,
-    logLevel: LogLevel.Debug,
-  });
+  const agent = useAgent({ endpoint, token, logLevel: LogLevel.Debug });
   const displayCapture = useCapture("display", {
     video: { width: 1920, height: 1080, frameRate: 30 },
     audio: false,
   });
-  if (!agent) return <Typography role="status">Preparing session…</Typography>;
-  return (
-    <ActiveRoom
-      room={props.room}
-      onLeave={props.onLeave}
-      agent={agent}
-      displayCapture={displayCapture}
-    />
-  );
-}
-
-function ActiveRoom({
-  room,
-  onLeave,
-  agent,
-  displayCapture,
-}: {
-  room: string;
-  onLeave(): void;
-  agent: Agent;
-  displayCapture: ReturnType<typeof useCapture>;
-}) {
   const { capture, devices, cameraOn, micOn, setCameraOn, setMicOn } =
     useMeetMedia();
   const {
@@ -83,9 +62,7 @@ function ActiveRoom({
   const agentState = agent.state();
   const { room: admittedRoom, participantId } = agentState;
   const connection =
-    agentState.status === AgentStatus.Joined
-      ? "connected"
-      : AgentStatus[agentState.status].toLowerCase();
+    agentState.status === AgentStatus.Joined ? "connected" : agentState.status;
   const Camera = agent.video("camera");
   const Microphone = agent.audio("microphone");
   const Screen = agent.video("screen");
@@ -96,9 +73,18 @@ function ActiveRoom({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  const playbackRetry = useRef<(() => Promise<void>) | null>(null);
-  const joinedRoom = useRef<string | null>(null);
+  const [playbackErrors, setPlaybackErrors] = useState<
+    ReadonlyMap<string, PlaybackError>
+  >(() => new Map());
+  const playbackError = useCallback<PlaybackNotice>((view, failure) => {
+    setPlaybackErrors((before) => {
+      if (!failure && !before.has(view)) return before;
+      const next = new Map(before);
+      if (failure) next.set(view, failure);
+      else next.delete(view);
+      return next;
+    });
+  }, []);
   const [catalogScope, setCatalogScope] = useState<{
     room: string;
     cursor: Uint8Array;
@@ -129,13 +115,13 @@ function ActiveRoom({
   } = useChat(agent);
   const {
     reactions,
+    sendError: reactionSendError,
     onEvent: receiveReaction,
     dismiss: dismissReaction,
     send: sendReaction,
   } = useReaction(agent);
-  const receiveRoom = admittedRoom === room ? pinnedRoom : null;
-  const videoSubscription = useSubscribe(receiveRoom?.video() ?? null);
-  const audioSubscription = useSubscribe(receiveRoom?.audio() ?? null);
+  const videoSubscription = useSubscribe(pinnedRoom.video());
+  const audioSubscription = useSubscribe(pinnedRoom.audio());
   const remoteVideoTracks = videoSubscription
     ?.state()
     .tracks.filter((entry) => entry.participantId !== participantId);
@@ -143,49 +129,25 @@ function ActiveRoom({
     ?.state()
     .tracks.filter((entry) => entry.participantId !== participantId);
   const { remoteTracks, spotlight, setPin } = useVideoLayout(remoteVideoTracks);
-  const connect = useCallback(() => {
+  const connect = useCallback(() => agent.join(room), [agent, room]);
+  useEffect(connect, [connect]);
+  const recoverPlayback = async (view: string, failure: PlaybackError) => {
     try {
-      agent.join(room);
-      joinedRoom.current = room;
-    } catch (reason) {
-      setFailure(
-        `Connection: ${reason instanceof Error ? reason.message : String(reason)}`,
-      );
+      await failure.retry();
+    } catch (error) {
+      if (!AgentError.Operation.instanceOf(error)) {
+        reportError(error);
+        return;
+      }
+      const { code } = error.inner.info;
+      if (code !== ErrorCode.Cancelled && code !== ErrorCode.Superseded) return;
     }
-  }, [agent, room]);
-  useEffect(() => {
-    if (joinedRoom.current === room) return;
-    connect();
-  }, [connect, room]);
-  const startShare = async () => {
-    try {
-      await requestShare();
-    } catch (reason) {
-      setFailure(
-        reason instanceof Error
-          ? `Screen share: ${reason.message}`
-          : "Screen sharing was cancelled",
-      );
-    }
-  };
-  const playbackError = useCallback(
-    ({ error, retry }: { error: unknown; retry: () => Promise<void> }) => {
-      setFailure(
-        `Playback: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      playbackRetry.current = retry;
-    },
-    [],
-  );
-  const recoverPlayback = () => {
-    const retry = playbackRetry.current;
-    playbackRetry.current = null;
-    if (retry)
-      void retry().catch((error: unknown) => playbackError({ error, retry }));
-  };
-  const closeAlert = () => {
-    setFailure(null);
-    playbackRetry.current = null;
+    setPlaybackErrors((before) => {
+      if (before.get(view) !== failure) return before;
+      const next = new Map(before);
+      next.delete(view);
+      return next;
+    });
   };
   const send = async () => {
     if (sending || !draft.trim()) return;
@@ -199,15 +161,17 @@ function ActiveRoom({
     }
   };
   const selectReaction = (emoji: string) => {
-    sendReaction(emoji);
+    void sendReaction(emoji);
     setReactionAnchor(null);
   };
   const video = (
     entry: VideoCollectionEntry | null,
     fill: "contain" | "cover",
   ) => (
-    <Video
+    <RoomVideo
       key={entry?.publicationId ?? "local"}
+      view={`${fill}:${entry?.publicationId ?? "local"}`}
+      notify={playbackError}
       source={entry ? entry.track : cameraOn ? capture.video : null}
       autoPlay
       mirror={!entry}
@@ -216,7 +180,6 @@ function ActiveRoom({
           ? "h-full w-full object-cover"
           : "h-full w-full object-contain"
       }
-      onPlaybackError={playbackError}
     />
   );
   const tile = (entry: VideoCollectionEntry | null) => (
@@ -237,32 +200,25 @@ function ActiveRoom({
     </Box>
   );
   return (
-    <Box
-      className="flex h-dvh min-w-0 flex-col bg-slate-50"
-      onClickCapture={recoverPlayback}
-      onKeyDownCapture={recoverPlayback}
-    >
+    <Box className="flex h-dvh min-w-0 flex-col bg-slate-50">
       {remoteAudioTracks?.map((entry) => (
-        <Audio
+        <RoomAudio
           key={entry.publicationId}
+          view={`audio:${entry.publicationId}`}
+          notify={playbackError}
           source={entry.track}
           autoPlay
-          onPlaybackError={playbackError}
         />
       ))}
-      {receiveRoom && (
-        <>
-          <Data
-            track={receiveRoom.data({ trackId: "chat" })}
-            onEvent={receiveChat}
-            onError={onChatError}
-          />
-          <Data
-            track={receiveRoom.data({ trackId: "reactions" })}
-            onEvent={receiveReaction}
-          />
-        </>
-      )}
+      <Data
+        track={pinnedRoom.data({ trackId: "chat" })}
+        onEvent={receiveChat}
+        onError={onChatError}
+      />
+      <Data
+        track={pinnedRoom.data({ trackId: "reactions" })}
+        onEvent={receiveReaction}
+      />
       <Paper
         component="header"
         square
@@ -296,7 +252,10 @@ function ActiveRoom({
         >
           <IconButton
             aria-label={screen ? "Stop sharing" : "Share screen"}
-            onClick={() => (screen ? stopShare() : void startShare())}
+            disabled={displayCapture.status === "requesting"}
+            onClick={() =>
+              screen ? stopShare() : void requestMedia(requestShare)
+            }
           >
             {screen ? (
               <Icons.MonitorOff size={20} />
@@ -348,7 +307,10 @@ function ActiveRoom({
         <Alert
           severity="error"
           action={
-            <Button onClick={() => void capture.request().catch(() => {})}>
+            <Button
+              disabled={capture.status === "requesting"}
+              onClick={() => void requestMedia(capture.request)}
+            >
               Retry capture
             </Button>
           }
@@ -356,9 +318,36 @@ function ActiveRoom({
           {(capture.error || devices.error)?.message}
         </Alert>
       )}
-      {(failure || agentState.error) && (
-        <Alert severity="error" onClose={closeAlert}>
-          {failure ?? agentState.error?.message}
+      {agentState.error && (
+        <Alert severity="error">{agentState.error.message}</Alert>
+      )}
+      {displayCapture.error && (
+        <Alert severity="warning">
+          Screen share: {displayCapture.error.message}
+        </Alert>
+      )}
+      {reactionSendError && (
+        <Alert severity="warning">Reaction: {reactionSendError.message}</Alert>
+      )}
+      {playbackErrors.size > 0 && (
+        <Alert
+          severity="warning"
+          action={
+            <Button
+              onClick={() => {
+                for (const [view, failure] of playbackErrors)
+                  void recoverPlayback(view, failure);
+              }}
+            >
+              Retry playback
+            </Button>
+          }
+        >
+          {[
+            ...new Set(
+              [...playbackErrors.values()].map(({ error }) => error.message),
+            ),
+          ].join(" ")}
         </Alert>
       )}
       <Box

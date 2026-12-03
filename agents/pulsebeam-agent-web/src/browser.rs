@@ -90,21 +90,6 @@ impl LocalOperationError {
         };
         agent_core::ffi::ErrorInfo::new(code, message)
     }
-
-    fn into_js(self) -> JsValue {
-        let error = js_sys::Error::new(&self.message);
-        let _ = Reflect::set(
-            error.as_ref(),
-            &JsValue::from_str("pulsebeamInfo"),
-            &error_info_value(&self.error_info()),
-        );
-        let _ = Reflect::set(
-            error.as_ref(),
-            &JsValue::from_str("pulsebeamClass"),
-            &JsValue::from_str(self.class),
-        );
-        error.into()
-    }
 }
 
 #[derive(Clone)]
@@ -2863,31 +2848,6 @@ async fn fetch(request: Request) -> Result<HttpResponse, String> {
         headers,
         body: Uint8Array::new(&body).to_vec(),
     })
-}
-
-fn error_info_value(info: &agent_core::ffi::ErrorInfo) -> JsValue {
-    let value = Object::new();
-    set(&value, "code", info.code as u32);
-    set(&value, "message", info.message.clone());
-    value.into()
-}
-
-fn operation_error_value(info: agent_core::ffi::ErrorInfo) -> JsValue {
-    let error = js_sys::Error::new(&info.message);
-    let _ = Reflect::set(
-        error.as_ref(),
-        &JsValue::from_str("pulsebeamInfo"),
-        &error_info_value(&info),
-    );
-    error.into()
-}
-
-fn set(object: &Object, name: &str, value: impl Into<JsValue>) {
-    let result = Reflect::set(object, &JsValue::from_str(name), &value.into());
-    debug_assert!(
-        result.is_ok(),
-        "plain object property assignment must succeed"
-    );
 }
 
 fn rtc_setup_class(error: &JsValue) -> FailureClass {

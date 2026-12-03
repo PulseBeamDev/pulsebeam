@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  AgentError,
   DataDelivery,
   usePublish,
   type Agent,
@@ -11,8 +12,7 @@ export const reactionEmojis = ["👍", "❤️", "😂", "😮", "👏", "🔥"]
 type Reaction = { key: string; emoji: string };
 
 export function useReaction(agent: Agent) {
-  const Reactions = agent.data("reactions");
-  const publication = usePublish(Reactions, null, {
+  const publication = usePublish(agent.data("reactions"), null, {
     delivery: DataDelivery.Unreliable,
   });
   const [reactions, setReactions] = useState<Reaction[]>([]);
@@ -21,8 +21,8 @@ export function useReaction(agent: Agent) {
     setReactions((current) => [...current, value].slice(-20));
 
   return {
-    Reactions,
     reactions,
+    sendError: publication?.state().sendError,
     onEvent(event: DataEvent) {
       if (
         !DataEvent.Message.instanceOf(event) ||
@@ -41,7 +41,7 @@ export function useReaction(agent: Agent) {
     dismiss(key: string) {
       setReactions((current) => current.filter((item) => item.key !== key));
     },
-    send(emoji: string) {
+    async send(emoji: string) {
       if (
         !agent.state().participantId ||
         !publication ||
@@ -49,10 +49,13 @@ export function useReaction(agent: Agent) {
       )
         return;
       const key = `local:${localKeys.current++}`;
-      void publication
-        .send(encodeText(emoji))
-        .then(() => add({ key, emoji }))
-        .catch(() => {});
+      const payload = encodeText(emoji);
+      try {
+        await publication.send(payload);
+        add({ key, emoji });
+      } catch (error) {
+        if (!AgentError.Operation.instanceOf(error)) reportError(error);
+      }
     },
   };
 }

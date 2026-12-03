@@ -117,6 +117,10 @@ async fn meet_spotlight_advances_the_selected_source_and_retires_the_old_one() -
             .await?
             .send_keys(room.as_str())
             .await?;
+        control(&driver, "button[data-action='capture']")
+            .await?
+            .click()
+            .await?;
         control(&driver, "button[type='submit']:enabled")
             .await?
             .click()

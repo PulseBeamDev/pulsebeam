@@ -50,14 +50,14 @@ typescript.tsc_test(
 
 copy_to_directory(
     name = "format_sources",
-    srcs = glob(["web/**", "tests/**", "*.json", "*.mjs", "*.ts", "ubrn.config.yaml", "pnpm-workspace.yaml"], allow_empty = True),
+    srcs = glob(["internal/**", "web/**", "tests/**", "*.json", "*.mjs", "*.ts", "ubrn.config.yaml", "pnpm-workspace.yaml"], allow_empty = True),
 )
 
 py_test(
     name = "js_format",
     srcs = ["//tools:check-js-format.py"],
     main = "//tools:check-js-format.py",
-    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "web/**/*.ts", "tests/**/*.{js,mjs,ts}", "*.{json,mjs,ts}", "ubrn.config.yaml", "pnpm-workspace.yaml"],
+    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "internal/**/*.ts", "web/**/*.ts", "tests/**/*.{js,mjs,ts}", "*.{json,mjs,ts}", "ubrn.config.yaml", "pnpm-workspace.yaml"],
     data = [":prettier", ":format_sources"],
 )
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))

@@ -197,7 +197,14 @@
       peer.getReceivers().some((receiver) => receiver.track === track),
     );
   const { attachMedia } = await import("/sdk/dist/internal/react.js");
-  const { Agent, AgentStatus, VideoSource, AudioSource, DataEvent } = pulsebeam;
+  const {
+    Agent,
+    AgentStatus,
+    WatchStatus,
+    VideoSource,
+    AudioSource,
+    DataEvent,
+  } = pulsebeam;
   const presentationFailures = [];
   const present = (subscription, element) =>
     attachMedia(
@@ -1122,7 +1129,10 @@
     let deniedWatch;
     try {
       catalogAgent.join("public-web-contract");
-      await until(() => catalogWatch.state().status === 1, "WASM catalog page");
+      await until(
+        () => catalogWatch.state().status === WatchStatus.Live,
+        "WASM catalog page",
+      );
       const initial = catalogWatch.state();
       const page = initial;
       assert(
@@ -1189,7 +1199,7 @@
       assert(serializePage(page) === retained, "retained page stays stable");
       deniedWatch = catalogAgent.room("not-authorized").watch();
       await until(
-        () => deniedWatch.state().status === 2,
+        () => deniedWatch.state().status === WatchStatus.Failed,
         "WASM catalog authorization failure",
       );
       const failed = deniedWatch.state();
@@ -1205,7 +1215,7 @@
       );
       await catalogWatch.close();
       assert(
-        (await catalogFirst.next()).status === 3,
+        (await catalogFirst.next()).status === WatchStatus.Closed,
         "watch close transfers final state",
       );
       assert(

@@ -1,4 +1,5 @@
 [bindings.typescript]
+flatEnumStyle = "kebab-case"
 strictTypeChecking = true
 strictObjectTypes = true
 strictByteArrays = true

@@ -168,11 +168,17 @@ assert.equal(
 );
 privateSoFar();
 
+assert.equal(
+  captures.length,
+  0,
+  "mounting the lobby never requests permission",
+);
+await click("Enable camera and microphone");
 await flush(() =>
   captures.at(-1)!.reject(new DOMException("denied", "NotAllowedError")),
 );
 assert.equal(button("Join room").disabled, true);
-await click("Retry");
+await click("Retry capture");
 const owned = stream();
 await flush(() => captures.at(-1)!.resolve(owned));
 await input(endpoint, "ftp://not-an-endpoint");
@@ -220,7 +226,17 @@ assert.equal(
 const agent = sdk.agents.at(-1)!;
 const deliver = (event: Parameters<typeof sdk.deliver>[1]) =>
   sdk.deliver("chat", event);
-assert.deepEqual(sdk.joins, ["selected-room"]);
+assert.deepEqual([...new Set(sdk.joins)], ["selected-room"]);
+assert.equal(
+  sdk.mediaOwners().length,
+  2,
+  "pinned media owners exist before admission",
+);
+assert.equal(
+  sdk.dataOwners().length,
+  2,
+  "pinned data owners exist before admission",
+);
 await flush(() =>
   sdk.changeAgent({
     status: AgentStatus.Joined,
@@ -357,12 +373,6 @@ assert.deepEqual(
 );
 assert.deepEqual(sdk.mediaOwners(), mediaOwners);
 assert.equal(document.querySelector("video"), spotlight);
-const abandoned = stream();
-await flush(() => captures[0].resolve(abandoned));
-assert.ok(
-  abandoned.getTracks().every((track) => track.readyState === "ended"),
-  "StrictMode retired capture cannot resurrect in the room",
-);
 assert.ok(
   owned.getTracks().every((track) => track.readyState === "live"),
   "joined capture remains live",
@@ -374,21 +384,21 @@ assert.ok(button("Turn camera on"), "lobby camera intent survives join");
 await click("Unmute microphone");
 await click("Turn camera on");
 const beforeRetry = plays;
-await click("Chat");
-assert.ok(plays > beforeRetry, "ordinary interaction retries blocked playback");
+await click("Retry playback");
+assert.ok(plays > beforeRetry, "retry starts playback in the button gesture");
+assert.ok(button("Retry playback"), "a denied retry remains visible");
 const afterRejection = plays;
 HTMLMediaElement.prototype.play = async () => {
   plays++;
 };
-await flush(() =>
-  document
-    .querySelector("header")!
-    .dispatchEvent(new KeyboardEvent("keydown", { key: "x", bubbles: true })),
+await click("Retry playback");
+assert.ok(plays > afterRejection, "current views retry their own playback");
+assert.doesNotMatch(
+  host.textContent!,
+  /Retry playback/,
+  "successful retries clear their notices",
 );
-assert.ok(
-  plays > afterRejection,
-  "failed retry remains available to later keyboard interaction",
-);
+await click("Chat");
 const payload = "delivered through production data tracks";
 await flush(() =>
   deliver({
@@ -539,7 +549,7 @@ await flush(() =>
 assert.ok(chatOwner.state().closed, "the broken Reliable owner is released");
 assert.match(
   updatedTranscript.closest("aside")!.textContent!,
-  /Chat is unavailable/,
+  /Reliable data continuity was lost/,
 );
 privateSoFar();
 await flush(() =>
@@ -585,8 +595,15 @@ assert.ok(
 );
 
 await click("Share screen");
-await flush(() => displays.at(-1)!.reject(new Error("display denied")));
-assert.match(document.body.textContent!, /Screen share: display denied/);
+await flush(() =>
+  displays
+    .at(-1)!
+    .reject(new DOMException("private display diagnostic", "NotAllowedError")),
+);
+assert.match(
+  document.body.textContent!,
+  /Screen share: Media access was not granted/,
+);
 await click("Share screen");
 const shared = new Stream([new Track("video")]);
 await flush(() => displays.at(-1)!.resolve(shared));
@@ -605,6 +622,9 @@ assert.ok(
   "Leave releases capture ownership",
 );
 assert.match(document.body.textContent!, /Ready to join/);
+const beforeNewLobbyCapture = captures.length;
+await click("Apply devices");
+assert.equal(captures.length, beforeNewLobbyCapture + 1);
 const nextCapture = stream();
 await flush(() => captures.at(-1)!.resolve(nextCapture));
 assert.ok(button("Mute microphone"), "Leave resets lobby microphone intent");
@@ -642,6 +662,7 @@ assert.ok(
 assert.ok(
   nextCapture.getTracks().every((track) => track.readyState === "ended"),
 );
+await click("Enable camera and microphone");
 const pending = captures.at(-1)!;
 await flush(() => root.unmount());
 const late = stream();

@@ -16,6 +16,7 @@ import {
 const config: AgentConfig = {
   endpoint: "https://pulsebeam.example",
   token: "opaque-token",
+  logLevel: "warn",
 };
 const agent: Agent = useAgent(config);
 const capture = useCapture("device", { video: true, audio: false });
@@ -66,7 +67,10 @@ Video({
   source: useSubscribe(
     agent.room("selected-room").participant("alice").video("camera"),
   ),
-  onPlaybackError: (failure: PlaybackError) => void failure.retry(),
+  onPlaybackError: (failure: PlaybackError) => {
+    const code: string = failure.error.code;
+    void code;
+  },
 });
 Audio({ source: useSubscribe(remote.audio("microphone")) });
 // @ts-expect-error Logical refs cannot implicitly create a receive owner.
@@ -75,4 +79,5 @@ Video({ source: remote.video("camera") });
 Audio({ agent });
 void settings;
 agent.join("explicit-room");
+agent.leave();
 agent.renew("replacement-token");

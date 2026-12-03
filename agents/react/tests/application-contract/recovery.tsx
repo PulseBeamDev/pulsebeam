@@ -1,9 +1,16 @@
 import { Component, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { Agent, type VideoCollection, type VideoCollectionEntry } from "@pulsebeam/web";
+import {
+  Agent,
+  type VideoCollection,
+  type VideoCollectionEntry,
+} from "@pulsebeam/web";
 import { Video, useSubscribe } from "../../src/index.js";
-import { publishWithSwap, rejectCodecChange } from "../../../pulsebeam-agent-web/tests/application-contract/publisher.js";
+import {
+  publishWithSwap,
+  rejectCodecChange,
+} from "../../../pulsebeam-agent-web/tests/application-contract/publisher.js";
 
 function canvasTrack(color: string) {
   const canvas = document.createElement("canvas");
@@ -21,7 +28,13 @@ function canvasTrack(color: string) {
   const stream = canvas.captureStream(15);
   const track = stream.getVideoTracks()[0]!;
   const timer = setInterval(paint, 66);
-  return { track, close: () => { clearInterval(timer); track.stop(); } };
+  return {
+    track,
+    close: () => {
+      clearInterval(timer);
+      track.stop();
+    },
+  };
 }
 
 function until<T>(
@@ -56,24 +69,66 @@ export function recoveryFixture(config: {
   const peers = new Set<RTCPeerConnection>();
   const rtc = RTCPeerConnection.prototype;
   const setLocalDescription = rtc.setLocalDescription;
-  rtc.setLocalDescription = function (this: RTCPeerConnection, ...args: unknown[]) {
+  rtc.setLocalDescription = function (
+    this: RTCPeerConnection,
+    ...args: unknown[]
+  ) {
     peers.add(this);
     return Reflect.apply(setLocalDescription, this, args);
   };
-  const videoStats = async () => Promise.all([...peers].map(async (peer) =>
-    Promise.all(peer.getTransceivers().filter(({ receiver }) => receiver.track.kind === "video")
-      .map(async ({ mid, sender, receiver }) => {
-        const [sent, received] = await Promise.all([sender.getStats(), receiver.getStats()]);
-        const video = (stats: RTCStatsReport, type: string) => [...stats.values()]
-          .filter((entry) => entry.type === type && entry.kind === "video")
-          .map(({ ssrc, packetsSent, packetsReceived, framesEncoded, framesDecoded,
-            keyFramesEncoded, keyFramesDecoded, pliCount }) => ({ ssrc, packetsSent, packetsReceived,
-            framesEncoded, framesDecoded, keyFramesEncoded, keyFramesDecoded, pliCount }));
-        return { mid, sender: sender.track?.id, receiver: receiver.track.id,
-          outbound: video(sent, "outbound-rtp"), inbound: video(received, "inbound-rtp") };
-      })),
-  ));
-  const publisher = new Agent({ endpoint: config.endpoint, token: config.publisher });
+  const videoStats = async () =>
+    Promise.all(
+      [...peers].map(async (peer) =>
+        Promise.all(
+          peer
+            .getTransceivers()
+            .filter(({ receiver }) => receiver.track.kind === "video")
+            .map(async ({ mid, sender, receiver }) => {
+              const [sent, received] = await Promise.all([
+                sender.getStats(),
+                receiver.getStats(),
+              ]);
+              const video = (stats: RTCStatsReport, type: string) =>
+                [...stats.values()]
+                  .filter(
+                    (entry) => entry.type === type && entry.kind === "video",
+                  )
+                  .map(
+                    ({
+                      ssrc,
+                      packetsSent,
+                      packetsReceived,
+                      framesEncoded,
+                      framesDecoded,
+                      keyFramesEncoded,
+                      keyFramesDecoded,
+                      pliCount,
+                    }) => ({
+                      ssrc,
+                      packetsSent,
+                      packetsReceived,
+                      framesEncoded,
+                      framesDecoded,
+                      keyFramesEncoded,
+                      keyFramesDecoded,
+                      pliCount,
+                    }),
+                  );
+              return {
+                mid,
+                sender: sender.track?.id,
+                receiver: receiver.track.id,
+                outbound: video(sent, "outbound-rtp"),
+                inbound: video(received, "inbound-rtp"),
+              };
+            }),
+        ),
+      ),
+    );
+  const publisher = new Agent({
+    endpoint: config.endpoint,
+    token: config.publisher,
+  });
   const viewer = new Agent({ endpoint: config.endpoint, token: config.viewer });
   const room = viewer.room(config.room);
   const host = document.createElement("div");
@@ -92,18 +147,29 @@ export function recoveryFixture(config: {
   let published: (() => string | undefined) | undefined;
   let exchange!: () => void;
   let finish!: () => void;
-  const swap = new Promise<void>((resolve) => { exchange = resolve; });
-  const stop = new Promise<void>((resolve) => { finish = resolve; });
-  const publishing = publishWithSwap(publisher, dark.track, bright.track, async (publication, input, pipe) => {
-    published = () => {
-      const state = publication.state();
-      return `${state.admission.publicationId}/${state.admission.execution}/enabled:${state.configuration.enabled}/pipe:${pipe.state().status}`;
-    };
-    if (input === "first") {
-      await swap;
-      await rejectCodecChange(publication);
-    } else await stop;
-  }).catch((error: unknown) => { failure = error; });
+  const swap = new Promise<void>((resolve) => {
+    exchange = resolve;
+  });
+  const stop = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const publishing = publishWithSwap(
+    publisher,
+    dark.track,
+    bright.track,
+    async (publication, input, pipe) => {
+      published = () => {
+        const state = publication.state();
+        return `${state.admission.publicationId}/${state.admission.execution}/enabled:${state.configuration.enabled}/pipe:${pipe.state().status}`;
+      };
+      if (input === "first") {
+        await swap;
+        rejectCodecChange(publication);
+      } else await stop;
+    },
+  ).catch((error: unknown) => {
+    failure = error;
+  });
   publisher.join(config.room);
   viewer.join(config.room);
 
@@ -112,41 +178,67 @@ export function recoveryFixture(config: {
     collection = owner;
     const entries = paused && retained ? [retained] : owner?.state().tracks;
     return entries?.map(({ publicationId, participantId, track }) => (
-      <Video key={publicationId} source={track} aria-label={participantId} />
+      <Video
+        key={publicationId}
+        source={track}
+        aria-label={participantId}
+        onPlaybackError={({ error }) => {
+          failure = error.message;
+        }}
+      />
     ));
   }
   class Boundary extends Component<{ children: ReactNode }> {
-    componentDidCatch(error: unknown) { failure = error; }
-    render() { return this.props.children; }
+    componentDidCatch(error: unknown) {
+      failure = error;
+    }
+    render() {
+      return this.props.children;
+    }
   }
-  const render = (paused: boolean) => root.render(<Boundary><Grid paused={paused} /></Boundary>);
+  const render = (paused: boolean) =>
+    root.render(
+      <Boundary>
+        <Grid paused={paused} />
+      </Boundary>,
+    );
   render(false);
   let tile: HTMLVideoElement | undefined;
   let retired: MediaStreamTrack | undefined;
   const picture = (bright: boolean) => {
     let luma: number | undefined;
-    return until(() => {
-      if (failure) {
-        const info = (failure as { inner?: { info?: { message?: string } } }).inner?.info;
-        throw new Error(`recovery fixture: ${info?.message ?? failure}`);
-      }
-      const element = host.querySelector("video");
-      if (!element || element.readyState < 2) return;
-      if (tile && tile !== element) throw new Error("publication tile was remounted");
-      const output = (element.srcObject as MediaStream | null)?.getVideoTracks()[0];
-      if (!output || output === retired || output.readyState !== "live") return;
-      pixels.drawImage(element, 0, 0, sample.width, sample.height);
-      luma = pixels.getImageData(sample.width >> 1, sample.height >> 1, 1, 1).data[0]!;
-      if (bright ? luma < 160 : luma > 110 || luma < 15) return;
-      tile = element;
-      return true;
-    }, () => {
-      const current = collection?.state();
-      const element = host.querySelector("video");
-      return `viewer did not decode ${bright ? "bright" : "dark"}: collected=${current?.status}/${current?.tracks.length} error=${current?.error?.message}, published=${published?.()}, sender=${publisher.state().status}, viewer=${viewer.state().status}, ready=${element?.readyState}/${element?.currentTime}/${element?.videoWidth}, attached=${(element?.srcObject as MediaStream | null)?.getTracks().length}, luma=${luma}`;
-    });
+    return until(
+      () => {
+        if (failure) {
+          const info = (failure as { inner?: { info?: { message?: string } } })
+            .inner?.info;
+          throw new Error(`recovery fixture: ${info?.message ?? failure}`);
+        }
+        const element = host.querySelector("video");
+        if (!element || element.readyState < 2) return;
+        if (tile && tile !== element)
+          throw new Error("publication tile was remounted");
+        const output = (
+          element.srcObject as MediaStream | null
+        )?.getVideoTracks()[0];
+        if (!output || output === retired || output.readyState !== "live")
+          return;
+        pixels.drawImage(element, 0, 0, sample.width, sample.height);
+        luma = pixels.getImageData(sample.width >> 1, sample.height >> 1, 1, 1)
+          .data[0]!;
+        if (bright ? luma < 160 : luma > 110 || luma < 15) return;
+        tile = element;
+        return true;
+      },
+      () => {
+        const current = collection?.state();
+        const element = host.querySelector("video");
+        return `viewer did not decode ${bright ? "bright" : "dark"}: collected=${current?.status}/${current?.tracks.length} error=${current?.error?.message}, published=${published?.()}, sender=${publisher.state().status}, viewer=${viewer.state().status}, ready=${element?.readyState}/${element?.currentTime}/${element?.videoWidth}, attached=${(element?.srcObject as MediaStream | null)?.getTracks().length}, luma=${luma}`;
+      },
+    );
   };
-  const entry = () => collection?.state().tracks.find(({ trackId }) => trackId === "camera");
+  const entry = () =>
+    collection?.state().tracks.find(({ trackId }) => trackId === "camera");
   return {
     async first() {
       try {
@@ -174,22 +266,33 @@ export function recoveryFixture(config: {
       flushSync(() => render(true));
       viewer.renew(token);
       return until(() => {
-        if (collection?.state().tracks.length === 0 && retired?.readyState === "ended") return true;
+        if (
+          collection?.state().tracks.length === 0 &&
+          retired?.readyState === "ended"
+        )
+          return true;
       }, "viewer did not withdraw old admission");
     },
     async readmit() {
       viewer.renew(config.viewer);
       await until(() => {
         const current = entry();
-        if (current?.publicationId === admission && current && retained &&
-            !current.track.sameAdmission(retained.track)) return true;
+        if (
+          current?.publicationId === admission &&
+          current &&
+          retained &&
+          !current.track.sameAdmission(retained.track)
+        )
+          return true;
       }, "viewer did not readmit the same publication with fresh authority");
       render(false);
       try {
         return await picture(true);
       } catch (error) {
         const stats = await videoStats().then(JSON.stringify, String);
-        throw new Error(`readmitted viewer: ${error}; video RTP stats=${stats}`);
+        throw new Error(
+          `readmitted viewer: ${error}; video RTP stats=${stats}`,
+        );
       }
     },
     async close() {

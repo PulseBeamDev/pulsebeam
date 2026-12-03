@@ -1,7 +1,15 @@
 "use client";
 
 import { createContext, useContext, useState, type ReactNode } from "react";
-import { useCapture, useDevices } from "@pulsebeam/react";
+import { AgentError, useCapture, useDevices } from "@pulsebeam/react";
+
+export async function requestMedia(request: () => Promise<void>) {
+  try {
+    await request();
+  } catch (error) {
+    if (!AgentError.Operation.instanceOf(error)) reportError(error);
+  }
+}
 
 const MediaContext = createContext<ReturnType<typeof useMeetCapture> | null>(
   null,

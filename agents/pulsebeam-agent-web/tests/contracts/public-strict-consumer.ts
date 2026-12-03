@@ -17,12 +17,15 @@ import {
 const config: AgentConfig = {
   endpoint: "https://media.example",
   token: "opaque",
+  logLevel: "info",
 };
 const agent = new Agent(config);
-const joined: AgentStatus = agent.state().status;
+const status: AgentStatus = agent.state().status;
+const connected = status === "joined";
 const observationRevision: bigint = agent.state().observationRevision;
 const admittedParticipant: string | undefined = agent.state().participantId;
 agent.join("demo");
+agent.leave();
 agent.renew("renewed");
 
 const room = agent.room("demo");
@@ -50,7 +53,7 @@ const cursor: Uint8Array | undefined = page.nextCursor;
 const local = agent.video("camera");
 declare const media: MediaStreamTrack;
 const source = VideoSource.fromTrack(media);
-const publication = local.publish({ enabled: true });
+const publication = local.publish({ enabled: true, codec: "h264" });
 const input = source.pipeTo(publication);
 publication.configure({ enabled: false });
 const remote = room.participant("peer");
@@ -108,7 +111,7 @@ await Promise.all([
 ]);
 await agent.close();
 void [
-  joined,
+  connected,
   observationRevision,
   admittedParticipant,
   participants,

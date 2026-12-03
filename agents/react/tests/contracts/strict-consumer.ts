@@ -26,7 +26,6 @@ import {
   type VideoSource,
   type AudioSource,
   type Catalog as WebCatalog,
-  LogLevel,
 } from "@pulsebeam/web";
 import {
   usePublish,
@@ -55,7 +54,7 @@ import { useMediaDevices } from "@pulsebeam/react";
 const config: AgentConfig = {
   endpoint: "https://pulsebeam.example",
   token: "opaque-token",
-  logLevel: LogLevel.Info,
+  logLevel: "info",
 };
 const agent: Agent = useAgent(config);
 // Check identity in both directions, not just assignability to a narrowed facade.
@@ -69,6 +68,8 @@ const actualAgent: WebAgent = agent;
 actualAgent.join("explicit-room");
 actualAgent.leave();
 actualAgent.renew("replacement-token");
+const agentIsIdle: boolean = actualAgent.state().status === "idle";
+void agentIsIdle;
 type WatchIdentity = Expect<
   Equal<ReturnType<typeof useWatch>, WebCatalog | null>
 >;
@@ -81,7 +82,7 @@ const absentWatch: WebCatalog | null = useWatch(null);
 void [watch, absentWatch];
 declare const videoSource: VideoSource;
 declare const audioSource: AudioSource;
-const videoOptions = { enabled: true, codec: VideoCodec.H264 };
+const videoOptions = { enabled: true, codec: "h264" } as const;
 const videoPublication = usePublish(
   actualAgent.video("video"),
   videoSource,
@@ -273,7 +274,10 @@ Audio({ agent });
 createElement(Video, { source: capture.video });
 createElement(Audio, {
   source: useSubscribe(remoteAudio),
-  onPlaybackError: (failure) => void failure.retry(),
+  onPlaybackError: (failure) => {
+    const completion: () => Promise<void> = failure.retry;
+    void completion;
+  },
 });
 createElement(Data, {
   track: remoteChat,

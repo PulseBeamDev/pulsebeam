@@ -77,19 +77,19 @@ typescript.tsc_test(
     name = "contracts",
     args = ["-p", "tsconfig.contracts.json"],
     chdir = package_name(),
-    data = [":node_modules"] + glob(["src/**", "tests/contracts/**", "tsconfig*.json"]),
+    data = [":node_modules", "tests/application-contract/camera-grid.tsx"] + glob(["src/**", "tests/contracts/**", "tsconfig*.json"]),
 )
 
 copy_to_directory(
     name = "format_sources",
-    srcs = glob(["src/**", "tests/component/**", "tests/contracts/**", "tests/*.mjs", "*.json"]) + ["//agents/react/tests/consumer:sources", "//docs:react_example"],
+    srcs = glob(["src/**", "tests/component/**", "tests/contracts/**", "tests/application-contract/**", "tests/*.mjs", "*.json"]) + ["//agents/react/tests/consumer:sources", "//docs:react_example"],
 )
 
 py_test(
     name = "format",
     srcs = ["//tools:check-js-format.py"],
     main = "//tools:check-js-format.py",
-    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "src/**/*.ts", "tests/component/**/*.{mjs,ts,tsx}", "docs/react/*.tsx", "tests/contracts/**/*.ts", "tests/consumer/src/**/*.ts", "tests/*.mjs", "*.json"],
+    args = ["--formatter", "$(rootpath :prettier)", "--source", "$(rootpath :format_sources)", "--", "src/**/*.ts", "tests/component/**/*.{mjs,ts,tsx}", "tests/application-contract/**/*.tsx", "docs/react/*.tsx", "tests/contracts/**/*.ts", "tests/consumer/src/**/*.ts", "tests/*.mjs", "*.json"],
     data = [":prettier", ":format_sources"],
 )
 

@@ -1,4 +1,4 @@
-import { createElement, Fragment, useEffect, useMemo } from "react";
+import { createElement, Fragment, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Data,
@@ -132,16 +132,12 @@ export async function receiveNative(config: Config): Promise<{
   );
 
   function Receiver({ agent }: { agent: Agent }) {
-    const participant = useMemo(
-      () => agent.room(config.sourceRoom).participant("native-publisher"),
-      [agent],
-    );
-    const camera = useMemo(() => participant.video("camera"), [participant]);
-    const bytes = useMemo(
-      () => participant.data("frame-events"),
-      [participant],
-    );
-    const reception = useSubscribe(camera);
+    const participant = agent
+      .room(config.sourceRoom)
+      .participant("native-publisher");
+    const reception = useSubscribe(participant.video("camera"), {
+      jitterBufferTarget: 0,
+    });
     return createElement(
       Fragment,
       null,
@@ -172,7 +168,7 @@ export async function receiveNative(config: Config): Promise<{
         },
       }),
       createElement(Data, {
-        track: bytes,
+        track: participant.data("frame-events"),
         onError: fail,
         onEvent: (event) => {
           if (!DataEvent.Message.instanceOf(event))

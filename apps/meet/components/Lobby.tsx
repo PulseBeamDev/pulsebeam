@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Alert,
   Box,
@@ -10,10 +10,10 @@ import {
 } from "@mui/material";
 import { DeviceSettings } from "./DeviceSettings";
 import { MediaPreview } from "./MediaPreview";
-import { useMeetMedia } from "./MeetMediaProvider";
+import { requestMedia, useMeetMedia } from "./MeetMediaProvider";
 import { defaultServerUrl } from "@/lib/config";
 import { normalizeEndpoint } from "@/lib/model";
-import { Radio, RefreshCw } from "lucide-react";
+import { Radio } from "lucide-react";
 
 export function Lobby({
   onJoin,
@@ -26,11 +26,8 @@ export function Lobby({
     new TextEncoder().encode(room).length > 256 || /\p{Cc}/u.test(room);
   const [serverURL, setServerURL] = useState(defaultServerUrl);
   const { capture, devices } = useMeetMedia();
-  const { video, audio, error, request } = capture;
+  const { video, audio, status, error, request } = capture;
   const endpoint = normalizeEndpoint(serverURL);
-  useEffect(() => {
-    void request().catch(() => {});
-  }, [request]);
   return (
     <Box
       component="main"
@@ -61,20 +58,22 @@ export function Lobby({
             </Typography>
           </Box>
           <MediaPreview />
-          {(error || devices.error) && (
-            <Alert
-              severity="error"
-              action={
-                <Button
-                  startIcon={<RefreshCw size={16} />}
-                  onClick={() => void request().catch(() => {})}
-                >
-                  Retry
-                </Button>
-              }
+          {error && <Alert severity="error">{error.message}</Alert>}
+          {devices.error && (
+            <Alert severity="warning">{devices.error.message}</Alert>
+          )}
+          {(!video || !audio) && (
+            <Button
+              data-action="capture"
+              disabled={status === "requesting"}
+              onClick={() => void requestMedia(request)}
             >
-              {(error || devices.error)?.message}
-            </Alert>
+              {status === "requesting"
+                ? "Requesting camera and microphone…"
+                : error
+                  ? "Retry capture"
+                  : "Enable camera and microphone"}
+            </Button>
           )}
           <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
             <DeviceSettings />

@@ -10,7 +10,7 @@ export function MediaPreview() {
   const cameraLabel = cameraOn ? "Turn camera off" : "Turn camera on";
   return (
     <Box className="relative aspect-video overflow-hidden rounded-lg bg-slate-900">
-      {hasStream && cameraOn ? (
+      {capture.video && cameraOn ? (
         <Video
           source={capture.video}
           autoPlay
@@ -21,7 +21,11 @@ export function MediaPreview() {
         <Stack className="h-full items-center justify-center text-slate-200">
           <VideoOff size={30} aria-hidden="true" />
           <Typography variant="body2">
-            {!hasStream ? "Initializing camera…" : "Camera is off"}
+            {capture.status === "requesting"
+              ? "Waiting for camera…"
+              : cameraOn
+                ? "No camera preview"
+                : "Camera is off"}
           </Typography>
         </Stack>
       )}

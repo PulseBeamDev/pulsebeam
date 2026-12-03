@@ -5,6 +5,7 @@ package_name = "dev.pulsebeam.agent"
 module_name = "PulseBeamAgent"
 
 [bindings.typescript]
+flatEnumStyle = "kebab-case"
 strictObjectTypes = true
 strictTypeChecking = true
 strictByteArrays = true

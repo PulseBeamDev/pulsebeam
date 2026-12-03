@@ -1,6 +1,5 @@
 import { Button, MenuItem, TextField } from "@mui/material";
-import { AgentError } from "@pulsebeam/react";
-import { useMeetMedia } from "./MeetMediaProvider";
+import { requestMedia, useMeetMedia } from "./MeetMediaProvider";
 
 export function DeviceSettings() {
   const {
@@ -42,11 +41,7 @@ export function DeviceSettings() {
       ))}
       <Button
         disabled={capture.status === "requesting"}
-        onClick={() => {
-          void capture.request().catch((error: unknown) => {
-            if (!AgentError.Operation.instanceOf(error)) reportError(error);
-          });
-        }}
+        onClick={() => void requestMedia(capture.request)}
       >
         Apply devices
       </Button>

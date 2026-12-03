@@ -4,7 +4,6 @@ use crate::engine::ActorHandle;
 
 use wasm_bindgen::JsValue;
 
-use super::operation_error_value;
 use agent_core::{PublicationInputId, ffi, observer};
 
 pub(crate) struct BrowserPipe {
@@ -23,28 +22,25 @@ impl BrowserPipe {
         &self,
         track: web_sys::MediaStreamTrack,
         config: super::SenderConfig,
-    ) -> Result<(), JsValue> {
+    ) -> Result<(), ffi::ErrorInfo> {
         if self.closed.get() || self.observer.state().status == ffi::PipeStatus::Closed {
-            return Err(operation_error_value(ffi::ErrorInfo::new(
+            return Err(ffi::ErrorInfo::new(
                 ffi::ErrorCode::Closed,
                 "Pipe is closed",
-            )));
+            ));
         }
         let inner = self.inner.upgrade().ok_or_else(|| {
-            operation_error_value(ffi::ErrorInfo::new(
-                ffi::ErrorCode::Closed,
-                "Browser runtime is closed",
-            ))
+            ffi::ErrorInfo::new(ffi::ErrorCode::Closed, "Browser runtime is closed")
         })?;
         inner
             .install_pipe_input(self.owner, self.input, track, config)
             .await
-            .map_err(super::LocalOperationError::into_js)?;
+            .map_err(|error| error.error_info())?;
         if self.closed.get() {
-            return Err(operation_error_value(ffi::ErrorInfo::new(
+            return Err(ffi::ErrorInfo::new(
                 ffi::ErrorCode::Closed,
                 "Pipe closed during input installation",
-            )));
+            ));
         }
         if let Some(state) = self.actor.pipe_state(self.input)
             && let Ok(notification) = self.observer.prepare(state, false)
@@ -112,7 +108,7 @@ impl BrowserPipe {
                 inner
                     .cleanup_pipe_input(input, &slot)
                     .await
-                    .map_err(super::LocalOperationError::into_js)?;
+                    .map_err(|error| super::js_error(error.message))?;
             }
             if let Some(operation) = detached {
                 let _ = actor.resource_now(agent_core::ResourceCommand::CompletePublicationInput {

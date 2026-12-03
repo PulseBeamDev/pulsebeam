@@ -34,7 +34,7 @@ packages automatically. Initial downloads require network access.
    ./bazel run //:cli -- token --room demo --participant alice
    ```
 
-4. Allow camera and microphone access. The lobby requires both capture tracks
+4. Select **Enable camera and microphone** and allow access. The lobby requires both capture tracks
    before **Join room** becomes enabled, even if you only intend to view media.
    Confirm the camera preview appears, paste the token into **Bearer token**,
    set **Server URL** to `http://localhost:7070`, enter `demo` in **Room**, and
@@ -46,13 +46,14 @@ a second tab. Mute both microphones to avoid feedback. Select the remote video
 tile to spotlight it, or open **Chat** to exchange messages. The complete
 [local two-participant demo](../../README.md#local-development-demo) also describes server ports.
 
-If capture fails, enable camera and microphone permissions and select **Retry**.
+If capture fails, enable camera and microphone permissions and select **Retry capture**.
+To switch devices, select the camera or microphone, then select **Apply devices**.
 If admission fails, check the server URL, confirm the server uses `--dev`, and
 mint a fresh token. Development tokens expire after one hour.
 
 Select **Leave** to disconnect and stop captured media. Then close the tabs and
-stop Meet and the server with Ctrl+C. The lobby requests capture again when you
-return to it, so close the tab when finished.
+stop Meet and the server with Ctrl+C. Returning to the lobby does not reopen
+capture until you enable devices again.
 
 ## Build and check
 

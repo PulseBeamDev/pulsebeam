@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  AgentError,
   usePublish,
   type Agent,
   DataDelivery,
@@ -22,8 +23,7 @@ type RemoteMessage = {
 };
 export function useChat(agent: Agent) {
   const { participantId } = agent.state();
-  const Chat = agent.data("chat");
-  const publication = usePublish(Chat);
+  const publication = usePublish(agent.data("chat"));
   const [messages, setMessages] = useState<(RemoteMessage | LocalMessage)[]>(
     [],
   );
@@ -31,7 +31,6 @@ export function useChat(agent: Agent) {
   const localKeys = useRef(0);
 
   return {
-    Chat,
     messages,
     error,
     clearError: () => setError(null),
@@ -63,14 +62,17 @@ export function useChat(agent: Agent) {
         },
       ]);
     },
-    onError() {
-      setError("Chat is unavailable. Rejoin to restore it.");
+    onError(error: unknown) {
+      if (AgentError.Operation.instanceOf(error))
+        setError(error.inner.info.message);
+      else reportError(error);
     },
     async send(text: string): Promise<boolean> {
       const value = text.trim();
       if (!value || !participantId || !publication) return false;
+      const payload = encodeText(value);
       try {
-        await publication.send(encodeText(value));
+        await publication.send(payload);
         setMessages((current) => [
           ...current,
           {
@@ -81,8 +83,10 @@ export function useChat(agent: Agent) {
           },
         ]);
         return true;
-      } catch {
-        setError("Message could not be sent.");
+      } catch (error) {
+        if (AgentError.Operation.instanceOf(error)) {
+          setError(`Message could not be sent: ${error.inner.info.message}`);
+        } else reportError(error);
         return false;
       }
     },
