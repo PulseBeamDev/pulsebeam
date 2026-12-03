@@ -5615,7 +5615,7 @@ impl PassiveTcpRoute {
             selected_route == Some(route),
             "selected ICE-TCP route does not match the current answer"
         );
-        tracing::info!(%connection, listener = %self.listener, route = ?route.node_address(), "fresh SDK selected its advertised passive ICE-TCP route");
+        tracing::info!(%connection, listener = %self.listener, ice_ufrag = ?route, "fresh SDK selected its advertised passive ICE-TCP route");
         Ok(true)
     }
 }

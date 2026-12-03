@@ -290,7 +290,8 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         .negotiator
         .create_answer(
             offer.clone(),
-            IceUfrag::new(0, 0, codec_probe.route, codec_probe.epoch).into_ice_creds(),
+            IceUfrag::for_legacy_transport(0, 0, codec_probe.route, codec_probe.epoch)
+                .into_ice_creds(),
             pulsebeam_runtime::net::ReceiveTime::now(),
             None,
         )

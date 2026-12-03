@@ -495,7 +495,7 @@ mod tests {
         let route = TransportRoute::new(ShardId::new(3), slot);
         let epoch = 7;
         (
-            IceUfrag::new(0, 0, route, epoch),
+            IceUfrag::for_legacy_transport(0, 0, route, epoch),
             NodeTransportAddress::new(route, epoch),
         )
     }

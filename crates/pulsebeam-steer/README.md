@@ -3,8 +3,8 @@
 Allocation-free, `no_std` client-ingress steering shared by SFU userspace and
 the deterministic UDP steering adapter. No production dependencies are needed.
 
-- `classify_bootstrap` extracts the STUN USERNAME's server ufrag and checks
-  cluster, node and shard scope. A route is a candidate, not authorization.
+- `classify_bootstrap` checks cluster, node and shard scope for deployments
+  that still encode a legacy packed route. A route is a candidate, not authorization.
 - `steer_flow` selects an existing affinity mapping. Misses and invalid or
   stale mappings pass to userspace; classification never creates a flow.
 - `TransportRoute::try_new` and `IceUfrag::try_new` reject fields outside their
@@ -12,7 +12,9 @@ the deterministic UDP steering adapter. No production dependencies are needed.
   cluster id.
 
 The v0 ufrag is 10 big-endian bytes encoded as 16 Crockford base32 characters:
-`version(4) | cluster(12) | node(16) | shard(12) | slot(20) | epoch(16)`.
+`version(4) | cluster(12) | node(16) | token(32) | epoch(16)`.
+The codec preserves the token without interpreting it. The legacy classifier
+interprets it as `shard(12) | slot(20)`.
 `FlowKey` retains its 40-byte C layout and native-endian map encoding.
 STUN extraction is bounded by the declared 16-bit message length, accepts a
 trailing packet suffix and uses the first USERNAME token before `:`.

@@ -8,7 +8,7 @@ fn address(epoch: u16) -> NodeTransportAddress {
 }
 
 fn stun(address: NodeTransportAddress) -> Vec<u8> {
-    let server = IceUfrag::new(0, 0, address.route, address.epoch).encode();
+    let server = IceUfrag::for_legacy_transport(0, 0, address.route, address.epoch).encode();
     let value = format!("{server}:client");
     let padded = (value.len() + 3) & !3;
     let mut packet = Vec::new();

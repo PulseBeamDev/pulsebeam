@@ -23,7 +23,7 @@ pub mod ufrag;
 
 pub use classify::{Bootstrap, DropReason, NodeScope, classify_bootstrap};
 pub use steer::{FlowKey, FlowLookup, Verdict, steer_flow};
-pub use ufrag::{IceUfrag, UfragError};
+pub use ufrag::{IceUfrag, UfragError, WireIceToken};
 
 pub const ROUTE_SLOT_BITS: u32 = 20;
 pub const ROUTE_SHARD_BITS: u32 = 12;

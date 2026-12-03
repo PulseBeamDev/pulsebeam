@@ -52,12 +52,13 @@ pub fn classify_bootstrap(payload: &[u8], scope: NodeScope) -> Bootstrap {
     if u.node_id() != scope.node_id {
         return Bootstrap::Reject(DropReason::WrongNode);
     }
-    if u.transport().shard() >= scope.shard_count {
+    let legacy_route = crate::TransportRoute::from_raw(u.token().get());
+    if legacy_route.shard() >= scope.shard_count {
         return Bootstrap::Reject(DropReason::InvalidShard);
     }
     Bootstrap::Route {
-        shard: u.transport().shard(),
-        slot: u.transport().slot(),
+        shard: legacy_route.shard(),
+        slot: legacy_route.slot(),
         epoch: u.epoch(),
     }
 }

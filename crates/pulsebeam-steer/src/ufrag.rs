@@ -2,7 +2,7 @@
 //! fixed 16 ASCII characters.
 //!
 //! ```text
-//! ver(4) | cluster_id(12) | node_id(16) | transport_route(32) | epoch(16)
+//! ver(4) | cluster_id(12) | node_id(16) | ice_token(32) | epoch(16)
 //! ```
 //!
 //! Shared with the SFU's typed ICE credential adapter. The
@@ -10,19 +10,31 @@
 //! reimplementation of the `base32` crate's `Alphabet::Crockford` — see
 //! `differential` tests for the equivalence proof.
 
-use crate::TransportRoute;
-
 pub const VERSION: u8 = 0;
 pub const RAW_LEN: usize = 10;
 pub const ENCODED_LEN: usize = 16;
 
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// The opaque 32-bit identity in the v0 ICE ufrag. Its bits do not identify a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireIceToken(u32);
+
+impl WireIceToken {
+    pub const fn from_raw(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IceUfrag {
     cluster_id: u16,
     node_id: u16,
-    transport: TransportRoute,
+    token: WireIceToken,
     epoch: u16,
 }
 
@@ -38,7 +50,7 @@ impl IceUfrag {
     ///
     /// # Panics
     /// Panics if the cluster id exceeds 12 bits.
-    pub const fn new(cluster_id: u16, node_id: u16, transport: TransportRoute, epoch: u16) -> Self {
+    pub const fn new(cluster_id: u16, node_id: u16, token: WireIceToken, epoch: u16) -> Self {
         assert!(
             cluster_id <= 0x0FFF,
             "cluster_id must fit in 12 bits (max 4095)"
@@ -46,7 +58,7 @@ impl IceUfrag {
         Self {
             cluster_id,
             node_id,
-            transport,
+            token,
             epoch,
         }
     }
@@ -54,7 +66,7 @@ impl IceUfrag {
     pub const fn try_new(
         cluster_id: u16,
         node_id: u16,
-        transport: TransportRoute,
+        token: WireIceToken,
         epoch: u16,
     ) -> Result<Self, UfragError> {
         if cluster_id > 0x0FFF {
@@ -63,7 +75,7 @@ impl IceUfrag {
         Ok(Self {
             cluster_id,
             node_id,
-            transport,
+            token,
             epoch,
         })
     }
@@ -74,8 +86,8 @@ impl IceUfrag {
     pub const fn node_id(self) -> u16 {
         self.node_id
     }
-    pub const fn transport(self) -> TransportRoute {
-        self.transport
+    pub const fn token(self) -> WireIceToken {
+        self.token
     }
     pub const fn epoch(self) -> u16 {
         self.epoch
@@ -84,17 +96,17 @@ impl IceUfrag {
     pub fn encode_raw(&self) -> [u8; RAW_LEN] {
         let cluster_bytes = self.cluster_id.to_be_bytes();
         let node_bytes = self.node_id.to_be_bytes();
-        let route_bytes = self.transport.get().to_be_bytes();
+        let token_bytes = self.token.get().to_be_bytes();
         let epoch_bytes = self.epoch.to_be_bytes();
         [
             (VERSION << 4) | (cluster_bytes[0] & 0x0F),
             cluster_bytes[1],
             node_bytes[0],
             node_bytes[1],
-            route_bytes[0],
-            route_bytes[1],
-            route_bytes[2],
-            route_bytes[3],
+            token_bytes[0],
+            token_bytes[1],
+            token_bytes[2],
+            token_bytes[3],
             epoch_bytes[0],
             epoch_bytes[1],
         ]
@@ -172,12 +184,12 @@ fn decode_raw_detailed(raw: &[u8; RAW_LEN]) -> Result<IceUfrag, UfragError> {
     }
     let cluster_id = (u16::from(c_hi & 0x0F) << 8) | u16::from(c_lo);
     let node_id = u16::from_be_bytes([n0, n1]);
-    let transport = TransportRoute::from_raw(u32::from_be_bytes([r0, r1, r2, r3]));
+    let token = WireIceToken::from_raw(u32::from_be_bytes([r0, r1, r2, r3]));
     let epoch = u16::from_be_bytes([e0, e1]);
     Ok(IceUfrag {
         cluster_id,
         node_id,
-        transport,
+        token,
         epoch,
     })
 }
@@ -258,17 +270,13 @@ mod tests {
     use std::string::String;
     use std::vec::Vec;
 
-    fn transport(shard: u16, slot: u32) -> TransportRoute {
-        TransportRoute::try_new(shard, slot).unwrap()
-    }
-
     fn ascii_to_string(bytes: [u8; ENCODED_LEN]) -> String {
         String::from_utf8(Vec::from(bytes)).unwrap()
     }
 
     #[test]
     fn checked_constructor_rejects_cluster_overflow_without_truncation() {
-        let route = transport(0, 0);
+        let route = WireIceToken::from_raw(0);
         assert_eq!(
             IceUfrag::try_new(0x1000, 0, route, 0),
             Err(UfragError::InvalidCluster)
@@ -287,25 +295,16 @@ mod tests {
 
     #[test]
     fn encode_ascii_is_16_chars() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
+        let u = IceUfrag::new(0, 0, WireIceToken::from_raw(0), 0);
         assert_eq!(u.encode_ascii().len(), ENCODED_LEN);
     }
 
     #[test]
     fn round_trips_min_and_max_values() {
         for u in [
-            IceUfrag::new(0, 0, transport(0, 0), 0),
-            IceUfrag::new(
-                0x0FFF,
-                u16::MAX,
-                TransportRoute::try_new(
-                    u16::try_from(TransportRoute::MAX_SHARD).unwrap(),
-                    TransportRoute::MAX_SLOT,
-                )
-                .unwrap(),
-                u16::MAX,
-            ),
-            IceUfrag::new(0xabc, 0x1234, transport(7, 12345), 42),
+            IceUfrag::new(0, 0, WireIceToken::from_raw(0), 0),
+            IceUfrag::new(0x0FFF, u16::MAX, WireIceToken::from_raw(u32::MAX), u16::MAX),
+            IceUfrag::new(0xabc, 0x1234, WireIceToken::from_raw(0x0070_3039), 42),
         ] {
             let ascii = u.encode_ascii();
             assert_eq!(IceUfrag::decode_ascii(&ascii), Some(u));
@@ -317,7 +316,7 @@ mod tests {
 
     #[test]
     fn v0_wire_value_is_stable() {
-        let u = IceUfrag::new(0x0ABC, 0x1234, transport(7, 12_345), 42);
+        let u = IceUfrag::new(0x0ABC, 0x1234, WireIceToken::from_raw(0x0070_3039), 42);
         assert_eq!(
             u.encode_raw(),
             [0x0A, 0xBC, 0x12, 0x34, 0x00, 0x70, 0x30, 0x39, 0x00, 0x2A]
@@ -340,7 +339,7 @@ mod tests {
 
     #[test]
     fn decode_ascii_rejects_invalid_chars() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
+        let u = IceUfrag::new(0, 0, WireIceToken::from_raw(0), 0);
         let mut ascii = u.encode_ascii();
         ascii[0] = b'U'; // 'U' is deliberately excluded from Crockford
         assert!(IceUfrag::decode_ascii(&ascii).is_none());
@@ -350,7 +349,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_unknown_version() {
-        let u = IceUfrag::new(0, 0, transport(0, 0), 0);
+        let u = IceUfrag::new(0, 0, WireIceToken::from_raw(0), 0);
         let mut raw = u.encode_raw();
         raw[0] = 0x10; // version = 1
         assert!(IceUfrag::decode_raw(&raw).is_none());
@@ -383,11 +382,11 @@ mod tests {
 
     #[test]
     fn ufrag_symmetry_survives_full_round_trip_through_the_ascii_wire() {
-        let u = IceUfrag::new(0x0AB, 0x00CD, transport(9, 1), 3);
+        let u = IceUfrag::new(0x0AB, 0x00CD, WireIceToken::from_raw(0x0090_0001), 3);
         let ascii = u.encode_ascii();
         let s = ascii_to_string(ascii);
         let decoded = IceUfrag::decode_ascii(s.as_bytes()).unwrap();
         assert_eq!(decoded, u);
-        assert_eq!(decoded.transport.shard(), 9);
+        assert_eq!(decoded.token().get(), 0x0090_0001);
     }
 }

@@ -296,9 +296,8 @@ pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard:
 
 fn route_owner(payload: &[u8], shard_count: u16) -> Option<u16> {
     let token = pulsebeam_steer::stun::server_ufrag(payload)?;
-    let shard = pulsebeam_steer::IceUfrag::decode_ascii(token)?
-        .transport()
-        .shard();
+    let ufrag = pulsebeam_steer::IceUfrag::decode_ascii(token)?;
+    let shard = pulsebeam_steer::TransportRoute::from_raw(ufrag.token().get()).shard();
     (shard < shard_count).then_some(shard)
 }
 
@@ -585,12 +584,9 @@ mod tests {
     /// A STUN binding request whose USERNAME names `shard`'s route, which is
     /// the only kind of datagram a shard can classify without prior state.
     fn bootstrap_for(shard: u16, slot: u32) -> Vec<u8> {
-        let ufrag = pulsebeam_steer::ufrag::IceUfrag::new(
-            0,
-            0,
-            pulsebeam_steer::TransportRoute::try_new(shard, slot).unwrap(),
-            0,
-        );
+        let route = pulsebeam_steer::TransportRoute::try_new(shard, slot).unwrap();
+        let token = pulsebeam_steer::WireIceToken::from_raw(route.get());
+        let ufrag = pulsebeam_steer::IceUfrag::new(0, 0, token, 0);
         let mut username = ufrag.encode_ascii().to_vec();
         username.extend_from_slice(b":client");
         let padded = (username.len() + 3) & !3;

@@ -6633,7 +6633,7 @@ mod wrong_owner_tests {
         );
 
         let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let data = stun_binding_request(&IceUfrag::new(0, 0, foreign, 9).encode());
+        let data = stun_binding_request(&IceUfrag::for_legacy_transport(0, 0, foreign, 9).encode());
         let len = data.len();
         core.execution.on_udp_batch(RecvPacketBatch {
             src: "203.0.113.7:40000".parse().unwrap(),
@@ -6718,7 +6718,7 @@ mod wrong_owner_tests {
             frames: std::cell::RefCell::new(Vec::new()),
         };
         let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let data = stun_binding_request(&IceUfrag::new(0, 0, foreign, 9).encode());
+        let data = stun_binding_request(&IceUfrag::for_legacy_transport(0, 0, foreign, 9).encode());
         let len = data.len();
 
         core.on_udp_batch_routed(

@@ -4524,8 +4524,13 @@ impl ControllerActor {
             .transpose()
             .map_err(|_| NegotiatorError::InvalidResources)?;
         let address = self.core.reserve_transport(shard, now);
-        let creds = IceUfrag::new(self.cluster_id, self.node_id, address.route, address.epoch)
-            .into_ice_creds();
+        let creds = IceUfrag::for_legacy_transport(
+            self.cluster_id,
+            self.node_id,
+            address.route,
+            address.epoch,
+        )
+        .into_ice_creds();
         let (mut rtc, answer, mut resources) =
             match self
                 .negotiator

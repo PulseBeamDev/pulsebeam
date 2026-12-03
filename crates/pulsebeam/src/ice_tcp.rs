@@ -444,9 +444,12 @@ impl Routing {
     fn hint(&self, packet: &[u8]) -> Option<NodeTransportAddress> {
         let raw = extract_stun_server_ufrag(packet)?;
         let hint = IceUfrag::decode(&raw)?;
-        let address = hint.node_address();
-        (hint.cluster_id == self.cluster_id
-            && hint.node_id == self.node_id
+        let address = NodeTransportAddress::new(
+            crate::route::TransportRoute::from_raw(hint.token().get()),
+            hint.epoch(),
+        );
+        (hint.cluster_id() == self.cluster_id
+            && hint.node_id() == self.node_id
             && address.shard().index() < self.shard_count)
             .then_some(address)
     }
