@@ -25,7 +25,8 @@ use crate::{
 
 use super::{
     events::{EventPipeline, ParticipantBinding},
-    router::FabricLocalBranch,
+    router::{FabricLocalBranch, FabricSourceHandle},
+    rtc_sources::{RtpOwnerEvent, RtpPublicationInstall, RtpSourceHandles},
 };
 use crate::{
     media::Mid,
@@ -39,7 +40,9 @@ const PUBLICATIONS_PER_TURN: usize = 128;
 pub(super) enum RtcControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
-    Fence(crate::shard::router::FabricSourceHandle),
+    AttachRtp(Box<RtpPublicationInstall>),
+    DetachRtp(RtpSourceHandles),
+    Fence(FabricSourceHandle),
     Refresh {
         source: crate::shard::router::FabricSourceHandle,
         ssrc: u32,
@@ -76,6 +79,7 @@ pub(super) struct WhepAdmission {
 pub(super) struct RtcOutput {
     pub(super) who: ParticipantBinding,
     pub(super) events: EventPipeline,
+    pub(super) rtp: Vec<RtpOwnerEvent>,
     pub(super) udp: OwnedPacketQueue,
     pub(super) ticket: Option<Handoff>,
     pub(super) admission: Option<WhepAdmission>,
@@ -137,6 +141,7 @@ impl RtcLink {
                 batch: Some(Box::new(RtcOutput {
                     who,
                     events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
+                    rtp: Vec::new(),
                     udp: OwnedPacketQueue::with_capacity(1),
                     ticket: None,
                     admission: None,
@@ -296,6 +301,9 @@ impl RunnableService for RtcOwner {
         {
             return Poll::Ready(Ok(()));
         }
+        let Some(batch) = self.batch.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("RTC output slot was not returned")));
+        };
         for _ in 0..INPUT_BUDGET {
             let Ok(command) = self.commands.try_recv() else {
                 break;
@@ -303,10 +311,17 @@ impl RunnableService for RtcOwner {
             match command {
                 RtcControl::Input(input) => self.connection.input(input),
                 RtcControl::Effect(effect) => {
-                    if self.connection.apply_routed_effect(effect).is_some() {
-                        return Poll::Ready(Err(io::Error::other(
-                            "registered RTC owner offered a new publication",
-                        )));
+                    if let Some(offers) = self.connection.apply_routed_effect(effect) {
+                        batch.rtp.push(RtpOwnerEvent::Offered(Box::new(offers)));
+                    }
+                }
+                RtcControl::AttachRtp(install) => {
+                    let installed = install.attach(&mut self.connection);
+                    batch.rtp.push(RtpOwnerEvent::Attached(Box::new(installed)));
+                }
+                RtcControl::DetachRtp(sources) => {
+                    for source in sources {
+                        self.connection.detach_fabric_media_source(source);
                     }
                 }
                 RtcControl::Fence(source) => {
@@ -335,11 +350,6 @@ impl RunnableService for RtcOwner {
                     self.connection.retire_fabric_rtp_scope(branch);
                 }
                 RtcControl::Rtp(offer) => {
-                    let Some(batch) = self.batch.as_mut() else {
-                        return Poll::Ready(Err(io::Error::other(
-                            "WHEP admission requires an output credit",
-                        )));
-                    };
                     if batch.admission.is_some() {
                         return Poll::Ready(Err(io::Error::other("overlapping WHEP admission")));
                     }
@@ -367,9 +377,6 @@ impl RunnableService for RtcOwner {
             };
             self.connection.accept_ingress(input);
         }
-        let Some(batch) = self.batch.as_mut() else {
-            return Poll::Ready(Err(io::Error::other("RTC output slot was not returned")));
-        };
         let mut sink = batch.events.participant_sink(batch.who);
         sink.media_clock = self.clock.as_ref();
         match self.connection.poll(Instant::now(), &mut sink) {
@@ -392,6 +399,7 @@ impl RunnableService for RtcOwner {
         self.connection.drain_network(batch.as_mut());
         if self.exited
             || batch.admission.is_some()
+            || !batch.rtp.is_empty()
             || batch.events.has_pending()
             || batch.tcp.is_some()
             || !batch.udp.is_empty()

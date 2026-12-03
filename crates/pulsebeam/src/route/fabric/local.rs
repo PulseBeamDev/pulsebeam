@@ -1604,6 +1604,10 @@ impl SourceFanout {
         Ok(outcome)
     }
 
+    pub(crate) fn has_media_identity(&self) -> bool {
+        self.media_identity.is_some()
+    }
+
     pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity) -> bool {
         if self.fenced
             || self.high.is_some()

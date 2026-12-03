@@ -16,7 +16,10 @@ use pulsebeam_fabric::media::{
 };
 use pulsebeam_runtime::time::Instant;
 use slotmap::SlotMap;
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use super::worker::ShardFrame;
 
@@ -437,7 +440,7 @@ struct ShardFabricDestination {
 }
 
 struct FabricRefresh {
-    primary_ssrc: std::num::NonZeroU32,
+    primary_ssrc: NonZeroU32,
     gate: RefreshGate,
 }
 
@@ -485,8 +488,23 @@ impl TrackSources {
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
     media: TrackSources,
+    reserved_media: TrackSources,
     origin: Option<ParticipantHandle>,
     publisher: Option<ParticipantHandle>,
+}
+
+impl TrackRuntime {
+    fn fabric_slots(&self) -> impl Iterator<Item = &FabricSourceHandle> + Clone {
+        self.media
+            .sources()
+            .iter()
+            .chain(self.reserved_media.sources())
+    }
+
+    fn remove_fabric(&mut self, source: FabricSourceHandle) {
+        self.media.remove_fabric(source);
+        self.reserved_media.remove_fabric(source);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -498,7 +516,7 @@ pub(crate) struct InstalledTrackPlan {
 }
 
 fn admits_fabric_encoding<'a>(
-    sources: impl ExactSizeIterator<Item = Option<&'a FabricSource>>,
+    mut sources: impl Iterator<Item = Option<&'a FabricSource>> + Clone,
     kind: crate::entity::TrackKind,
     encoding: Option<crate::route::fabric::RtpSourceEncoding>,
     emission: Emission,
@@ -506,7 +524,8 @@ fn admits_fabric_encoding<'a>(
 ) -> bool {
     use crate::entity::TrackKind;
     use pulsebeam_core::fabric::{ExtensionKind, Profile};
-    if sources.len() == 0 {
+    let used = sources.clone().count();
+    if used == 0 {
         return true;
     }
     let Some(encoding) = encoding else {
@@ -516,8 +535,8 @@ fn admits_fabric_encoding<'a>(
     kind == TrackKind::Video
         && emission.profile() == Profile::H264
         && emission.includes(dd)
-        && sources.len() < MAX_TRACK_FABRIC_SOURCES
-        && sources.into_iter().all(|source| {
+        && used < MAX_TRACK_FABRIC_SOURCES
+        && sources.all(|source| {
             source.is_some_and(|source| {
                 source.fanout.emission().profile() == Profile::H264
                     && source.fanout.emission().includes(dd)
@@ -583,7 +602,7 @@ impl ShardRuntime {
             return;
         };
         if let Some(track) = self.tracks.remove(handle) {
-            for &source in track.media.sources() {
+            for &source in track.fabric_slots() {
                 self.retire_fabric_source(source);
             }
         }
@@ -595,8 +614,38 @@ impl ShardRuntime {
         track: TrackHandle,
         publisher: ParticipantHandle,
         emission: Emission,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
+        refresh_ssrc: Option<NonZeroU32>,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    ) -> Option<FabricSourceHandle> {
+        self.allocate_local_fabric_source(track, publisher, emission, refresh_ssrc, encoding, false)
+    }
+
+    pub(super) fn reserve_fabric_rtp_source(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        emission: Emission,
+        refresh_ssrc: Option<NonZeroU32>,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+    ) -> Option<FabricSourceHandle> {
+        self.allocate_local_fabric_source(
+            track,
+            publisher,
+            emission,
+            refresh_ssrc,
+            Some(encoding),
+            true,
+        )
+    }
+
+    fn allocate_local_fabric_source(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        emission: Emission,
+        refresh_ssrc: Option<NonZeroU32>,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        reserved: bool,
     ) -> Option<FabricSourceHandle> {
         use crate::entity::TrackKind;
 
@@ -609,9 +658,7 @@ impl ShardRuntime {
         if bound.origin.or(bound.publisher) != Some(publisher)
             || !admits_fabric_encoding(
                 bound
-                    .media
-                    .sources()
-                    .iter()
+                    .fabric_slots()
                     .map(|source| self.fabric_sources.get(*source)),
                 bound.id.kind(),
                 encoding,
@@ -648,8 +695,51 @@ impl ShardRuntime {
             quic_media: None,
             spatial_monitor: None,
         });
-        bound.media.insert_fabric(source);
+        if reserved {
+            bound.reserved_media.insert_fabric(source);
+        } else {
+            bound.media.insert_fabric(source);
+        }
         Some(source)
+    }
+
+    pub(super) fn is_reserved_rtp_source(
+        &self,
+        track: TrackHandle,
+        source: FabricSourceHandle,
+    ) -> bool {
+        self.tracks
+            .get(track)
+            .is_some_and(|track| track.reserved_media.sources().contains(&source))
+    }
+
+    pub(super) fn publish_reserved_rtp_sources(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        sources: &[FabricSourceHandle],
+    ) -> bool {
+        let Some(track) = self.tracks.get_mut(track) else {
+            return false;
+        };
+        if track.origin.or(track.publisher) != Some(publisher)
+            || sources.is_empty()
+            || sources.iter().enumerate().any(|(i, source)| {
+                !track.reserved_media.sources().contains(source)
+                    || sources.iter().take(i).any(|previous| previous == source)
+                    || !self.fabric_sources.get(*source).is_some_and(|bound| {
+                        bound.ingress.owner() == FabricOwner::Local(publisher)
+                            && bound.fanout.has_media_identity()
+                    })
+            })
+        {
+            return false;
+        }
+        for &source in sources {
+            track.reserved_media.remove_fabric(source);
+            track.media.insert_fabric(source);
+        }
+        true
     }
 
     pub(super) fn fabric_incarnation(&self, source: FabricSourceHandle) -> Option<NonZeroU64> {
@@ -780,9 +870,7 @@ impl ShardRuntime {
         }
         if !admits_fabric_encoding(
             bound
-                .media
-                .sources()
-                .iter()
+                .fabric_slots()
                 .map(|source| self.fabric_sources.get(*source)),
             bound.id.kind(),
             encoding,
@@ -942,7 +1030,9 @@ impl ShardRuntime {
             });
             *last_ingress = ingress;
         } else {
-            if !track.media.sources().is_empty() || fabric_reservations_full(&self.fabric_sources) {
+            if track.fabric_slots().next().is_some()
+                || fabric_reservations_full(&self.fabric_sources)
+            {
                 return None;
             }
             let mut fanout = SourceFanout::new(child.emission);
@@ -1636,7 +1726,7 @@ impl ShardRuntime {
             return false;
         };
         if let Some(track) = self.tracks.get_mut(retired.track) {
-            track.media.remove_fabric(source);
+            track.remove_fabric(source);
         }
         true
     }
@@ -1645,7 +1735,7 @@ impl ShardRuntime {
         self.fabric_sources.retain(|key, source| {
             if source.ingress.owner() == FabricOwner::Local(participant) {
                 if let Some(track) = self.tracks.get_mut(source.track) {
-                    track.media.remove_fabric(key);
+                    track.remove_fabric(key);
                 }
                 return false;
             }
@@ -2442,7 +2532,12 @@ impl ShardRuntime {
         else {
             return Err(Rejection::Binding);
         };
-        if *participant != publisher {
+        if *participant != publisher
+            || self
+                .tracks
+                .get(bound.track)
+                .is_none_or(|track| !track.media.sources().contains(&source))
+        {
             return Err(Rejection::Binding);
         }
         let peer_repair = publisher_sends
@@ -3886,7 +3981,9 @@ impl ShardRuntime {
                 "a runtime handle cannot change its publisher binding"
             );
             if runtime.origin.or(runtime.publisher) != origin.or(publisher) {
-                for source in std::mem::take(&mut runtime.media.0) {
+                let active = std::mem::take(&mut runtime.media.0);
+                let reserved = std::mem::take(&mut runtime.reserved_media.0);
+                for source in active.into_iter().chain(reserved) {
                     self.fabric_sources.remove(source);
                 }
             }
@@ -3897,6 +3994,7 @@ impl ShardRuntime {
         let handle = self.tracks.insert(TrackRuntime {
             id: publication_id,
             media: TrackSources::default(),
+            reserved_media: TrackSources::default(),
             origin,
             publisher,
         });
@@ -4188,6 +4286,82 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn reserved_rtp_group_becomes_visible_only_after_all_exact_attachments() {
+        use crate::{
+            participant::effect::AttachedRtpIngress, route::fabric::RtpSourceEncoding,
+            track::SourceEncoding,
+        };
+        use pulsebeam_core::fabric::{
+            ExtensionKind, Profile,
+            media_source::{Anchors, Limits, MediaIdentity},
+        };
+
+        let _rng = pulsebeam_runtime::rand::seeded_rng(1);
+        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
+        let publisher = participants.insert(());
+        let successor = participants.insert(());
+        let publication = publication_id(crate::entity::TrackKind::Video, "reserved");
+        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
+        let reserve = |runtime: &mut ShardRuntime, ssrc: u32| {
+            runtime.reserve_fabric_rtp_source(
+                track,
+                publisher,
+                dd,
+                std::num::NonZeroU32::new(ssrc),
+                RtpSourceEncoding {
+                    primary: ssrc.into(),
+                    rid: None,
+                    payload_type: 96_u8.into(),
+                },
+            )
+        };
+        let bind = |runtime: &mut ShardRuntime, source, primary_ssrc| {
+            let identity = MediaIdentity::new(
+                dd.profile(),
+                Anchors::default(),
+                Limits {
+                    positions: std::num::NonZeroU16::new(4).unwrap(),
+                    max_age: std::time::Duration::from_millis(80),
+                    max_idle: std::time::Duration::from_secs(1),
+                },
+            )
+            .unwrap();
+            assert!(runtime.bind_fabric_media_identity(
+                source,
+                publisher,
+                identity,
+                None,
+                AttachedRtpIngress {
+                    primary_ssrc,
+                    sender_report: None,
+                    authority: None
+                },
+            ));
+        };
+        let a = reserve(&mut runtime, 1).unwrap();
+        let b = reserve(&mut runtime, 2).unwrap();
+        let group = [a, b];
+        let select = SourceEncoding::Ssrc(1_u32.into());
+        assert!(reserve(&mut runtime, 1).is_none());
+        bind(&mut runtime, a, 1);
+        assert!(!runtime.publish_reserved_rtp_sources(track, publisher, &group));
+        assert_eq!(runtime.fabric_source_for_encoding(track, select), None);
+        bind(&mut runtime, b, 2);
+        assert!(!runtime.publish_reserved_rtp_sources(track, successor, &group));
+        assert!(!runtime.publish_reserved_rtp_sources(track, publisher, &[a, a]));
+        assert!(runtime.publish_reserved_rtp_sources(track, publisher, &group));
+        assert!(!runtime.publish_reserved_rtp_sources(track, publisher, &group));
+        assert_eq!(runtime.fabric_source_for_encoding(track, select), Some(a));
+
+        let pending = reserve(&mut runtime, 3).unwrap();
+        runtime.retire_track(publication);
+        assert!(!runtime.fabric_sources.contains_key(a));
+        assert!(!runtime.fabric_sources.contains_key(pending));
     }
 
     #[test]

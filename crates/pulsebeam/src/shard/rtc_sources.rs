@@ -4,13 +4,20 @@ use crate::{
     keys::TrackHandle,
     participant::{
         Connection,
-        effect::{AttachRtpIngress, AttachedRtpIngress},
+        effect::{AttachRtpIngress, AttachedRtpIngress, RtpPublicationOffers},
     },
     route::fabric::{RtpSourceEncoding, local::Emission},
     track::{MAX_SIMULCAST_LAYERS, TrackMeta},
 };
 
 use super::router::FabricSourceHandle;
+
+pub(super) type RtpSourceHandles = arrayvec::ArrayVec<FabricSourceHandle, MAX_SIMULCAST_LAYERS>;
+
+pub(super) enum RtpOwnerEvent {
+    Offered(Box<RtpPublicationOffers>),
+    Attached(Box<RtpPublicationInstalled>),
+}
 
 pub(super) struct RtpSourceInstall {
     pub(super) command: AttachRtpIngress,
@@ -40,6 +47,13 @@ pub(super) struct RtpPublicationInstalled {
 }
 
 impl RtpPublicationInstall {
+    pub(super) fn handles(&self) -> RtpSourceHandles {
+        self.sources
+            .iter()
+            .map(|source| source.command.source)
+            .collect()
+    }
+
     pub(super) fn attach(self, owner: &mut Connection) -> RtpPublicationInstalled {
         let mut failed = false;
         let sources = self

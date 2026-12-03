@@ -37,7 +37,10 @@ use crate::{
 
 pub(crate) use super::router::IngressTransport;
 use super::rtc_owner::{RtcControl, RtcLink, RtcMessage, RtcOutput, WhepAdmission, WhepOffer};
-use super::rtc_sources::{RtpPublicationInstall, RtpPublicationInstalled, RtpSourceInstall};
+use super::rtc_sources::{
+    RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
+    RtpSourceInstall,
+};
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
@@ -193,6 +196,7 @@ struct RegisteredRtcPath {
 
 #[derive(Default)]
 struct RtcOutputReady {
+    rtp: Vec<(ParticipantHandle, RtpOwnerEvent)>,
     admissions:
         arrayvec::ArrayVec<(ParticipantHandle, WhepAdmission), { RTC_OUTPUT_CAPACITY.get() }>,
     tcp: arrayvec::ArrayVec<ParticipantHandle, REGISTERED_RTC_LIMIT>,
@@ -242,6 +246,9 @@ impl RegisteredRtcPath {
                         self.cancel_udp(who.handle);
                         continue;
                     }
+                    ready
+                        .rtp
+                        .extend(batch.rtp.drain(..).map(|event| (who.handle, event)));
                     if let Some(ticket) = batch.ticket.take() {
                         debug_assert!(owner.udp_ticket.is_none());
                         debug_assert_eq!(ticket.destination, owner.address);
@@ -1644,6 +1651,16 @@ impl ShardExecution {
             return;
         }
         let ready = path.absorb_output(&mut self.pipeline);
+        for (publisher, event) in ready.rtp {
+            match event {
+                RtpOwnerEvent::Offered(offers) => {
+                    self.install_rtp_publication_offers(publisher, *offers);
+                }
+                RtpOwnerEvent::Attached(installed) => {
+                    self.finish_rtp_publication(publisher, *installed);
+                }
+            }
+        }
         for (destination, admission) in ready.admissions {
             self.settle_whep_admission(destination, admission);
         }
@@ -2980,7 +2997,7 @@ impl ShardExecution {
     ) {
         if self.runtime.publication_id(track) != Some(meta.id)
             || self.registry.resolve_connection(meta.connection_id) != Some(publisher)
-            || !self.fabric_io_authorized(publisher)
+            || !self.rtp_publisher_io_authorized(publisher)
         {
             return;
         }
@@ -2992,23 +3009,43 @@ impl ShardExecution {
         for ingress in encodings {
             let Some(source) = self.stage_rtp_ingress(track, publisher, install.meta.id, ingress)
             else {
-                self.discard_staged_rtp(install);
+                self.retire_rtp_sources(&install.handles());
                 return;
             };
             install.sources.push(source);
         }
-        if let Some(owner) = self.registry.resolve_mut(publisher) {
+        if let Some(owner) = self.registered_rtc(publisher) {
+            let handles = install.handles();
+            if !owner.send(RtcControl::AttachRtp(Box::new(install))) {
+                self.retire_rtp_sources(&handles);
+            }
+        } else if let Some(owner) = self.registry.resolve_mut(publisher) {
             let installed = install.attach(owner);
             self.finish_rtp_publication(publisher, installed);
         } else {
-            self.discard_staged_rtp(install);
+            self.retire_rtp_sources(&install.handles());
         }
     }
 
-    fn discard_staged_rtp(&mut self, install: RtpPublicationInstall) {
-        for source in install.sources {
-            self.runtime.retire_fabric_source(source.command.source);
+    fn retire_rtp_sources(&mut self, sources: &[FabricSourceHandle]) {
+        for &source in sources {
+            self.runtime.retire_fabric_source(source);
         }
+    }
+
+    fn rtp_publisher_io_authorized(&mut self, publisher: ParticipantHandle) -> bool {
+        if let Some(owner) = self
+            .registered_rtc_path
+            .as_ref()
+            .and_then(|path| path.owners.get(publisher))
+        {
+            return owner.is_live()
+                && owner
+                    .whip
+                    .as_ref()
+                    .is_some_and(|whip| whip.authority.authorizes_now());
+        }
+        self.fabric_io_authorized(publisher)
     }
 
     fn finish_rtp_publication(
@@ -3028,10 +3065,20 @@ impl ShardExecution {
             .resolve_connection(installed.meta.connection_id)
             == Some(publisher)
             && self.runtime.publication_id(installed.track) == Some(installed.meta.id)
-            && self.fabric_io_authorized(publisher);
-        let mut rollback = arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
+            && self.rtp_publisher_io_authorized(publisher)
+            && installed.sources.iter().all(|source| {
+                self.runtime
+                    .is_reserved_rtp_source(installed.track, source.source)
+            });
+        let mut handles = RtpSourceHandles::new();
         for source in installed.sources {
-            rollback.push(source.source);
+            if !self
+                .runtime
+                .is_reserved_rtp_source(installed.track, source.source)
+            {
+                continue;
+            }
+            handles.push(source.source);
             if !complete {
                 continue;
             }
@@ -3053,12 +3100,21 @@ impl ShardExecution {
                 complete = false;
             }
         }
-        if !complete {
-            for source in rollback {
-                if let Some(owner) = self.registry.resolve_mut(publisher) {
+        if handles.is_empty() {
+            return;
+        }
+        if !complete
+            || !self
+                .runtime
+                .publish_reserved_rtp_sources(installed.track, publisher, &handles)
+        {
+            self.retire_rtp_sources(&handles);
+            if let Some(owner) = self.registered_rtc(publisher) {
+                owner.send(RtcControl::DetachRtp(handles));
+            } else if let Some(owner) = self.registry.resolve_mut(publisher) {
+                for source in handles {
                     owner.detach_fabric_media_source(source);
                 }
-                self.runtime.retire_fabric_source(source);
             }
             return;
         }
@@ -3195,13 +3251,9 @@ impl ShardExecution {
         } else {
             None
         };
-        let source = self.runtime.install_fabric_source(
-            track,
-            publisher,
-            emission,
-            refresh,
-            Some(encoding),
-        )?;
+        let source = self
+            .runtime
+            .reserve_fabric_rtp_source(track, publisher, emission, refresh, encoding)?;
         Some(RtpSourceInstall {
             command: crate::participant::effect::AttachRtpIngress {
                 publication,
