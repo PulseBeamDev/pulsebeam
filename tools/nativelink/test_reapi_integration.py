@@ -3,9 +3,10 @@
 
 Pass --server, --binary, --host-bin-file, --runtime-root-file and --source-manifest
 (or set the corresponding REAPI_TEST_* environment variables).
-Include server.py, config.py, resources.py and
+Include server.py, config.py, resources.py, tls.py and
 analyze.py together in the runfiles. The host-bin file must contain the
-absolute pinned host-tools directory. No existing service or checkout is used.
+absolute pinned host-tools directory. Pass --openssl to select OpenSSL 3 if it
+is not first on PATH. No existing service or checkout is used.
 
 The test needs unprivileged bubblewrap support and /proc. It creates one tiny
 remote action per client, with an eight-second delay to make overlap observable.
@@ -22,10 +23,13 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+
+import tls
 
 
 STARTUP_TIMEOUT = 30
@@ -40,7 +44,11 @@ def arguments():
         env = "REAPI_TEST_" + name.upper().replace("-", "_")
         parser.add_argument("--" + name, default=os.environ.get(env),
                             required=not os.environ.get(env), type=Path)
+    parser.add_argument("--openssl", type=Path)
     args = parser.parse_args()
+    if args.openssl is not None:
+        args.openssl = args.openssl.resolve(strict=True)
+        os.environ["PATH"] = str(args.openssl.parent) + os.pathsep + os.defpath
     for name in ("server", "binary", "host_bin_file", "runtime_root_file", "source_manifest"):
         path = getattr(args, name).resolve(strict=True)
         if not path.is_file():
@@ -126,7 +134,25 @@ def stop_group(process):
     process.wait(timeout=STOP_TIMEOUT)
 
 
-def prepare_client(root, name, host, runtime, siso, reapi_port):
+def check_tls(selected, tls_dir, other_tls):
+    certificate = tls.server_certificate(tls_dir)
+    authenticated = tls.client_context(tls_dir)
+    unauthenticated = (
+        tls.client_context(tls_dir, cert=False),
+        tls.client_context(tls_dir, ca=other_tls / tls.CA),
+        tls.client_context(other_tls, ca=tls_dir / tls.CA),
+    )
+    for port in selected:
+        tls.verify_http2(port, authenticated, certificate)
+        for context in unauthenticated:
+            try:
+                tls.verify_http2(port, context)
+            except (ssl.SSLError, tls.TLSError, ConnectionResetError):
+                continue
+            raise AssertionError(f"NativeLink port {port} accepted an unauthenticated HTTP/2 client")
+
+
+def prepare_client(root, name, host, runtime, siso, reapi_port, tls_dir):
     workspace = root / name
     out = workspace / "out" / "Default"
     config = out / "build/config/siso/main.star"
@@ -147,6 +173,7 @@ def prepare_client(root, name, host, runtime, siso, reapi_port):
         "import errno, json, os, shutil, socket, ssl, subprocess\n"
         "from pathlib import Path\n"
         "assert ssl.create_default_context().cert_store_stats()['x509_ca'] > 0, 'no CA roots'\n"
+        "assert not any(name.startswith('RBE_tls_') for name in os.environ), 'credentials in remote environment'\n"
         f"assert os.readlink('/proc/self/ns/net') != {os.readlink('/proc/self/ns/net')!r}, 'host network namespace exposed'\n"
         "assert set(name for _, name in socket.if_nameindex()) == {'lo', 'pb0'}\n"
         "status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)\n"
@@ -190,10 +217,12 @@ def prepare_client(root, name, host, runtime, siso, reapi_port):
     (out / "build.ninja.d").write_text("build.ninja:\n")
     env = {"PATH": str(host), "HOME": str(workspace), "TMPDIR": str(root),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SISO_TELEMETRY": "0",
-           "RBE_service_no_security": "true"}
+           "RBE_tls_ca_cert": str(tls_dir / tls.CA),
+           "RBE_tls_client_auth_cert": str(tls_dir / tls.CLIENT_CERT),
+           "RBE_tls_client_auth_key": str(tls_dir / tls.CLIENT_KEY)}
     command = [str(siso), "ninja", "-C", str(out),
                f"-reapi_address=127.0.0.1:{reapi_port}", "-reapi_instance=",
-               "-reapi_insecure", "-strict_remote", "-local_jobs=1",
+               "-strict_remote", "-local_jobs=1",
                "-remote_jobs=2", "result.txt"]
     return workspace, out, env, command
 
@@ -239,7 +268,7 @@ def check_evidence(infos, server_log, analyze):
     return clients[0][0]
 
 
-def run(args, root):
+def run(args, root, credentials):
     host = Path(args.host_bin_file.read_text().strip())
     runtime = Path(args.runtime_root_file.read_text().strip())
     if not host.is_absolute() or not host.is_dir() or not re.fullmatch(r"[a-zA-Z0-9_./+\-]+", str(host)):
@@ -250,6 +279,8 @@ def run(args, root):
 
     state = root / "state"
     state.mkdir(mode=0o700)
+    tls_dir = tls.prepare(credentials / "tls")
+    other_tls = tls.prepare(credentials / "other-tls")
     reapi_port, worker_port = ports()
     env = {"PATH": str(host), "HOME": str(root), "TMPDIR": str(root),
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "RUST_LOG": "info"}
@@ -257,8 +288,8 @@ def run(args, root):
                       "--host-bin-file", str(args.host_bin_file),
                       "--runtime-root-file", str(args.runtime_root_file), "--state", str(state),
                       "--cpu", "2", "--memory-kb", str(2 * 1024**2),
-                      "--reapi-port", str(reapi_port), "--worker-port", str(worker_port)]
-    clients = [prepare_client(root, name, host, runtime, args.siso, reapi_port) for name in ("a", "b")]
+                      "--reapi-port", str(reapi_port), "--worker-port", str(worker_port), "--tls-dir", str(tls_dir)]
+    clients = [prepare_client(root, name, host, runtime, args.siso, reapi_port, tls_dir) for name in ("a", "b")]
     processes = []
     server = None
     try:
@@ -266,6 +297,7 @@ def run(args, root):
             server = subprocess.Popen(server_command, cwd=root, env=env, stdout=log,
                                       stderr=subprocess.STDOUT, start_new_session=True)
             wait_ready(server, (reapi_port, worker_port))
+            check_tls((reapi_port, worker_port), tls_dir, other_tls)
             for name, (workspace, _, client_env, command) in zip(("a", "b"), clients):
                 with (root / f"{name}.log").open("w") as client_log:
                     processes.append(subprocess.Popen(command, cwd=workspace, env=client_env,
@@ -282,9 +314,12 @@ def run(args, root):
             if outputs != [b"shared", b"shared"]:
                 raise AssertionError(f"unexpected output: {outputs}")
             infos = [(out / "siso.INFO").read_text() for _, out, _, _ in clients]
-            digest = check_evidence(infos, (root / "server.log").read_text(), analyze)
+            server_log = ANSI.sub("", (root / "server.log").read_text())
+            if "capabilities_server::get_capabilities" not in server_log or "exec_enabled: true" not in server_log:
+                raise AssertionError("Siso did not get execution capabilities from the authenticated REAPI listener")
+            digest = check_evidence(infos, server_log, analyze)
 
-            workspace, out, client_env, command = prepare_client(root, "cached", host, runtime, args.siso, reapi_port)
+            workspace, out, client_env, command = prepare_client(root, "cached", host, runtime, args.siso, reapi_port, tls_dir)
             with (root / "cached.log").open("w") as client_log:
                 cached = subprocess.Popen(command, cwd=workspace, env=client_env,
                                           stdout=client_log, stderr=subprocess.STDOUT,
@@ -318,7 +353,8 @@ def main():
     artifact_parent = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or None
     root = Path(tempfile.mkdtemp(prefix="reapi-integration-", dir=artifact_parent)).resolve()
     try:
-        run(args, root)
+        with tempfile.TemporaryDirectory(prefix="pulsebeam-test-credentials-") as credentials:
+            run(args, root, Path(credentials).resolve())
     except BaseException:
         print(f"REAPI integration artifacts retained at {root}", file=sys.stderr, flush=True)
         raise

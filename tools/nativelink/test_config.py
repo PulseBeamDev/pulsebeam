@@ -67,6 +67,23 @@ class ConfigTest(unittest.TestCase):
         props = simple["supported_platform_properties"]
         self.assertEqual((props["cpu_count"], props["memory_kb"]), ("minimum", "minimum"))
 
+    def test_both_listeners_and_worker_require_mtls(self):
+        c = config.make_config("/tmp/pulsebeam-test", 8, 8_388_608, 1, 1_048_576, 50051, 50061,
+                               cache_bytes=self.cache_bytes, tls_dir=Path("/private/gen"))
+        for server, supplied_port in zip(c["servers"], (50051, 50061)):
+            self.assertEqual(server["listener"]["http"], {
+                "socket_address": f"127.0.0.1:{supplied_port}",
+                "tls": {"cert_file": "/private/gen/server.pem", "key_file": "/private/gen/server.key",
+                        "client_ca_file": "/private/gen/ca.pem"},
+            })
+        self.assertEqual(c["workers"][0]["local"]["worker_api_endpoint"], {
+            "uri": "grpcs://127.0.0.1:50061",
+            "tls_config": {"ca_file": "/private/gen/ca.pem", "cert_file": "/private/gen/client.pem",
+                           "key_file": "/private/gen/client.key"},
+        })
+        self.assertEqual(c["stores"], self.config["stores"])
+        self.assertEqual(c["schedulers"], self.config["schedulers"])
+
     def test_default_and_explicit_reservations(self):
         edits = self.config["schedulers"][0]["property_modifier"]["modifications"]
         for initial, expected in [

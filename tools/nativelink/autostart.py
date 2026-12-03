@@ -12,9 +12,10 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
+import tls
+from tls import open_private
 from resources import client_jobs
 
 PORTS = (50051, 50061)
@@ -23,6 +24,7 @@ INPUTS = (
     "tools/nativelink/server.py",
     "tools/nativelink/config.py",
     "tools/nativelink/resources.py",
+    "tools/nativelink/tls.py",
     "crates/pulsebeam-libwebrtc-sys/gn/host.nix",
     "tools/host/flake.lock",
     "tools/host/runtime.nix",
@@ -35,7 +37,7 @@ class StartupError(Exception):
 
 
 def identity(workspace):
-    digest = hashlib.sha256(b"pulsebeam-nativelink-autostart-v1\0")
+    digest = hashlib.sha256(b"pulsebeam-nativelink-autostart-v2\0")
     for name in INPUTS:
         data = (workspace / name).read_bytes()
         digest.update(name.encode() + b"\0" + len(data).to_bytes(8, "big") + data)
@@ -52,23 +54,16 @@ def identity(workspace):
 def state_directory():
     home = Path.home()
     path = home
-    for component in (".cache", "pulsebeam", "nativelink", "v1"):
+    for component in (".cache", "pulsebeam", "nativelink"):
         path = path / component
         path.mkdir(mode=0o700, exist_ok=True)
         info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o022 or (component == "v1" and info.st_mode & 0o077)):
-            raise StartupError(f"Unsafe state directory {path}: must be owned, not a symlink or writable by others; v1 must be private")
-    return path
-
-
-def open_private(path, flags):
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        os.close(fd)
-        raise StartupError(f"Unsafe state file {path}: must be an owned private regular file")
-    return fd
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise StartupError(f"Unsafe state directory {path}: must be owned, not a symlink or writable by others")
+    state = path / "v2"
+    state.mkdir(mode=0o700, exist_ok=True)
+    tls.private_directory(state)
+    return state
 
 
 def read_marker(state):
@@ -81,7 +76,8 @@ def read_marker(state):
             marker = json.load(stream)
         if (not isinstance(marker, dict) or type(marker.get("pid")) is not int
                 or marker["pid"] <= 0 or not isinstance(marker.get("start"), str)
-                or not isinstance(marker.get("boot"), str) or not isinstance(marker.get("identity"), str)):
+                or not isinstance(marker.get("boot"), str) or not isinstance(marker.get("identity"), str)
+                or not isinstance(marker.get("tls_generation"), str)):
             return None
         return marker
     except (ValueError, UnicodeError):
@@ -89,17 +85,7 @@ def read_marker(state):
 
 
 def write_marker(state, marker):
-    # Replace atomically so a crash cannot leave a partially written marker.
-    fd, name = tempfile.mkstemp(prefix=".autostart-", dir=state)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(json.dumps(marker) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, state / "autostart.json")
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    tls.atomic_write_private(state / "autostart.json", json.dumps(marker) + "\n")
 
 
 def process_start(pid):
@@ -185,7 +171,9 @@ def ports_free():
             sock.close()
 
 
-def wait_ready(state, marker, child=None):
+def wait_ready(state, marker, tls_dir, child=None):
+    context = tls.client_context(tls_dir)
+    certificate = tls.server_certificate(tls_dir)
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         if not alive(marker):
@@ -194,9 +182,28 @@ def wait_ready(state, marker, child=None):
             raise StartupError(f"NativeLink exited during startup; inspect {state / 'autostart.log'}")
         if (server_locked(state) and owns_lock(marker["pid"], state)
                 and set(PORTS) <= listening_ports(marker["pid"])):
-            return
+            for port in PORTS:
+                try:
+                    tls.verify_http2(port, context, certificate)
+                except (OSError, ValueError) as error:
+                    raise StartupError(f"NativeLink mTLS readiness failed at 127.0.0.1:{port}: {error}") from error
+            if alive(marker) and set(PORTS) <= listening_ports(marker["pid"]):
+                return
         time.sleep(0.1)
     raise StartupError(f"NativeLink did not become ready within {TIMEOUT:g}s; inspect {state / 'autostart.log'} and stop the service before retrying")
+
+
+def session_info(state, tls_dir):
+    try:
+        with os.fdopen(open_private(state / "config.json", os.O_RDONLY)) as stream:
+            properties = json.load(stream)["workers"][0]["local"]["platform_properties"]
+        host, runtime, cpu = (properties[key]["values"][0] for key in ("pulsebeam-host-tools", "pulsebeam-runtime", "cpu_count"))
+        if not re.fullmatch(r"/nix/store/[^/\r\n]+/bin", host) or not re.fullmatch(r"/nix/store/[^/\r\n]+-pulsebeam-worker-runtime", runtime):
+            raise ValueError("unexpected worker platform identity")
+        jobs = client_jobs(int(cpu))
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        raise StartupError(f"Invalid worker session in {state / 'config.json'}; stop the service and retry") from error
+    return host, runtime, jobs, tls_dir
 
 
 def start(workspace, bazelisk, output_base, state):
@@ -208,12 +215,25 @@ def start(workspace, bazelisk, output_base, state):
         if marker and alive(marker):
             if marker["identity"] != expected:
                 raise StartupError(f"Incompatible NativeLink service (pid {marker['pid']}); stop it and retry. State: {state}")
-            wait_ready(state, marker)
-            return
+            try:
+                tls_dir = tls.read_current(state / "tls")
+                if tls_dir is None or tls_dir.name != marker["tls_generation"]:
+                    raise StartupError("TLS generation does not match the live service")
+                wait_ready(state, marker, tls_dir)
+                return session_info(state, tls_dir)
+            except (StartupError, OSError, ValueError) as error:
+                raise StartupError(f"NativeLink service (pid {marker['pid']}) is unavailable: {error}; stop it and retry. State: {state}") from error
         if server_locked(state):
             raise StartupError(f"An unrecognized service holds {state / 'server.lock'}; identify it with fuser {state / 'server.lock'}, stop it and retry (it will not be killed)")
         ports_free()
-        subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", "//tools/nativelink:server"], cwd=workspace, check=True, stdout=sys.stderr)
+        tls_dir = tls.prepare(state / "tls")
+        log_path = state / "autostart.log"
+        with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as log:
+            try:
+                subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", "//tools/nativelink:server"],
+                               cwd=workspace, check=True, stdout=log, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as error:
+                raise StartupError(f"Bazel bootstrap exited {error.returncode}; inspect {log_path}") from error
         if identity(workspace) != expected:
             raise StartupError("NativeLink inputs changed during bootstrap; retry")
         binary = output_base / "external/+http_archive+nativelink/nativelink"
@@ -227,18 +247,20 @@ def start(workspace, bazelisk, output_base, state):
             child = subprocess.Popen([sys.executable, str(workspace / "tools/nativelink/server.py"),
                                       "--binary", str(binary), "--host-bin-file", str(host_file),
                                       "--runtime-root-file", str(runtime_file),
-                                      "--state", str(state)], cwd=state, stdin=subprocess.DEVNULL,
+                                      "--state", str(state), "--tls-dir", str(tls_dir)], cwd=state, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
         finally:
             os.close(log)
-        start_time = process_start(child.pid)
-        if start_time is None:
-            child.poll()
-            raise StartupError(f"NativeLink exited during startup; inspect {state / 'autostart.log'}")
-        marker = {"pid": child.pid, "start": start_time, "boot": boot_id(), "identity": expected}
-        write_marker(state, marker)
         try:
-            wait_ready(state, marker, child)
+            start_time = process_start(child.pid)
+            if start_time is None:
+                child.poll()
+                raise StartupError(f"NativeLink exited during startup; inspect {state / 'autostart.log'}")
+            marker = {"pid": child.pid, "start": start_time, "boot": boot_id(), "identity": expected, "tls_generation": tls_dir.name}
+            wait_ready(state, marker, tls_dir, child)
+            session = session_info(state, tls_dir)
+            write_marker(state, marker)
+            return session
         except BaseException:
             # This process started the service, so clean up a failed startup.
             child.terminate()
@@ -258,20 +280,16 @@ def main():
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--bazelisk", type=Path, required=True)
     parser.add_argument("--output-base", type=Path, required=True)
-    parser.add_argument("--print-host-tools", action="store_true")
+    parser.add_argument("--print-session", action="store_true")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.workspace, args.bazelisk, args.output_base)):
         parser.error("all paths must be absolute")
     try:
         state = state_directory()
-        start(args.workspace, args.bazelisk, args.output_base, state)
-        if args.print_host_tools:
-            config = json.loads((state / "config.json").read_text())
-            properties = config["workers"][0]["local"]["platform_properties"]
-            print(properties["pulsebeam-host-tools"]["values"][0])
-            print(properties["pulsebeam-runtime"]["values"][0])
-            print(client_jobs(int(properties["cpu_count"]["values"][0])))
-    except (StartupError, OSError, subprocess.CalledProcessError) as error:
+        session = start(args.workspace, args.bazelisk, args.output_base, state)
+        if args.print_session:
+            print(*session, sep="\n")
+    except (StartupError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"NativeLink autostart failed: {error}", file=sys.stderr)
         return 1
     return 0

@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from native_build import check_cxx_abi, native_build_lock, reapi_address, repository_sources, run_stage, runtime_objects, siso_command, stage_file
+from native_build import (check_cxx_abi, native_build_lock, reapi_address, repository_sources, run_stage,
+                          runtime_objects, siso_command, siso_config, siso_tls_environment, stage_file)
 from source_manifest import prepare
 
 
@@ -105,7 +106,7 @@ class NativeFailureTest(unittest.TestCase):
 
 class SisoCommandTest(unittest.TestCase):
     def test_local_has_no_reapi_or_fallback(self):
-        command = siso_command("siso", "out/Default", "local", "127.0.0.1:50051")
+        command = siso_command("siso", "out/Default", "local")
         self.assertIn("-offline", command)
         self.assertIn("-local_jobs=8", command)
         self.assertIn("-load=@config//pulsebeam.star", command)
@@ -113,18 +114,20 @@ class SisoCommandTest(unittest.TestCase):
         self.assertFalse(any(arg.startswith(("-reapi_", "-remote_jobs")) for arg in command))
 
     def test_execution_requires_scheduler_no_silent_local_fallback(self):
-        command = siso_command("siso", "out/Default", "reapi", "127.0.0.1:50051")
+        command = siso_command("siso", "out/Default", "reapi", reapi_address("grpcs://127.0.0.1:50051"))
         self.assertIn("-strict_remote", command)
         self.assertIn("-local_jobs=2", command)
         self.assertEqual([arg for arg in command if arg.startswith("-remote_jobs")], ["-remote_jobs=32"])
         self.assertIn("-k=8", command)
         self.assertIn("-config=remote-link", command)
         self.assertIn("-reapi_address=127.0.0.1:50051", command)
+        self.assertNotIn("-reapi_insecure", command)
         self.assertNotIn("-offline", command)
         self.assertNotIn("-re_cache_enable_write", command)
 
     def test_cache_only_uploads_local_results(self):
-        command = siso_command("siso", "out/Default", "cache", "127.0.0.1:50051")
+        command = siso_command("siso", "out/Default", "cache", reapi_address("grpc://127.0.0.1:50051"))
+        self.assertIn("-reapi_insecure", command)
         self.assertIn("-re_exec_enable=false", command)
         self.assertIn("-re_cache_enable_write", command)
         self.assertIn("-reapi_address=127.0.0.1:50051", command)
@@ -134,10 +137,38 @@ class SisoCommandTest(unittest.TestCase):
         self.assertFalse(any(arg.startswith("-remote_jobs") for arg in command))
 
     def test_endpoint_is_explicitly_loopback_only(self):
-        self.assertEqual(reapi_address("grpc://127.0.0.1:50051"), "127.0.0.1:50051")
-        for value in ("grpc://host:50051", "https://localhost:50051", "grpc://localhost", "grpc://localhost:50051/path", "grpc://user@localhost:50051", "grpc://localhost:50051?foo"):
+        self.assertEqual(reapi_address("grpc://127.0.0.1:50051").netloc, "127.0.0.1:50051")
+        self.assertEqual(reapi_address("grpcs://[::1]:50053").port, 50053)
+        for value in ("grpc://host:50051", "https://localhost:50051", "grpc://localhost", "grpc://localhost:50051/path", "grpc://user@localhost:50051", "grpcs://localhost:50051?", "grpc://127.0.0.1:0", "grpc://127.0.0.1:65536"):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 reapi_address(value)
+
+    def test_only_inner_siso_receives_managed_tls_paths(self):
+        secure = reapi_address("grpcs://127.0.0.1:50051")
+        manual = reapi_address("grpc://127.0.0.1:50051")
+        self.assertEqual(siso_tls_environment("local", None, "", ""), {})
+        self.assertEqual(siso_tls_environment("reapi", manual, "", ""), {"RBE_service_no_security": "true"})
+        with self.assertRaisesRegex(ValueError, "requires an explicit.*endpoint"):
+            siso_tls_environment("cache", None, "", "")
+        with self.assertRaisesRegex(ValueError, "requires a private"):
+            siso_tls_environment("reapi", secure, "", "")
+        with self.assertRaisesRegex(ValueError, "plaintext.*cannot use"):
+            siso_tls_environment("reapi", manual, "/keys", "")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            credentials = {"RBE_tls_ca_cert": "ca.pem", "RBE_tls_client_auth_cert": "client.pem", "RBE_tls_client_auth_key": "client.key"}
+            for name in credentials.values():
+                (root / name).touch(mode=0o600)
+            runtime = "/nix/store/pinned-pulsebeam-worker-runtime"
+            self.assertEqual(siso_tls_environment("cache", secure, directory, runtime),
+                             {key: str(root / path) for key, path in credentials.items()})
+            key = root / "client.key"
+            key.unlink()
+            key.symlink_to(root / "client.pem")
+            with self.assertRaisesRegex(ValueError, "private regular file"):
+                siso_tls_environment("reapi", secure, directory, runtime)
+            template = '"@PULSEBEAM_HOST_TOOLS@":"@PULSEBEAM_RUNTIME@"'
+            self.assertEqual(siso_config(template, "/nix/store/host/bin", runtime), f'"/nix/store/host/bin":"{runtime}"')
 
     def test_owned_overlay_cannot_replace_upstream_inputs(self):
         with tempfile.TemporaryDirectory() as directory:

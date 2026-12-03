@@ -7,13 +7,15 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 import types
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 
 @contextmanager
@@ -56,25 +58,62 @@ def run_stage(command, *, stage, executor, cwd, env, lock_fd=None, log=None):
 
 
 def reapi_address(value):
-    endpoint = urlparse(value)
+    if not re.fullmatch(r"grpcs?://(?:localhost|127\.0\.0\.1|\[::1\]):[0-9]{1,5}", value):
+        raise argparse.ArgumentTypeError("WebRTC REAPI requires grpc:// or grpcs:// with a loopback host and port")
+    endpoint = urlsplit(value)
     try:
-        port = endpoint.port
+        if not endpoint.port:
+            raise ValueError("port must be positive")
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from error
-    if endpoint.scheme != "grpc" or endpoint.hostname not in ("localhost", "127.0.0.1", "::1") or not port:
-        raise argparse.ArgumentTypeError("WebRTC REAPI requires grpc://<loopback-host>:<port>")
-    if endpoint.path or endpoint.query or endpoint.fragment or endpoint.username or endpoint.password:
-        raise argparse.ArgumentTypeError("WebRTC REAPI endpoint must contain only a loopback host and port")
-    return endpoint.netloc
+    return endpoint
 
 
-def siso_command(siso, build, executor, endpoint, root_target="pulsebeam:native"):
+def siso_tls_environment(executor, endpoint, directory, runtime):
+    if executor == "local":
+        if directory or runtime:
+            raise ValueError("offline WebRTC does not use REAPI credentials or a worker identity")
+        return {}
+    if not endpoint:
+        raise ValueError("WebRTC cache/REAPI mode requires an explicit or launcher-managed endpoint")
+    if endpoint.scheme == "grpc":
+        if directory or runtime:
+            raise ValueError("plaintext WebRTC REAPI cannot use a managed TLS directory or worker identity")
+        return {"RBE_service_no_security": "true"}
+    if not directory:
+        raise ValueError("grpcs:// WebRTC REAPI requires a private --reapi-tls-dir")
+    directory = Path(directory)
+    if not directory.is_absolute():
+        raise ValueError("the WebRTC REAPI TLS directory must be absolute")
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("the WebRTC REAPI TLS directory must be owned and private, not a symlink")
+    if runtime and not re.fullmatch(r"/nix/store/[a-z0-9]+-pulsebeam-worker-runtime", runtime):
+        raise ValueError("invalid WebRTC REAPI runtime identity")
+    paths = {"RBE_tls_ca_cert": directory / "ca.pem",
+             "RBE_tls_client_auth_cert": directory / "client.pem",
+             "RBE_tls_client_auth_key": directory / "client.key"}
+    for path in paths.values():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError(f"{path} must be an owned private regular file, not a symlink")
+    return {name: str(path) for name, path in paths.items()}
+
+
+def siso_config(template, host, runtime):
+    return (template.replace("@PULSEBEAM_HOST_TOOLS@", str(host))
+            .replace("@PULSEBEAM_RUNTIME@", runtime))
+
+
+def siso_command(siso, build, executor, endpoint=None, root_target="pulsebeam:native"):
     local_jobs = 2 if executor == "reapi" else 8
     command = [siso, "ninja", "-C", build, f"-local_jobs={local_jobs}", "-k=8", "-load=@config//pulsebeam.star"]
     if executor == "local":
         command += ["-offline"]
     else:
-        command += ["-reapi_address=" + endpoint, "-reapi_instance=", "-reapi_insecure"]
+        command += ["-reapi_address=" + endpoint.netloc, "-reapi_instance="]
+        if endpoint.scheme == "grpc":
+            command.append("-reapi_insecure")
         if executor == "cache":
             command += ["-re_exec_enable=false", "-re_cache_enable_write"]
         else:
@@ -257,8 +296,14 @@ def main():
         parser.add_argument("--" + name)
     parser.add_argument("--asan", action="store_true")
     parser.add_argument("--executor", choices=("local", "cache", "reapi"), default="local")
-    parser.add_argument("--reapi", type=reapi_address, default="grpc://127.0.0.1:50051")
+    parser.add_argument("--reapi", type=lambda value: reapi_address(value) if value else None)
+    parser.add_argument("--reapi-tls-dir", default="")
+    parser.add_argument("--reapi-runtime", default="")
     args = parser.parse_args()
+    try:
+        args.siso_tls_env = siso_tls_environment(args.executor, args.reapi, args.reapi_tls_dir, args.reapi_runtime)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.capture_source or args.capture_output:
         if not (args.capture_source and args.capture_output):
             parser.error("capture requires both --capture-source and --capture-output")
@@ -315,7 +360,8 @@ def build(args, lock_fd=None):
         # rustfmt resolves ignore patterns relative to the real config path; a
         # symlink into the upstream checkout puts generated files outside it.
         stage_file(root, ".rustfmt.toml")
-        stage_file(root, "build/config/siso/pulsebeam.star", (overlay / "siso.star").read_bytes().replace(b"@PULSEBEAM_HOST_TOOLS@", os.fsencode(host)))
+        siso_star = siso_config((overlay / "siso.star").read_text(), host, args.reapi_runtime)
+        stage_file(root, "build/config/siso/pulsebeam.star", siso_star.encode())
         stage_file(root, "pulsebeam/remote.sh", (overlay / "remote.sh.in").read_bytes().replace(b"@PULSEBEAM_HOST_TOOLS@", os.fsencode(host)))
         (package / "remote.sh").chmod(0o755)
         native = args.flavor == "native"
@@ -337,10 +383,11 @@ def build(args, lock_fd=None):
         stage_args = {"executor": args.executor, "cwd": root, "env": env, "lock_fd": lock_fd}
         run_stage([gn, "gen", build, f"--root={root}", f"--root-target={target}", "--ide=json", "--args=" + config],
                   stage="GN generation", **stage_args)
+        siso_stage_args = stage_args | {"env": env | args.siso_tls_env}
         if args.capture_output:
             driver_name = Path(args.capture_source).stem
             run_stage(siso_command(siso, build, args.executor, args.reapi, driver_name),
-                      stage="Siso capture", log=build / "siso.INFO", **stage_args)
+                      stage="Siso capture", log=build / "siso.INFO", **siso_stage_args)
             shutil.copyfile(build / driver_name, args.capture_output)
             Path(args.capture_output).chmod(0o755)
             return
@@ -349,7 +396,7 @@ def build(args, lock_fd=None):
         write_notices(gn, root, build, source, env, args.notices, args.license_manifest)
         targets = ["obj/pulsebeam/libpulsebeam.a", "obj/libwebrtc.a", *objects]
         run_stage(siso_command(siso, build, args.executor, args.reapi) + targets,
-                  stage="Siso build", log=build / "siso.INFO", **stage_args)
+                  stage="Siso build", log=build / "siso.INFO", **siso_stage_args)
         runtime = Path(args.runtime).absolute()
         runtime.parent.mkdir(parents=True, exist_ok=True)
         runtime.unlink(missing_ok=True)

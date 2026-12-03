@@ -5,6 +5,8 @@ import argparse
 import json
 from pathlib import Path
 
+import tls
+
 
 def positive(value):
     number = int(value)
@@ -20,7 +22,7 @@ def port(value):
     return number
 
 
-def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port, worker_port, *, cache_bytes):
+def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port, worker_port, *, cache_bytes, tls_dir=None):
     state = Path(state)
     if not state.is_absolute() or "$" in str(state):
         raise ValueError("state must be an absolute path without '$'")
@@ -49,6 +51,21 @@ def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port,
             {"add": {"name": name, "value": str(default)}},
             {"replace": {"name": temporary, "new_name": name}},
         ])
+
+    def listener(port):
+        http = {"socket_address": f"127.0.0.1:{port}"}
+        if tls_dir is not None:
+            http["tls"] = {"cert_file": str(tls_dir / tls.SERVER_CERT), "key_file": str(tls_dir / tls.SERVER_KEY),
+                           "client_ca_file": str(tls_dir / tls.CA)}
+        return {"http": http}
+
+    worker_endpoint = {"uri": f"grpc://127.0.0.1:{worker_port}"}
+    if tls_dir is not None:
+        worker_endpoint = {
+            "uri": f"grpcs://127.0.0.1:{worker_port}",
+            "tls_config": {"ca_file": str(tls_dir / tls.CA), "cert_file": str(tls_dir / tls.CLIENT_CERT),
+                           "key_file": str(tls_dir / tls.CLIENT_KEY)},
+        }
 
     cas, ac, fast, scheduler = "CAS_MAIN_STORE", "AC_MAIN_STORE", "WORKER_FAST_SLOW_STORE", "MAIN_SCHEDULER"
     return {
@@ -82,7 +99,7 @@ def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port,
             }},
         }}],
         "workers": [{"local": {
-            "worker_api_endpoint": {"uri": f"grpc://127.0.0.1:{worker_port}"},
+            "worker_api_endpoint": worker_endpoint,
             "cas_fast_slow_store": fast,
             # One pool across all actions, instead of 64 fetches per directory
             # per action competing with the worker's control-plane tasks.
@@ -97,14 +114,14 @@ def make_config(state, cpu, memory_kb, action_cpu, action_memory_kb, reapi_port,
             },
         }}],
         "servers": [
-            {"name": "local", "listener": {"http": {"socket_address": f"127.0.0.1:{reapi_port}"}},
+            {"name": "local", "listener": listener(reapi_port),
              "services": {
                  "cas": [{"cas_store": cas}], "ac": [{"ac_store": ac}],
                  "bytestream": [{"cas_store": cas}],
                  "execution": [{"cas_store": cas, "scheduler": scheduler}],
                  "capabilities": [{"remote_execution": {"scheduler": scheduler}}],
              }},
-            {"name": "worker_api", "listener": {"http": {"socket_address": f"127.0.0.1:{worker_port}"}},
+            {"name": "worker_api", "listener": listener(worker_port),
              "services": {"worker_api": {"scheduler": scheduler}, "health": {}}},
         ],
     }
@@ -120,11 +137,16 @@ def main():
     parser.add_argument("--action-memory-kb", type=positive, default=1_048_576)
     parser.add_argument("--reapi-port", type=port, default=50051)
     parser.add_argument("--worker-port", type=port, default=50061)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--tls-dir", type=Path)
+    transport.add_argument("--manual-plaintext", action="store_true")
     args = parser.parse_args()
     try:
+        tls_dir = tls.validate_paths(args.tls_dir) if args.tls_dir is not None else None
         config = make_config(args.state, args.cpu, args.memory_kb, args.action_cpu,
-                             args.action_memory_kb, args.reapi_port, args.worker_port, cache_bytes=args.cache_bytes)
-    except ValueError as error:
+                             args.action_memory_kb, args.reapi_port, args.worker_port,
+                             cache_bytes=args.cache_bytes, tls_dir=tls_dir)
+    except (OSError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(config, indent=2))
 
