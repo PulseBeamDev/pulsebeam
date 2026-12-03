@@ -1,7 +1,7 @@
 //! Generated-language boundary for the shared native actor and owned media.
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use agent_core::ffi as core_ffi;
+use agent_core::{ffi as core_ffi, observer::AgentStateObserver};
 #[cfg(any(test, feature = "sim"))]
 use tokio::sync::Mutex;
 
@@ -34,54 +34,20 @@ pub struct NativeAgentConfig {
 pub enum NativeError {
     #[error("SDK operation failed: {info:?}")]
     Operation { info: core_ffi::ErrorInfo },
-    #[error("core operation failed: {error:?}")]
-    Core { error: core_ffi::AgentError },
-    #[error("resource operation failed: {reason:?}")]
-    Resource { reason: core_ffi::ResourceFailure },
-    #[error("topic operation failed: {reason:?}")]
-    Topic { reason: core_ffi::TopicFailure },
-    #[error("data send failed: {reason}")]
-    DataSend { reason: agent_core::DataSendFailure },
-    #[error("native SDK operation failed: {message}")]
-    Native { message: String },
-    #[error("agent or media resource is closed")]
-    Closed,
-    #[error("native media resource is not available yet")]
-    NotReady,
-    #[error("bounded admission queue is full")]
-    Backpressure,
-    #[error("invalid media input: {message}")]
-    InvalidInput { message: String },
 }
 
 impl From<RuntimeError> for NativeError {
     fn from(error: RuntimeError) -> Self {
-        match error {
-            RuntimeError::Core(agent_core::AgentError::InvalidResource(reason)) => Self::Resource {
-                reason: reason.into(),
-            },
-            RuntimeError::Core(agent_core::AgentError::InvalidTopic(reason)) => Self::Topic {
-                reason: reason.into(),
-            },
-            RuntimeError::Operation(info) => Self::Operation { info },
-            RuntimeError::DataSend(reason) => Self::DataSend { reason },
-            RuntimeError::Core(error) => Self::Core {
-                error: error.into(),
-            },
-            RuntimeError::Rtc(message) => Self::Native { message },
-            RuntimeError::Closed => Self::Closed,
-            RuntimeError::NotReady => Self::NotReady,
-            RuntimeError::Backpressure => Self::Backpressure,
-            RuntimeError::CapacityExceeded => Self::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::CapacityExceeded,
-                    "Frame-source capacity exceeded",
-                ),
-            },
-            RuntimeError::UnknownSlot(slot) => Self::InvalidInput {
-                message: format!("unknown media slot: {slot:?}"),
-            },
-            RuntimeError::InvalidInput(message) => Self::InvalidInput { message },
+        Self::Operation {
+            info: error.error_info(),
+        }
+    }
+}
+
+impl NativeError {
+    fn operation(code: core_ffi::ErrorCode, message: &str) -> Self {
+        Self::Operation {
+            info: core_ffi::ErrorInfo::new(code, message),
         }
     }
 }
@@ -137,25 +103,26 @@ pub enum FeedbackUpdate {
 
 #[derive(uniffi::Object)]
 pub struct Agent {
-    runtime: RuntimeAgent,
+    backing: AgentBacking,
 }
 
-fn startup_error() -> NativeError {
-    NativeError::Operation {
-        info: core_ffi::ErrorInfo::new(
-            core_ffi::ErrorCode::Internal,
-            "Native Agent startup failed",
-        ),
-    }
+enum AgentBacking {
+    Runtime(RuntimeAgent),
+    StartupFailed(AgentStateObserver),
+}
+
+fn startup_failure() -> core_ffi::ErrorInfo {
+    core_ffi::ErrorInfo::new(
+        core_ffi::ErrorCode::InitializationFailed,
+        "Native Agent startup failed",
+    )
 }
 
 fn invalid_agent_config_error() -> NativeError {
-    NativeError::Operation {
-        info: core_ffi::ErrorInfo::new(
-            core_ffi::ErrorCode::InvalidArgument,
-            "Invalid Agent configuration",
-        ),
-    }
+    NativeError::operation(
+        core_ffi::ErrorCode::InvalidArgument,
+        "Invalid Agent configuration",
+    )
 }
 
 fn native_host_runtime() -> Result<Arc<tokio::runtime::Runtime>, ()> {
@@ -175,16 +142,37 @@ fn native_host_runtime() -> Result<Arc<tokio::runtime::Runtime>, ()> {
     Ok(created)
 }
 
+fn start_host() -> Result<(Arc<tokio::runtime::Runtime>, Host), ()> {
+    let runtime = native_host_runtime()?;
+    let client = {
+        let _entered = runtime.handle().enter();
+        reqwest::Client::builder().build().map_err(|_| ())?
+    };
+    Ok((runtime, Host::new(Box::new(client))))
+}
+
 fn construct_agent(config: NativeAgentConfig) -> Result<Arc<Agent>, NativeError> {
+    construct_agent_with(config, start_host)
+}
+
+fn construct_agent_with(
+    config: NativeAgentConfig,
+    start_host: impl FnOnce() -> Result<(Arc<tokio::runtime::Runtime>, Host), ()>,
+) -> Result<Arc<Agent>, NativeError> {
     let session = config
         .session
         .into_core()
         .map_err(|_| invalid_agent_config_error())?;
-    let native_runtime = native_host_runtime().map_err(|()| startup_error())?;
+    config.media.validate()?;
+    let Ok((native_runtime, host)) = start_host() else {
+        let mut state = core_ffi::AgentState::from(&agent_core::Snapshot::default());
+        state.status = core_ffi::AgentStatus::Failed;
+        state.error = Some(startup_failure());
+        return Ok(Arc::new(Agent {
+            backing: AgentBacking::StartupFailed(AgentStateObserver::new(state)),
+        }));
+    };
     let _entered = native_runtime.handle().enter();
-    let client = reqwest::Client::builder()
-        .build()
-        .map_err(|_| startup_error())?;
     let runtime = RuntimeAgent::spawn_on_handle(
         Config {
             session,
@@ -192,11 +180,10 @@ fn construct_agent(config: NativeAgentConfig) -> Result<Arc<Agent>, NativeError>
             decoded_video_observer: None,
             encoded_video_observer: None,
         },
-        Host::new(Box::new(client)),
+        host,
         native_runtime.handle(),
-    )
-    .map_err(operation_error)?;
-    Ok(Arc::new(Agent { runtime }))
+    )?;
+    Ok(Agent::from_runtime(runtime))
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -215,83 +202,117 @@ impl Agent {
     }
 
     pub fn renew(&self, token: String) -> Result<(), NativeError> {
-        self.runtime.renew(token).map_err(operation_error)
+        self.runtime()?.renew(token).map_err(Into::into)
     }
     pub fn state(&self) -> core_ffi::AgentState {
-        self.runtime.state()
+        match &self.backing {
+            AgentBacking::Runtime(runtime) => runtime.state(),
+            AgentBacking::StartupFailed(observer) => observer.state(),
+        }
     }
     pub fn support_report(&self) -> core_ffi::SupportReport {
         core_ffi::SupportReport {
-            connection_id: self.runtime.state().connection_id,
+            connection_id: self.state().connection_id,
         }
     }
 
     pub fn updates(&self) -> Result<Arc<AgentUpdates>, NativeError> {
-        self.runtime
-            .updates()
-            .map(|updates| Arc::new(AgentUpdates { updates }))
-            .map_err(|_| NativeError::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::CapacityExceeded,
-                    "Observer capacity exceeded",
-                ),
-            })
+        let updates = match &self.backing {
+            AgentBacking::Runtime(runtime) => runtime.updates(),
+            AgentBacking::StartupFailed(observer) => observer.updates(),
+        }?;
+        Ok(Arc::new(AgentUpdates { updates }))
     }
     pub fn data(&self, track_id: String) -> Result<Arc<LocalDataTrack>, NativeError> {
         Ok(Arc::new(LocalDataTrack {
             runtime: self
-                .runtime
+                .runtime()?
                 .data(track_id, agent_core::TopicMode::Ordered)?,
         }))
     }
     pub fn room(&self, name: String) -> Result<Arc<RoomRef>, NativeError> {
         Ok(Arc::new(RoomRef {
-            runtime: self.runtime.room(name)?,
+            runtime: self.runtime()?.room(name)?,
         }))
     }
     pub fn statistics(&self) -> Option<NativeStatistics> {
-        self.runtime.statistics().borrow().clone()
+        self.runtime().ok()?.statistics().borrow().clone()
     }
     pub fn is_closed(&self) -> bool {
-        self.runtime.is_closed()
+        match &self.backing {
+            AgentBacking::Runtime(runtime) => runtime.is_closed(),
+            AgentBacking::StartupFailed(observer) => {
+                observer.state().status == core_ffi::AgentStatus::Closed
+            }
+        }
     }
     pub fn join(&self, room: String) -> Result<(), NativeError> {
-        self.runtime.join(room).map_err(operation_error)
+        self.runtime()?.join(room).map_err(Into::into)
+    }
+    pub fn leave(&self) -> Result<(), NativeError> {
+        self.runtime()?.leave_room().map_err(Into::into)
     }
 
     pub async fn close(&self) -> Result<(), NativeError> {
-        self.runtime.close().await.map_err(Into::into)
+        match &self.backing {
+            AgentBacking::Runtime(runtime) => runtime.close().await.map_err(Into::into),
+            AgentBacking::StartupFailed(observer) => {
+                // This observer only advances once, from its initial failure to Closed.
+                observer.close(observer.state()).map_err(|_| {
+                    NativeError::operation(core_ffi::ErrorCode::Internal, "Agent close failed")
+                })?;
+                Ok(())
+            }
+        }
     }
 }
 
 #[cfg(any(test, feature = "sim"))]
 impl Agent {
     pub fn snapshot(&self) -> core_ffi::Snapshot {
-        (&self.runtime.snapshot()).into()
+        (&self
+            .runtime()
+            .map_or_else(|_| agent_core::Snapshot::default(), RuntimeAgent::snapshot))
+            .into()
     }
     pub fn snapshots(&self) -> Arc<SnapshotStream> {
-        let (initial, updates) = self.runtime.snapshot_events();
+        let (initial, updates) = self
+            .runtime()
+            .map(RuntimeAgent::snapshot_events)
+            .ok()
+            .unzip();
         Arc::new(SnapshotStream {
-            initial: Mutex::new(Some(initial)),
+            initial: Mutex::new(initial),
             updates,
         })
     }
     pub fn events(&self) -> Arc<EventStream> {
         Arc::new(EventStream {
-            updates: self.runtime.events(),
+            updates: self.runtime().ok().map(RuntimeAgent::events),
         })
     }
 }
 
 impl Agent {
     pub fn from_runtime(runtime: RuntimeAgent) -> Arc<Self> {
-        Arc::new(Self { runtime })
+        Arc::new(Self {
+            backing: AgentBacking::Runtime(runtime),
+        })
     }
-}
 
-fn operation_error(error: RuntimeError) -> NativeError {
-    NativeError::Operation {
-        info: error.error_info(),
+    fn runtime(&self) -> Result<&RuntimeAgent, NativeError> {
+        match &self.backing {
+            AgentBacking::Runtime(runtime) => Ok(runtime),
+            AgentBacking::StartupFailed(observer) => {
+                let state = observer.state();
+                if state.status != core_ffi::AgentStatus::Closed
+                    && let Some(info) = state.error
+                {
+                    return Err(NativeError::Operation { info });
+                }
+                Err(RuntimeError::Closed.into())
+            }
+        }
     }
 }
 
@@ -303,13 +324,7 @@ pub struct AgentUpdates {
 #[uniffi::export(async_runtime = "tokio")]
 impl AgentUpdates {
     pub async fn next(&self) -> Result<Option<core_ffi::AgentState>, NativeError> {
-        let next = self.updates.next().map_err(|_| NativeError::Operation {
-            info: core_ffi::ErrorInfo::new(
-                core_ffi::ErrorCode::Conflict,
-                "An observation read is already pending",
-            ),
-        })?;
-        Ok(next.await)
+        Ok(self.updates.next()?.await)
     }
 
     pub fn close(&self) {
@@ -352,10 +367,7 @@ impl DataPublication {
     }
     pub fn updates(&self) -> Result<Arc<DataPublicationUpdates>, NativeError> {
         Ok(Arc::new(DataPublicationUpdates {
-            runtime: self
-                .runtime
-                .updates()
-                .map_err(resource_state::observer_limit)?,
+            runtime: self.runtime.updates()?,
         }))
     }
     #[uniffi::method(default(options = None))]
@@ -367,10 +379,10 @@ impl DataPublication {
         self.runtime
             .send_at(data, options)
             .await
-            .map_err(operation_error)
+            .map_err(Into::into)
     }
     pub async fn close(&self) -> Result<(), NativeError> {
-        self.runtime.close().map_err(operation_error)
+        self.runtime.close().map_err(Into::into)
     }
 }
 
@@ -385,10 +397,7 @@ impl RoomRef {
     pub fn watch(&self, config: Option<core_ffi::WatchConfig>) -> Result<Arc<Watch>, NativeError> {
         Ok(Arc::new(Watch {
             room: self.runtime.clone(),
-            runtime: self
-                .runtime
-                .watch(config.unwrap_or_default())
-                .map_err(operation_error)?,
+            runtime: self.runtime.watch(config.unwrap_or_default())?,
         }))
     }
 
@@ -424,10 +433,7 @@ pub struct DataSetRef {
 impl DataSetRef {
     pub fn subscribe(&self) -> Result<Arc<DataSubscription>, NativeError> {
         Ok(Arc::new(DataSubscription {
-            runtime: self
-                .room
-                .subscribe_data(self.filter.clone())
-                .map_err(operation_error)?,
+            runtime: self.room.subscribe_data(self.filter.clone())?,
         }))
     }
 }
@@ -446,10 +452,7 @@ impl Watch {
     pub fn updates(&self) -> Result<Arc<WatchUpdates>, NativeError> {
         Ok(Arc::new(WatchUpdates {
             room: self.room.clone(),
-            runtime: self
-                .runtime
-                .updates()
-                .map_err(resource_state::observer_limit)?,
+            runtime: self.runtime.updates()?,
         }))
     }
     pub async fn close(&self) {
@@ -582,17 +585,14 @@ impl DataSubscription {
     }
     pub fn updates(&self) -> Result<Arc<DataSubscriptionUpdates>, NativeError> {
         Ok(Arc::new(DataSubscriptionUpdates {
-            runtime: self
-                .runtime
-                .updates()
-                .map_err(resource_state::observer_limit)?,
+            runtime: self.runtime.updates()?,
         }))
     }
     pub fn is_closed(&self) -> bool {
         self.runtime.is_closed()
     }
     pub async fn next(&self) -> Result<Option<agent_core::DataEvent>, NativeError> {
-        match self.runtime.next().await.map_err(operation_error)? {
+        match self.runtime.next().await? {
             agent_core::DataUpdate::Event { event } => Ok(Some(event)),
             agent_core::DataUpdate::Closed => Ok(None),
         }
@@ -632,20 +632,27 @@ impl RemoteMediaReceiver {
 #[cfg(any(test, feature = "sim"))]
 pub struct SnapshotStream {
     initial: Mutex<Option<agent_core::Snapshot>>,
-    updates: ObservationStream<agent_core::Snapshot>,
+    updates: Option<ObservationStream<agent_core::Snapshot>>,
 }
 #[cfg(any(test, feature = "sim"))]
 impl SnapshotStream {
     pub fn is_closed(&self) -> bool {
-        self.updates.is_closed()
+        self.updates
+            .as_ref()
+            .is_none_or(ObservationStream::is_closed)
     }
     pub async fn close(&self) {
-        self.updates.close().await;
+        if let Some(updates) = &self.updates {
+            updates.close().await;
+        }
         self.initial.lock().await.take();
     }
     pub async fn next(&self) -> SnapshotUpdate {
         let initial = self.initial.lock().await.take();
-        if self.updates.is_closed() {
+        let Some(updates) = &self.updates else {
+            return SnapshotUpdate::Closed;
+        };
+        if updates.is_closed() {
             return SnapshotUpdate::Closed;
         }
         if let Some(snapshot) = initial {
@@ -653,7 +660,7 @@ impl SnapshotStream {
                 snapshot: (&snapshot).into(),
             };
         }
-        match self.updates.next().await {
+        match updates.next().await {
             StreamUpdate::Value(snapshot) => SnapshotUpdate::Snapshot {
                 snapshot: (&snapshot).into(),
             },
@@ -665,18 +672,25 @@ impl SnapshotStream {
 
 #[cfg(any(test, feature = "sim"))]
 pub struct EventStream {
-    updates: ObservationStream<RuntimeEvent>,
+    updates: Option<ObservationStream<RuntimeEvent>>,
 }
 #[cfg(any(test, feature = "sim"))]
 impl EventStream {
     pub fn is_closed(&self) -> bool {
-        self.updates.is_closed()
+        self.updates
+            .as_ref()
+            .is_none_or(ObservationStream::is_closed)
     }
     pub async fn close(&self) {
-        self.updates.close().await;
+        if let Some(updates) = &self.updates {
+            updates.close().await;
+        }
     }
     pub async fn next(&self) -> EventUpdate {
-        match self.updates.next().await {
+        let Some(updates) = &self.updates else {
+            return EventUpdate::Closed;
+        };
+        match updates.next().await {
             StreamUpdate::Value(event) => EventUpdate::Event {
                 event: match event {
                     RuntimeEvent::Core(notification) => NativeEvent::Core {
@@ -739,16 +753,95 @@ impl FeedbackStream {
 mod tests {
     use super::*;
 
+    use core_ffi::{AgentStatus, ErrorCode};
+
+    fn config() -> NativeAgentConfig {
+        NativeAgentConfig {
+            session: agent_core::AgentConfig {
+                endpoint: "http://pulsebeam.test".into(),
+                token: "token".into(),
+                retry: agent_core::RetryPolicy::default(),
+                log_level: agent_core::LogLevel::default(),
+            }
+            .into(),
+            media: MediaConfig::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn host_startup_failure_uses_the_agent_observer_without_a_runtime() {
+        let agent = construct_agent_with(config(), || Err(())).unwrap();
+        let failed = agent.state();
+        assert_eq!(failed.status, AgentStatus::Failed);
+        assert_eq!(
+            failed.error.as_ref().unwrap().code,
+            ErrorCode::InitializationFailed
+        );
+        assert_eq!(failed.desired_room, None);
+        assert!(!agent.is_closed());
+        assert!(agent.statistics().is_none());
+        assert!(agent.support_report().connection_id.is_none());
+
+        let updates = agent.updates().unwrap();
+        assert_eq!(updates.next().await.unwrap(), Some(failed.clone()));
+        for result in [
+            agent.join("room".into()),
+            agent.leave(),
+            agent.renew("new-token".into()),
+            agent.room("room".into()).map(|_| ()),
+            agent.create_audio_input().await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(NativeError::Operation { info }) if Some(info.clone()) == failed.error)
+            );
+        }
+        assert_eq!(agent.state(), failed);
+
+        agent.close().await.unwrap();
+        agent.close().await.unwrap();
+        let closed = agent.state();
+        assert!(agent.is_closed());
+        assert_eq!(closed.status, AgentStatus::Closed);
+        assert_eq!(closed.observation_revision, failed.observation_revision + 1);
+        assert_eq!(updates.next().await.unwrap(), Some(closed.clone()));
+        assert_eq!(updates.next().await.unwrap(), None);
+        assert_eq!(agent.updates().unwrap().next().await.unwrap(), Some(closed));
+        assert!(
+            matches!(agent.leave(), Err(NativeError::Operation { info }) if info.code == ErrorCode::Closed)
+        );
+    }
+
+    #[test]
+    fn invalid_session_and_media_do_not_attempt_host_startup() {
+        let mut invalid_session = config();
+        invalid_session.session.endpoint = "not an endpoint".into();
+        let mut invalid_audio = config();
+        invalid_audio.media.audio_input = crate::AudioInput::EncodedOpus { channels: 0 };
+        let mut invalid_video = config();
+        invalid_video
+            .media
+            .video_publications
+            .push(crate::VideoPublicationConfig {
+                slot: "camera".into(),
+                source: crate::VideoSourceConfig {
+                    encodings: Vec::new(),
+                    dependency_descriptor: true,
+                },
+            });
+        for invalid in [invalid_session, invalid_audio, invalid_video] {
+            let result =
+                construct_agent_with(invalid, || panic!("invalid config reached host startup"));
+            assert!(
+                matches!(result, Err(NativeError::Operation { info }) if info.code == ErrorCode::InvalidArgument)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn foreign_control_uses_actor_order_and_failed_desired_does_not_consume_a_revision() {
-        let session = agent_core::AgentConfig {
-            endpoint: "http://pulsebeam.test".into(),
-            token: "token".into(),
-            retry: agent_core::RetryPolicy::default(),
-            log_level: agent_core::LogLevel::default(),
-        };
         // No connect intent: this is a boundary/policy test, not native media proof.
-        let agent = Agent::new(session.into()).unwrap();
+        let agent = Agent::new(config().session).unwrap();
+        let runtime = agent.runtime().unwrap();
         let mut desired = core_ffi::DesiredState::from(agent_core::DesiredState::default());
         desired.publications.push(core_ffi::PublicationIntent {
             slot: "publication".into(),
@@ -756,23 +849,15 @@ mod tests {
             active: true,
             track_id: String::new(),
         });
-        assert!(
-            agent
-                .runtime
-                .replace_foreign_desired(desired)
-                .await
-                .is_err()
-        );
+        assert!(runtime.replace_foreign_desired(desired).await.is_err());
         assert_eq!(agent.snapshot().desired_revision, 0);
         let disconnected = || core_ffi::DesiredState::from(agent_core::DesiredState::default());
-        agent
-            .runtime
+        runtime
             .replace_foreign_desired(disconnected())
             .await
             .unwrap();
         assert_eq!(agent.snapshot().desired_revision, 1);
-        agent
-            .runtime
+        runtime
             .replace_foreign_desired(disconnected())
             .await
             .unwrap();
@@ -787,8 +872,7 @@ mod tests {
             Err(NativeError::Operation { info }) if info.code == core_ffi::ErrorCode::Closed
         ));
         assert!(
-            agent
-                .runtime
+            runtime
                 .replace_foreign_desired(disconnected())
                 .await
                 .is_err()
@@ -796,8 +880,8 @@ mod tests {
         assert!(matches!(events.next().await, EventUpdate::Closed));
         assert!(matches!(snapshots.next().await, SnapshotUpdate::Closed));
         assert!(matches!(
-            agent.audio("microphone".into()),
-            Err(NativeError::Closed)
+            agent.audio("microphone".into()).unwrap().publish(None),
+            Err(NativeError::Operation { info }) if info.code == ErrorCode::Closed
         ));
     }
 }

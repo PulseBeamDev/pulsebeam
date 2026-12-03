@@ -28,7 +28,7 @@ impl VideoFrames {
         admission: agent_core::AdmittedMedia,
     ) -> Result<Self, NativeError> {
         Ok(Self {
-            runtime: FrameReader::admitted(room, admission).map_err(operation_error)?,
+            runtime: FrameReader::admitted(room, admission)?,
         })
     }
 
@@ -37,8 +37,7 @@ impl VideoFrames {
         observer: Arc<agent_core::observer::VideoSubscriptionStateObserver>,
     ) -> Result<Self, NativeError> {
         Ok(Self {
-            runtime: FrameReader::new(subscription, FrameState::Video(observer))
-                .map_err(operation_error)?,
+            runtime: FrameReader::new(subscription, FrameState::Video(observer))?,
         })
     }
 }
@@ -46,16 +45,14 @@ impl VideoFrames {
 #[uniffi::export(async_runtime = "tokio")]
 impl VideoFrames {
     pub async fn next(&self) -> Result<Option<VideoFrame>, NativeError> {
-        let Some(frame) = self.runtime.next().await.map_err(operation_error)? else {
+        let Some(frame) = self.runtime.next().await? else {
             return Ok(None);
         };
         let crate::OutputFrame::I420 { frame: pixels } = frame.frame else {
-            return Err(NativeError::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::Unsupported,
-                    "Decoded video frames are unavailable",
-                ),
-            });
+            return Err(NativeError::operation(
+                core_ffi::ErrorCode::Unsupported,
+                "Decoded video frames are unavailable",
+            ));
         };
         Ok(Some(VideoFrame {
             track: frame.track,
@@ -80,7 +77,7 @@ impl AudioFrames {
         admission: agent_core::AdmittedMedia,
     ) -> Result<Self, NativeError> {
         Ok(Self {
-            runtime: FrameReader::admitted(room, admission).map_err(operation_error)?,
+            runtime: FrameReader::admitted(room, admission)?,
         })
     }
 
@@ -89,8 +86,7 @@ impl AudioFrames {
         observer: Arc<agent_core::observer::AudioSubscriptionStateObserver>,
     ) -> Result<Self, NativeError> {
         Ok(Self {
-            runtime: FrameReader::new(subscription, FrameState::Audio(observer))
-                .map_err(operation_error)?,
+            runtime: FrameReader::new(subscription, FrameState::Audio(observer))?,
         })
     }
 }
@@ -98,7 +94,7 @@ impl AudioFrames {
 #[uniffi::export(async_runtime = "tokio")]
 impl AudioFrames {
     pub async fn next(&self) -> Result<Option<AudioFrame>, NativeError> {
-        let Some(frame) = self.runtime.next().await.map_err(operation_error)? else {
+        let Some(frame) = self.runtime.next().await? else {
             return Ok(None);
         };
         let crate::OutputFrame::Pcm {
@@ -107,12 +103,10 @@ impl AudioFrames {
             samples,
         } = frame.frame
         else {
-            return Err(NativeError::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::Unsupported,
-                    "Decoded audio frames are unavailable",
-                ),
-            });
+            return Err(NativeError::operation(
+                core_ffi::ErrorCode::Unsupported,
+                "Decoded audio frames are unavailable",
+            ));
         };
         Ok(Some(AudioFrame {
             track: frame.track,

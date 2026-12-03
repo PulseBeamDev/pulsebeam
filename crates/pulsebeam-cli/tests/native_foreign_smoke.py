@@ -266,7 +266,10 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         )
         received = received_interest.frames()
         frame = await received.next()
-        assert isinstance(frame, native.VideoFrame), frame
+        assert isinstance(frame, native.VideoFrame), (
+            f"first decoded frame: {frame!r}; agent status: {agent.state().status}; "
+            f"subscription: {received_interest.state()}"
+        )
         assert isinstance(frame.track, native.NativeReceiverInfo)
         assert frame.track.publication_id and frame.track.mid
         assert isinstance(frame.metadata, native.FrameMetadata)
@@ -322,8 +325,8 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
             assert bytes(access_unit.payload) == payload
             try:
                 await encoded.request_keyframe()
-            except native.NativeError.Closed:
-                pass
+            except native.NativeError.Operation as error:
+                assert error.info.code == core.ErrorCode.CLOSED
             else:
                 raise AssertionError("closed encoded observer accepted keyframe feedback")
         finally:
@@ -375,8 +378,8 @@ async def witness(endpoint, token, reader_token, catalog_token, room, package):
         assert interest.is_closed(), "foreign audio interest did not close"
         try:
             await interest.observe(native.ReceiveMode.DECODED)
-        except native.NativeError.Closed:
-            pass
+        except native.NativeError.Operation as error:
+            assert error.info.code == core.ErrorCode.CLOSED
         else:
             raise AssertionError("closed foreign audio interest admitted an observation")
         first = await camera.capture_time_us()

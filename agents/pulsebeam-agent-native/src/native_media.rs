@@ -45,6 +45,28 @@ pub struct MediaConfig {
     pub video_publications: Vec<VideoPublicationConfig>,
 }
 
+impl MediaConfig {
+    pub(crate) fn validate(&self) -> Result<(), crate::Error> {
+        if let AudioInput::EncodedOpus { channels } = self.audio_input
+            && !matches!(channels, 1 | 2)
+        {
+            return Err(crate::Error::InvalidInput(
+                "encoded Opus requires one or two channels".into(),
+            ));
+        }
+        let mut slots = std::collections::BTreeSet::new();
+        for profile in &self.video_publications {
+            if !slots.insert(&profile.slot) {
+                return Err(crate::Error::InvalidInput(
+                    "video profiles must name distinct publication bindings".into(),
+                ));
+            }
+            profile.source.validate_owned()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SourceIdentity {
     pub generation: u64,
@@ -88,13 +110,13 @@ pub struct VideoSourceConfig {
 
 impl VideoSourceConfig {
     pub(crate) fn validate_owned(&self) -> Result<(), crate::Error> {
-        if self.encodings.len() == 1 {
-            Ok(())
-        } else {
-            Err(crate::Error::InvalidInput(
+        if self.encodings.len() != 1 {
+            return Err(crate::Error::InvalidInput(
                 "video publications require one encoding; publish separate tracks for independent streams".into(),
-            ))
+            ));
         }
+        crate::native_source::validate_encodings(self)
+            .map_err(|error| crate::Error::InvalidInput(error.message))
     }
 }
 

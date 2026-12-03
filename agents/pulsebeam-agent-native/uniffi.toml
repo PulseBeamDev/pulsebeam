@@ -8,3 +8,15 @@ module_name = "PulseBeamAgent"
 strictObjectTypes = true
 strictTypeChecking = true
 strictByteArrays = true
+revisionedSnapshots = [
+  "Agent.state", "Watch.state", "Pipe.state",
+  "VideoPublication.state", "AudioPublication.state", "DataPublication.state",
+  "VideoSubscription.state", "AudioSubscription.state", "DataSubscription.state",
+  "VideoCollection.state", "AudioCollection.state",
+]
+stableLookups = [
+  "Agent.room", "Agent.video", "Agent.audio", "Agent.data",
+  "RoomRef.participant",
+  "Participant.video", "Participant.audio", "Participant.data",
+  "CatalogParticipant.video", "CatalogParticipant.audio", "CatalogParticipant.data",
+]

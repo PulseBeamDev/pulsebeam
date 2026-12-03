@@ -45,9 +45,13 @@ fn native(error: impl std::fmt::Display) -> rtc::PeerError {
     }
 }
 
-pub(crate) fn encoding_values(
-    config: &VideoSourceConfig,
-) -> Result<Vec<rtc::RtpEncodingParameters>, rtc::PeerError> {
+fn native_bitrate(rate: Option<u32>) -> Result<Option<i32>, rtc::PeerError> {
+    rate.map(i32::try_from)
+        .transpose()
+        .map_err(|_| invalid("bitrate exceeds the native i32 range"))
+}
+
+pub(crate) fn validate_encodings(config: &VideoSourceConfig) -> Result<(), rtc::PeerError> {
     if !(1..=3).contains(&config.encodings.len()) {
         return Err(invalid("video requires one to three encodings"));
     }
@@ -74,25 +78,38 @@ pub(crate) fn encoding_values(
             "layered H264 simulcast requires three L1T3 encodings",
         ));
     }
+    for value in &config.encodings {
+        if !matches!(value.temporal_layers, 1 | 3) {
+            return Err(invalid("H264 supports L1T1 or L1T3"));
+        }
+        if !value.scale_down_by.is_finite() || value.scale_down_by < 1.0 {
+            return Err(invalid("scale down factor must be finite and at least one"));
+        }
+        if value
+            .max_framerate
+            .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
+        {
+            return Err(invalid("maximum frame rate must be finite and positive"));
+        }
+        native_bitrate(value.max_bitrate_bps)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn encoding_values(
+    config: &VideoSourceConfig,
+) -> Result<Vec<rtc::RtpEncodingParameters>, rtc::PeerError> {
+    validate_encodings(config)?;
     config
         .encodings
         .iter()
         .map(|value| {
-            if !matches!(value.temporal_layers, 1 | 3) {
-                return Err(invalid("H264 supports L1T1 or L1T3"));
-            }
             let mut encoding = rtc::RtpEncodingParameters::default();
             if let Some(rid) = &value.rid {
                 encoding.set_rid(rid.as_bytes());
             }
             encoding.set_scale_resolution_down_by(Some(value.scale_down_by));
-            encoding.set_max_bitrate_bps(
-                value
-                    .max_bitrate_bps
-                    .map(i32::try_from)
-                    .transpose()
-                    .map_err(|_| invalid("bitrate exceeds the native i32 range"))?,
-            );
+            encoding.set_max_bitrate_bps(native_bitrate(value.max_bitrate_bps)?);
             encoding.set_max_framerate(value.max_framerate);
             encoding.set_num_temporal_layers(Some(i32::from(value.temporal_layers)));
             // The direct L1T1 source contract declares one layer without a
@@ -188,7 +205,7 @@ impl NativeProducer {
 
     pub fn validate(kind: SourceKind, video: &VideoSourceConfig) -> Result<(), rtc::PeerError> {
         if matches!(kind, SourceKind::Video(_)) {
-            encoding_values(video)?;
+            validate_encodings(video)?;
         }
         if kind == SourceKind::Video(VideoInput::EncodedH264)
             && !matches!(video.encodings.len(), 1 | 3)
@@ -371,13 +388,7 @@ impl NativeSource {
             return Err(invalid("limit count differs from actual native encodings"));
         }
         for (encoding, limits) in encodings.iter_mut().zip(limits) {
-            encoding.set_max_bitrate_bps(
-                limits
-                    .max_bitrate_bps
-                    .map(i32::try_from)
-                    .transpose()
-                    .map_err(|_| invalid("bitrate exceeds native i32 range"))?,
-            );
+            encoding.set_max_bitrate_bps(native_bitrate(limits.max_bitrate_bps)?);
             encoding.set_max_framerate(limits.max_framerate);
         }
         parameters.set_encodings(&encodings);

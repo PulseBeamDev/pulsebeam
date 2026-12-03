@@ -1,11 +1,20 @@
 use super::*;
 
-pub(super) fn observer_limit(_: agent_core::observer::ObserverLimit) -> NativeError {
-    NativeError::Operation {
-        info: core_ffi::ErrorInfo::new(
+impl From<agent_core::observer::ObserverLimit> for NativeError {
+    fn from(_: agent_core::observer::ObserverLimit) -> Self {
+        Self::operation(
             core_ffi::ErrorCode::CapacityExceeded,
-            "Resource observation cursor capacity exceeded",
-        ),
+            "Observation cursor capacity exceeded",
+        )
+    }
+}
+
+impl From<agent_core::observer::ConcurrentNext> for NativeError {
+    fn from(_: agent_core::observer::ConcurrentNext) -> Self {
+        Self::operation(
+            core_ffi::ErrorCode::Conflict,
+            "An observation read is already pending",
+        )
     }
 }
 
@@ -19,13 +28,7 @@ macro_rules! updates {
         #[uniffi::export(async_runtime = "tokio")]
         impl $name {
             pub async fn next(&self) -> Result<Option<core_ffi::$state>, NativeError> {
-                let next = self.runtime.next().map_err(|_| NativeError::Operation {
-                    info: core_ffi::ErrorInfo::new(
-                        core_ffi::ErrorCode::Conflict,
-                        "An observation read is already pending",
-                    ),
-                })?;
-                Ok(next.await)
+                Ok(self.runtime.next()?.await)
             }
 
             pub fn close(&self) {
@@ -44,12 +47,7 @@ pub struct WatchUpdates {
 #[uniffi::export(async_runtime = "tokio")]
 impl WatchUpdates {
     pub async fn next(&self) -> Result<Option<CatalogWatchState>, NativeError> {
-        let next = self.runtime.next().map_err(|_| NativeError::Operation {
-            info: core_ffi::ErrorInfo::new(
-                core_ffi::ErrorCode::Conflict,
-                "An observation read is already pending",
-            ),
-        })?;
+        let next = self.runtime.next()?;
         Ok(next
             .await
             .map(|state| CatalogWatchState::new(state, &self.room)))

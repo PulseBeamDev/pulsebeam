@@ -51,6 +51,8 @@ try {
     assert(admittedPublication, "publication observation ended before server confirmation");
   }
   assert.equal(admittedPublication.admission.demand, PublicationDemand.Idle);
+  assert.notEqual(publication.state(), pendingPublication);
+  assert.equal(publication.state(), publication.state());
   assert.equal(typeof admittedPublication.admission.publicationId, "string");
   assert.equal(typeof admittedPublication.admission.connectionGeneration, "bigint");
   const timestampUs = await camera.captureTimeUs();
@@ -132,10 +134,13 @@ try {
   assert.equal(camera.isClosed(), false);
   await camera.close();
   assert(camera.isClosed());
+  assert.equal(agent.leave(), undefined);
+  assert.equal(agent.state().desiredRoom, undefined);
+  assert.equal(exchange.state().closed, false);
   await agent.close();
   assert(agent.isClosed());
   assert.equal(agent.statistics(), undefined);
-  assert.throws(() => agent.join(room), (error) =>
+  assert.throws(() => agent.leave(), (error) =>
     NativeError.Operation.instanceOf(error) && error.inner.info.code === ErrorCode.Closed,
   );
   console.log("installed Node owned data/media/real SFU/independent source/terminal close PASS");

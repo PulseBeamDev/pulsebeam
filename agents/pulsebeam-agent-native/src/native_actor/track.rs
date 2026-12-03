@@ -20,9 +20,6 @@ impl MediaAddress {
         closed: &Arc<Signal>,
         finished: &Arc<Signal>,
     ) -> Result<Self, Error> {
-        if closed.is_closed() || finished.is_closed() {
-            return Err(Error::Closed);
-        }
         spec.validate()
             .map_err(|error| Error::Core(agent_core::AgentError::InvalidResource(error.into())))?;
         if let Some(source) = &source {

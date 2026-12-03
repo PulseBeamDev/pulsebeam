@@ -2331,28 +2331,32 @@ async fn run_peer(
     anyhow::ensure!(
         matches!(
             retired_video_input.submit(video_frame(0)).await,
-            Err(pulsebeam_agent_native::ffi::NativeError::Closed)
+            Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                if info.code == core_ffi::ErrorCode::Closed
         ) && matches!(
             retired_audio_input
                 .submit(InputFrame::Opus {
                     frame: stock_opus_fixture()[0].clone()
                 })
                 .await,
-            Err(pulsebeam_agent_native::ffi::NativeError::Closed)
+            Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                if info.code == core_ffi::ErrorCode::Closed
         ),
         "a retired input submitted to re-added media"
     );
     anyhow::ensure!(
         matches!(
             replaced_video_input.submit(video_frame(0)).await,
-            Err(pulsebeam_agent_native::ffi::NativeError::Closed)
+            Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                if info.code == core_ffi::ErrorCode::Closed
         ) && matches!(
             replaced_audio_input
                 .submit(InputFrame::Opus {
                     frame: stock_opus_fixture()[0].clone()
                 })
                 .await,
-            Err(pulsebeam_agent_native::ffi::NativeError::Closed)
+            Err(pulsebeam_agent_native::ffi::NativeError::Operation { info })
+                if info.code == core_ffi::ErrorCode::Closed
         ),
         "replaced input submitted after its same-generation replacement became current"
     );

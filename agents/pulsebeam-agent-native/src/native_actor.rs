@@ -582,9 +582,7 @@ impl Agent {
         R: rtc::SessionRuntime,
         F: FnMut() -> Result<(R, O), Error>,
     {
-        for profile in &config.media.video_publications {
-            profile.source.validate_owned()?;
-        }
+        config.media.validate()?;
         let core = agent_core::Agent::new(config.session.clone())?;
         let (commands, command_rx) = mpsc::channel(COMMANDS);
         let (media, media_rx) = mpsc::channel(MEDIA_COMMANDS);
@@ -2682,6 +2680,14 @@ mod tests {
             agent.snapshot().desired_room.as_deref(),
             Some("destination")
         );
+        assert_eq!(
+            agent.state().status,
+            agent_core::ffi::AgentStatus::Recovering
+        );
+        assert_eq!(
+            agent.state().error.unwrap().code,
+            agent_core::ffi::ErrorCode::ConnectionFailed
+        );
         agent.lease.close.close();
         let closing = agent.snapshot();
         assert!(matches!(agent.join("forbidden".into()), Err(Error::Closed)));
@@ -2692,6 +2698,56 @@ mod tests {
         assert_eq!(agent.snapshot(), closing);
         actor.shutdown();
         assert!(matches!(agent.join("forbidden".into()), Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn leaving_fences_old_connection_failure_without_releasing_publications() {
+        use agent_core::ffi::{AgentStatus, ErrorCode};
+
+        let (agent, mut actor) = Agent::parts(
+            config(),
+            Host::new(Box::new(PendingHttp(Arc::new(AtomicBool::new(false))))),
+            || -> Result<(rtc::ThreadedRuntime, ()), Error> {
+                panic!("this test supplies offer outcomes directly")
+            },
+        )
+        .unwrap();
+        let publication = agent
+            .video("camera".into())
+            .unwrap()
+            .publish(Default::default())
+            .unwrap();
+        agent.join("old-room".into()).unwrap();
+        let generation = std::iter::from_fn(|| actor.core.next_effect())
+            .find_map(|effect| match effect {
+                Effect::Rtc(RtcEffect::CreateOffer { generation, .. }) => Some(generation),
+                _ => None,
+            })
+            .unwrap();
+        let fail = || {
+            HostEvent::Rtc(RtcEvent::Failed {
+                generation,
+                message: "raw platform diagnostics".into(),
+            })
+        };
+        actor.accept(fail());
+        assert_eq!(agent.state().status, AgentStatus::Recovering);
+        assert_eq!(
+            agent.state().error.unwrap().code,
+            ErrorCode::ConnectionFailed
+        );
+        assert!(!publication.is_closed());
+
+        agent.leave_room().unwrap();
+        let left = agent.state();
+        assert_eq!(left.desired_room, None);
+        assert_eq!(left.error, None);
+        agent.join("new-room".into()).unwrap();
+        let current = agent.state();
+        assert_eq!(current.desired_room.as_deref(), Some("new-room"));
+        actor.accept(fail());
+        assert_eq!(agent.state(), current);
+        assert!(!publication.is_closed());
     }
 
     #[tokio::test(start_paused = true)]

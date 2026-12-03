@@ -1,5 +1,5 @@
-import { LogLevel, type AgentConfig } from "@pulsebeam/agent/core";
-import { Agent, InputFrame, type AgentLike, type NativeAgentConfig } from "@pulsebeam/agent/native";
+import { ErrorCode, LogLevel, type AgentConfig } from "@pulsebeam/agent/core";
+import { Agent, InputFrame, NativeError, type AgentLike, type NativeAgentConfig } from "@pulsebeam/agent/native";
 
 declare const config: AgentConfig;
 declare const nativeConfig: NativeAgentConfig;
@@ -21,7 +21,14 @@ async function binaryInputs(agent: AgentLike) {
   // @ts-expect-error Sending requires a publication owner.
   address.send(data);
   const publication = address.publish();
-  await publication.send(data);
-  publication.close();
+  try {
+    await publication.send(data);
+  } catch (error) {
+    if (!NativeError.Operation.instanceOf(error) || error.inner.info.code !== ErrorCode.NotReady) throw error;
+  } finally {
+    await publication.close();
+  }
+  const left: void = agent.leave();
+  return left;
 }
 void [agent, nativeAgent, binaryInputs];

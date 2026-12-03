@@ -2,13 +2,13 @@ import {
   AgentConfig,
   AgentStatus,
   AgentUpdates,
+  CollectionStatus,
   ErrorCode,
   PublicationConfig,
   PublicationAdmissionStatus,
   PublicationDemand,
   PublicationUpdates,
   LogLevel,
-  ResourceFailure,
   RetryPolicy,
   TopicMode,
   VideoCodec,
@@ -34,6 +34,10 @@ import {
   VideoSourceConfig,
 } from "../node_assets/index.js";
 
+function hasCode(error: unknown, code: ErrorCode): boolean {
+  return NativeError.Operation.instanceOf(error) && error.inner.info.code === code;
+}
+
 // No connection intent: this witnesses generated objects and async disposal,
 // not network admission or media delivery. Production-native covers that boundary.
 for (const config of [
@@ -47,7 +51,6 @@ for (const config of [
   } catch (error) {
     if (!NativeError.Operation.instanceOf(error) ||
         error.inner.info.code !== ErrorCode.InvalidArgument ||
-        error.inner.info.message !== "Invalid Agent configuration" ||
         error.inner.info.message.includes("secret-token")) throw error;
   }
 }
@@ -66,6 +69,10 @@ const agent = new Agent(
 );
 if (agent instanceof Promise) throw new Error("Agent construction was asynchronous");
 const initialState = agent.state();
+const left: void = agent.leave();
+if (left !== undefined || agent.state() !== initialState || !Object.isFrozen(initialState)) {
+  throw new Error("idle leave changed intent or equal-revision snapshot identity");
+}
 if (agent.supportReport().connectionId !== undefined) {
   throw new Error("unadmitted agent exposed a connection ID");
 }
@@ -87,7 +94,8 @@ if (initialState.desiredJoinRevision !== 0n || initialState.evaluatedJoinRevisio
 const renewed: void = agent.renew("renewed-token");
 const renewedState = agent.state();
 const revision = renewedState.observationRevision;
-if (renewed !== undefined || renewedState.desiredCredentialRevision !== 1n ||
+if (renewed !== undefined || renewedState === initialState || agent.state() !== renewedState ||
+    renewedState.desiredCredentialRevision !== 1n ||
     renewedState.evaluatedCredentialRevision !== 0n || renewedState.desiredRoom !== undefined) {
   throw new Error("renew did not synchronously commit inert credential intent");
 }
@@ -96,11 +104,23 @@ const room = agent.room("room");
 if (!RoomRef.instanceOf(room) || room.name() !== "room" || "participant" in agent || "receive" in localData) {
   throw new Error("reference factory retained a room-wide receive surface");
 }
+for (const collection of [room.video().subscribe(), room.audio().subscribe()]) {
+  const waiting = collection.state();
+  if (waiting.status !== CollectionStatus.Waiting || collection.state() !== waiting) {
+    throw new Error("collection must reuse the waiting snapshot");
+  }
+  collection.close();
+  const closed = collection.state();
+  if (closed === waiting || closed.status !== CollectionStatus.Closed || collection.state() !== closed) {
+    throw new Error("collection final snapshot is not stable");
+  }
+  collection.uniffiDestroy();
+}
 const watch = room.watch();
 const watchState = watch.state();
 const watchUpdates = watch.updates();
 if (!Watch.instanceOf(watch) || !WatchUpdates.instanceOf(watchUpdates) ||
-    watchState.room !== "room" || watchState.limit !== 100 ||
+    watch.state() !== watchState || watchState.room !== "room" || watchState.limit !== 100 ||
     watchState.status !== WatchStatus.Loading || watchState.participants !== undefined ||
     watchState.hasMore !== undefined || watchState.nextCursor !== undefined ||
     (await watchUpdates.next())?.observationRevision !== watchState.observationRevision) {
@@ -109,7 +129,8 @@ if (!Watch.instanceOf(watch) || !WatchUpdates.instanceOf(watchUpdates) ||
 await watch.close();
 await watch.close();
 if ((await watchUpdates.next())?.status !== WatchStatus.Closed ||
-    await watchUpdates.next() !== undefined) {
+    await watchUpdates.next() !== undefined || watch.state() === watchState ||
+    watch.state() !== watch.state()) {
   throw new Error("watch close did not expose one final state");
 }
 watchUpdates.close();
@@ -126,6 +147,11 @@ const remoteVideo = participant.video("camera");
 const remoteAudio = participant.audio("microphone");
 if (
   participant.id() !== "remote" ||
+  room !== agent.room("room") || room === agent.room("other-room") ||
+  participant !== room.participant("remote") || participant === room.participant("other") ||
+  localVideo !== sameVideo || localAudio !== agent.audio("microphone") ||
+  localData !== agent.data("control") || remoteData !== participant.data("control") ||
+  remoteVideo !== participant.video("camera") || remoteAudio !== participant.audio("microphone") ||
   agent.state().observationRevision !== revision
 ) {
   throw new Error("logical lookup acquired transport demand");
@@ -155,6 +181,7 @@ if (false) {
 const publicationUpdates = videoPublication.updates();
 const initialPublication = videoPublication.state();
 if (!PublicationUpdates.instanceOf(publicationUpdates) ||
+    videoPublication.state() !== initialPublication || !Object.isFrozen(initialPublication.admission) ||
     initialPublication.admission.status !== PublicationAdmissionStatus.Pending ||
     initialPublication.admission.demand !== PublicationDemand.Unknown ||
     initialPublication.configuration.enabled !== true ||
@@ -166,12 +193,12 @@ try {
   sameVideo.publish();
   throw new Error("equivalent lookup bypassed publication exclusivity");
 } catch (error) {
-  if (!NativeError.Resource.instanceOf(error) ||
-      !ResourceFailure.AlreadyOwned.instanceOf(error.inner.reason)) throw error;
+  if (!hasCode(error, ErrorCode.Conflict)) throw error;
 }
 await videoPublication.configure(PublicationConfig.create({ enabled: false }));
 const configuredPublication = videoPublication.state();
-if (configuredPublication.admission.status !== PublicationAdmissionStatus.Pending ||
+if (configuredPublication === initialPublication || videoPublication.state() !== configuredPublication ||
+    configuredPublication.admission.status !== PublicationAdmissionStatus.Pending ||
     configuredPublication.admission.demand !== PublicationDemand.Unknown ||
     configuredPublication.configuration.enabled !== false ||
     configuredPublication.configuration.desiredRevision <= initialPublication.configuration.desiredRevision ||
@@ -189,6 +216,7 @@ await videoPublication.configure(PublicationConfig.create({ enabled: false }));
 if (videoPublication.state().configuration.enabled) throw new Error("latest configuration setter was lost");
 const videoPipe = videoSource.pipeTo(videoPublication);
 await videoPipe.close();
+if (videoPipe.state() !== videoPipe.state()) throw new Error("pipe final state is not stable");
 const rebound = videoSource.pipeTo(videoPublication);
 if ("setSource" in videoPublication || "ready" in videoPublication || "ready" in videoSource) {
   throw new Error("legacy publication API is still exported");
@@ -205,7 +233,8 @@ videoPipe.uniffiDestroy();
 const videoReplacement = sameVideo.publish(VideoPublishOptions.create({
   enabled: false, codec: VideoCodec.Av1,
 }));
-if (videoReplacement.state().configuration.enabled) {
+if (videoReplacement.state().configuration.enabled ||
+    videoReplacement.state() === videoPublication.state()) {
   throw new Error("video creation ignored disabled intent");
 }
 const replacementPipe = videoSource.pipeTo(videoReplacement);
@@ -243,7 +272,7 @@ try {
   }) }));
   throw new Error("unallocated input accepted a frame");
 } catch (error) {
-  if (!NativeError.NotReady.instanceOf(error)) throw error;
+  if (!hasCode(error, ErrorCode.NotReady)) throw error;
 }
 const explicitVideo = remoteVideo.subscribe(VideoObservation.create({
   visible: false, height: 0, minHeight: 0, minFps: 0, priority: 1,
@@ -258,7 +287,8 @@ const videoState = videoSubscription.state();
 const audioState = audioSubscription.state();
 const videoUpdates = videoSubscription.updates();
 const audioUpdates = audioSubscription.updates();
-if (!videoState.configuration.visible || videoState.configuration.height !== 0 ||
+if (videoSubscription.state() !== videoState || audioSubscription.state() !== audioState ||
+    !videoState.configuration.visible || videoState.configuration.height !== 0 ||
     videoState.configuration.minHeight !== 0 || videoState.configuration.minFps !== 0 ||
     videoState.configuration.priority !== 0 ||
     (await videoUpdates.next())?.observationRevision !== videoState.observationRevision ||
@@ -314,7 +344,8 @@ const dataPublication = localData.publish();
 const dataState = dataPublication.state();
 const dataUpdates = dataPublication.updates();
 const siblingDataUpdates = dataPublication.updates();
-if (dataPublication instanceof Promise || dataState.trackId !== "control" ||
+if (dataPublication instanceof Promise || dataPublication.state() !== dataState ||
+    dataState.trackId !== "control" ||
     dataState.delivery !== TopicMode.Ordered ||
     (await dataUpdates.next())?.observationRevision !== dataState.observationRevision ||
     (await siblingDataUpdates.next())?.observationRevision !== dataState.observationRevision) {
@@ -325,8 +356,7 @@ try {
   agent.data("control").publish();
   throw new Error("duplicate data publication was admitted");
 } catch (error) {
-  if (!NativeError.Resource.instanceOf(error) ||
-      !ResourceFailure.AlreadyOwned.instanceOf(error.inner.reason)) throw error;
+  if (!hasCode(error, ErrorCode.Conflict)) throw error;
 }
 try {
   await dataPublication.send(new Uint8Array([0, 255]));
@@ -361,7 +391,8 @@ if (closedCursor instanceof Promise || independentCursor instanceof Promise || p
 }
 const receiverState = closedCursor.state();
 const receiverUpdates = closedCursor.updates();
-if ((await receiverUpdates.next())?.observationRevision !== receiverState.observationRevision) {
+if (closedCursor.state() !== receiverState ||
+    (await receiverUpdates.next())?.observationRevision !== receiverState.observationRevision) {
   throw new Error("data receiver did not expose current-first state");
 }
 const pendingClose = closedCursor.next();
@@ -411,6 +442,15 @@ for (const removed of [
 await agent.close();
 await agent.close();
 if (!agent.isClosed()) throw new Error("close did not retire the Agent");
+if (room !== agent.room("room") || agent.room("unseen-room").name() !== "unseen-room") {
+  throw new Error("cached and uncached inert lookups must both work after close");
+}
+try {
+  agent.video("unseen-track").publish();
+  throw new Error("closed Agent admitted a new publication");
+} catch (error) {
+  if (!hasCode(error, ErrorCode.Closed)) throw error;
+}
 for (const [index, reader] of frameReaders.entries()) {
   if (await pendingFrames[index] !== undefined || await reader.next() !== undefined || reader.close() !== undefined) {
     throw new Error("subscription close did not finish frame reader");
@@ -419,7 +459,7 @@ for (const [index, reader] of frameReaders.entries()) {
 }
 if (!audioSource.isClosed() || !audioPublication.isClosed() ||
     !audioSubscription.isClosed() || !videoSubscription.isClosed() ||
-    !NativeError.Closed.instanceOf(await pendingMedia)) {
+    !hasCode(await pendingMedia, ErrorCode.Closed)) {
   throw new Error("terminal close did not retire media owners and pending acquisition");
 }
 if (
@@ -463,7 +503,8 @@ if (finalState?.status !== AgentStatus.Closed ||
     finalState.desiredCredentialRevision !== renewedState.desiredCredentialRevision ||
     initialState.status !== AgentStatus.Idle ||
     (await stateUpdates.next()) !== undefined ||
-    agent.state().observationRevision !== finalState.observationRevision) {
+    agent.state().observationRevision !== finalState.observationRevision ||
+    agent.state() !== agent.state() || agent.state() === renewedState) {
   throw new Error("Agent state did not retain one immutable final close");
 }
 stateUpdates.close();
@@ -480,7 +521,6 @@ videoSource.uniffiDestroy();
 remoteAudio.uniffiDestroy();
 remoteVideo.uniffiDestroy();
 localAudio.uniffiDestroy();
-sameVideo.uniffiDestroy();
 localVideo.uniffiDestroy();
 closedCursor.uniffiDestroy();
 independentCursor.uniffiDestroy();

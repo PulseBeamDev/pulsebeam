@@ -23,10 +23,10 @@ macro_rules! media_collection {
         impl $reference {
             pub fn subscribe(&self) -> Result<Arc<$collection>, NativeError> {
                 Ok(Arc::new($collection {
-                    runtime: self
-                        .room
-                        .media_collection(agent_core::SelectorTrackKind::$kind, self.filter.clone())
-                        .map_err(operation_error)?,
+                    runtime: self.room.media_collection(
+                        agent_core::SelectorTrackKind::$kind,
+                        self.filter.clone(),
+                    )?,
                     room: self.room.clone(),
                 }))
             }
@@ -47,11 +47,7 @@ macro_rules! media_collection {
             pub fn updates(&self) -> Result<Arc<$updates>, NativeError> {
                 Ok(Arc::new($updates {
                     room: self.room.clone(),
-                    runtime: self
-                        .runtime
-                        .observer
-                        .updates()
-                        .map_err(resource_state::observer_limit)?,
+                    runtime: self.runtime.observer.updates()?,
                 }))
             }
 
@@ -122,8 +118,7 @@ macro_rules! media_collection {
                     runtime: self
                         .room
                         .observe_admitted_media(self.admission.clone(), mode)
-                        .await
-                        .map_err(operation_error)?,
+                        .await?,
                 }))
             }
         }
@@ -137,12 +132,7 @@ macro_rules! media_collection {
         #[uniffi::export(async_runtime = "tokio")]
         impl $updates {
             pub async fn next(&self) -> Result<Option<$state>, NativeError> {
-                let next = self.runtime.next().map_err(|_| NativeError::Operation {
-                    info: core_ffi::ErrorInfo::new(
-                        core_ffi::ErrorCode::InvalidArgument,
-                        "Collection updates already have a pending read",
-                    ),
-                })?;
+                let next = self.runtime.next()?;
                 Ok(next.await.map(|state| $state::new(state, &self.room)))
             }
 

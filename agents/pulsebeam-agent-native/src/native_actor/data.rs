@@ -291,9 +291,6 @@ impl RoomRef {
     }
 
     pub fn participant(&self, id: String) -> Result<Participant, Error> {
-        if self.closed.is_closed() || self.finished.is_closed() {
-            return Err(Error::Closed);
-        }
         agent_core::validate_participant_id(&id)
             .map_err(|error| Error::Core(agent_core::AgentError::InvalidResource(error.into())))?;
         Ok(Participant {
@@ -331,9 +328,6 @@ impl Participant {
     }
 
     pub fn data(&self, track_id: String) -> Result<RemoteDataTrack, Error> {
-        if self.closed.is_closed() || self.finished.is_closed() {
-            return Err(Error::Closed);
-        }
         let source = self.source(track_id);
         source
             .validate()
@@ -373,9 +367,6 @@ fn data_address(
     track_id: String,
     delivery: TopicMode,
 ) -> Result<DataAddress, Error> {
-    if closed.is_closed() || finished.is_closed() {
-        return Err(Error::Closed);
-    }
     let spec = TrackSpec::Data { track_id, delivery };
     spec.validate()
         .map_err(|error| Error::Core(agent_core::AgentError::InvalidResource(error.into())))?;
@@ -390,9 +381,6 @@ fn data_address(
 
 impl Agent {
     pub fn data(&self, track_id: String, delivery: TopicMode) -> Result<LocalDataTrack, Error> {
-        if self.is_closed() {
-            return Err(Error::Closed);
-        }
         Ok(LocalDataTrack {
             address: data_address(
                 &self.commands,
@@ -405,10 +393,8 @@ impl Agent {
         })
     }
 
+    // Inert lookups remain valid after close; acquisition checks the lease.
     pub fn room(&self, name: String) -> Result<RoomRef, Error> {
-        if self.is_closed() {
-            return Err(Error::Closed);
-        }
         agent_core::validate_room_name(&name)
             .map_err(|error| Error::Core(agent_core::AgentError::InvalidResource(error.into())))?;
         Ok(RoomRef {

@@ -49,7 +49,6 @@ async def witness():
             ))
         except native.NativeError.Operation as error:
             assert error.info.code == core.ErrorCode.INVALID_ARGUMENT
-            assert error.info.message == "Invalid Agent configuration"
             assert "secret-token" not in error.info.message
         else:
             raise AssertionError("invalid Agent configuration was not rejected synchronously")
@@ -75,6 +74,8 @@ async def witness():
     assert not inspect.isawaitable(agent)
     try:
         initial_state = agent.state()
+        assert agent.leave() is None
+        assert agent.state().observation_revision == initial_state.observation_revision
         state_updates = agent.updates()
         assert isinstance(state_updates, native.AgentUpdates)
         assert initial_state.status == core.AgentStatus.IDLE
@@ -167,8 +168,8 @@ async def witness():
         assert (await publication_updates.next()).observation_revision == initial_publication.observation_revision
         try:
             same_video.publish()
-        except native.NativeError.Resource as error:
-            assert error.reason.is_ALREADY_OWNED()
+        except native.NativeError.Operation as error:
+            assert error.info.code == core.ErrorCode.CONFLICT
         else:
             raise AssertionError("equivalent lookup bypassed publication exclusivity")
         await video_publication.configure(core.PublicationConfig(enabled=False))
@@ -243,8 +244,8 @@ async def witness():
             await audio_source.submit(native.InputFrame.PCM(frame=native.PcmFrame(
                 sample_rate_hz=48000, channels=1, samples=[-32768, 0, 32767], timestamp_us=0,
             )))
-        except native.NativeError.NotReady:
-            pass
+        except native.NativeError.Operation as error:
+            assert error.info.code == core.ErrorCode.NOT_READY
         else:
             raise AssertionError("unallocated input accepted a frame")
         closed_before_admission = remote_video.subscribe(core.VideoObservation(
@@ -318,8 +319,8 @@ async def witness():
         data_updates.close()
         try:
             agent.data("control").publish()
-        except native.NativeError.Resource as error:
-            assert error.reason.is_ALREADY_OWNED()
+        except native.NativeError.Operation as error:
+            assert error.info.code == core.ErrorCode.CONFLICT
         else:
             raise AssertionError("duplicate data publication was admitted")
         try:
@@ -419,8 +420,8 @@ async def witness():
             assert reader.close() is None
         try:
             await pending_media
-        except native.NativeError.Closed:
-            pass
+        except native.NativeError.Operation as error:
+            assert error.info.code == core.ErrorCode.CLOSED
         else:
             raise AssertionError("terminal close did not end pending media acquisition")
         assert await pending_independent is None

@@ -65,12 +65,7 @@ macro_rules! publication {
                 self.runtime.state()
             }
             pub fn updates(&self) -> Result<Arc<PublicationUpdates>, NativeError> {
-                let updates = self.runtime.updates().map_err(|_| NativeError::Operation {
-                    info: core_ffi::ErrorInfo::new(
-                        core_ffi::ErrorCode::CapacityExceeded,
-                        "Publication observer capacity exceeded",
-                    ),
-                })?;
+                let updates = self.runtime.updates()?;
                 Ok(Arc::new(PublicationUpdates { runtime: updates }))
             }
             pub async fn configure(
@@ -120,12 +115,7 @@ impl Pipe {
     }
 
     pub fn updates(&self) -> Result<Arc<PipeUpdates>, NativeError> {
-        let updates = self.runtime.updates().map_err(|_| NativeError::Operation {
-            info: core_ffi::ErrorInfo::new(
-                core_ffi::ErrorCode::CapacityExceeded,
-                "Pipe observer capacity exceeded",
-            ),
-        })?;
+        let updates = self.runtime.updates()?;
         Ok(Arc::new(PipeUpdates { runtime: updates }))
     }
 
@@ -142,16 +132,7 @@ pub struct PipeUpdates {
 #[uniffi::export(async_runtime = "tokio")]
 impl PipeUpdates {
     pub async fn next(&self) -> Result<Option<core_ffi::PipeState>, NativeError> {
-        Ok(self
-            .runtime
-            .next()
-            .map_err(|_| NativeError::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::Conflict,
-                    "An observation read is already pending",
-                ),
-            })?
-            .await)
+        Ok(self.runtime.next()?.await)
     }
 
     pub fn close(&self) {
@@ -167,15 +148,7 @@ pub struct PublicationUpdates {
 #[uniffi::export(async_runtime = "tokio")]
 impl PublicationUpdates {
     pub async fn next(&self) -> Result<Option<core_ffi::PublicationState>, NativeError> {
-        self.runtime
-            .next()
-            .await
-            .map_err(|_| NativeError::Operation {
-                info: core_ffi::ErrorInfo::new(
-                    core_ffi::ErrorCode::Conflict,
-                    "An observation read is already pending",
-                ),
-            })
+        self.runtime.next().await.map_err(Into::into)
     }
     pub fn close(&self) {
         self.runtime.close();
@@ -271,10 +244,7 @@ macro_rules! subscription {
             pub fn updates(&self) -> Result<Arc<$updates>, NativeError> {
                 self.state();
                 Ok(Arc::new($updates {
-                    runtime: self
-                        .observer
-                        .updates()
-                        .map_err(resource_state::observer_limit)?,
+                    runtime: self.observer.updates()?,
                 }))
             }
             pub fn is_closed(&self) -> bool {
@@ -342,12 +312,12 @@ impl AudioSubscription {
 impl Agent {
     pub fn video(&self, track_id: String) -> Result<Arc<LocalVideoTrack>, NativeError> {
         Ok(Arc::new(LocalVideoTrack {
-            runtime: self.runtime.video(track_id)?,
+            runtime: self.runtime()?.video(track_id)?,
         }))
     }
     pub fn audio(&self, track_id: String) -> Result<Arc<LocalAudioTrack>, NativeError> {
         Ok(Arc::new(LocalAudioTrack {
-            runtime: self.runtime.audio(track_id)?,
+            runtime: self.runtime()?.audio(track_id)?,
         }))
     }
     pub async fn create_video_input(
@@ -355,12 +325,12 @@ impl Agent {
         configuration: crate::VideoSourceConfig,
     ) -> Result<Arc<VideoSource>, NativeError> {
         Ok(Arc::new(VideoSource {
-            runtime: self.runtime.create_video_input(configuration).await?,
+            runtime: self.runtime()?.create_video_input(configuration).await?,
         }))
     }
     pub async fn create_audio_input(&self) -> Result<Arc<AudioSource>, NativeError> {
         Ok(Arc::new(AudioSource {
-            runtime: self.runtime.create_audio_input().await?,
+            runtime: self.runtime()?.create_audio_input().await?,
         }))
     }
 }
