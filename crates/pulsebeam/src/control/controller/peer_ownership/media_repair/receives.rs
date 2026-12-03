@@ -82,7 +82,7 @@ impl Pair {
 }
 
 fn service_slice<T>(pending: &mut VecDeque<T>, mut serve: impl FnMut(&mut T) -> Service) {
-    let mut sent = 0;
+    let mut sent = 0_usize;
     for _ in 0..pending.len() {
         let Some(mut request) = pending.pop_front() else {
             break;
@@ -96,7 +96,7 @@ fn service_slice<T>(pending: &mut VecDeque<T>, mut serve: impl FnMut(&mut T) -> 
             Service::Wait => pending.push_back(request),
             Service::Sent => {
                 pending.push_back(request);
-                sent += 1;
+                sent = sent.saturating_add(1);
                 if sent == PAIRS_PER_SLICE {
                     break;
                 }
