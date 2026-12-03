@@ -31,10 +31,9 @@ export async function observeCatalog(config: {
   function Catalog() {
     const agent = useAgent({ endpoint: config.endpoint, token: config.token });
     useEffect(() => {
-      agent?.join(config.room);
+      agent.join(config.room);
     }, [agent]);
-    const room = useMemo(() => agent?.room(config.room) ?? null, [agent]);
-    const watch = useWatch(room, { limit: 7 });
+    const watch = useWatch(agent.room(config.room), { limit: 7 });
     const state = watch?.state();
     useEffect(() => {
       if (watch) ownedWatch = watch;
@@ -207,11 +206,10 @@ export async function receiveNative(config: Config): Promise<{
   function App() {
     const agent = useAgent({ endpoint: config.endpoint, token: config.token });
     useEffect(() => {
-      if (!agent) return;
       generatedAgent = WebAgent.instanceOf(agent);
       agent.join(config.room);
     }, [agent]);
-    return agent ? createElement(Receiver, { agent }) : null;
+    return createElement(Receiver, { agent });
   }
 
   const container = document.getElementById("root");

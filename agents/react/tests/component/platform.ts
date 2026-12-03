@@ -108,7 +108,7 @@ Object.assign(globalThis, { AudioContext: PlaybackContext });
 export async function flush(work: () => unknown = () => {}) {
   await act(async () => {
     await work();
-    // Flush promise-driven facade initialization and effect subscriptions, not time.
+    // Flush promise-driven resource installation and observation, not time.
     for (let i = 0; i < 30; i++) await Promise.resolve();
   });
 }

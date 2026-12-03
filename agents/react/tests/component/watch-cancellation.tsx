@@ -2,13 +2,8 @@ import assert from "node:assert/strict";
 import * as fc from "fast-check";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { Agent, WatchStatus } from "@pulsebeam/web";
-import {
-  useWatch,
-  type Catalog,
-  type RoomRef,
-  type WatchConfig,
-} from "../../src/index.js";
+import { Agent, Catalog, RoomRef, WatchStatus } from "@pulsebeam/web";
+import { useWatch, type WatchConfig } from "../../src/index.js";
 import { deferred, flush } from "./platform.js";
 
 const scopeArbitrary = fc.record({
@@ -32,23 +27,26 @@ export async function watchCancellation() {
         const root = createRoot(host);
         const gate = deferred<void>();
         const opened: Catalog[] = [];
-        const rooms = new Map<string, RoomRef>();
+        const liveCursors = new Set<object>();
         let rendered: Catalog | null = null;
         let closeEntered = false;
-
-        function room(name: string) {
-          const existing = rooms.get(name);
-          if (existing) return existing;
-          const created = agent.room(name);
-          const watch = created.watch.bind(created);
-          created.watch = (config) => {
-            const handle = watch(config);
-            opened.push(handle);
-            return handle;
+        const watch = RoomRef.prototype.watch;
+        RoomRef.prototype.watch = function (...args) {
+          const handle = watch.call(this, ...args);
+          opened.push(handle);
+          return handle;
+        };
+        const updates = Catalog.prototype.updates;
+        Catalog.prototype.updates = function () {
+          const cursor = updates.call(this);
+          liveCursors.add(cursor);
+          const close = cursor.close.bind(cursor);
+          cursor.close = () => {
+            liveCursors.delete(cursor);
+            close();
           };
-          rooms.set(name, created);
-          return created;
-        }
+          return cursor;
+        };
 
         function Probe({ scope }: { scope: Scope | null }) {
           const config: WatchConfig | undefined =
@@ -58,13 +56,12 @@ export async function watchCancellation() {
                   limit: scope.limit,
                   cursor: new Uint8Array(32).fill(scope.cursor),
                 };
-          const target = scope === null ? null : rooms.get(scope.room)!;
+          const target = scope === null ? null : agent.room(scope.room);
           rendered = useWatch(target, config);
           return <output>{rendered?.state().room ?? "idle"}</output>;
         }
 
         async function render(scope: Scope | null) {
-          if (scope !== null) room(scope.room);
           await flush(() =>
             root.render(
               <StrictMode>
@@ -72,6 +69,7 @@ export async function watchCancellation() {
               </StrictMode>,
             ),
           );
+          assert.equal(liveCursors.size, rendered === null ? 0 : 1);
           return rendered;
         }
 
@@ -143,8 +141,11 @@ export async function watchCancellation() {
         } finally {
           gate.resolve();
           await flush(() => root.unmount());
+          RoomRef.prototype.watch = watch;
+          Catalog.prototype.updates = updates;
           await agent.close();
           host.remove();
+          assert.equal(liveCursors.size, 0);
         }
       },
     ),

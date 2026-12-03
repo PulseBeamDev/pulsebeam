@@ -32,13 +32,14 @@ import {
   useWatch,
 } from "../../src/index.js";
 import { playbackLifetimes } from "./video.js";
-import { concurrentRender } from "./concurrency.js";
+import { agentRenderOwnership, concurrentRender } from "./concurrency.js";
 import { dataLifetimes } from "./data.js";
 import { watchLifecycle } from "./watch.js";
 import {
   agentCreationFailure,
   agentObservationSetupFailure,
-  repeatedSessionFailure,
+  agentStartupFailureIsObservable,
+  strictAgentOwnership,
 } from "./ownership.js";
 import { captureLifecycle } from "./capture.js";
 import { flush, Track } from "./platform.js";
@@ -80,7 +81,7 @@ async function handles() {
   let handles: ReturnType<typeof useOwners> | undefined;
   let rendered = 0;
   let renderedAbsent = false;
-  let renderedBeforeAgent = false;
+  let renderedWithAgent = false;
   let renderedBeforeOwners = false;
 
   function useOwners(
@@ -148,10 +149,7 @@ async function handles() {
     const [token, setToken] = useState("initial");
     renew = setToken;
     const agent = useAgent({ endpoint: "http://localhost", token });
-    if (!agent) {
-      renderedBeforeAgent = true;
-      return null;
-    }
+    renderedWithAgent ||= Agent.instanceOf(agent);
     created = agent;
     return <Owners agent={agent} />;
   }
@@ -165,7 +163,7 @@ async function handles() {
         </StrictMode>,
       ),
     );
-    assert.ok(renderedBeforeAgent && renderedBeforeOwners);
+    assert.ok(renderedWithAgent && renderedBeforeOwners);
     assert.ok(Agent.instanceOf(created));
     assert.equal(created.state().status, AgentStatus.Idle, "creation is inert");
     const first = handles!;
@@ -308,9 +306,7 @@ async function setupFailureAndAbandon() {
   }
   function App({ show, speculative }: { show: boolean; speculative: boolean }) {
     const agent = useAgent({ endpoint: "http://localhost", token: "opaque" });
-    return show && agent ? (
-      <Owner agent={agent} speculative={speculative} />
-    ) : null;
+    return show ? <Owner agent={agent} speculative={speculative} /> : null;
   }
   const root = createRoot(document.createElement("div"));
   let observed: unknown;
@@ -348,9 +344,11 @@ await handles();
 await setupFailureAndAbandon();
 await captureLifecycle();
 await concurrentRender();
+await agentRenderOwnership();
 await playbackLifetimes();
 await dataLifetimes();
 await watchLifecycle();
 await agentCreationFailure();
 await agentObservationSetupFailure();
-await repeatedSessionFailure();
+await agentStartupFailureIsObservable();
+await strictAgentOwnership();

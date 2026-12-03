@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef } from "react";
-import { Agent, LogLevel, type AgentConfig } from "@pulsebeam/web";
-import { sessionKey } from "./session-key.js";
-import { useResource } from "./resource.js";
+import { useEffect, useRef, useState } from "react";
+import { Agent, ErrorCode, LogLevel, type AgentConfig } from "@pulsebeam/web";
+import { useObservation } from "./observation.js";
+import { releaseResource } from "./resource.js";
 
 export { usePublish, useSubscribe, useWatch } from "./hooks.js";
 export {
@@ -91,34 +91,49 @@ export type {
   VideoCaptureSettings,
 } from "./capture.js";
 
-/** React owns activation and release. Key the component for a different logical participant. */
-export function useAgent(config: AgentConfig): Agent | null {
-  const key = sessionKey(config);
-  const target = useMemo(() => ({ key }), [key]);
-  const applied = useRef(new WeakMap<Agent, string>());
-  const owner = useResource(target, () => {
-    const agent = new Agent(config);
-    applied.current.set(agent, config.token);
-    return agent;
-  });
-  const agent = owner.value;
+/** Key the owning component to construct an Agent for a different endpoint. */
+export function useAgent(config: AgentConfig): Agent {
+  const logLevel = config.logLevel ?? LogLevel.Warn;
+  const [owner] = useState(() => ({
+    agent: new Agent(config),
+    endpoint: config.endpoint,
+    token: config.token,
+    logLevel,
+  }));
+  const { agent } = owner;
+  const applied = useRef({ token: owner.token, logLevel: owner.logLevel });
+  const epoch = useRef(0);
+  const [failure, setFailure] = useState<{ error: unknown }>();
+  useObservation(agent, (_, error) => setFailure({ error }));
 
   useEffect(() => {
-    if (!agent || applied.current.get(agent) === config.token) return;
-    try {
+    const committed = ++epoch.current;
+    return () => {
+      queueMicrotask(() => {
+        if (epoch.current === committed) void releaseResource(agent);
+      });
+    };
+  }, [agent]);
+
+  useEffect(() => {
+    if (
+      applied.current.token !== config.token &&
+      agent.state().error?.code !== ErrorCode.Replaced
+    ) {
       agent.renew(config.token);
-      applied.current.set(agent, config.token);
-    } catch (error) {
-      owner.fail(error);
+      applied.current.token = config.token;
     }
-  }, [agent, config.token]);
-  useEffect(() => {
-    try {
-      agent?.setLogging(config.logLevel ?? LogLevel.Warn);
-    } catch (error) {
-      owner.fail(error);
+    if (applied.current.logLevel !== logLevel) {
+      agent.setLogging(logLevel);
+      applied.current.logLevel = logLevel;
     }
-  }, [agent, config.logLevel]);
+  }, [agent, config.token, logLevel]);
 
+  if (config.endpoint !== owner.endpoint) {
+    throw new Error(
+      "The Agent endpoint cannot change on an existing mount. Remount the owning component with a new key.",
+    );
+  }
+  if (failure) throw failure.error;
   return agent;
 }

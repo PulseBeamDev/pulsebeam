@@ -5,6 +5,15 @@ import { useObservation, type ObservableHandle } from "./observation.js";
 interface Resource extends ObservableHandle {
   close(): Promise<void>;
 }
+
+export async function releaseResource(resource: { close(): Promise<void> }) {
+  try {
+    await resource.close();
+  } catch (error) {
+    console.error("PulseBeam resource cleanup failed", error);
+  }
+}
+
 interface Lifetime<T> {
   readonly target: object;
   value?: T;
@@ -15,7 +24,7 @@ interface Lifetime<T> {
 export function useResource<T extends Resource>(
   target: object | null,
   create: () => T,
-): { value: T | null; fail(error: unknown): void } {
+): { value: T | null; reportFailure(error: unknown): void } {
   const committed = useCommittedRef(create);
   const context = useRef<Lifetime<T> | null>(null);
   const cleanup = useRef<Promise<void>>(Promise.resolve());
@@ -27,27 +36,18 @@ export function useResource<T extends Resource>(
   const retire = (lifetime: Lifetime<T>) => {
     const value = lifetime.value;
     lifetime.value = undefined;
-    let closing: Promise<void>;
-    try {
-      closing = value?.close() ?? Promise.resolve();
-    } catch (error) {
-      closing = Promise.reject(error);
+    if (value) {
+      cleanup.current = Promise.all([
+        cleanup.current,
+        releaseResource(value),
+      ]).then(() => {});
     }
-    cleanup.current = Promise.all([cleanup.current, closing])
-      .then(() => {})
-      .catch((error: unknown) => {
-        console.error("PulseBeam resource cleanup failed", error);
-      });
-    return cleanup.current;
   };
   const fail = (lifetime: Lifetime<T>, error: unknown) => {
     if (context.current !== lifetime || !lifetime.active || lifetime.failed)
       return;
     lifetime.failed = true;
-    void retire(lifetime).then(() => {
-      if (!lifetime.active || context.current !== lifetime) return;
-      setFailure({ lifetime, error });
-    });
+    setFailure({ lifetime, error });
   };
   useLayoutEffect(() => {
     if (!target) {
@@ -57,10 +57,14 @@ export function useResource<T extends Resource>(
     const lifetime: Lifetime<T> = { target, active: true, failed: false };
     context.current = lifetime;
     void cleanup.current.then(() => {
-      if (!lifetime.active) return;
+      if (!lifetime.active || context.current !== lifetime) return;
       try {
-        lifetime.value = committed.current();
-        lifetime.value.state();
+        const value = committed.current();
+        if (!lifetime.active || context.current !== lifetime) {
+          void releaseResource(value);
+          return;
+        }
+        lifetime.value = value;
         setOwned(lifetime);
       } catch (error) {
         fail(lifetime, error);
@@ -68,7 +72,7 @@ export function useResource<T extends Resource>(
     });
     return () => {
       lifetime.active = false;
-      void retire(lifetime);
+      retire(lifetime);
     };
   }, [target]);
   const current =
@@ -78,14 +82,11 @@ export function useResource<T extends Resource>(
     const lifetime = context.current;
     if (lifetime?.value === observed) fail(lifetime, error);
   });
-  if (
-    failure?.lifetime === context.current &&
-    failure.lifetime.target === target
-  )
+  if (failure?.lifetime.active && failure.lifetime.target === target)
     throw failure.error;
   return {
     value,
-    fail: (error: unknown) => {
+    reportFailure: (error: unknown) => {
       if (current) fail(current, error);
     },
   };

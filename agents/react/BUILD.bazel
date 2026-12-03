@@ -27,23 +27,6 @@ js_test(
     data = [":component_support", ":component_sources", "package.json", ":node_modules"],
 )
 
-
-# Package/type gates check the public SDK types. This target emits only the
-# pure decision module, without assembling the SDK for a type-only import.
-js_run_binary(
-    name = "unit_javascript",
-    tool = ":tsc",
-    srcs = ["src/session-key.ts"],
-    args = ["--noCheck", "--noResolve", "--target", "ES2022", "--module", "ESNext", "--rootDir", "src", "--outDir", "unit-javascript", "src/session-key.ts"],
-    chdir = package_name(),
-    out_dirs = ["unit-javascript"],
-)
-
-js_test(
-    name = "unit_tests",
-    entry_point = "tests/session-key.mjs",
-    data = [":unit_javascript", "package.json"],
-)
 prettier.prettier_binary(name = "prettier")
 
 js_binary(
@@ -194,5 +177,5 @@ build_test(name = "quickstart_build", targets = [":quickstart"])
 
 test_suite(
     name = "fast",
-    tests = [":unit_tests", ":component_tests", ":contracts", ":packed_contract", ":quickstart_types", ":quickstart_build", "//agents/react/tests/consumer:contract"],
+    tests = [":component_tests", ":contracts", ":packed_contract", ":quickstart_types", ":quickstart_build", "//agents/react/tests/consumer:contract"],
 )

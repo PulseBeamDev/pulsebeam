@@ -57,18 +57,18 @@ const config: AgentConfig = {
   token: "opaque-token",
   logLevel: LogLevel.Info,
 };
-const nullableAgent: Agent | null = useAgent(config);
-const agent: Agent = nullableAgent!;
+const agent: Agent = useAgent(config);
 // Check identity in both directions, not just assignability to a narrowed facade.
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
     ? true
     : false;
 type Expect<T extends true> = T;
-type AgentIdentity = Expect<
-  Equal<ReturnType<typeof useAgent>, WebAgent | null>
->;
-const actualAgent: WebAgent = nullableAgent!;
+type AgentIdentity = Expect<Equal<ReturnType<typeof useAgent>, WebAgent>>;
+const actualAgent: WebAgent = agent;
+actualAgent.join("explicit-room");
+actualAgent.leave();
+actualAgent.renew("replacement-token");
 type WatchIdentity = Expect<
   Equal<ReturnType<typeof useWatch>, WebCatalog | null>
 >;

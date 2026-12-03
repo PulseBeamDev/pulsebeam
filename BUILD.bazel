@@ -76,7 +76,7 @@ test_suite(
         "//crates/pulsebeam-simulator:fast", "//crates/pulsebeam-simulator:regional_replay_contract",
         "//server/auth:contract", "//server/go:conformance",
         "//agents/pulsebeam-agent-web:js_format", "//agents/pulsebeam-agent-web:js_unit_tests",
-        "//agents/react:format", "//agents/react:unit_tests", "//agents/react:component_tests",
+        "//agents/react:format", "//agents/react:component_tests",
         "//apps/meet:component_tests", "//server/typescript:format",
         "//crates/pulsebeam-libwebrtc-sys:fast",
         "//crates/pulsebeam-testdata:corpus_inventory", "//agents/pulsebeam-agent-quic:codec_matrix",

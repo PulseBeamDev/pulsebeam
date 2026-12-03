@@ -31,7 +31,7 @@ import {
   type VideoSubscriptionOptions,
   type WatchConfig,
 } from "@pulsebeam/web";
-import { useResource } from "./resource.js";
+import { releaseResource, useResource } from "./resource.js";
 import { useStableTarget } from "./stable-target.js";
 import {
   publicationTrack,
@@ -86,20 +86,30 @@ export function useWatch(
   room: RoomRef | null,
   options?: Partial<WatchConfig>,
 ): Catalog | null {
-  const limit = options?.limit ?? 100;
-  const cursor = Array.from(options?.cursor ?? []);
-  const scope = JSON.stringify([limit, cursor]);
-  const target = useMemo(
-    () =>
-      room
-        ? { room, config: { limit, cursor: Uint8Array.from(cursor) } }
-        : null,
-    [room, scope],
+  const target = useStableTarget(
+    room
+      ? {
+          room,
+          config: {
+            limit: options?.limit ?? 100,
+            cursor: options?.cursor?.slice() ?? new Uint8Array(),
+          },
+        }
+      : null,
+    (previous, current) =>
+      previous !== null &&
+      current !== null &&
+      previous.room === current.room &&
+      previous.config.limit === current.config.limit &&
+      previous.config.cursor.length === current.config.cursor.length &&
+      previous.config.cursor.every(
+        (value, index) => value === current.config.cursor[index],
+      ),
   );
   return useResource(target, () => target!.room.watch(target!.config)).value;
 }
 
-export function usePublication(
+function usePublication(
   track: Local | null,
   source?: Source | null,
   options?: PublishOptions,
@@ -133,12 +143,8 @@ export function usePublication(
       !(owner instanceof AudioPublication)
     )
       return;
-    try {
-      if (owner.state().configuration.enabled !== enabled)
-        owner.configure({ enabled });
-    } catch (error) {
-      publication.fail(error);
-    }
+    if (owner.state().configuration.enabled !== enabled)
+      owner.configure({ enabled });
   }, [owner, enabled]);
 
   const cleanup = useRef(Promise.resolve());
@@ -162,22 +168,19 @@ export function usePublication(
           throw new TypeError(
             "Source and publication media kinds do not match",
           );
+        if (!active && pipe) void releaseResource(pipe);
       } catch (error) {
-        publication.fail(error);
+        if (active) publication.reportFailure(error);
       }
     });
     return () => {
       active = false;
       const prior = pipe;
       if (prior)
-        cleanup.current = cleanup.current
-          .then(() => prior.close())
-          .catch((error: unknown) => {
-            console.error("PulseBeam pipe cleanup failed", error);
-          });
+        cleanup.current = cleanup.current.then(() => releaseResource(prior));
     };
   }, [owner, source]);
-  return publication;
+  return owner;
 }
 
 export function usePublish(
@@ -200,7 +203,7 @@ export function usePublish(
   source?: Source | null,
   options?: PublishOptions,
 ): Publication | null {
-  return usePublication(track, source, options).value;
+  return usePublication(track, source, options);
 }
 
 export function useSubscribe(
@@ -236,28 +239,28 @@ export function useSubscribe(
         : { jitterBufferTarget },
     [video, visible, height, minHeight, minFps, priority, jitterBufferTarget],
   );
-  const applied = useRef(new WeakMap<Subscription, VideoSubscriptionOptions>());
+  const applied = useRef<
+    { owner: Subscription; options: VideoSubscriptionOptions } | undefined
+  >(undefined);
   const subscription = useResource<Subscription>(track, () => {
     const owner =
       track instanceof RemoteVideoTrack || track instanceof RemoteAudioTrack
         ? track.subscribe(requested)
         : track?.subscribe();
     if (!owner) throw new TypeError("Expected an SDK remote track");
-    applied.current.set(owner, requested);
+    applied.current = { owner, options: requested };
     return owner;
   });
   const owner = subscription.value;
   useLayoutEffect(() => {
-    if (!owner || applied.current.get(owner) === requested) return;
-    try {
-      if (
-        owner instanceof VideoSubscription ||
-        owner instanceof AudioSubscription
-      )
-        owner.configure(requested);
-      applied.current.set(owner, requested);
-    } catch (error) {
-      subscription.fail(error);
+    const prior = applied.current;
+    if (prior && prior.owner === owner && prior.options === requested) return;
+    if (
+      owner instanceof VideoSubscription ||
+      owner instanceof AudioSubscription
+    ) {
+      owner.configure(requested);
+      applied.current = { owner, options: requested };
     }
   }, [owner, requested]);
   return owner;

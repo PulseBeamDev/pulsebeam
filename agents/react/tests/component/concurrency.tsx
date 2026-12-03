@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { startTransition, Suspense, useLayoutEffect } from "react";
+import {
+  startTransition,
+  StrictMode,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   Audio,
@@ -11,6 +17,8 @@ import {
 } from "../../src/index.js";
 import { useCapture, type CaptureResult } from "../../src/index.js";
 import {
+  Agent,
+  AgentStatus,
   LocalVideoTrack,
   RemoteVideoTrack,
   RemoteAudioTrack,
@@ -65,15 +73,13 @@ export async function concurrentRender() {
       endpoint: "http://localhost",
       token: "abandoned",
     });
-    return agent ? (
-      <CommittedProbe agent={agent} speculative={speculative} />
-    ) : null;
+    return <CommittedProbe agent={agent} speculative={speculative} />;
   }
   function CommittedProbe({
     agent,
     speculative,
   }: {
-    agent: NonNullable<ReturnType<typeof useAgent>>;
+    agent: Agent;
     speculative: boolean;
   }) {
     usePublish(speculative ? agent.video("camera") : null, source);
@@ -184,5 +190,87 @@ export async function concurrentRender() {
     RemoteDataTrack.prototype.subscribe = dataSubscribe;
     HTMLMediaElement.prototype.play = originalPlay;
     host.remove();
+  }
+}
+
+export async function agentRenderOwnership() {
+  const never = new Promise<never>(() => {});
+  const rendered = new Map<string, Set<Agent>>();
+  const opened = new Set<Agent>();
+  const committed = new Set<Agent>();
+  const updates = Agent.prototype.updates;
+  Agent.prototype.updates = function () {
+    opened.add(this);
+    return updates.call(this);
+  };
+  let platformProbes = 0;
+  const peer = Object.getOwnPropertyDescriptor(globalThis, "RTCPeerConnection");
+  Object.defineProperty(globalThis, "RTCPeerConnection", {
+    configurable: true,
+    get() {
+      platformProbes++;
+      return undefined;
+    },
+  });
+  function Probe({ token, suspend }: { token: string; suspend: boolean }) {
+    const agent = useAgent({ endpoint: "http://localhost", token });
+    const owners = rendered.get(token) ?? new Set<Agent>();
+    owners.add(agent);
+    rendered.set(token, owners);
+    useEffect(() => {
+      committed.add(agent);
+      agent.join("room");
+    }, [agent]);
+    if (suspend) throw never;
+    return <output>{token}</output>;
+  }
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = (token: string, suspend: boolean) =>
+    root.render(
+      <StrictMode>
+        <Suspense fallback={<output>waiting</output>}>
+          <Probe key={token} token={token} suspend={suspend} />
+        </Suspense>
+      </StrictMode>,
+    );
+  try {
+    await flush(() => render("initially-suspended", true));
+    assert.equal(host.textContent, "waiting");
+    const discarded = rendered.get("initially-suspended");
+    assert.ok(discarded?.size);
+    assert.equal(opened.size, 0);
+    assert.equal(committed.size, 0);
+    assert.equal(platformProbes, 0);
+    for (const agent of discarded)
+      assert.equal(agent.state().status, AgentStatus.Idle);
+
+    await flush(() => render("A", false));
+    assert.equal(host.textContent, "A");
+    const [first] = committed;
+    assert.ok(first && rendered.get("A")?.has(first));
+    assert.deepEqual([...opened], [first]);
+    const originalState = first.state();
+    const committedProbes = platformProbes;
+    await flush(() => startTransition(() => render("B", true)));
+    const abandoned = rendered.get("B");
+    assert.ok(abandoned?.size, "B actually rendered before it was abandoned");
+    await flush(() => render("A", false));
+    assert.equal(host.textContent, "A");
+    assert.deepEqual([...committed], [first]);
+    assert.deepEqual([...opened], [first]);
+    assert.equal(first.state(), originalState);
+    assert.equal(platformProbes, committedProbes);
+    for (const agent of abandoned) {
+      assert.notEqual(agent, first);
+      assert.equal(agent.state().status, AgentStatus.Idle);
+    }
+    await flush(() => root.unmount());
+    assert.equal(first.state().status, AgentStatus.Closed);
+  } finally {
+    await flush(() => root.unmount());
+    Agent.prototype.updates = updates;
+    if (peer) Object.defineProperty(globalThis, "RTCPeerConnection", peer);
+    else Reflect.deleteProperty(globalThis, "RTCPeerConnection");
   }
 }

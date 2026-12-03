@@ -17,8 +17,7 @@ const config: AgentConfig = {
   endpoint: "https://pulsebeam.example",
   token: "opaque-token",
 };
-const maybeAgent: Agent | null = useAgent(config);
-const agent: Agent = maybeAgent!;
+const agent: Agent = useAgent(config);
 const capture = useCapture("device", { video: true, audio: false });
 const camera = agent.video("camera");
 // @ts-expect-error No public publication component.
