@@ -1,4 +1,5 @@
 use super::*;
+use crate::ffi::{AgentState, AgentStatus, ErrorCode, ErrorInfo};
 use pulsebeam_proto::state::{self, codec};
 
 pub(crate) fn observe(
@@ -412,6 +413,74 @@ fn connected_with_data_offer(
         assert!(agent.next_effect_after_turn().is_none());
     }
     (agent, generation, channel)
+}
+
+#[test]
+fn renewal_failure_tracks_credential_and_room_without_releasing_the_session() {
+    let (mut agent, _, _) = connected(Default::default());
+    let patch = |agent: &mut Agent| {
+        let Effect::Http(HttpEffect::Request {
+            operation, request, ..
+        }) = next_effect(agent)
+        else {
+            panic!("expected credential PATCH");
+        };
+        assert_eq!(request.method, HttpMethod::Patch);
+        operation
+    };
+    let deny = |agent: &mut Agent, operation| {
+        agent
+            .handle(HostEvent::Http(HttpEvent::Response {
+                operation,
+                response: HttpResponse {
+                    status: 403,
+                    headers: Vec::new(),
+                    body: b"untrusted server denial".to_vec(),
+                },
+            }))
+            .unwrap();
+    };
+
+    agent
+        .command(AgentCommand::RenewAuthorization("denied".into()))
+        .unwrap();
+    let operation = patch(&mut agent);
+    let version = agent.snapshot().version;
+    deny(&mut agent, operation);
+    let denied = AgentState::from(agent.snapshot());
+    let error = ErrorInfo::new(ErrorCode::PermissionDenied, "Authorization failed");
+    assert_eq!(denied.status, AgentStatus::Joined);
+    assert_eq!(denied.error.as_ref(), Some(&error));
+    assert_eq!(denied.evaluated_credential_revision, 1);
+    assert_eq!(agent.snapshot().accepted_credential_revision, Some(0));
+    assert_eq!(agent.snapshot().authorization_expires_at, Some(10_001));
+    assert!(agent.snapshot().version > version);
+
+    agent
+        .command(AgentCommand::RenewAuthorization("superseded".into()))
+        .unwrap();
+    assert_eq!(AgentState::from(agent.snapshot()).error, None);
+    let superseded = patch(&mut agent);
+    agent
+        .command(AgentCommand::RenewAuthorization("newest".into()))
+        .unwrap();
+    deny(&mut agent, superseded);
+    let waiting = AgentState::from(agent.snapshot());
+    assert_eq!(waiting.status, AgentStatus::Joined);
+    assert_eq!(waiting.error, None);
+    assert_eq!(waiting.evaluated_credential_revision, 2);
+    let current = patch(&mut agent);
+    deny(&mut agent, current);
+    assert_eq!(AgentState::from(agent.snapshot()).error, Some(error));
+
+    let outcome = agent.snapshot().credential_outcome.clone();
+    let version = agent.snapshot().version;
+    agent
+        .command(AgentCommand::Join("other-room".into()))
+        .unwrap();
+    assert!(agent.snapshot().version > version);
+    assert_eq!(AgentState::from(agent.snapshot()).error, None);
+    assert_eq!(agent.snapshot().credential_outcome, outcome);
 }
 
 pub(crate) const SOURCE: &str = "opaque/server/data/source";

@@ -1248,6 +1248,9 @@ where
                 RtcEvent::BootstrapRejected { generation, .. } => {
                     (generation, "bootstrap_rejected")
                 }
+                RtcEvent::InitializationFailed { generation, .. } => {
+                    (generation, "initialization_failed")
+                }
                 RtcEvent::Connected { generation } => (generation, "connected"),
                 RtcEvent::Disconnected { generation } => (generation, "disconnected"),
                 RtcEvent::Failed { generation, .. } => (generation, "failed"),

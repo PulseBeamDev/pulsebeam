@@ -123,6 +123,7 @@ impl Agent {
         }
         let outcome = CredentialOutcome {
             revision,
+            join_revision: self.snapshot.join_revision,
             status,
             error,
         };

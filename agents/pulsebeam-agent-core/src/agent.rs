@@ -1555,6 +1555,7 @@ impl Agent {
                 self.request_reconciliation();
             }
         } else {
+            self.set_connection_recovery(None);
             self.begin_close();
         }
         Ok(())
@@ -1578,8 +1579,18 @@ impl Agent {
             self.ownership = admission::Ownership::default();
             self.joined_successor = None;
         }
+        let previous_failure = if unchanged && room.is_some() {
+            self.snapshot.terminal_failure.take()
+        } else {
+            None
+        };
         self.snapshot.desired_room = room;
         self.snapshot.join_revision = self.snapshot.join_revision.saturating_add(1);
+        self.snapshot.connection_recovery =
+            previous_failure.map(|failure| crate::ConnectionRecovery {
+                join_revision: self.snapshot.join_revision,
+                failure,
+            });
         self.snapshot.room_id = None;
         self.snapshot.accepted_join_revision = None;
         self.clear_observed_state();
@@ -1811,6 +1822,22 @@ impl Agent {
                 }
                 Ok(())
             }
+            RtcEvent::InitializationFailed { generation, class } => {
+                if self.attempt.as_ref().is_some_and(|attempt| {
+                    attempt.generation == generation && attempt.stage == AttemptStage::Offering
+                }) {
+                    let message = match class {
+                        FailureClass::Unsupported => "required WebRTC features are unavailable",
+                        FailureClass::Initialization => "WebRTC setup failed",
+                        _ => return Ok(()),
+                    };
+                    self.fail_attempt(Failure {
+                        class,
+                        message: message.into(),
+                    });
+                }
+                Ok(())
+            }
             RtcEvent::Connected { generation } => {
                 if let Some(attempt) = self.attempt.as_mut()
                     && attempt.generation == generation
@@ -1828,44 +1855,42 @@ impl Agent {
                     .is_some_and(|attempt| attempt.generation == generation)
                 {
                     self.fail_attempt(Failure::transient("candidate transport disconnected"));
-                } else if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|session| session.generation == generation)
-                {
+                } else if self.active.as_ref().is_some_and(|session| {
+                    session.generation == generation && !session.signaling_terminal
+                }) {
                     self.fence_signaling(generation);
                     if self.desired.connected
                         && self.snapshot.terminal_failure.is_none()
                         && self.attempt.is_none()
                         && self.retry.is_none()
                     {
+                        self.set_connection_recovery(Some(Failure::transient(
+                            "transport disconnected",
+                        )));
                         self.start_attempt(AttemptMode::Replace);
                     }
                 }
                 Ok(())
             }
-            RtcEvent::Failed {
-                generation,
-                message,
-            } => {
+            RtcEvent::Failed { generation, .. } => {
                 if self
                     .attempt
                     .as_ref()
                     .is_some_and(|attempt| attempt.generation == generation)
                 {
-                    self.fail_attempt(Failure::transient(message));
-                } else if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|session| session.generation == generation)
-                {
+                    self.fail_attempt(Failure::transient("candidate transport failed"));
+                } else if self.active.as_ref().is_some_and(|session| {
+                    session.generation == generation && !session.signaling_terminal
+                }) {
                     self.fence_signaling(generation);
                     if self.desired.connected
                         && self.snapshot.terminal_failure.is_none()
                         && self.attempt.is_none()
                         && self.retry.is_none()
                     {
-                        self.notify_failure(Failure::transient(message));
+                        let failure = Failure::transient("transport failed");
+                        self.notify_failure(failure.clone());
+                        self.set_connection_recovery(Some(failure));
                         self.start_attempt(AttemptMode::Replace);
                     }
                 }
@@ -2011,7 +2036,8 @@ impl Agent {
         let attempts = prepared.attempts;
         if failure.class == FailureClass::Transient && attempts < self.config.retry.maximum_attempts
         {
-            self.notify_failure(failure);
+            self.notify_failure(failure.clone());
+            self.set_connection_recovery(Some(failure));
             self.schedule_retry_target(RetryTarget::Capability);
         } else {
             let mode = self
@@ -2029,7 +2055,11 @@ impl Agent {
                         } else {
                             failure.class
                         },
-                        message: failure.message,
+                        message: if failure.class == FailureClass::Transient {
+                            "admission capability request retry budget exhausted".into()
+                        } else {
+                            failure.message
+                        },
                     },
                 );
             }
@@ -2134,7 +2164,8 @@ impl Agent {
             crate::CredentialStatus::Uncertain,
             Some(failure.clone()),
         );
-        self.notify_failure(failure);
+        self.notify_failure(failure.clone());
+        self.set_connection_recovery(Some(failure));
         if self
             .attempt
             .as_ref()
@@ -2657,7 +2688,9 @@ impl Agent {
                 reset_complete,
             } => {
                 let signaling_closed = self.active.as_ref().is_some_and(|active| {
-                    active.generation == generation && active.signaling_channel == channel
+                    active.generation == generation
+                        && active.signaling_channel == channel
+                        && !active.signaling_terminal
                 });
                 if let Some(attempt) = self
                     .attempt
@@ -2710,14 +2743,9 @@ impl Agent {
                             native::release_payload(active, &resource, channel);
                         }
                     }
-                    if active.signaling_channel == channel {
-                        active.signaling_terminal = true;
-                    }
                 }
                 if signaling_closed {
-                    self.cancel_renewal(generation);
-                    self.cancel_media(generation);
-                    self.cancel_reconciliation();
+                    self.fence_signaling(generation);
                 }
                 let candidate_channel = self.attempt.as_ref().is_some_and(|attempt| {
                     attempt.generation == generation
@@ -2735,9 +2763,13 @@ impl Agent {
                 }
                 if signaling_closed
                     && self.desired.connected
+                    && self.snapshot.terminal_failure.is_none()
                     && self.attempt.is_none()
                     && self.retry.is_none()
                 {
+                    self.set_connection_recovery(Some(Failure::transient(
+                        "signaling channel closed",
+                    )));
                     self.start_attempt(AttemptMode::Replace);
                 }
             }
@@ -2823,6 +2855,7 @@ impl Agent {
                         channel.get(),
                     );
                     self.pending_signal = None;
+                    self.set_connection_recovery(None);
                     self.request_reconciliation();
                 }
             }
@@ -2830,14 +2863,16 @@ impl Agent {
                 operation,
                 generation,
                 channel,
-                message,
+                ..
             } => {
                 if let Some(pending) = self.pending_signal.as_mut().filter(|pending| {
                     pending.matches(generation, operation) && pending.channel == channel
                 }) {
                     if pending.retryable {
                         pending.retrying = true;
-                        self.notify_failure(Failure::transient(message));
+                        let failure = Failure::transient("could not send connection signaling");
+                        self.notify_failure(failure.clone());
+                        self.set_connection_recovery(Some(failure));
                         self.schedule_signal_retry();
                     } else {
                         self.pending_signal = None;
@@ -2946,6 +2981,7 @@ impl Agent {
     fn activate_session(&mut self, session: Session, join_revision: u64) {
         let generation = session.generation;
         self.retry_attempts = 0;
+        self.snapshot.connection_recovery = None;
         self.snapshot.evaluated_join_revision = join_revision;
         self.snapshot.accepted_join_revision = Some(join_revision);
         let previous_generation = self.active.as_ref().map(|session| session.generation);
@@ -3050,7 +3086,10 @@ impl Agent {
         }
         match failure.class {
             FailureClass::Transient => {
-                self.notify_failure(failure);
+                self.notify_failure(failure.clone());
+                if attempt.join_revision == self.snapshot.join_revision {
+                    self.set_connection_recovery(Some(failure));
+                }
                 self.schedule_retry(attempt.mode);
             }
             FailureClass::InvalidConfiguration
@@ -3058,7 +3097,9 @@ impl Agent {
             | FailureClass::ParticipantSuperseded
             | FailureClass::Protocol
             | FailureClass::ResourceExpired
-            | FailureClass::RetryExhausted => self.fail_terminal(failure),
+            | FailureClass::RetryExhausted
+            | FailureClass::Unsupported
+            | FailureClass::Initialization => self.fail_terminal(failure),
         }
     }
 
@@ -3115,9 +3156,14 @@ impl Agent {
         }
         self.retry_attempts = self.retry_attempts.saturating_add(1);
         if self.retry_attempts >= self.config.retry.maximum_attempts {
+            let message = match target {
+                RetryTarget::Connection(_) => "connection retry budget exhausted",
+                RetryTarget::Capability => "admission capability request retry budget exhausted",
+                RetryTarget::Creation => "native admission retry budget exhausted",
+            };
             self.fail_terminal(Failure {
                 class: FailureClass::RetryExhausted,
-                message: "connection retry budget exhausted".into(),
+                message: message.into(),
             });
             return;
         }
@@ -3719,6 +3765,18 @@ impl Agent {
 
     fn notify_failure(&mut self, failure: Failure) {
         self.notifications.push_back(Notification::Failure(failure));
+    }
+
+    fn set_connection_recovery(&mut self, failure: Option<Failure>) {
+        let recovery = failure.map(|failure| crate::ConnectionRecovery {
+            join_revision: self.snapshot.join_revision,
+            failure,
+        });
+        if self.snapshot.connection_recovery != recovery {
+            self.snapshot.connection_recovery = recovery;
+            self.bump_snapshot();
+            self.notifications.push_back(Notification::SnapshotChanged);
+        }
     }
 
     fn set_connection_state(&mut self, state: ConnectionState) {

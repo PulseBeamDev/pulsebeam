@@ -1570,7 +1570,7 @@ fn rtc_host_failure_closes_the_generation_and_uses_core_retry_policy() {
             Notification::Failure(Failure {
                 class: FailureClass::Transient,
                 message,
-            }) if message == "createOffer rejected"
+            }) if message == "candidate transport failed"
         )
     }));
 }

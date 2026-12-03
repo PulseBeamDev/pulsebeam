@@ -1,4 +1,5 @@
 use super::*;
+use crate::ffi::{AgentState, AgentStatus, ErrorCode, ErrorInfo};
 
 fn wake(agent: &mut Agent) -> TimerId {
     let Some(Effect::Timer(TimerEffect::Schedule { timer, after })) = agent.next_effect() else {
@@ -13,6 +14,70 @@ fn fire(agent: &mut Agent, timer: TimerId) {
     agent
         .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
         .unwrap();
+}
+
+#[test]
+fn signaling_recovery_is_a_metadata_change_and_only_the_current_send_clears_it() {
+    let (mut agent, generation, channel) = native_connection::connected(Default::default());
+    agent
+        .catalog_watch(
+            "room".into(),
+            crate::ffi::WatchConfig {
+                limit: 5,
+                cursor: Vec::new(),
+            },
+        )
+        .unwrap();
+    let Effect::DataChannel(DataChannelEffect::Send {
+        operation, payload, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("expected signaling send");
+    };
+    let version = agent.snapshot().version;
+    agent
+        .handle(HostEvent::DataChannel(DataChannelEvent::SendFailed {
+            operation,
+            generation,
+            channel,
+            message: "untrusted platform details".into(),
+        }))
+        .unwrap();
+    assert!(agent.snapshot().version > version);
+    let recovering = AgentState::from(agent.snapshot());
+    assert_eq!(recovering.status, AgentStatus::Joined);
+    assert_eq!(
+        recovering.error,
+        Some(ErrorInfo::new(
+            ErrorCode::ConnectionFailed,
+            "Connection interrupted"
+        ))
+    );
+
+    let Effect::Timer(TimerEffect::Schedule { timer, after }) = next_effect(&mut agent) else {
+        panic!("expected signaling retry timer");
+    };
+    assert!(!after.is_zero());
+    fire(&mut agent, timer);
+    let Effect::DataChannel(DataChannelEffect::Send {
+        operation: retry,
+        payload: retried,
+        ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("expected signaling retry");
+    };
+    assert_eq!(retried, payload);
+    assert_ne!(retry, operation);
+    let version = agent.snapshot().version;
+    acknowledge_send(&mut agent, generation, channel, operation);
+    assert_eq!(agent.snapshot().version, version);
+    assert_eq!(AgentState::from(agent.snapshot()), recovering);
+    acknowledge_send(&mut agent, generation, channel, retry);
+    assert!(agent.snapshot().version > version);
+    let ready = AgentState::from(agent.snapshot());
+    assert_eq!(ready.status, AgentStatus::Joined);
+    assert_eq!(ready.error, None);
 }
 
 #[test]

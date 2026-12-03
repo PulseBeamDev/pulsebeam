@@ -93,6 +93,10 @@ pub enum RtcEvent {
         generation: Generation,
         message: String,
     },
+    InitializationFailed {
+        generation: Generation,
+        class: crate::FailureClass,
+    },
     Connected {
         generation: Generation,
     },

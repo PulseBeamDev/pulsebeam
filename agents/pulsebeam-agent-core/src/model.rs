@@ -281,8 +281,15 @@ pub enum CredentialStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialOutcome {
     pub revision: u64,
+    pub join_revision: u64,
     pub status: CredentialStatus,
     pub error: Option<Failure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionRecovery {
+    pub join_revision: u64,
+    pub failure: Failure,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +318,7 @@ pub struct Snapshot {
     pub remote_tracks: BTreeMap<String, crate::RemoteTrack>,
     pub topics: TopicSnapshot,
     pub terminal_failure: Option<Failure>,
+    pub connection_recovery: Option<ConnectionRecovery>,
 }
 
 impl Default for Snapshot {
@@ -340,6 +348,7 @@ impl Default for Snapshot {
             remote_tracks: BTreeMap::new(),
             topics: TopicSnapshot::default(),
             terminal_failure: None,
+            connection_recovery: None,
         }
     }
 }
@@ -354,6 +363,8 @@ pub enum FailureClass {
     Transient,
     ResourceExpired,
     RetryExhausted,
+    Unsupported,
+    Initialization,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

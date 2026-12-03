@@ -1,4 +1,5 @@
 use super::*;
+use crate::ffi::{AgentState, AgentStatus, ErrorCode, ErrorInfo};
 
 fn begin_join(agent: &mut Agent, room: &str) -> (Generation, OperationId) {
     agent.command(AgentCommand::Join(room.into())).unwrap();
@@ -295,12 +296,15 @@ fn credential_admission_denial_retries_only_new_intent_and_preserves_its_scope()
 }
 
 #[test]
-fn latest_join_fences_old_admission_and_coalesces_while_closing() {
+fn leave_fences_old_admission_and_latest_join_coalesces_while_closing() {
     let mut agent = Agent::new(config()).unwrap();
     let (old, operation) = begin_join(&mut agent, "room");
-    agent
-        .command(AgentCommand::Join("intermediate".into()))
-        .unwrap();
+    let version = agent.snapshot().version;
+    agent.command(AgentCommand::LeaveRoom).unwrap();
+    assert!(agent.snapshot().version > version);
+    let left = AgentState::from(agent.snapshot());
+    assert_eq!(left.desired_room, None);
+    assert_eq!(left.error, None);
     assert_eq!(
         next_effect(&mut agent),
         Effect::Rtc(RtcEffect::Close { generation: old })
@@ -314,9 +318,12 @@ fn latest_join_fences_old_admission_and_coalesces_while_closing() {
         .command(AgentCommand::RenewAuthorization("replacement-token".into()))
         .unwrap();
     let before = agent.snapshot().version;
+    agent
+        .command(AgentCommand::Join("intermediate".into()))
+        .unwrap();
     agent.command(AgentCommand::Join("final".into())).unwrap();
     assert!(agent.snapshot().version > before);
-    assert_eq!(agent.snapshot().join_revision, 3);
+    assert_eq!(agent.snapshot().join_revision, 4);
     assert!(agent.next_effect().is_none());
     agent
         .handle(HostEvent::Http(HttpEvent::Response {
@@ -343,7 +350,7 @@ fn latest_join_fences_old_admission_and_coalesces_while_closing() {
         .unwrap();
     let (current, _) = begin_join(&mut agent, "final");
     assert_ne!(current, old);
-    assert_eq!(agent.snapshot().join_revision, 3);
+    assert_eq!(agent.snapshot().join_revision, 4);
     agent
         .handle(HostEvent::Rtc(RtcEvent::OfferCreated {
             generation: old,
@@ -352,6 +359,61 @@ fn latest_join_fences_old_admission_and_coalesces_while_closing() {
         }))
         .unwrap();
     assert!(agent.next_effect().is_none());
+}
+
+#[test]
+fn initialization_failure_is_fenced_and_same_room_retry_keeps_the_cause_until_joined() {
+    let mut agent = Agent::new(config()).unwrap();
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    let Effect::Rtc(RtcEffect::CreateOffer {
+        generation: old, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("expected initial offer");
+    };
+    assert_eq!(AgentState::from(agent.snapshot()).error, None);
+    let version = agent.snapshot().version;
+    agent
+        .handle(HostEvent::Rtc(RtcEvent::InitializationFailed {
+            generation: old,
+            class: FailureClass::Initialization,
+        }))
+        .unwrap();
+    let failure = ErrorInfo::new(
+        ErrorCode::InitializationFailed,
+        "Could not initialize the WebRTC connection",
+    );
+    assert!(agent.snapshot().version > version);
+    let failed = AgentState::from(agent.snapshot());
+    assert_eq!(failed.status, AgentStatus::Failed);
+    assert_eq!(failed.error.as_ref(), Some(&failure));
+    assert_eq!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::Close { generation: old })
+    );
+
+    let (current, operation) = begin_join(&mut agent, "room");
+    let retrying = AgentState::from(agent.snapshot());
+    assert_eq!(retrying.status, AgentStatus::Joining);
+    assert_eq!(
+        retrying.desired_join_revision,
+        failed.desired_join_revision + 1
+    );
+    assert_eq!(retrying.error.as_ref(), Some(&failure));
+    let version = agent.snapshot().version;
+    agent
+        .handle(HostEvent::Rtc(RtcEvent::InitializationFailed {
+            generation: old,
+            class: FailureClass::Unsupported,
+        }))
+        .unwrap();
+    assert_eq!(agent.snapshot().version, version);
+    assert_eq!(AgentState::from(agent.snapshot()), retrying);
+    activate_connection(&mut agent, current, operation, channel(1));
+    assert!(agent.snapshot().version > version);
+    let joined = AgentState::from(agent.snapshot());
+    assert_eq!(joined.status, AgentStatus::Joined);
+    assert_eq!(joined.error, None);
 }
 
 #[test]
@@ -402,6 +464,18 @@ fn matching_join_activates_and_cannot_reclaim_after_supersession() {
         .unwrap();
     while agent.next_effect().is_some() {}
     let before = agent.snapshot().clone();
+    let replaced = AgentState::from(&before);
+    assert_eq!(replaced.status, AgentStatus::Failed);
+    assert_eq!(
+        replaced.error,
+        Some(ErrorInfo::new(ErrorCode::Replaced, "Agent was replaced"))
+    );
+    agent
+        .handle(HostEvent::Rtc(RtcEvent::InitializationFailed {
+            generation,
+            class: FailureClass::Unsupported,
+        }))
+        .unwrap();
     for room in ["other", ""] {
         assert_eq!(
             agent.command(AgentCommand::Join(room.into())),
@@ -416,6 +490,75 @@ fn matching_join_activates_and_cannot_reclaim_after_supersession() {
     }
     assert_eq!(agent.snapshot(), &before);
     assert!(agent.next_effect().is_none());
+}
+
+#[test]
+fn transient_cause_survives_retry_and_budget_exhaustion_is_actionable() {
+    let mut settings = config();
+    settings.retry.maximum_attempts = 2;
+    let mut agent = Agent::new(settings).unwrap();
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    let Effect::Rtc(RtcEffect::CreateOffer {
+        generation: first, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("expected offer");
+    };
+    let fail = |agent: &mut Agent, generation| {
+        agent
+            .handle(HostEvent::Rtc(RtcEvent::Failed {
+                generation,
+                message: "untrusted platform details".into(),
+            }))
+            .unwrap();
+        assert_eq!(
+            next_effect(agent),
+            Effect::Rtc(RtcEffect::Close { generation })
+        );
+    };
+    fail(&mut agent, first);
+    let recovering = AgentState::from(agent.snapshot());
+    assert_eq!(recovering.status, AgentStatus::Recovering);
+    assert_eq!(
+        recovering.error,
+        Some(ErrorInfo::new(
+            ErrorCode::ConnectionFailed,
+            "Connection interrupted"
+        ))
+    );
+    let Effect::Timer(TimerEffect::Schedule { timer, after }) = next_effect(&mut agent) else {
+        panic!("expected connection retry timer");
+    };
+    assert!(!after.is_zero());
+    let version = agent.snapshot().version;
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    let Effect::Rtc(RtcEffect::CreateOffer {
+        generation: second, ..
+    }) = next_effect(&mut agent)
+    else {
+        panic!("expected retried offer");
+    };
+    assert_ne!(second, first);
+    assert!(agent.snapshot().version > version);
+    assert_eq!(AgentState::from(agent.snapshot()).error, recovering.error);
+    fail(&mut agent, second);
+
+    let exhausted = AgentState::from(agent.snapshot());
+    assert_eq!(exhausted.status, AgentStatus::Failed);
+    assert_eq!(
+        exhausted.error,
+        Some(ErrorInfo::new(
+            ErrorCode::ConnectionFailed,
+            "Could not establish a connection within the retry limit"
+        ))
+    );
+    assert!(agent.next_effect().is_none());
+    let version = agent.snapshot().version;
+    let _ = begin_join(&mut agent, "replacement-room");
+    assert!(agent.snapshot().version > version);
+    assert_eq!(AgentState::from(agent.snapshot()).error, None);
 }
 
 #[test]

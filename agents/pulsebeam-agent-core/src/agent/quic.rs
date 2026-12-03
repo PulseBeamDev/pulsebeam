@@ -676,6 +676,7 @@ impl Agent {
                     .is_some_and(|pending| pending.matches(generation, operation))
                 {
                     self.pending_signal = None;
+                    self.set_connection_recovery(None);
                     self.request_reconciliation();
                 }
             }
@@ -734,7 +735,8 @@ impl Agent {
                             && self.attempt.is_none()
                             && self.retry.is_none()
                         {
-                            self.notify_failure(failure);
+                            self.notify_failure(failure.clone());
+                            self.set_connection_recovery(Some(failure));
                             self.start_attempt(AttemptMode::Replace);
                         }
                     }

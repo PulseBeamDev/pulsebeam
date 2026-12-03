@@ -260,6 +260,17 @@ pub enum ErrorCode {
     Closed,
     ConnectionFailed,
     Internal,
+    InitializationFailed,
+    Cancelled,
+    Superseded,
+    TimedOut,
+    DeviceNotFound,
+    DeviceBusy,
+    DeviceLost,
+    ConstraintUnsatisfied,
+    CaptureFailed,
+    PlaybackBlocked,
+    PlaybackFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -327,27 +338,49 @@ impl From<&model::Snapshot> for AgentState {
             }
             _ => AgentStatus::Joining,
         };
-        let failure = value.terminal_failure.as_ref().or_else(|| {
-            value
-                .credential_outcome
-                .as_ref()
-                .and_then(|outcome| outcome.error.as_ref())
-        });
+        let credential = value
+            .credential_outcome
+            .as_ref()
+            .filter(|outcome| outcome.join_revision == value.join_revision);
+        let error = value
+            .terminal_failure
+            .as_ref()
+            .or_else(|| {
+                value
+                    .connection_recovery
+                    .as_ref()
+                    .filter(|recovery| recovery.join_revision == value.join_revision)
+                    .map(|recovery| &recovery.failure)
+            })
+            .map(ErrorInfo::from)
+            .or_else(|| {
+                credential
+                    .filter(|outcome| outcome.revision == value.credential_revision)
+                    .and_then(|outcome| outcome.error.as_ref())
+                    .map(|failure| match failure.class {
+                        model::FailureClass::Transient => ErrorInfo::new(
+                            ErrorCode::ConnectionFailed,
+                            "Authorization renewal is not yet confirmed",
+                        ),
+                        model::FailureClass::RetryExhausted => ErrorInfo::new(
+                            ErrorCode::ConnectionFailed,
+                            "Authorization renewal did not complete within the retry limit",
+                        ),
+                        _ => ErrorInfo::from(failure),
+                    })
+            });
         Self {
             observation_revision: 0,
             desired_join_revision: value.join_revision,
             evaluated_join_revision: value.evaluated_join_revision,
             desired_credential_revision: value.credential_revision,
-            evaluated_credential_revision: value
-                .credential_outcome
-                .as_ref()
-                .map_or(0, |outcome| outcome.revision),
+            evaluated_credential_revision: credential.map_or(0, |outcome| outcome.revision),
             room: value.room_id.clone(),
             participant_id: value.participant_id.clone(),
             desired_room: value.desired_room.clone(),
             connection_id: value.connection_id.as_ref().map(|id| id.as_str().into()),
             status,
-            error: failure.map(|failure| ErrorInfo::from(&Failure::from(failure.clone()))),
+            error,
         }
     }
 }
@@ -446,6 +479,8 @@ pub enum FailureClass {
     RetryExhausted,
     Browser,
     Native,
+    Unsupported,
+    Initialization,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -456,35 +491,44 @@ pub struct Failure {
 
 impl From<&model::Failure> for ErrorInfo {
     fn from(failure: &model::Failure) -> Self {
-        Self::from(&Failure::from(failure.clone()))
+        FailureClass::from(failure.class).error_info()
     }
 }
 
 impl From<&Failure> for ErrorInfo {
     fn from(failure: &Failure) -> Self {
-        let code = match failure.class {
-            FailureClass::InvalidConfiguration => ErrorCode::InvalidArgument,
-            FailureClass::Authorization => ErrorCode::PermissionDenied,
-            FailureClass::ParticipantSuperseded => ErrorCode::Replaced,
-            FailureClass::Protocol => ErrorCode::Internal,
-            FailureClass::Transient
-            | FailureClass::RetryExhausted
-            | FailureClass::Browser
-            | FailureClass::Native
-            | FailureClass::ResourceExpired => ErrorCode::ConnectionFailed,
+        failure.class.error_info()
+    }
+}
+
+impl FailureClass {
+    fn error_info(self) -> ErrorInfo {
+        let (code, message) = match self {
+            Self::InvalidConfiguration => (ErrorCode::InvalidArgument, "Invalid configuration"),
+            Self::Authorization => (ErrorCode::PermissionDenied, "Authorization failed"),
+            Self::ParticipantSuperseded => (ErrorCode::Replaced, "Agent was replaced"),
+            Self::Protocol => (ErrorCode::Internal, "Protocol operation failed"),
+            Self::Transient => (ErrorCode::ConnectionFailed, "Connection interrupted"),
+            Self::ResourceExpired => (
+                ErrorCode::ConnectionFailed,
+                "Resource is no longer available",
+            ),
+            Self::RetryExhausted => (
+                ErrorCode::ConnectionFailed,
+                "Could not establish a connection within the retry limit",
+            ),
+            Self::Browser => (ErrorCode::ConnectionFailed, "Browser operation failed"),
+            Self::Native => (ErrorCode::ConnectionFailed, "Native operation failed"),
+            Self::Unsupported => (
+                ErrorCode::Unsupported,
+                "This environment does not support the required WebRTC features",
+            ),
+            Self::Initialization => (
+                ErrorCode::InitializationFailed,
+                "Could not initialize the WebRTC connection",
+            ),
         };
-        let message = match failure.class {
-            FailureClass::InvalidConfiguration => "Invalid configuration",
-            FailureClass::Authorization => "Authorization failed",
-            FailureClass::ParticipantSuperseded => "Agent was replaced",
-            FailureClass::Protocol => "Protocol operation failed",
-            FailureClass::Transient => "Connection interrupted",
-            FailureClass::ResourceExpired => "Resource is no longer available",
-            FailureClass::RetryExhausted => "Connection retry limit reached",
-            FailureClass::Browser => "Browser operation failed",
-            FailureClass::Native => "Native operation failed",
-        };
-        Self::new(code, message)
+        ErrorInfo::new(code, message)
     }
 }
 
@@ -1169,6 +1213,8 @@ impl From<model::FailureClass> for FailureClass {
             model::FailureClass::Transient => Self::Transient,
             model::FailureClass::ResourceExpired => Self::ResourceExpired,
             model::FailureClass::RetryExhausted => Self::RetryExhausted,
+            model::FailureClass::Unsupported => Self::Unsupported,
+            model::FailureClass::Initialization => Self::Initialization,
         }
     }
 }
@@ -1507,6 +1553,7 @@ mod tests {
             accepted_credential_revision: Some(u64::MAX - 4),
             credential_outcome: Some(model::CredentialOutcome {
                 revision: u64::MAX - 3,
+                join_revision: u64::MAX - 3,
                 status: model::CredentialStatus::Uncertain,
                 error: Some(model::Failure {
                     class: model::FailureClass::Transient,
@@ -1836,6 +1883,8 @@ mod tests {
             FailureClass::RetryExhausted,
             FailureClass::Browser,
             FailureClass::Native,
+            FailureClass::Unsupported,
+            FailureClass::Initialization,
         ] {
             assert_ffi_round_trip(value);
         }
