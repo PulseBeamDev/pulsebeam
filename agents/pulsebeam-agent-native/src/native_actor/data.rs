@@ -672,9 +672,15 @@ where
                 }
                 Ok(ResourceResult::Event { event: None }) => io.pending = Some(response),
                 result => {
-                    let error = result.err().map(Error::Core).unwrap_or_else(|| {
-                        Error::Rtc("Core did not return a data receive event".into())
-                    });
+                    let error = lease
+                        .observer
+                        .state()
+                        .terminal_error
+                        .map(Error::Operation)
+                        .or_else(|| result.err().map(Error::Core))
+                        .unwrap_or_else(|| {
+                            Error::Rtc("Core did not return a data receive event".into())
+                        });
                     let _ = lease.failure.set(error.clone());
                     lease.closed.close();
                     self.leases_changed.notify_one();

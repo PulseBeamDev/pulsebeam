@@ -121,5 +121,6 @@ pub struct PublicationState {
     pub configuration: PublicationConfigurationSnapshot,
     pub admission: PublicationAdmission,
     pub input_attached: bool,
+    pub input_error: Option<ErrorInfo>,
     pub forwarding_requested: bool,
 }

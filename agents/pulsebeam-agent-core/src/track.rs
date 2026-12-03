@@ -1002,6 +1002,7 @@ impl TrackResources {
             .checked_add(1)
             .ok_or(TrackResourceError::InputOperationSpaceExhausted)?;
         entry.input = None;
+        entry.input_error = None;
         entry.pending_input = false;
         entry.settle_configuration_without_input();
         if present || entry.present.is_some() {
@@ -1050,8 +1051,18 @@ impl TrackResources {
             } else {
                 crate::ffi::PipeStatus::Unavailable
             },
-            error: entry.input_error.clone(),
         })
+    }
+
+    pub(crate) fn publication_input_error(
+        &self,
+        owner: TrackOwner,
+    ) -> Option<&crate::ffi::ErrorInfo> {
+        self.publications
+            .values()
+            .find(|entry| entry.owner == owner)?
+            .input_error
+            .as_ref()
     }
 
     pub(crate) fn detach_publication_input(
@@ -1065,6 +1076,7 @@ impl TrackResources {
         // Removing the lifetime fences earlier work without allocating another revision.
         // Cleanup must remain possible when registration counters are exhausted.
         entry.input = None;
+        entry.input_error = None;
         entry.pending_input = true;
         entry.present = entry.present.map(|_| false);
         entry.settle_configuration_without_input();

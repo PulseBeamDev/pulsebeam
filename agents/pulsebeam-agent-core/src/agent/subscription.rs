@@ -129,11 +129,8 @@ impl Agent {
         let (mut source_status, source_track_id, mut error) =
             source_state(self, &selector, wire::TrackKind::Data);
         let terminal_error = failure.and_then(receive_failure);
-        if source_status == SubscriptionSourceStatus::Pending
-            && let Some(cause) = terminal_error.as_ref()
-        {
+        if source_status == SubscriptionSourceStatus::Pending && terminal_error.is_some() {
             source_status = SubscriptionSourceStatus::Rejected;
-            error = Some(cause.clone());
         }
         let (evaluated_revision, accepted_revision, rejected_revision) = receiver_revisions(
             self,
@@ -222,7 +219,7 @@ impl Agent {
                 PublicationAdmissionStatus::Pending
             },
             admission_pending: !complete && terminal_error.is_none(),
-            error: terminal_error.clone(),
+            error: None,
             execution: if installed {
                 PublicationExecution::Installed
             } else {
@@ -462,6 +459,33 @@ fn source_state(
     }
 }
 
+fn logical_execution_error(active: &super::Session, resource: &Resource) -> Option<ErrorInfo> {
+    if let Some(error) = super::native::receiver_preparation_error(active, resource) {
+        return Some(error.clone());
+    }
+    let logical = crate::native_state::logical_state(active.state.evaluation(resource)?)?;
+    match &logical.execution {
+        Some(wire::logical_subscription_state::Execution::Failure(error)) => {
+            Some(super::publication::publication_failure(error))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn collection_receiver_error(
+    agent: &Agent,
+    source: &super::SelectorMatch,
+) -> Option<ErrorInfo> {
+    let active = active_agent(agent)?;
+    let kind = match source.kind {
+        super::SelectorTrackKind::Audio => wire::TrackKind::Audio,
+        super::SelectorTrackKind::Video => wire::TrackKind::Video,
+        super::SelectorTrackKind::Data => return None,
+    };
+    let resource = super::native::logical_resource(active, &source.address(), kind)?;
+    logical_execution_error(active, resource)
+}
+
 fn receiver_outcome(
     agent: &Agent,
     selector: &crate::TrackSelector,
@@ -478,6 +502,12 @@ fn receiver_outcome(
             .snapshot()
             .terminal_failure
             .as_ref()
+            .filter(|failure| {
+                !matches!(
+                    failure.class,
+                    super::FailureClass::Unsupported | super::FailureClass::Initialization
+                )
+            })
             .map(|failure| ErrorInfo::from(&crate::ffi::Failure::from(failure.clone())));
         return (
             PublicationAdmissionStatus::Pending,
@@ -497,17 +527,15 @@ fn receiver_outcome(
             .confirmed(resource)
             .and_then(crate::native_state::logical_state)
         {
-            let (execution, error) = match &state.execution {
-                Some(wire::logical_subscription_state::Execution::Failure(error)) => (
-                    PublicationExecution::Failed,
-                    Some(super::publication::publication_failure(error)),
-                ),
+            let error = logical_execution_error(active, resource);
+            let execution = match &state.execution {
+                _ if error.is_some() => PublicationExecution::Failed,
                 Some(wire::logical_subscription_state::Execution::Installed(_))
                     if matches!(resource, Resource::LogicalReception(slot)
                         if super::native::receiver_track(active, slot).is_some())
                         || super::native::logical_payload_ready(active, resource) =>
                 {
-                    (PublicationExecution::Installed, None)
+                    PublicationExecution::Installed
                 }
                 _ if state
                     .spec
@@ -515,9 +543,9 @@ fn receiver_outcome(
                     .and_then(|spec| spec.settings.as_ref())
                     .is_some_and(|settings| settings.enabled == Some(false)) =>
                 {
-                    (PublicationExecution::Disabled, None)
+                    PublicationExecution::Disabled
                 }
-                _ => (PublicationExecution::Unavailable, None),
+                _ => PublicationExecution::Unavailable,
             };
             return (
                 PublicationAdmissionStatus::Admitted,

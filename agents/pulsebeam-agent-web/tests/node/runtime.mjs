@@ -285,6 +285,34 @@ assert.notEqual(
   "a closed label can acquire a fresh publication",
 );
 assert.equal(replacement.state().configuration.enabled, true);
+const failureCursor = replacement.updates();
+assert.equal((await failureCursor.next()).inputError, undefined);
+const originalClone = borrowed.clone;
+borrowed.clone = () => {
+  throw new Error("private track details");
+};
+const brokenPipe = capture.pipeTo(replacement);
+let failure;
+do {
+  failure = await failureCursor.next();
+  assert.equal(failure.closed, false);
+} while (!failure.inputError);
+assert.equal(failure.inputError.code, ErrorCode.Internal);
+assert(!failure.inputError.message.includes("private track details"));
+assert.equal(failure.configuration.error, undefined);
+assert.equal(failure.admission.error, undefined);
+assert.equal(brokenPipe.state().status, PipeStatus.Unavailable);
+assert.equal("error" in brokenPipe.state(), false);
+await brokenPipe.close();
+assert.equal((await failureCursor.next()).inputError, undefined);
+borrowed.clone = originalClone;
+const recoveredPipe = capture.pipeTo(replacement);
+const recovered = recoveredPipe.updates();
+while ((await recovered.next()).status === PipeStatus.Pending) {}
+assert.equal(recoveredPipe.state().status, PipeStatus.Available);
+assert.equal(replacement.state().inputError, undefined);
+recovered.close();
+failureCursor.close();
 await replacement.close();
 await capture.close();
 assert.equal(

@@ -107,13 +107,6 @@ impl LocalOperationError {
     }
 }
 
-#[derive(Clone, Copy)]
-struct PublicationInputRequest {
-    owner: u64,
-    muted: Option<bool>,
-    intent: agent_core::PublicationInputIntent,
-}
-
 #[derive(Clone)]
 struct LocalTrackState {
     track: MediaStreamTrack,
@@ -1291,44 +1284,27 @@ impl RuntimeInner {
         });
     }
 
-    async fn replace_owned_input(
+    async fn install_pipe_input(
         self: &Rc<Self>,
-        track: Option<MediaStreamTrack>,
+        owner: u64,
+        input: agent_core::PublicationInputId,
+        track: MediaStreamTrack,
         config: SenderConfig,
-        publication: PublicationInputRequest,
     ) -> Result<(), LocalOperationError> {
         self.ensure_local_operation_open()?;
         let binding = self
             .publication_slots
             .borrow()
-            .get(&publication.owner)
+            .get(&owner)
             .cloned()
             .ok_or_else(|| LocalOperationError::runtime("publication owner was released"))?;
         let slot = &binding.slot;
-        let config = if track.is_some() {
-            normalize_sender_config(binding.kind, config)
-                .map_err(LocalOperationError::validation)?
-        } else {
-            config
-        };
-        if let Some(track) = &track {
-            let expected = media_kind_name(binding.kind);
-            if track.kind() != expected {
-                return Err(LocalOperationError::validation(format!(
-                    "publication requires a {expected} track, received {}",
-                    track.kind()
-                )));
-            }
-            if !input_is_live(track) {
-                return Err(LocalOperationError::validation("capture input has ended"));
-            }
-        }
         let agent_core::ResourceResult::PublicationInput { operation, .. } = self
             .input_resource(agent_core::ResourceCommand::BeginPublicationInput {
-                owner: publication.owner,
-                input: publication.intent,
-                present: track.is_some(),
-                muted: publication.muted,
+                owner,
+                input: agent_core::PublicationInputIntent::Retain(input),
+                present: true,
+                muted: None,
             })
             .await?
         else {
@@ -1336,63 +1312,30 @@ impl RuntimeInner {
                 "invalid Core input instruction",
             ));
         };
-        if !self.input_current(&operation).await? {
-            return Ok(());
-        }
         let _permit = binding.operations.gate.enter().await;
         self.ensure_local_operation_open()?;
         if !self.input_current(&operation).await? {
             return Ok(());
         }
-        let previous = if let Some(track) = &track {
-            let track = MediaStreamTrack::clone(track);
-            track.set_enabled(false);
-            if let Err(error) = set_property(
-                track.as_ref(),
-                "contentHint",
-                &JsValue::from_str(&config.content_hint),
-            ) {
-                track.stop();
-                if self
-                    .input_resource(agent_core::ResourceCommand::CompletePublicationInput {
-                        operation: operation.clone(),
-                        result: Err(agent_core::ffi::ErrorCode::Internal),
-                    })
-                    .await?
-                    == agent_core::ResourceResult::Superseded
-                {
-                    return Ok(());
-                }
-                return Err(LocalOperationError::runtime(error));
+        let result = async {
+            let input = prepare_pipe_track(&binding, &operation, track, config)?;
+            let previous = self.local_tracks.borrow_mut().insert(slot.clone(), input);
+            if let Some(previous) = previous {
+                previous.track.stop();
             }
-            self.local_tracks.borrow_mut().insert(
-                slot.clone(),
-                LocalTrackState {
-                    track,
-                    config,
-                    input_operation: Some(operation.clone()),
-                    after_generation: binding.after_generation,
-                },
-            )
-        } else {
-            self.local_tracks.borrow_mut().remove(slot)
-        };
-        if let Some(previous) = previous {
-            previous.track.stop();
-        }
-        let mut result = self
-            .sync_local_slot(slot, Some(&operation))
-            .await
-            .map_err(LocalOperationError::runtime);
-        if result.is_ok()
-            && self.local_tracks.borrow().get(slot).is_some_and(|input| {
+            self.sync_local_slot(slot, Some(&operation))
+                .await
+                .map_err(LocalOperationError::runtime)?;
+            if self.local_tracks.borrow().get(slot).is_some_and(|input| {
                 input.input_operation.as_ref() == Some(&operation) && !input_is_live(&input.track)
-            })
-        {
-            result = Err(LocalOperationError::runtime(
-                "capture input ended during registration",
-            ));
+            }) {
+                return Err(LocalOperationError::runtime(
+                    "capture input ended during registration",
+                ));
+            }
+            Ok(())
         }
+        .await;
         let completed = self
             .input_resource(agent_core::ResourceCommand::CompletePublicationInput {
                 operation: operation.clone(),
@@ -1401,16 +1344,19 @@ impl RuntimeInner {
                     .map(|_| ())
                     .map_err(|error| error.error_info().code),
             })
-            .await?;
-        if completed == agent_core::ResourceResult::Superseded {
+            .await;
+        if result.is_err()
+            || !matches!(
+                completed,
+                Ok(agent_core::ResourceResult::PublicationInputState(_))
+            )
+        {
             self.discard_input(&operation);
+        }
+        if completed? == agent_core::ResourceResult::Superseded {
             return Ok(());
         }
-        if result.is_err() {
-            self.discard_input(&operation);
-        }
-        result?;
-        self.ensure_local_operation_open()
+        result
     }
 
     async fn sync_local_slot(
@@ -2821,6 +2767,44 @@ fn set_optional_number(object: &JsValue, name: &str, value: Option<f64>) -> Resu
         set_property(object, name, &JsValue::from_f64(value))?;
     }
     Ok(())
+}
+
+fn prepare_pipe_track(
+    binding: &PublicationSlot,
+    operation: &agent_core::PublicationInputOperation,
+    source: MediaStreamTrack,
+    config: SenderConfig,
+) -> Result<LocalTrackState, LocalOperationError> {
+    if !input_is_live(&source) {
+        return Err(LocalOperationError::runtime("capture input has ended"));
+    }
+    if source.kind() != media_kind_name(binding.kind) {
+        return Err(LocalOperationError::validation("invalid capture track kind"));
+    }
+    let config =
+        normalize_sender_config(binding.kind, config).map_err(LocalOperationError::validation)?;
+    let track = Reflect::get(source.as_ref(), &JsValue::from_str("clone"))
+        .and_then(JsValue::dyn_into::<Function>)
+        .and_then(|clone| clone.call0(source.as_ref()))
+        .and_then(JsValue::dyn_into::<MediaStreamTrack>)
+        .map_err(|_| LocalOperationError::runtime("capture input could not be cloned"))?;
+    let configured = set_property(track.as_ref(), "enabled", &JsValue::FALSE).and_then(|()| {
+        set_property(
+            track.as_ref(),
+            "contentHint",
+            &JsValue::from_str(&config.content_hint),
+        )
+    });
+    if let Err(error) = configured {
+        track.stop();
+        return Err(LocalOperationError::runtime(error));
+    }
+    Ok(LocalTrackState {
+        track,
+        config,
+        after_generation: binding.after_generation,
+        input_operation: Some(operation.clone()),
+    })
 }
 
 fn set_property(object: &JsValue, name: &str, value: &JsValue) -> Result<(), String> {

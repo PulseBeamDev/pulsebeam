@@ -3541,7 +3541,7 @@ mod tests {
                 assert!(actor.inputs.is_empty());
                 assert!(!source.is_closed());
                 assert!(!publication.is_closed());
-                assert!(pipe.state().error.is_none());
+                assert!(publication.state().input_error.is_none());
                 pipe.close().await.unwrap();
                 updates.close();
 

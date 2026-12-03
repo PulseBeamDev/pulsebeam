@@ -384,7 +384,8 @@ fn allocation_claims_a_compatible_bootstrap_mid_without_an_offer() {
         .media_wanted
         .insert(av1_slot.clone(), unavailable.clone());
     allocate_media(active, &mut agent.ids, &mut agent.effects);
-    assert_eq!(active.media_blocked.get(&av1_slot), Some(&unavailable));
+    let blocked = matching_block(active, &av1_slot, &unavailable).unwrap();
+    assert_eq!(blocked.error.code, crate::ffi::ErrorCode::Unsupported);
     let Some(Effect::Rtc(RtcEffect::ClaimBootstrapMedia {
         generation: actual,
         operation,
@@ -2086,8 +2087,71 @@ fn logical_offer_selects_exact_identity_without_discovery_and_gates_pending_disa
         active.media_allocation.as_ref().unwrap().wanted[&slot],
         want
     );
+    let retry = active.media_allocation.as_ref().unwrap().operation;
+    let stale_generation = agent.ids.generation();
+    let rejected_format = || Err(crate::client_sdp::Error::Envelope("private MID".into()));
+    assert!(!agent.media_allocated(
+        stale_generation,
+        retry,
+        Vec::new(),
+        crate::client_sdp::ApplyOutcome::NotApplied,
+        rejected_format(),
+    ));
+    assert!(receiver_preparation_error(agent.active.as_ref().unwrap(), &resource).is_none());
+    assert!(agent.media_allocated(
+        generation,
+        retry,
+        Vec::new(),
+        crate::client_sdp::ApplyOutcome::NotApplied,
+        rejected_format(),
+    ));
+    let crate::ResourceResult::Owned { owner } = agent
+        .resource(crate::ResourceCommand::ClaimVideo {
+            selector: selector.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("video subscription owner");
+    };
+    let failed = agent.video_subscription_state(owner).unwrap();
+    assert_eq!(
+        failed.admission,
+        crate::ffi::PublicationAdmissionStatus::Admitted
+    );
+    assert_eq!(failed.error, None);
+    assert_eq!(failed.execution, crate::ffi::PublicationExecution::Failed);
+    let error = failed.execution_error.unwrap();
+    assert_eq!(error.code, crate::ffi::ErrorCode::Unsupported);
+    assert!(!error.message.contains("private MID"));
+    let matched = super::super::SelectorMatch {
+        room: selector.room.clone(),
+        participant_id: selector.participant_id.clone(),
+        track_id: selector.track_id.clone(),
+        kind: super::super::SelectorTrackKind::Video,
+    };
+    assert_eq!(
+        super::super::subscription::collection_receiver_error(&agent, &matched),
+        Some(error)
+    );
+    assert!(
+        super::super::subscription::collection_receiver_error(
+            &agent,
+            &super::super::SelectorMatch {
+                track_id: "other".into(),
+                ..matched
+            }
+        )
+        .is_none()
+    );
 
     let (disabled_reference, disabled_revision) = stage(&mut agent, false);
+    assert!(
+        agent
+            .video_subscription_state(owner)
+            .unwrap()
+            .execution_error
+            .is_none()
+    );
     assert_eq!(
         selected(
             agent.active.as_ref().unwrap(),

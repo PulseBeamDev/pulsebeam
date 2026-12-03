@@ -336,6 +336,71 @@ pub(super) struct MediaWant {
     allocation: crate::client_sdp::Allocation,
 }
 
+pub(super) struct MediaBlocked {
+    want: MediaWant,
+    error: crate::ffi::ErrorInfo,
+}
+
+fn matching_block<'a>(
+    session: &'a Session,
+    slot: &MediaSlot,
+    want: &MediaWant,
+) -> Option<&'a MediaBlocked> {
+    session
+        .media_blocked
+        .get(slot)
+        .filter(|blocked| blocked.want == *want)
+}
+
+fn block_media(
+    session: &mut Session,
+    slot: MediaSlot,
+    want: MediaWant,
+    code: state::FailureCode,
+    message: &'static str,
+) {
+    use crate::ffi::{ErrorCode, ErrorInfo};
+    let error = ErrorInfo::new(
+        match code {
+            state::FailureCode::Incompatible => ErrorCode::Unsupported,
+            state::FailureCode::CapacityExceeded => ErrorCode::CapacityExceeded,
+            _ => ErrorCode::Internal,
+        },
+        message,
+    );
+    if let Some(offer) = want.offer {
+        let _ = session.state.report_logical_receiver(
+            &want.resource,
+            offer,
+            state::logical_receiver_report::Outcome::Failure(state::Failure {
+                code: code as i32,
+                diagnostic: message.into(),
+            }),
+        );
+    }
+    session
+        .media_blocked
+        .insert(slot, MediaBlocked { want, error });
+}
+
+pub(super) fn receiver_preparation_error<'a>(
+    session: &'a Session,
+    resource: &Resource,
+) -> Option<&'a crate::ffi::ErrorInfo> {
+    let Resource::LogicalReception(slot) = resource else {
+        return None;
+    };
+    let want = session.media_wanted.get(slot)?;
+    let blocked = matching_block(session, slot, want)?;
+    let (current, logical) = session.state.logical_source_offer(resource)?;
+    if want.resource != *resource || want.offer != Some(current) {
+        return None;
+    }
+    let spec = logical.spec.as_ref()?;
+    let desired = session.state.target_spec(resource)?;
+    state::validation::declarations_equivalent(spec, desired).then_some(&blocked.error)
+}
+
 #[derive(Default)]
 pub(super) struct MediaCapacity {
     waiting: VecDeque<(MediaSlot, MediaWant)>,
@@ -676,7 +741,7 @@ fn reconcile_logical_media(
     desired: &state::ResourceSpec,
     ids: &mut IdGenerator,
 ) -> Result<(), SignalingError> {
-    let Some((offer, logical)) = session.state.logical_offer(resource) else {
+    let Some((offer, logical)) = session.state.logical_source_offer(resource) else {
         return Ok(());
     };
     if !logical
@@ -689,40 +754,6 @@ fn reconcile_logical_media(
     let Some(source) = &logical.source else {
         return Ok(());
     };
-    if session.state.binding_profile() == state::validation::BindingProfile::Quic {
-        use state::logical_receiver_report::Outcome;
-        if logical.execution.is_some() || session.state.logical_receiver_reported(offer) {
-            return Ok(());
-        }
-        let (video, format) = match source.kind.as_ref() {
-            Some(state::track::Kind::Audio(audio)) => (false, audio.format.as_ref()),
-            Some(state::track::Kind::Video(video)) => (true, video.format.as_ref()),
-            _ => return Ok(()),
-        };
-        let format = format
-            .filter(|format| {
-                session.capabilities.rtp.codecs.iter().any(|codec| {
-                    codec.format.as_ref().is_some_and(|supported| {
-                        state::validation::formats_equivalent(supported, format)
-                    })
-                })
-            })
-            .cloned();
-        let binding = format
-            .and_then(|format| build_quic_rtp_binding(session, format, video, true, None, ids));
-        let outcome = binding.map_or_else(
-            || {
-                Outcome::Failure(state::Failure {
-                    code: state::FailureCode::Incompatible as i32,
-                    diagnostic: "QUIC RTP receiver cannot bind the selected format".into(),
-                })
-            },
-            Outcome::Prepared,
-        );
-        return session
-            .state
-            .report_logical_receiver(resource, offer, outcome);
-    }
     let Some(mut want) = media_want(
         session,
         resource.clone(),
@@ -732,6 +763,54 @@ fn reconcile_logical_media(
         return Ok(());
     };
     want.offer = Some(offer);
+    if matching_block(session, slot, &want).is_some() {
+        // Echoing or rejecting a report does not change the matching local outcome.
+        media.insert(slot.clone(), want);
+        return Ok(());
+    }
+    if matches!(
+        logical.execution,
+        Some(state::logical_subscription_state::Execution::Failure(_))
+    ) {
+        return Ok(());
+    }
+    session.media_blocked.remove(slot);
+    if session.state.binding_profile() == state::validation::BindingProfile::Quic {
+        if logical.execution.is_some() || session.state.logical_receiver_reported(offer) {
+            return Ok(());
+        }
+        let format = want
+            .allocation
+            .format
+            .as_ref()
+            .filter(|format| {
+                session.capabilities.rtp.codecs.iter().any(|codec| {
+                    codec.format.as_ref().is_some_and(|supported| {
+                        state::validation::formats_equivalent(supported, format)
+                    })
+                })
+            })
+            .cloned();
+        let video = slot.kind() == crate::MediaKind::Video;
+        if let Some(binding) = format
+            .and_then(|format| build_quic_rtp_binding(session, format, video, true, None, ids))
+        {
+            return session.state.report_logical_receiver(
+                resource,
+                offer,
+                state::logical_receiver_report::Outcome::Prepared(binding),
+            );
+        }
+        block_media(
+            session,
+            slot.clone(),
+            want.clone(),
+            state::FailureCode::Incompatible,
+            "QUIC RTP receiver cannot bind the selected format",
+        );
+        media.insert(slot.clone(), want);
+        return Ok(());
+    }
     if !session.media_leases.contains_key(slot)
         && !session
             .media_allocation
@@ -1671,7 +1750,7 @@ pub(super) fn reconcile(
     }
     session
         .media_blocked
-        .retain(|slot, blocked| media.get(slot) == Some(blocked));
+        .retain(|slot, blocked| media.get(slot) == Some(&blocked.want));
     session.media_capacity.retain(&media);
     session.media_wanted = media;
     retire_media(session, ids, effects);
@@ -1873,7 +1952,7 @@ fn allocate_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut Ve
                 .iter()
                 .find(|(slot, want)| {
                     !session.media_leases.contains_key(*slot)
-                        && session.media_blocked.get(*slot) != Some(*want)
+                        && matching_block(session, slot, want).is_none()
                         && !session.media_capacity.contains(slot)
                 })
                 .map(|(slot, want)| (slot.clone(), want.clone()))
@@ -1904,17 +1983,13 @@ fn allocate_media(session: &mut Session, ids: &mut IdGenerator, effects: &mut Ve
                 .as_ref()
                 .is_some_and(|format| crate::VideoCodecRequirement::Av1.matches(format));
         if needs_bootstrap && reserved.is_none() {
-            if let Some(offer) = want.offer {
-                let _ = session.state.report_logical_receiver(
-                    &want.resource,
-                    offer,
-                    state::logical_receiver_report::Outcome::Failure(state::Failure {
-                        code: state::FailureCode::Incompatible as i32,
-                        diagnostic: "no compatible AV1 receiver slot in the applied answer".into(),
-                    }),
-                );
-            }
-            session.media_blocked.insert(slot, want);
+            block_media(
+                session,
+                slot,
+                want,
+                state::FailureCode::Incompatible,
+                "No compatible AV1 slot in the applied answer",
+            );
             continue;
         }
         let operation = ids.operation();
@@ -2095,7 +2170,7 @@ impl Agent {
                     || active
                         .media_wanted
                         .get(slot)
-                        .is_some_and(|want| active.media_blocked.get(slot) == Some(want))
+                        .is_some_and(|want| matching_block(active, slot, want).is_some())
                 {
                     SourceReadiness::Failed
                 } else if active
@@ -2307,6 +2382,7 @@ impl Agent {
         let capacity_wait = outcome == crate::client_sdp::ApplyOutcome::NotApplied
             && slots.is_empty()
             && matches!(&preparation, Err(crate::client_sdp::Error::Capacity));
+        let allocation_error = preparation.as_ref().err().cloned();
         let prepared = (outcome == crate::client_sdp::ApplyOutcome::Applied && correlated)
             .then(|| {
                 preparation.and_then(|bindings| {
@@ -2325,6 +2401,7 @@ impl Agent {
                 "RTP allocation {operation:?} facts rejected: {error:?}"
             );
         }
+        let allocation_error = allocation_error.or_else(|| prepared.as_ref().err().cloned());
         let prepared = prepared.ok().flatten();
         let demand = self.selectors.receiver_demand(&active.state, &self.desired);
         for (slot, want) in pending.wanted {
@@ -2407,21 +2484,33 @@ impl Agent {
                     cache.insert(slot.clone(), value.clone());
                 }
             }
-            if !accepted {
-                if let Some(offer) = want.offer
-                    && active.media_wanted.get(&slot) == Some(&want)
-                    && media_needed(active, &demand, &slot, &want)
-                {
-                    let _ = active.state.report_logical_receiver(
-                        &want.resource,
-                        offer,
-                        state::logical_receiver_report::Outcome::Failure(state::Failure {
-                            code: state::FailureCode::Incompatible as i32,
-                            diagnostic: "local receiver preparation failed".into(),
-                        }),
-                    );
-                }
-                active.media_blocked.insert(slot, want);
+            if accepted {
+                active.media_blocked.remove(&slot);
+            } else if active.media_wanted.get(&slot) == Some(&want)
+                && media_needed(active, &demand, &slot, &want)
+            {
+                use crate::client_sdp::Error as PreparationError;
+                let cause = prepared
+                    .as_ref()
+                    .and_then(|prepared| prepared.get(&slot))
+                    .and_then(|result| result.as_ref().err())
+                    .or(allocation_error.as_ref());
+                let (code, message) = match cause {
+                    Some(PreparationError::Capacity) => (
+                        state::FailureCode::CapacityExceeded,
+                        "Local media preparation exceeded capacity",
+                    ),
+                    Some(PreparationError::Envelope(_) | PreparationError::TransportChange)
+                    | None => (
+                        state::FailureCode::Incompatible,
+                        "Local media preparation could not bind the negotiated format",
+                    ),
+                    _ => (
+                        state::FailureCode::InternalFailure,
+                        "Local media preparation failed",
+                    ),
+                };
+                block_media(active, slot, want, code, message);
             }
         }
         self.intent_dirty = true;

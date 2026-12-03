@@ -1,5 +1,3 @@
-use super::ErrorInfo;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PipeStatus {
     Pending,
@@ -13,5 +11,4 @@ pub enum PipeStatus {
 pub struct PipeState {
     pub observation_revision: u64,
     pub status: PipeStatus,
-    pub error: Option<ErrorInfo>,
 }

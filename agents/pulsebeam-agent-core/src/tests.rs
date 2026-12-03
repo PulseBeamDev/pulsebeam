@@ -5373,7 +5373,8 @@ fn owned_input_attachment_is_exclusive_and_cleanup_is_lifetime_scoped() {
         .unwrap();
     let failed = agent.pipe_state(input).unwrap();
     assert_eq!(failed.status, PipeStatus::Unavailable);
-    assert_eq!(failed.error.as_ref().unwrap().code, ErrorCode::Unsupported);
+    let failed_input = agent.publication_state(owner).unwrap().input_error;
+    assert_eq!(failed_input.as_ref().unwrap().code, ErrorCode::Unsupported);
     assert_eq!(
         agent.resource(ResourceCommand::CompletePublicationInput {
             operation: operation.clone(),
@@ -5381,7 +5382,7 @@ fn owned_input_attachment_is_exclusive_and_cleanup_is_lifetime_scoped() {
         }),
         Ok(ResourceResult::Superseded)
     );
-    assert_eq!(agent.pipe_state(input), Some(failed.clone()));
+    assert_eq!(agent.pipe_state(input), Some(failed));
     assert_eq!(
         agent.resource(ResourceCommand::AttachPublicationInput { owner }),
         Err(AgentError::InvalidResource(
@@ -5405,7 +5406,10 @@ fn owned_input_attachment_is_exclusive_and_cleanup_is_lifetime_scoped() {
     assert_ne!(operation, newer);
     let retry = agent.pipe_state(input).unwrap();
     assert_eq!(retry.status, PipeStatus::Pending);
-    assert_eq!(retry.error, failed.error);
+    assert_eq!(
+        agent.publication_state(owner).unwrap().input_error,
+        failed_input
+    );
     agent
         .resource(ResourceCommand::CompletePublicationInput {
             operation: newer.clone(),
@@ -5414,7 +5418,7 @@ fn owned_input_attachment_is_exclusive_and_cleanup_is_lifetime_scoped() {
         .unwrap();
     let available = agent.pipe_state(input).unwrap();
     assert_eq!(available.status, PipeStatus::Available);
-    assert_eq!(available.error, None);
+    assert_eq!(agent.publication_state(owner).unwrap().input_error, None);
     agent
         .resource(ResourceCommand::SetPublicationMuted { owner, muted: true })
         .unwrap();

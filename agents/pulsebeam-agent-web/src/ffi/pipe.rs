@@ -200,15 +200,7 @@ mod platform {
             };
             let installed = pipe.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if installed
-                    .runtime
-                    .install_input(track, config)
-                    .await
-                    .is_err()
-                {
-                    // The Core records sender failures; retiring stale work is already fenced.
-                    installed.runtime.current_state();
-                }
+                let _ = installed.runtime.install_input(track, config).await;
             });
             Ok(pipe)
         }

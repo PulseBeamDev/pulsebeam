@@ -373,7 +373,10 @@ fn publication_configuration_pending_completion_accepts_rejects_and_fences_stale
         .pipe_state(failed.operation.input().unwrap())
         .unwrap();
     assert_eq!(pipe.status, crate::ffi::PipeStatus::Unavailable);
-    assert_eq!(pipe.error.unwrap().code, crate::ffi::ErrorCode::Unsupported);
+    assert_eq!(
+        resources.publication_input_error(owner).unwrap().code,
+        crate::ffi::ErrorCode::Unsupported
+    );
     assert_eq!(
         resources.publication_configuration(owner).unwrap(),
         PublicationConfigurationState {

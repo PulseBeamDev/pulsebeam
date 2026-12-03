@@ -1569,6 +1569,18 @@ impl NativeState {
         &self,
         resource: &Resource,
     ) -> Option<(Offer, &wire::LogicalSubscriptionState)> {
+        self.logical_source_offer(resource).filter(|(_, state)| {
+            !matches!(
+                state.execution,
+                Some(wire::logical_subscription_state::Execution::Failure(_))
+            )
+        })
+    }
+
+    pub(crate) fn logical_source_offer(
+        &self,
+        resource: &Resource,
+    ) -> Option<(Offer, &wire::LogicalSubscriptionState)> {
         if self.terminal || self.session.as_ref()?.authorization.is_none() {
             return None;
         }
@@ -1579,13 +1591,7 @@ impl NativeState {
         let reference = target.reference?;
         let owned = self.owned.get(&reference)?;
         let state = logical_state(owned.confirmed.as_ref()?)?;
-        if owned.retiring
-            || state.source.is_none()
-            || matches!(
-                state.execution,
-                Some(wire::logical_subscription_state::Execution::Failure(_))
-            )
-        {
+        if owned.retiring || state.source.is_none() {
             return None;
         }
         Some((

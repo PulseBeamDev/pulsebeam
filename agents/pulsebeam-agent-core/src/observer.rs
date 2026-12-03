@@ -801,13 +801,12 @@ mod tests {
     }
 
     #[test]
-    fn pipe_cursors_retain_runtime_failure_and_deliver_final_close() {
-        use crate::ffi::{ErrorCode, ErrorInfo, PipeState, PipeStatus};
+    fn pipe_cursors_observe_unavailability_and_deliver_final_close() {
+        use crate::ffi::{PipeState, PipeStatus};
 
         let observer = PipeStateObserver::new(PipeState {
             observation_revision: 0,
             status: PipeStatus::Pending,
-            error: None,
         });
         let a = observer.updates().unwrap();
         let b = observer.updates().unwrap();
@@ -828,10 +827,6 @@ mod tests {
                 PipeState {
                     observation_revision: 0,
                     status: PipeStatus::Unavailable,
-                    error: Some(ErrorInfo::new(
-                        ErrorCode::Unsupported,
-                        "Input operation failed",
-                    )),
                 },
                 false,
             )
@@ -841,10 +836,6 @@ mod tests {
         let closing = observer.prepare(observer.state(), true).unwrap();
         let final_state = observer.state();
         assert_eq!(final_state.status, PipeStatus::Closed);
-        assert_eq!(
-            final_state.error.as_ref().unwrap().code,
-            ErrorCode::Unsupported
-        );
         closing.notify();
         failed.notify();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);

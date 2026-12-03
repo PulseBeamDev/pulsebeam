@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import {
   AudioCollectionRef,
   AudioPublication,
@@ -32,7 +32,6 @@ import {
   type WatchConfig,
 } from "@pulsebeam/web";
 import { useResource } from "./resource.js";
-import { useObservation } from "./observation.js";
 import { useStableTarget } from "./stable-target.js";
 import {
   publicationTrack,
@@ -143,11 +142,6 @@ export function usePublication(
   }, [owner, enabled]);
 
   const cleanup = useRef(Promise.resolve());
-  const [input, setInput] = useState<{
-    owner: Publication;
-    source: Source;
-    pipe: Pipe;
-  } | null>(null);
   useLayoutEffect(() => {
     if (!owner || !source) return;
     let active = true;
@@ -168,7 +162,6 @@ export function usePublication(
           throw new TypeError(
             "Source and publication media kinds do not match",
           );
-        setInput({ owner, source, pipe });
       } catch (error) {
         publication.fail(error);
       }
@@ -184,11 +177,6 @@ export function usePublication(
           });
     };
   }, [owner, source]);
-  const pipe =
-    input?.owner === owner && input.source === source ? input.pipe : null;
-  useObservation(pipe, (observed, error) => {
-    if (observed === pipe) publication.fail(error);
-  });
   return publication;
 }
 

@@ -164,7 +164,7 @@ struct Session {
     media_retirement: Option<native::MediaRetirement>,
     media_allocation: Option<native::MediaAllocation>,
     media_wanted: BTreeMap<MediaSlot, native::MediaWant>,
-    media_blocked: BTreeMap<MediaSlot, native::MediaWant>,
+    media_blocked: BTreeMap<MediaSlot, native::MediaBlocked>,
     media_capacity: native::MediaCapacity,
 
     quic_owner: Option<String>,
@@ -3335,6 +3335,11 @@ impl Agent {
             .active
             .as_ref()
             .is_some_and(|active| active.media_capacity.limits(&active.state, &matches));
+        let error = error.or_else(|| {
+            matches
+                .iter()
+                .find_map(|source| subscription::collection_receiver_error(self, source))
+        });
         let tracks: Vec<_> = matches
             .into_iter()
             .filter_map(|matched| {

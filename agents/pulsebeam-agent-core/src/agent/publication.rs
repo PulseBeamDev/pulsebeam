@@ -135,6 +135,7 @@ impl Agent {
             input_attached: input
                 .as_ref()
                 .is_some_and(|control| control.operation.input().is_some()),
+            input_error: self.resources.publication_input_error(owner).cloned(),
             forwarding_requested: input.is_some_and(|control| control.enabled),
         })
     }

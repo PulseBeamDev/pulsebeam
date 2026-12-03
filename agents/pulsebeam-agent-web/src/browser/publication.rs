@@ -37,15 +37,7 @@ impl BrowserPipe {
             ))
         })?;
         inner
-            .replace_owned_input(
-                Some(track),
-                config,
-                super::PublicationInputRequest {
-                    owner: self.owner,
-                    muted: None,
-                    intent: agent_core::PublicationInputIntent::Retain(self.input),
-                },
-            )
+            .install_pipe_input(self.owner, self.input, track, config)
             .await
             .map_err(super::LocalOperationError::into_js)?;
         if self.closed.get() {
