@@ -1,12 +1,18 @@
+#![allow(clippy::unwrap_used, reason = "test fixtures and asserted handoffs")]
+
 use pulsebeam_core::{
     dd::DependencyDescriptorWriter,
     fabric::{Header, MAJOR, REGISTRY_REVISION},
 };
 
 use super::*;
-use pulsebeam_core::dd::evidence::ProjectionEvidence;
-use pulsebeam_fabric::media::dependency::DecodeTargetRateContext;
+use crate::media::dependency::DecodeTargetRateContext;
 use std::collections::BTreeMap;
+
+// Final fragment of a two-fragment DATA unit, as retained on the wire.
+const R4: [u8; 23] = [
+    0x50, 0x44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0, 2, 0, 1, 0, 0, 4, 1, b'b',
+];
 
 fn emission() -> Emission {
     Emission::new(Profile::H264, &[]).unwrap()
@@ -30,11 +36,10 @@ fn packet(sequence: u32, bytes: &[u8]) -> OwnedPacket {
 fn reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut destinations = SlotMap::with_key();
-    let initial = destinations.insert(());
-    let early = destinations.insert(());
-    let late = destinations.insert(());
-    let denied = destinations.insert(());
+    let initial = Subscriber::allocate();
+    let early = Subscriber::allocate();
+    let late = Subscriber::allocate();
+    let denied = Subscriber::allocate();
     let first = fanout.install_branch(initial, data).unwrap();
     let now = Instant::now();
     let expected = DataExpectation {
@@ -49,14 +54,11 @@ fn reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff() 
             timestamp: 3,
         },
         &[],
-        Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
+        Box::<[u8]>::from(R4.as_slice()),
     )
     .unwrap();
     assert_eq!(fanout.offer(now, now, 0, suffix).unwrap().enqueued, 1);
-    assert_eq!(
-        fanout.take(now, first, initial).unwrap().payload(),
-        crate::participant::data_fabric::R4
-    );
+    assert_eq!(fanout.take(now, first, initial).unwrap().payload(), R4);
     let early_branch = fanout.install_branch(early, data).unwrap();
     assert!(fanout.take(now, early_branch, early).is_none());
     let denied_branch = fanout.install_branch(denied, data).unwrap();
@@ -110,7 +112,7 @@ fn reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff() 
 fn reliable_expectations_settle_wholly_missing_units_without_extending_retention() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let first = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
+    let first = Subscriber::allocate();
     let branch = fanout.install_branch(first, data).unwrap();
     let now = Instant::now();
     let make = |unit_seq| DataExpectation {
@@ -226,7 +228,7 @@ fn reliable_expectations_settle_wholly_missing_units_without_extending_retention
 fn repair_claims_require_exact_expectation_and_consume_only_on_successful_handoff() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let destination = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, data).unwrap();
     let target = RepairTarget {
         branch,
@@ -373,7 +375,7 @@ fn fresh_data_receive_anchor_advances_without_reopening_the_old_window() {
                 timestamp: 3,
             },
             &[],
-            Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
+            Box::<[u8]>::from(R4.as_slice()),
         )
         .unwrap()
     };
@@ -409,7 +411,7 @@ fn fresh_data_receive_anchor_advances_without_reopening_the_old_window() {
 #[test]
 fn exact_media_cache_is_bounded_by_full_position_ingress_and_first_arrival() {
     let now = Instant::now();
-    let expiry = now + crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
+    let expiry = now + MAX_REPAIR_LIFETIME;
     let mut fanout = SourceFanout::new(emission());
     let position = (1u64 << 32) | 0x1ffff;
     let original = packet(0x1ffff, &[0x65; 1188]);
@@ -484,7 +486,7 @@ fn cached_data_location_requires_an_unambiguous_live_original() {
     };
     let sequence = 1u64 << 32;
     let packet = |sequence, unit, marker| {
-        let mut fragment = crate::participant::data_fabric::R4;
+        let mut fragment = R4;
         fragment[11] = unit;
         FabricPacket::new(
             Header {
@@ -534,8 +536,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
     ] {
         let data = Emission::new(Profile::Data, &[]).unwrap();
         let mut fanout = SourceFanout::new(data);
-        let mut destinations = SlotMap::<ParticipantHandle, ()>::with_key();
-        let destination = destinations.insert(());
+        let destination = Subscriber::allocate();
         let now = Instant::now();
         let original = FabricPacket::new(
             Header {
@@ -545,7 +546,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                 timestamp: 3,
             },
             &[],
-            Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
+            Box::<[u8]>::from(R4.as_slice()),
         )
         .unwrap();
         if !live_first && !network {
@@ -575,7 +576,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
             id: NonZeroU64::MIN,
         };
         let spectator = network.then(|| {
-            let spectator = destinations.insert(());
+            let spectator = Subscriber::allocate();
             (fanout.install_branch(spectator, data).unwrap(), spectator)
         });
         fanout
@@ -667,13 +668,13 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
         }
         let queued = if network {
             assert!(fanout.arm_network_repair(target, request));
-            let demand = super::super::network_repair::Demand {
+            let demand = Demand {
                 request,
                 sequence: 0,
                 expires: now + reliable::LIFETIME,
             };
             if !live_first {
-                let mut fragment = crate::participant::data_fabric::R4;
+                let mut fragment = R4;
                 fragment[11] = 4;
                 let wrong_unit = FabricPacket::new(
                     original.header(),
@@ -788,7 +789,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
 fn local_expectation_keeps_the_source_admission_deadline() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let destination = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, data).unwrap();
     let now = Instant::now();
     let deadline = now + Duration::from_millis(10);
@@ -827,10 +828,9 @@ fn local_expectation_keeps_the_source_admission_deadline() {
 fn ordered_handoff_requires_membership_in_the_original_cohort() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut destinations = SlotMap::with_key();
-    let receiver = destinations.insert(());
-    let replaced = destinations.insert(());
-    let late = destinations.insert(());
+    let receiver = Subscriber::allocate();
+    let replaced = Subscriber::allocate();
+    let late = Subscriber::allocate();
     let branch = fanout.install_branch(receiver, data).unwrap();
     let replaced_branch = fanout.install_branch(replaced, data).unwrap();
     let now = Instant::now();
@@ -852,7 +852,7 @@ fn ordered_handoff_requires_membership_in_the_original_cohort() {
             timestamp: 3,
         },
         &[],
-        Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
+        Box::<[u8]>::from(R4.as_slice()),
     )
     .unwrap();
     assert_eq!(fanout.offer(now, now, 0, original).unwrap().enqueued, 3);
@@ -904,8 +904,7 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
     let mut expectations = reliable::Expectations::default();
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, data).unwrap();
     let now = Instant::now();
     let unit = DataExpectation {
@@ -914,7 +913,7 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
     };
     let member = |destination| ((branch, destination), NonZeroU64::MIN);
     let oversized: Vec<_> = (0..=MAX_BRANCHES)
-        .map(|_| member(destinations.insert(())))
+        .map(|_| member(Subscriber::allocate()))
         .collect();
     assert_eq!(
         expectations.accept(
@@ -975,8 +974,7 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
 fn repair_requires_confirmed_expectation_even_after_reporting() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, data).unwrap();
     let now = Instant::now();
     let target = RepairTarget {
@@ -1022,9 +1020,8 @@ fn repair_requires_confirmed_expectation_even_after_reporting() {
 fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
-    let wrong = destinations.insert(());
+    let destination = Subscriber::allocate();
+    let wrong = Subscriber::allocate();
     let branch = fanout.install_branch(destination, data).unwrap();
     let now = Instant::now();
     let retry = now + reliable::RETRY;
@@ -1217,8 +1214,7 @@ fn two_child_delivery_requires_an_observed_receipt_per_recipient() {
 fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
-    let mut slots = SlotMap::with_key();
-    let receivers = [slots.insert(()), slots.insert(())];
+    let receivers = [Subscriber::allocate(), Subscriber::allocate()];
     let branches = receivers.map(|receiver| fanout.install_branch(receiver, data).unwrap());
     let now = Instant::now();
     let expiry = now.checked_add(reliable::LIFETIME).unwrap();
@@ -1358,7 +1354,7 @@ fn network_registry_must_support_the_full_emission_even_when_hints_are_absent() 
 #[test]
 fn network_wrap_and_differing_hop_counts_share_one_local_admission() {
     let mut fanout = SourceFanout::new(emission());
-    let destination = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, emission()).unwrap();
     let now = Instant::now();
     let anchor = u64::from(u32::MAX);
@@ -1424,9 +1420,8 @@ fn slow_branch_does_not_consume_retry_or_copy_the_shared_image() {
 
 fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     let mut fanout = SourceFanout::new(emission());
-    let mut destinations = SlotMap::with_key();
-    let slow = destinations.insert(());
-    let fast = destinations.insert(());
+    let slow = Subscriber::allocate();
+    let fast = Subscriber::allocate();
     let left = fanout.install_branch(slow, emission()).unwrap();
     let right = fanout.install_branch(fast, emission()).unwrap();
     let now = Instant::now();
@@ -1639,9 +1634,8 @@ fn protection_requires_qualified_h264_base_packets() {
 fn filtered_gap_suspends_without_holding_opaque_whole_source() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let whole = destinations.insert(());
-    let filtered = destinations.insert(());
+    let whole = Subscriber::allocate();
+    let filtered = Subscriber::allocate();
     let full_branch = fanout.install_branch(whole, emission).unwrap();
     let target_branch = fanout
         .install_filtered_branch(filtered, emission, DecodeTarget::new(0).unwrap())
@@ -1708,8 +1702,7 @@ fn filtered_gap_suspends_without_holding_opaque_whole_source() {
 fn stale_filtered_head_fences_live_continuation_until_fresh_entry() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
         .unwrap();
@@ -1845,7 +1838,7 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     };
     let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let destination = SlotMap::with_key().insert(());
+    let destination = Subscriber::allocate();
     let low = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
         .unwrap();
@@ -1957,7 +1950,7 @@ fn wan_vp9_downshift_requalifies_only_a_live_unforwarded_entry() {
         Prefix::Forwarded,
     ] {
         let mut fanout = SourceFanout::new(emission);
-        let destination = SlotMap::with_key().insert(());
+        let destination = Subscriber::allocate();
         let high = fanout
             .install_filtered_branch(destination, emission, DecodeTarget::new(1).unwrap())
             .unwrap();
@@ -2093,133 +2086,6 @@ fn wan_vp9_downshift_requalifies_only_a_live_unforwarded_entry() {
 }
 
 #[test]
-fn wan_projection_flushes_unproved_or_oversized_runs() {
-    use crate::{
-        link::wan_host::SendFixture,
-        route::fabric::{relay::SendProjection, target_demand::Projection},
-    };
-    use pulsebeam_core::{
-        dd::{
-            DecodeTargetIndication::NotPresent, DependencyDescriptor, FrameDependencyTemplate,
-            evidence::TargetSet,
-        },
-        fabric::{Extension, MAX_WAN_RTP_BYTES, wan::Window},
-    };
-    use std::num::{NonZeroU32, NonZeroUsize};
-    let now = Instant::now();
-    let dd = ExtensionKind::DependencyDescriptor;
-    let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
-    let (mut fixture, _, tx) =
-        SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::new(4).unwrap());
-    let proof = ProjectionEvidence::new(
-        &Qualified {
-            descriptor: DependencyDescriptor {
-                frame_dependencies: FrameDependencyTemplate {
-                    dtis: [NotPresent].into_iter().collect(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            active_targets: 1,
-            structure_origin: 90,
-            structure_sequence: 91,
-            target_chains: Default::default(),
-        },
-        FrameStatus::Resolved(10),
-    )
-    .unwrap();
-    let demand = |attachment| {
-        Projection::targets(
-            pulsebeam_core::dd::evidence::ProjectionContext {
-                active_targets: 1,
-                attachment,
-            },
-            TargetSet::new(1).unwrap(),
-        )
-    };
-    let requested = demand(90);
-    let mut projection = SendProjection::default();
-    let mut admissions = LiveAdmissions::default();
-    let mut offer = |position, excluded: bool, length, requested| {
-        let packet = FabricPacket::new(
-            Header {
-                profile: Profile::Vp9,
-                marker: true,
-                sequence: u32::try_from(position).unwrap(),
-                timestamp: 9000,
-            },
-            &[Extension {
-                kind: dd,
-                value: &[0xc0, 0, 0],
-            }],
-            vec![1; length].into_boxed_slice(),
-        )
-        .unwrap();
-        let work = LiveWork::new(position, position, now, packet.remaining_hops()).unwrap();
-        let transit = Transit {
-            work,
-            packet: packet.arrival_view(packet.remaining_hops()).unwrap(),
-            projection: excluded.then_some(proof),
-            h264_base: BasePacket::Unknown,
-            ready_at: None,
-            sender_ntp: None,
-        };
-        let mut report = Offers::default();
-        projection.offer(now, &tx, &mut admissions, requested, &transit, &mut report);
-        report
-    };
-    offer(100, false, 100, requested);
-    offer(101, true, 100, requested);
-    offer(101, true, 100, requested);
-    assert_eq!(fixture.take(), Some((100, None)));
-    assert_eq!(fixture.take(), None);
-    assert_eq!(offer(102, false, 100, requested).omitted, 1);
-    assert_eq!(fixture.take(), Some((102, OmissionRun::new(1))));
-
-    offer(103, true, 100, requested);
-    assert_eq!(offer(105, false, 100, requested).omitted, 0);
-    assert_eq!(fixture.take(), Some((103, None)));
-    assert_eq!(fixture.take(), Some((105, None)));
-
-    offer(106, true, 100, requested);
-    assert_eq!(
-        offer(107, false, MAX_WAN_RTP_BYTES - 20, requested).omitted,
-        0
-    );
-    assert_eq!(fixture.take(), Some((106, None)));
-    assert_eq!(fixture.take(), Some((107, None)));
-
-    offer(108, true, 100, requested);
-    assert_eq!(offer(109, false, 100, None).omitted, 0);
-    assert_eq!(fixture.take(), Some((108, None)));
-    assert_eq!(fixture.take(), Some((109, None)));
-    assert_eq!(fixture.take(), None);
-
-    for position in 110..114 {
-        assert_eq!(offer(position, false, 100, requested).enqueued, 1);
-    }
-    offer(114, true, 100, requested);
-    let saturated = offer(115, false, 100, requested);
-    assert_eq!(saturated.omitted, 0);
-    assert_eq!(saturated.enqueued, 0);
-    for position in 110..114 {
-        assert_eq!(fixture.take(), Some((position, None)));
-    }
-    offer(116, false, 100, requested);
-    assert_eq!(fixture.take(), Some((116, None)));
-
-    offer(117, true, 100, requested);
-    assert_eq!(offer(118, false, 100, demand(91)).omitted, 1);
-    assert_eq!(fixture.take(), Some((118, OmissionRun::new(1))));
-    assert_eq!(fixture.take(), None);
-
-    offer(119, true, 100, demand(91));
-    assert_eq!(offer(120, false, 100, demand(92)).omitted, 0);
-    assert_eq!(fixture.take(), Some((119, None)));
-    assert_eq!(fixture.take(), Some((120, None)));
-}
-
-#[test]
 fn wan_omission_carrier_bridges_only_the_proven_gap() {
     use pulsebeam_core::dd::{
         DecodeTargetIndication::Switch, DependencyDescriptor, FrameDependencyTemplate,
@@ -2231,8 +2097,7 @@ fn wan_omission_carrier_bridges_only_the_proven_gap() {
     let fallback = primary.saturating_add(1);
     for (count, expected) in [(2, true), (1, false)] {
         let mut fanout = SourceFanout::new(emission);
-        let mut destinations = SlotMap::with_key();
-        let destination = destinations.insert(());
+        let destination = Subscriber::allocate();
         let branch = fanout
             .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
             .unwrap();
@@ -2320,8 +2185,7 @@ fn wan_omission_carrier_bridges_only_the_proven_gap() {
 fn protected_h264_whole_branch_compacts_only_uncommitted_proven_positions() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout.install_branch(destination, emission).unwrap();
     let mut writer = DependencyDescriptorWriter::new();
     let now = Instant::now();
@@ -2408,8 +2272,7 @@ fn protected_h264_whole_branch_compacts_only_uncommitted_proven_positions() {
 fn ordered_filter_compacts_only_qualified_omissions() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
         .unwrap();
@@ -2526,10 +2389,9 @@ fn prove_independent_decode_targets(profile: Profile) {
     };
     let emission = Emission::new(profile, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let whole = destinations.insert(());
-    let low = destinations.insert(());
-    let high = destinations.insert(());
+    let whole = Subscriber::allocate();
+    let low = Subscriber::allocate();
+    let high = Subscriber::allocate();
     let whole_branch = fanout.install_branch(whole, emission).unwrap();
     let low_branch = fanout
         .install_filtered_branch(low, emission, DecodeTarget::new(0).unwrap())
@@ -2614,8 +2476,7 @@ fn prove_independent_decode_targets(profile: Profile) {
 fn same_encoding_can_stage_one_distinct_decode_target_per_destination() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let target = |index| DecodeTarget::new(index).unwrap();
     let first = fanout
         .install_filtered_branch(destination, emission, target(0))
@@ -2645,9 +2506,8 @@ fn same_encoding_can_stage_one_distinct_decode_target_per_destination() {
 fn vp9_member_can_stage_whole_or_one_distinct_decode_target_without_replacing_the_other() {
     let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let member = destinations.insert(());
-    let other = destinations.insert(());
+    let member = Subscriber::allocate();
+    let other = Subscriber::allocate();
     let low = DecodeTarget::new(0).unwrap();
     let high = DecodeTarget::new(2).unwrap();
     let whole = fanout.install_branch(member, emission).unwrap();
@@ -2686,7 +2546,7 @@ fn vp9_member_can_stage_whole_or_one_distinct_decode_target_without_replacing_th
 
 #[test]
 fn viewer_demand_omits_a_suspended_target_only_with_its_staged_replacement() {
-    use super::super::target_demand::Projection;
+    use crate::media::target_demand::Projection;
     use pulsebeam_core::dd::{
         DecodeTargetIndication::Switch, DependencyDescriptor, FrameDependencyTemplate,
         TemplateDependencyStructure,
@@ -2721,7 +2581,7 @@ fn viewer_demand_omits_a_suspended_target_only_with_its_staged_replacement() {
         )
     };
     fanout.offer(now, now, 100, keyframe(100)).unwrap();
-    let destination = SlotMap::<ParticipantHandle, _>::with_key().insert(());
+    let destination = Subscriber::allocate();
     let high = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(1).unwrap())
         .unwrap();
@@ -2760,8 +2620,7 @@ fn viewer_demand_omits_a_suspended_target_only_with_its_staged_replacement() {
 fn filtered_only_fanout_qualifies_reordered_dd_in_source_order() {
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
-    let mut destinations = SlotMap::with_key();
-    let destination = destinations.insert(());
+    let destination = Subscriber::allocate();
     let branch = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
         .unwrap();
@@ -2827,9 +2686,8 @@ fn filtered_only_fanout_qualifies_reordered_dd_in_source_order() {
 #[test]
 fn expiry_and_branch_incarnation_fence_queued_work() {
     let mut fanout = SourceFanout::new(emission());
-    let mut destinations = SlotMap::with_key();
-    let receiver = destinations.insert(());
-    let stranger = destinations.insert(());
+    let receiver = Subscriber::allocate();
+    let stranger = Subscriber::allocate();
     let original = fanout.install_branch(receiver, emission()).unwrap();
     let now = Instant::now();
     fanout.offer(now, now, 1, packet(1, b"old")).unwrap();
@@ -2867,7 +2725,7 @@ fn expiry_and_branch_incarnation_fence_queued_work() {
 #[test]
 fn exact_content_conflict_cancels_all_queued_work() {
     let mut fanout = SourceFanout::new(emission());
-    let receiver = SlotMap::with_key().insert(());
+    let receiver = Subscriber::allocate();
     let branch = fanout.install_branch(receiver, emission()).unwrap();
     let now = Instant::now();
     fanout.offer(now, now, 1, packet(1, b"frozen")).unwrap();
@@ -2886,7 +2744,7 @@ fn exact_content_conflict_cancels_all_queued_work() {
 #[test]
 fn local_zero_hop_retains_the_actual_arrival_budget() {
     let mut fanout = SourceFanout::new(emission());
-    let receiver = SlotMap::with_key().insert(());
+    let receiver = Subscriber::allocate();
     let now = Instant::now();
     let original = packet(1, b"opaque");
     fanout.offer(now, now, 1, original.clone()).unwrap();

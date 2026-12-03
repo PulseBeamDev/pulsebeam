@@ -30,6 +30,41 @@ impl Id {
     }
 }
 
+/// Reader identity scoped to one allocation namespace and one generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Subscriber {
+    namespace: SubscriberSpace,
+    generation: u64,
+}
+
+impl Subscriber {
+    pub fn allocate() -> Self {
+        SubscriberSpace::allocate().bind_generation(0)
+    }
+}
+
+/// An in-process bridge for an owner that already allocates generational slots.
+/// Its slot coordinate is never a wire receiver token or a transport address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriberSpace(Id);
+
+impl SubscriberSpace {
+    pub fn allocate() -> Self {
+        Self(Id::allocate())
+    }
+
+    pub fn bind_generation(self, generation: u64) -> Subscriber {
+        Subscriber {
+            namespace: self,
+            generation,
+        }
+    }
+
+    pub fn generation(self, subscriber: Subscriber) -> Option<u64> {
+        (subscriber.namespace == self).then_some(subscriber.generation)
+    }
+}
+
 /// One installation of a child delivery port, distinct from its wire address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChildPort(Id);
@@ -191,7 +226,18 @@ impl<T> Cursor<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::Cursor;
+    use super::{Cursor, SubscriberSpace};
+
+    #[test]
+    fn subscriber_generation_is_scoped_to_its_allocation_namespace() {
+        let first = SubscriberSpace::allocate();
+        let replacement = SubscriberSpace::allocate();
+        let prior = first.bind_generation(17);
+        assert!(first.bind_generation(18) != prior);
+        assert!(replacement.bind_generation(17) != prior);
+        assert_eq!(replacement.generation(prior), None);
+        assert_eq!(first.generation(prior), Some(17));
+    }
 
     #[test]
     fn clearing_a_cursor_fences_the_same_record_at_a_new_position() {

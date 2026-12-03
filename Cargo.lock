@@ -4199,6 +4199,7 @@ dependencies = [
  "pulsebeam-runtime",
  "serde",
  "serde_json",
+ "slotmap",
  "tracing",
  "vstd",
 ]

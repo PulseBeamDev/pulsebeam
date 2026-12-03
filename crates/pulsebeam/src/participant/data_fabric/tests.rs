@@ -187,7 +187,7 @@ fn canonical_data_checks_marker_before_admission_and_retimes_without_losing_meta
         );
         if !marker {
             assert!(matches!(result, Err(Error::Projection)));
-            assert_eq!(fixture.fanout.endpoint_data_count(), 0);
+            assert!(fixture.fanout.endpoint_data(0).is_none());
             continue;
         }
         let sequence = result.unwrap().sequence;
@@ -687,7 +687,7 @@ fn changed_fragment_fences_source_but_mismatched_new_index_only_closes_unit() {
     source.admit(&R4, now, 0).unwrap();
     let mismatched = fixture(3, 0, 1, 1, b"c");
     assert_eq!(source.admit(&mismatched, now, 0), Err(Error::UnitConflict));
-    assert_eq!(source.fanout.endpoint_data_count(), 0);
+    assert!(source.fanout.endpoint_data(0).is_none());
     assert_eq!(source.admit(&R4, now, 0), Err(Error::Expired));
     let newest = fixture(4, 0, 1, 1, b"c");
     assert_eq!(source.admit(&newest, now, 0).unwrap().sequence, 1);
@@ -717,7 +717,7 @@ fn window_and_caps_do_not_commit_rejected_units() {
     assert_eq!(source.ledger.max_seen, Some(63));
     let advance = fixture(512, 0, 1, 0, b"");
     assert_eq!(source.admit(&advance, now, 0).unwrap().sequence, 64);
-    assert_eq!(source.fanout.endpoint_data_count(), 64);
+    assert!((1..=64).all(|position| source.fanout.endpoint_data(position).is_some()));
     assert!(source.fanout.endpoint_data(0).is_none());
     assert_eq!(
         source.admit(&fixture(0, 0, 1, 0, b""), now, 0),
@@ -732,7 +732,7 @@ fn window_and_caps_do_not_commit_rejected_units() {
     );
     let sparse = fixture(u64::MAX, 0, 1, 0, b"");
     assert_eq!(source.admit(&sparse, now, 0).unwrap().sequence, 65);
-    assert_eq!(source.fanout.endpoint_data_count(), 1);
+    assert!((0..65).all(|position| source.fanout.endpoint_data(position).is_none()));
     assert!(source.fanout.endpoint_data(65).is_some());
     assert_eq!(
         source
@@ -795,7 +795,10 @@ fn full_records_are_byte_bounded_and_capture_never_fabricates_act() {
     assert!(source.ledger.charged <= BYTE_LIMIT);
     source.ledger.expire(&mut source.fanout, now + LIFETIME);
     assert_eq!(source.ledger.live, 0);
-    assert_eq!(source.fanout.endpoint_data_count(), 0);
+    assert!(
+        (0..source.ledger.next_sequence)
+            .all(|position| source.fanout.endpoint_data(position).is_none())
+    );
     assert_eq!(
         source.admit(&fixture(0, 0, 1, 0, b""), now + LIFETIME, 0),
         Err(Error::Expired)

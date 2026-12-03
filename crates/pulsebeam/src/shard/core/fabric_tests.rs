@@ -2111,7 +2111,10 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     use crate::route::fabric::local::{
         RepairAdmission, RepairFragment, RepairQueue, RepairRequest,
     };
-    let target = branch.repair_target(receiver_handle, receiver.branch);
+    let target = branch.repair_target(
+        execution.runtime.fabric_subscriber(receiver_handle),
+        receiver.branch,
+    );
     let request = RepairRequest {
         fragment: RepairFragment {
             unit_seq: unit.unit_seq,

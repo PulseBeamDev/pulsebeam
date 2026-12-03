@@ -1,9 +1,20 @@
-//! Shard-owned Fabric fanout for endpoint, shard and authenticated relay input.
+//! Source-scoped fanout for canonical media.
 //! Local branch queues carry positions into one immutable packet store.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 
+use crate::distribution::{ChildPort, Cursor, CursorPosition, Retained};
+pub use crate::media::dependency::BasePacket;
+pub use crate::media::emission::Emission;
+use crate::media::{
+    dependency::{
+        DecodeTargetSample, DependencyEvidence, StreamFacts, dd_structure, qualify_h264_base,
+        vp9_projection,
+    },
+    fate::MediaFate,
+    repair::Repairs,
+};
 #[cfg(test)]
 use pulsebeam_core::fabric::FabricPacket;
 use pulsebeam_core::{
@@ -14,30 +25,19 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
-use pulsebeam_fabric::distribution::{ChildPort, Cursor, CursorPosition, Retained};
-pub(crate) use pulsebeam_fabric::media::dependency::BasePacket;
-pub use pulsebeam_fabric::media::emission::Emission;
-use pulsebeam_fabric::media::{
-    dependency::{
-        DecodeTargetSample, DependencyEvidence, StreamFacts, dd_structure, qualify_h264_base,
-        vp9_projection,
-    },
-    fate::MediaFate,
-    repair::Repairs,
-};
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
-use crate::keys::ParticipantHandle;
-use pulsebeam_fabric::wan::{
+use crate::distribution::Subscriber;
+use crate::wan::{
     live::{LiveAdmissions, LiveOffer, LiveWork, POSITIONS, Transit},
     relay::OfferReport,
     repair::{Demand, MAX_REPAIR_LIFETIME},
 };
 
 mod reliable;
-use pulsebeam_fabric::media::reliable::{ChildCohort, PortNotice, ReceiverObligation};
-pub(crate) use pulsebeam_fabric::media::{
+use crate::media::reliable::{ChildCohort, PortNotice, ReceiverObligation};
+pub use crate::media::{
     expectation::{DataExpectation, PropagationOutcome},
     reliable::{
         DeliveryOutcome, DeliveryReport, ExpectationAdmission, ExpectationError, ExpectationWrite,
@@ -45,43 +45,43 @@ pub(crate) use pulsebeam_fabric::media::{
     },
     repair::{RepairAdmission, RepairFragment, RepairRequest},
 };
-pub(crate) use reliable::PropagationStep;
+pub use reliable::PropagationStep;
 
 slotmap::new_key_type! {
     pub struct FabricBranchHandle;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RepairTarget {
-    pub(crate) branch: FabricBranchHandle,
-    pub(crate) destination: ParticipantHandle,
-    pub(crate) incarnation: NonZeroU64,
+pub struct RepairTarget {
+    pub branch: FabricBranchHandle,
+    pub destination: Subscriber,
+    pub incarnation: NonZeroU64,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RepairWork {
-    pub(crate) due: Instant,
-    pub(crate) expires: Instant,
-    pub(crate) target: RepairTarget,
-    pub(crate) request: RepairRequest,
-    pub(crate) queued: bool,
+pub struct RepairWork {
+    pub due: Instant,
+    pub expires: Instant,
+    pub target: RepairTarget,
+    pub request: RepairRequest,
+    pub queued: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RepairQueue {
+pub enum RepairQueue {
     Queued,
     Backpressured,
     Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DataHandoff {
-    pub(crate) written: bool,
-    pub(crate) completed: Option<RepairRequest>,
+pub struct DataHandoff {
+    pub written: bool,
+    pub completed: Option<RepairRequest>,
 }
 
-pub use pulsebeam_fabric::wan::OwnedPacket;
-pub(crate) enum DataWrite {
+pub use crate::wan::OwnedPacket;
+pub enum DataWrite {
     Written,
     Rejected,
     Deferred,
@@ -97,15 +97,15 @@ impl From<bool> for DataWrite {
     }
 }
 
-pub use pulsebeam_fabric::wan::live::PacketView;
+pub use crate::wan::live::PacketView;
 
-pub(crate) struct DataOffer<'a> {
-    pub(crate) sequence: u64,
-    pub(crate) packet: PacketView<'a>,
-    pub(crate) repair: Option<RepairRequest>,
+pub struct DataOffer<'a> {
+    pub sequence: u64,
+    pub packet: PacketView<'a>,
+    pub repair: Option<RepairRequest>,
 }
 
-pub(crate) struct DataAdmission<'a> {
+pub struct DataAdmission<'a> {
     branch: &'a mut Branch,
     sequence: u64,
     request: Option<RepairRequest>,
@@ -113,7 +113,7 @@ pub(crate) struct DataAdmission<'a> {
 }
 
 impl DataAdmission<'_> {
-    pub(crate) fn settle(self, result: DataWrite) -> Option<DataHandoff> {
+    pub fn settle(self, result: DataWrite) -> Option<DataHandoff> {
         let Self {
             branch,
             sequence,
@@ -147,28 +147,28 @@ pub struct OutputEvidence {
     pub entry: bool,
     pub reset_after: Option<u64>,
     pub dd: Option<(u64, Qualified)>,
-    pub(crate) output_position: u64,
-    pub(crate) marker: bool,
-    pub(crate) ingress: Option<NonZeroU64>,
-    pub(crate) capture: Option<pulsebeam_clock::deadline::Timing>,
-    pub(crate) sender_ntp: Option<u64>,
+    pub output_position: u64,
+    pub marker: bool,
+    pub ingress: Option<NonZeroU64>,
+    pub capture: Option<pulsebeam_clock::deadline::Timing>,
+    pub sender_ntp: Option<u64>,
 }
 
-pub(crate) struct RtpOffer<'a> {
-    pub(crate) sequence: u64,
-    pub(crate) packet: PacketView<'a>,
-    pub(crate) evidence: OutputEvidence,
+pub struct RtpOffer<'a> {
+    pub sequence: u64,
+    pub packet: PacketView<'a>,
+    pub evidence: OutputEvidence,
     expires: Instant,
 }
 
-pub(crate) struct OwnedRtpOffer {
-    pub(crate) packet: OwnedPacket,
-    pub(crate) evidence: OutputEvidence,
-    pub(crate) expires: Instant,
+pub struct OwnedRtpOffer {
+    pub packet: OwnedPacket,
+    pub evidence: OutputEvidence,
+    pub expires: Instant,
 }
 
 impl RtpOffer<'_> {
-    pub(crate) fn into_owned(self) -> OwnedRtpOffer {
+    pub fn into_owned(self) -> OwnedRtpOffer {
         OwnedRtpOffer {
             packet: self.packet.into_owned(),
             evidence: self.evidence,
@@ -179,13 +179,13 @@ impl RtpOffer<'_> {
 
 /// Only an admitted RTC write consumes the front item. Dropping the
 /// reservation leaves both the shared image and the branch position intact.
-pub(crate) struct RtpAdmission<'a> {
+pub struct RtpAdmission<'a> {
     queue: &'a mut Cursor<Queued>,
     receipt: RtpReceipt,
 }
 
 impl RtpAdmission<'_> {
-    pub(crate) fn accept(self) {
+    pub fn accept(self) {
         let accepted = self.receipt.accept(self.queue);
         debug_assert!(
             accepted,
@@ -193,15 +193,15 @@ impl RtpAdmission<'_> {
         );
     }
 
-    pub(crate) fn into_receipt(self) -> RtpReceipt {
+    pub fn into_receipt(self) -> RtpReceipt {
         self.receipt
     }
 }
 
 /// Acknowledges one retained position on this fanout's exact branch incarnation.
-pub(crate) struct RtpReceipt {
+pub struct RtpReceipt {
     branch: FabricBranchHandle,
-    destination: ParticipantHandle,
+    destination: Subscriber,
     position: CursorPosition,
     capture_arrival: Option<Instant>,
     ready_at: Option<std::time::Instant>,
@@ -248,7 +248,7 @@ struct FrameReservation {
 }
 
 const QUEUE_PACKETS: usize = 32;
-pub(crate) use pulsebeam_fabric::wan::live::{MAX_AGE, MAX_BRANCHES};
+pub use crate::wan::live::{MAX_AGE, MAX_BRANCHES};
 const DD_REORDER_WAIT: Duration = Duration::from_millis(40);
 const DD_REORDER_POSITIONS: u64 = 16;
 
@@ -270,13 +270,13 @@ pub struct Offers {
     pub omitted: usize,
     pub suspended: usize,
     pub awaiting_entry: usize,
-    pub(crate) dd_structure: Option<StreamFacts>,
-    pub(crate) dd_sample: DecodeTargetSample,
-    pub(crate) admitted_endpoint: Option<(u64, usize)>,
+    pub dd_structure: Option<StreamFacts>,
+    pub dd_sample: DecodeTargetSample,
+    pub admitted_endpoint: Option<(u64, usize)>,
 }
 
 impl Offers {
-    pub(crate) fn record(&mut self, outcome: LiveOffer) {
+    pub fn record(&mut self, outcome: LiveOffer) {
         let count = match outcome {
             LiveOffer::Enqueued => &mut self.enqueued,
             LiveOffer::Refused => &mut self.full,
@@ -310,7 +310,7 @@ pub struct SourceFanout {
     expectations: Option<Box<reliable::Expectations>>,
 }
 
-pub(crate) enum ViewerDemand<Branch> {
+pub enum ViewerDemand<Branch> {
     Unauthorized,
     Include,
     Staged {
@@ -372,16 +372,16 @@ enum OfferOrigin {
     },
 }
 
-pub(crate) struct NetworkOffer {
-    pub(crate) arrival: Instant,
-    pub(crate) position: u64,
-    pub(crate) ingress: NonZeroU64,
-    pub(crate) omitted: Option<OmissionRun>,
-    pub(crate) packet: OwnedPacket,
+pub struct NetworkOffer {
+    pub arrival: Instant,
+    pub position: u64,
+    pub ingress: NonZeroU64,
+    pub omitted: Option<OmissionRun>,
+    pub packet: OwnedPacket,
 }
 
 struct Branch {
-    destination: ParticipantHandle,
+    destination: Subscriber,
     admissions: LiveAdmissions,
     repairs: Option<Box<Repairs>>,
     queue: Cursor<Queued>,
@@ -414,7 +414,7 @@ struct Queued {
 
 impl Branch {
     fn new(
-        destination: ParticipantHandle,
+        destination: Subscriber,
         filter: Option<Box<FilteredBranch>>,
         qualified_whole: bool,
     ) -> Self {
@@ -435,7 +435,7 @@ impl Branch {
 }
 
 impl SourceFanout {
-    pub(crate) fn emission(&self) -> Emission {
+    pub fn emission(&self) -> Emission {
         self.emission
     }
 
@@ -454,7 +454,7 @@ impl SourceFanout {
 
     pub fn install_branch(
         &mut self,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         receiver: Emission,
     ) -> Option<FabricBranchHandle> {
         self.install(destination, receiver, None)
@@ -464,7 +464,7 @@ impl SourceFanout {
     /// must already qualify decoder initialization and codec unit boundaries.
     pub fn install_filtered_branch(
         &mut self,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         receiver: Emission,
         target: DecodeTarget,
     ) -> Option<FabricBranchHandle> {
@@ -480,7 +480,7 @@ impl SourceFanout {
 
     fn install(
         &mut self,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         receiver: Emission,
         filter: Option<Box<FilteredBranch>>,
     ) -> Option<FabricBranchHandle> {
@@ -519,11 +519,11 @@ impl SourceFanout {
 
     /// Replace a caller-identified uncommitted WAN VP9 candidate, never the
     /// committed output. The new handle must qualify the prefix for its own target.
-    pub(crate) fn restage_wan_vp9_branch(
+    pub fn restage_wan_vp9_branch(
         &mut self,
         now: Instant,
         previous: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         target: DecodeTarget,
         permits: impl FnOnce(NonZeroU64) -> bool,
     ) -> Option<FabricBranchHandle> {
@@ -595,7 +595,7 @@ impl SourceFanout {
         Some(replacement)
     }
 
-    pub(crate) fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
+    pub fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
         Some(
             self.branches
                 .get(branch)?
@@ -605,14 +605,11 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn viewer_projection(
+    pub fn viewer_projection(
         &self,
-        mut viewer: impl FnMut(
-            ParticipantHandle,
-            FabricBranchHandle,
-        ) -> ViewerDemand<FabricBranchHandle>,
-    ) -> Option<pulsebeam_fabric::media::target_demand::Projection> {
-        use pulsebeam_fabric::media::target_demand::Projection;
+        mut viewer: impl FnMut(Subscriber, FabricBranchHandle) -> ViewerDemand<FabricBranchHandle>,
+    ) -> Option<crate::media::target_demand::Projection> {
+        use crate::media::target_demand::Projection;
         let context = self
             .evidence
             .as_ref()
@@ -661,9 +658,7 @@ impl SourceFanout {
             .reduce(Projection::union)
     }
 
-    pub(crate) fn destinations(
-        &self,
-    ) -> impl Iterator<Item = (FabricBranchHandle, ParticipantHandle)> + '_ {
+    pub fn destinations(&self) -> impl Iterator<Item = (FabricBranchHandle, Subscriber)> + '_ {
         self.branches
             .iter()
             .map(|(handle, branch)| (handle, branch.destination))
@@ -674,19 +669,19 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         expectation: DataExpectation,
-        mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> bool,
+        mut eligible: impl FnMut(FabricBranchHandle, Subscriber) -> bool,
     ) -> Result<ExpectationAdmission, ExpectationError> {
         self.accept_data_expectation_until(now, None, expectation, |key, destination| {
             eligible(key, destination).then_some(NonZeroU64::MIN)
         })
     }
 
-    pub(crate) fn accept_data_expectation_until(
+    pub fn accept_data_expectation_until(
         &mut self,
         now: Instant,
         source_deadline: Option<Instant>,
         expectation: DataExpectation,
-        eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
+        eligible: impl FnMut(FabricBranchHandle, Subscriber) -> Option<NonZeroU64>,
     ) -> Result<ExpectationAdmission, ExpectationError> {
         self.accept_data_cohort(
             now,
@@ -698,12 +693,12 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn accept_data_cohort(
+    pub fn accept_data_cohort(
         &mut self,
         now: Instant,
         source_deadline: Option<Instant>,
         expectation: DataExpectation,
-        mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
+        mut eligible: impl FnMut(FabricBranchHandle, Subscriber) -> Option<NonZeroU64>,
         shards: impl FnOnce() -> Vec<ChildCohort>,
         observe_reclaimed: impl FnMut(u64),
     ) -> Result<ExpectationAdmission, ExpectationError> {
@@ -726,18 +721,13 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn permits_child_data(
-        &self,
-        now: Instant,
-        unit: DataExpectation,
-        port: ChildPort,
-    ) -> bool {
+    pub fn permits_child_data(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
         self.expectations
             .as_ref()
             .is_some_and(|expectations| expectations.has_child_port(now, unit, port))
     }
 
-    pub(crate) fn record_child_receipt(
+    pub fn record_child_receipt(
         &mut self,
         now: Instant,
         port: ChildPort,
@@ -752,7 +742,7 @@ impl SourceFanout {
             .record_child_port_receipt(now, port, unit, receiver)
     }
 
-    pub(crate) fn child_repair_window(
+    pub fn child_repair_window(
         &self,
         now: Instant,
         port: ChildPort,
@@ -767,7 +757,7 @@ impl SourceFanout {
             .child_port_repair_window(now, port, receiver, fragment)
     }
 
-    pub(crate) fn send_initial_shard_notices(
+    pub fn send_initial_child_notices(
         &mut self,
         now: Instant,
         unit: DataExpectation,
@@ -778,15 +768,11 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn shard_notice_deadline(&self) -> Option<Instant> {
+    pub fn child_notice_deadline(&self) -> Option<Instant> {
         self.expectations.as_ref()?.notice_deadline()
     }
 
-    pub(crate) fn tick_shard_notice(
-        &mut self,
-        now: Instant,
-        send: impl FnOnce(PortNotice<'_>) -> bool,
-    ) {
+    pub fn tick_child_notice(&mut self, now: Instant, send: impl FnOnce(PortNotice<'_>) -> bool) {
         if let Some(expectations) = &mut self.expectations {
             expectations.tick_notice(now, send);
         }
@@ -799,7 +785,7 @@ impl SourceFanout {
         now: Instant,
         unit_seq: u64,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         write_authorized: impl FnOnce(DataExpectation) -> Option<T>,
     ) -> Option<T> {
         if !self.authorizes(branch, destination) {
@@ -812,7 +798,7 @@ impl SourceFanout {
         write_authorized(expected)
     }
 
-    pub(crate) fn repair_until(
+    pub fn repair_until(
         &self,
         now: Instant,
         target: RepairTarget,
@@ -829,7 +815,7 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn has_media_position(&self, sequence: u64) -> bool {
+    pub fn has_media_position(&self, sequence: u64) -> bool {
         !self.fenced
             && self.emission.profile() != Profile::Data
             && self
@@ -838,7 +824,7 @@ impl SourceFanout {
                 .is_some_and(|frozen| frozen.live_arrival.is_some())
     }
 
-    pub(crate) fn cached_peer_base(
+    pub fn cached_peer_base(
         &self,
         sequence: u64,
         ingress: Option<NonZeroU64>,
@@ -850,7 +836,7 @@ impl SourceFanout {
         self.cached_peer_media(sequence, ingress, now)
     }
 
-    pub(crate) fn cached_peer_media(
+    pub fn cached_peer_media(
         &self,
         sequence: u64,
         ingress: Option<NonZeroU64>,
@@ -869,7 +855,7 @@ impl SourceFanout {
             .then_some((&frozen.packet, expires))
     }
 
-    pub(crate) fn cached_data_position(
+    pub fn cached_data_position(
         &self,
         fragment: RepairFragment,
         fragment_count: u16,
@@ -900,7 +886,7 @@ impl SourceFanout {
         matches.next().is_none().then_some(sequence)
     }
 
-    pub(crate) fn cached_peer_data(
+    pub fn cached_peer_data(
         &self,
         sequence: u64,
         fragment: RepairFragment,
@@ -918,7 +904,7 @@ impl SourceFanout {
         ))
     }
 
-    pub(crate) fn pending_repair_until(
+    pub fn pending_repair_until(
         &self,
         now: Instant,
         target: RepairTarget,
@@ -933,16 +919,12 @@ impl SourceFanout {
         (now < deadline).then_some(deadline)
     }
 
-    pub(crate) fn arm_network_repair(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
+    pub fn arm_network_repair(&mut self, target: RepairTarget, request: RepairRequest) -> bool {
         self.data_repairs(target)
             .is_some_and(|repairs| repairs.arm_network_repair(request))
     }
 
-    pub(crate) fn request_data_repair(
+    pub fn request_data_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -975,11 +957,7 @@ impl SourceFanout {
             .filter(|repairs| repairs.incarnation() == target.incarnation)
     }
 
-    pub(crate) fn cancel_data_repair(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
+    pub fn cancel_data_repair(&mut self, target: RepairTarget, request: RepairRequest) -> bool {
         self.data_repairs(target)
             .is_some_and(|repairs| repairs.cancel(request))
     }
@@ -1020,7 +998,7 @@ impl SourceFanout {
                 .is_some_and(|repairs| repairs.handoff(now, request, sequence, write_authorized))
     }
 
-    pub(crate) fn next_data_repair_expiry(&self) -> Option<(Instant, RepairTarget, RepairRequest)> {
+    pub fn next_data_repair_expiry(&self) -> Option<(Instant, RepairTarget, RepairRequest)> {
         self.branches
             .iter()
             .filter_map(|(branch, bound)| {
@@ -1036,7 +1014,7 @@ impl SourceFanout {
             .min_by_key(|(expires, _, request)| (*expires, request.id))
     }
 
-    pub(crate) fn next_data_repair(&self) -> Option<RepairWork> {
+    pub fn next_data_repair(&self) -> Option<RepairWork> {
         self.branches
             .iter()
             .filter_map(|(branch, bound)| {
@@ -1057,18 +1035,13 @@ impl SourceFanout {
             .min_by_key(|work| (work.due, work.request.id))
     }
 
-    pub(crate) fn defer_data_repair(&mut self, now: Instant, work: RepairWork) {
+    pub fn defer_data_repair(&mut self, now: Instant, work: RepairWork) {
         if let Some(repairs) = self.data_repairs(work.target) {
             repairs.defer(now, work.request);
         }
     }
 
-    pub(crate) fn claim_live_data(
-        &mut self,
-        now: Instant,
-        fragment: RepairFragment,
-        sequence: u64,
-    ) {
+    pub fn claim_live_data(&mut self, now: Instant, fragment: RepairFragment, sequence: u64) {
         let Some(expectations) = &self.expectations else {
             return;
         };
@@ -1093,16 +1066,12 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn repair_is_queued(
-        &mut self,
-        target: RepairTarget,
-        request: RepairRequest,
-    ) -> bool {
+    pub fn repair_is_queued(&mut self, target: RepairTarget, request: RepairRequest) -> bool {
         self.data_repairs(target)
             .is_some_and(|repairs| repairs.is_queued(request))
     }
 
-    pub(crate) fn claim_live_repair(
+    pub fn claim_live_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1123,7 +1092,7 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn enqueue_data_repair(
+    pub fn enqueue_data_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1149,7 +1118,7 @@ impl SourceFanout {
         self.enqueue_known_repair(now, target, request, sequence, hops, None)
     }
 
-    pub(crate) fn enqueue_network_repair(
+    pub fn enqueue_network_repair(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1167,7 +1136,7 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn enqueue_repair_image(
+    pub fn enqueue_repair_image(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1312,11 +1281,11 @@ impl SourceFanout {
     }
 
     #[cfg(test)]
-    pub(crate) fn admit_data<W: Into<DataWrite>>(
+    pub fn admit_data<W: Into<DataWrite>>(
         &mut self,
         now: Instant,
         handle: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         current_incarnation: Option<NonZeroU64>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'_>, Option<RepairRequest>) -> W,
@@ -1326,11 +1295,11 @@ impl SourceFanout {
         admission.settle(write(offer.sequence, offer.packet, offer.repair).into())
     }
 
-    pub(crate) fn prepare_data(
+    pub fn prepare_data(
         &mut self,
         now: Instant,
         handle: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         current_incarnation: Option<NonZeroU64>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
     ) -> Option<(DataOffer<'_>, DataAdmission<'_>)> {
@@ -1402,16 +1371,16 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn data_propagation_deadline(&self) -> Option<Instant> {
+    pub fn data_propagation_deadline(&self) -> Option<Instant> {
         self.expectations.as_ref()?.deadline()
     }
 
-    pub(crate) fn tick_data_propagation(
+    pub fn tick_data_propagation(
         &mut self,
         now: Instant,
         write: impl FnOnce(
             FabricBranchHandle,
-            ParticipantHandle,
+            Subscriber,
             DataExpectation,
             NonZeroU64,
         ) -> ExpectationWrite,
@@ -1433,12 +1402,12 @@ impl SourceFanout {
             })
     }
 
-    pub(crate) fn settle_data_propagation(
+    pub fn settle_data_propagation(
         &mut self,
         now: Instant,
         unit: DataExpectation,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         outcome: PropagationOutcome,
     ) -> bool {
         self.authorizes(branch, destination)
@@ -1448,12 +1417,12 @@ impl SourceFanout {
                 .is_some_and(|ledger| ledger.settle(now, unit, (branch, destination), outcome))
     }
 
-    pub(crate) fn record_data_receipt(
+    pub fn record_data_receipt(
         &mut self,
         now: Instant,
         unit: DataExpectation,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         branch_incarnation: NonZeroU64,
     ) -> Option<ReceiptAcceptance> {
         if !self.authorizes(branch, destination) {
@@ -1467,11 +1436,11 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn data_delivery_deadline(&self) -> Option<Instant> {
+    pub fn data_delivery_deadline(&self) -> Option<Instant> {
         self.expectations.as_ref()?.delivery_deadline()
     }
 
-    pub(crate) fn tick_data_delivery(
+    pub fn tick_data_delivery(
         &mut self,
         now: Instant,
         write: impl FnOnce(DeliveryReport) -> ExpectationWrite,
@@ -1479,15 +1448,15 @@ impl SourceFanout {
         self.expectations.as_mut()?.tick_delivery(now, write)
     }
 
-    pub(crate) fn branch_for(&self, destination: ParticipantHandle) -> Option<FabricBranchHandle> {
+    pub fn branch_for(&self, destination: Subscriber) -> Option<FabricBranchHandle> {
         self.branches
             .iter()
             .find_map(|(handle, branch)| (branch.destination == destination).then_some(handle))
     }
 
-    pub(crate) fn branch_for_target(
+    pub fn branch_for_target(
         &self,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         target: Option<DecodeTarget>,
     ) -> Option<FabricBranchHandle> {
         self.branches.iter().find_map(|(handle, branch)| {
@@ -1501,16 +1470,12 @@ impl SourceFanout {
         })
     }
 
-    pub fn retain_destinations(&mut self, mut authorized: impl FnMut(ParticipantHandle) -> bool) {
+    pub fn retain_destinations(&mut self, mut authorized: impl FnMut(Subscriber) -> bool) {
         self.branches
             .retain(|_, branch| authorized(branch.destination));
     }
 
-    pub(crate) fn authorizes(
-        &self,
-        handle: FabricBranchHandle,
-        destination: ParticipantHandle,
-    ) -> bool {
+    pub fn authorizes(&self, handle: FabricBranchHandle, destination: Subscriber) -> bool {
         !self.fenced
             && self
                 .branches
@@ -1518,10 +1483,10 @@ impl SourceFanout {
                 .is_some_and(|branch| branch.destination == destination)
     }
 
-    pub(crate) fn lose_output_context(
+    pub fn lose_output_context(
         &mut self,
         handle: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
     ) -> bool {
         if !self.authorizes(handle, destination) || self.evidence.is_none() {
             return false;
@@ -1535,10 +1500,10 @@ impl SourceFanout {
         branch.reset_dd_output(self.high)
     }
 
-    pub(crate) fn awaiting_entry(
+    pub fn awaiting_entry(
         &self,
-        mut authorized: impl FnMut(FabricBranchHandle, ParticipantHandle) -> bool,
-    ) -> Option<(FabricBranchHandle, ParticipantHandle)> {
+        mut authorized: impl FnMut(FabricBranchHandle, Subscriber) -> bool,
+    ) -> Option<(FabricBranchHandle, Subscriber)> {
         if self.fenced {
             return None;
         }
@@ -1570,7 +1535,7 @@ impl SourceFanout {
         self.publish(now, arrival, sequence, packet, None)
     }
 
-    pub(crate) fn publish(
+    pub fn publish(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -1588,11 +1553,11 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn has_media_identity(&self) -> bool {
+    pub fn has_media_identity(&self) -> bool {
         self.media_identity.is_some()
     }
 
-    pub(crate) fn bind_media_identity(&mut self, identity: MediaIdentity) -> bool {
+    pub fn bind_media_identity(&mut self, identity: MediaIdentity) -> bool {
         if self.fenced
             || self.high.is_some()
             || self.media_identity.is_some()
@@ -1604,7 +1569,7 @@ impl SourceFanout {
         true
     }
 
-    pub(crate) fn admit_media_copy(
+    pub fn admit_media_copy(
         &mut self,
         now: Instant,
         arrival: std::time::Instant,
@@ -1638,7 +1603,7 @@ impl SourceFanout {
         Ok(admitted)
     }
 
-    pub(crate) fn publish_endpoint_media(
+    pub fn publish_endpoint_media(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -1673,7 +1638,7 @@ impl SourceFanout {
         self.branches.clear();
     }
 
-    pub(crate) fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
+    pub fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
         debug_assert!(self.emission.accepts(&packet));
         debug_assert!(self.fates.get(&sequence).is_none());
         self.fates.insert(
@@ -1693,22 +1658,14 @@ impl SourceFanout {
         );
     }
 
-    pub(crate) fn endpoint_data(&self, sequence: u64) -> Option<&OwnedPacket> {
+    pub fn endpoint_data(&self, sequence: u64) -> Option<&OwnedPacket> {
         self.fates
             .get(&sequence)
             .filter(|frozen| frozen.endpoint_original)
             .map(|frozen| &frozen.packet)
     }
 
-    #[cfg(test)]
-    pub(crate) fn endpoint_data_count(&self) -> usize {
-        self.fates
-            .range(..)
-            .filter(|(_, entry)| entry.endpoint_original)
-            .count()
-    }
-
-    pub(crate) fn release_endpoint_data(&mut self, sequence: u64) {
+    pub fn release_endpoint_data(&mut self, sequence: u64) {
         if let Some(frozen) = self.fates.get_mut(&sequence) {
             // Endpoint unit closure revokes live and repair work for this original.
             if frozen.endpoint_original {
@@ -1722,7 +1679,7 @@ impl SourceFanout {
             .retire_before(oldest, |fate| fate.endpoint_original);
     }
 
-    pub(crate) fn offer_retained_data(
+    pub fn offer_retained_data(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -2037,7 +1994,7 @@ impl SourceFanout {
         report
     }
 
-    pub(crate) fn publish_network(
+    pub fn publish_network(
         &mut self,
         now: Instant,
         offer: NetworkOffer,
@@ -2058,7 +2015,7 @@ impl SourceFanout {
     }
 
     #[cfg(test)]
-    pub(crate) fn offer_bound_network(
+    pub fn offer_bound_network(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -2080,7 +2037,7 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn attach_sender_ntp(&mut self, sequence: u64, arrival: Instant, ntp: u64) {
+    pub fn attach_sender_ntp(&mut self, sequence: u64, arrival: Instant, ntp: u64) {
         if let Some(frozen) = self.fates.get_mut(&sequence)
             && frozen.live_arrival == Some(arrival)
             && frozen.live_ingress.is_none()
@@ -2090,7 +2047,7 @@ impl SourceFanout {
         }
     }
 
-    pub(crate) fn attach_network_capture(
+    pub fn attach_network_capture(
         &mut self,
         sequence: u64,
         ingress: NonZeroU64,
@@ -2107,7 +2064,7 @@ impl SourceFanout {
     }
 
     #[cfg(test)]
-    pub(crate) fn offer_network(
+    pub fn offer_network(
         &mut self,
         now: Instant,
         arrival: Instant,
@@ -2136,13 +2093,13 @@ impl SourceFanout {
         self.offer_bound_network(now, arrival, sequence, ingress, packet, None)
     }
 
-    pub(crate) fn live_sequence_anchor(&self, now: Instant) -> Option<u64> {
+    pub fn live_sequence_anchor(&self, now: Instant) -> Option<u64> {
         let high = self.high?;
         (!self.fenced && self.fates.get(&high).is_some_and(|frozen| frozen.live(now)))
             .then_some(high)
     }
 
-    pub(crate) fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {
+    pub fn transit(&self, sequence: u64, hops: u8) -> Option<Transit<'_>> {
         let frozen = self.fates.get(&sequence)?;
         Some(Transit {
             sender_ntp: frozen.sender_ntp,
@@ -2161,7 +2118,7 @@ impl SourceFanout {
         &'a mut self,
         now: Instant,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         write: impl FnOnce(u64, PacketView<'a>) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         self.admit_with_evidence(
@@ -2177,7 +2134,7 @@ impl SourceFanout {
         &'a mut self,
         now: Instant,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
         write: impl FnOnce(u64, PacketView<'a>, OutputEvidence) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
@@ -2189,11 +2146,11 @@ impl SourceFanout {
         Ok(Some(result))
     }
 
-    pub(crate) fn prepare_rtp(
+    pub fn prepare_rtp(
         &mut self,
         now: Instant,
         handle: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
     ) -> Option<(RtpOffer<'_>, RtpAdmission<'_>)> {
         let branch = self.branches.get_mut(handle)?;
@@ -2305,14 +2262,14 @@ impl SourceFanout {
         ))
     }
 
-    pub(crate) fn accept_rtp(&mut self, receipt: RtpReceipt) -> bool {
+    pub fn accept_rtp(&mut self, receipt: RtpReceipt) -> bool {
         self.branches
             .get_mut(receipt.branch)
             .filter(|branch| branch.destination == receipt.destination)
             .is_some_and(|branch| receipt.accept(&mut branch.queue))
     }
 
-    pub(crate) fn discard_whole_rtp(&mut self, receipt: RtpReceipt) -> bool {
+    pub fn discard_whole_rtp(&mut self, receipt: RtpReceipt) -> bool {
         self.branches
             .get_mut(receipt.branch)
             .filter(|branch| branch.destination == receipt.destination && !branch.requires_dd())
@@ -2324,7 +2281,7 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         branch: FabricBranchHandle,
-        destination: ParticipantHandle,
+        destination: Subscriber,
     ) -> Option<PacketView<'_>> {
         self.admit(now, branch, destination, |_, packet| {
             Ok::<_, std::convert::Infallible>(packet)

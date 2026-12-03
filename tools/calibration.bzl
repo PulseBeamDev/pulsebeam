@@ -43,8 +43,8 @@ calibration_sources = rule(
     },
 )
 
-def sfu_variant_sources(srcs):
-    for variant in VARIANTS:
+def calibration_variant_sources(srcs, variants):
+    for variant in variants:
         name = "calibration-" + variant
         calibration_sources(name = name, variant = variant, srcs = srcs, testonly = True, tags = ["manual"])
         for group in ["sources", "compile_data", "root", "provenance"]:

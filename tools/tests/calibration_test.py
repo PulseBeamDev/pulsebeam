@@ -80,9 +80,9 @@ class CalibrationContract(unittest.TestCase):
         self.assertEqual(CALIBRATE.classify("materialization", "materialization", {"failure": "exit", "exit_status": 101}, events)["classification"], "infrastructure-failure")
 
     def test_finite_transforms_match_once_and_preserve_other_sources(self):
-        owner = ROOT / "crates/pulsebeam"
         for variant, (path, before, after) in TRANSFORM.TRANSFORMS.items():
-            original = (owner / path).read_bytes()
+            owner = "pulsebeam-fabric" if variant == "local-fanout" else "pulsebeam"
+            original = (ROOT / "crates" / owner / path).read_bytes()
             changed = TRANSFORM.transform(variant, path, original)
             self.assertNotEqual(original, changed)
             self.assertEqual(changed, original.replace(before.encode(), after.encode(), 1))
@@ -97,7 +97,7 @@ class CalibrationContract(unittest.TestCase):
             variant = "local-fanout"
             site = TRANSFORM.TRANSFORMS[variant][0]
             entries = []
-            for relative, data in [(site, (ROOT / "crates/pulsebeam" / site).read_bytes()), ("src/lib.rs", b"mod shard;"), ("README.md", b"compile data")]:
+            for relative, data in [(site, (ROOT / "crates/pulsebeam-fabric" / site).read_bytes()), ("src/lib.rs", b"mod media;"), ("README.md", b"compile data")]:
                 source = root / "original" / relative
                 source.parent.mkdir(parents=True, exist_ok=True)
                 source.write_bytes(data)

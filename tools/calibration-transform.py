@@ -5,12 +5,12 @@ import json
 from pathlib import Path
 
 TRANSFORMS = {
-    "local-fanout": ("src/route/fabric/local.rs",
+    "local-fanout": ("src/media/fanout.rs",
                      "for branch in self.branches.values_mut() {\n            branch.discard_stale(now, &self.fates, |_| true);",
                      "for branch in self.branches.values_mut().take(1) {\n            branch.discard_stale(now, &self.fates, |_| true);"),
     "remote-fanout": ("src/shard/router.rs",
-                      "for destination in destinations {\n                if ordered.is_some_and(|unit| {",
-                      "for destination in destinations.iter_mut().take(1) {\n                if ordered.is_some_and(|unit| {"),
+                      "for (&port, destination) in destinations {\n                if ordered.is_some_and(|unit|",
+                      "for (&port, destination) in destinations.iter_mut().take(1) {\n                if ordered.is_some_and(|unit|"),
     "materialization": ("src/control/controller.rs",
                         "let observation = match owned_receipt {\n            Some(mut receipt) => InstallObservation::Rtc {",
                         "let observation = match owned_receipt {\n"

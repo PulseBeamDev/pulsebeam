@@ -1,9 +1,10 @@
+load("//tools:calibration.bzl", "calibration_variant_sources")
 load("@crates//:defs.bzl", "crate_edition")
 load("@rules_rust//cargo:defs.bzl", "cargo_toml_env_vars", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_test", "rustfmt_test")
 
 package(default_visibility = ["//visibility:public"])
-exports_files(["Cargo.toml", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs", "src/wan/protection.rs"])
+exports_files(["Cargo.toml", "src/media/fanout.rs", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs", "src/wan/protection.rs"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 
@@ -15,16 +16,24 @@ FABRIC_VARIANTS = {
     "pulsebeam-fabric-sim": ("//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim"),
 }
 
+SRCS = glob(["src/**/*.rs"])
+calibration_variant_sources(SRCS, ["local-fanout"])
+
 [rust_library(
     name = target,
     crate_name = "pulsebeam_fabric",
-    crate_root = "src/lib.rs",
-    srcs = glob(["src/**/*.rs"]),
+    crate_root = ":calibration-local-fanout-root" if mutant else "src/lib.rs",
+    srcs = [":calibration-local-fanout-sources"] if mutant else SRCS,
+    testonly = mutant,
+    tags = ["manual"] if mutant else [],
     edition = crate_edition(),
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
-    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "//crates/pulsebeam-queue", "@crates//:metrics", "@crates//:serde", "@crates//:serde_json", "@crates//:tracing", "@crates//:vstd"],
-) for target, (core, runtime) in FABRIC_VARIANTS.items()]
+    deps = [core, runtime, "//crates/pulsebeam-clock", "//crates/pulsebeam-link", "//crates/pulsebeam-proto", "//crates/pulsebeam-queue", "@crates//:metrics", "@crates//:serde", "@crates//:serde_json", "@crates//:slotmap", "@crates//:tracing", "@crates//:vstd"],
+) for target, (core, runtime), mutant in [
+    (target, deps, False)
+    for target, deps in FABRIC_VARIANTS.items()
+] + [("pulsebeam-fabric-sim-local-fanout", FABRIC_VARIANTS["pulsebeam-fabric-sim"], True)]]
 
 rust_test(
     name = "local_tests",

@@ -83,8 +83,8 @@ mod tests {
         },
         fabric::{Extension, ExtensionKind, FabricPacket, Header, Profile, wan::Window},
     };
+    use pulsebeam_fabric::distribution::Subscriber;
     use pulsebeam_link::{FabricIngress, FabricPurpose, NodeRouteKey};
-    use slotmap::SlotMap;
 
     use super::*;
     use crate::{
@@ -99,6 +99,133 @@ mod tests {
             },
         },
     };
+
+    #[test]
+    fn wan_projection_flushes_unproved_or_oversized_runs() {
+        use pulsebeam_core::{
+            dd::{
+                DecodeTargetIndication::NotPresent,
+                DependencyDescriptor, FrameDependencyTemplate,
+                evidence::{FrameStatus, ProjectionEvidence, Qualified, TargetSet},
+            },
+            fabric::MAX_WAN_RTP_BYTES,
+        };
+        use pulsebeam_fabric::{
+            media::dependency::BasePacket,
+            wan::live::{LiveAdmissions, LiveWork, MAX_AGE, Transit},
+        };
+        let now = Instant::now();
+        let dd = ExtensionKind::DependencyDescriptor;
+        let window = Window::new(Profile::Vp9, 0, 1, NonZeroU32::MIN, dd.bit()).unwrap();
+        let (mut fixture, _, tx) =
+            SendFixture::with_capacity(window, now + MAX_AGE, NonZeroUsize::new(4).unwrap());
+        let proof = ProjectionEvidence::new(
+            &Qualified {
+                descriptor: DependencyDescriptor {
+                    frame_dependencies: FrameDependencyTemplate {
+                        dtis: [NotPresent].into_iter().collect(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                active_targets: 1,
+                structure_origin: 90,
+                structure_sequence: 91,
+                target_chains: Default::default(),
+            },
+            FrameStatus::Resolved(10),
+        )
+        .unwrap();
+        let demand = |attachment| {
+            Projection::targets(
+                pulsebeam_core::dd::evidence::ProjectionContext {
+                    active_targets: 1,
+                    attachment,
+                },
+                TargetSet::new(1).unwrap(),
+            )
+        };
+        let requested = demand(90);
+        let mut projection = SendProjection::default();
+        let mut admissions = LiveAdmissions::default();
+        let mut offer = |position, excluded: bool, length, requested| {
+            let packet = FabricPacket::new(
+                Header {
+                    profile: Profile::Vp9,
+                    marker: true,
+                    sequence: u32::try_from(position).unwrap(),
+                    timestamp: 9000,
+                },
+                &[Extension {
+                    kind: dd,
+                    value: &[0xc0, 0, 0],
+                }],
+                vec![1; length].into_boxed_slice(),
+            )
+            .unwrap();
+            let work = LiveWork::new(position, position, now, packet.remaining_hops()).unwrap();
+            let transit = Transit {
+                work,
+                packet: packet.arrival_view(packet.remaining_hops()).unwrap(),
+                projection: excluded.then_some(proof),
+                h264_base: BasePacket::Unknown,
+                ready_at: None,
+                sender_ntp: None,
+            };
+            let mut report = Offers::default();
+            projection.offer(now, &tx, &mut admissions, requested, &transit, &mut report);
+            report
+        };
+        offer(100, false, 100, requested);
+        offer(101, true, 100, requested);
+        offer(101, true, 100, requested);
+        assert_eq!(fixture.take(), Some((100, None)));
+        assert_eq!(fixture.take(), None);
+        assert_eq!(offer(102, false, 100, requested).omitted, 1);
+        assert_eq!(fixture.take(), Some((102, OmissionRun::new(1))));
+
+        offer(103, true, 100, requested);
+        assert_eq!(offer(105, false, 100, requested).omitted, 0);
+        assert_eq!(fixture.take(), Some((103, None)));
+        assert_eq!(fixture.take(), Some((105, None)));
+
+        offer(106, true, 100, requested);
+        assert_eq!(
+            offer(107, false, MAX_WAN_RTP_BYTES - 20, requested).omitted,
+            0
+        );
+        assert_eq!(fixture.take(), Some((106, None)));
+        assert_eq!(fixture.take(), Some((107, None)));
+
+        offer(108, true, 100, requested);
+        assert_eq!(offer(109, false, 100, None).omitted, 0);
+        assert_eq!(fixture.take(), Some((108, None)));
+        assert_eq!(fixture.take(), Some((109, None)));
+        assert_eq!(fixture.take(), None);
+
+        for position in 110..114 {
+            assert_eq!(offer(position, false, 100, requested).enqueued, 1);
+        }
+        offer(114, true, 100, requested);
+        let saturated = offer(115, false, 100, requested);
+        assert_eq!(saturated.omitted, 0);
+        assert_eq!(saturated.enqueued, 0);
+        for position in 110..114 {
+            assert_eq!(fixture.take(), Some((position, None)));
+        }
+        offer(116, false, 100, requested);
+        assert_eq!(fixture.take(), Some((116, None)));
+
+        offer(117, true, 100, requested);
+        assert_eq!(offer(118, false, 100, demand(91)).omitted, 1);
+        assert_eq!(fixture.take(), Some((118, OmissionRun::new(1))));
+        assert_eq!(fixture.take(), None);
+
+        offer(119, true, 100, demand(91));
+        assert_eq!(offer(120, false, 100, demand(92)).omitted, 0);
+        assert_eq!(fixture.take(), Some((119, None)));
+        assert_eq!(fixture.take(), Some((120, None)));
+    }
 
     #[test]
     fn sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement() {
@@ -140,11 +267,10 @@ mod tests {
         assert!(relays.install(now, alternate.clone()));
 
         let mut fanout = SourceFanout::new(emission);
-        let mut destinations = SlotMap::with_key();
         let mut branch = |target| {
             fanout
                 .install_filtered_branch(
-                    destinations.insert(()),
+                    Subscriber::allocate(),
                     emission,
                     DecodeTarget::new(target).unwrap(),
                 )
@@ -200,7 +326,9 @@ mod tests {
                     Box::from(&b"opaque"[..]),
                 )
                 .unwrap();
-                fanout.offer(now, now, position.into(), packet).unwrap();
+                fanout
+                    .publish(now, now, position.into(), packet, None)
+                    .unwrap();
             };
         let offer = |relays: &mut LiveRelays, input, fanout: &SourceFanout, position| {
             let mut report = Offers::default();

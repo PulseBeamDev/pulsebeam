@@ -2981,7 +2981,10 @@ impl ShardExecution {
         else {
             return;
         };
-        let target = branch.repair_target(receiver, lease.endpoint.branch);
+        let target = branch.repair_target(
+            self.runtime.fabric_subscriber(receiver),
+            lease.endpoint.branch,
+        );
         if self.runtime.settle_unavailable_network_repair(
             branch.source(),
             target,
@@ -3025,7 +3028,10 @@ impl ShardExecution {
         {
             return None;
         }
-        let target = branch.repair_target(receiver, lease.endpoint.branch);
+        let target = branch.repair_target(
+            self.runtime.fabric_subscriber(receiver),
+            lease.endpoint.branch,
+        );
         self.runtime
             .install_network_repair(child, target, lifetime, Instant::now())
     }
@@ -3785,7 +3791,10 @@ impl ShardExecution {
             FabricFeedbackKind::Repair(request) => {
                 use crate::route::fabric::local::RepairAdmission;
                 use pulsebeam_proto::data_control::RepairStatus;
-                let target = branch.repair_target(destination, feedback.lease.endpoint.branch);
+                let target = branch.repair_target(
+                    self.runtime.fabric_subscriber(destination),
+                    feedback.lease.endpoint.branch,
+                );
                 let admission = if owner == crate::shard::router::FabricOwner::Network {
                     match self.runtime.request_network_repair(
                         branch.source(),
@@ -3820,7 +3829,10 @@ impl ShardExecution {
                 self.report_fabric_repair(destination, feedback.lease, request, status);
             }
             FabricFeedbackKind::CancelRepair(request) => {
-                let target = branch.repair_target(destination, feedback.lease.endpoint.branch);
+                let target = branch.repair_target(
+                    self.runtime.fabric_subscriber(destination),
+                    feedback.lease.endpoint.branch,
+                );
                 if owner == crate::shard::router::FabricOwner::Network {
                     if let Some(interest) = self.runtime.cancel_network_repair(
                         branch.source(),
@@ -6217,7 +6229,10 @@ impl ShardExecution {
         {
             return;
         }
-        let target = branch.repair_target(receiver, lease.endpoint.branch);
+        let target = branch.repair_target(
+            self.runtime.fabric_subscriber(receiver),
+            lease.endpoint.branch,
+        );
         let Some(fanout) = self.runtime.repair_fanout(source) else {
             return;
         };
@@ -6379,14 +6394,15 @@ impl ShardExecution {
             self.runtime
                 .cancel_network_repair(source, target, None, request, now);
             let branch = FabricLocalBranch::for_repair(source, target);
-            if let Some(lease) = self
-                .registry
-                .resolve_mut(target.destination)
-                .and_then(|receiver| receiver.reliable_subscriber_branch(branch))
-                .filter(|lease| lease.endpoint.branch == target.incarnation)
+            if let Some(destination) = self.runtime.fabric_participant(target.destination)
+                && let Some(lease) = self
+                    .registry
+                    .resolve_mut(destination)
+                    .and_then(|receiver| receiver.reliable_subscriber_branch(branch))
+                    .filter(|lease| lease.endpoint.branch == target.incarnation)
             {
                 self.report_fabric_repair(
-                    target.destination,
+                    destination,
                     lease,
                     request,
                     pulsebeam_proto::data_control::RepairStatus::Expired,
@@ -6413,11 +6429,21 @@ impl ShardExecution {
             let request = work.request;
             let branch = FabricLocalBranch::for_repair(source, target);
             let lease = self
-                .registry
-                .reliable_receiver(target.destination, branch, self.fabric_unix_time())
-                .filter(|lease| lease.endpoint.branch == target.incarnation)
-                .and_then(|lease| Some((self.registry.connection_id(target.destination)?, lease)));
-            let Some((connection, lease)) = lease else {
+                .runtime
+                .fabric_participant(target.destination)
+                .and_then(|destination| {
+                    self.registry
+                        .reliable_receiver(destination, branch, self.fabric_unix_time())
+                        .filter(|lease| lease.endpoint.branch == target.incarnation)
+                        .and_then(|lease| {
+                            Some((
+                                destination,
+                                self.registry.connection_id(destination)?,
+                                lease,
+                            ))
+                        })
+                });
+            let Some((destination, connection, lease)) = lease else {
                 if let Some(fanout) = self.runtime.repair_fanout(source) {
                     fanout.cancel_data_repair(target, request);
                 }
@@ -6433,7 +6459,7 @@ impl ShardExecution {
             } else {
                 fanout.defer_data_repair(now, work);
                 if work.queued {
-                    self.drain_fabric_data_branch(branch, target.destination, now);
+                    self.drain_fabric_data_branch(branch, destination, now);
                     continue;
                 }
                 let resolution = match owner {
@@ -6493,7 +6519,7 @@ impl ShardExecution {
                         };
                         match fanout.enqueue_data_repair(now, target, request, sequence) {
                             RepairQueue::Queued | RepairQueue::Backpressured => {
-                                self.drain_fabric_data_branch(branch, target.destination, now);
+                                self.drain_fabric_data_branch(branch, destination, now);
                                 None
                             }
                             RepairQueue::Unavailable => Some(RepairStatus::Unavailable),
@@ -6510,7 +6536,7 @@ impl ShardExecution {
                 && let Some(fanout) = self.runtime.repair_fanout(source)
                 && fanout.cancel_data_repair(target, request)
             {
-                self.report_fabric_repair(target.destination, lease, request, status);
+                self.report_fabric_repair(destination, lease, request, status);
             }
         }
     }
@@ -7049,7 +7075,7 @@ mod wrong_owner_tests {
                 FabricSourceHandle::null(),
                 crate::route::fabric::local::RepairTarget {
                     branch: Key::null(),
-                    destination: ParticipantHandle::null(),
+                    destination: pulsebeam_fabric::distribution::Subscriber::allocate(),
                     incarnation: NonZeroU64::MIN,
                 },
             ),
@@ -7172,7 +7198,7 @@ mod wrong_owner_tests {
                 FabricSourceHandle::null(),
                 crate::route::fabric::local::RepairTarget {
                     branch: Key::null(),
-                    destination: handle,
+                    destination: pulsebeam_fabric::distribution::Subscriber::allocate(),
                     incarnation: NonZeroU64::MIN,
                 },
             ),

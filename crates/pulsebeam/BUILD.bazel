@@ -1,4 +1,4 @@
-load("//tools:calibration.bzl", "VARIANTS", "sfu_variant_sources")
+load("//tools:calibration.bzl", "VARIANTS", "calibration_variant_sources")
 load("//tools:kani.bzl", "standalone_kani_test")
 load("//tools/verus:defs.bzl", "verus_proof_test")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
@@ -745,12 +745,16 @@ test_suite(
         visibility = ["//visibility:private"],
     )
     for name, owner, witnesses in [
-        ("data_receipt_fanout_owner", ":unit_tests", [
-            "route::fabric::local::tests::reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff",
-            "route::fabric::local::tests::reliable_expectations_settle_wholly_missing_units_without_extending_retention",
-            "route::fabric::local::tests::reliable_propagation_retries_and_settles_only_the_current_exact_child",
-            "route::fabric::local::tests::two_child_delivery_requires_an_observed_receipt_per_recipient",
-            "route::fabric::hop_expectations::tests::replay_does_not_add_or_confirm_a_replacement_hop",
+        ("data_receipt_fanout_owner", "//crates/pulsebeam-fabric:regional_tests", [
+            "media::fanout::tests::reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff",
+            "media::fanout::tests::reliable_expectations_settle_wholly_missing_units_without_extending_retention",
+            "media::fanout::tests::reliable_propagation_retries_and_settles_only_the_current_exact_child",
+            "media::fanout::tests::two_child_delivery_requires_an_observed_receipt_per_recipient",
+        ]),
+        ("data_receipt_hop_owner", "//crates/pulsebeam-fabric:local_tests", [
+            "media_expectations::replay_does_not_add_or_confirm_a_replacement_hop",
+        ]),
+        ("data_receipt_shard_owner", ":unit_tests", [
             "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
         ]),
         ("data_receipt_wire_owner", "//crates/pulsebeam-proto:default_unit_tests", [
@@ -764,6 +768,8 @@ test_suite(
     name = "data_receipt_model",
     tests = [
         ":data_receipt_fanout_owner",
+        ":data_receipt_hop_owner",
+        ":data_receipt_shard_owner",
         ":data_receipt_wire_owner",
         "//crates/pulsebeam-simulator:data_receipt_expiry",
     ],
@@ -799,21 +805,28 @@ py_test(
     main = "qa/exact_rust_witnesses.py",
     size = "small",
     args = [
-        "$(rootpath :unit_tests)",
-        "route::fabric::local::tests::ordered_filter_compacts_only_qualified_omissions",
-        "route::fabric::local::tests::filtered_gap_suspends_without_holding_opaque_whole_source",
-        "route::fabric::local::tests::stale_filtered_head_fences_live_continuation_until_fresh_entry",
+        "$(rootpath //crates/pulsebeam-fabric:regional_tests)",
+        "media::fanout::tests::ordered_filter_compacts_only_qualified_omissions",
+        "media::fanout::tests::filtered_gap_suspends_without_holding_opaque_whole_source",
+        "media::fanout::tests::stale_filtered_head_fences_live_continuation_until_fresh_entry",
     ],
-    data = [":unit_tests"],
+    data = ["//crates/pulsebeam-fabric:regional_tests"],
     target_compatible_with = ["@platforms//os:linux"],
     visibility = ["//crates/pulsebeam-core:__pkg__"],
 )
 
 filegroup(
     name = "calibration_inputs",
-    srcs = ["src/control/controller.rs", "src/route/fabric/local.rs", "src/shard/router.rs"],
+    srcs = ["src/control/controller.rs", "src/shard/router.rs", "//crates/pulsebeam-fabric:src/media/fanout.rs"],
 )
-sfu_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]))
+SFU_VARIANTS = [variant for variant in VARIANTS if variant != "local-fanout"]
+calibration_variant_sources(glob(["README.md", "src/**"], exclude = ["src/bin/**"]), SFU_VARIANTS)
+alias(
+    name = "calibration-local-fanout-provenance",
+    actual = "//crates/pulsebeam-fabric:calibration-local-fanout-provenance",
+    testonly = True,
+    tags = ["manual"],
+)
 
 SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + variant for variant in VARIANTS}
 
@@ -822,16 +835,16 @@ SIM_LIBRARIES = {"control": "pulsebeam-sim"} | {variant: "pulsebeam-sim-" + vari
     testonly = variant != "control",
     tags = [] if variant == "control" else ["manual"],
     crate_name = "pulsebeam",
-    crate_root = "src/lib.rs" if variant == "control" else ":calibration-" + variant + "-root",
-    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]) if variant == "control" else [":calibration-" + variant + "-sources"],
-    compile_data = glob(["README.md", "src/**"], exclude = ["src/**/*.rs"]) if variant == "control" else [":calibration-" + variant + "-compile_data"],
+    crate_root = ":calibration-" + variant + "-root" if variant in SFU_VARIANTS else "src/lib.rs",
+    srcs = [":calibration-" + variant + "-sources"] if variant in SFU_VARIANTS else _SRCS,
+    compile_data = [":calibration-" + variant + "-compile_data"] if variant in SFU_VARIANTS else _COMPILE_DATA,
     edition = crate_edition(),
     crate_features = ["sim"],
     rustc_flags = ["-Copt-level=2", "-Cdebug-assertions=yes", "-Coverflow-checks=yes"],
     rustc_env_files = [":cargo_env"],
     lint_config = ":lints",
     aliases = aliases(),
-    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim", "//crates/pulsebeam-fabric:pulsebeam-fabric-sim", "//crates/pulsebeam-membership:pulsebeam-membership-sim", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"],
+    deps = all_crate_deps(normal = True) + ["//crates/pulsebeam-udp:pulsebeam-udp-sim", "//crates/pulsebeam-queue:pulsebeam-queue", "//crates/pulsebeam-link:pulsebeam-link", "//crates/pulsebeam-core:pulsebeam-core-sim", "//crates/pulsebeam-proto:pulsebeam-proto-json", "//crates/pulsebeam-rtc:pulsebeam-rtc", "//crates/pulsebeam-steer:pulsebeam-steer", "//crates/pulsebeam-clock", "//crates/pulsebeam-runtime:pulsebeam-runtime-sim", "//crates/pulsebeam-fabric:pulsebeam-fabric-sim-local-fanout" if variant == "local-fanout" else "//crates/pulsebeam-fabric:pulsebeam-fabric-sim", "//crates/pulsebeam-membership:pulsebeam-membership-sim", "//agents/pulsebeam-agent-quic:pulsebeam-agent-quic-sim", "//crates/pulsebeam-transport:dtls_srtp", ":regional_proto"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
 ) for variant, target in SIM_LIBRARIES.items()]
 

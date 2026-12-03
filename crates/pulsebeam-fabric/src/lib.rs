@@ -31,9 +31,7 @@ pub use remote::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Source(Id);
 
-/// The reader for a set of independent authorized interests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Subscriber(Id);
+pub use distribution::Subscriber;
 
 /// The right to send feedback or retire one exact installed binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,7 +196,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
     }
 
     pub fn provision_subscriber(&mut self) -> Subscriber {
-        let subscriber = Subscriber(Id::allocate());
+        let subscriber = Subscriber::allocate();
         self.subscribers.insert(subscriber, Inbox::default());
         subscriber
     }

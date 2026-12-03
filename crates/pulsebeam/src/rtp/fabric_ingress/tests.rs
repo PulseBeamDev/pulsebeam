@@ -550,8 +550,7 @@ fn prove_endpoint_identity(peer_repair: bool) {
     )
     .unwrap();
     assert!(fanout.bind_media_identity(identity));
-    let mut participants = slotmap::SlotMap::with_key();
-    let destination = participants.insert(());
+    let destination = pulsebeam_fabric::distribution::Subscriber::allocate();
     let branch = fanout
         .install_branch(destination, Emission::new(Profile::H264, &[]).unwrap())
         .unwrap();
@@ -616,10 +615,18 @@ fn prove_endpoint_identity(peer_repair: bool) {
         let (original, expiry) = fanout.cached_peer_media(position, None, later).unwrap();
         assert_eq!(original.payload().as_ptr(), first);
         assert!(fanout.cached_peer_media(position, None, expiry).is_none());
-        assert!(fanout.take(later, branch, destination).is_none());
+        assert!(
+            fanout
+                .prepare_rtp(later, branch, destination, |_| true)
+                .is_none()
+        );
     } else {
         assert!(fanout.transit(position, hops).is_none());
-        assert!(fanout.take(retry, branch, destination).is_none());
+        assert!(
+            fanout
+                .prepare_rtp(retry, branch, destination, |_| true)
+                .is_none()
+        );
     }
     assert_eq!(
         input(retry, u16::MAX, Some(b"original"), 100).publish(
@@ -648,5 +655,9 @@ fn prove_endpoint_identity(peer_repair: bool) {
         Err(Rejection::Conflict)
     );
     assert!(fanout.transit(position, hops).is_none());
-    assert!(fanout.take(retry, branch, destination).is_none());
+    assert!(
+        fanout
+            .prepare_rtp(retry, branch, destination, |_| true)
+            .is_none()
+    );
 }
