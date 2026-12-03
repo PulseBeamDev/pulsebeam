@@ -347,6 +347,18 @@ impl<H: Copy> UdpTxBatch<H> {
         self.resolve(accepted, outcomes)
     }
 
+    /// Settle revoked work without waiting for socket writability. The retained
+    /// suffix remains subject to authorization at the actual send boundary.
+    pub fn fence(&mut self, mut authorized: impl FnMut(H) -> bool) -> UdpSubmission<H> {
+        let mut outcomes = [None; BATCH_SIZE];
+        for (packet, outcome) in self.packets.iter().zip(&mut outcomes) {
+            if packet.handoff.is_some_and(|permit| !authorized(permit)) {
+                *outcome = Some(UdpOutcome::Cutoff);
+            }
+        }
+        self.resolve(0, outcomes)
+    }
+
     /// Only the exclusive owner may cancel pending entries. An already
     /// resolved socket submission is absent and cannot complete twice.
     pub fn cancel(&mut self) -> UdpSubmission<H> {
@@ -592,16 +604,20 @@ mod tests {
         assert!(batch.wants_write(now));
         assert_eq!(batch.next_deadline(now), Some(retry));
 
+        let fenced = batch.fence(|permit| permit != 2);
+        assert_eq!(fenced.accepted, 0);
+        assert_eq!(outcomes(&fenced), [(Some(2), UdpOutcome::Cutoff)]);
+        assert!(batch.fence(|permit| permit != 2).completions.is_empty());
         let second = batch.submit(
             retry,
-            |permit| permit != 2,
+            |permit| permit != 5,
             |offered| {
                 assert_eq!(
                     offered
                         .iter()
                         .map(|entry| entry.payload[0])
                         .collect::<Vec<_>>(),
-                    [4, 5, 6]
+                    [4, 6]
                 );
                 SendReport {
                     accepted: 1,
@@ -613,10 +629,9 @@ mod tests {
         assert_eq!(
             outcomes(&second),
             [
-                (Some(2), UdpOutcome::Cutoff),
                 (Some(3), UdpOutcome::Expired),
                 (Some(4), UdpOutcome::Submitted),
-                (Some(5), UdpOutcome::Failed),
+                (Some(5), UdpOutcome::Cutoff),
                 (Some(6), UdpOutcome::Failed),
             ]
         );

@@ -1709,24 +1709,38 @@ impl ShardExecution {
                 )
             });
             let drained = udp.is_empty();
-            let Some(owner) = path.owners.get_mut(handle) else {
-                break;
-            };
-            for completion in submission.completions {
-                if let Some(ticket) = completion.permit
-                    && owner.udp_ticket == Some(ticket)
-                    && let Some(batch) = &mut owner.pending_output
-                {
-                    owner.udp_ticket = None;
-                    debug_assert!(batch.write_completion.is_none());
-                    batch.write_completion = Self::media_submission_result(completion);
-                }
-            }
-            if drained {
-                self.recycle_submitted_rtc_udp(handle);
-            } else {
+            self.complete_registered_udp(handle, submission, drained);
+            if !drained {
                 break;
             }
+        }
+    }
+
+    fn complete_registered_udp(
+        &mut self,
+        handle: ParticipantHandle,
+        submission: net::UdpSubmission<Handoff>,
+        drained: bool,
+    ) {
+        let Some(owner) = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.owners.get_mut(handle))
+        else {
+            return;
+        };
+        for completion in submission.completions {
+            if let Some(ticket) = completion.permit
+                && owner.udp_ticket == Some(ticket)
+                && let Some(batch) = &mut owner.pending_output
+            {
+                owner.udp_ticket = None;
+                debug_assert!(batch.write_completion.is_none());
+                batch.write_completion = Self::media_submission_result(completion);
+            }
+        }
+        if drained {
+            self.recycle_submitted_rtc_udp(handle);
         }
     }
 
@@ -1876,6 +1890,39 @@ impl ShardExecution {
             owner.tcp_ticket = None;
         }
         true
+    }
+
+    pub(super) fn fence_udp_writes(&mut self) {
+        let unix_now = self.fabric_unix_time();
+        let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
+        let inline = self.udp_send_batch.fence(|ticket| {
+            Self::authorize_media_handoff(
+                &self.runtime,
+                &mut self.registry,
+                ticket,
+                unix_now,
+                registered,
+            )
+        });
+        self.resolve_media_submissions(inline.completions);
+
+        let Some(path) = &mut self.registered_rtc_path else {
+            return;
+        };
+        let (Some(handle), Some(udp)) = (path.udp_owner, path.udp.as_deref_mut()) else {
+            return;
+        };
+        let submission = udp.fence(|ticket| {
+            Self::authorize_media_handoff(
+                &self.runtime,
+                &mut self.registry,
+                ticket,
+                unix_now,
+                Some(&path.owners),
+            )
+        });
+        let drained = udp.is_empty();
+        self.complete_registered_udp(handle, submission, drained);
     }
 
     pub(super) fn fence_tcp_writes(&mut self) -> Vec<crate::ice_tcp::WriterRetirement> {
@@ -6913,6 +6960,48 @@ mod wrong_owner_tests {
             ));
             assert!(core.pop_shard_event().is_none());
         });
+    }
+
+    #[test]
+    fn udp_cutoff_settles_staged_output_without_a_writer() {
+        use slotmap::Key;
+        use std::num::NonZeroU64;
+
+        let shard = ShardId::new(0);
+        let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
+        let mut core = ShardCore::new(
+            shard,
+            4,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+            updates,
+        );
+        let mut queue = crate::participant::batcher::OwnedPacketQueue::with_capacity(1);
+        let ticket = Handoff {
+            destination: NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
+            branch: crate::shard::router::FabricLocalBranch::for_repair(
+                FabricSourceHandle::null(),
+                crate::route::fabric::local::RepairTarget {
+                    branch: Key::null(),
+                    destination: ParticipantHandle::null(),
+                    incarnation: NonZeroU64::MIN,
+                },
+            ),
+            ingress: None,
+            id: 1,
+        };
+        assert!(queue.push_with_handoff(
+            "127.0.0.1:5000".parse().unwrap(),
+            vec![0; 64],
+            Some(ticket)
+        ));
+        assert!(core.execution.udp_send_batch.append_from(&mut queue));
+
+        let mut cutoff = writer.stage_cutoff(1);
+        writer.publish();
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(cutoff.try_recv(), Ok(()));
+        assert!(core.execution.udp_send_batch.is_empty());
     }
 
     #[pulsebeam_runtime::test(

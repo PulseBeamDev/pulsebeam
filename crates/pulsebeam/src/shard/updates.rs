@@ -212,6 +212,7 @@ impl ShardUpdateApplication {
                 execution.sample_viewer_projection(sample);
             }
             if !delta.cutoff_acks.is_empty() {
+                execution.fence_udp_writes();
                 let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: execution.fence_tcp_writes(),
