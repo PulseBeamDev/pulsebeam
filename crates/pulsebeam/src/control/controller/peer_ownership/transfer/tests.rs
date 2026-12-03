@@ -1,11 +1,15 @@
 use super::*;
 
-fn pull(reader: &Reader, now: Instant) -> Pull {
-    let bytes = reader.pull(now).unwrap();
-    let Some(Frame::Pull(pull)) = Frame::decode(&bytes) else {
-        panic!("expected a pull")
-    };
-    pull
+fn pull(reader: &mut Reader, now: Instant, restart: bool) -> Pull {
+    let mut request = None;
+    assert!(reader.send_pull(now, restart, |bytes| {
+        let Some(Frame::Pull(pull)) = Frame::decode(&bytes) else {
+            panic!("expected a pull")
+        };
+        request = Some(pull);
+        true
+    }));
+    request.unwrap()
 }
 
 fn receive(reader: &mut Reader, now: Instant, frame: &[u8]) -> Option<(Vec<u8>, Instant)> {
@@ -24,13 +28,12 @@ fn largest_image_survives_loss_duplication_and_reordering_without_renewing_its_d
         .collect();
     let mut reader = Reader::default();
     let mut sender = Sender::default();
-    assert!(reader.start(now));
-    assert!(sender.needs_image(pull(&reader, now)));
+    let mut request = pull(&mut reader, now, true);
+    assert!(sender.needs_image(request));
     sender.set_image(now, data.clone());
     // Lose one chunk from every window, deliver the others in reverse order,
     // and duplicate one. Only the missing chunk should be retried.
     for _ in 0..MAX_IMAGE_BYTES.div_ceil(CHUNK_BYTES * WINDOW) {
-        let request = pull(&reader, now);
         assert!(!sender.needs_image(request));
         let mut flight: Vec<_> = sender.respond(now, request).collect();
         let lost = flight.pop().unwrap();
@@ -39,16 +42,17 @@ fn largest_image_survives_loss_duplication_and_reordering_without_renewing_its_d
             assert!(receive(&mut reader, now, &chunk).is_none());
         }
         now += RETRY;
-        let retry: Vec<_> = sender.respond(now, pull(&reader, now)).collect();
+        let retry: Vec<_> = sender.respond(now, pull(&mut reader, now, false)).collect();
         assert_eq!(retry, [lost]);
         if let Some((complete, deadline)) = receive(&mut reader, now, retry.first().unwrap()) {
             assert_eq!(complete, data);
             assert_eq!(deadline, start + DEADLINE);
             assert!(now < deadline);
-            assert!(reader.pull(now).is_none());
+            assert!(!reader.send_pull(now, false, |_| panic!("image already complete")));
             return;
         }
         now += RETRY;
+        request = pull(&mut reader, now, false);
     }
     panic!("valid maximum-sized image did not converge")
 }
@@ -58,8 +62,7 @@ fn expired_or_superseded_round_cannot_apply_a_delayed_complete_image() {
     let now = Instant::now();
     let mut reader = Reader::default();
     let mut sender = Sender::default();
-    assert!(reader.start(now));
-    let first = pull(&reader, now);
+    let first = pull(&mut reader, now, true);
     assert!(sender.needs_image(first));
     sender.set_image(now, vec![1, 2]);
     let old = sender.respond(now, first).next().unwrap();
@@ -67,10 +70,9 @@ fn expired_or_superseded_round_cannot_apply_a_delayed_complete_image() {
     assert!(sender.respond(now, first).next().is_none());
     assert!(!sender.needs_image(first));
     let later = now + DEADLINE;
-    assert!(reader.pull(later).is_none());
+    assert!(!reader.send_pull(later, false, |_| panic!("expired pull")));
     assert!(receive(&mut reader, later, &old).is_none());
-    assert!(reader.start(later));
-    let second = pull(&reader, later);
+    let second = pull(&mut reader, later, true);
     assert!(sender.needs_image(second));
     assert!(!sender.needs_image(first));
     assert!(receive(&mut reader, later, &old).is_none());
@@ -78,6 +80,23 @@ fn expired_or_superseded_round_cannot_apply_a_delayed_complete_image() {
     assert!(sender.respond(later, first).next().is_none());
     let fresh = sender.respond(later, second).next().unwrap();
     assert_eq!(receive(&mut reader, later, &fresh).unwrap().0, vec![3]);
+}
+
+#[test]
+fn full_lane_does_not_spend_round_or_retry_state() {
+    let now = Instant::now();
+    let mut reader = Reader::default();
+    assert!(!reader.send_pull(now, true, |_| false));
+    assert!(!reader.pending(now));
+    let original = pull(&mut reader, now, true);
+    assert_eq!(original.round, NonZeroU64::MIN);
+    assert!(!reader.send_pull(now, false, |_| panic!("unpaced pull")));
+
+    let next = now + RETRY;
+    assert!(!reader.send_pull(next, true, |_| false));
+    assert!(!reader.send_pull(next, false, |_| false));
+    assert_eq!(pull(&mut reader, next, false).round, original.round);
+    assert_eq!(pull(&mut reader, next, true).round.get(), 2);
 }
 
 #[test]
@@ -90,8 +109,7 @@ fn invalid_lengths_and_conflicting_duplicates_do_not_produce_an_image() {
     let now = Instant::now();
     let mut reader = Reader::default();
     let mut sender = Sender::default();
-    assert!(reader.start(now));
-    let request = pull(&reader, now);
+    let request = pull(&mut reader, now, true);
     assert!(sender.needs_image(request));
     sender.set_image(now, vec![0; CHUNK_BYTES + 1]);
     let mut flight = sender.respond(now, request);
@@ -107,6 +125,6 @@ fn invalid_lengths_and_conflicting_duplicates_do_not_produce_an_image() {
     let mut conflict = chunk;
     *conflict.last_mut().unwrap() = 1;
     assert!(receive(&mut reader, now, &conflict).is_none());
-    assert!(reader.pull(now).is_none());
+    assert!(!reader.send_pull(now, false, |_| panic!("corrupt image")));
     assert!(receive(&mut reader, now, &flight.next().unwrap()).is_none());
 }

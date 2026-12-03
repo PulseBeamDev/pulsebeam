@@ -484,6 +484,7 @@ struct Association {
     exports: Vec<wan_transit::Export>,
     remote_wan: Option<(Instant, wire::WanOwnership)>,
     interest_after: Option<relay::Key>,
+    interest_due: Instant,
     wan_refresh: WanRefresh,
     refresh: Instant,
     lease: AssociationLease,
@@ -806,6 +807,13 @@ impl Peer {
                 assoc.reconnect_regional(lane, port.roles, member, stream, now);
             }
             assoc.step(actor, self.remote, &mut self.last_revision, now);
+            if !assoc.awaiting_wan_refresh
+                && assoc.lane.is_ready()
+                && actor.receipt_trust.as_ref().is_some_and(Authority::ready)
+                && let Some(due) = assoc.media_receives.next_service()
+            {
+                self.next_step = self.next_step.min(due);
+            }
         } else if let Some(links) = &mut actor.links {
             let opened = self.control_epoch.install(|| {
                 self.transport.open(links, self.remote.0).ok().or_else(|| {
@@ -868,6 +876,7 @@ impl Association {
             exports: Vec::new(),
             remote_wan: None,
             interest_after: None,
+            interest_due: now,
             wan_refresh: WanRefresh::new(now),
             refresh: now,
             lease: AssociationLease::new(now, LIVENESS),
@@ -1519,6 +1528,9 @@ impl Association {
         let Some((_, views)) = &self.remote_wan else {
             return false;
         };
+        if now < self.interest_due {
+            return false;
+        }
         let wall = super::SystemTime::now();
         let Some(limit_ms) = wall.checked_add(interest::TTL).and_then(interest::millis) else {
             return false;
@@ -1549,39 +1561,42 @@ impl Association {
         }
         let want_probe = !self.reader.pending(now) && now >= self.wan_refresh.pull_after;
         let mut probe = false;
-        let mut batch = Vec::new();
-        let mut frames = 0_usize;
-        for (key, assertion) in page {
-            self.interest_after = Some(key);
-            // An active receiver needs the first measured ladder sooner than
-            // the normal ownership refresh, but uses the same bounded pull.
-            probe |= want_probe
-                && views
-                    .sources
-                    .iter()
-                    .find(|source| source.scope() == key)
-                    .is_none_or(|source| {
-                        source.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9
-                            && source.ladder.is_none()
-                    });
-            batch.push(assertion);
-            if batch.len() == interest::BATCH {
-                if interest::encode(&batch)
-                    .is_none_or(|bytes| self.lane.try_send(bytes, expires_at).is_err())
-                {
-                    return probe;
-                }
-                batch.clear();
-                frames = frames.saturating_add(1);
-                if frames == FRAMES {
-                    return probe;
-                }
+        let mut page = page.into_iter();
+        let mut batch = Vec::with_capacity(interest::BATCH);
+        for _ in 0..FRAMES {
+            let mut last = None;
+            let mut batch_probe = false;
+            for (key, assertion) in page.by_ref().take(interest::BATCH) {
+                last = Some(key);
+                // An active receiver needs the first measured ladder sooner than
+                // the normal ownership refresh, but uses the same bounded pull.
+                batch_probe |= want_probe
+                    && views
+                        .sources
+                        .iter()
+                        .find(|source| source.scope() == key)
+                        .is_none_or(|source| {
+                            source.publisher.emission.profile()
+                                == pulsebeam_core::fabric::Profile::Vp9
+                                && source.ladder.is_none()
+                        });
+                batch.push(assertion);
             }
+            let Some(last) = last else {
+                self.interest_after = None;
+                self.interest_due = now.checked_add(transfer::RETRY).unwrap_or(now);
+                return probe;
+            };
+            if interest::encode(&batch)
+                .is_none_or(|bytes| self.lane.try_send(bytes, expires_at).is_err())
+            {
+                // Rebuild this batch from live demand on retry, not stale bytes.
+                return probe;
+            }
+            self.interest_after = Some(last);
+            probe |= batch_probe;
+            batch.clear();
         }
-        if let Some(bytes) = interest::encode(&batch) {
-            let _ = self.lane.try_send(bytes, expires_at);
-        }
-        self.interest_after = None;
         probe
     }
 
@@ -1832,6 +1847,19 @@ impl Association {
         let Some(expires_at) = self.reply_deadline(now) else {
             return;
         };
+        // Renew live publisher demand and pull ownership before serving any
+        // bulk traffic on the shared control lane.
+        self.wan_refresh.pull |= self.accepts_direct_interest(actor)
+            && self.send_direct_interests(actor, expires_at, now);
+        let requested = self.wan_refresh.pull && now >= self.wan_refresh.pull_after;
+        let restart = requested || (now >= self.refresh && !self.reader.pending(now));
+        if self.reader.send_pull(now, restart, |frame| {
+            self.lane.try_send(frame, expires_at).is_ok()
+        }) && requested
+        {
+            self.wan_refresh.pull = false;
+            self.wan_refresh.pull_after = now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
+        }
         if self.awaiting_wan_refresh {
             // Existing media can drain on its bounded leases, but an expired
             // receive must not be re-advertised on the replacement stream.
@@ -1927,25 +1955,6 @@ impl Association {
         self.flush_data_expectations(actor, now, expires_at);
         self.flush_repair_interests(actor, now, expires_at);
         self.flush_ownership_image(actor, now);
-        let probe = self.accepts_direct_interest(actor)
-            && self.send_direct_interests(actor, expires_at, now);
-        // Schedule the local pull before responding to the peer's bulk window.
-        // Both directions remain bounded even when media or the peer is stalled.
-        if self.wan_refresh.pull && now >= self.wan_refresh.pull_after {
-            self.wan_refresh.pull = false;
-            self.wan_refresh.pull_after = now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
-            // A replacement grant may have invalidated the image in the current round.
-            let _ = self.reader.start(now);
-        } else if probe || (now >= self.refresh && !self.reader.pending(now)) {
-            if probe {
-                self.wan_refresh.pull_after =
-                    now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
-            }
-            let _ = self.reader.start(now);
-        }
-        if let Some(frame) = self.reader.pull(now) {
-            let _ = self.lane.try_send(frame, expires_at);
-        }
         if let Some(offer) = actor.publisher_handoffs.offer(remote, now) {
             let _ = self.lane.try_send(offer, expires_at);
         }

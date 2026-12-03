@@ -169,47 +169,65 @@ struct Assembly {
     deadline: Instant,
     window: u16,
     received: u8,
+    retry_after: Instant,
     image: Option<Vec<u8>>,
 }
 
-impl Reader {
-    pub(super) fn start(&mut self, now: Instant) -> bool {
-        let Some(round) = self.last_round.checked_add(1).and_then(NonZeroU64::new) else {
-            return false;
-        };
-        let Some(deadline) = now.checked_add(DEADLINE) else {
-            return false;
-        };
-        self.last_round = round.get();
-        self.active = Some(Assembly {
-            round,
-            deadline,
+impl Assembly {
+    fn new(last_round: u64, now: Instant) -> Option<Self> {
+        Some(Self {
+            round: NonZeroU64::new(last_round.checked_add(1)?)?,
+            deadline: now.checked_add(DEADLINE)?,
             window: 0,
             received: 0,
+            retry_after: now,
             image: None,
-        });
-        true
+        })
     }
+}
 
+impl Reader {
     pub(super) fn pending(&self, now: Instant) -> bool {
         self.active
             .as_ref()
             .is_some_and(|active| now < active.deadline)
     }
 
-    pub(super) fn pull(&self, now: Instant) -> Option<Box<[u8]>> {
-        let active = self
-            .active
-            .as_ref()
-            .filter(|active| now < active.deadline)?;
-        Some(
-            Pull {
-                round: active.round,
-                window: active.window,
-                wanted: !active.received,
-            }
-            .encode(),
-        )
+    pub(super) fn send_pull(
+        &mut self,
+        now: Instant,
+        restart: bool,
+        send: impl FnOnce(Box<[u8]>) -> bool,
+    ) -> bool {
+        let mut proposed = if restart {
+            let Some(assembly) = Assembly::new(self.last_round, now) else {
+                return false;
+            };
+            Some(assembly)
+        } else {
+            None
+        };
+        let Some(active) = proposed
+            .as_mut()
+            .or(self.active.as_mut())
+            .filter(|active| now < active.deadline && now >= active.retry_after)
+        else {
+            return false;
+        };
+        let pull = Pull {
+            round: active.round,
+            window: active.window,
+            wanted: !active.received,
+        };
+        if !send(pull.encode()) {
+            return false;
+        }
+        active.retry_after = now.checked_add(RETRY).unwrap_or(now);
+        if let Some(assembly) = proposed {
+            self.last_round = assembly.round.get();
+            self.active = Some(assembly);
+        }
+        true
     }
 
     pub(super) fn receive(&mut self, now: Instant, chunk: Chunk<'_>) -> Option<(Vec<u8>, Instant)> {
@@ -243,6 +261,7 @@ impl Reader {
         if remaining > WINDOW {
             active.window = active.window.checked_add(1)?;
             active.received = 0;
+            active.retry_after = now;
             return None;
         }
         let result = (active.image.take()?, active.deadline);
