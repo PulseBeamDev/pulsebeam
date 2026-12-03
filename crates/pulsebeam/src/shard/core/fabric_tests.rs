@@ -897,15 +897,34 @@ impl FabricRtpFixture {
             ..
         } = self.binding();
         assert!(self.execution.runtime.retire_fabric_source(old_source));
+        let (stale, binding) = self
+            .execution
+            .reserve_fabric_data_publisher(track, self.publisher, prepared(subscribe), None)
+            .unwrap();
+        assert!(
+            !self
+                .execution
+                .registry
+                .resolve_mut(self.publisher)
+                .unwrap()
+                .attach_fabric_data_source(stale, binding)
+        );
+        assert!(self.execution.runtime.retire_fabric_source(stale));
+        let (handle, binding) = self
+            .execution
+            .reserve_fabric_data_publisher(track, self.publisher, prepared(publish), None)
+            .unwrap();
         assert!(
             self.execution
-                .stage_fabric_data_publisher(track, self.publisher, prepared(subscribe), None)
-                .is_none()
+                .registry
+                .resolve_mut(self.publisher)
+                .unwrap()
+                .attach_fabric_data_source(handle, binding)
         );
-        let (handle, source) = self
-            .execution
-            .stage_fabric_data_publisher(track, self.publisher, prepared(publish), None)
-            .unwrap();
+        let Endpoint::Publisher(publisher) = binding.endpoint else {
+            panic!("expected a publisher binding");
+        };
+        let source = publisher.source;
         let branch = self
             .execution
             .install_fabric_branch(track, handle, self.receiver, self.emission)

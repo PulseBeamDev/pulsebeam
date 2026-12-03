@@ -216,8 +216,23 @@ pub(crate) fn decode_original_unavailable(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublisherPreparation {
+    pub(crate) work: crate::control::native::Preparation,
+    pub(crate) publication: crate::entity::PublicationKey,
+    pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
+}
+
+#[derive(Debug)]
+pub(crate) struct PublisherStage {
+    pub(crate) preparation: PublisherPreparation,
+    pub(crate) prepared: PreparedSctp,
+    pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
+}
+
 pub(crate) type PreparedSctp = PreparedBinding<pulsebeam_rtc::DataChannelInstallation>;
 
+#[derive(Debug)]
 pub(crate) struct PreparedBinding<I> {
     channel: pulsebeam_proto::data_endpoint::Channel<I>,
     format: pulsebeam_proto::data_endpoint::Format,

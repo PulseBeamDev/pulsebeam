@@ -1,5 +1,4 @@
 use super::reverse::ReversePacket;
-use crate::entity::PublicationKey;
 use crate::keys::TrackHandle;
 use crate::track::{Track, TrackMeta};
 
@@ -149,15 +148,13 @@ pub(crate) trait ParticipantSink {
     fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation);
     fn stage_local_rtp_receiver(&mut self, reference: u64);
     fn observe_fabric_subscriber(&mut self, feedback: FabricSubscriberFeedback);
-    fn stage_fabric_publisher(
-        &mut self,
-        work: crate::control::native::Preparation,
-        publication: PublicationKey,
-    );
+    fn stage_fabric_publisher(&mut self, stage: super::data_fabric::PublisherStage);
 }
 
 #[cfg(test)]
 pub mod test_utils {
+    use crate::entity::PublicationKey;
+
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
@@ -178,7 +175,7 @@ pub mod test_utils {
         pub reverse_requests: Vec<TrackHandle>,
         pub reverse_packets: Vec<ReversePacket>,
         pub exit_count: usize,
-        pub fabric_publications: Vec<(crate::control::native::Preparation, PublicationKey)>,
+        pub fabric_publications: Vec<super::super::data_fabric::PublisherStage>,
     }
 
     impl MockParticipantSink {
@@ -270,12 +267,8 @@ pub mod test_utils {
 
         fn observe_fabric_subscriber(&mut self, _feedback: FabricSubscriberFeedback) {}
 
-        fn stage_fabric_publisher(
-            &mut self,
-            work: crate::control::native::Preparation,
-            publication: PublicationKey,
-        ) {
-            self.fabric_publications.push((work, publication));
+        fn stage_fabric_publisher(&mut self, stage: super::super::data_fabric::PublisherStage) {
+            self.fabric_publications.push(stage);
         }
     }
 }

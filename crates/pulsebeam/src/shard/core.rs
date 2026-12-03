@@ -3365,13 +3365,16 @@ impl ShardExecution {
 
     /// Stage the source and its exact RTC installation together. Callers must
     /// await the negotiated channel open before acknowledging the publication.
-    pub(super) fn stage_fabric_data_publisher(
+    fn reserve_fabric_data_publisher(
         &mut self,
         track: crate::keys::TrackHandle,
         publisher: ParticipantHandle,
         prepared: crate::participant::data_fabric::PreparedSctp,
         clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> Option<(FabricSourceHandle, std::num::NonZeroU64)> {
+    ) -> Option<(
+        FabricSourceHandle,
+        crate::participant::data_fabric::InstalledBinding,
+    )> {
         use pulsebeam_proto::{data_control::PublisherBinding, data_endpoint::Endpoint};
 
         let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
@@ -3382,11 +3385,14 @@ impl ShardExecution {
         let binding = prepared.bind(Endpoint::Publisher(PublisherBinding {
             source: incarnation,
         }));
-        if !self.attach_fabric_data_ingress(source, publisher, binding, clock) {
+        if !self
+            .runtime
+            .bind_data_publisher(source, publisher, binding, clock)
+        {
             self.runtime.retire_fabric_source(source);
             return None;
         }
-        Some((source, incarnation))
+        Some((source, binding))
     }
 
     fn observe_fabric_subscriber(
@@ -3660,16 +3666,16 @@ impl ShardExecution {
     fn complete_fabric_publisher_stage(
         &mut self,
         publisher: ParticipantHandle,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
+        stage: crate::participant::data_fabric::PublisherStage,
     ) {
-        let prepared = self
-            .registry
-            .resolve_mut(publisher)
-            .and_then(|owner| owner.prepared_native_fabric_publisher(work, publication))
-            .map(|(prepared, clock)| (prepared, clock.cloned()));
+        let crate::participant::data_fabric::PublisherStage {
+            preparation,
+            prepared,
+            capture_clock,
+        } = stage;
+        let publication = preparation.publication;
         let mut reserved = false;
-        let source = prepared.and_then(|(prepared, clock)| {
+        let attachment = (|| {
             if self.runtime.track_handle(publication).is_some() {
                 return None;
             }
@@ -3677,15 +3683,14 @@ impl ShardExecution {
                 .runtime
                 .install_track(publication, None, Some(publisher), None);
             reserved = true;
-            let clock = clock
+            let clock = capture_clock
                 .as_ref()
                 .map(|clock| pulsebeam_proto::data_record::Clock {
                     id: &clock.id,
                     epoch: clock.epoch,
                 });
-            self.stage_fabric_data_publisher(track, publisher, prepared, clock)
-                .map(|(_, incarnation)| incarnation)
-        });
+            self.reserve_fabric_data_publisher(track, publisher, prepared, clock)
+        })();
         let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
             let mut sink =
                 self.pipeline
@@ -3695,7 +3700,7 @@ impl ShardExecution {
                         handle: publisher,
                     });
             let completed =
-                owner.complete_native_fabric_publisher(work, publication, source, &mut sink);
+                owner.complete_native_fabric_publisher(preparation, attachment, &mut sink);
             self.dirty.mark(publisher, owner);
             completed
         } else {
@@ -3704,32 +3709,6 @@ impl ShardExecution {
         if reserved && !completed {
             self.runtime.retire_track(publication);
         }
-    }
-
-    fn attach_fabric_data_ingress(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        binding: crate::participant::data_fabric::InstalledBinding,
-        clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> bool {
-        let pulsebeam_proto::data_endpoint::Endpoint::Publisher(endpoint) = binding.endpoint else {
-            return false;
-        };
-        if !self
-            .runtime
-            .local_fabric_publication(source, publisher)
-            .is_some_and(|publication| publication.kind() == crate::entity::TrackKind::Data)
-            || self.runtime.fabric_incarnation(source) != Some(endpoint.source)
-        {
-            return false;
-        }
-        self.runtime
-            .bind_data_publisher(source, publisher, binding, clock)
-            && self
-                .registry
-                .resolve_mut(publisher)
-                .is_some_and(|owner| owner.attach_fabric_data_source(source, binding))
     }
 
     fn resolve_data_original(
@@ -5353,10 +5332,9 @@ impl ShardExecution {
                     }
                     crate::shard::events::ShardInternalEvent::StageFabricPublisher {
                         publisher,
-                        work,
-                        publication,
+                        stage,
                     } => {
-                        self.complete_fabric_publisher_stage(publisher, work, publication);
+                        self.complete_fabric_publisher_stage(publisher, *stage);
                     }
                     crate::shard::events::ShardInternalEvent::FenceFabricSource {
                         publisher,

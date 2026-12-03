@@ -73,8 +73,7 @@ pub enum ShardInternalEvent {
     },
     StageFabricPublisher {
         publisher: ParticipantHandle,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
+        stage: Box<crate::participant::data_fabric::PublisherStage>,
     },
     FenceFabricSource {
         publisher: ParticipantHandle,
@@ -468,18 +467,13 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn stage_fabric_publisher(
-        &mut self,
-        work: crate::control::native::Preparation,
-        publication: crate::entity::PublicationKey,
-    ) {
+    fn stage_fabric_publisher(&mut self, stage: crate::participant::data_fabric::PublisherStage) {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Internal(
                 ShardInternalEvent::StageFabricPublisher {
                     publisher: self.key,
-                    work,
-                    publication,
+                    stage: Box::new(stage),
                 },
             ));
     }

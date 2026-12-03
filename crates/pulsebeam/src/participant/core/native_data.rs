@@ -468,7 +468,7 @@ impl Connection {
                 let publication = *fabric
                     .candidate
                     .get_or_insert_with(|| PublicationKey::Data(entity::PublicationId::mint()));
-                events.stage_fabric_publisher(work, publication);
+                self.offer_native_fabric_publisher(work, publication, events);
             } else {
                 self.commit_native_data(work, enabled, events);
             }
@@ -581,7 +581,7 @@ impl Connection {
                 let id = *fabric
                     .candidate
                     .get_or_insert_with(|| PublicationKey::Data(entity::PublicationId::mint()));
-                events.stage_fabric_publisher(work, id);
+                self.offer_native_fabric_publisher(work, id, events);
             }
             return;
         }
@@ -600,68 +600,97 @@ impl Connection {
         self.evaluate_native_preparations(events);
     }
 
-    pub(crate) fn prepared_native_fabric_publisher(
-        &self,
+    fn offer_native_fabric_publisher(
+        &mut self,
         work: Preparation,
         id: PublicationKey,
-    ) -> Option<(data_fabric::PreparedSctp, Option<&wire::DataV1CaptureClock>)> {
-        self.native_preparation_time(work)?;
-        let publication = self.native_data.publications.get(&work.reference)?;
-        let fabric = publication.fabric.as_ref()?;
-        if !publication.opened
-            || publication.preparation != Some(work)
-            || fabric.candidate != Some(id)
-            || fabric.source.is_some()
-            || !self
-                .transport
-                .supports_fabric_data(publication.installation)
-        {
-            return None;
+        events: &mut impl ParticipantSink,
+    ) {
+        if self.native_preparation_time(work).is_none() {
+            self.drop_unpublished_native_data(work);
+            return;
         }
-        Some((
-            data_fabric::PreparedSctp::from_negotiation(
-                fabric.parameters,
-                publication.installation,
-            )?,
-            fabric.capture_clock.as_ref(),
-        ))
+        let Some(publication) = self.native_data.publications.get(&work.reference) else {
+            return;
+        };
+        let Some(fabric) = publication.fabric.as_ref() else {
+            return;
+        };
+        let installation = publication.installation;
+        let prepared = self
+            .transport
+            .supports_fabric_data(installation)
+            .then(|| data_fabric::PreparedSctp::from_negotiation(fabric.parameters, installation))
+            .flatten();
+        let Some(prepared) = prepared else {
+            self.fail_native_data(work.reference, ExecutionFailureKind::Conflict);
+            return;
+        };
+        events.stage_fabric_publisher(data_fabric::PublisherStage {
+            preparation: data_fabric::PublisherPreparation {
+                work,
+                publication: id,
+                installation,
+            },
+            prepared,
+            capture_clock: fabric.capture_clock.clone(),
+        });
     }
 
     pub(crate) fn complete_native_fabric_publisher(
         &mut self,
-        work: Preparation,
-        id: PublicationKey,
-        source: Option<NonZeroU64>,
+        preparation: data_fabric::PublisherPreparation,
+        attachment: Option<(FabricSourceHandle, data_fabric::InstalledBinding)>,
         events: &mut impl ParticipantSink,
     ) -> bool {
-        if !self
-            .native_data
-            .publications
-            .get(&work.reference)
-            .is_some_and(|publication| {
-                publication.preparation == Some(work)
-                    && publication.fabric.as_ref().is_some_and(|fabric| {
-                        fabric.candidate == Some(id) && fabric.source.is_none()
-                    })
-            })
+        let data_fabric::PublisherPreparation {
+            work,
+            publication: id,
+            installation,
+        } = preparation;
+        let Some(publication) = self.native_data.publications.get(&work.reference) else {
+            return false;
+        };
+        let Some(fabric) = &publication.fabric else {
+            return false;
+        };
+        if publication.preparation != Some(work)
+            || publication.installation != installation
+            || fabric.candidate != Some(id)
+            || fabric.source.is_some()
         {
             return false;
         }
-        if self.prepared_native_fabric_publisher(work, id).is_none() {
+        if !publication.opened
+            || !self.transport.supports_fabric_data(installation)
+            || self.native_preparation_time(work).is_none()
+        {
             self.drop_unpublished_native_data(work);
             return false;
         }
-        let Some(source) = source else {
+        let Some((source, binding)) = attachment else {
             self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
             return false;
         };
+        let pulsebeam_proto::data_endpoint::Endpoint::Publisher(endpoint) = binding.endpoint else {
+            return false;
+        };
+        if data_fabric::PreparedSctp::from_negotiation(fabric.parameters, installation)
+            .is_none_or(|prepared| prepared.bind(binding.endpoint) != binding)
+        {
+            return false;
+        }
+        if !self.attach_fabric_data_source(source, binding) {
+            self.fail_native_data(work.reference, ExecutionFailureKind::Capacity);
+            return false;
+        }
         let Some(publication) = self.native_data.publications.get_mut(&work.reference) else {
             return false;
         };
         let Some(fabric) = &mut publication.fabric else {
             return false;
         };
-        fabric.source = Some(source);
+        fabric.source = Some(endpoint.source);
         let enabled = publication.enabled;
         let channel = publication.channel;
         if !self.commit_native_data(work, enabled, events) {
