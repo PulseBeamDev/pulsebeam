@@ -2165,26 +2165,6 @@ impl ShardRuntime {
         )
     }
 
-    pub(super) fn fabric_destinations(
-        &self,
-        source: FabricSourceHandle,
-    ) -> impl Iterator<Item = (FabricLocalBranch, ParticipantHandle)> + '_ {
-        self.fabric_sources
-            .get(source)
-            .into_iter()
-            .flat_map(move |bound| {
-                bound
-                    .fanout
-                    .destinations()
-                    .filter_map(move |(branch, subscriber)| {
-                        Some((
-                            FabricLocalBranch { source, branch },
-                            self.subscribers.participant(subscriber)?,
-                        ))
-                    })
-            })
-    }
-
     pub(super) fn fabric_branch_has_pending(
         &self,
         branch: FabricLocalBranch,

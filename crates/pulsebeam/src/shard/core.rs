@@ -126,6 +126,16 @@ enum RtcPromotion {
     },
 }
 
+enum RtcFabricRtpStep {
+    Empty,
+    Accepted(Profile, Option<FabricLocalBranch>),
+    Deferred,
+    Rejected {
+        reason: crate::rtp::fabric_egress::AdmissionError,
+        discarded: bool,
+    },
+}
+
 struct WhepRoute {
     binding: WhepBinding,
     branch: Option<FabricLocalBranch>,
@@ -1353,7 +1363,7 @@ impl ShardCore {
                 {
                     self.execution.pipeline.push_network_media_repair(interest);
                 }
-                self.execution.drain_fabric_rtp(source, now);
+                self.execution.dispatch_fabric_rtp_ready(source, now);
                 if profile == pulsebeam_core::fabric::Profile::Vp9 {
                     self.execution
                         .refresh_after_fabric_offer(source, now, &report);
@@ -1661,7 +1671,7 @@ impl ShardExecution {
             self.runtime
                 .offer_fabric_media(source, publisher, now, &input, reference.as_ref())
         {
-            self.drain_fabric_rtp(source, now);
+            self.dispatch_fabric_rtp_ready(source, now);
             self.refresh_after_fabric_offer(source, now, &report);
         }
     }
@@ -4500,7 +4510,7 @@ impl ShardExecution {
             .runtime
             .offer_fabric(source, publisher, now, arrival, sequence, packet)?;
         if !data {
-            self.drain_fabric_rtp(source, now);
+            self.dispatch_fabric_rtp_ready(source, now);
         }
         if data {
             self.drain_after_data_offer(now, source, sequence, reliable, &report);
@@ -4879,7 +4889,9 @@ impl ShardExecution {
             if install_branch && reuse.is_none() {
                 self.runtime.retire_fabric_branch(branch, destination);
             }
-        } else if project_wan {
+            return;
+        }
+        if project_wan {
             tracing::debug!(
                 ?destination,
                 ?branch,
@@ -4909,6 +4921,9 @@ impl ShardExecution {
             )
         {
             self.pipeline.request_fabric_refresh(destination, branch);
+        }
+        if self.runtime.fabric_branch_has_pending(branch, destination) {
+            self.drive_rtc_fabric_rtp(branch, destination, Instant::now());
         }
     }
 
@@ -4992,132 +5007,140 @@ impl ShardExecution {
             owner.link.send(RtcControl::RetireWhep(branch));
         }
         if let Some(receiver) = self.registry.resolve_mut(destination) {
+            receiver.blocked_fabric_rtp.remove(&branch);
             receiver.retire_fabric_rtp_scope(branch);
             self.dirty.mark(destination, receiver);
         }
     }
 
-    fn wake_live_quic_receivers(&mut self, source: FabricSourceHandle) {
+    fn dispatch_fabric_rtp_ready(&mut self, source: FabricSourceHandle, now: Instant) {
         while let Some((branch, destination)) = self.runtime.pop_fabric_live_readiness(source) {
-            self.registry
-                .schedule_quic_fabric_reader(destination, branch);
+            if !self
+                .registry
+                .schedule_quic_fabric_reader(destination, branch)
+            {
+                self.drive_rtc_fabric_rtp(branch, destination, now);
+            }
         }
     }
 
-    fn drain_fabric_rtp(&mut self, source: FabricSourceHandle, now: Instant) {
-        self.wake_live_quic_receivers(source);
-        let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
-            let mut iter = self.runtime.fabric_destinations(source);
-            std::array::from_fn(|_| iter.next())
-        };
-        for (branch, destination) in branches.into_iter().flatten() {
-            if self.registry.is_quic_owner(destination) {
-                continue;
-            }
-            if self.registered_whep(destination).is_some() {
-                self.queue_whep_offer(destination, branch, now);
-                continue;
-            }
-            let video_source = self.runtime.fabric_branch_video_source(branch);
-            if !self
-                .registry
-                .resolve_mut(destination)
-                .is_some_and(|receiver| {
-                    receiver.has_fabric_rtp_output(branch)
-                        && video_source.is_none_or(|(track, encoding)| {
-                            self.runtime
-                                .fabric_branch_target(branch)
-                                .is_some_and(|target| {
-                                    receiver.fabric_video_output_selects(
-                                        branch, track, encoding, target,
-                                    )
-                                })
-                        })
-                })
-            {
-                continue;
-            }
-            // One ordered DD offer can release a burst. Each successful
-            // admission consumes one item from this bounded queue.
-            loop {
-                match self.deliver_fabric_rtp(branch, destination, now, video_source) {
-                    Ok(Some((_profile, replaced))) => {
-                        if let Some(branch) = replaced {
-                            self.retire_bound_fabric_rtp(destination, branch);
-                        }
-                        if let Some(receiver) = self.registry.resolve_mut(destination) {
-                            self.dirty.mark(destination, receiver);
-                            #[cfg(feature = "sim")]
-                            {
-                                crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
-                                if self.runtime.is_windowed_network_fabric_source(source) {
-                                    use pulsebeam_core::fabric::Profile;
-                                    if let Some(counter) = match _profile {
-                                        Profile::Vp9 => Some("fabric_rtp_vp9_wan_enqueued"),
-                                        Profile::Av1 => Some("fabric_rtp_av1_wan_enqueued"),
-                                        _ => None,
-                                    } {
-                                        crate::sim_metrics::record_routing_counter(counter);
-                                    }
+    fn drive_rtc_fabric_rtp(
+        &mut self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: Instant,
+    ) {
+        if self.registered_whep(destination).is_some() {
+            self.queue_whep_offer(destination, branch, now);
+            return;
+        }
+        #[cfg(feature = "sim")]
+        let source = branch.source();
+        let video_source = self.runtime.fabric_branch_video_source(branch);
+        if !self
+            .registry
+            .resolve_mut(destination)
+            .is_some_and(|receiver| {
+                !receiver.blocked_fabric_rtp.contains(&branch)
+                    && receiver.has_fabric_rtp_output(branch)
+                    && video_source.is_none_or(|(track, encoding)| {
+                        self.runtime
+                            .fabric_branch_target(branch)
+                            .is_some_and(|target| {
+                                receiver
+                                    .fabric_video_output_selects(branch, track, encoding, target)
+                            })
+                    })
+            })
+        {
+            return;
+        }
+        // One ordered DD offer can release a burst. Each successful
+        // admission consumes one item from this bounded queue.
+        while self.runtime.fabric_branch_has_pending(branch, destination) {
+            match self.deliver_fabric_rtp(branch, destination, now, video_source) {
+                RtcFabricRtpStep::Accepted(_profile, replaced) => {
+                    if let Some(branch) = replaced {
+                        self.retire_bound_fabric_rtp(destination, branch);
+                    }
+                    if let Some(receiver) = self.registry.resolve_mut(destination) {
+                        self.dirty.mark(destination, receiver);
+                        #[cfg(feature = "sim")]
+                        {
+                            crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
+                            if self.runtime.is_windowed_network_fabric_source(source) {
+                                use pulsebeam_core::fabric::Profile;
+                                if let Some(counter) = match _profile {
+                                    Profile::Vp9 => Some("fabric_rtp_vp9_wan_enqueued"),
+                                    Profile::Av1 => Some("fabric_rtp_av1_wan_enqueued"),
+                                    _ => None,
+                                } {
+                                    crate::sim_metrics::record_routing_counter(counter);
                                 }
-                                if receiver.has_whep_output() {
-                                    crate::sim_metrics::record_routing_counter(
-                                        "fabric_whep_rtp_enqueued",
-                                    );
+                            }
+                            if receiver.has_whep_output() {
+                                crate::sim_metrics::record_routing_counter(
+                                    "fabric_whep_rtp_enqueued",
+                                );
+                            }
+                            if self.runtime.is_shard_fabric_source(source) {
+                                crate::sim_metrics::record_routing_counter(
+                                    "fabric_rtp_shard_enqueued",
+                                );
+                                use pulsebeam_core::fabric::Profile;
+                                match _profile {
+                                    Profile::Opus => {
+                                        crate::sim_metrics::record_routing_counter(
+                                            "fabric_rtp_opus_shard_enqueued",
+                                        );
+                                    }
+                                    Profile::H264 => {
+                                        crate::sim_metrics::record_routing_counter(
+                                            "fabric_rtp_h264_shard_enqueued",
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                if self.runtime.is_shard_fabric_source(source) {
-                                    crate::sim_metrics::record_routing_counter(
-                                        "fabric_rtp_shard_enqueued",
-                                    );
-                                    use pulsebeam_core::fabric::Profile;
-                                    match _profile {
-                                        Profile::Opus => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_opus_shard_enqueued",
-                                            );
-                                        }
-                                        Profile::H264 => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_h264_shard_enqueued",
-                                            );
-                                        }
-                                        _ => {}
+                            } else if matches!(
+                                self.runtime.fabric_handoff_owner(branch, destination),
+                                Some(crate::shard::router::FabricOwner::Local(_))
+                            ) {
+                                use pulsebeam_core::fabric::Profile;
+                                match _profile {
+                                    Profile::Opus => {
+                                        crate::sim_metrics::record_routing_counter(
+                                            "fabric_rtp_opus_local_enqueued",
+                                        );
                                     }
-                                } else if matches!(
-                                    self.runtime.fabric_handoff_owner(branch, destination),
-                                    Some(crate::shard::router::FabricOwner::Local(_))
-                                ) {
-                                    use pulsebeam_core::fabric::Profile;
-                                    match _profile {
-                                        Profile::Opus => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_opus_local_enqueued",
-                                            );
-                                        }
-                                        Profile::H264 => {
-                                            crate::sim_metrics::record_routing_counter(
-                                                "fabric_rtp_h264_local_enqueued",
-                                            );
-                                        }
-                                        _ => {}
+                                    Profile::H264 => {
+                                        crate::sim_metrics::record_routing_counter(
+                                            "fabric_rtp_h264_local_enqueued",
+                                        );
                                     }
+                                    _ => {}
                                 }
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(reason) => {
-                        #[cfg(feature = "sim")]
-                        if reason
-                            == crate::rtp::fabric_egress::AdmissionError::Rtc(
-                                pulsebeam_rtc::WriteError::RtpTooLarge,
-                            )
-                        {
-                            crate::sim_metrics::record_routing_counter(
-                                "fabric_rtp_egress_too_large",
-                            );
-                        }
-                        tracing::debug!(?reason, "Could not enqueue local Fabric RTP");
+                }
+                RtcFabricRtpStep::Empty => break,
+                RtcFabricRtpStep::Deferred => {
+                    if let Some(receiver) = self.registry.resolve_mut(destination) {
+                        receiver.blocked_fabric_rtp.insert(branch);
+                    }
+                    break;
+                }
+                RtcFabricRtpStep::Rejected { reason, discarded } => {
+                    #[cfg(feature = "sim")]
+                    if reason
+                        == crate::rtp::fabric_egress::AdmissionError::Rtc(
+                            pulsebeam_rtc::WriteError::RtpTooLarge,
+                        )
+                    {
+                        crate::sim_metrics::record_routing_counter("fabric_rtp_egress_too_large");
+                    }
+                    tracing::debug!(?reason, "Rejected local Fabric RTP");
+                    if !discarded {
                         break;
                     }
                 }
@@ -5196,6 +5219,9 @@ impl ShardExecution {
             })
         {
             whep.branch = Some(branch);
+            if self.runtime.fabric_branch_has_pending(branch, destination) {
+                self.queue_whep_offer(destination, branch, Instant::now());
+            }
         }
         true
     }
@@ -5344,25 +5370,36 @@ impl ShardExecution {
             crate::keys::TrackHandle,
             Option<crate::route::fabric::RtpSourceEncoding>,
         )>,
-    ) -> Result<
-        Option<(pulsebeam_core::fabric::Profile, Option<FabricLocalBranch>)>,
-        crate::rtp::fabric_egress::AdmissionError,
-    > {
+    ) -> RtcFabricRtpStep {
+        use crate::rtp::fabric_egress::AdmissionError;
         if !self.authorize_fabric_delivery(branch, destination) {
-            return Ok(None);
+            return RtcFabricRtpStep::Empty;
         }
         let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return Ok(None);
+            return RtcFabricRtpStep::Empty;
         };
         let Some((offer, receipt)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
         else {
-            return Ok(None);
+            return RtcFabricRtpStep::Empty;
         };
         let header = offer.packet.header();
         let capture = offer.evidence.capture;
         #[cfg(feature = "sim")]
         let sequence = offer.sequence;
-        let replaced = receiver.accept_fabric_rtp(branch, offer, video_source, now)?;
+        let replaced = match receiver.accept_fabric_rtp(branch, offer, video_source, now) {
+            Ok(replaced) => replaced,
+            Err(AdmissionError::Rtc(
+                pulsebeam_rtc::WriteError::WouldBlock | pulsebeam_rtc::WriteError::InvalidState,
+            )) => return RtcFabricRtpStep::Deferred,
+            Err(reason) => {
+                let discarded = self.runtime.discard_whole_fabric_rtp(receipt);
+                if !discarded {
+                    self.reset_fabric_output(destination, branch);
+                    self.request_fabric_refresh(destination, branch, now);
+                }
+                return RtcFabricRtpStep::Rejected { reason, discarded };
+            }
+        };
         let settled = self.runtime.accept_fabric_rtp(receipt);
         debug_assert!(
             settled,
@@ -5375,7 +5412,7 @@ impl ShardExecution {
         if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
             crate::sim_metrics::wan_repair::vp9_rtc_enqueued(sequence, header.timestamp);
         }
-        Ok(Some((header.profile, replaced)))
+        RtcFabricRtpStep::Accepted(header.profile, replaced)
     }
 
     #[cfg(test)]
@@ -5820,7 +5857,7 @@ impl ShardExecution {
                                         report.dd_sample,
                                     );
                                 }
-                                self.drain_fabric_rtp(source, now);
+                                self.dispatch_fabric_rtp_ready(source, now);
                                 self.refresh_after_fabric_offer(source, now, &report);
                             }
                             Err(Rejection::Conflict) => {
@@ -6180,7 +6217,7 @@ impl ShardExecution {
                     && let Some(source) = self.runtime.shard_fabric_source(binding)
                 {
                     if !data {
-                        self.drain_fabric_rtp(source, now);
+                        self.dispatch_fabric_rtp_ready(source, now);
                         if let Some((branch, destination)) =
                             self.awaiting_fabric_refresh(source, &report)
                         {
@@ -6898,6 +6935,7 @@ impl ShardExecution {
         let mut processed = 0;
         let mut deferred = None;
         let mut promotions = Vec::new();
+        let mut rtp_retries = Vec::new();
         while processed < budget && !self.udp_send_batch.is_full() {
             let Some(key) = self.dirty.next() else {
                 break;
@@ -6920,7 +6958,12 @@ impl ShardExecution {
                 .map(crate::clock::reference::ShardClock::snapshot);
             use crate::participant::ConnectionTurn;
             match participant.poll(now, &mut sink) {
-                ConnectionTurn::WakeAt(deadline) => self.timers.schedule(key, deadline),
+                ConnectionTurn::WakeAt(deadline) => {
+                    self.timers.schedule(key, deadline);
+                    if !participant.blocked_fabric_rtp.is_empty() {
+                        rtp_retries.push(key);
+                    }
+                }
                 ConnectionTurn::ProtectedWrite { ticket, wake_at } => {
                     self.dispatch_protected_write(key, ticket);
                     self.timers.schedule(key, wake_at);
@@ -6966,6 +7009,17 @@ impl ShardExecution {
         }
         for (handle, promotion) in promotions {
             self.register_attached_rtc(handle, promotion);
+        }
+        for handle in rtp_retries {
+            let Some(participant) = self.registry.resolve_mut(handle) else {
+                continue;
+            };
+            let waiting = std::mem::take(&mut participant.blocked_fabric_rtp);
+            for branch in waiting {
+                if self.runtime.fabric_branch_has_pending(branch, handle) {
+                    self.drive_rtc_fabric_rtp(branch, handle, now);
+                }
+            }
         }
         processed
     }

@@ -34,6 +34,7 @@ pub(crate) struct ParticipantMeta {
     binding: RtcBinding,
     connection: Connection,
     pub(super) queued_dirty: bool,
+    pub(super) blocked_fabric_rtp: BTreeSet<FabricLocalBranch>,
 }
 
 impl Deref for ParticipantMeta {
@@ -222,6 +223,7 @@ impl ParticipantRegistry {
                     binding,
                     connection,
                     queued_dirty: false,
+                    blocked_fabric_rtp: BTreeSet::new(),
                 }))));
         self.index.install(connection_id, ingress, handle);
         tracing::info!(%connection_id, "participant added to shard");
