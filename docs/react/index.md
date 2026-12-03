@@ -35,9 +35,9 @@ Signing credentials never enter the browser.
 
 These concepts explain the quickstart after you have tried it:
 
-1. **Agent:** one room session handle for one participant. `useAgent` returns
-   null until its committed effect creates the actual Web SDK Agent, then owns
-   that handle and observation while mounted.
+1. **Agent:** one session handle for one participant. `useAgent` returns the
+   actual Web SDK Agent on the first render. The application joins explicitly;
+   React owns the handle and observes its state while mounted.
 2. **Capture:** `useCapture("device", options)` and
    `useCapture("display", options)` own local capture tracks. Start capture
    from a user gesture. Connect alone does not open devices.
@@ -69,8 +69,9 @@ publication, subscription cleanup, and recovery limits.
 - **Session identity:** use one Agent per logical participant session. Call `join(room)`
   to change rooms. Renew the token for the same session; replace the Agent when
   participant identity changes.
-- **Media lifecycle:** disconnecting stops sending and receiving, but capture
-  can remain active. Stop capture on leave or unmount its owning hooks.
+- **Media lifecycle:** leaving stops sending and receiving independently of capture.
+  If leaving should also release devices, call `capture.stop()` or unmount the
+  component that owns capture.
 - **Capacity:** topology is optional; the default reserves 2 local videos,
   2 local audios, 16 remote videos and 8 remote audios. These are fixed media
   slots, not participant limits. Changing capacity requires a new Agent;

@@ -3,7 +3,14 @@
 `@pulsebeam/web` is the caller-owned browser SDK. Use typed logical handles and
 explicit resources for publication, reception, playback, data, and observation.
 React applications should use [`@pulsebeam/react`](../react/README.md), whose
-hooks own these lifetimes.
+hooks own these lifetimes. Use matching SDK and server artifacts. Compatibility
+with a released package/server pair is not qualified here.
+
+The upcoming TypeScript bindings emit symbolic flat enums as kebab-case
+strings, such as `AgentStatus.Joined === "joined"` and
+`ErrorCode.NotReady === "not-ready"`. Use named constants in comparisons
+and consume status values directly rather than reverse-indexing enums. Numeric
+enums, tagged event kinds and Rust wire tags are unchanged.
 
 ## Create and connect
 
@@ -20,18 +27,19 @@ const agent = new Agent({
 agent.join("conference-42");
 ```
 
-Construction synchronously initializes the browser runtime and validates local
-configuration. It does not connect, select a room, or acquire media. Current Core
-state is available immediately through `agent.state()`, without an initialization
-Promise.
+Construction validates configuration and returns the Agent synchronously.
+`agent.state()` is available immediately. No worker or connection starts until
+work is accepted; construction does not select a room or acquire media.
 `join(room)` selects the room and records connection intent. Use a token with
 Join permission for that room. The call does not acknowledge admission or
 media readiness. The Agent retries transient failures. Call `join(room)` again
 for an explicit retry after admission is denied, or `join(otherRoom)` to move
 when the token grants access. Use `agent.renew(token)` to replace credential
 intent for the same participant, and read `agent.state()` for the result.
-Replace the Agent to change endpoint or participant identity.
-`await agent.close()` ends the session and releases its resources.
+`leave()` clears room intent without closing logical owners or stopping caller
+capture. Replace the Agent to change endpoint or participant identity, or if
+the Agent has been replaced or closed. `await agent.close()` ends the session
+and releases its resources.
 
 ## Look up handles without acquiring resources
 
@@ -54,10 +62,6 @@ references replace unpinned `Agent.participant(id)` lookup. The descriptor and
 
 ## Own one catalog page
 
-These APIs describe the current source build. Use matching SDK and server
-artifacts; compatibility with a released package/server pair is not qualified by
-this README.
-
 `const watch = room.watch()` owns one bounded live page. Read
 `watch.state()` and observe its current-first, coalesced `watch.updates()` cursor.
 Distinguish `WatchStatus.Loading`, `Live`, `Failed` and `Closed`; loading is not an
@@ -73,8 +77,9 @@ values stay stable while the SDK retains only its current page.
 
 Discover and Subscribe are independent permissions. Convert selected metadata to
 pinned references using `room.participant(info.id())` and the publication's
-kind and label; lookup does not subscribe. Known-address reception does not need
-Discover. Skip self when creating receive owners. There is no global participant
+kind and `trackId`; lookup does not subscribe. Known-address reception does not
+need Discover. When rendering a receive collection, omit self tracks from the
+UI rather than coupling reception to the Agent's current participant state. There is no global participant
 collection, participant publication listing, or catalog/mapping/media field in
 public session snapshots.
 
@@ -103,8 +108,8 @@ H.264 is the default. For AV1, import `VideoCodec` and use
 `screen.publish({ enabled: true, codec: VideoCodec.Av1 })`. Chromium is verified
 with the stock AV1 profile 0, tier 0, level index 5. Other browsers and hardware
 paths are not qualified by that check. The applied SDP must provide an AV1 slot;
-read `publication.state().admission` to detect `Unsupported` and use
-`effectiveFormat` to check the confirmed codec. There is no automatic fallback.
+read `publication.state().admission.error` to detect `ErrorCode.Unsupported`
+and `publication.state().admission.effectiveFormat` to check the confirmed codec. There is no automatic fallback.
 To switch codecs, close the publication and create a new one with the new option.
 For AV1 reception, omit height and frame-rate constraints; they are not supported
 on the whole-stream AV1 receiver.
@@ -151,8 +156,9 @@ An output follows one physical receiver incarnation, not every future track
 for that name. Reacquire an output after source retirement. Closing it does not
 close its subscription. Await `output.close()` and `subscription.close()` when
 their respective owners end.
-Clear the element’s `srcObject` when detaching playback. If the browser blocks
-`play()`, offer a user gesture to retry.
+Clear the element's `srcObject` when detaching playback. If the browser blocks
+`play()`, offer a user gesture and await the retry before clearing its error.
+For nonvisual consumers, use `output.track()` without creating a DOM element.
 
 ### Set a receive buffering preference
 
@@ -208,21 +214,38 @@ ends. To stop reception, call `await messages.close()`, then await the
 reading task. Closing one receiver does not close other receivers or their Agent.
 There is no implicit JSON codec, automatic iterator, or callback subscription.
 
-`publish()` and `subscribe()` default to `DataDelivery.Reliable`. Use
-`{ delivery: DataDelivery.Unreliable }` for available live messages or
-`{ delivery: DataDelivery.Latest }` for current values. The subscription mode
-must match the exact source. Each message identifies its publication and
+`publish()` defaults to `DataDelivery.Reliable`. Pass
+`{ delivery: DataDelivery.Unreliable }` to publish live messages that tolerate
+loss, or `{ delivery: DataDelivery.Latest }` for current values. Exact and
+data-set subscriptions follow the source's delivery mode. Each message identifies its publication and
 participant, and has a `bigint` sequence and binary data. Source replacement may
 produce a discontinuity; an unrecoverable Reliable gap rejects `next()` and
 ends only that subscription. Read one event at a time.
 
-Messages go to current authorized subscribers. A successful `send(bytes)`
-confirms local admission, not receipt. Transport is live and finite, not
-durable storage.
+Messages go to current authorized subscribers. Await each `send(bytes)`
+before dependent application work. Fulfillment reflects the selected delivery
+mode, not remote application receipt. Transport is live and finite, not durable
+storage. A data-only session needs no media capture or device permissions.
 
 ## Observe state and release ownership
 
-`agent.state()` returns the current immutable state. Each call to
+Session operations, declarations, `configure` and `pipeTo` synchronously
+accept intent, not readiness. Keep owners during transient recovery. An absent
+source or a pending admission is not a failure. Rejoin after correcting a
+terminal denial; use a new owner for closed or replaced resources.
+
+Read current errors from the relevant owner: Agent or watch error, publication
+configuration/admission, `executionError` and `inputError`, receive admission
+or `executionError`, terminal data receive `terminalError`, and data publication
+`sendError`. Transient diagnostics can remain visible until the relevant retry
+succeeds. Do not infer an operation's completion from a snapshot. Catch async
+rejections where you await and distinguish cancellation/supersession from a
+current failure. `AgentError.Operation` exposes a bounded, display-safe
+`error.inner.info`; correct invalid calls and report unexpected exceptions
+without credentials. See the [operation matrix](../../docs/react/reference.md#operation-outcomes).
+
+`agent.state()` returns the current immutable state. Revisions distinguish
+accepted intent from evaluated outcomes. Each call to
 `agent.updates()` opens an independent cursor. Await `cursor.next()` for the
 current state and then for changes. Intermediate revisions may coalesce; this
 is not an event history. Use one pending read per cursor.

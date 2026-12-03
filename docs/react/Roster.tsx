@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useWatch, WatchStatus, type Agent } from "@pulsebeam/react";
 
 export function Roster({
@@ -8,12 +8,8 @@ export function Roster({
   agent: Agent;
   roomName: string;
 }) {
-  const room = useMemo(() => agent.room(roomName), [agent, roomName]);
   const [cursor, setCursor] = useState<Uint8Array>();
-  const watch = useWatch(room, {
-    limit: 100,
-    cursor: cursor ?? new Uint8Array(),
-  });
+  const watch = useWatch(agent.room(roomName), { limit: 100, cursor });
   const state = watch?.state();
   const first = () => setCursor(undefined);
   if (!state || state.status === WatchStatus.Loading)

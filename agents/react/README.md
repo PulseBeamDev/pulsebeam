@@ -30,10 +30,12 @@ start PulseBeam, issue tokens, and join or publish media in React.
 - [API reference](../../docs/react/reference.md)
 - [Fix a failing step](../../docs/react/troubleshooting.md)
 
-Import from `@pulsebeam/react`. `useAgent` returns `null` until its committed
-effect has created and initialized the Agent; render a mounted child component
-for Agent-dependent hooks. React owns the runtime lifecycle. Use a React `key` to
-replace logical sessions.
+Import from `@pulsebeam/react`. `useAgent(config)` returns the real Agent on the
+first render, without joining. Join or leave from a handler or committed effect.
+React owns cleanup and renews authorization when the token changes. Key the
+owner for a new participant session or endpoint, not for a room change or token
+refresh. Load the SDK only in the browser, and place owners above React Activity
+if their resources must survive hiding.
 Capture hooks own the devices: closing an Agent does not stop borrowed capture.
 Look up local handles with `agent.video(trackId)`, `agent.audio(trackId)`, or
 `agent.data(trackId)`. Look up a room-pinned remote handle with
@@ -46,13 +48,15 @@ H.264; pass `{ enabled: true, codec: VideoCodec.Av1 }` to request AV1. Check
 [Web codec requirements](../pulsebeam-agent-web/README.md#publish-caller-owned-capture). Data owners default
 to Reliable delivery. Select another mode through their options, not lookup. Pass the resulting
 subscription to `Video` or `Audio` through `source`. Playback owns only its
-observation clone, never the independent subscription. Configure receive hints
-through `useSubscribe`, not playback props. `useCapture` accepts typed exact devices
-and portable best-effort settings; `useDevices` inventories cameras and
-microphones. Applications own data codecs and schema validation.
+playback output, never the independent subscription. Configure receive hints
+through `useSubscribe`, not playback props. Await an element's retry from the
+gesture; it succeeds only when the current element plays. `useCapture` accepts
+typed devices from `useDevices`. Changing options does not prompt for devices;
+await `capture.request()` from a gesture to commit a new capture.
+Applications own data codecs and schema validation.
 
 For an exact audio or video subscription, pass a buffering preference to the
-hook. In a mounted child with an Agent, use the same remote handles across renders:
+hook. Equivalent pinned lookups preserve the same owner across renders:
 
 ```tsx
 import { Audio, Video, useSubscribe, type Agent } from "@pulsebeam/react";
@@ -84,13 +88,14 @@ handler or receive failure releases that mount and reports through `onError`
 `onEvent` when reception should continue. Unmount releases ownership without
 waiting for application promises; it cannot undo their side effects.
 
-`useAgent` returns the actual Web SDK Agent, not a React facade. `usePublish(track,
-source?, options?)` and `useSubscribe(remoteTrack, options?)` likewise return the
-SDK's typed owned handles, or null until their effects create them. Read their
-immutable `state()` snapshots directly in render; the hooks observe `updates()`
-through one shared store bridge. Source changes replace only the pipe, and
-unmount closes owned handles without stopping borrowed capture. This replaces
-React descriptors and `.track(spec)` without compatibility aliases.
+`usePublish(track, source?, options?)` and `useSubscribe(remoteTrack, options?)`
+return the SDK's typed owners once committed. A null target releases ownership;
+a null publication source only withdraws input. Read revisioned `state()`
+snapshots directly in render; React observes and closes its update cursors.
+See [operation outcomes and error ownership](../../docs/react/reference.md#operation-outcomes).
+The upcoming bindings render symbolic statuses such as `joined` directly.
+Keep comparisons against constants like `AgentStatus.Joined` and avoid reverse
+indexing; see [TypeScript enum values](../../docs/react/reference.md#typescript-enum-values).
 
 React creates Agents through `useAgent`, with no `createAgent` export or
 advanced escape hatch. Non-React applications use caller-owned `new Agent(config)`
@@ -99,7 +104,7 @@ APIs. Keep signing keys on your backend.
 
 ## Discover a bounded roster
 
-Use `useWatch` on a memoized `agent.room(name)` reference. It returns the actual
+Use `useWatch` on an `agent.room(name)` reference. It returns the actual
 owned Catalog handle or null until committed, and observes `state()` internally. Its
 immutable scope is room, limit and cursor bytes; equivalent configs do not churn
 ownership. Unmount releases the watch, not independent subscriptions.
@@ -121,14 +126,13 @@ See the [typed bounded roster and receive guide](../../docs/react/guides.md#remo
 ```sh
 ./bazel test //agents/react:fast
 ./bazel test //agents/react:component_tests
-./bazel test //agents/react:quickstart_build
+./bazel test //agents/react:quickstart_types //agents/react:quickstart_build
 ```
 
 The owner `:fast` gate includes SDK/package contracts and is not the root cheap
 loop. Component tests execute production hooks with real React commits,
 effects, events and unmounts in Happy DOM, controlling only external runtime,
-capture and playback outcomes. These tests and pure session-identity decisions
-also run through root `//:fast`. The quickstart build and type targets check the
+capture and playback outcomes. These tests also run through root `//:fast`. The quickstart build and type targets check the
 documented example without a browser or production-server fixture.
 Run `./bazel run //agents/react:quickstart_dev` to serve its built bundle locally.
 

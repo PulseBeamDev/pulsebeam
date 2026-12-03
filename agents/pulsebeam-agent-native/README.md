@@ -26,11 +26,36 @@ python -c 'from pulsebeam_agent import pulsebeam_agent_native as native; print(n
 
 The commands print the generated Agent class, confirming that the package and native library load. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. The Node namespaces are `@pulsebeam/agent/core` and `@pulsebeam/agent/native`; Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
 
+The upcoming TypeScript bindings use kebab-case strings for symbolic flat
+enums, such as `AgentStatus.Joined` (`"joined"`) and `ErrorCode.NotReady`
+(`"not-ready"`). Compare with generated constants instead of reverse-indexing
+an enum. This preserves tagged event kinds, numeric enums, Rust wire tags and
+shared type identity: use the shared Core `VideoCodec` in Native.
+
 ## Configure and connect
 
 Rust callers supply a core `AgentConfig`, optional native `MediaConfig`, and an HTTP `Host`, then call `Agent::spawn`. This selects `ThreadedRuntime` with normal native sockets. Construction validates configuration without connecting. Call `agent.join("conference-42".into())?` to select a room and request admission. The participant token must grant Join for that room. Use owned publications and subscriptions for media. Core remains the owner of topology, authorization, topics and recovery policy.
 
 Generated APIs construct synchronously with `new Agent(AgentConfig)` in Node and `Agent(config)` in Python. The returned Agent already exposes its real Core state, starts idle with no room intent, and performs no join, request, device acquisition or RTC setup before an explicit operation. Call `agent.join("conference-42")` in Node or Python to request admission. The call returns without waiting for admission or media readiness. Native-only encoder/input choices use the distinct synchronous `Agent.createWithMedia(NativeAgentConfig)` constructor in Node and `Agent.create_with_media(config)` in Python. Native configuration contains `session` and `media`, not application-owned UDP/TCP sockets. The generated interface exposes owned logical resources, not raw desired-state replacement or publication-bound submission ports. Controlled Rust hosts can still execute explicit low-level transport fixtures.
+
+Check `agent.state()` after construction. Invalid config throws an operation
+error with `InvalidArgument`; a host startup failure instead returns an Agent
+in `Failed` with `InitializationFailed`. Its state and update cursors are
+available, but operations cannot start a session. Fix the host issue, close
+that Agent and construct a replacement. A missing library at import time is
+an installation failure, not an Agent state.
+
+`join`, `leave`, `renew`, logical resource declarations and `pipeTo` accept
+intent synchronously. Native media `configure` is asynchronous; it does not
+confirm remote presentation. Await observation acquisition, sends and owner
+close at the call site. Inspect revisioned state and use the relevant errors:
+Agent/session, publication configuration/admission, input and execution,
+subscription admission and execution, terminal data receive, or the latest
+eligible data send. Pending work is not an error, and transient diagnostics
+may persist during retry. Correct terminal admission errors before rejoining;
+replace a closed Agent. In Node, narrow `NativeError.Operation` to read
+the bounded `error.inner.info` for display. Do not display unexpected raw
+exceptions or expose credentials. Close each update cursor when done.
 
 Factory input choices are independent for audio and video:
 
@@ -63,7 +88,7 @@ cursor. State starts Loading, not as a successful empty page.
 A Live state's page contains participant IDs, application external IDs and
 publication metadata, including participants with no publications. In generated
 Python, read `state.participants`, `state.has_more`, `state.next_cursor` and
-`state.cursor_expires_at_unix_seconds`; Node uses the corresponding camelCase methods.
+`state.cursor_expires_at_unix_seconds`; Node uses the corresponding camelCase properties.
 Retained page values stay stable across updates. The SDK retains one current page
 per watch, not a history or every continuation.
 
@@ -175,7 +200,7 @@ use pulsebeam_agent_native::{
 };
 
 let subscription = agent.room("room".into())?.participant("publisher".into())?.video("camera".into())?
-    .subscribe(VideoObservation { visible: true, height: 720, ..Default::default() }).await?;
+    .subscribe(VideoObservation { visible: true, height: 720, ..Default::default() })?;
 let observation = subscription.observe(ReceiveMode::Decoded).await?;
 // Consume owned updates with observation.next().await.
 observation.close().await;
@@ -186,7 +211,7 @@ For audio, use the same imports and spawned agent:
 
 ```rust
 let subscription = agent.room("room".into())?.participant("publisher".into())?.audio("microphone".into())?
-    .subscribe(Default::default()).await?;
+    .subscribe()?;
 let observation = subscription.observe(ReceiveMode::Decoded).await?;
 // Consume owned PCM updates from this exact native receiver track.
 observation.close().await;
@@ -214,7 +239,7 @@ or `room(name).participant(id).audio(label).subscribe()` and the
 returned typed subscription's `observe(mode)`. Video preferences contain only
 display demand, not a receiver slot or publication ID. Explicitly visible video
 with height zero has no height ceiling; set `visible: false` to withdraw display
-demand. `configure(record)` updates a video owner's preferences. Generated bindings
+demand. Await `configure(record)` to update a video owner's preferences. Generated bindings
 require an exact audio source for each subscription. Headless native APIs do not
 fabricate capture devices or playback controls.
 
@@ -232,7 +257,10 @@ removed. Acquire observations through an owned subscription instead.
 
 Snapshot, event and producer-feedback observations are bounded and report `Lagged`/`Closed` explicitly. Native statistics are owned SDK report JSON plus its generation and native timestamp, not synthetic transport counters.
 
-`disconnect` requests graceful core disconnection and waits for its disconnected/native-retired state, preserving logical publications, independent sources and subscriptions for a later `connect`. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
+Generated `leave` (Rust `leave_room`) accepts intent to disconnect without
+closing logical publications, independent sources or subscriptions. Use
+`join` to request admission again. The Rust-only `disconnect` additionally
+waits for transport retirement. `close` is terminal and idempotent: it immediately rejects further work, lets Core complete disconnection and bounded signaling cleanup, then retires all logical resources and completes pending observations. `is_closed` reports terminal intent; a closed Agent cannot reconnect. Rust-only `abort` immediately disposes the actor without signaling, for controlled failure injection and emergency cancellation. It is not part of the generated common interface. Dropping the final Agent handle also requests immediate disposal; retained media and observation handles do not retain the RTC graph.
 
 Observation APIs must serve a concrete production consumer and action. Before
 expanding them, show why existing source, remote, snapshot/event or statistics
@@ -246,9 +274,16 @@ injection does not turn its bookkeeping into an application observation.
 
 `Agent::data(label, delivery)` and `Agent::room(name)?.participant(id)?.data(label, delivery)` return inert logical handles. Participant IDs are application external IDs, not native receiver coordinates. Lookup validates the key without acquiring transport demand. Equivalent handles do not need to be the same object.
 
-Call `publish()` on a local handle to synchronously reserve an owned `DataPublication`. Send bytes through that publication's async `send(bytes)` and close it when publishing ends. Sending requires connected intent and resolves on transport admission, not remote delivery or durable acknowledgment. Generated operation failures expose the shared `ErrorInfo` classification.
+Call `publish()` on a local handle to synchronously reserve an owned
+`DataPublication`. In generated bindings, choose delivery in the publication's
+options; the default is Reliable. Await each `send(bytes)` before any dependent
+application action. Fulfillment depends on delivery mode and does not confirm
+remote application receipt. Close the publication when sending ends.
 
-Call `subscribe()` on a participant's data handle for that exact room, participant and label. The call returns an owned subscription immediately, even before joining or publication. To consume several matching publications, subscribe to a room data set. Exact readers and sets inherit each publication's delivery mode. Local data handles only publish. Each call owns an independent bounded subscription (`DataReceiver` in Rust, `DataSubscription` in generated bindings). Its async `next` returns `DataUpdate::Event` containing a core `DataEvent::Message` or `Gap`, or terminal `DataUpdate::Closed`. Message bytes are owned. No Agent-global event filtering or manual topic registration is required. Ordered reception starts at a live frontier, not historical replay; local send admission does not prove that a remote cursor is ready.
+Call `subscribe()` on a participant's data handle for that exact room, participant and label. The call returns an owned subscription immediately, even before joining or publication. To consume several matching publications, subscribe to a room data set. Exact readers and sets inherit each publication's delivery mode. Local data handles only publish. Each call owns an independent bounded subscription (`DataReceiver` in Rust,
+`DataSubscription` in generated bindings). Rust `next` returns `DataUpdate::Event`
+or `DataUpdate::Closed`; generated bindings return a `DataEvent` or end of stream.
+Terminal read failures reject the pending read. Message bytes are owned. No Agent-global event filtering or manual topic registration is required. Ordered reception starts at a live frontier, not historical replay; local send admission does not prove that a remote cursor is ready.
 
 Core owns buffering and delivery policy: latest coalesces by publisher track, lossy evicts at capacity, and ordered delivery represents loss inline as gaps or terminates with a typed receive-overflow error when it cannot preserve that representation. Channel failures also terminate the affected cursor. After a terminal read error, subsequent reads return `Closed`.
 

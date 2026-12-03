@@ -8,7 +8,7 @@ function App() {
   const [room, setRoom] = useState("demo");
   return config ? (
     <>
-      <Room config={config} room={room} onLeave={() => setConfig(null)} />
+      <Room config={config} room={room} />
       <button onClick={() => setConfig(null)}>Unmount room</button>
     </>
   ) : (

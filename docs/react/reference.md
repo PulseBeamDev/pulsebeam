@@ -11,13 +11,15 @@ lifetimes through React. Non-React browser applications use `@pulsebeam/web`.
 ## `useAgent`
 
 ```ts
-useAgent(config: AgentConfig): Agent | null
+useAgent(config: AgentConfig): Agent
 ```
 
-The hook returns null until a committed effect creates the actual Web SDK Agent.
-It never joins implicitly. React observes that handle, renews authorization when
-`token` changes, and closes it on unmount. Key the owning component when endpoint,
-or participant identity changes.
+The hook returns the actual Web SDK Agent on the first render. Reading state
+and looking up logical handles during render do not start work. Call
+`join(room)` and `leave()` from an event handler or a committed effect, not from
+render. The hook observes state, applies token and log level changes after
+commit, and closes its Agent when ownership ends. Do not also call `renew()`
+for the same token prop.
 
 ```ts
 interface AgentConfig {
@@ -27,11 +29,24 @@ interface AgentConfig {
 }
 ```
 
-The returned type is `Agent` from `@pulsebeam/web`, including `join(room)`,
-`state()`, `updates()`, and typed local and room-pinned remote lookups. Rendering
-reads the same cached-by-revision `state()` object as the internal observation
-bridge. Hook-owned Agents close on unmount; token prop changes call `renew()`.
-Do not add a competing imperative token-renewal owner.
+Key the owner to replace its Agent for a different endpoint or participant
+session. Changing just the room or renewing the same participant's token does
+not require a new key. Endpoint changes on an existing mount throw.
+
+Load the SDK through a browser-only boundary. In SSR frameworks, disable server
+rendering for the component that imports and uses the SDK. Keep owners above a
+React `Activity` boundary if their resources must survive hiding: hiding
+cleans up effects, including terminal Agent cleanup. Use a fresh keyed owner
+when starting a new session.
+
+## TypeScript enum values
+
+The upcoming source build generates symbolic flat enums as kebab-case strings.
+For example, `AgentStatus.Joined` is `"joined"` and `ErrorCode.NotReady` is
+`"not-ready"`. Compare against SDK constants and render status values directly
+rather than indexing the enum in reverse. A build before the switch may still
+render numbers. The change does not affect Rust wire tags, tagged event kinds,
+or enums with numeric semantics.
 
 ## `usePublish` and `useSubscribe`
 
@@ -42,22 +57,23 @@ const subscription = useSubscribe(
 );
 ```
 
-Call dependent hooks in a mounted child after the Agent exists. Both hooks also
-accept null references and return null until effect-owned creation. Their results
-are the SDK's actual typed publication/subscription handles, not wrapper objects.
-They observe `state()` internally; no separate snapshot hook is needed. Ongoing
-admission and execution failures remain state values. Creation or observation
-failures reach the nearest Error Boundary after cleanup.
+Both hooks accept null targets, which acquire nothing and release any prior
+owner. With a target they return null until creation after commit, then the SDK's
+typed owner. The hooks observe `state()` internally; no separate snapshot hook
+is needed. Operational failures remain state values. Invalid declarations and
+unexpected creation or observation failures can reach the nearest Error Boundary.
 
 `usePublish(track, source?, options?)` accepts local video, audio, or data refs.
 Media sources may be matching SDK or capture sources; null or omitted source
 retains a publication without input. Media options are `{ enabled: boolean }`,
-with active defaults when omitted. Source changes replace only the pipe; option
-changes configure the existing publication. Borrowed sources survive cleanup.
+with active defaults when omitted. Source changes replace only the pipe, and changing enabled state configures
+the existing publication. Changing codec or data delivery replaces the owner.
+Borrowed sources survive cleanup.
 Data publication takes no source and returns `DataPublication`.
 
 `useSubscribe(remoteTrack, options?)` accepts exact room-pinned video, audio,
-or data refs. Committed option changes configure the same subscription. Changing
+or data refs, and room-pinned collection or data-set refs. Committed option
+changes configure the same exact media subscription. Changing
 which track is selected closes the old handle and returns null until its
 replacement exists. Unmount and Strict Mode replay close owned resources and
 cursors.
@@ -106,10 +122,10 @@ resource lifetimes.
 Track IDs are case-sensitive. Use 1 to 36 ASCII letters, digits, underscores,
 or hyphens (`[A-Za-z0-9_-]{1,36}`).
 
-Data delivery is selected at publication or subscription creation, not lookup.
-Pass `{ delivery: DataDelivery.Unreliable }` or `{ delivery: DataDelivery.Latest }`
-to opt out of `DataDelivery.Reliable`, the default. A subscription requires the
-selected mode on the exact source. Changing the selected mode replaces the owner.
+Data publications default to `DataDelivery.Reliable`. Pass
+`{ delivery: DataDelivery.Unreliable }` or `{ delivery: DataDelivery.Latest }`
+to `usePublish` to choose another mode. Data subscriptions follow the selected
+sources' delivery mode.
 
 ## `useCapture`
 
@@ -128,21 +144,26 @@ boolean.
 interface CaptureResult {
   readonly video: CapturedVideo | null;
   readonly audio: CapturedAudio | null;
-  readonly state: "idle" | "requesting" | "active" | "error";
-  readonly error: MediaCaptureError | null;
+  readonly status: "idle" | "requesting" | "active";
+  readonly error: ErrorInfo | null;
   request(): Promise<void>;
   stop(): void;
 }
 ```
 
-Call `request()` from a user gesture. `stop()` ends all browser tracks owned by
-that capture. Changed device options reconcile active or acquiring capture;
-changed display options apply on the next explicit request. Unmount releases
-capture.
+Call `request()` from a user gesture. It reads the latest committed options
+and resolves after the acquired sources commit locally, not after join,
+publication or playback. Changing options alone does not request media.
+For device capture, a request with both camera and microphone off resolves
+when the idle state commits, without asking for permission.
+An existing capture remains usable during a replacement request and after a
+failed replacement. Its status can be `"active"` while its error is visible.
 
-`MediaCaptureError` has a stable `code`, optional media `kind`, message, and
-cause. Codes distinguish unavailable APIs, invalid constraints, permission,
-device, cancellation, and browser failures.
+`stop()` and unmount release the hook's tracks and cancel pending work. A new
+request supersedes a pending request. Both cases reject the retired promise
+without setting a new visible error. Expected acquisition failure rejects with
+`AgentError.Operation` and exposes its `ErrorInfo` on the capture. Handle the
+promise at the gesture as in the [quickstart](/react/quickstart).
 
 ## `useDevices`
 
@@ -162,35 +183,37 @@ const video = useSubscribe(remoteVideo, {
 });
 const audio = useSubscribe(remoteAudio);
 
-<Video source={video} mirror={false} onPlaybackError={({ error, retry }) => {}} />
-<Audio source={audio} onPlaybackError={(failure) => setFailure(failure)} />
+<Video source={video} mirror={false} />
+<Audio source={audio} />
 ```
 
 `source` accepts matching captured media, a Web SDK media source, an already-owned
-video or audio subscription, a `MediaObservation`, or null. A logical remote track
-is not a playback source: call `useSubscribe` first. Null renders nothing.
+video or audio subscription, an admitted track handle from a collection, or
+null. A logical remote selector is not a playback source: call `useSubscribe`
+first. Null renders nothing.
 
 Playback never creates or closes reception. Each view of a subscription acquires
-its own observation clone and releases only that clone and its update cursor on
-unmount or source replacement. Pending acquisition is cancelled; late output
-cannot attach to a retired view. An explicitly supplied `MediaObservation` or
-capture source is borrowed, not closed. Independent views do not create extra
-subscription owners.
+its own playback output and releases it on unmount or source replacement.
+Pending acquisition is cancelled; late output cannot attach to a retired view.
+A supplied capture source is borrowed, not closed. Independent views do not
+create extra subscription owners.
 
 Both components forward normal media element props except `src` and `children`.
 `autoPlay` defaults to true; Video also defaults `muted` and `playsInline` to true.
 `mirror` composes with Video's provided style. Presentation changes do not recreate
 the subscription. Configure reception through `useSubscribe`, not renderer props.
 
-`onPlaybackError` receives a `PlaybackError` containing the original browser
-`error` and `retry()`. Call retry from a user gesture when autoplay is blocked.
-A retired view's retry does nothing; callback changes use the latest committed
-callback. Resource setup failures reach the nearest React error boundary.
+`onPlaybackError` receives a `PlaybackError` with a display-safe `ErrorInfo` and
+`retry(): Promise<void>`. Call retry from a user gesture and await it. Its promise
+fulfills when the current element actually starts playing, not when a request
+is queued. A retired or superseded attempt rejects; it cannot succeed on behalf
+of a replacement. Unexpected resource setup failures can reach an Error Boundary.
+See [playback retry](/react/guides#remote-audio-and-autoplay).
 
 ## Discover one bounded page with `useWatch`
 
 ```tsx
-const room = useMemo(() => agent.room(roomName), [agent, roomName]);
+const room = agent.room(roomName);
 const watch = useWatch(room, { limit: 100, cursor });
 const state = watch?.state();
 ```
@@ -289,9 +312,10 @@ Catch malformed-payload errors inside `onEvent` if reception should continue.
 
 Payloads may be empty or arbitrary binary bytes, up to 65,536 bytes. Admission
 copies bytes so later caller mutation does not alter the accepted send.
-Resolution means local transmission acceptance, not remote delivery. Pending
-sends reject on disconnect, invalid binding, terminal failure, timeout, or host
-rejection rather than migrating to replacement publications.
+Completion depends on delivery mode; it does not confirm remote application
+receipt. Pending sends can reject on disconnect, invalid binding, terminal
+failure, timeout, or host rejection rather than migrating to a replacement
+publication. Handle each send's promise even when rendering `state().sendError`.
 
 Each receive owner buffers at most 256 events. Latest coalesces by publisher
 track, Unreliable may drop queued events, and Reliable overflow ends only the
@@ -315,16 +339,49 @@ application promise is still pending. No further handlers or late error
 callbacks run for that retired lifetime. An already-running application promise
 cannot be forcibly cancelled, and its side effects cannot be undone.
 
-## Connection and errors
+## Operation outcomes
 
-Read `agent.state().status` for the `AgentStatus` lifecycle and `state.error`
-for an `ErrorInfo` with a stable `code` and a `message`. `join(room)` records the
-intended room; `state.room` identifies the admitted room. Transient transport
-loss does not release logical owners. Unmount and session replacement release
-their owners. Closing an Agent is final. Present errors without logging credentials.
+| Operation | What return or fulfillment means |
+| --- | --- |
+| `join(room)`, `leave()`, `renew(token)` | Synchronous acceptance of intent, not admission, disconnection or credential confirmation. With `useAgent`, change the token prop to renew. |
+| Declare with `publish`, `subscribe`, `watch`; Web `configure`; `pipeTo` | Synchronous acceptance, not a live binding. React runs declarations and reconfiguration after commit. Native media `configure` is asynchronous. |
+| `await capture.request()` | Local acquisition has committed; no network or playback guarantee. |
+| `await retry()` from a playback callback | The current attempt actually played on that element. |
+| `await publication.send(bytes)` | The individual send completed according to its delivery mode, not a remote application acknowledgment. |
+| Await readiness, output or observation acquisition, or owner `close()` | Completion of that operation. Web `playbackOutput()` and Native `observe()` acquire a physical incarnation; neither proves presentation. Update cursors close synchronously. |
+
+Treat missing remote media, no local input, or no complete roster page as normal
+pending states. During transient recovery, keep the owner and show its error
+until the matching recovery succeeds; starting a retry need not clear it.
+Cancellation and supersession end individual requests, not their successors.
+Invalid inputs and contract violations are programming errors. Correct a
+terminal admission denial and explicitly rejoin; replace an Agent that is
+closed, replaced, or failed to start. Replace terminal resource owners when
+appropriate, rather than rejoining for a local playback failure.
+
+Read errors from the owner that can act on them:
+
+| Owner | Current diagnostic |
+| --- | --- |
+| Agent | `state().error` for session and credential outcomes. Compare `desiredRoom` and admitted `room`; desired/evaluated join and credential revisions distinguish pending intent from a result. |
+| Publication | `configuration.error`, `admission.error`, `admission.executionError` and `inputError` are separate. A pipe tracks attachment status; input installation failure belongs to the destination publication. |
+| Subscription | Admission `error` and `executionError` are distinct from normal absence. Data `terminalError` ends only that receive owner. |
+| Data publication | `sendError` is the current eligible send diagnostic, not a history or a substitute for awaiting the individual send. |
+| Catalog, capture, element | Read the catalog or capture `error`, or handle that element's `onPlaybackError`. One lane does not replace another. |
+
+Snapshots are immutable and revisioned. The same revision can return the same
+object; updates are current-first and may coalesce. React hooks close observation
+cursors on cleanup. If you open `updates()` yourself, use one pending read per
+cursor and call `cursor.close()` when done; closing it does not close its owner.
+
+Show the SDK's bounded `ErrorInfo.message` and use `ErrorInfo.code` for
+programmatic handling. Do not display raw unexpected exceptions or log
+credentials. An `AgentError.Operation` exposes its structured info as
+`error.inner.info`.
 
 ## Capacity
 
 Catalog watches, publications and subscriptions have independent resource limits.
-Inspect their state for admission or execution errors. Close unused owners rather
-than creating speculative receive demand.
+Inspect state for admission or execution errors. Invalid declarations, including
+duplicate ownership and local owner/cursor limits, can throw before returning an
+owner. Close unused owners and cursors rather than adding speculative demand.

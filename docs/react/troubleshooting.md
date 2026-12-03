@@ -22,13 +22,13 @@ Read `capture.error?.code` and catch `capture.request()` rejection.
 
 | Code or symptom | Try this |
 | --- | --- |
-| `permission-denied` | Allow browser/site and OS access; use HTTPS/localhost. Check iframe permissions. |
-| `device-not-found` | Choose an available typed device or omit device selection for the default. |
-| `device-busy` | Release competing capture and check OS access. |
-| `constraint-unsatisfied` | Check positive finite resolution/frame-rate and boolean processing preferences. |
-| `request-cancelled` | Request again only when intended. |
-| `not-supported` | Check secure context and the required browser capture API. |
-| Error but `state === "active"` | Replacement failed; keep old capture and choose again. |
+| `ErrorCode.PermissionDenied` | Allow browser/site and OS access; use HTTPS/localhost. Check iframe permissions. |
+| `ErrorCode.DeviceNotFound` | Choose an available typed device or omit device selection for the default. |
+| `ErrorCode.DeviceBusy` | Release competing capture and check OS access. |
+| `ErrorCode.ConstraintUnsatisfied` | Check positive finite resolution/frame-rate and boolean processing preferences. |
+| `ErrorCode.Cancelled` or `ErrorCode.Superseded` | A request ended without acquiring anything new. Stopping capture or replacing an in-flight request rejects its promise without setting a new capture error. |
+| `ErrorCode.Unsupported` | Check secure context and the required browser capture API. |
+| Error but `capture.status === "active"` | A replacement can fail while the old capture stays active. Choose another device and click Apply again. |
 | Device stays active after leaving | Call `capture.stop()` or unmount its hook. |
 
 Fix the cause before requesting again. Screen chooser cancellation may appear
@@ -45,11 +45,12 @@ Read `agent.state()` for status, error, and the admitted room and participant ID
 | HTTP request fails | TLS, mixed content, and CORS |
 | Joined, but transport stalls | Advertised media address and reachable ports in [deployment](/deployment) |
 | Temporary retry state | Runtime retries while join intent remains; closing the Agent ends it |
-| `terminal-failure` | Fix the reported assets/configuration/authorization/protocol cause before creating a fresh Agent |
+| `AgentStatus.Failed` | Read the error. After correcting an admission denial, call `join(room)` again. For initialization failure or replacement, create a fresh keyed Agent after fixing the cause. |
 | Renewal fails | Backend token must keep the same participant identity and allow the intended room |
 
-For more detail, enable `logging: {level: "debug"}` and Chrome's Verbose console
-level. Changing logging updates a hook-owned Agent in place. **Never log bearer tokens.**
+For more detail, use `logLevel: LogLevel.Debug` in the Agent config and enable
+Chrome's Verbose console level. Changing log level updates a hook-owned Agent
+in place. **Never log bearer tokens.**
 Reconnect cannot repair bad credentials or missing assets.
 
 ## Container networking
@@ -72,7 +73,7 @@ Native Linux host networking avoids this extra VM boundary.
 
 Check in order:
 
-1. **Joined?** Both participants show `connected`, with distinct participant IDs in the same room.
+1. **Joined?** Both participants show `AgentStatus.Joined` (`joined` in symbolic builds), with distinct participant IDs in the same room.
 2. **Published?** Sender capture is active and passed to `usePublish` with the
    intended logical handle. `{ enabled: false }` disables sending; a null source
    withdraws the input without closing publication ownership.
@@ -117,13 +118,16 @@ Run recovery **directly from a button click** and catch rejection:
 
 Do not defer the gesture behind a network request or replace it with a timer.
 With `autoPlay={false}`, video still requests media; provide native controls.
-If recovery fails, inspect the browser error.
+Keep the element's error visible if retry rejects. See the [retry button
+example](/react/guides#remote-audio-and-autoplay).
 
 ## SDK initialization
 
-If the SDK doesn't initialize, verify that React SDK code runs in the browser
-(not during server rendering) and that you're using compatible SDK versions.
-With Next.js App Router, mark browser components `"use client"`.
+Verify that the SDK is loaded only in the browser and that the SDK versions
+match. In Next.js App Router, load the SDK-owning component dynamically with
+`ssr: false` from a client component; marking a component `"use client"` alone
+does not disable prerendering. Put the Agent above a React Activity boundary
+if it must survive the boundary hiding.
 
 If the browser reports a missing `pulsebeam_agent_web_bg.wasm` file or a
 WebAssembly loading error, check the failed request in Network. This is an SDK
@@ -144,7 +148,7 @@ ignored or reported by the application without ending the SDK event stream.
 | Send rejects | Check connection intent, matching server and SDK versions, track ID and delivery, payload size, and queue capacity. Retry as a new application action after recovery. |
 | `onError` fires | A receive operation or application handler failed and this mount released its subscription. Correct the cause, then remount to restart. Catch expected processing errors inside `onEvent` when reception should continue. |
 | An inline `gap` arrives | An ordered range was skipped. Display the notice before later messages from that track and reload backend state if completeness matters. |
-| Latest values disappear | Supersession is expected per data track. Use `lossy` for distinct transient events or `ordered` when ordered recovery matters. |
+| Latest values disappear | Supersession is expected per data track. Use `DataDelivery.Unreliable` for distinct transient events that tolerate loss or `DataDelivery.Reliable` for ordered recovery. |
 | No old messages after subscribing or reconnecting | Subscriptions start live; replacement tracks have fresh IDs and sequence spaces. There is no offline replay. |
 | Metadata fails to serialize as JSON | Sequence and gap fields are `bigint`. Store decimal strings; never round through `number`. |
 

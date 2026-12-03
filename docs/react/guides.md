@@ -9,38 +9,46 @@ These guides build on the [quickstart](/react/quickstart). Look up logical
 tracks directly from the Agent. Labels should remain stable; repeating a lookup
 during rendering does not acquire resources or replace a committed owner.
 
-## Pre-join preview
+## Pre-join preview and device selection
 
-`useCapture("device", options)` owns browser capture independently of the Agent.
-Call `request()` from a user gesture and preview the returned source directly.
+Use the capture button from the [quickstart](/react/quickstart) before joining
+to preview camera and microphone selection. Opening a session or changing the
+selected device does not prompt for permission. Call `request()` from the button
+or another user gesture. `capture.stop()` ends the owned tracks independently
+of the Agent.
 
-```tsx
-const capture = useCapture("device", { video: true, audio: true });
-
-<button onClick={() => void capture.request()}>Enable devices</button>
-<Video source={capture.video} mirror />
-```
-
-`capture.stop()` ends the owned browser tracks. Disconnecting the Agent does not
-stop capture.
-
-## Device selection and replacement
-
-Call `useDevices()` to enumerate typed camera and microphone devices. Pass a
-selected device into `useCapture`. Changing capture options replaces the owned
-capture session; publication follows the new captured source without replacing
-the publication owner.
+Use `useDevices()` to list typed cameras and microphones. Labels may be empty
+until you have permission. Pass the selected devices into `useCapture` and use
+a separate **Apply devices** button to request the selection after it commits.
+For example, within the component that renders the device selectors:
 
 ```tsx
-const devices = useDevices();
 const capture = useCapture("device", {
   video: { device: selectedCamera, width: 1280, height: 720 },
   audio: { device: selectedMicrophone, echoCancellation: true },
 });
+
+async function applyDevices() {
+  try {
+    await capture.request();
+  } catch (error) {
+    if (!AgentError.Operation.instanceOf(error)) reportUnexpected(error);
+  }
+}
+
+return (
+  <>
+    <button onClick={applyDevices}>Apply devices</button>
+    <Video source={capture.video} mirror />
+    {capture.error && <p role="alert">{capture.error.message}</p>}
+  </>
+);
 ```
 
-Device labels may be empty until the user grants permission. Treat
-`devices.error` and `capture.error` as user-facing failures.
+Import `AgentError`, `Video`, and `useCapture` from `@pulsebeam/react`.
+`reportUnexpected` is your application's exception reporter. If replacement
+fails, the old capture stays active. When replacement succeeds, publication
+follows the new source without replacing the publication owner.
 
 ## Enablement, withdrawal, and release
 
@@ -69,11 +77,27 @@ const display = useCapture("display", {
 
 usePublish(agent.video("screen"), display.video);
 
-<button onClick={() => void display.request().catch(report)}>Share screen</button>
+async function shareScreen() {
+  try {
+    await display.request();
+  } catch (error) {
+    if (!AgentError.Operation.instanceOf(error)) reportUnexpected(error);
+  }
+}
+
+return (
+  <>
+    <button onClick={shareScreen}>Share screen</button>
+    <button onClick={display.stop}>Stop sharing</button>
+    {display.error && <p role="alert">{display.error.message}</p>}
+  </>
+);
 ```
 
-Call `display.stop()` to end sharing. Browser-native cancellation is exposed
-through `display.error`.
+Handle acquisition just like device capture. Do not put a network request
+before `display.request()`: browsers require transient user activation.
+When the user ends screen sharing in the browser, the display source is
+withdrawn without closing the publication.
 
 ## Remote discovery and video receive policy
 
@@ -95,10 +119,10 @@ Select publications only from the displayed page. A `Video` metadata entry maps
 to `room.participant(info.id()).video(publication.trackId)`; use `.audio` or
 `.data` for the other kinds. Skip `info.id() === agent.state().participantId` before
 creating receive owners. Presence-only entries still belong in the roster.
-Keep each selected handle stable in a mounted child with `useMemo`.
+Equivalent lookups already preserve ownership across renders.
 
 For a selected pinned `remote` video handle, create reception explicitly with
-`useSubscribe`. Unmounting `Video` releases only its observation. Unmounting the
+`useSubscribe`. Unmounting `Video` releases only its playback output. Unmounting the
 component that called `useSubscribe` closes that subscription. Replacing a Watch
 page does not close subscriptions held independently outside those UI mounts.
 
@@ -111,82 +135,168 @@ const subscription = useSubscribe(remote, {
   minFps: 15,
 });
 
-<Video
-  source={subscription}
-  onPlaybackError={(failure) => setVideoFailure(failure)}
-/>
+<Video source={subscription} />
 ```
 
 Track handles follow the participant and track ID across temporary absence and
-replacement. Use participant ID and track ID for React keys within the same kind.
+replacement. Use participant ID and track ID for keys on views of logical
+subscriptions.
+
+For a room-wide camera grid, declare the collection from the desired room even
+before admission. Filter self tracks when rendering admitted entries, not by
+replacing the collection when participant state changes:
+
+```tsx
+const cameras = useSubscribe(agent.room(room).video({ trackId: "camera" }));
+const self = agent.state().participantId;
+
+return cameras?.state().tracks
+  .filter(({ participantId }) => participantId !== self)
+  .map(({ publicationId, participantId, track }) => (
+    <Video key={publicationId} source={track} aria-label={participantId} />
+  ));
+```
+
+Unavailability of one camera does not invalidate the collection. Unmount the
+hook owner to release the collection, or pass a null target when no room is
+selected.
 
 ## Remote audio and autoplay
 
-Pass an already-owned audio subscription to `Audio`. When autoplay is blocked,
-retain the failure and invoke `retry()` from a click or keyboard gesture.
+Mount this component for an already-owned audio subscription. Key its mount
+by the room, participant and track selection, and unmount it when there is no
+source. Give each element its own failure and retry action.
 
 ```tsx
-const [audioFailure, setAudioFailure] = useState<PlaybackError | null>(null);
-const audio = useSubscribe(agent.room(room).participant(peer).audio("microphone"));
+import { useState } from "react";
+import {
+  AgentError, Audio, ErrorCode,
+  type AudioSubscription, type PlaybackError,
+} from "@pulsebeam/react";
 
-<Audio source={audio} onPlaybackError={setAudioFailure} />
-{audioFailure && (
-  <button onClick={() => void audioFailure.retry()}>Enable remote audio</button>
-)}
+function RemoteAudio({ source }: { source: AudioSubscription }) {
+  const [failure, setFailure] = useState<PlaybackError | null>(null);
+
+  async function enableAudio() {
+    if (!failure) return;
+    try {
+      await failure.retry();
+      setFailure((current) => current === failure ? null : current);
+    } catch (error) {
+      if (!AgentError.Operation.instanceOf(error)) {
+        console.error("Unexpected playback failure", error);
+        return;
+      }
+      const { code, message } = error.inner.info;
+      if (code === ErrorCode.Cancelled || code === ErrorCode.Superseded) return;
+      // Keep the existing retry unless the element already reported a newer one.
+      setFailure((current) =>
+        current === failure ? { ...failure, error: { code, message } } : current,
+      );
+    }
+  }
+
+  return (
+    <>
+      <Audio source={source} onPlaybackError={setFailure} />
+      {failure && (
+        <>
+          <p role="alert">{failure.error.message}</p>
+          <button onClick={enableAudio}>Enable remote audio</button>
+        </>
+      )}
+    </>
+  );
+}
 ```
+
+Await the retry started in the click, and clear only that failure on success.
+If it fails, the diagnostic remains visible. A cancellation or supersession
+does not update the replacement. The same pattern works for `Video`.
 
 ## Connection, renewal, and errors
 
 `join(room)` records the desired room. Read `agent.state()` to distinguish that
-intent from the admitted room. Transient transport failures retry while joined
-intent remains. After correcting a join denial, retry `join(room)`.
+intent from the admitted room. The Agent retries transient transport failures
+while join intent remains. After correcting a join denial, call `join(room)`
+again. See [operation outcomes](/react/reference#operation-outcomes) for the
+difference between admission and completion.
 
 `useAgent` renews authorization when `config.token` changes. Do not also renew
-the same token imperatively. Use a new component key for a different participant
-identity. To move rooms in the same session, call `join()` with the new room.
+the same token imperatively. Key the owner for a different participant session
+or endpoint. For a room chosen by application state, join on commit:
 
 ```tsx
-<Room key={participantId} token={token} />
+const agent = useAgent(config);
+useEffect(() => {
+  agent.join(room);
+}, [agent, room]);
 ```
 
-Render `agent.state().status` and `agent.state().error` for user-visible status. Do not put
-credentials in URLs, storage, or logs.
+Use this effect **instead of** the quickstart's Join button, not in addition
+to it. Call `agent.leave()` explicitly to leave while mounted. If no room is
+selected, model that as a null room and leave rather than joining it. Unmount
+already closes the Agent. Pin receive lookups to the desired room so they can
+be declared before admission without following a previous admitted room.
 
 ## Data tracks
 
 PulseBeam data tracks carry bytes. The application owns its wire format,
 validation, versioning, and malformed-payload policy.
 
+Await a send before an application action that depends on its completion.
+Reading a React render's captured state after calling `send` cannot tell you
+how that particular send settled.
+
 ```tsx
-import { DataEvent } from "@pulsebeam/react";
+import { AgentError, Data, DataEvent, usePublish, type Agent } from "@pulsebeam/react";
+import { useState } from "react";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-function Chat({ agent }: { agent: Agent }) {
+function Chat({ agent, room, peer }: { agent: Agent; room: string; peer: string }) {
   const publication = usePublish(agent.data("chat"));
-  const incoming = agent.room("meeting").participant("alice").data("chat");
+  const incoming = agent.room(room).participant(peer).data("chat");
+  const [draft, setDraft] = useState("");
+  const [received, setReceived] = useState("");
+  const [sendError, setSendError] = useState("");
+  const [receiveError, setReceiveError] = useState("");
 
-  async function send(message: string) {
+  async function send() {
     if (!publication) return;
-    await publication.send(encoder.encode(JSON.stringify(message)));
+    const submitted = draft;
+    try {
+      await publication.send(encoder.encode(submitted));
+      setDraft((current) => current === submitted ? "" : current);
+      setSendError("");
+    } catch (error) {
+      setSendError(AgentError.Operation.instanceOf(error)
+        ? error.inner.info.message
+        : "Could not submit message.");
+    }
   }
 
   return (
     <>
-      <button onClick={() => void send("hello").catch(report)}>Send hello</button>
+      <input aria-label="Message" value={draft} onChange={(event) => setDraft(event.target.value)} />
+      <button disabled={!publication} onClick={send}>Send</button>
+      {sendError && <p role="alert">{sendError}</p>}
+      {receiveError && <p role="alert">{receiveError}</p>}
+      <p>{received}</p>
       <Data
-      track={incoming}
-      onEvent={(event) => {
-        if (!DataEvent.Message.instanceOf(event)) return;
-        try {
-          const value: unknown = JSON.parse(decoder.decode(event.inner.data));
-          if (typeof value === "string") showMessage(value);
-        } catch {
-          // Ignore malformed application payloads without ending the stream.
-        }
-      }}
-      onError={(error) => report(error)}
+        track={incoming}
+        onEvent={(event) => {
+          if (!DataEvent.Message.instanceOf(event)) return;
+          try {
+            setReceived(decoder.decode(event.inner.data));
+          } catch {
+            // Ignore malformed UTF-8 without ending reception.
+          }
+        }}
+        onError={(error) => setReceiveError(AgentError.Operation.instanceOf(error)
+          ? error.inner.info.message
+          : "Message reception stopped.")}
       />
     </>
   );
@@ -209,3 +319,13 @@ running application side effects cannot be cancelled or undone.
 
 Data is live transport, not durable storage. Use application storage when late
 joiners need complete history.
+
+## Adapt the room to your application
+
+| Application | What to own |
+| --- | --- |
+| Conference | Capture independently of join. Choose exact subscriptions for selected peers or room collections for a grid. Layout and playback are optional views. |
+| Teleoperation | Declare exact, room-pinned media and data for the known peer. Use a receive buffering hint if useful, without blocking join on remote availability. Handle each send rejection before taking dependent application actions. |
+| Broadcast | Declare outgoing media without receive owners. Keep the publication through source loss or replacement; release capture and the publication separately. |
+| Data only | Publish and subscribe to data without a camera, microphone, or `MediaStream`. Close terminal receivers and create new owners when you want to resume. |
+| Nonvisual receive | Own a subscription directly. Use Web `playbackOutput()` to obtain a track without a DOM player, or Native frame cursors without React. Release the output or cursor separately from its subscription. |
