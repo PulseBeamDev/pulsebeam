@@ -37,6 +37,7 @@ use crate::{
 
 pub(crate) use super::router::IngressTransport;
 use super::rtc_owner::{RtcControl, RtcLink, RtcMessage, RtcOutput, WhepAdmission, WhepOffer};
+use super::rtc_sources::{RtpPublicationInstall, RtpPublicationInstalled, RtpSourceInstall};
 use super::worker::{ShardCommand, ShardEvent, ShardFrame};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
@@ -2934,7 +2935,7 @@ impl ShardExecution {
         connection: crate::entity::ConnectionId,
         effect: crate::participant::ParticipantEffect,
     ) -> bool {
-        use crate::participant::effect::{ApplyEffect, RtpPublicationOffers};
+        use crate::participant::effect::ApplyEffect;
 
         let Some(track) = self.runtime.track_handle(effect.publication_id()) else {
             return false;
@@ -2951,73 +2952,127 @@ impl ShardExecution {
         };
         let offers = meta.apply_routed_effect(ApplyEffect { effect, track });
         self.dirty.mark(handle, meta);
-        let Some(RtpPublicationOffers {
+        if let Some(offers) = offers {
+            self.install_rtp_publication_offers(handle, offers);
+        }
+        true
+    }
+
+    fn install_rtp_publication_offers(
+        &mut self,
+        publisher: ParticipantHandle,
+        offers: crate::participant::effect::RtpPublicationOffers,
+    ) {
+        if let Some((meta, encodings)) = offers.simulcast {
+            self.install_rtp_publication(publisher, offers.track, meta, encodings);
+        }
+        if let Some((meta, ingress)) = offers.direct {
+            self.install_rtp_publication(publisher, offers.track, meta, [ingress]);
+        }
+    }
+
+    fn install_rtp_publication(
+        &mut self,
+        publisher: ParticipantHandle,
+        track: crate::keys::TrackHandle,
+        meta: crate::track::TrackMeta,
+        encodings: impl IntoIterator<Item = crate::rtp::fabric_ingress::RtpIngressShadow>,
+    ) {
+        if self.runtime.publication_id(track) != Some(meta.id)
+            || self.registry.resolve_connection(meta.connection_id) != Some(publisher)
+            || !self.fabric_io_authorized(publisher)
+        {
+            return;
+        }
+        let mut install = RtpPublicationInstall {
             track,
-            direct,
-            simulcast,
-        }) = offers
-        else {
-            return true;
+            meta,
+            sources: arrayvec::ArrayVec::new(),
         };
-        if let Some((meta, encodings)) = simulcast {
-            let expected = encodings.len();
-            let mut installed =
-                arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
-            for ingress in encodings {
-                let Some((encoding, emission)) = ingress.source_encoding().zip(ingress.emission())
-                else {
-                    break;
-                };
-                let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
-                else {
-                    break;
-                };
-                let Some(incarnation) = self.runtime.fabric_incarnation(source) else {
-                    if let Some(owner) = self.registry.resolve_mut(handle) {
-                        owner.detach_fabric_media_source(source);
-                    }
-                    self.runtime.retire_fabric_source(source);
-                    break;
-                };
-                installed.push((source, encoding, emission, incarnation));
+        for ingress in encodings {
+            let Some(source) = self.stage_rtp_ingress(track, publisher, install.meta.id, ingress)
+            else {
+                self.discard_staged_rtp(install);
+                return;
+            };
+            install.sources.push(source);
+        }
+        if let Some(owner) = self.registry.resolve_mut(publisher) {
+            let installed = install.attach(owner);
+            self.finish_rtp_publication(publisher, installed);
+        } else {
+            self.discard_staged_rtp(install);
+        }
+    }
+
+    fn discard_staged_rtp(&mut self, install: RtpPublicationInstall) {
+        for source in install.sources {
+            self.runtime.retire_fabric_source(source.command.source);
+        }
+    }
+
+    fn finish_rtp_publication(
+        &mut self,
+        publisher: ParticipantHandle,
+        installed: RtpPublicationInstalled,
+    ) {
+        let now = Instant::now();
+        let reference = self
+            .global_clock
+            .as_mut()
+            .and_then(|clock| clock.now(now))
+            .map(|estimate| (now, estimate));
+        let mut ready = arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
+        let mut complete = self
+            .registry
+            .resolve_connection(installed.meta.connection_id)
+            == Some(publisher)
+            && self.runtime.publication_id(installed.track) == Some(installed.meta.id)
+            && self.fabric_io_authorized(publisher);
+        let mut rollback = arrayvec::ArrayVec::<_, { crate::track::MAX_SIMULCAST_LAYERS }>::new();
+        for source in installed.sources {
+            rollback.push(source.source);
+            if !complete {
+                continue;
             }
-            if installed.len() == expected {
-                for (_, encoding, emission, incarnation) in installed {
-                    self.pipeline
-                        .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                            meta: meta.clone(),
-                            encoding,
-                            incarnation,
-                            emission,
-                        });
-                }
-                self.bind_installed_fabric_rtp_receivers(track, meta.id);
+            let incarnation = source.attachment.and_then(|attachment| {
+                self.runtime
+                    .bind_fabric_media_identity(
+                        source.source,
+                        publisher,
+                        source.identity,
+                        reference,
+                        attachment,
+                    )
+                    .then(|| self.runtime.fabric_incarnation(source.source))
+                    .flatten()
+            });
+            if let Some(incarnation) = incarnation {
+                ready.push((source.source, source.encoding, source.emission, incarnation));
             } else {
-                for (source, _, _, _) in installed {
-                    if let Some(owner) = self.registry.resolve_mut(handle) {
-                        owner.detach_fabric_media_source(source);
-                    }
-                    self.runtime.retire_fabric_source(source);
-                }
+                complete = false;
             }
         }
-        if let Some((meta, ingress)) = direct
-            && let Some(emission) = ingress.emission()
-            && let Some(encoding) = ingress.source_encoding()
-            && let Some(source) = self.install_local_rtp_ingress(track, handle, ingress, emission)
-            && let Some(incarnation) = self.runtime.fabric_incarnation(source)
-        {
-            let publication = meta.id;
+        if !complete {
+            for source in rollback {
+                if let Some(owner) = self.registry.resolve_mut(publisher) {
+                    owner.detach_fabric_media_source(source);
+                }
+                self.runtime.retire_fabric_source(source);
+            }
+            return;
+        }
+        for (source, encoding, emission, incarnation) in ready {
+            self.register_attached_rtc(publisher, RtcPromotion::Whip(source));
             self.pipeline
                 .push_shard_event(ShardEvent::LocalFabricRtpSourceReady {
-                    meta,
+                    meta: installed.meta.clone(),
                     encoding,
                     incarnation,
                     emission,
                 });
-            self.bind_installed_fabric_rtp_receivers(track, publication);
         }
-        true
+        self.bind_installed_fabric_rtp_receivers(installed.track, installed.meta.id);
     }
 
     pub(super) fn apply_plan(&mut self, operation: &crate::shard_update::TrackPlanUpdate) -> usize {
@@ -3125,25 +3180,21 @@ impl ShardExecution {
         }
     }
 
-    fn install_local_rtp_ingress(
+    fn stage_rtp_ingress(
         &mut self,
         track: crate::keys::TrackHandle,
         publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
-        emission: Emission,
-    ) -> Option<FabricSourceHandle> {
-        let refresh = if matches!(
-            emission.profile(),
-            pulsebeam_core::fabric::Profile::H264 | pulsebeam_core::fabric::Profile::Av1
-        ) {
+        publication: crate::entity::PublicationKey,
+        mut ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
+    ) -> Option<RtpSourceInstall> {
+        let emission = ingress.emission()?;
+        let encoding = ingress.source_encoding()?;
+        let identity = ingress.take_identity()?;
+        let refresh = if matches!(emission.profile(), Profile::H264 | Profile::Av1) {
             std::num::NonZeroU32::new(ingress.primary_ssrc())
         } else {
             None
         };
-        if !self.fabric_io_authorized(publisher) {
-            return None;
-        }
-        let encoding = ingress.source_encoding()?;
         let source = self.runtime.install_fabric_source(
             track,
             publisher,
@@ -3151,11 +3202,16 @@ impl ShardExecution {
             refresh,
             Some(encoding),
         )?;
-        if !self.attach_fabric_ingress(source, publisher, ingress) {
-            self.runtime.retire_fabric_source(source);
-            return None;
-        }
-        Some(source)
+        Some(RtpSourceInstall {
+            command: crate::participant::effect::AttachRtpIngress {
+                publication,
+                source,
+                ingress,
+            },
+            identity,
+            encoding,
+            emission,
+        })
     }
 
     pub(super) fn install_fabric_source(
@@ -3219,6 +3275,7 @@ impl ShardExecution {
         Some(branch)
     }
 
+    #[cfg(test)]
     pub(super) fn attach_fabric_ingress(
         &mut self,
         source: FabricSourceHandle,
@@ -3228,6 +3285,7 @@ impl ShardExecution {
         self.attach_fabric_ingress_at(source, publisher, ingress, Instant::now())
     }
 
+    #[cfg(test)]
     fn attach_fabric_ingress_at(
         &mut self,
         source: FabricSourceHandle,

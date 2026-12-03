@@ -437,7 +437,7 @@ impl Connection {
             .prepare_local_rtp_ingress(publication, track)
             .or_else(|| self.prepare_whip_rtp_ingress(publication, track));
         let simulcast = self.prepare_dd_fabric_ingress(publication, track);
-        Some(RtpPublicationOffers {
+        (direct.is_some() || simulcast.is_some()).then_some(RtpPublicationOffers {
             track,
             direct,
             simulcast,
