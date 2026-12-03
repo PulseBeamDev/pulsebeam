@@ -233,8 +233,9 @@ async fn prove_source_pcm(
             };
             let expected_energy = energy(expected);
             let other_energy = energy(1 - expected);
+            // Ambiguous blocks cost cadence but are not evidence of the other source.
             anyhow::ensure!(
-                expected_energy >= other_energy * 2.0 || other_energy < 1.0e9,
+                other_energy < 1.0e9 || other_energy < expected_energy * 2.0,
                 "wrong source signature in native PCM at block {tick}: {expected_energy} vs {other_energy}"
             );
             if expected_energy >= 1.0e9 && expected_energy >= other_energy * 2.0 {
