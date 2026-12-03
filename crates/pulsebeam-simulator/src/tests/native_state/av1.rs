@@ -54,8 +54,7 @@ async fn connect_in_room(
     let (mut wire, _) = WirePeer::connect_with_peer(
         host,
         address,
-        subject,
-        room,
+        WireIdentity::new(subject, room),
         true,
         Some(bootstrap),
         |factory, peer| {

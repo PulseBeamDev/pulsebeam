@@ -39,6 +39,22 @@ pub(in crate::tests) struct WirePeer {
 
 pub(in crate::tests) const DATA_ROOM: &str = "native-state-wire";
 
+struct WireIdentity<'a> {
+    subject: &'a str,
+    room: &'a str,
+    token_lifetime: Duration,
+}
+
+impl<'a> WireIdentity<'a> {
+    fn new(subject: &'a str, room: &'a str) -> Self {
+        Self {
+            subject,
+            room,
+            token_lifetime: Duration::from_secs(60),
+        }
+    }
+}
+
 enum VideoBootstrap<'a> {
     External {
         input: &'a pulsebeam_rtc_simulation::EncodedVideoInput,
@@ -111,8 +127,7 @@ impl WirePeer {
         Self::connect_with_peer(
             host,
             (server, 7070).into(),
-            subject,
-            room,
+            WireIdentity::new(subject, room),
             audio,
             None,
             |_, _| Ok(()),
@@ -123,12 +138,16 @@ impl WirePeer {
     async fn connect_with_peer(
         host: NativeHost,
         server: std::net::SocketAddr,
-        subject: &str,
-        room: &str,
+        identity: WireIdentity<'_>,
         media: bool,
         bootstrap: Option<VideoBootstrap<'_>>,
         prepare: impl FnOnce(&PeerConnectionFactory, &PeerConnection) -> anyhow::Result<()>,
     ) -> anyhow::Result<(Self, String)> {
+        let WireIdentity {
+            subject,
+            room,
+            token_lifetime,
+        } = identity;
         let (_runtime, lease) = host.runtime()?;
         let factory = host.raw_peer_factory(match &bootstrap {
             Some(VideoBootstrap::External { input, .. }) => Some(input.encoder_factory()),
@@ -229,7 +248,7 @@ impl WirePeer {
         let expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs()
-            + 60;
+            .saturating_add(token_lifetime.as_secs());
         let rooms = if room == DATA_ROOM {
             vec![DATA_ROOM]
         } else {

@@ -22,6 +22,7 @@ pub(in crate::tests) enum Check {
     },
     HeightChanges {
         sustained: bool,
+        token_lifetime: Duration,
     },
     Bandwidth {
         receiver_ip: IpAddr,
@@ -48,15 +49,14 @@ pub(in crate::tests) enum CapacityTracking {
 async fn connect_viewer(
     address: SocketAddr,
     host: NativeHost,
-    subject: &str,
+    identity: WireIdentity<'_>,
     codec_names: &[&str],
 ) -> anyhow::Result<(WirePeer, Vec<(wire::TrackBinding, VideoSink)>)> {
     let mut transceivers = Vec::with_capacity(codec_names.len());
     let (mut viewer, _) = WirePeer::connect_with_peer(
         host,
         address,
-        subject,
-        "stage",
+        identity,
         true,
         Some(VideoBootstrap::Vp9Receiver),
         |factory, peer| {
@@ -304,8 +304,12 @@ pub(in crate::tests) async fn receive(
     } else {
         1
     };
+    let mut identity = WireIdentity::new("vp9-viewer", "stage");
+    if let Check::HeightChanges { token_lifetime, .. } = check {
+        identity.token_lifetime = token_lifetime;
+    }
     let (mut viewer, outputs) =
-        connect_viewer(address, host, "vp9-viewer", &vec!["vp9"; slots]).await?;
+        connect_viewer(address, host, identity, &vec!["vp9"; slots]).await?;
     let mut outputs = outputs.into_iter();
     let (binding, sink) = outputs.next().context("missing initial VP9 slot")?;
     let declaration = match check {
@@ -545,7 +549,7 @@ pub(in crate::tests) async fn receive(
             }
             Ok(())
         }
-        Check::HeightChanges { sustained } => {
+        Check::HeightChanges { sustained, .. } => {
             let wait = Duration::from_secs(3);
             expect_height(&sink, "initial height ceiling", 180, wait, true).await?;
             if sustained {
@@ -658,8 +662,9 @@ async fn check_resize_with_screen(
     screen: &str,
     start_replay: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let identity = WireIdentity::new("vp9-viewer", "stage");
     let (mut viewer, mut outputs) =
-        connect_viewer(address, host, "vp9-viewer", &["vp9", "h264"]).await?;
+        connect_viewer(address, host, identity, &["vp9", "h264"]).await?;
     let (screen_binding, screen_sink) = outputs.pop().context("missing screen decoder")?;
     let (camera_binding, camera_sink) = outputs.pop().context("missing camera decoder")?;
     let video = |publication: &str, binding, height| wire::ResourceSpec {
@@ -740,8 +745,8 @@ async fn check_contention(
 ) -> anyhow::Result<()> {
     use pulsebeam_runtime::net::shaper::{reset_stats_for, set_downlink, stats};
 
-    let (mut viewer, mut outputs) =
-        connect_viewer(address, host, "vp9-viewer", &["vp9"; 2]).await?;
+    let identity = WireIdentity::new("vp9-viewer", "stage");
+    let (mut viewer, mut outputs) = connect_viewer(address, host, identity, &["vp9"; 2]).await?;
     let (protected_binding, protected) = outputs.pop().context("missing protected decoder")?;
     let (focused_binding, focused) = outputs.pop().context("missing focused decoder")?;
     let subscription = |publication: &str, binding, priority, min_height| wire::ResourceSpec {
@@ -1043,7 +1048,9 @@ pub(in crate::tests) async fn check_viewer_isolation(
 
     let udp = host.observe_udp_rtp(server.ip());
     let connect = async |subject: &str, max_height| {
-        let (mut viewer, outputs) = connect_viewer(server, host.clone(), subject, &["vp9"]).await?;
+        let identity = WireIdentity::new(subject, "stage");
+        let (mut viewer, outputs) =
+            connect_viewer(server, host.clone(), identity, &["vp9"]).await?;
         let (binding, sink) = outputs.into_iter().next().context("VP9 receive slot")?;
         let Some(wire::track_binding::Transport::Rtp(rtp)) = &binding.transport else {
             anyhow::bail!("VP9 viewer did not bind RTP");
@@ -1293,7 +1300,8 @@ pub(in crate::tests) async fn open_logical_h264(
     track: &str,
     publication: &str,
 ) -> anyhow::Result<(WirePeer, VideoSink)> {
-    let (mut viewer, mut outputs) = connect_viewer(server, host, subject, &["h264"]).await?;
+    let identity = WireIdentity::new(subject, "stage");
+    let (mut viewer, mut outputs) = connect_viewer(server, host, identity, &["h264"]).await?;
     let (binding, sink) = outputs.pop().context("missing H264 receive slot")?;
     viewer.desire(
         1,

@@ -610,10 +610,12 @@ fn prove_target_switches(graph: dd_video::Graph) {
     });
 }
 
+const VIDEO_WITNESS_DURATION: Duration = Duration::from_secs(100);
+
 fn run_video_witness(scenario: impl FnOnce(std::net::IpAddr) -> Scenario) {
     let host = pulsebeam_runtime::testing::test_host_ip("192.168.250.103");
     let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(100))
+        .simulation_duration(VIDEO_WITNESS_DURATION)
         .build();
     let scenario = scenario(host);
     sim.client(host, async move {
@@ -3758,7 +3760,21 @@ async fn witness(scenario: Scenario) -> Result<()> {
             now.saturating_add(lifetime),
         )
     };
-    let credential = sign("alice", 60)?.token;
+    let sustained_height_changes = matches!(
+        scenario,
+        Scenario::DdVideoTargets {
+            graph: dd_video::Graph::InterLayer,
+            ..
+        }
+    );
+    // Both endpoints must remain authorized through the 60-second hold and
+    // the subsequent height changes on the same subscription.
+    let publisher_token_lifetime = if sustained_height_changes {
+        VIDEO_WITNESS_DURATION
+    } else {
+        Duration::from_secs(60)
+    };
+    let credential = sign("alice", publisher_token_lifetime.as_secs())?.token;
     let renewal = sign("alice", 120)?.token;
     let subscriber_token = sign("bob", 60)?.token;
     let (notify, mut ready) = pulsebeam_runtime::sync::mpsc::channel(1);
@@ -3884,7 +3900,10 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 begun.await.context("VP9 receiver stopped before replay")?;
                 dd_video::replay_graph(&mut publisher, &source, graph).await
             };
-            let check = Check::HeightChanges { sustained: matches!(graph, dd_video::Graph::InterLayer) };
+            let check = Check::HeightChanges {
+                sustained: sustained_height_changes,
+                token_lifetime: publisher_token_lifetime,
+            };
             let receive = super::native_state::spatial_vp9::receive(address, host, source.publication_id(), check,
                 || begin.send(()).map_err(|()| anyhow::anyhow!("VP9 replay stopped")));
             return pulsebeam_runtime::select! { result = receive => result, result = send => result };
