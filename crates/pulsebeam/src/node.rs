@@ -53,6 +53,7 @@ type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
 
 pub use crate::ice_tcp::Limits as IceTcpLimits;
+pub use pulsebeam_agent_quic::transport::server_tls::ServerTls as NativeQuicTls;
 
 /// Media TCP is independent of HTTP signaling and metrics listeners.
 #[derive(Clone, Debug)]
@@ -66,7 +67,7 @@ pub enum IceTcpConfig {
 
 struct NativeQuic {
     host: String,
-    tls: pulsebeam_agent_quic::transport::ServerConfig,
+    tls: NativeQuicTls,
 }
 
 /// The generation and media pin of an enrolled node on a simulated authenticated lane.
@@ -387,11 +388,7 @@ impl NodeBuilder {
     }
 
     /// Serve authenticated native QUIC on the RTC UDP port using this DNS authority and TLS identity.
-    pub fn with_native_quic(
-        mut self,
-        host: String,
-        tls: pulsebeam_agent_quic::transport::ServerConfig,
-    ) -> Self {
+    pub fn with_native_quic(mut self, host: String, tls: NativeQuicTls) -> Self {
         self.native_quic = Some(NativeQuic { host, tls });
         self
     }
@@ -785,6 +782,7 @@ impl NodeBuilder {
             );
         }
 
+        let quic_routes = crate::quic_routes::QuicRoutes::new();
         let (quic_authority, quic_tls) = if let Some(NativeQuic { host, tls }) = self.native_quic {
             anyhow::ensure!(
                 !self.tcp_only && self.key_registry.is_some() && self.http_api.is_some(),
@@ -989,8 +987,7 @@ impl NodeBuilder {
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
             let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
-                let shard = u16::try_from(shard_id.index()).context("QUIC shard index exceeds CID prefix")?;
-                pulsebeam_agent_quic::transport::ingress::Ingress::on_shard(tls.clone(), shard)
+                crate::shard::quic::ingress::Ingress::new(tls, shard_id, quic_routes.clone(), pulsebeam_runtime::time::Instant::now())
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
@@ -1058,7 +1055,7 @@ impl NodeBuilder {
         );
         controller.set_max_connections(self.max_connections);
         controller.set_ownership_mode(ownership_mode);
-        controller.set_quic_authority(quic_authority);
+        controller.set_quic_authority(quic_authority, quic_routes);
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }

@@ -1,7 +1,7 @@
-use std::{num::NonZeroUsize, sync::Arc, time::SystemTime};
+use std::{num::NonZeroUsize, time::SystemTime};
 
+use pulsebeam_agent_quic::transport::server_tls::ServerTls;
 use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
-use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
 
 use super::*;
 use crate::{
@@ -13,21 +13,10 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the Noq and rustls configuration APIs take shared clock providers"
-)]
-fn ingress(shard: u16) -> Ingress {
+fn ingress(shard: ShardId, now: Instant) -> Ingress {
     let cert = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-    let config = pulsebeam_agent_quic::transport::server_config(
-        vec![cert.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
-    )
-    .unwrap();
-    Ingress::on_shard(config, shard).unwrap()
+    let tls = ServerTls::from_der([cert.cert.der()], &cert.signing_key.serialize_der()).unwrap();
+    Ingress::new(&tls, shard, crate::quic_routes::QuicRoutes::new(), now).unwrap()
 }
 
 #[test]
@@ -43,7 +32,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (commands, _rx) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(0), commands);
+    let mut quic = QuicShard::new(ingress(shard, now), commands);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();
@@ -54,8 +43,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let live_serial = NonZeroU64::new(2).unwrap();
     let old_connection = ConnectionId::from_bytes([1; 16]);
     let live_connection = ConnectionId::from_bytes([2; 16]);
-    let old_handle = ConnectionHandle(0);
-    let live_handle = ConnectionHandle(1);
+    let old_handle = NonZeroU64::MIN;
+    let live_handle = NonZeroU64::new(2).unwrap();
     let grant = QuicGrant {
         expiry: AuthorizationExpiry::from_unix_seconds(100),
         revision: 1,

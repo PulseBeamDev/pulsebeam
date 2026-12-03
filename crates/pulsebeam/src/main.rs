@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use pulsebeam::node::NodeBuilder;
+use pulsebeam::node::{NativeQuicTls, NodeBuilder};
 use pulsebeam_core::auth::{
     DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID, KeyRegistry,
     KeyRegistryEntry,
@@ -120,7 +120,7 @@ struct NativeQuicOptions {
 }
 
 impl NativeQuicOptions {
-    fn load(self) -> Result<Option<(String, pulsebeam_agent_quic::transport::ServerConfig)>> {
+    fn load(self) -> Result<Option<(String, NativeQuicTls)>> {
         match (self.quic_host, self.quic_cert, self.quic_key) {
             (None, None, None) => Ok(None),
             (Some(host), Some(cert), Some(key)) => {
@@ -128,7 +128,7 @@ impl NativeQuicOptions {
                     pulsebeam_proto::valid_native_quic_host(&host),
                     "invalid QUIC advertised DNS authority"
                 );
-                let tls = pulsebeam_agent_quic::transport::server_config_from_pem(&cert, &key)?;
+                let tls = NativeQuicTls::from_pem(&cert, &key)?;
                 Ok(Some((host, tls)))
             }
             _ => {

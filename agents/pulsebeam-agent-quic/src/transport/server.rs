@@ -424,6 +424,14 @@ impl ServerAssociation {
         self.driver.settle_output(id, result)
     }
 
+    pub fn is_admitted(&self) -> bool {
+        self.admission == Admission::Admitted
+    }
+
+    pub fn source_id_capacity(&self) -> usize {
+        self.driver.source_id_capacity()
+    }
+
     pub fn source_ids(&self) -> impl Iterator<Item = &ConnectionId<'_>> {
         self.driver.source_ids()
     }

@@ -14,6 +14,7 @@ use anyhow::Context;
 use pulsebeam::{
     cluster::{Options, ProvisionedPeer, Topology, prepare_provisioned_fixture},
     control::controller::SimStandbyControl,
+    node::NativeQuicTls,
 };
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
@@ -31,15 +32,10 @@ mod regional;
 
 enum RoutingFixture<'a> {
     Direct,
-    DirectQuic(pulsebeam_agent_quic::transport::ServerConfig),
-    DirectQuicPair(pulsebeam_agent_quic::transport::ServerConfig),
-    StaticTransit {
-        shards: usize,
-    },
-    Regional(
-        &'a mut regional::Fixture,
-        Option<pulsebeam_agent_quic::transport::ServerConfig>,
-    ),
+    DirectQuic(NativeQuicTls),
+    DirectQuicPair(NativeQuicTls),
+    StaticTransit { shards: usize },
+    Regional(&'a mut regional::Fixture, Option<NativeQuicTls>),
 }
 
 #[test]

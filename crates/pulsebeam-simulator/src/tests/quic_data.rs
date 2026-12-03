@@ -1,20 +1,13 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq and rustls require immutable shared configuration"
-)]
-use std::sync::Arc;
-
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use noq_proto::rustls;
-use pulsebeam::node::{IceTcpConfig, NodeBuilder};
+use pulsebeam::node::{IceTcpConfig, NativeQuicTls, NodeBuilder};
 use pulsebeam_agent_quic::{
     data_bindings::{FabricBinding, FabricOffer},
     fabric::{
@@ -22,6 +15,7 @@ use pulsebeam_agent_quic::{
         packet::{BASE_BYTES, MAX_PACKET_BYTES},
     },
     frame::{Frame, Kind, Phase},
+    quiche_edge::dispatch,
     records::{Admit, Renew, RenewResult},
     transport::{
         self, DatagramAdmission, NativeDatagram,
@@ -45,7 +39,6 @@ use pulsebeam_runtime::{
     sync::CancellationToken,
     time::Instant,
 };
-use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LEGACY_FABRIC_OFFER: FabricOffer = FabricOffer::decode([1, 1, 0, 1, 0x03, 0xfc]);
@@ -2714,9 +2707,12 @@ async fn mixed_h264_exchange(
         publications,
         ..Default::default()
     }))?;
+    let forwarded_before = pulsebeam::sim_metrics::routing_counter("quic_wrong_ingress_received");
     let mut diverted = cross_shard.then(|| {
         pulsebeam_runtime::net::set_wrong_owner_injection_with(edge.ip(), |packet, shards| {
-            transport::routing::destination(packet, usize::from(shards))
+            // This first room admission is on partition 0 of an empty two-shard node.
+            (shards == 2 && dispatch::destination(packet).is_some_and(|dest| dest.placement))
+                .then_some(0)
         })
     });
     quic.command(AgentCommand::Join("stage".into()))?;
@@ -2738,7 +2734,8 @@ async fn mixed_h264_exchange(
             .try_recv()
             .context("QUIC wrong-ingress injection did not run")?;
         ensure!(
-            pulsebeam::sim_metrics::routing_counter("quic_wrong_ingress_received") > 0,
+            pulsebeam::sim_metrics::routing_counter("quic_wrong_ingress_received")
+                > forwarded_before,
             "the QUIC owner did not receive forwarded ingress"
         );
     }
@@ -3623,21 +3620,11 @@ enum Scenario {
     },
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "Noq and rustls require shared immutable configuration and clocks"
-)]
-pub(super) fn sim_quic_tls() -> Result<(transport::ServerConfig, ClientTls)> {
+pub(super) fn sim_quic_tls() -> Result<(NativeQuicTls, ClientTls)> {
     let identity = rcgen::generate_simple_self_signed(vec!["edge.example".to_owned()])?;
     let roots = ClientTls::from_der([identity.cert.der()])?;
-    let tls = transport::server_config(
-        vec![identity.cert.der().clone()],
-        PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::new(64).context("incoming limit")?,
-    )
-    .map_err(|e| anyhow::anyhow!("server TLS configuration: {e:?}"))?;
+    let tls =
+        NativeQuicTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der())?;
     Ok((tls, roots))
 }
 

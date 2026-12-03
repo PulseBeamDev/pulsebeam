@@ -44,6 +44,7 @@ pub mod media;
 pub mod message;
 pub mod node;
 pub mod participant;
+pub(crate) mod quic_routes;
 pub mod route;
 pub mod rtp;
 pub mod shard;

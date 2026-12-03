@@ -213,7 +213,7 @@ pub(crate) enum ShardFrame {
         source_shard: ShardId,
     },
     QuicIngress {
-        shard: ShardId,
+        target: crate::quic_routes::Target,
         datagram: OwnedUdpDatagram,
     },
     Fabric(crate::route::fabric::ShardOffer),
@@ -348,8 +348,8 @@ pub(crate) fn send_link_frame(
         ShardFrame::Ingress { batch, .. } => {
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
-        ShardFrame::QuicIngress { shard, datagram } => {
-            if tx.local_delivery_tag() != Some(shard_tag(*shard)) {
+        ShardFrame::QuicIngress { target, datagram } => {
+            if tx.local_delivery_tag() != Some(shard_tag(target.shard())) {
                 return false;
             }
             let received_at = datagram.received_at();
@@ -440,8 +440,8 @@ pub(super) fn bind_received_frame(
             true
         }
         ShardFrame::Ingress { .. } => true,
-        ShardFrame::QuicIngress { shard: target, .. } => {
-            *target == shard && received.tag == shard_tag(shard)
+        ShardFrame::QuicIngress { target, .. } => {
+            target.shard() == shard && received.tag == shard_tag(shard)
         }
     }
 }
@@ -467,6 +467,7 @@ impl IngressTransport for LinkTransport {
 pub(crate) struct ShardWorker {
     core: ShardCore,
     quic: Option<super::quic::QuicShard>,
+    quic_routes: Option<crate::quic_routes::QuicRoutes>,
     recv_batch: Vec<RecvPacketBatch>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
@@ -615,6 +616,7 @@ impl ShardWorker {
         Self {
             core,
             quic: None,
+            quic_routes: None,
             recv_batch: Vec::with_capacity(net::BATCH_SIZE),
             tcp_inbox,
             loop_start: Instant::now(),
@@ -646,9 +648,10 @@ impl ShardWorker {
 
     pub(crate) fn enable_quic(
         &mut self,
-        ingress: pulsebeam_agent_quic::transport::ingress::Ingress,
+        ingress: super::quic::ingress::Ingress,
         controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
     ) {
+        self.quic_routes = Some(ingress.routes().clone());
         self.quic = Some(super::quic::QuicShard::new(ingress, controller));
     }
 
@@ -746,7 +749,6 @@ impl ShardWorker {
         udp: &mut net::UdpListener,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
-        let local = udp.local_addr();
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
         }
@@ -869,11 +871,11 @@ impl ShardWorker {
                 continue;
             }
             match received.packet {
-                ShardFrame::QuicIngress { datagram, .. } => {
+                ShardFrame::QuicIngress { target, datagram } => {
                     if let Some(quic) = &mut self.quic {
                         #[cfg(feature = "sim")]
                         crate::sim_metrics::record_routing_counter("quic_wrong_ingress_received");
-                        quic.receive(local, datagram.as_received(), now, &mut self.core)?;
+                        quic.receive(target, datagram.as_received(), now, &mut self.core);
                     }
                 }
                 frame => self
@@ -889,31 +891,28 @@ impl ShardWorker {
         {
             let mode = batch.mode();
             use super::demux::{UdpDestination, classify_udp};
-            let quic_shards = if self.quic.is_some() {
-                self.router.frame_txs.len()
-            } else {
-                0
-            };
             let mut native_budget = SHARD_UDP_BATCH_BUDGET;
-            for (destination, datagram) in
-                batch.classify(|payload| classify_udp(payload, quic_shards))
+            let routes = self.quic_routes.as_ref();
+            for (destination, datagram) in batch
+                .classify(|payload| classify_udp(payload, |payload| routes?.resolve(payload, now)))
             {
                 match destination {
                     UdpDestination::Rtc => {
                         net::append_udp(&mut self.recv_batch, mode, datagram);
                     }
-                    UdpDestination::Quic(shard) if native_budget != 0 => {
+                    UdpDestination::Quic(target) if native_budget != 0 => {
                         native_budget = native_budget.saturating_sub(1);
+                        let shard = target.shard();
                         if shard != self.router.shard_id {
                             self.router.send_frame(
                                 shard,
                                 ShardFrame::QuicIngress {
-                                    shard,
+                                    target,
                                     datagram: OwnedUdpDatagram::new(datagram),
                                 },
                             );
                         } else if let Some(quic) = &mut self.quic {
-                            quic.receive(local, datagram, now, &mut self.core)?;
+                            quic.receive(target, datagram, now, &mut self.core);
                         }
                     }
                     _ => {}
@@ -1028,8 +1027,10 @@ mod tests {
     #[test]
     fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
         use super::super::demux::{UdpDestination, classify_udp};
-        use pulsebeam_agent_quic::transport::routing::{ROUTED_CID_BYTES, mint};
+        use crate::quic_routes::{AssociationTarget, QuicRoutes, Target};
+        use pulsebeam_agent_quic::quiche_edge::ServerCid;
         use pulsebeam_link::{Destination, LinkControl, LinkTime};
+        use std::num::NonZeroU64;
 
         let ingress = ShardId::new(0);
         let owner = ShardId::new(1);
@@ -1063,7 +1064,9 @@ mod tests {
             received_at: net::ReceiveTime::now(),
             ecn: Some(pulsebeam_udp::Ecn::Ect1),
         };
-        assert_eq!(classify_udp(peer.payload, 2), Some(UdpDestination::Rtc));
+        let routes = QuicRoutes::new();
+        let classify = |payload: &[u8]| classify_udp(payload, |bytes| routes.resolve(bytes, now));
+        assert_eq!(classify(peer.payload), Some(UdpDestination::Rtc));
         for short in [
             &[][..],
             &[0][..],
@@ -1072,17 +1075,28 @@ mod tests {
             &[0x40][..],
             &[0xc0][..],
         ] {
-            assert_eq!(classify_udp(short, 2), None);
+            assert_eq!(classify(short), None);
         }
-        let mut short_header = Vec::with_capacity(1 + ROUTED_CID_BYTES + 20);
+        let cid = ServerCid::parse(&[0xa5; 16]).unwrap();
+        let association = AssociationTarget {
+            shard: owner,
+            incarnation: NonZeroU64::MIN,
+        };
+        let target = Target::Live {
+            cid,
+            owner: association,
+        };
+        let mut short_header = Vec::new();
         short_header.push(0x40);
-        short_header.extend(mint(1));
+        short_header.extend_from_slice(cid.as_quiche().as_ref());
         short_header.extend([0; 20]);
         let rebound = pulsebeam_udp::ReceivedDatagram {
             source: "192.0.2.10:1001".parse().unwrap(),
             payload: &short_header,
             ..peer
         };
+        assert_eq!(classify(&short_header), None);
+        assert!(routes.insert_live(cid, association, now));
         for item in [
             pulsebeam_udp::ReceivedDatagram {
                 payload: &short_header,
@@ -1090,14 +1104,10 @@ mod tests {
             },
             rebound,
         ] {
-            assert_eq!(
-                classify_udp(item.payload, 2),
-                Some(UdpDestination::Quic(owner))
-            );
-            assert_eq!(classify_udp(item.payload, 1), None);
+            assert_eq!(classify(item.payload), Some(UdpDestination::Quic(target)));
         }
         let frame = ShardFrame::QuicIngress {
-            shard: owner,
+            target,
             datagram: OwnedUdpDatagram::new(rebound),
         };
         assert!(!router.enqueue(ingress, frame.clone()));
@@ -1124,6 +1134,8 @@ mod tests {
         assert_eq!(forwarded.destination, rebound.destination);
         assert_eq!(forwarded.ecn, rebound.ecn);
         assert_eq!(forwarded.received_at, rebound.received_at);
+        assert!(routes.retire(cid, association));
+        assert_eq!(classify(forwarded.payload), None);
     }
 
     fn find(keys: &[MetricSeries], name: &str) -> usize {

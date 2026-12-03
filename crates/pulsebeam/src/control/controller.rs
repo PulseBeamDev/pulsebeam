@@ -318,7 +318,7 @@ pub(crate) struct QuicAdmission {
     pub host: String,
     pub port: u16,
     pub valid_for_ms: u32,
-    pub initial_dcid: [u8; pulsebeam_agent_quic::transport::routing::ROUTED_CID_BYTES],
+    pub initial_dcid: pulsebeam_agent_quic::quiche_edge::dispatch::PlacementCid,
 }
 
 struct OwnedCreateCommand {
@@ -809,6 +809,7 @@ pub struct ControllerActor {
     ownership: ownership::Authority,
     quic_placements: quic_placement::Placements,
     quic_authority: Option<(String, u16)>,
+    quic_routes: Option<crate::quic_routes::QuicRoutes>,
     peer_ownership: ownership::observations::Observations,
     peer_selections: peer_ownership::Selections,
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -903,6 +904,7 @@ impl ControllerActor {
             ownership: ownership::Authority::default(),
             quic_placements: quic_placement::Placements::default(),
             quic_authority: None,
+            quic_routes: None,
             peer_ownership: peer_ownership::new_observations(),
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
@@ -952,8 +954,13 @@ impl ControllerActor {
         }
     }
 
-    pub(crate) fn set_quic_authority(&mut self, authority: Option<(String, u16)>) {
+    pub(crate) fn set_quic_authority(
+        &mut self,
+        authority: Option<(String, u16)>,
+        routes: crate::quic_routes::QuicRoutes,
+    ) {
         self.quic_authority = authority;
+        self.quic_routes = Some(routes);
     }
 
     pub(crate) fn set_publisher_handoff_store(
@@ -1577,9 +1584,14 @@ impl ControllerActor {
             room,
         };
         let (partition, shard) = self.select_placement(scope, verified.participant_id)?;
-        let route =
-            u16::try_from(shard.index()).map_err(|_| ControllerError::ServiceUnavailable)?;
         let now = pulsebeam_runtime::time::Instant::now();
+        let initial_dcid = pulsebeam_agent_quic::quiche_edge::dispatch::mint_placement()
+            .map_err(|_| ControllerError::ServiceUnavailable)?;
+        let expires = now
+            .checked_add(std::time::Duration::from_millis(u64::from(
+                quic_placement::VALID_FOR_MS,
+            )))
+            .ok_or(ControllerError::ServiceUnavailable)?;
         let connection = scope
             .endpoint(verified.participant_id)
             .and_then(|endpoint| self.reserved_handoff_connection(endpoint))
@@ -1631,12 +1643,19 @@ impl ControllerActor {
             &mut self.core.registry,
             now,
         )?;
+        if !self
+            .quic_routes
+            .as_ref()
+            .is_some_and(|routes| routes.insert_placement(initial_dcid, shard, expires, now))
+        {
+            return Err(ControllerError::ServiceUnavailable);
+        }
         Ok(QuicAdmission {
             proof,
             host,
             port,
             valid_for_ms: quic_placement::VALID_FOR_MS,
-            initial_dcid: pulsebeam_agent_quic::transport::routing::mint(route),
+            initial_dcid,
         })
     }
 
@@ -5229,7 +5248,10 @@ mod replacement_tests {
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
         let shard = ShardId::new(0);
-        actor.set_quic_authority(Some(("edge.example".to_owned(), 9443)));
+        actor.set_quic_authority(
+            Some(("edge.example".to_owned(), 9443)),
+            crate::quic_routes::QuicRoutes::new(),
+        );
         let participant = *principal.participant_id();
         let result = actor
             .issue_quic_placement(principal.clone(), Some(room), None, wall)
@@ -5578,6 +5600,7 @@ mod replacement_tests {
                 ownership: ownership::Authority::default(),
                 quic_placements: quic_placement::Placements::default(),
                 quic_authority: None,
+                quic_routes: None,
                 peer_ownership: peer_ownership::new_observations(),
                 peer_selections: peer_ownership::Selections::default(),
                 provisioned_peers: Vec::new(),

@@ -82,37 +82,31 @@ pub async fn wait_for_fabric_rtp_admissions(address: SocketAddr) -> TestResult<(
 
 #[allow(
     clippy::disallowed_types,
-    reason = "rustls and Noq own shared immutable TLS state"
+    reason = "rustls requires shared immutable HTTPS configuration"
 )]
 fn quic_endpoint() -> TestResult<(
     QuicEndpoint,
     std::net::TcpListener,
     tokio_rustls::TlsAcceptor,
-    pulsebeam_agent_quic::transport::ServerConfig,
+    pulsebeam::node::NativeQuicTls,
 )> {
-    use noq_proto::rustls::{
-        self, pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider,
-    };
-    use std::{num::NonZeroUsize, sync::Arc};
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let certificate = identity.cert.der().clone();
-    let key = || PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into();
+    let key = identity.signing_key.serialize_der();
+    let quic = pulsebeam::node::NativeQuicTls::from_der([&certificate], &key)?;
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
-    .with_single_cert(vec![certificate.clone()], key())?;
-    let quic = pulsebeam_agent_quic::transport::server_config(
+    .with_single_cert(
         vec![certificate.clone()],
-        key(),
-        Arc::new(DefaultTimeProvider),
-        Arc::new(noq_proto::StdSystemTime),
-        NonZeroUsize::MIN,
-    )
-    .map_err(|error| format!("browser fixture QUIC TLS: {error:?}"))?;
+        PrivatePkcs8KeyDer::from(key).into(),
+    )?;
     Ok((
         QuicEndpoint {
             https: format!("https://localhost:{}", listener.local_addr()?.port()),

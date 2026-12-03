@@ -1,8 +1,10 @@
 use arrayvec::ArrayVec;
 use pulsebeam_runtime::net;
 
-use crate::id::ShardId;
-use crate::route::{NodeTransportAddress, TransportRoute};
+use crate::{
+    id::ShardId,
+    route::{NodeTransportAddress, TransportRoute},
+};
 
 use ahash::{HashMap, HashMapExt};
 use std::net::SocketAddr;
@@ -13,10 +15,13 @@ const MAX_ADDR_ENTRIES: usize = MAX_ADDRS_PER_ROUTE * 4096;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UdpDestination {
     Rtc,
-    Quic(ShardId),
+    Quic(crate::quic_routes::Target),
 }
 
-pub(super) fn classify_udp(packet: &[u8], quic_shards: usize) -> Option<UdpDestination> {
+pub(super) fn classify_udp(
+    packet: &[u8],
+    resolve_quic: impl FnOnce(&[u8]) -> Option<crate::quic_routes::Target>,
+) -> Option<UdpDestination> {
     use pulsebeam_transport::{PacketKind, classify};
     // This server is an ICE endpoint, not a TURN client. A relay forwards
     // the unwrapped peer datagram here, not a ChannelData response.
@@ -28,10 +33,7 @@ pub(super) fn classify_udp(packet: &[u8], quic_shards: usize) -> Option<UdpDesti
         {
             Some(UdpDestination::Rtc)
         }
-        PacketKind::Quic if quic_shards != 0 => {
-            pulsebeam_agent_quic::transport::routing::destination(packet, quic_shards)
-                .map(|shard| UdpDestination::Quic(ShardId::new(usize::from(shard))))
-        }
+        PacketKind::Quic => resolve_quic(packet).map(UdpDestination::Quic),
         _ => None,
     }
 }
@@ -475,7 +477,7 @@ pub(crate) fn extract_stun_server_ufrag(data: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{control::ufrag::IceUfrag, id::ShardId};
+    use crate::control::ufrag::IceUfrag;
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport};
     use std::net::{IpAddr, Ipv4Addr};
 

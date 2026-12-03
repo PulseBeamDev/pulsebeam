@@ -11,7 +11,7 @@ use pulsebeam_agent_quic::{
     transport::{
         DatagramAdmission,
         framing::{SendProgress, Sender},
-        listener::Association,
+        server::ServerAssociation as Association,
     },
 };
 use pulsebeam_core::{
@@ -195,9 +195,7 @@ impl<T> FramedOutput<T> {
                 .map_err(|_| OutputError::Rejected)?;
             self.pending = Some((key, commit));
         }
-        let result = self
-            .sender
-            .offer(&mut peer.scheduler, &mut peer.connection, now.into_std());
+        let result = peer.offer_packet(&mut self.sender, now.into_std());
         match result {
             Ok(SendProgress::Admitted) => self
                 .pending
@@ -382,14 +380,11 @@ impl RtpOutput {
             self.pending_report = None;
             return false;
         }
-        match peer.scheduler.offer_bound(
-            &mut peer.connection,
-            Datagram {
-                kind: DatagramKind::Rtcp,
-                binding,
-                payload: &report.encode(),
-            },
-        ) {
+        match peer.offer_datagram(Datagram {
+            kind: DatagramKind::Rtcp,
+            binding,
+            payload: &report.encode(),
+        }) {
             Err(DatagramAdmission::ControlTurn) => return true,
             Err(DatagramAdmission::Full) => return false,
             Ok(()) => self.last_report = Some(now),

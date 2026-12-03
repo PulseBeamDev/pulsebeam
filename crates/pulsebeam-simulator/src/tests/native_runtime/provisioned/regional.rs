@@ -66,7 +66,7 @@ impl Fixture {
     pub(super) fn cold_path(
         seed: u64,
         root: &std::path::Path,
-        tls: pulsebeam_agent_quic::transport::ServerConfig,
+        tls: NativeQuicTls,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 3], Self)> {
         let (sim, [publisher, _, _, viewer, client], fixture) =
             Self::cold_path_with_enrollment(seed, root, tls, None)?;
@@ -76,7 +76,7 @@ impl Fixture {
     fn cold_path_with_enrollment(
         seed: u64,
         root: &std::path::Path,
-        tls: pulsebeam_agent_quic::transport::ServerConfig,
+        tls: NativeQuicTls,
         enrollment: Option<recovery::Enrollment>,
     ) -> anyhow::Result<(turmoil::Sim<'static>, [IpAddr; 5], Self)> {
         Self::cold_path_configured(
@@ -92,7 +92,7 @@ impl Fixture {
     fn cold_path_configured(
         seed: u64,
         root: &std::path::Path,
-        tls: Option<pulsebeam_agent_quic::transport::ServerConfig>,
+        tls: Option<NativeQuicTls>,
         enrollment: Option<recovery::Enrollment>,
         recipient_connection_limit: Option<NonZeroUsize>,
         duration: Duration,

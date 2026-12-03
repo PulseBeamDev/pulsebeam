@@ -6,7 +6,10 @@ use pulsebeam_agent_quic::{
         BindingId, Bindings, DataBinding, FabricBinding, FabricOffer, InstallError, PayloadBinding,
     },
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
-    transport::{DatagramAdmission, NativeDatagram, framing::Receiver, listener::Association},
+    transport::{
+        DatagramAdmission, NativeDatagram, framing::Receiver,
+        server::ServerAssociation as Association,
+    },
 };
 use pulsebeam_core::fabric::{MAJOR, Profile};
 use pulsebeam_proto::{
@@ -452,14 +455,11 @@ impl Installed {
         }
         .encode();
         if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) =
-            peer.scheduler.offer_bound(
-                &mut peer.connection,
-                Datagram {
-                    kind: DatagramKind::Rtcp,
-                    binding,
-                    payload: &pli,
-                },
-            )
+            peer.offer_datagram(Datagram {
+                kind: DatagramKind::Rtcp,
+                binding,
+                payload: &pli,
+            })
         {
             self.publishers.pending_refresh = Some((source, ssrc, at));
         }

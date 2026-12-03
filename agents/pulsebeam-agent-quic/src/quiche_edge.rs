@@ -46,7 +46,7 @@ impl ServerCid {
         ConnectionId::from_ref(&self.0)
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
         Some(Self(bytes.try_into().ok()?))
     }
 
@@ -313,6 +313,16 @@ impl<T: Copy + Eq> ServerEdge<T> {
         Ok(cid)
     }
 
+    /// Exact local registration recheck after node dispatch. Peer address is
+    /// deliberately not an input. A candidate still needs the owner's quiche
+    /// path validation; this lookup is not application path authorization.
+    pub fn live_target(&self, cid: ServerCid, ingress: u64) -> Option<T> {
+        let Alias::Live(binding) = self.aliases.get(&cid)? else {
+            return None;
+        };
+        (binding.route.ingress == ingress).then_some(binding.target)
+    }
+
     /// Remove only the specified CID and only if it still names this target.
     /// Call for each quiche retirement event and for all live CIDs on teardown.
     pub fn retire(&mut self, now: Instant, cid: &ConnectionId<'_>, target: T) -> bool {
@@ -368,6 +378,8 @@ impl<T: Copy + Eq> ServerEdge<T> {
         let token_len = NONCE_LEN
             .saturating_add(TAG_LEN)
             .saturating_add(size_of::<u64>())
+            .saturating_add(header.dcid.len())
+            .saturating_add(1)
             .saturating_add(header.dcid.len());
         let reply_len = 7usize
             .saturating_add(header.scid.len())
@@ -392,7 +404,11 @@ impl<T: Copy + Eq> ServerEdge<T> {
         self.key
             .seal_in_place_mut(&nonce, payload, &mut tag, &aad)
             .ok()?;
-        let token = [nonce.as_slice(), payload, &tag].concat();
+        // Repeat the original CID as a dispatch hint so the node can route a
+        // Retry without per-response state. The final owner verifies it against
+        // the authenticated original below before consuming the proof.
+        let hint_len = [u8::try_from(header.dcid.len()).ok()?];
+        let token = [&hint_len[..], header.dcid.as_ref(), &nonce, payload, &tag].concat();
         quiche::retry(
             &header.scid,
             &header.dcid,
@@ -411,6 +427,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
         cid: ServerCid,
         token: &[u8],
     ) -> Option<(u64, ConnectionId<'static>)> {
+        let (hint, token) = invariant_cid(token)?;
         let (nonce, rest) = token.split_at_checked(NONCE_LEN)?;
         let (ciphertext, tag) = rest.split_last_chunk::<TAG_LEN>()?;
         let original_len = ciphertext.len().checked_sub(size_of::<u64>())?;
@@ -425,7 +442,7 @@ impl<T: Copy + Eq> ServerEdge<T> {
             .ok()?;
         let (deadline, original) = payload.split_first_chunk::<{ size_of::<u64>() }>()?;
         let expires = u64::from_be_bytes(*deadline);
-        if expires <= self.now_ms {
+        if expires <= self.now_ms || hint != original {
             return None;
         }
         Some((expires, ConnectionId::from_vec(original.to_vec())))
@@ -472,6 +489,8 @@ fn encode_address(out: &mut [u8], addr: SocketAddr) {
         }
     }
 }
+
+pub mod dispatch;
 
 #[cfg(test)]
 mod tests;
