@@ -12,8 +12,15 @@ filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfi
 
 extract_cargo_lints(name = "lints", manifest = "Cargo.toml", workspace = "//:Cargo.toml")
 
-# Optional Cargo executor dependencies are declared explicitly on its Bazel target.
-_TRANSPORT_DEPS = all_crate_deps(normal = True)
+# Reuse the already-qualified BoringSSL build rather than building a second
+# instance from the workspace Cargo graph. Executor deps are declared below.
+_TRANSPORT_DEPS = [
+    "@crates//:bytes",
+    "@crates//:noq-proto",
+    "@crates//:rustls",
+    "@quiche_qualification_deps//:boring",
+    "@quiche_qualification_deps//:quiche",
+]
 
 rust_library(
     name = "pulsebeam-agent-quic",
@@ -206,6 +213,7 @@ rust_test(
     lint_config = ":lints",
     args = ["--test-threads=1"],
     deps = [
+        ":pulsebeam-agent-quic-sim",
         "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
         "//crates/pulsebeam-udp:pulsebeam-udp-sim",
         "@crates//:libc",

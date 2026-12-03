@@ -1,4 +1,4 @@
-//! Stock quiche and BoringSSL, driven by the simulator's UDP and clock adapters.
+//! The native QUIC driver on the simulator's UDP and clock adapters.
 
 use std::{
     cell::RefCell,
@@ -11,11 +11,15 @@ use std::{
 
 use boring::{
     pkey::{PKey, Private},
-    ssl::{SslContextBuilder, SslMethod, SslOptions, SslSessionCacheMode},
+    ssl::{SslContextBuilder, SslMethod, SslVerifyMode},
     x509::{X509, X509VerifyError},
 };
+use pulsebeam_agent_quic::{
+    quiche_driver::{ClientConfig, ConnectionDriver, Output, ServerConfig, Submission},
+    transport::{APPLICATION_DATAGRAM_BYTES, UDP_PAYLOAD_BYTES},
+};
 use pulsebeam_udp::{BindOptions, SendDatagram, UdpSocket};
-use quiche::{Config, Connection, ConnectionId, RecvInfo};
+use quiche::{ConnectionId, RecvInfo};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, date_time_ymd,
@@ -34,14 +38,12 @@ unsafe extern "C" fn tls_time(_: *const boring_sys::SSL, out: *mut boring_sys::t
     }
 }
 
-const ALPN: &[u8] = b"pulsebeam-rt-v1";
 const SERVER_NAME: &str = "server.example.test";
 const SERVER_CID: &[u8] = b"server-0";
 const SERVER_ALIAS: &[u8] = b"server-1";
-const MTU: usize = 1200;
+const MTU: usize = UDP_PAYLOAD_BYTES as usize;
 const TICK: Duration = Duration::from_millis(1);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-const DATAGRAM: &[u8] = b"queued datagram";
+const DATAGRAM: &[u8] = &[0x73; APPLICATION_DATAGRAM_BYTES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -143,10 +145,14 @@ impl Credentials {
         })
     }
 
-    fn config(&self, side: Side, case: Case, verified: Sender<Verification>) -> Result<Config> {
+    fn tls(
+        &self,
+        side: Side,
+        case: Case,
+        verified: Sender<Verification>,
+    ) -> Result<SslContextBuilder> {
         let mut tls = SslContextBuilder::new(SslMethod::tls())?;
-        tls.set_options(SslOptions::NO_TICKET);
-        tls.set_session_cache_mode(SslSessionCacheMode::OFF);
+        tls.set_verify(SslVerifyMode::PEER);
         // BoringSSL's TLS session bookkeeping reads its own wall clock.
         // SAFETY: The builder owns a live context and the callback has static lifetime.
         unsafe { boring_sys::SSL_CTX_set_current_time_cb(tls.as_ptr(), Some(tls_time)) };
@@ -179,25 +185,7 @@ impl Credentials {
             verified.send((accepted, store.verify_result())).is_ok() && accepted
         });
 
-        let mut config = Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
-        config.verify_peer(true);
-        let alpn = if side == Side::Client && case == Case::WrongAlpn {
-            &b"unsupported"[..]
-        } else {
-            ALPN
-        };
-        config.set_application_protos(&[alpn])?;
-        config.set_max_idle_timeout(IDLE_TIMEOUT.as_millis().try_into()?);
-        config.set_max_recv_udp_payload_size(MTU);
-        config.set_max_send_udp_payload_size(MTU);
-        config.set_initial_max_data(16_384);
-        config.set_initial_max_streams_bidi(4);
-        config.set_initial_max_stream_data_bidi_local(4096);
-        config.set_initial_max_stream_data_bidi_remote(4096);
-        config.set_active_connection_id_limit(4);
-        config.set_disable_active_migration(true);
-        config.enable_dgram(true, 8, 8);
-        Ok(config)
+        Ok(tls)
     }
 }
 
@@ -255,8 +243,20 @@ async fn recv_until(
     Ok(None)
 }
 
+fn submit(udp: &mut UdpSocket, from: SocketAddr, to: SocketAddr, payload: &[u8]) {
+    assert_eq!(from, udp.local_addr());
+    assert!(payload.len() <= 1200);
+    let report = udp.try_send_batch(&[SendDatagram {
+        destination: to,
+        payload,
+        gso_segment_size: None,
+    }]);
+    assert_eq!(report.accepted, 1, "UDP send: {report:?}");
+    assert!(report.stop.is_none(), "UDP send: {report:?}");
+}
+
 struct Peer {
-    conn: Connection,
+    conn: ConnectionDriver,
     udp: UdpSocket,
     side: Side,
     trace: Trace,
@@ -269,33 +269,31 @@ impl Peer {
     }
 
     async fn flush(&mut self) -> Result<bool> {
-        let mut packet = [0; MTU];
         let mut sent = false;
         loop {
-            match self.conn.send(&mut packet) {
-                Ok((len, info)) => {
-                    assert_eq!(info.from, self.udp.local_addr());
-                    let wait = info.at.saturating_duration_since(Instant::now());
-                    if !wait.is_zero() {
-                        tokio::time::sleep(wait).await;
-                    }
-                    let report = self.udp.try_send_batch(&[SendDatagram {
-                        destination: info.to,
-                        payload: packet.get(..len).ok_or("invalid quiche send length")?,
-                        gso_segment_size: None,
-                    }]);
-                    assert_eq!(report.accepted, 1, "UDP send: {report:?}");
-                    assert!(report.stop.is_none(), "UDP send: {report:?}");
+            self.conn.prepare_output()?;
+            match self.conn.output() {
+                Output::Ready(packet) => {
+                    assert!(packet.at <= Instant::now());
+                    submit(&mut self.udp, packet.from, packet.to, packet.payload);
+                    let id = packet.id;
+                    self.conn.settle_output(id, Submission::Submitted)?;
                     sent = true;
                 }
-                Err(quiche::Error::Done) => return Ok(sent),
-                Err(error) => return Err(format!("{:?}: QUIC send: {error:?}", self.side).into()),
+                Output::Paced { at, .. } => {
+                    let deadline = self.conn.next_deadline().ok_or("missing pacing deadline")?;
+                    assert!(deadline <= at);
+                    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+                    self.conn.on_timeout();
+                }
+                Output::Invalidated(id) => self.conn.settle_output(id, Submission::Cancelled)?,
+                Output::Empty => return Ok(sent),
             }
         }
     }
 
     fn recv(&mut self, packet: &mut [u8], info: RecvInfo) -> quiche::Result<usize> {
-        let result = self.conn.recv(packet, info);
+        let result = self.conn.receive(packet, info.from, info.to);
         for (accepted, verified) in self.verified.try_iter() {
             assert_eq!(accepted, verified.is_ok());
             self.record(Event::Verified(self.side, verified));
@@ -306,7 +304,7 @@ impl Peer {
     async fn step(&mut self) -> Result<quiche::Result<usize>> {
         let deadline = self
             .conn
-            .timeout_instant()
+            .next_deadline()
             .ok_or("missing active QUIC deadline")?;
         let mut packet = [0; MTU];
         Ok(
@@ -316,7 +314,7 @@ impl Peer {
                     info,
                 ),
                 None => {
-                    self.conn.on_timeout();
+                    assert!(self.conn.on_timeout());
                     assert!(!self.conn.is_closed(), "{:?}: idle timeout", self.side);
                     Err(quiche::Error::Done)
                 }
@@ -366,35 +364,35 @@ impl Peer {
 
     fn assert_authenticated(&self, peer: &Identity) -> Result {
         assert!(self.conn.is_established());
-        assert!(!self.conn.is_in_early_data());
         assert_eq!(self.conn.peer_cert(), Some(peer.leaf.to_der()?.as_slice()));
-        assert_eq!(self.conn.application_proto(), ALPN);
+        assert_eq!(self.conn.datagram_capacity(), Some(1150));
         Ok(())
     }
 
-    fn send_stream(&mut self, id: u64, msg: &[u8]) -> Result {
-        assert_eq!(self.conn.stream_send(id, msg, true)?, msg.len());
+    fn send_control(&mut self, msg: &[u8]) -> Result {
+        assert_eq!(self.conn.write_control(msg)?, msg.len());
         Ok(())
     }
 
-    async fn expect_stream(&mut self, id: u64, expected: &[u8]) -> Result {
+    async fn expect_control(&mut self, expected: &[u8]) -> Result {
         let mut buf = [0; 64];
         let mut filled = 0usize;
         loop {
             let tail = buf.get_mut(filled..).ok_or("invalid stream offset")?;
-            match self.conn.stream_recv(id, tail) {
+            match self.conn.read_control(tail) {
                 Ok((read, fin)) => {
+                    assert!(!fin);
                     filled = filled.checked_add(read).ok_or("invalid stream length")?;
-                    if fin {
+                    assert!(filled <= expected.len(), "extra control bytes");
+                    if filled == expected.len() {
                         assert_eq!(buf.get(..filled), Some(expected));
                         return Ok(());
                     }
-                    assert!(filled <= expected.len(), "extra stream data on {id}");
                 }
                 Err(quiche::Error::Done | quiche::Error::InvalidStreamState(_)) => {
                     self.pump().await?;
                 }
-                Err(error) => return Err(format!("stream {id}: {error:?}").into()),
+                Err(error) => return Err(format!("control stream: {error:?}").into()),
             }
         }
     }
@@ -410,12 +408,14 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     trace.borrow_mut().push(Event::FirstInitialReceived);
 
     let (verified, rx) = mpsc::channel();
-    let conn = quiche::accept(
+    let tls = credentials.tls(Side::Server, case, verified)?;
+    let conn = ConnectionDriver::accept(
+        &mut ServerConfig::new(tls)?,
         &ConnectionId::from_ref(SERVER_CID),
+        None,
         None,
         info.to,
         info.from,
-        &mut credentials.config(Side::Server, case, verified)?,
     )?;
     let mut peer = Peer {
         conn,
@@ -436,47 +436,115 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     }
 
     peer.assert_authenticated(&credentials.client)?;
-    peer.expect_stream(0, b"before").await?;
+    peer.expect_control(b"before").await?;
     peer.record(Event::StreamBeforeMove);
     peer.conn
-        .new_scid(&ConnectionId::from_ref(SERVER_ALIAS), 0x9171, false)?;
-    let sent = peer.conn.stats().sent;
-    peer.send_stream(0, b"after")?;
-    peer.conn.dgram_send(DATAGRAM)?;
-    // Move the live connection, not its UDP socket or Tokio runtime. No QUIC
-    // timers or I/O run on the other thread, and neither queued frame was sent.
+        .issue_source_id(&ConnectionId::from_ref(SERVER_ALIAS), 0x9171)?;
+    peer.send_control(b"after")?;
+    assert_eq!(
+        peer.conn.send_datagram(&[0; 1151]),
+        Err(quiche::Error::BufferTooShort)
+    );
+    peer.conn.send_datagram(DATAGRAM)?;
+    peer.conn.prepare_output()?;
+    let prepared_id = |conn: &ConnectionDriver| match conn.output() {
+        Output::Ready(packet) => Ok(packet.id),
+        Output::Paced { id, .. } => Ok(id),
+        _ => Err("no prepared output"),
+    };
+    let id = prepared_id(&peer.conn)?;
+    // Transfer the owner, not its socket. Neither prepared nor queued output
+    // has entered UDP. The other thread does not drive timers or QUIC I/O.
     let conn = peer.conn;
     peer.conn = std::thread::spawn(move || {
-        assert_eq!(conn.source_id().as_ref(), SERVER_CID);
+        assert!(conn.source_ids().any(|cid| cid.as_ref() == SERVER_CID));
         assert!(conn.source_ids().any(|cid| cid.as_ref() == SERVER_ALIAS));
-        assert_eq!(conn.stats().sent, sent);
-        assert_eq!(conn.dgram_send_queue_len(), 1);
         conn
     })
     .join()
     .map_err(|_| "live connection thread failed")?;
+    assert_eq!(prepared_id(&peer.conn)?, id);
     peer.record(Event::ConnectionMoved);
 
-    peer.expect_stream(4, b"finish").await?;
-    peer.send_stream(4, b"ok")?;
+    peer.expect_control(b"finish").await?;
+    peer.send_control(b"ok")?;
     peer.flush().await?;
     Ok(())
 }
 
+// Only the non-PulseBeam peer uses raw quiche: the driver's ALPN cannot be
+// overridden. The server still exercises the driver and its TLS close output.
+async fn incompatible_client(
+    udp: &mut UdpSocket,
+    tls: SslContextBuilder,
+    remote: SocketAddr,
+    trace: &Trace,
+) -> turmoil::Result {
+    let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
+    config.set_application_protos(&[b"unsupported"])?;
+    config.set_max_send_udp_payload_size(MTU);
+    let mut conn = quiche::connect(
+        Some(SERVER_NAME),
+        &ConnectionId::from_ref(b"client-0"),
+        udp.local_addr(),
+        remote,
+        &mut config,
+    )?;
+    let mut packet = [0; MTU];
+    while conn.peer_error().is_none() {
+        loop {
+            match conn.send(&mut packet) {
+                Ok((len, info)) => {
+                    let wait = info.at.saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    let payload = packet.get(..len).ok_or("invalid quiche send length")?;
+                    submit(udp, info.from, info.to, payload);
+                }
+                Err(quiche::Error::Done) => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // The server can send an ACK before its TLS CONNECTION_CLOSE.
+        let (len, info) = recv_udp(udp, &mut packet).await?;
+        match conn.recv(
+            packet.get_mut(..len).ok_or("invalid UDP receive length")?,
+            info,
+        ) {
+            Ok(_) | Err(quiche::Error::Done) => (),
+            Err(error) => return Err(error.into()),
+        }
+        assert!(!conn.is_established());
+    }
+    let error = conn.peer_error().ok_or("expected TLS alert")?;
+    assert!(!error.is_app && !conn.is_established());
+    trace.borrow_mut().push(Event::Handshake(
+        Side::Client,
+        Handshake::PeerAlert(error.error_code),
+    ));
+    Ok(())
+}
+
 async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmoil::Result {
-    let udp = bind(4321).await?;
+    let mut udp = bind(4321).await?;
     let (verified, rx) = mpsc::channel();
     let name = if case == Case::WrongHostname {
         "other.example.test"
     } else {
         SERVER_NAME
     };
-    let conn = quiche::connect(
-        Some(name),
+    let tls = credentials.tls(Side::Client, case, verified)?;
+    let remote = SocketAddr::new(turmoil::lookup("server"), 4433);
+    if case == Case::WrongAlpn {
+        return incompatible_client(&mut udp, tls, remote, &trace).await;
+    }
+    let conn = ConnectionDriver::connect(
+        &mut ClientConfig::new(tls)?,
+        name,
         &ConnectionId::from_ref(b"client-0"),
         udp.local_addr(),
-        SocketAddr::new(turmoil::lookup("server"), 4433),
-        &mut credentials.config(Side::Client, case, verified)?,
+        remote,
     )?;
     let mut peer = Peer {
         conn,
@@ -489,14 +557,28 @@ async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
         // Drain the entire first flight into a partitioned link, not just its
         // first packet. The only way to resume is quiche's own timeout path.
         turmoil::partition_oneway("client", "server");
-        assert!(peer.flush().await?, "the client produced no Initial flight");
+        peer.conn.prepare_output()?;
+        let Output::Ready(initial) = peer.conn.output() else {
+            return Err("the client produced no Initial".into());
+        };
+        let (id, bytes) = (initial.id, initial.payload.to_vec());
+        assert_eq!(bytes.len(), 1200);
+        peer.conn.settle_output(id, Submission::Blocked)?;
+        peer.conn.prepare_output()?;
+        let Output::Ready(retry) = peer.conn.output() else {
+            return Err("blocked Initial was not retained".into());
+        };
+        assert_eq!((retry.id, retry.payload), (id, bytes.as_slice()));
+        assert!(peer.flush().await?);
+        assert!(peer.conn.settle_output(id, Submission::Submitted).is_err());
         peer.record(Event::InitialFlightLost);
-        let deadline = peer.conn.timeout_instant().ok_or("missing Initial PTO")?;
+        let deadline = peer.conn.quic_deadline().ok_or("missing Initial PTO")?;
         let wait = deadline.duration_since(Instant::now());
         assert!(
-            wait > Duration::ZERO && wait < IDLE_TIMEOUT,
+            wait > Duration::ZERO && wait < Duration::from_secs(5),
             "PTO: {wait:?}"
         );
+        assert!(!peer.conn.on_timeout(), "PTO fired early");
         let mut packet = [0; MTU];
         assert!(
             recv_until(&mut peer.udp, &mut packet, deadline)
@@ -511,7 +593,7 @@ async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
             lateness <= Duration::from_millis(8),
             "PTO late by {lateness:?}"
         );
-        peer.conn.on_timeout();
+        assert!(peer.conn.on_timeout());
         peer.record(Event::PtoFired);
         turmoil::repair_oneway("client", "server");
         assert!(peer.flush().await?, "PTO produced no probe");
@@ -528,22 +610,23 @@ async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     }
 
     peer.assert_authenticated(&credentials.server)?;
-    peer.send_stream(0, b"before")?;
-    peer.expect_stream(0, b"after").await?;
-    let mut datagram = [0; 64];
+    peer.send_control(b"before")?;
+    peer.expect_control(b"after").await?;
+    let mut datagram = [0; APPLICATION_DATAGRAM_BYTES];
     loop {
-        match peer.conn.dgram_recv(&mut datagram) {
-            Ok(len) => {
-                assert_eq!(datagram.get(..len), Some(DATAGRAM));
-                break;
-            }
+        match peer.conn.read_datagram(&mut []) {
             Err(quiche::Error::Done) => peer.pump().await?,
-            Err(error) => return Err(format!("DATAGRAM receive: {error:?}").into()),
+            Err(quiche::Error::BufferTooShort) => break,
+            other => return Err(format!("unexpected empty DATAGRAM read: {other:?}").into()),
         }
     }
+    match peer.conn.read_datagram(&mut datagram) {
+        Ok(len) => assert_eq!(datagram.get(..len), Some(DATAGRAM)),
+        Err(error) => return Err(format!("DATAGRAM receive: {error:?}").into()),
+    }
     peer.record(Event::QueuedOutputReceived);
-    peer.send_stream(4, b"finish")?;
-    peer.expect_stream(4, b"ok").await?;
+    peer.send_control(b"finish")?;
+    peer.expect_control(b"ok").await?;
     peer.record(Event::RoundTripAfterMove);
     Ok(())
 }

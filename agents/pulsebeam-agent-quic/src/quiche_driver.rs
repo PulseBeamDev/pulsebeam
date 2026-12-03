@@ -1,0 +1,470 @@
+//! One PulseBeam QUIC connection. The caller owns UDP, CID routing and TLS
+//! credentials; no socket, task or runtime is stored here.
+
+use std::{fmt, net::SocketAddr, time::Instant};
+
+use boring::ssl::{SslContextBuilder, SslOptions, SslSessionCacheMode};
+pub use quiche::{ConnectionError, ConnectionId, Error};
+use quiche::{RecvInfo, SendInfo};
+
+use crate::transport::{ALPN, APPLICATION_DATAGRAM_BYTES, CONTROL_WINDOW, UDP_PAYLOAD_BYTES};
+
+const MTU: usize = UDP_PAYLOAD_BYTES as usize;
+const CONTROL_STREAM: u64 = 0;
+const DATAGRAM_QUEUE: usize = 8;
+
+pub struct ClientConfig(quiche::Config);
+pub struct ServerConfig(quiche::Config);
+
+impl ClientConfig {
+    /// Use the roots and any client certificate installed on `tls`. The client
+    /// always verifies the server, including its name passed to `connect`.
+    pub fn new(tls: SslContextBuilder) -> Result<Self, Error> {
+        let mut config = configure(tls, 0)?;
+        config.verify_peer(true);
+        Ok(Self(config))
+    }
+}
+
+impl ServerConfig {
+    /// Use the server identity and client verification policy installed on `tls`.
+    pub fn new(tls: SslContextBuilder) -> Result<Self, Error> {
+        configure(tls, 1).map(Self)
+    }
+}
+
+fn configure(mut tls: SslContextBuilder, peer_bidi_streams: u64) -> Result<quiche::Config, Error> {
+    tls.set_options(SslOptions::NO_TICKET);
+    tls.set_session_cache_mode(SslSessionCacheMode::OFF);
+    let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
+    config.set_application_protos(&[ALPN])?;
+    config.set_max_recv_udp_payload_size(MTU);
+    config.set_max_send_udp_payload_size(MTU);
+    config.discover_pmtu(false);
+    config.set_max_idle_timeout(15_000);
+    let window = u64::from(CONTROL_WINDOW);
+    config.set_initial_max_data(window);
+    config.set_max_connection_window(window);
+    config.set_initial_max_stream_data_bidi_local(window);
+    config.set_initial_max_stream_data_bidi_remote(window);
+    config.set_max_stream_window(window);
+    config.set_initial_max_streams_bidi(peer_bidi_streams);
+    config.set_initial_max_streams_uni(0);
+    config.set_active_connection_id_limit(4);
+    config.enable_pacing(true);
+    config.enable_dgram(true, DATAGRAM_QUEUE, DATAGRAM_QUEUE);
+    // No session or 0-RTT API is exposed. quiche uses a single active path.
+    Ok(config)
+}
+
+/// Scoped to one connection lifetime. Route receipts to that lifetime before
+/// passing this ID back to the driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    /// The socket accepted this UDP datagram, not necessarily the remote peer.
+    Submitted,
+    /// The socket did not accept it; keep the exact bytes for a retry.
+    Blocked,
+    /// A terminal send error prevented submission. The caller still owns
+    /// socket/path policy, including fencing an association on an MTU refusal.
+    Failed,
+    /// A submission deadline elapsed before local acceptance.
+    Expired,
+    /// The runtime or connection revoked this output before local acceptance.
+    Cancelled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OutputMismatch;
+
+impl fmt::Display for OutputMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("receipt does not match the pending QUIC datagram")
+    }
+}
+
+impl std::error::Error for OutputMismatch {}
+
+pub struct PreparedDatagram<'a> {
+    pub id: OutputId,
+    pub payload: &'a [u8],
+    pub from: SocketAddr,
+    pub to: SocketAddr,
+    pub at: Instant,
+}
+
+pub enum Output<'a> {
+    Empty,
+    Paced {
+        id: OutputId,
+        at: Instant,
+    },
+    Ready(PreparedDatagram<'a>),
+    /// A close invalidated this image. Resolve it before generating more output.
+    /// If already in flight, report its actual outcome, not a guessed cancellation.
+    Invalidated(OutputId),
+}
+
+struct Pending {
+    id: OutputId,
+    len: usize,
+    info: SendInfo,
+    close: bool,
+}
+
+/// Movable, single-owner QUIC state, including one fixed-size prepared output
+/// slot. Do not generate ahead of a blocked socket: stock quiche accounts for
+/// loss, pacing and congestion when it seals packets, not at UDP acceptance.
+///
+/// Drive `receive`/`on_timeout` and application I/O, then call `prepare_output`
+/// and inspect `output`. Drain ready output up to the caller's work budget,
+/// waiting on `next_deadline` for pacing and on socket readiness after `Blocked`.
+/// An asynchronous sender must not offer the same ID twice while its receipt is
+/// outstanding, and must enforce its own source binding and final TX cutoff.
+pub struct ConnectionDriver {
+    conn: quiche::Connection,
+    bytes: [u8; MTU],
+    pending: Option<Pending>,
+    last_id: u64,
+}
+
+impl ConnectionDriver {
+    pub fn connect(
+        config: &mut ClientConfig,
+        server_name: &str,
+        source_id: &ConnectionId<'_>,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<Self, Error> {
+        check_cid(source_id)?;
+        if server_name.is_empty() {
+            return Err(Error::InvalidState);
+        }
+        quiche::connect(Some(server_name), source_id, local, peer, &mut config.0).map(Self::new)
+    }
+
+    /// Accept after the caller has parsed/admitted an Initial. It must still be
+    /// passed to `receive`. Supply the original destination CID only after Retry.
+    pub fn accept(
+        config: &mut ServerConfig,
+        source_id: &ConnectionId<'_>,
+        original_destination_id: Option<&ConnectionId<'_>>,
+        reset_token: Option<u128>,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<Self, Error> {
+        check_cid(source_id)?;
+        config.0.set_stateless_reset_token(reset_token);
+        quiche::accept(
+            source_id,
+            original_destination_id,
+            local,
+            peer,
+            &mut config.0,
+        )
+        .map(Self::new)
+    }
+
+    fn new(conn: quiche::Connection) -> Self {
+        Self {
+            conn,
+            bytes: [0; MTU],
+            pending: None,
+            last_id: 0,
+        }
+    }
+
+    /// Discard an oversized UDP payload as `Error::Done`, without feeding it
+    /// to quiche. Pass exact source and local destination metadata from UDP.
+    pub fn receive(
+        &mut self,
+        payload: &mut [u8],
+        from: SocketAddr,
+        to: SocketAddr,
+    ) -> Result<usize, Error> {
+        if payload.len() > MTU {
+            return Err(Error::Done);
+        }
+        self.conn.recv(payload, RecvInfo { from, to })
+    }
+
+    /// Fill the empty slot, if quiche can generate a packet. Calling this again
+    /// with any unsettled output is a no-op, including after a blocked attempt.
+    pub fn prepare_output(&mut self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        let id = self.last_id.checked_add(1).ok_or(Error::InvalidState)?;
+        let close = self.conn.local_error().is_some();
+        match self.conn.send(&mut self.bytes) {
+            Ok((len, info)) => {
+                self.last_id = id;
+                self.pending = Some(Pending {
+                    id: OutputId(id),
+                    len,
+                    info,
+                    close,
+                });
+                Ok(())
+            }
+            Err(Error::Done) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn output(&self) -> Output<'_> {
+        let Some(packet) = &self.pending else {
+            return Output::Empty;
+        };
+        let Some(payload) = self.bytes.get(..packet.len) else {
+            return Output::Invalidated(packet.id);
+        };
+        if self.invalidated(packet) {
+            return Output::Invalidated(packet.id);
+        }
+        if packet.info.at > Instant::now() {
+            return Output::Paced {
+                id: packet.id,
+                at: packet.info.at,
+            };
+        }
+        Output::Ready(PreparedDatagram {
+            id: packet.id,
+            payload,
+            from: packet.info.from,
+            to: packet.info.to,
+            at: packet.info.at,
+        })
+    }
+
+    fn invalidated(&self, packet: &Pending) -> bool {
+        self.conn.is_closed()
+            || self.conn.peer_error().is_some()
+            || (!packet.close && self.conn.local_error().is_some())
+    }
+
+    /// A terminal receipt retires the ID exactly once. Failed, expired and
+    /// cancelled images are local losses: quiche has no public submission or
+    /// rollback hook. Do not reseal from or replay the discarded wire image.
+    pub fn settle_output(
+        &mut self,
+        id: OutputId,
+        result: Submission,
+    ) -> Result<(), OutputMismatch> {
+        if self.pending.as_ref().is_none_or(|packet| packet.id != id) {
+            return Err(OutputMismatch);
+        }
+        if result != Submission::Blocked {
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    pub fn quic_deadline(&self) -> Option<Instant> {
+        self.conn.timeout_instant()
+    }
+
+    /// Earliest protocol timeout or future pacing release. Ready, blocked or
+    /// invalidated output does not create a timer; it needs egress or a receipt.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let pace = match self.output() {
+            Output::Paced { at, .. } => Some(at),
+            _ => None,
+        };
+        self.quic_deadline().into_iter().chain(pace).min()
+    }
+
+    /// Drive quiche's timer only if its clock says it is due. A pacing wake alone
+    /// never fires PTO. Uses the same `std` clock as quiche (interposed in sim).
+    pub fn on_timeout(&mut self) -> bool {
+        if self.quic_deadline().is_some_and(|at| at <= Instant::now()) {
+            self.conn.on_timeout();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handshake complete and not closing. Application admission/authorization
+    /// remains with the caller; this is not a client HANDSHAKE_DONE signal.
+    pub fn is_established(&self) -> bool {
+        self.conn.is_established()
+            && !self.conn.is_in_early_data()
+            && !self.conn.is_draining()
+            && !self.conn.is_closed()
+            && self.conn.local_error().is_none()
+            && self.conn.application_proto() == ALPN
+    }
+
+    pub fn peer_cert(&self) -> Option<&[u8]> {
+        self.conn.peer_cert()
+    }
+
+    pub fn local_error(&self) -> Option<&ConnectionError> {
+        self.conn.local_error()
+    }
+
+    pub fn peer_error(&self) -> Option<&ConnectionError> {
+        self.conn.peer_error()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.is_closed()
+    }
+
+    pub fn close(&mut self, app: bool, code: u64, reason: &[u8]) -> Result<(), Error> {
+        self.conn.close(app, code, reason)
+    }
+
+    /// Stream zero is the only control stream. The caller owns framing and
+    /// partial-write offsets. A peer stop closes the connection; there is no
+    /// way to open a replacement control stream.
+    pub fn write_control(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        self.require_established()?;
+        let result = self.conn.stream_send(CONTROL_STREAM, bytes, false);
+        if matches!(result, Err(Error::StreamStopped(_))) {
+            self.close(true, 0, &[])?;
+        }
+        result
+    }
+
+    /// Returns bytes read and the peer's FIN flag. FIN/reset closes the
+    /// connection rather than returning stream credit for another control stream.
+    pub fn read_control(&mut self, bytes: &mut [u8]) -> Result<(usize, bool), Error> {
+        self.require_established()?;
+        let result = self.conn.stream_recv(CONTROL_STREAM, bytes);
+        if matches!(result, Ok((_, true)) | Err(Error::StreamReset(_))) {
+            self.close(true, 0, &[])?;
+        }
+        result
+    }
+
+    pub fn datagram_capacity(&self) -> Option<usize> {
+        if !self.is_established() {
+            return None;
+        }
+        self.conn
+            .dgram_max_writable_len()
+            .map(|size| size.min(APPLICATION_DATAGRAM_BYTES))
+    }
+
+    pub fn send_datagram(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.require_established()?;
+        if bytes.len() > APPLICATION_DATAGRAM_BYTES {
+            return Err(Error::BufferTooShort);
+        }
+        self.conn.dgram_send(bytes)
+    }
+
+    /// Drop peer DATAGRAMs above the profile cap. A short caller buffer does
+    /// not consume an otherwise valid datagram.
+    pub fn read_datagram(&mut self, bytes: &mut [u8]) -> Result<usize, Error> {
+        self.require_established()?;
+        while let Some(len) = self.conn.dgram_recv_front_len() {
+            if len <= APPLICATION_DATAGRAM_BYTES {
+                if len > bytes.len() {
+                    return Err(Error::BufferTooShort);
+                }
+                return self.conn.dgram_recv(bytes);
+            }
+            self.conn.dgram_recv_buf()?;
+        }
+        Err(Error::Done)
+    }
+
+    fn require_established(&self) -> Result<(), Error> {
+        if self.is_established() {
+            Ok(())
+        } else {
+            Err(Error::InvalidState)
+        }
+    }
+
+    /// The caller must publish its exact routing binding before issuing a CID.
+    pub fn issue_source_id(
+        &mut self,
+        cid: &ConnectionId<'_>,
+        reset_token: u128,
+    ) -> Result<u64, Error> {
+        check_cid(cid)?;
+        self.conn.new_scid(cid, reset_token, false)
+    }
+
+    pub fn source_ids(&self) -> impl Iterator<Item = &ConnectionId<'_>> {
+        self.conn.source_ids()
+    }
+
+    pub fn take_retired_source_id(&mut self) -> Option<ConnectionId<'static>> {
+        self.conn.retired_scid_next()
+    }
+}
+
+fn check_cid(cid: &ConnectionId<'_>) -> Result<(), Error> {
+    if cid.is_empty() || cid.len() > quiche::MAX_CONN_ID_LEN {
+        return Err(Error::InvalidState);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::Ipv4Addr, time::Duration};
+
+    use boring::ssl::SslMethod;
+
+    use super::*;
+
+    fn client() -> ConnectionDriver {
+        let tls = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        let mut config = ClientConfig::new(tls).unwrap();
+        ConnectionDriver::connect(
+            &mut config,
+            "server.example.test",
+            &ConnectionId::from_ref(b"client-0"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 5432)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn paced_output_is_retained_until_an_exact_terminal_receipt() {
+        for disposition in [
+            Submission::Expired,
+            Submission::Failed,
+            Submission::Cancelled,
+        ] {
+            let mut conn = client();
+            conn.prepare_output().unwrap();
+            let packet = conn.pending.as_mut().unwrap();
+            let id = packet.id;
+            // Exercise a pacing time beyond the current PTO without sleeping.
+            let at = packet.info.at.checked_add(Duration::from_secs(60)).unwrap();
+            packet.info.at = at;
+            assert!(
+                matches!(conn.output(), Output::Paced { id: pending, at: pace } if (pending, pace) == (id, at))
+            );
+            assert_eq!(conn.next_deadline(), conn.quic_deadline());
+            conn.settle_output(id, Submission::Blocked).unwrap();
+            conn.prepare_output().unwrap();
+            assert!(matches!(conn.output(), Output::Paced { id: pending, .. } if pending == id));
+            assert_eq!(
+                conn.settle_output(OutputId(0), disposition),
+                Err(OutputMismatch)
+            );
+            if disposition == Submission::Cancelled {
+                conn.close(true, 0, &[]).unwrap();
+                assert!(matches!(conn.output(), Output::Invalidated(pending) if pending == id));
+            }
+            conn.settle_output(id, disposition).unwrap();
+            assert!(matches!(conn.output(), Output::Empty));
+            assert_eq!(
+                conn.settle_output(id, Submission::Submitted),
+                Err(OutputMismatch)
+            );
+        }
+    }
+}

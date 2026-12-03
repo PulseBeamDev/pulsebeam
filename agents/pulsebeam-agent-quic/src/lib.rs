@@ -9,5 +9,6 @@ pub mod data_bindings;
 pub mod executor;
 pub mod frame;
 pub mod media;
+pub mod quiche_driver;
 pub mod records;
 pub mod transport;

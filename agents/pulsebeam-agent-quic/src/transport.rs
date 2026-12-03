@@ -26,7 +26,7 @@ const DATAGRAM_OVERHEAD: usize = 1 + MAX_V1_CID_BYTES + 4 + 16 + 9;
 pub const APPLICATION_DATAGRAM_BYTES: usize = (UDP_PAYLOAD_BYTES as usize) - DATAGRAM_OVERHEAD;
 const CONNECTION_ID_BYTES: usize = 8;
 const DATAGRAM_QUEUE_BYTES: usize = 8 * 1024;
-const CONTROL_WINDOW: u32 = 32 * 1024;
+pub(crate) const CONTROL_WINDOW: u32 = 32 * 1024;
 
 #[derive(Debug)]
 pub enum ConfigError {

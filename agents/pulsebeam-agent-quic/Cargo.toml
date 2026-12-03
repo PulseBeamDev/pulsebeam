@@ -16,6 +16,11 @@ reqwest = { version = "0.13.4", optional = true }
 tokio = { workspace = true, optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+# Keep these pins in sync with tools/rust/quiche_qualification/Cargo.toml.
+boring = "=5.6.1"
+quiche = { version = "=0.30.1", default-features = false, features = ["boringssl-boring-crate"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tokio.workspace = true
