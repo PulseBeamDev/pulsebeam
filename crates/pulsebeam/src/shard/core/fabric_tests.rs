@@ -1223,9 +1223,13 @@ impl FabricRtpFixture {
     }
 
     #[cfg(feature = "transport-conformance")]
-    pub(crate) fn flush_receiver_udp(&mut self, listener: &mut net::UdpListener) -> bool {
+    pub(crate) fn flush_receiver_udp(
+        &mut self,
+        listener: &mut net::UdpListener,
+        now: Instant,
+    ) -> bool {
         self.queue_receiver_datagrams();
-        self.execution.flush_udp(&mut listener.writer())
+        self.execution.flush_udp_at(&mut listener.writer(), now)
     }
 
     pub(crate) fn submit_receiver(

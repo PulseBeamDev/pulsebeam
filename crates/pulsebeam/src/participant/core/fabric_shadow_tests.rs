@@ -99,9 +99,11 @@ impl ScopedTestUdp {
     fn flush(
         &mut self,
         shard: &mut crate::shard::core::FabricRtpFixture,
+        now: Instant,
         receive: impl FnMut(&[u8]),
     ) {
-        let accepted = shard.flush_receiver_udp(&mut self.local);
+        // Protected writes expire on the same stepped clock as RTC admission.
+        let accepted = shard.flush_receiver_udp(&mut self.local, now);
         assert_eq!(
             accepted,
             self.receive(receive) != 0,
@@ -165,7 +167,7 @@ impl Pair {
         self.step_with_sink(receiver, None, &mut sink);
         #[cfg(feature = "transport-conformance")]
         if let Some(udp) = self.udp.as_mut() {
-            udp.flush(shard, |bytes| {
+            udp.flush(shard, now, |bytes| {
                 let received = Receive::new(Protocol::Udp, self.local, self.remote, bytes).unwrap();
                 self.peer
                     .handle_input(str0m::Input::Receive(now.into(), received))
@@ -3018,8 +3020,9 @@ impl NativeParticipantUdp {
                 | TransportPollOutput::Timeout(_) => break,
             }
         }
-        self.udp
-            .flush(&mut self.shard, |bytes| deliver(&self.native, bytes));
+        self.udp.flush(&mut self.shard, self.now, |bytes| {
+            deliver(&self.native, bytes)
+        });
         self.shard.retry_receiver_fabric(self.now);
         self.now = self.now.checked_add(Duration::from_millis(1)).unwrap();
     }
@@ -3499,7 +3502,7 @@ fn prove_filtered_dd_switch(
     shard.reset_output();
     #[cfg(feature = "transport-conformance")]
     if let Some(udp) = rx.udp.as_mut() {
-        assert!(!shard.flush_receiver_udp(&mut udp.local));
+        assert!(!shard.flush_receiver_udp(&mut udp.local, rx.clock.monotonic));
         assert_eq!(
             udp.receive(|_| panic!("pre-reset RTP reached the selected socket")),
             0

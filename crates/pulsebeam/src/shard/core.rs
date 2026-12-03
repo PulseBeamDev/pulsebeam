@@ -2317,15 +2317,17 @@ impl ShardExecution {
     }
 
     fn flush_udp(&mut self, udp: &mut net::UdpWriter<'_>) -> bool {
+        self.flush_udp_at(udp, Instant::now())
+    }
+
+    fn flush_udp_at(&mut self, udp: &mut net::UdpWriter<'_>, now: Instant) -> bool {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
         let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
-        let submission = self
-            .udp_send_batch
-            .flush_checked(udp, Instant::now(), |handoff| {
-                Self::authorize_media_handoff(runtime, registry, handoff, unix_now, registered)
-            });
+        let submission = self.udp_send_batch.flush_checked(udp, now, |handoff| {
+            Self::authorize_media_handoff(runtime, registry, handoff, unix_now, registered)
+        });
         self.resolve_media_submissions(submission.completions);
         submission.accepted != 0
     }
