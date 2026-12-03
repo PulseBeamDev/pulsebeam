@@ -152,7 +152,17 @@ impl Fixture {
         match self.roles[index] {
             SimRegionalRole::Edge => NodeRole::Edge,
             SimRegionalRole::Router => NodeRole::Combined,
-            SimRegionalRole::Gateway => NodeRole::PeerOnly,
+            SimRegionalRole::Gateway => {
+                if self
+                    .enrollment
+                    .as_ref()
+                    .is_some_and(|plan| plan.direct_origin == index)
+                {
+                    NodeRole::Combined
+                } else {
+                    NodeRole::PeerOnly
+                }
+            }
         }
     }
 

@@ -20,6 +20,7 @@ type FixturePort = (
 );
 
 pub(in crate::tests::native_runtime::provisioned) struct Enrollment {
+    pub(super) direct_origin: usize,
     pub(in crate::tests::native_runtime::provisioned) reports: mpsc::Sender<Online>,
     pub(in crate::tests::native_runtime::provisioned) restart: Option<oneshot::Receiver<()>>,
 }
@@ -167,6 +168,7 @@ fn routed_media_recovery() -> anyhow::Result<()> {
         root.path(),
         tls,
         Some(Enrollment {
+            direct_origin: 2,
             reports: report,
             restart: Some(restart_request),
         }),
