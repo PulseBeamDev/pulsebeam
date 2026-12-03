@@ -1220,25 +1220,13 @@ impl ShardCore {
         }
     }
 
-    pub(super) fn on_socket_udp(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        router: &impl IngressTransport,
-    ) {
-        self.execution.on_socket_udp(batch, router);
-    }
-
-    pub(super) fn on_local_ice(
+    pub(super) fn on_local_rtc(
         &mut self,
         target: crate::ice_aliases::Target,
         batch: net::RecvPacketBatch,
     ) {
-        self.execution.on_owned_udp_batch(
-            batch,
-            target.address,
-            Some(target.connection),
-            self.execution.shard_id,
-        );
+        self.execution
+            .on_owned_udp_batch(batch, target, self.execution.shard_id);
     }
 
     fn record_wan_capture_age(
@@ -1393,12 +1381,6 @@ impl ShardCore {
     ) -> usize {
         self.execution.poll_and_flush_dirty(udp, budget, router)
     }
-
-    pub(crate) fn drain_pending_close(
-        &mut self,
-    ) -> impl Iterator<Item = (NodeTransportAddress, Vec<std::net::SocketAddr>)> + '_ {
-        self.execution.registry.drain_pending_close()
-    }
 }
 
 impl ShardExecution {
@@ -1551,12 +1533,10 @@ impl ShardExecution {
         // the route's shard field is 12 bits — so this cannot overflow. Clamp
         // rather than panic: a shard that mis-sizes its own steering table
         // should drop packets it cannot own, not take the process down.
-        let shard_count = u16::try_from(shard_count).unwrap_or(u16::MAX);
-        debug_assert!(shard_count > 0, "a node always has at least one shard");
         let runtime = ShardRuntime::new(shard_id);
         Self {
             shard_id,
-            registry: ParticipantRegistry::new(shard_id, max_gso_segments, shard_count),
+            registry: ParticipantRegistry::new(shard_id, max_gso_segments),
             pending_replacements: std::collections::VecDeque::new(),
             registered_rtc_path: None,
             pending_publisher_lookups: Vec::new(),
@@ -5398,61 +5378,22 @@ impl ShardExecution {
             .is_some_and(|p| p.fabric_io_authorized())
     }
 
-    #[cfg(test)]
-    pub(crate) fn on_udp_batch(&mut self, batch: net::RecvPacketBatch) {
-        let Some((address, connection)) = self.registry.demux(&batch) else {
-            return;
-        };
-        // Not an error: SO_REUSEPORT picks the receiving socket by hashing the
-        // 4-tuple, which has nothing to do with which shard owns the route, so
-        // a datagram for another shard arriving here is ordinary. Resolving a
-        // route is not a claim to own it.
-        if address.shard() != self.shard_id {
-            metrics::counter!("shard_wrong_owner_drop").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_wrong_owner_drop");
-            return;
-        }
-        self.on_owned_udp_batch(batch, address, connection, self.shard_id);
-    }
-
-    fn on_socket_udp(&mut self, batch: net::RecvPacketBatch, router: &impl IngressTransport) {
-        let Some(address) = self.registry.resolve_udp_tuple(batch.src) else {
-            return;
-        };
-        if address.shard() != self.shard_id {
-            router.send_frame(
-                address.shard(),
-                ShardFrame::Ingress {
-                    batch,
-                    address,
-                    connection: None,
-                    source_shard: self.shard_id,
-                },
-            );
-            metrics::counter!("shard_wrong_owner_forward").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
-            return;
-        }
-        self.on_owned_udp_batch(batch, address, None, self.shard_id);
-    }
-
     fn on_owned_udp_batch(
         &mut self,
         batch: net::RecvPacketBatch,
-        address: NodeTransportAddress,
-        connection: Option<crate::entity::ConnectionId>,
+        target: crate::ice_aliases::Target,
         source_shard: crate::id::ShardId,
     ) {
-        if address.shard() != self.shard_id
-            || connection
-                .is_some_and(|connection| self.registry.resolve_rtc(connection, address).is_none())
+        if target.address.shard() != self.shard_id
+            || self
+                .registry
+                .resolve_rtc(target.connection, target.address)
+                .is_none()
         {
             return;
         }
         self.dispatch_rtc_ingress(RtcIngress::Udp {
-            destination: address,
+            destination: target.address,
             batch,
             source_shard,
         });
@@ -5653,17 +5594,15 @@ impl ShardExecution {
                     destination,
                     source_shard,
                 }) => {
-                    let Some(address) = self.registry.authenticated_address(participant_key) else {
+                    let Some(target) = self.registry.authenticated_target(participant_key) else {
                         continue;
                     };
-                    self.registry.authenticate_addr(source, address);
                     self.pipeline
                         .push_shard_event(ShardEvent::TransportAuthenticated {
                             source,
                             destination,
                             source_shard,
-                            address,
-                            shard: self.shard_id,
+                            target,
                         });
                 }
                 ParticipantEvent::Lifecycle(ParticipantLifecycleEvent::Exited {
@@ -5831,12 +5770,6 @@ impl ShardExecution {
                 };
                 let _ = ack.send(prepared);
             }
-            ShardCommand::AuthenticateTransport { source, address } => {
-                self.registry.authenticate_addr(source, address);
-                metrics::counter!("demux_flow_authenticated").increment(1);
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("demux_flow_authenticated");
-            }
             ShardCommand::NativeReady { connection_id } => {
                 self.dispatch_rtc_control(connection_id, ParticipantInput::NativeReady);
             }
@@ -5895,8 +5828,7 @@ impl ShardExecution {
         match frame {
             ShardFrame::Ingress {
                 batch,
-                address,
-                connection,
+                target,
                 source_shard,
             } => {
                 // A datagram that reached the node on another shard's socket.
@@ -5911,10 +5843,7 @@ impl ShardExecution {
                 metrics::counter!("shard_ingress_forwarded").increment(1);
                 #[cfg(feature = "sim")]
                 crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
-                if self.registry.resolve_transport(address).is_some() {
-                    self.registry.learn_addr(batch.src, address);
-                }
-                self.on_owned_udp_batch(batch, address, connection, source_shard);
+                self.on_owned_udp_batch(batch, target, source_shard);
             }
             ShardFrame::Fabric(offer) => {
                 let binding = offer.binding;
@@ -6673,69 +6602,8 @@ mod wrong_owner_tests {
     // Convenience only: a test is not a shard, so nothing here is
     // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
-    use crate::control::ufrag::IceUfrag;
     use crate::id::ShardId;
     use crate::route::TransportRoute;
-    use pulsebeam_runtime::net::{RecvPacketBatch, Transport, UdpMode};
-
-    const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
-    const BINDING_REQUEST: [u8; 2] = [0x00, 0x01];
-    const USERNAME_TYPE: [u8; 2] = [0x00, 0x06];
-
-    fn stun_binding_request(server_ufrag: &str) -> Vec<u8> {
-        let username = format!("{server_ufrag}:client");
-        let value = username.as_bytes();
-        let padded = value.len().next_multiple_of(4);
-        let attr_total = 4 + padded;
-
-        let mut buf = Vec::with_capacity(20 + attr_total);
-        buf.extend_from_slice(&BINDING_REQUEST);
-        buf.extend_from_slice(&u16::try_from(attr_total).unwrap().to_be_bytes());
-        buf.extend_from_slice(&MAGIC_COOKIE);
-        buf.extend_from_slice(&[0u8; 12]);
-        buf.extend_from_slice(&USERNAME_TYPE);
-        buf.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-        buf.extend_from_slice(value);
-        buf.resize(buf.len() + (padded - value.len()), 0);
-        buf
-    }
-
-    /// The compatibility entry point has no transport for forwarding, so a
-    /// foreign datagram is counted and discarded. Workers use
-    /// `on_udp_batch_routed`, which forwards the same datagram to its owner.
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_datagram_for_another_shard_is_dropped_not_asserted() {
-        let shard = ShardId::new(0);
-        let (_writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            4,
-            4,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-
-        let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let data = stun_binding_request(&IceUfrag::for_legacy_transport(0, 0, foreign, 9).encode());
-        let len = data.len();
-        core.execution.on_udp_batch(RecvPacketBatch {
-            src: "203.0.113.7:40000".parse().unwrap(),
-            dst: "198.51.100.1:3478".parse().unwrap(),
-            buf: data,
-            stride: len,
-            len,
-            transport: Transport::Udp(UdpMode::Scalar),
-            received_at: pulsebeam_runtime::net::ReceiveTime::now(),
-            ecn: None,
-            offset: 0,
-        });
-
-        assert_eq!(
-            core.participant_count(),
-            0,
-            "a foreign-shard datagram must not create or touch local state"
-        );
-    }
 
     #[test]
     fn tcp_write_retirement_requires_the_exact_flow_and_ticket() {
@@ -6911,7 +6779,6 @@ mod wrong_owner_tests {
             let source = "203.0.113.7:40000".parse().unwrap();
             let destination = "198.51.100.1:3478".parse().unwrap();
             let ingress = ShardId::new(0);
-            core.execution.registry.learn_addr(source, address);
             core.execution
                 .pipeline
                 .participant_sink(ParticipantBinding {
@@ -6927,10 +6794,9 @@ mod wrong_owner_tests {
                     source: actual_source,
                     destination: actual_destination,
                     source_shard,
-                    address: actual_address,
-                    shard,
+                    target,
                 }) if actual_source == source && actual_destination == destination
-                    && source_shard == ingress && actual_address == address && shard == owner
+                    && source_shard == ingress && target.address == address && target.connection == connection_id
             ));
             assert!(core.pop_shard_event().is_none());
         });

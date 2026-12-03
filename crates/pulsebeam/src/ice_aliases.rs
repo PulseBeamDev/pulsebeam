@@ -1,4 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+};
+
+mod tuples;
+use tuples::{Tuple, Tuples};
 
 use arc_swap::ArcSwapOption;
 use pulsebeam_runtime::time::Instant;
@@ -11,6 +17,7 @@ use crate::{
 
 const PAGE_SIZE: usize = 256;
 const PAGES: usize = 4096;
+const TUPLES_PER_LEASE: usize = 16;
 
 type Page = [Option<Entry>; PAGE_SIZE];
 
@@ -31,16 +38,30 @@ struct Entry {
     clippy::disallowed_types,
     reason = "classifiers share immutable token pages published by one node controller"
 )]
-pub(crate) struct IceAliases(std::sync::Arc<[ArcSwapOption<Page>]>);
+pub(crate) struct IceAliases {
+    pages: std::sync::Arc<[ArcSwapOption<Page>]>,
+    tuples: Tuples,
+}
 
 impl IceAliases {
     pub(crate) fn new() -> Self {
-        Self((0..PAGES).map(|_| ArcSwapOption::empty()).collect())
+        Self {
+            pages: (0..PAGES).map(|_| ArcSwapOption::empty()).collect(),
+            tuples: Tuples::new(),
+        }
+    }
+
+    pub(crate) fn resolve_tuple(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Option<Target> {
+        self.tuples.lookup(Tuple::new(source, destination))
     }
 
     fn page(&self, token: WireIceToken) -> Option<(&ArcSwapOption<Page>, usize)> {
         let index = usize::try_from(token.get()).ok()?;
-        Some((self.0.get(index / PAGE_SIZE)?, index % PAGE_SIZE))
+        Some((self.pages.get(index / PAGE_SIZE)?, index % PAGE_SIZE))
     }
 
     /// `Ok(None)` is a STUN message without a server token, such as a response.
@@ -104,12 +125,12 @@ enum LeaseState {
     Withdrawn,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct Lease {
     token: WireIceToken,
     epoch: u16,
     target: Target,
     state: LeaseState,
+    tuples: VecDeque<Tuple>,
 }
 
 pub(crate) struct IceAliasWriter {
@@ -151,6 +172,7 @@ impl IceAliasWriter {
                 epoch,
                 target,
                 state: LeaseState::Reserved,
+                tuples: VecDeque::new(),
             },
         );
         Some((token, epoch))
@@ -183,6 +205,39 @@ impl IceAliasWriter {
         }
     }
 
+    pub(crate) fn authenticate_tuple(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        target: Target,
+        now: Instant,
+    ) -> bool {
+        let tuple = Tuple::new(source, destination);
+        let Some(lease) = self
+            .by_address
+            .get_mut(&target.address)
+            .filter(|lease| lease.target == target && lease.state == LeaseState::Live)
+        else {
+            return false;
+        };
+        if self.aliases.tuples.lookup(tuple) == Some(target) {
+            return true;
+        }
+        if lease.tuples.len() == TUPLES_PER_LEASE
+            && let Some(evicted) = lease.tuples.pop_front()
+        {
+            self.aliases.tuples.remove(evicted, target);
+        }
+        lease.tuples.push_back(tuple);
+        if let Some((key, previous)) = self.aliases.tuples.install(tuple, target, now)
+            && let Some(lease) = self.by_address.get_mut(&previous.address)
+            && lease.target == previous
+        {
+            lease.tuples.retain(|tuple| *tuple != key);
+        }
+        true
+    }
+
     pub(crate) fn withdraw(&mut self, target: Target) {
         if let Some(lease) = self
             .by_address
@@ -191,6 +246,9 @@ impl IceAliasWriter {
         {
             if lease.state == LeaseState::Live {
                 self.aliases.publish(lease.token, None);
+            }
+            for tuple in lease.tuples.drain(..) {
+                self.aliases.tuples.remove(tuple, target);
             }
             lease.state = LeaseState::Withdrawn;
         }
@@ -202,6 +260,9 @@ impl IceAliasWriter {
         };
         if lease.state == LeaseState::Live {
             self.aliases.publish(lease.token, None);
+        }
+        for tuple in lease.tuples {
+            self.aliases.tuples.remove(tuple, lease.target);
         }
         // An exhausted slot is never issued again, even after quarantine.
         if let Some(epoch) = lease.epoch.checked_add(1) {
@@ -262,6 +323,41 @@ mod tests {
         assert_eq!(observer.resolve(17, 19, &first_stun), Err(()));
         assert_eq!(observer.resolve(17, 19, &stun(live)), Ok(Some(reused)));
         assert_eq!(observer.resolve(17, 19, &stun(other)), Ok(Some(second)));
+    }
+
+    #[test]
+    fn tuple_capacity_and_exact_retirement_preserve_other_bindings() {
+        let aliases = IceAliases::new();
+        let mut writer = IceAliasWriter::new(aliases.clone());
+        let (first, replacement) = (target(0, 1), target(1, 2));
+        let now = Instant::now();
+        let first_stun = stun(writer.reserve(first, now).unwrap());
+        assert!(writer.activate(first));
+        writer.reserve(replacement, now).unwrap();
+        assert!(writer.activate(replacement));
+        let source = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        let local = SocketAddr::from(([198, 51, 100, 1], 3478));
+        let other_local = SocketAddr::from(([198, 51, 100, 2], 3478));
+        let last = u16::try_from(TUPLES_PER_LEASE).unwrap();
+        for port in 0..=last {
+            assert!(writer.authenticate_tuple(source(port), local, first, now));
+        }
+        assert_eq!(aliases.resolve_tuple(source(0), local), None);
+        assert_eq!(aliases.resolve_tuple(source(1), local), Some(first));
+        assert_eq!(aliases.resolve_tuple(source(last), other_local), None);
+        assert!(writer.authenticate_tuple(source(last), local, replacement, now));
+        assert!(writer.authenticate_tuple(source(last), other_local, replacement, now));
+        writer.withdraw(first);
+        assert_eq!(aliases.resolve(17, 19, &first_stun), Err(()));
+        assert_eq!(aliases.resolve_tuple(source(1), local), None);
+        assert_eq!(
+            aliases.resolve_tuple(source(last), local),
+            Some(replacement)
+        );
+        assert_eq!(
+            aliases.resolve_tuple(source(last), other_local),
+            Some(replacement)
+        );
     }
 
     #[test]

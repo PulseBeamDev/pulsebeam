@@ -16,8 +16,7 @@ use super::{
 };
 
 pub(crate) enum SocketPacket {
-    Rtc(RecvPacketBatch),
-    Ice(IceTarget, RecvPacketBatch),
+    Rtc(IceTarget, RecvPacketBatch),
     Native(Routed, OwnedUdpDatagram),
 }
 
@@ -52,28 +51,42 @@ impl Classifier {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn publish(&self, packet: SocketPacket) {
-        let source_shard = self.router.shard_id;
-        match packet {
-            SocketPacket::Ice(target, batch) if target.address.shard() != source_shard => {
-                let destination = target.address.shard();
-                self.router.send_frame(
-                    destination,
-                    ShardFrame::Ingress {
-                        batch,
-                        address: target.address,
-                        connection: Some(target.connection),
-                        source_shard,
-                    },
-                );
-            }
-            SocketPacket::Native(target, datagram) if target.shard() != source_shard => {
-                self.router
-                    .send_frame(target.shard(), ShardFrame::QuicIngress { target, datagram });
-            }
-            packet => {
-                let _ = self.output.try_send(packet);
-            }
+        publish(&self.router, &self.output, packet);
+    }
+
+    fn flush_rtc(&mut self, target: Option<IceTarget>) -> usize {
+        let Some(target) = target else {
+            debug_assert!(self.rtc.is_empty());
+            return 0;
+        };
+        let count = self.rtc.len();
+        for batch in self.rtc.drain(..) {
+            publish(&self.router, &self.output, SocketPacket::Rtc(target, batch));
+        }
+        count
+    }
+}
+
+fn publish(router: &LinkTransport, output: &mailbox::Sender<SocketPacket>, packet: SocketPacket) {
+    let source_shard = router.shard_id;
+    match packet {
+        SocketPacket::Rtc(target, batch) if target.address.shard() != source_shard => {
+            router.send_frame(
+                target.address.shard(),
+                ShardFrame::Ingress {
+                    batch,
+                    target,
+                    source_shard,
+                },
+            );
+        }
+        SocketPacket::Native(target, datagram) if target.shard() != source_shard => {
+            router.send_frame(target.shard(), ShardFrame::QuicIngress { target, datagram });
+        }
+        packet => {
+            let _ = output.try_send(packet);
         }
     }
 }
@@ -84,9 +97,9 @@ impl UdpIngress for Classifier {
 
         let now = Instant::now();
         let mode = batch.mode();
-        let routes = self.routes.as_ref();
         let mut rtc_remaining = SHARD_UDP_BATCH_BUDGET;
         let mut native_remaining = SHARD_UDP_BATCH_BUDGET;
+        let mut buffered = None;
         for datagram in batch.datagrams() {
             let rtc_available = self.rtc.len() < rtc_remaining;
             if !rtc_available && native_remaining == 0 {
@@ -106,41 +119,42 @@ impl UdpIngress for Classifier {
                 },
                 |payload| {
                     (native_remaining != 0).then_some(())?;
-                    routes?.resolve(payload, now)
+                    self.routes.as_ref()?.resolve(payload, now)
                 },
             ) else {
                 continue;
             };
-            match destination {
-                UdpDestination::Rtc if rtc_available => {
-                    net::append_udp(&mut self.rtc, mode, datagram);
-                }
-                UdpDestination::Ice(Some(target)) => {
-                    // Keep tuple and addressed input ordered at the mailbox.
-                    rtc_remaining = rtc_remaining.saturating_sub(self.rtc.len().saturating_add(1));
-                    publish_tuple(&self.output, &mut self.rtc);
-                    self.publish(SocketPacket::Ice(target, RecvPacketBatch::single(datagram)));
-                }
-                UdpDestination::Ice(None) => {
-                    net::append_udp(&mut self.rtc, net::UdpMode::Scalar, datagram);
-                }
+            let (target, mode) = match destination {
                 UdpDestination::Quic(target) => {
                     native_remaining = native_remaining.saturating_sub(1);
-                    self.publish(SocketPacket::Native(
-                        target,
-                        OwnedUdpDatagram::new(datagram),
-                    ));
+                    publish(
+                        &self.router,
+                        &self.output,
+                        SocketPacket::Native(target, OwnedUdpDatagram::new(datagram)),
+                    );
+                    continue;
                 }
-                UdpDestination::Rtc => {}
+                UdpDestination::Ice(Some(target)) => (Some(target), net::UdpMode::Scalar),
+                UdpDestination::Ice(None) => (
+                    self.aliases
+                        .resolve_tuple(datagram.source, datagram.destination),
+                    net::UdpMode::Scalar,
+                ),
+                UdpDestination::Rtc if rtc_available => (
+                    self.aliases
+                        .resolve_tuple(datagram.source, datagram.destination),
+                    mode,
+                ),
+                UdpDestination::Rtc => continue,
+            };
+            let Some(target) = target else { continue };
+            if buffered != Some(target) {
+                rtc_remaining = rtc_remaining.saturating_sub(self.flush_rtc(buffered));
+                buffered = Some(target);
             }
+            net::append_udp(&mut self.rtc, mode, datagram);
         }
-        publish_tuple(&self.output, &mut self.rtc);
-    }
-}
-
-fn publish_tuple(output: &mailbox::Sender<SocketPacket>, rtc: &mut Vec<RecvPacketBatch>) {
-    for packet in rtc.drain(..) {
-        let _ = output.try_send(SocketPacket::Rtc(packet));
+        self.flush_rtc(buffered);
     }
 }
 

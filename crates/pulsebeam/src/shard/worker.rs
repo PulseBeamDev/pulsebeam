@@ -126,10 +126,6 @@ fn describe_shard_metrics() {
         "Fabric RTP branches committed by their first successful bounded RTC enqueue"
     );
     metrics::describe_counter!(
-        "shard_wrong_owner_drop",
-        "packets received by a shard that does not own their transport route"
-    );
-    metrics::describe_counter!(
         "shard_tick_budget_hit",
         "ticks that exhausted a bounded work phase before its queue drained"
     );
@@ -184,10 +180,6 @@ pub(crate) enum ShardCommand {
             pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
         >,
     },
-    AuthenticateTransport {
-        source: std::net::SocketAddr,
-        address: crate::route::NodeTransportAddress,
-    },
     NativeReady {
         connection_id: crate::entity::ConnectionId,
     },
@@ -216,8 +208,7 @@ pub(crate) enum ShardCommand {
 pub(crate) enum ShardFrame {
     Ingress {
         batch: RecvPacketBatch,
-        address: crate::route::NodeTransportAddress,
-        connection: Option<crate::entity::ConnectionId>,
+        target: crate::ice_aliases::Target,
         source_shard: ShardId,
     },
     QuicIngress {
@@ -269,8 +260,7 @@ pub(crate) enum ShardEvent {
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
         source_shard: ShardId,
-        address: crate::route::NodeTransportAddress,
-        shard: ShardId,
+        target: crate::ice_aliases::Target,
     },
     ParticipantClosed {
         participant: ParticipantId,
@@ -365,8 +355,8 @@ pub(crate) fn send_link_frame(
     ev: ShardFrame,
 ) -> bool {
     let (monotonic, wall) = match &ev {
-        ShardFrame::Ingress { address, batch, .. } => {
-            if tx.local_delivery_tag() != Some(shard_tag(address.shard())) {
+        ShardFrame::Ingress { target, batch, .. } => {
+            if tx.local_delivery_tag() != Some(shard_tag(target.address.shard())) {
                 return false;
             }
             (batch.received_at.monotonic, Some(batch.received_at.wall))
@@ -462,8 +452,8 @@ pub(super) fn bind_received_frame(
             *address = destination;
             true
         }
-        ShardFrame::Ingress { address, .. } => {
-            address.shard() == shard && received.tag == shard_tag(shard)
+        ShardFrame::Ingress { target, .. } => {
+            target.address.shard() == shard && received.tag == shard_tag(shard)
         }
         ShardFrame::QuicIngress { target, .. } => {
             target.shard() == shard && received.tag == shard_tag(shard)
@@ -942,8 +932,7 @@ impl ShardWorker {
                 };
                 received = received.saturating_add(1);
                 match packet {
-                    SocketPacket::Rtc(batch) => self.core.on_socket_udp(batch, &self.router),
-                    SocketPacket::Ice(target, batch) => self.core.on_local_ice(target, batch),
+                    SocketPacket::Rtc(target, batch) => self.core.on_local_rtc(target, batch),
                     SocketPacket::Native(target, datagram) => {
                         if let Some(quic) = &mut self.quic {
                             quic.receive(target, datagram.as_received(), now);
@@ -976,8 +965,6 @@ impl ShardWorker {
         {
             self.tick_budget_hit("participant_events");
         }
-
-        self.core.drain_pending_close().for_each(drop);
 
         // TCP is deliberately last. Charge every item at its configured maximum
         // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.
@@ -1152,7 +1139,7 @@ mod tests {
             address: NodeTransportAddress::new(TransportRoute::new(owner, 9), 3),
             connection: crate::entity::ConnectionId::new(),
         };
-        classifier.publish(SocketPacket::Ice(ice, RecvPacketBatch::single(peer)));
+        classifier.publish(SocketPacket::Rtc(ice, RecvPacketBatch::single(peer)));
         assert!(!router.enqueue(ingress, frame.clone()));
         classifier.publish(SocketPacket::Native(target, OwnedUdpDatagram::new(rebound)));
         assert!((0..2048).any(|_| !router.enqueue(owner, frame.clone())));
@@ -1161,9 +1148,9 @@ mod tests {
             address: NodeTransportAddress::new(TransportRoute::new(ingress, 9), 3),
             ..ice
         };
-        classifier.publish(SocketPacket::Ice(local_ice, RecvPacketBatch::single(peer)));
+        classifier.publish(SocketPacket::Rtc(local_ice, RecvPacketBatch::single(peer)));
         assert!(
-            matches!(local_inbox.try_recv(), Ok(SocketPacket::Ice(target, batch))
+            matches!(local_inbox.try_recv(), Ok(SocketPacket::Rtc(target, batch))
             if target == local_ice && batch.data() == peer.payload)
         );
 
@@ -1186,16 +1173,14 @@ mod tests {
         assert!(!bind_received_frame(ingress, &mut ice_frame));
         assert!(bind_received_frame(owner, &mut ice_frame));
         let ShardFrame::Ingress {
-            address,
-            connection,
+            target: rtc,
             source_shard,
             batch,
         } = ice_frame.packet
         else {
             panic!("expected ICE ingress")
         };
-        assert_eq!(address, ice.address);
-        assert_eq!(connection, Some(ice.connection));
+        assert_eq!(rtc, ice);
         assert_eq!(source_shard, ingress);
         assert_eq!(batch.src, peer.source);
         assert_eq!(batch.dst, peer.destination);

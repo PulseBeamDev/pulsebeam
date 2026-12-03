@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::ops::{Deref, DerefMut};
 
@@ -7,8 +6,6 @@ use pulsebeam_proto::data_control::{
     publisher_observation::Record as PublisherRecord,
     subscriber_observation::Record as SubscriberRecord,
 };
-#[cfg(test)]
-use pulsebeam_runtime::net::RecvPacketBatch;
 use slotmap::SlotMap;
 
 use crate::{
@@ -16,10 +13,7 @@ use crate::{
     id::ShardId,
     participant::{Connection, ConnectionConfig, data_fabric::SubscriberLease},
     route::NodeTransportAddress,
-    shard::{
-        demux::Demuxer,
-        router::{FabricLocalBranch, FabricSourceHandle},
-    },
+    shard::router::{FabricLocalBranch, FabricSourceHandle},
 };
 
 pub(crate) use crate::keys::ParticipantHandle;
@@ -158,8 +152,7 @@ pub(crate) struct ParticipantRegistry {
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
     index: ParticipantIndex,
-    demuxer: Demuxer,
-    pending_close: VecDeque<(NodeTransportAddress, Vec<SocketAddr>)>,
+    ice_aliases: Option<crate::ice_aliases::IceAliases>,
     ready_quic: BTreeSet<NonZeroU64>,
 }
 
@@ -168,15 +161,13 @@ impl ParticipantRegistry {
         self.participants.len()
     }
 
-    pub fn new(shard_id: ShardId, max_gso_segments: usize, shard_count: u16) -> Self {
-        debug_assert!(shard_count > 0);
+    pub fn new(shard_id: ShardId, max_gso_segments: usize) -> Self {
         Self {
             shard_id,
             max_gso_segments,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
-            demuxer: Demuxer::for_node(0, 0, shard_count),
-            pending_close: VecDeque::new(),
+            ice_aliases: None,
             ready_quic: BTreeSet::new(),
         }
     }
@@ -533,8 +524,6 @@ impl ParticipantRegistry {
         self.participants.remove(handle)?;
         self.index
             .remove(binding.connection, binding.ingress, handle);
-        let addrs = self.demuxer.unregister(binding.ingress);
-        self.pending_close.push_back((binding.ingress, addrs));
         Some(binding)
     }
 
@@ -592,19 +581,7 @@ impl ParticipantRegistry {
     }
 
     pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
-        self.demuxer.set_ice_aliases(aliases);
-    }
-
-    #[cfg(test)]
-    pub(super) fn demux(
-        &mut self,
-        batch: &RecvPacketBatch,
-    ) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
-        self.demuxer.resolve(batch)
-    }
-
-    pub(super) fn resolve_udp_tuple(&mut self, source: SocketAddr) -> Option<NodeTransportAddress> {
-        self.demuxer.cached(source)
+        self.ice_aliases = Some(aliases);
     }
 
     pub(super) fn accepts_tcp_bootstrap(
@@ -612,43 +589,29 @@ impl ParticipantRegistry {
         address: NodeTransportAddress,
         packet: &[u8],
     ) -> bool {
-        match self.demuxer.resolve_tcp(packet) {
-            Ok(Some(target)) => {
+        let Some(aliases) = &self.ice_aliases else {
+            return cfg!(test);
+        };
+        aliases
+            .resolve(0, 0, packet)
+            .ok()
+            .flatten()
+            .is_some_and(|target| {
                 target.address == address && self.resolve_rtc(target.connection, address).is_some()
-            }
-            Ok(None) => cfg!(test),
-            Err(()) => false,
-        }
+            })
     }
 
-    /// Cache an address a sibling shard resolved on this shard's behalf.
-    ///
-    /// Steering is a cache, and populating it moves a flow from the shard the
-    /// tuple hash picked to the shard that owns the route — which has never
-    /// seen the flow's STUN and so cannot classify anything that follows it.
-    /// Learning the address while forwarding is still happening is what makes
-    /// that handover lossless.
-    pub fn learn_addr(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        self.demuxer.learn(src, address);
-    }
-
-    pub fn authenticate_addr(&mut self, src: SocketAddr, address: NodeTransportAddress) {
-        self.demuxer.authenticate(src, address);
-    }
-
-    /// The route a participant's authenticated address belongs to.
-    ///
-    /// Reports the route address so the shard can tell control which flow to
-    /// pin in the steering map.
-    pub fn authenticated_address(&self, key: ParticipantHandle) -> Option<NodeTransportAddress> {
-        let address = self.participants.get(key)?.ingress();
-        (self.resolve_transport(address) == Some(key)).then_some(address)
-    }
-
-    pub fn drain_pending_close(
-        &mut self,
-    ) -> impl Iterator<Item = (NodeTransportAddress, Vec<SocketAddr>)> + '_ {
-        self.pending_close.drain(..)
+    pub(super) fn authenticated_target(
+        &self,
+        key: ParticipantHandle,
+    ) -> Option<crate::ice_aliases::Target> {
+        let binding = self.rtc_binding(key)?;
+        (self.resolve_transport(binding.ingress) == Some(key)).then_some(
+            crate::ice_aliases::Target {
+                address: binding.ingress,
+                connection: binding.connection,
+            },
+        )
     }
 }
 
@@ -674,7 +637,7 @@ mod tests {
     /// this assertion is the place to reconsider it.
     #[test]
     fn the_registry_holds_participants_behind_a_pointer() {
-        let registry = ParticipantRegistry::new(ShardId::new(0), 1, 1);
+        let registry = ParticipantRegistry::new(ShardId::new(0), 1);
         assert_eq!(
             value_size(&registry.participants),
             std::mem::size_of::<usize>(),
@@ -695,7 +658,7 @@ mod tests {
         let shard = ShardId::new(0);
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
-        let mut registry = ParticipantRegistry::new(shard, 1, 1);
+        let mut registry = ParticipantRegistry::new(shard, 1);
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
@@ -743,7 +706,7 @@ mod tests {
     #[test]
     fn quic_owner_uses_shared_indexes_and_requires_exact_retirement() {
         let shard = ShardId::new(0);
-        let mut registry = ParticipantRegistry::new(shard, 1, 1);
+        let mut registry = ParticipantRegistry::new(shard, 1);
         let connection = ConnectionId::from_bytes([1; 16]);
         let route = crate::route::TransportRoute::new(shard, 7);
         let address = NodeTransportAddress::new(route, 1);

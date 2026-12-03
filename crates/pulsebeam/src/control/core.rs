@@ -159,6 +159,18 @@ impl ControllerCore {
             .map_or(cfg!(test), |aliases| aliases.activate(target))
     }
 
+    pub(super) fn authenticate_ice_tuple(
+        &mut self,
+        source: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+        target: IceTarget,
+        now: Instant,
+    ) -> bool {
+        self.ice_aliases
+            .as_mut()
+            .is_some_and(|aliases| aliases.authenticate_tuple(source, destination, target, now))
+    }
+
     pub(super) fn withdraw_ice_alias(&mut self, target: IceTarget) {
         if let Some(aliases) = &mut self.ice_aliases {
             aliases.withdraw(target);

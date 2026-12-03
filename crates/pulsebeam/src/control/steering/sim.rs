@@ -4,7 +4,7 @@ use crate::control::steering::Steering;
 pub struct SimSteering;
 
 impl Steering for SimSteering {
-    fn pin_flow_to_owner(
+    fn pin_socket_affinity(
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,

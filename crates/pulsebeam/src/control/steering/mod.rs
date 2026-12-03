@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 pub trait Steering: Send + Sync {
-    fn pin_flow_to_owner(&mut self, source: SocketAddr, destination: SocketAddr, shard: u16);
+    fn pin_socket_affinity(&mut self, source: SocketAddr, destination: SocketAddr, shard: u16);
 }
 
 #[cfg(feature = "sim")]

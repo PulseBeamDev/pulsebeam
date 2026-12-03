@@ -1,7 +1,6 @@
 #![deny(clippy::manual_find, clippy::manual_flatten)]
 
 pub(crate) mod core;
-pub(crate) mod demux;
 mod dirty;
 pub(crate) mod events;
 pub mod metrics;

@@ -1127,7 +1127,7 @@ impl ControllerActor {
         self.steering = steering;
     }
 
-    fn pin_flow_to_owner(
+    fn pin_socket_affinity(
         &mut self,
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
@@ -1136,7 +1136,7 @@ impl ControllerActor {
         let Some(steering) = self.steering.as_mut() else {
             return;
         };
-        steering.pin_flow_to_owner(source, destination, shard);
+        steering.pin_socket_affinity(source, destination, shard);
     }
 
     pub(crate) async fn run(
@@ -3169,20 +3169,22 @@ impl ControllerActor {
                 source,
                 destination,
                 source_shard,
-                address,
-                shard: owner_shard,
-                ..
+                target,
             } => {
-                let Some(owner) = u16::try_from(owner_shard.index()).ok() else {
-                    debug_assert!(false, "shard index must fit in u16");
+                if target.address.shard() != shard
+                    || !self.core.authenticate_ice_tuple(
+                        source,
+                        destination,
+                        target,
+                        Instant::now(),
+                    )
+                {
                     return;
-                };
-                self.pin_flow_to_owner(source, destination, owner);
-                self.command_backlog.push_back((
-                    source_shard,
-                    ShardCommand::AuthenticateTransport { source, address },
-                ));
-                self.emit_placeholder(owner_shard);
+                }
+                if let Ok(socket) = u16::try_from(source_shard.index()) {
+                    self.pin_socket_affinity(source, destination, socket);
+                }
+                self.emit_placeholder(shard);
             }
             ShardEvent::ParticipantClosed {
                 participant,
@@ -7150,7 +7152,7 @@ mod replacement_tests {
     );
 
     impl Steering for RecordingSteering {
-        fn pin_flow_to_owner(
+        fn pin_socket_affinity(
             &mut self,
             source: std::net::SocketAddr,
             destination: std::net::SocketAddr,
@@ -7161,42 +7163,60 @@ mod replacement_tests {
     }
 
     #[test]
-    fn authenticated_transport_pins_the_exact_flow_and_queues_source_authentication() {
+    fn authenticated_tuples_reach_every_socket_and_late_proofs_cannot_replace_a_live_binding() {
+        use crate::ice_aliases::{IceAliases, Target};
+
         let source = "203.0.113.7:40000".parse().unwrap();
         let destination = "198.51.100.1:3478".parse().unwrap();
-        for (owner, ingress) in [(0, 1), (1, 0)] {
-            let mut actor = actor_with_shards(2);
-            let owner_shard = ShardId::new(owner);
-            let source_shard = ShardId::new(ingress);
-            let address = crate::route::NodeTransportAddress::new(
-                crate::route::TransportRoute::new(owner_shard, 51),
-                7,
-            );
-            let (pins, mut received) = pulsebeam_runtime::sync::mpsc::channel(2);
-            actor.set_steering(Some(Box::new(RecordingSteering(pins))));
+        let owner = ShardId::new(0);
+        let ingress = ShardId::new(1);
+        let mut actor = actor_with_shards(3);
+        let aliases = IceAliases::new();
+        let other_socket = aliases.clone();
+        actor.set_ice_aliases(aliases);
+        let (pins, mut received) = pulsebeam_runtime::sync::mpsc::channel(2);
+        actor.set_steering(Some(Box::new(RecordingSteering(pins))));
+        let now = Instant::now();
+        let first = Target {
+            address: actor.core.reserve_transport(owner, now),
+            connection: connection_id(1),
+        };
+        let replacement = Target {
+            address: actor.core.reserve_transport(owner, now),
+            connection: connection_id(2),
+        };
+        for target in [first, replacement] {
+            assert!(actor.core.reserve_ice_ufrag(0, 0, target, now).is_some());
+            assert!(actor.core.activate_ice_alias(target));
+        }
+        let report = |actor: &mut ControllerActor, target| {
             actor.handle_shard_event((
-                owner_shard,
+                owner,
                 ShardEvent::TransportAuthenticated {
                     source,
                     destination,
-                    source_shard,
-                    address,
-                    shard: owner_shard,
+                    source_shard: ingress,
+                    target,
                 },
             ));
+        };
 
-            assert_eq!(
-                received.try_recv().unwrap(),
-                (source, destination, u16::try_from(owner).unwrap())
-            );
-            assert!(received.try_recv().is_err(), "one flow must be pinned once");
-            assert!(matches!(
-                actor.command_backlog.pop_front(),
-                Some((target, ShardCommand::AuthenticateTransport { source: actual_source, address: actual_address }))
-                    if target == source_shard && actual_source == source && actual_address == address
-            ));
-            assert!(actor.command_backlog.is_empty());
-        }
+        report(&mut actor, first);
+        assert_eq!(other_socket.resolve_tuple(source, destination), Some(first));
+        assert_eq!(received.try_recv().unwrap(), (source, destination, 1));
+        actor.core.withdraw_ice_alias(first);
+        assert_eq!(other_socket.resolve_tuple(source, destination), None);
+
+        report(&mut actor, replacement);
+        report(&mut actor, first);
+        actor.core.release_transport(first.address, now);
+        assert_eq!(
+            other_socket.resolve_tuple(source, destination),
+            Some(replacement)
+        );
+        assert_eq!(received.try_recv().unwrap(), (source, destination, 1));
+        assert!(received.try_recv().is_err());
+        assert!(actor.command_backlog.is_empty());
     }
 
     fn connection_id(sequence: u8) -> ConnectionId {
