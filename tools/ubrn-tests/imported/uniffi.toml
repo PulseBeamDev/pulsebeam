@@ -1,0 +1,2 @@
+[bindings.typescript]
+flatEnumStyle = "kebab-case"

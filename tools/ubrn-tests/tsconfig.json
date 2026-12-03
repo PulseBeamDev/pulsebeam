@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "paths": {
+      "@ubjs/*": ["../../agents/pulsebeam-agent-native/node_modules/@ubjs/*"]
+    }
+  },
+  "files": [
+    "bindings/napi/types.ts",
+    "bindings/web/types.ts",
+    "bindings/udl/types.ts"
+  ]
+}

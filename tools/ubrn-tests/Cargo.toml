@@ -1,0 +1,4 @@
+# UniFFI reads this workspace with cargo metadata --no-deps. Bazel owns compilation.
+[workspace]
+resolver = "2"
+members = ["fixture", "imported", "defaults"]

@@ -3,7 +3,7 @@
     "uniffi-bindgen-react-native 0.31.0-5",
     "wasm-bindgen-cli 0.2.127"
   ],
-  "checksum": "2b4458422b8fc5d4f926caee609b072b741bffe93c013219b1866aceb6eb81ad",
+  "checksum": "2c0eefb0872d34eb047db4da5adb11d44446bd64b5f69d9fc1b0a8ca3aab68fa",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "aarch64-unknown-linux-gnu": [
@@ -9473,7 +9473,8 @@
           ],
           "patches": [
             "@@//tools:patches/ubrn-napi-colocated-esm.patch",
-            "@@//tools:patches/ubrn-revisioned-snapshots.patch"
+            "@@//tools:patches/ubrn-revisioned-snapshots.patch",
+            "@@//tools:patches/ubrn-string-valued-enums.patch"
           ],
           "remote": "https://github.com/jhugman/uniffi-bindgen-react-native.git",
           "strip_prefix": "crates/ubrn_bindgen"
