@@ -321,6 +321,16 @@ impl RegionTree {
             })
     }
 
+    pub(crate) fn role(&self, node: NodeId) -> Option<Role> {
+        self.members.get(&node).map(|(_, member)| member.role)
+    }
+
+    pub(crate) fn is_catalog_member(&self, node: NodeId) -> bool {
+        self.members
+            .get(&node)
+            .is_some_and(|(_, member)| member.catalog)
+    }
+
     pub(crate) fn adjacency(&self, local: Member, peer: Member) -> Option<Adjacency<'_>> {
         self.region(local)?;
         self.region(peer)?;

@@ -286,6 +286,33 @@ pub enum ControllerCommand {
     ),
 }
 
+impl ControllerCommand {
+    fn requires_edge(&self) -> bool {
+        match self {
+            Self::Admission(_)
+            | Self::PublisherHandoff(_)
+            | Self::StandbyControl(_)
+            | Self::CreateParticipant(..)
+            | Self::DeleteParticipant(_)
+            | Self::DeleteSdpResource(_)
+            | Self::DeleteNative(..)
+            | Self::ReplaceAuthorization(..)
+            | Self::PatchParticipant(..) => true,
+            Self::OpenLink(_)
+            | Self::InspectLinks(_)
+            | Self::InspectMediaProtection { .. }
+            | Self::DrainMediaRelay { .. }
+            | Self::LinkDestinations(_)
+            | Self::CloseLink(_)
+            | Self::BindLinkReceive(_)
+            | Self::BindLinkReverse(_)
+            | Self::UnbindLinkSend(_)
+            | Self::UnbindLinkReceive(_)
+            | Self::PeerOwnership(_) => false,
+        }
+    }
+}
+
 pub struct AdmissionCommand(AdmissionAction);
 
 enum AdmissionAction {
@@ -783,6 +810,7 @@ struct NativeService {
 pub struct ControllerActor {
     links: Option<super::link::Links>,
     router: crate::control::router::ShardRouter,
+    edge_enabled: bool,
     core: ControllerCore,
     placement: placement::Placement,
     execution: Option<MigrationHandle>,
@@ -869,6 +897,45 @@ impl ControllerActor {
         placement: RoomPartitionPlacement,
         updates: Vec<crate::shard_update::ShardUpdateWriter>,
     ) -> Self {
+        let core =
+            ControllerCore::with_shards(shard_contexts.len(), room_partition_size, placement);
+        Self::new(
+            ownership_entropy,
+            shard_contexts,
+            candidates,
+            core,
+            true,
+            updates,
+        )
+    }
+
+    pub(crate) fn for_peer(
+        ownership_entropy: pulsebeam_runtime::rand::Rng,
+        shard_contexts: Vec<ShardContext>,
+        updates: Vec<crate::shard_update::ShardUpdateWriter>,
+    ) -> Self {
+        let core = ControllerCore::with_placement(
+            crate::control::core::DEFAULT_ROOM_PARTITION_SIZE,
+            RoomPartitionPlacement::Balanced,
+        );
+        Self::new(
+            ownership_entropy,
+            shard_contexts,
+            Vec::new(),
+            core,
+            false,
+            updates,
+        )
+    }
+
+    fn new(
+        ownership_entropy: pulsebeam_runtime::rand::Rng,
+        shard_contexts: Vec<ShardContext>,
+        candidates: Vec<LocalCandidate>,
+        core: ControllerCore,
+        edge_enabled: bool,
+        updates: Vec<crate::shard_update::ShardUpdateWriter>,
+    ) -> Self {
         let shard_count = shard_contexts.len();
         debug_assert_eq!(updates.len(), shard_count);
         let (native_ready_tx, native_ready_rx) =
@@ -878,7 +945,8 @@ impl ControllerActor {
         Self {
             links: None,
             router: crate::control::router::ShardRouter::new(shard_contexts),
-            core: ControllerCore::with_shards(shard_count, room_partition_size, placement),
+            edge_enabled,
+            core,
             placement: placement::Placement::default(),
             execution: None,
             migration: None,
@@ -1134,13 +1202,17 @@ impl ControllerActor {
             };
             self.release_deletion(bytes);
         }
-        self.quic_placements
-            .expire(&mut self.core.registry, started, API_COMMAND_BUDGET);
-        self.expire_authorizations(started, SystemTime::now());
+        if self.edge_enabled {
+            self.quic_placements
+                .expire(&mut self.core.registry, started, API_COMMAND_BUDGET);
+            self.expire_authorizations(started, SystemTime::now());
+        }
         self.expire_peer_sources(started);
         self.drive_regional_boots(started);
         self.drive_provisioned_peers(started);
-        self.advance_materializations();
+        if self.edge_enabled {
+            self.advance_materializations();
+        }
         if let Some(links) = &mut self.links {
             links.reap();
         }
@@ -1172,11 +1244,13 @@ impl ControllerActor {
         }
         self.record_budget_hit("api_commands", commands, API_COMMAND_BUDGET);
 
-        self.service_native_connections();
-        let mut catalog = std::mem::take(&mut self.catalog);
-        catalog.service(self);
-        self.catalog = catalog;
-        self.advance_incarnation_cutoffs();
+        if self.edge_enabled {
+            self.service_native_connections();
+            let mut catalog = std::mem::take(&mut self.catalog);
+            catalog.service(self);
+            self.catalog = catalog;
+            self.advance_incarnation_cutoffs();
+        }
         let commands_ready = self.flush_command_backlog();
         let updates_ready = self.flush_update_backlogs();
         self.egress_ready = commands_ready || updates_ready;
@@ -1184,6 +1258,9 @@ impl ControllerActor {
     }
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
+        if !self.edge_enabled && command.requires_edge() {
+            return None;
+        }
         match command {
             ControllerCommand::LinkDestinations(command) => {
                 let ingress = self.lifecycle.ingress_peer(command.room, command.track);
@@ -5574,6 +5651,7 @@ mod replacement_tests {
             ControllerActor {
                 links: None,
                 router: crate::control::router::ShardRouter::new(contexts),
+                edge_enabled: true,
                 core: ControllerCore::with_shards(shard_count, 1, RoomPartitionPlacement::Balanced),
                 placement: placement::Placement::default(),
                 execution: None,

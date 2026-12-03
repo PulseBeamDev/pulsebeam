@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use pulsebeam::node::{NativeQuicTls, NodeBuilder};
+use pulsebeam::node::{NativeQuicTls, NodeBuilder, NodeRole};
 use pulsebeam_core::auth::{
     DEVELOPMENT_API_KEY_ID, DEVELOPMENT_API_PUBLIC_KEY, DEVELOPMENT_PROJECT_ID, KeyRegistry,
     KeyRegistryEntry,
@@ -76,6 +76,9 @@ struct Args {
     /// Maximum committed and materializing connections on this node.
     #[arg(long)]
     max_connections: Option<NonZeroUsize>,
+    /// Local services. Defaults to standalone or combined according to cluster topology.
+    #[arg(long, value_enum)]
+    role: Option<StartupRole>,
     /// Optional TOML configuration. Gossip is trusted-network-only and opt-in.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -92,8 +95,8 @@ struct Args {
     #[arg(long)]
     rtc_port: Option<NonZeroU16>,
     /// Cleartext signaling bind address. Use loopback behind a same-host TLS proxy.
-    #[arg(long, default_value = "[::]:7070")]
-    http_listen: SocketAddr,
+    #[arg(long)]
+    http_listen: Option<SocketAddr>,
     /// Bind unauthenticated health, metrics and profiling to this private address.
     #[arg(long, default_value = "127.0.0.1:6060")]
     internal_listen: SocketAddr,
@@ -104,6 +107,47 @@ struct Args {
     host_clock: HostClockOptions,
     #[command(flatten)]
     native_quic: NativeQuicOptions,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum StartupRole {
+    Standalone,
+    Edge,
+    Combined,
+    PeerOnly,
+}
+
+impl From<StartupRole> for NodeRole {
+    fn from(role: StartupRole) -> Self {
+        match role {
+            StartupRole::Standalone => Self::Standalone,
+            StartupRole::Edge => Self::Edge,
+            StartupRole::Combined => Self::Combined,
+            StartupRole::PeerOnly => Self::PeerOnly,
+        }
+    }
+}
+
+impl Args {
+    fn validate_role(&self) -> Result<()> {
+        if self.role == Some(StartupRole::PeerOnly) {
+            anyhow::ensure!(
+                self.config.is_some() && self.data_dir.is_some(),
+                "peer-only requires --config and --data-dir"
+            );
+            anyhow::ensure!(
+                !self.dev
+                    && self.iface.is_none()
+                    && self.rtc_port.is_none()
+                    && self.http_listen.is_none()
+                    && self.native_quic.quic_host.is_none()
+                    && !self.operator_socket
+                    && self.max_connections.is_none(),
+                "peer-only cannot configure client listeners or tenant authority"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -191,11 +235,19 @@ fn main() {
         return;
     }
 
-    let registry =
-        configured_key_registry(&args, Path::new("key-registry.json")).unwrap_or_else(|error| {
-            pulsebeam_runtime::fatal!("invalid authentication configuration: {error:#}")
-        });
-    tracing::info!(project_id = %registry.project_id(), "configured authentication project");
+    if let Err(error) = args.validate_role() {
+        pulsebeam_runtime::fatal!("invalid node role configuration: {error:#}");
+    }
+    let registry = if args.role == Some(StartupRole::PeerOnly) {
+        None
+    } else {
+        let registry = configured_key_registry(&args, Path::new("key-registry.json"))
+            .unwrap_or_else(|error| {
+                pulsebeam_runtime::fatal!("invalid authentication configuration: {error:#}")
+            });
+        tracing::info!(project_id = %registry.project_id(), "configured authentication project");
+        Some(registry)
+    };
 
     // Control thread is floating between threads
     let total_cores = pulsebeam_runtime::rt::available_workers();
@@ -255,47 +307,49 @@ async fn run(
     shutdown: CancellationToken,
     execution: ExecutionConfig,
     args: Args,
-    key_registry: KeyRegistry,
+    key_registry: Option<KeyRegistry>,
     cluster: Option<pulsebeam::cluster::Options>,
 ) -> Result<()> {
-    let rtc_port = args
-        .rtc_port
-        .map_or(if args.dev { 3478 } else { 443 }, NonZeroU16::get);
-    let native_quic = args.native_quic.load()?;
-    let external_ips = pulsebeam_runtime::system::select_host_addresses(args.iface.as_deref());
-    let external_addrs: Vec<SocketAddr> = external_ips
-        .iter()
-        .copied()
-        .map(|ip| SocketAddr::new(ip, rtc_port))
-        .collect();
-    let local_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), rtc_port);
-
-    tracing::info!(
-        ?external_addrs,
-        "Starting node with advertised RTC addresses"
-    );
-    let rng = rand::os_rng();
-    let node_builder = NodeBuilder::new()
+    let mut node_builder = NodeBuilder::new()
         .host_utc_policy(args.host_clock.utc_policy, args.host_clock.unsmeared_utc)
-        .with_operator_socket(args.operator_socket)
         .workers(execution.workers)
-        .max_connections(args.max_connections)
-        .local_addr(local_addr)
-        .external_addrs(external_addrs)
-        .rng(rng)
+        .rng(rand::os_rng())
         .runtime_profile(execution.profile, execution.shards_per_worker)
-        .with_http_api(args.http_listen)
-        .with_key_registry(key_registry)
         .with_internal_metrics(args.internal_listen);
-
-    let node_builder = match cluster {
-        Some(options) => node_builder.with_cluster(options),
-        None => node_builder,
-    };
-    let node_builder = match native_quic {
-        Some((host, tls)) => node_builder.with_native_quic(host, tls),
-        None => node_builder,
-    };
+    if let Some(role) = args.role {
+        node_builder = node_builder.with_role(role.into());
+    }
+    if let Some(options) = cluster {
+        node_builder = node_builder.with_cluster(options);
+    }
+    if let Some(key_registry) = key_registry {
+        let rtc_port = args
+            .rtc_port
+            .map_or(if args.dev { 3478 } else { 443 }, NonZeroU16::get);
+        let external_addrs: Vec<_> =
+            pulsebeam_runtime::system::select_host_addresses(args.iface.as_deref())
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, rtc_port))
+                .collect();
+        let local_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), rtc_port);
+        let http_listen = args
+            .http_listen
+            .unwrap_or(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 7070));
+        tracing::info!(
+            ?external_addrs,
+            "Starting node with advertised RTC addresses"
+        );
+        node_builder = node_builder
+            .with_operator_socket(args.operator_socket)
+            .max_connections(args.max_connections)
+            .local_addr(local_addr)
+            .external_addrs(external_addrs)
+            .with_http_api(http_listen)
+            .with_key_registry(key_registry);
+        if let Some((host, tls)) = args.native_quic.load()? {
+            node_builder = node_builder.with_native_quic(host, tls);
+        }
+    }
     let node = node_builder.run(shutdown.child_token());
     // Not `spawn`: under `--features sim` a bound socket belongs to a
     // thread-local `SO_REUSEPORT` group, which makes the node future `!Send`.
@@ -457,8 +511,42 @@ mod tests {
         .unwrap();
         assert!(!args.dev);
         assert_eq!(args.rtc_port.map(NonZeroU16::get), Some(3478));
-        assert_eq!(args.http_listen, "127.0.0.1:7070".parse().unwrap());
+        assert_eq!(args.http_listen, Some("127.0.0.1:7070".parse().unwrap()));
         assert!(Args::try_parse_from(["pulsebeam", "--rtc-port", "0"]).is_err());
+    }
+
+    #[test]
+    fn peer_only_requires_provisioning_and_rejects_client_configuration() {
+        let base = ["pulsebeam", "--role", "peer-only"];
+        assert!(Args::try_parse_from(base).unwrap().validate_role().is_err());
+        let provisioned = [
+            base.as_slice(),
+            &["--config", "cluster.toml", "--data-dir", "state"],
+        ]
+        .concat();
+        assert!(
+            Args::try_parse_from(&provisioned)
+                .unwrap()
+                .validate_role()
+                .is_ok()
+        );
+        for invalid in [
+            &["--dev"][..],
+            &["--rtc-port", "3478"],
+            &["--http-listen", "127.0.0.1:7070"],
+            &[
+                "--quic-host",
+                "edge.example",
+                "--quic-cert",
+                "cert.pem",
+                "--quic-key",
+                "key.pem",
+            ],
+            &["--operator-socket"],
+        ] {
+            let args = [provisioned.as_slice(), invalid].concat();
+            assert!(Args::try_parse_from(args).unwrap().validate_role().is_err());
+        }
     }
 
     #[test]

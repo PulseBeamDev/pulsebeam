@@ -897,6 +897,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
     };
     let advertised = builder.advertised_udp_addrs()?;
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run_bound(
+        super::NodeRole::Standalone,
         sockets,
         advertised,
         shutdown.clone(),

@@ -448,6 +448,34 @@ pub struct Options {
 }
 
 impl Options {
+    pub(crate) fn regional_role(&self) -> Option<Role> {
+        let (local, control) = self
+            .ownership_peers
+            .first()
+            .map(|peer| (peer.local.0, peer.regional_control.as_ref()))
+            .or_else(|| {
+                self.enrolled_peers
+                    .first()
+                    .map(|peer| (peer.local.0, peer.regional_control.as_ref()))
+            })?;
+        self.region_tree
+            .as_ref()
+            .and_then(|tree| tree.role(local))
+            .or_else(|| control.map(|control| control.role))
+    }
+
+    pub(crate) fn has_catalog_authority(&self) -> bool {
+        let local = self
+            .ownership_peers
+            .first()
+            .map(|peer| peer.local.0)
+            .or_else(|| self.enrolled_peers.first().map(|peer| peer.local.0));
+        self.region_tree
+            .as_ref()
+            .zip(local)
+            .is_some_and(|(tree, local)| tree.is_catalog_member(local))
+    }
+
     pub(super) fn validate_topology(&self) -> Result<()> {
         ensure!(
             self.protected_base_stream_bps.is_none() || self.region_tree.is_some(),

@@ -84,7 +84,24 @@ type SimEnrolledPort = (
     pulsebeam_runtime::sync::mpsc::Receiver<(SimRegionalBoot, pulsebeam_link::PeerControl)>,
 );
 
+/// Local services to compose. Peer roles on individual regional adjacencies
+/// remain part of the authenticated region tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeRole {
+    Standalone,
+    Edge,
+    Combined,
+    PeerOnly,
+}
+
+impl NodeRole {
+    fn has_edge(self) -> bool {
+        self != Self::PeerOnly
+    }
+}
+
 pub struct NodeBuilder {
+    role: Option<NodeRole>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     runtime_control:
         Option<pulsebeam_runtime::sync::mpsc::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
@@ -168,6 +185,7 @@ impl Default for NodeBuilder {
 impl NodeBuilder {
     pub fn new() -> Self {
         Self {
+            role: None,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             runtime_control: None,
             #[cfg(feature = "sim")]
@@ -229,6 +247,13 @@ impl NodeBuilder {
             room_partition_size: crate::control::core::DEFAULT_ROOM_PARTITION_SIZE,
             room_placement: crate::control::core::RoomPartitionPlacement::Balanced,
         }
+    }
+
+    /// Select local edge and peer services. If omitted, a multi-node cluster
+    /// starts combined and a single-node or unclustered node starts standalone.
+    pub fn with_role(mut self, role: NodeRole) -> Self {
+        self.role = Some(role);
+        self
     }
 
     /// Observe logical execution placement in conformance tests.
@@ -589,14 +614,69 @@ impl NodeBuilder {
     }
 
     /// Consumes the builder and runs the node until `shutdown` is cancelled.
+    fn resolve_role(&self) -> Result<NodeRole> {
+        use crate::cluster::{Role, Topology};
+        let clustered = self
+            .cluster
+            .as_ref()
+            .filter(|options| options.topology == Topology::MultiNode);
+        let role = self.role.unwrap_or(if clustered.is_some() {
+            NodeRole::Combined
+        } else {
+            NodeRole::Standalone
+        });
+        anyhow::ensure!(
+            (role == NodeRole::Standalone) == clustered.is_none(),
+            "standalone requires no multi-node cluster; edge, combined and peer-only require one"
+        );
+        let local_role = clustered.and_then(crate::cluster::Options::regional_role);
+        match role {
+            NodeRole::Edge => anyhow::ensure!(
+                local_role.is_none_or(|role| role == Role::Edge)
+                    && clustered.is_some_and(|options| {
+                        options
+                            .ownership_peers
+                            .iter()
+                            .all(|peer| peer.relay_from.is_none())
+                    }),
+                "an edge node cannot be configured for transit"
+            ),
+            NodeRole::PeerOnly => {
+                anyhow::ensure!(
+                    matches!(local_role, Some(Role::Router | Role::Gateway))
+                        && clustered.is_some_and(|options| !options.has_catalog_authority()),
+                    "peer-only requires a provisioned router or gateway without catalog authority"
+                );
+                anyhow::ensure!(
+                    self.http_api.is_none()
+                        && self.key_registry.is_none()
+                        && self.native_quic.is_none()
+                        && !self.operator_socket
+                        && self.local_addr.is_none()
+                        && self.external_addrs.is_empty()
+                        && !self.advertise_bound_udp
+                        && self.ice_tcp.is_none()
+                        && !self.tcp_only
+                        && !self.udp_only
+                        && self.max_connections.is_none(),
+                    "peer-only cannot configure client listeners or tenant authority"
+                );
+            }
+            NodeRole::Standalone | NodeRole::Combined => {}
+        }
+        Ok(role)
+    }
+
     pub async fn run(mut self, shutdown: CancellationToken) -> Result<()> {
+        let role = self.resolve_role()?;
         let Some(options) = self.cluster.take() else {
             anyhow::ensure!(
                 !self.operator_socket,
                 "operator socket requires provisioned cluster configuration"
             );
             return self
-                .run_media(
+                .run_services(
+                    role,
                     shutdown,
                     crate::control::controller::OwnershipMode::Standalone,
                     None,
@@ -623,7 +703,8 @@ impl NodeBuilder {
                 "operator socket requires provisioned peers and a participant key registry"
             );
         }
-        let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
+        let handoff_directory =
+            (role.has_edge() && has_configured_links).then(|| options.data_dir.clone());
         let enrolled = options.enrolled_peers.clone();
         let mut membership = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
@@ -654,14 +735,15 @@ impl NodeBuilder {
         };
         membership
             .supervise(
-                self.run_media(shutdown.clone(), ownership_mode, Some(relay_node)),
+                self.run_services(role, shutdown.clone(), ownership_mode, Some(relay_node)),
                 shutdown,
             )
             .await
     }
 
-    async fn run_media(
+    async fn run_services(
         self,
+        role: NodeRole,
         shutdown: CancellationToken,
         ownership_mode: crate::control::controller::OwnershipMode,
         relay_node: Option<crate::log::RelayNode>,
@@ -671,16 +753,22 @@ impl NodeBuilder {
         let local_addr = self
             .local_addr
             .unwrap_or_else(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
-        let advertised_addrs = self.advertised_udp_addrs()?;
-        let udp_sockets = bind_udp_sockets(
-            local_addr,
-            advertised_addrs.first().copied(),
-            self.configured_shard_count()?,
-            self.udp_mode,
-            self.native_quic.is_some(),
-        )
-        .await?;
+        let (udp_sockets, advertised_addrs) = if role.has_edge() {
+            let advertised = self.advertised_udp_addrs()?;
+            let sockets = bind_udp_sockets(
+                local_addr,
+                advertised.first().copied(),
+                self.configured_shard_count()?,
+                self.udp_mode,
+                self.native_quic.is_some(),
+            )
+            .await?;
+            (sockets, advertised)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         self.run_bound(
+            role,
             udp_sockets,
             advertised_addrs,
             shutdown,
@@ -735,6 +823,7 @@ impl NodeBuilder {
 
     async fn run_bound(
         self,
+        role: NodeRole,
         udp_sockets: Vec<pulsebeam_udp::BoundUdpSocket>,
         advertised_addrs: Vec<SocketAddr>,
         shutdown: CancellationToken,
@@ -771,8 +860,12 @@ impl NodeBuilder {
 
         let spare_core = pulsebeam_runtime::rt::spare_core(data_threads);
 
-        debug_assert!(!udp_sockets.is_empty());
-        let shard_count = udp_sockets.len();
+        let shard_count = if role.has_edge() {
+            debug_assert!(!udp_sockets.is_empty());
+            udp_sockets.len()
+        } else {
+            requested_shard_count
+        };
 
         if shard_count != requested_shard_count {
             tracing::warn!(
@@ -810,9 +903,12 @@ impl NodeBuilder {
             (None, None)
         };
 
-        let steering = match self.steering {
-            Some(attach) => Some(attach(&udp_sockets).context("attaching UDP steering")?),
-            None => None,
+        let steering = if role.has_edge() {
+            self.steering
+                .map(|attach| attach(&udp_sockets).context("attaching UDP steering"))
+                .transpose()?
+        } else {
+            None
         };
 
         // This is the only owner of data-plane execution. The caller runtime
@@ -823,10 +919,14 @@ impl NodeBuilder {
         } else {
             0
         };
-        let owner_slots = crate::shard::core::REGISTERED_RTC_LIMIT
-            .checked_add(quic_slots)
-            .and_then(|slots| shard_count.checked_mul(slots))
-            .context("transport owner capacity exceeds available slots")?;
+        let owner_slots = if role.has_edge() {
+            crate::shard::core::REGISTERED_RTC_LIMIT
+                .checked_add(quic_slots)
+                .and_then(|slots| shard_count.checked_mul(slots))
+                .context("transport owner capacity exceeds available slots")?
+        } else {
+            0
+        };
         let mut shard_executor =
             DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), owner_slots)
                 .await?;
@@ -845,7 +945,7 @@ impl NodeBuilder {
         let mut tcp_rxs = Vec::with_capacity(shard_count);
         let mut tcp_txs = Vec::new();
         let tcp_config = self.ice_tcp.unwrap_or_else(|| {
-            if self.udp_only {
+            if self.udp_only || !role.has_edge() {
                 IceTcpConfig::Disabled
             } else {
                 IceTcpConfig::Passive {
@@ -966,8 +1066,8 @@ impl NodeBuilder {
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
 
+        let udp_sockets = udp_sockets.into_iter().map(Some).chain(std::iter::repeat_with(|| None));
         for (shard_idx, ((udp_sock, tcp_rx), frame_rx)) in udp_sockets
-            .into_iter()
             .zip(tcp_rxs)
             .zip(frame_rxs)
             .enumerate()
@@ -1004,10 +1104,10 @@ impl NodeBuilder {
 
             let launch =
                 move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
-                    let udp_sock = udp_sock.activate()?;
+                    let udp_sock = udp_sock.map(pulsebeam_udp::BoundUdpSocket::activate).transpose()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
-                        udp_sock.capabilities().max_gso_segments,
+                        udp_sock.as_ref().map_or(1, |socket| socket.capabilities().max_gso_segments),
                         tcp_rx,
                         shard_command_rx,
                         update_reader,
@@ -1024,8 +1124,12 @@ impl NodeBuilder {
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller, rtc_registrar.clone(), worker);
                     }
-                    shard.enable_registered_rtc(rtc_registrar, worker);
-                    Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
+                    Ok(if let Some(udp_sock) = udp_sock {
+                        shard.enable_registered_rtc(rtc_registrar, worker);
+                        pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock)
+                    } else {
+                        pulsebeam_runtime::rt::ManagedService::without_udp(shard)
+                    })
                 };
 
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
@@ -1052,17 +1156,22 @@ impl NodeBuilder {
             tune_current_control_thread();
         }
 
-        let mut controller = ControllerActor::with_placement(
-            controller_rng,
-            shard_contexts,
-            candidates,
-            self.room_partition_size,
-            self.room_placement,
-            view_writers,
-        );
-        controller.set_max_connections(self.max_connections);
-        controller.set_ownership_mode(ownership_mode);
-        controller.set_quic_authority(quic_authority, quic_routes);
+        let mut controller = if role.has_edge() {
+            let mut controller = ControllerActor::with_placement(
+                controller_rng,
+                shard_contexts,
+                candidates,
+                self.room_partition_size,
+                self.room_placement,
+                view_writers,
+            );
+            controller.set_max_connections(self.max_connections);
+            controller.set_ownership_mode(ownership_mode);
+            controller.set_quic_authority(quic_authority, quic_routes);
+            controller
+        } else {
+            ControllerActor::for_peer(controller_rng, shard_contexts, view_writers)
+        };
         if let Some(store) = self.publisher_handoff_store {
             controller.set_publisher_handoff_store(store)?;
         }

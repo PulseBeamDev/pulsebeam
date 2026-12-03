@@ -14,7 +14,7 @@ use anyhow::Context;
 use pulsebeam::{
     cluster::{Options, ProvisionedPeer, Topology, prepare_provisioned_fixture},
     control::controller::SimStandbyControl,
-    node::NativeQuicTls,
+    node::{NativeQuicTls, NodeBuilder, NodeRole},
 };
 use pulsebeam_agent_native::{NativeReceiverInfo, ffi::VideoFrames};
 use pulsebeam_core::{auth::ApiSigningKey, identity::NodeId};
@@ -1592,6 +1592,10 @@ fn install_nodes(
             }
             _ => None,
         };
+        let role = match &routing {
+            RoutingFixture::Regional(fixture, _) => fixture.node_role(index),
+            _ => NodeRole::Combined,
+        };
         let ports = std::cell::RefCell::new(std::mem::take(&mut regional_ports[index]));
         let identities: Vec<_> = nodes.iter().map(|entry| entry.2.0).collect();
         sim.host(ip, move || {
@@ -1606,8 +1610,19 @@ fn install_nodes(
                 .map(|(remote, roles, cost, lane)| (identities[remote], roles, cost, lane))
                 .collect::<Vec<_>>();
             async move {
-                let builder =
-                    || sfu_node_builder(ip, pulsebeam_runtime::rand::seeded_rng(seed), shards);
+                let builder = || {
+                    let rng = pulsebeam_runtime::rand::seeded_rng(seed);
+                    if role == NodeRole::PeerOnly {
+                        NodeBuilder::new()
+                            .workers(shards)
+                            .rng(rng)
+                            .with_current_runtime()
+                            .sim_utc_clock(crate::sim_unix_nanos)
+                    } else {
+                        sfu_node_builder(ip, rng, shards)
+                    }
+                    .with_role(role)
+                };
                 if let Some((reports, restart)) = enrolled {
                     return regional::run_enrolled_fixture_node(
                         index, builder, options, ports, reports, restart,

@@ -18,7 +18,7 @@ pub trait Service: Unpin + 'static {
 
 /// Resources belonging to one logical service across worker placements.
 pub struct ManagedIo {
-    primary: UdpListener,
+    primary: Option<UdpListener>,
     runnable: RunnableIo,
     #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
     fail_detach: bool,
@@ -28,8 +28,12 @@ pub struct ManagedIo {
 
 impl ManagedIo {
     pub fn new(socket: pulsebeam_udp::UdpSocket) -> Self {
+        Self::with_primary(Some(UdpListener::new(socket)))
+    }
+
+    fn with_primary(primary: Option<UdpListener>) -> Self {
         Self {
-            primary: UdpListener::new(socket),
+            primary,
             runnable: RunnableIo::default(),
             #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
             fail_detach: false,
@@ -38,12 +42,12 @@ impl ManagedIo {
         }
     }
 
-    pub fn udp(&mut self) -> &mut UdpListener {
-        &mut self.primary
+    pub fn udp(&mut self) -> Option<&mut UdpListener> {
+        self.primary.as_mut()
     }
 
-    pub fn socket(&mut self) -> &mut pulsebeam_udp::UdpSocket {
-        self.primary.socket()
+    pub fn socket(&mut self) -> Option<&mut pulsebeam_udp::UdpSocket> {
+        self.udp().map(UdpListener::socket)
     }
 
     pub fn yield_after_tick(&mut self, cx: &mut Context<'_>) {
@@ -59,7 +63,10 @@ impl ManagedIo {
             if deadline.is_some_and(|at| at <= Instant::now()) {
                 return Poll::Ready(Ok(()));
             }
-            let Some(socket) = self.primary.active() else {
+            let Some(primary) = self.primary.as_mut() else {
+                return self.runnable.poll_deadline(cx, deadline).map(Ok);
+            };
+            let Some(socket) = primary.active() else {
                 return Poll::Ready(Err(io::Error::other("waiting on detached service")));
             };
             if let Poll::Ready(result) = socket.poll_readable(cx) {
@@ -86,7 +93,9 @@ impl ManagedIo {
         #[cfg(all(target_os = "linux", not(feature = "sim")))]
         {
             self.runnable.detach();
-            self.primary.detach();
+            if let Some(primary) = &mut self.primary {
+                primary.detach();
+            }
             Ok(())
         }
         #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
@@ -105,7 +114,7 @@ impl ManagedIo {
         }
         #[cfg(all(target_os = "linux", not(feature = "sim")))]
         {
-            self.primary.attach()
+            self.primary.as_mut().map_or(Ok(()), UdpListener::attach)
         }
         #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
         Ok(())
@@ -130,6 +139,13 @@ impl<S: Service> ManagedService<S> {
         Self {
             service,
             io: ManagedIo::new(socket),
+        }
+    }
+
+    pub fn without_udp(service: S) -> Self {
+        Self {
+            service,
+            io: ManagedIo::with_primary(None),
         }
     }
 }
@@ -202,15 +218,15 @@ mod tests {
                     .unwrap();
                 io.detach().unwrap();
                 io.attach().unwrap();
-                assert_eq!(io.socket().local_addr(), destination);
+                assert_eq!(io.socket().unwrap().local_addr(), destination);
                 tokio::time::timeout(Duration::from_secs(1), io.udp_ready(None, false))
                     .await
                     .unwrap()
                     .unwrap();
-                let batch = io.socket().try_recv_batch().unwrap();
+                let batch = io.socket().unwrap().try_recv_batch().unwrap();
                 assert_eq!(batch.iter().next().unwrap().payload, b"before migration");
             }
-            match io.socket().try_recv_batch() {
+            match io.socket().unwrap().try_recv_batch() {
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
                 Ok(_) => panic!("unexpected queued datagram"),
             }
@@ -223,7 +239,15 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), signal.0.notified())
                 .await
                 .unwrap();
-            assert_eq!(io.socket().try_recv_batch().unwrap().iter().count(), 1);
+            assert_eq!(
+                io.socket()
+                    .unwrap()
+                    .try_recv_batch()
+                    .unwrap()
+                    .iter()
+                    .count(),
+                1
+            );
         }
     }
 }

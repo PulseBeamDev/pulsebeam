@@ -179,7 +179,20 @@ credential, and separate Ed25519 receipt keys. Its
 credentials for the control stream. Keep private keys readable only by the
 server account and never reuse tenant signing keys.
 
-Give each node a stable HTTP origin. Route a Native admission attempt and its
+Choose the local services independently of the peer listener addresses:
+
+| `--role` | Services |
+| --- | --- |
+| `standalone` | Client admission, signaling, and media without multi-node routing. The default without a multi-node cluster. |
+| `edge` | Client services and authorized peer adjacencies, without transit. |
+| `combined` | Client services and configured peer routing. The default with a multi-node cluster. |
+| `peer-only` | A provisioned router or gateway without catalog authority. Listens only on the configured peer, gossip, and private internal endpoints. |
+
+Start a dedicated gateway with `pulsebeam --role peer-only --config ./cluster.toml --data-dir ./state/gateway`.
+It does not load `key-registry.json` or bind client HTTP, RTC, or QUIC listeners.
+Do not pass client listener or tenant options to this role.
+
+Give each client-facing node a stable HTTP origin. Route a Native admission attempt and its
 `Location` to the same node. Recovery on another node requires a new
 admission ticket there.
 

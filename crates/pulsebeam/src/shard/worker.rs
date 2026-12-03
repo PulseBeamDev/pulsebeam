@@ -550,10 +550,10 @@ impl Service for ShardWorker {
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
             self.tick(at, io.udp())?;
-            if let Some(quic) = &mut self.quic {
+            if let (Some(quic), Some(socket)) = (&mut self.quic, io.socket()) {
                 quic.poll(
                     self.router.shard_id,
-                    io.socket(),
+                    socket,
                     Instant::now(),
                     &mut self.shard_event_backlog,
                     &mut self.core,
@@ -753,7 +753,7 @@ impl ShardWorker {
     fn tick(
         &mut self,
         at: pulsebeam_runtime::net::ReceiveTime,
-        udp: &mut net::UdpListener,
+        mut udp: Option<&mut net::UdpListener>,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
         if let Ok(snapshot) = self.clock_rx.try_recv() {
@@ -899,6 +899,7 @@ impl ShardWorker {
             self.tick_budget_hit("frames");
         }
         if self.recv_batch.is_empty()
+            && let Some(udp) = udp.as_deref_mut()
             && let Ok(batch) = udp.try_receive()
         {
             let mode = batch.mode();
@@ -945,12 +946,8 @@ impl ShardWorker {
             self.tick_budget_hit("udp");
         }
 
-        if self
-            .core
-            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
-            == SHARD_PARTICIPANT_BUDGET
-        {
-            self.tick_budget_hit("participants");
+        if let Some(udp) = udp.as_deref_mut() {
+            self.poll_rtc(udp);
         }
         if self
             .core
@@ -959,12 +956,8 @@ impl ShardWorker {
         {
             self.tick_budget_hit("pipeline");
         }
-        if self
-            .core
-            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
-            == SHARD_PARTICIPANT_BUDGET
-        {
-            self.tick_budget_hit("participants");
+        if let Some(udp) = udp {
+            self.poll_rtc(udp);
         }
         if self
             .core
@@ -991,6 +984,16 @@ impl ShardWorker {
             }
         }
         self.core.rtc_owner_health()
+    }
+
+    fn poll_rtc(&mut self, udp: &mut net::UdpListener) {
+        if self
+            .core
+            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
+            == SHARD_PARTICIPANT_BUDGET
+        {
+            self.tick_budget_hit("participants");
+        }
     }
 
     /// Hand this tick's topology events to the controller without dropping

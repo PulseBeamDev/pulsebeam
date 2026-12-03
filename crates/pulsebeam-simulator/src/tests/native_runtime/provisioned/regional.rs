@@ -147,6 +147,15 @@ impl Fixture {
         }
     }
 
+    pub(super) fn node_role(&self, index: usize) -> pulsebeam::node::NodeRole {
+        use pulsebeam::node::NodeRole;
+        match self.roles[index] {
+            SimRegionalRole::Edge => NodeRole::Edge,
+            SimRegionalRole::Router => NodeRole::Combined,
+            SimRegionalRole::Gateway => NodeRole::PeerOnly,
+        }
+    }
+
     pub(super) fn region_tree(
         &self,
         identity: impl Fn(usize) -> (NodeId, NonZeroU64, ApiPublicKey),
