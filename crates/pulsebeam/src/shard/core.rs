@@ -1717,6 +1717,12 @@ impl ShardExecution {
                 }
                 RtcPromotion::Whep { binding, branch } => {
                     self.runtime.fabric_handoff_owner(branch, handle).is_some()
+                        && self.runtime.fabric_dd_source(branch.source()).is_none()
+                        && self
+                            .runtime
+                            .fabric_branch_track(branch)
+                            .and_then(|track| self.runtime.publication_id(track))
+                            == Some(binding.publication)
                         && owner.can_register_whep(binding.publication, branch, binding.profile)
                 }
             })
@@ -1798,6 +1804,9 @@ impl ShardExecution {
         metrics::counter!(counter).increment(1);
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_counter(counter);
+        if let RtcPromotion::Whep { branch, .. } = promotion {
+            self.queue_whep_offer(handle, branch, Instant::now());
+        }
     }
 
     fn flush_registered_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
@@ -5005,33 +5014,6 @@ impl ShardExecution {
             if self.registry.is_quic_owner(destination) {
                 continue;
             }
-            if self.registered_whep(destination).is_none()
-                && let Some(profile) = self
-                    .runtime
-                    .fabric_emission(source)
-                    .map(Emission::profile)
-                    .filter(|profile| matches!(profile, Profile::Opus | Profile::H264))
-                && self.runtime.fabric_dd_source(source).is_none()
-                && let Some(track) = self.runtime.fabric_branch_track(branch)
-                && let Some(publication) = self.runtime.publication_id(track)
-                && let Some((mid, primary)) = self
-                    .registry
-                    .resolve_mut(destination)
-                    .and_then(|owner| owner.whep_rtp_output(publication, profile))
-            {
-                self.register_attached_rtc(
-                    destination,
-                    RtcPromotion::Whep {
-                        binding: WhepBinding {
-                            publication,
-                            profile,
-                            mid,
-                            primary,
-                        },
-                        branch,
-                    },
-                );
-            }
             if self.registered_whep(destination).is_some() {
                 self.queue_whep_offer(destination, branch, now);
                 continue;
@@ -6915,6 +6897,7 @@ impl ShardExecution {
         );
         let mut processed = 0;
         let mut deferred = None;
+        let mut promotions = Vec::new();
         while processed < budget && !self.udp_send_batch.is_full() {
             let Some(key) = self.dirty.next() else {
                 break;
@@ -6948,6 +6931,25 @@ impl ShardExecution {
                 deferred = Some(key);
                 break;
             }
+            if self.registered_rtc_path.is_some()
+                && let Some((publication, branch, mid, primary, profile)) = self
+                    .registry
+                    .resolve_mut(key)
+                    .and_then(|owner| owner.committed_whep_output())
+            {
+                promotions.push((
+                    key,
+                    RtcPromotion::Whep {
+                        binding: WhepBinding {
+                            publication,
+                            profile,
+                            mid,
+                            primary,
+                        },
+                        branch,
+                    },
+                ));
+            }
         }
         if !self.dirty.exhausted() {
             self.dirty.finish_partial();
@@ -6961,6 +6963,9 @@ impl ShardExecution {
         }
         if can_submit && !self.udp_send_batch.is_empty() {
             self.flush_udp(udp);
+        }
+        for (handle, promotion) in promotions {
+            self.register_attached_rtc(handle, promotion);
         }
         processed
     }

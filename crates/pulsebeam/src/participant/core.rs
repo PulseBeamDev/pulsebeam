@@ -1212,6 +1212,35 @@ impl Connection {
         Some((media.mid, self.transport.stream_tx_ssrc(media.mid)?.into()))
     }
 
+    pub(crate) fn committed_whep_output(
+        &self,
+    ) -> Option<(
+        PublicationKey,
+        FabricLocalBranch,
+        Mid,
+        u32,
+        pulsebeam_core::fabric::Profile,
+    )> {
+        if self.signaling_profile != SignalingProtocol::Whep {
+            return None;
+        }
+        let [media] = self.negotiated.media_sections() else {
+            return None;
+        };
+        let publication = media.receive_publication?;
+        let profile = self.transport.sdp_fabric_send_profile(media.mid)?;
+        if !matches!(
+            profile,
+            pulsebeam_core::fabric::Profile::Opus | pulsebeam_core::fabric::Profile::H264
+        ) {
+            return None;
+        }
+        let branch = self.media_egress.get(&media.mid)?.leg.committed_branch()?;
+        let primary = self.transport.stream_tx_ssrc(media.mid)?.into();
+        self.can_register_whep(publication, branch, profile)
+            .then_some((publication, branch, media.mid, primary, profile))
+    }
+
     pub(crate) fn can_register_whep(
         &self,
         publication: PublicationKey,
@@ -2990,12 +3019,10 @@ mod rtc_clock_tests {
         }
 
         async fn exercise_movable_ingress() {
-            let executor = DataExecutor::new(
-                movable_rtc_test_execution(),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            let executor =
+                DataExecutor::new(movable_rtc_test_execution(), CancellationToken::new())
+                    .await
+                    .unwrap();
             let registrar = executor.runnable_registrar();
             let install = |index| {
                 let (rtc, resources, binding) =
