@@ -2624,13 +2624,13 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     assert_eq!(
         execution
             .runtime
-            .awaiting_fabric_refresh(source, |key| key == left),
+            .awaiting_fabric_refresh(source, |_, key| key == left),
         Some((left_branch, left))
     );
     assert_eq!(
         execution
             .runtime
-            .awaiting_fabric_refresh(source, |key| key == right),
+            .awaiting_fabric_refresh(source, |_, key| key == right),
         None
     );
     let right_branch = execution
@@ -2684,7 +2684,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
 
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budget() {
+async fn wan_vp9_publisher_refresh_shares_one_followup_on_the_live_route() {
     use std::num::NonZeroU32;
 
     use crate::route::fabric::{
@@ -2692,7 +2692,7 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
         relay::{MediaRepairLookup, MediaRepairParent},
     };
     use crate::shard_update::PublisherAnchor;
-    use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_core::fabric::{ExtensionKind, wan::Window};
     use pulsebeam_link::NodeRouteKey;
     use pulsebeam_runtime::time::Duration;
 
@@ -2710,12 +2710,12 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
     let track = execution
         .runtime
         .install_track(publication, None, Some(publisher), None);
-    let emission = Emission::new(Profile::H264, &[]).unwrap();
+    let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let source = execution
         .install_fabric_source(track, publisher, emission, NonZeroU32::new(123))
         .unwrap();
     let incarnation = execution.runtime.fabric_incarnation(source).unwrap();
-    let window = Window::new(Profile::H264, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
+    let window = Window::new(Profile::Vp9, 0, 0, NonZeroU32::new(7).unwrap(), 0).unwrap();
     let expires_at = start + Duration::from_secs(4);
     let (_left, _right, _control, peer, tx) =
         crate::link::wan_host::live_send_fixture(window, incarnation, expires_at)
@@ -2744,7 +2744,8 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
     };
     let runtime = &mut execution.runtime;
     let never = |_| panic!("unauthorized or throttled refresh reached publisher");
-    assert!(!runtime.request_peer_media_refresh(source, &route, position, now, never));
+    let kind = PeerMediaRefresh::RepairMiss;
+    assert!(!runtime.request_peer_media_refresh(source, &route, position, now, kind, never));
     assert!(runtime.install_publisher_send(source, route.clone(), lifetime.clone(), now));
     assert!(
         runtime
@@ -2756,28 +2757,38 @@ async fn wan_publisher_cache_miss_refreshes_only_a_live_exact_route_within_budge
         &route,
         position + pulsebeam_core::fabric::wan::WINDOW_SPAN,
         now,
+        kind,
         never
     ));
     let refresh = |ssrc| {
         assert_eq!(ssrc, 123);
         true
     };
-    assert!(runtime.request_peer_media_refresh(source, &route, position, now, refresh));
+    assert!(runtime.request_peer_media_refresh(source, &route, position, now, kind, refresh));
+    let explicit = PeerMediaRefresh::Explicit;
+    let followup = now + Duration::from_millis(200);
+    assert!(!runtime.request_peer_media_refresh(source, &route, position, now, explicit, never));
+    assert!(!runtime.request_peer_media_refresh(source, &route, position, followup, kind, never));
+    assert!(
+        runtime.request_peer_media_refresh(source, &route, position, followup, explicit, refresh)
+    );
     let retry = now + crate::track::KEYFRAME_DEBOUNCE;
     assert!(!runtime.request_peer_media_refresh(
         source,
         &route,
         position,
         retry - Duration::from_millis(1),
+        explicit,
         never
     ));
-    assert!(runtime.request_peer_media_refresh(source, &route, position, retry, refresh));
+    assert!(runtime.request_peer_media_refresh(source, &route, position, retry, kind, refresh));
     lifetime.fence();
     assert!(!runtime.request_peer_media_refresh(
         source,
         &route,
         position,
-        retry + crate::track::KEYFRAME_DEBOUNCE,
+        retry + Duration::from_millis(200),
+        explicit,
         never
     ));
 }

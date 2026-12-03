@@ -14,7 +14,7 @@ use pulsebeam_fabric::media::{
     MediaGaps, RefreshGate,
     expectation::{ExpectedUnits, HopExpectations, Path},
 };
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 use std::{
     collections::HashMap,
@@ -437,6 +437,32 @@ struct ShardFabricDestination {
     route: crate::shard_update::CompiledRoute,
     admissions: LiveAdmissions,
     ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
+}
+
+const VP9_FOLLOWUP_WAIT: Duration = Duration::from_millis(200);
+// A follow-up crosses an independent control lane. Allow some arrival jitter
+// while keeping the bonus fenced to the current source cooldown.
+const VP9_FOLLOWUP_RECEIVE: Duration = Duration::from_millis(150);
+
+fn accept_wan_refresh<T>(
+    gate: &mut RefreshGate,
+    now: Instant,
+    vp9_followup: bool,
+    mut issue: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let cooldown = crate::track::KEYFRAME_DEBOUNCE;
+    gate.try_issue(now, cooldown, &mut issue).or_else(|| {
+        if !vp9_followup {
+            return None;
+        }
+        gate.try_followup(now, VP9_FOLLOWUP_RECEIVE, cooldown, issue)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerMediaRefresh {
+    Explicit,
+    RepairMiss,
 }
 
 struct FabricRefresh {
@@ -2763,7 +2789,7 @@ impl ShardRuntime {
     pub(super) fn awaiting_fabric_refresh(
         &self,
         source: FabricSourceHandle,
-        authorized: impl FnMut(ParticipantHandle) -> bool,
+        mut authorized: impl FnMut(FabricLocalBranch, ParticipantHandle) -> bool,
     ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
         let bound = self.fabric_sources.get(source)?;
         if !self.can_project_network_vp9(source)
@@ -2777,7 +2803,9 @@ impl ShardRuntime {
         {
             return None;
         }
-        let (branch, destination) = bound.fanout.awaiting_entry(authorized)?;
+        let (branch, destination) = bound.fanout.awaiting_entry(|branch, destination| {
+            authorized(FabricLocalBranch { source, branch }, destination)
+        })?;
         Some((FabricLocalBranch { source, branch }, destination))
     }
 
@@ -2795,10 +2823,43 @@ impl ShardRuntime {
             })
     }
 
+    pub(super) fn network_vp9_followup_at(
+        &self,
+        source: FabricSourceHandle,
+        now: Instant,
+    ) -> Option<Instant> {
+        let FabricIngress::Network { media_refresh, .. } =
+            &self.fabric_sources.get(source)?.ingress
+        else {
+            return None;
+        };
+        media_refresh.followup_at(now, VP9_FOLLOWUP_WAIT, crate::track::KEYFRAME_DEBOUNCE)
+    }
+
     pub(super) fn network_media_refresh(
         &mut self,
         source: FabricSourceHandle,
         now: Instant,
+    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
+        self.network_media_refresh_with(source, now, false)
+    }
+
+    pub(super) fn network_vp9_followup(
+        &mut self,
+        source: FabricSourceHandle,
+        now: Instant,
+    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
+        if !self.can_project_network_vp9(source) {
+            return None;
+        }
+        self.network_media_refresh_with(source, now, true)
+    }
+
+    fn network_media_refresh_with(
+        &mut self,
+        source: FabricSourceHandle,
+        now: Instant,
+        followup: bool,
     ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
         let bound = self.fabric_sources.get_mut(source)?;
         if !crate::route::fabric::network_repair::supports_media_refresh(
@@ -2814,7 +2875,7 @@ impl ShardRuntime {
         else {
             return None;
         };
-        media_refresh.try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || {
+        let interest = || {
             let live = children.iter().filter(|child| child.lifetime.is_live());
             let high = bound.fanout.live_sequence_anchor(now);
             let (path, position) = high
@@ -2839,7 +2900,13 @@ impl ShardRuntime {
                 expires: now
                     .checked_add(crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME)?,
             })
-        })
+        };
+        let cooldown = crate::track::KEYFRAME_DEBOUNCE;
+        if followup {
+            media_refresh.try_followup(now, VP9_FOLLOWUP_WAIT, cooldown, interest)
+        } else {
+            media_refresh.try_issue(now, cooldown, interest)
+        }
     }
 
     pub(super) fn relay_media_refresh(
@@ -2871,7 +2938,8 @@ impl ShardRuntime {
         {
             return None;
         }
-        media_refresh.try_issue(now, crate::track::KEYFRAME_DEBOUNCE, || {
+        let vp9 = window.profile() == pulsebeam_core::fabric::Profile::Vp9;
+        accept_wan_refresh(media_refresh, now, vp9, || {
             Some(crate::route::fabric::network_repair::MediaInterest {
                 parent: upstream.spec,
                 branch: upstream.ingress,
@@ -2946,8 +3014,9 @@ impl ShardRuntime {
         source: FabricSourceHandle,
         route: &CompiledPublisherSend,
         position: u64,
-        now: pulsebeam_runtime::time::Instant,
-        request: impl FnOnce(u32) -> bool,
+        now: Instant,
+        kind: PeerMediaRefresh,
+        mut request: impl FnMut(u32) -> bool,
     ) -> bool {
         let Some(FabricIngress::Publisher {
             publisher_sends,
@@ -2960,9 +3029,15 @@ impl ShardRuntime {
         else {
             return false;
         };
-        route.tx.covers(position)
-            && Self::publisher_path_live(publisher_sends, route, now)
-            && refresh.request(now, request)
+        if !route.tx.covers(position) || !Self::publisher_path_live(publisher_sends, route, now) {
+            return false;
+        }
+        let vp9_followup = kind == PeerMediaRefresh::Explicit
+            && route.publisher.emission.profile() == pulsebeam_core::fabric::Profile::Vp9;
+        accept_wan_refresh(&mut refresh.gate, now, vp9_followup, || {
+            request(refresh.primary_ssrc.get()).then_some(())
+        })
+        .is_some()
     }
 
     pub(super) fn prepare_shard_fabric_refresh(

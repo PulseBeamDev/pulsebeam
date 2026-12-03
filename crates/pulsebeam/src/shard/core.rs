@@ -6,7 +6,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 use slotmap::SecondaryMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 
 use crate::clock::WallAnchor;
@@ -30,7 +30,7 @@ use crate::{
         dirty::DirtyTracker,
         events::EventPipeline,
         participants::ParticipantRegistry,
-        router::{FabricLocalBranch, FabricSourceHandle, ShardRuntime},
+        router::{FabricLocalBranch, FabricSourceHandle, PeerMediaRefresh, ShardRuntime},
         timer::TimerWheel,
         updates::ShardUpdateApplication,
     },
@@ -65,6 +65,7 @@ fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static
 
 const FABRIC_CONTROL_TURN_BUDGET: usize = 16;
 const PUBLISHER_LOOKUP_LIMIT: usize = 32;
+const MAX_WAN_VP9_FOLLOWUPS: usize = 128;
 const PUBLISHER_LOOKUP_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct PendingPublisherLookup {
@@ -383,6 +384,7 @@ pub(crate) struct ShardExecution {
     registered_rtc_path: Option<Box<RegisteredRtcPath>>,
     pub(super) runtime: ShardRuntime,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
+    wan_vp9_followups: BTreeSet<(Instant, FabricSourceHandle)>,
     publisher_interests: Vec<ActivePublisherInterest>,
     plans: SecondaryMap<crate::keys::TrackHandle, crate::shard::router::InstalledTrackPlan>,
     timers: TimerWheel,
@@ -1516,6 +1518,7 @@ impl ShardExecution {
             pending_replacements: std::collections::VecDeque::new(),
             registered_rtc_path: None,
             pending_publisher_lookups: Vec::new(),
+            wan_vp9_followups: BTreeSet::new(),
             runtime,
             publisher_interests: Vec::new(),
             plans: SecondaryMap::new(),
@@ -2558,6 +2561,7 @@ impl ShardExecution {
                     &route,
                     lookup.position,
                     now,
+                    PeerMediaRefresh::Explicit,
                     |ssrc| {
                         Self::deliver_fabric_refresh(
                             registry,
@@ -2596,19 +2600,24 @@ impl ShardExecution {
             return Some(located);
         }
         let unix_now = self.fabric_unix_time();
-        self.quic_data_ready |=
-            self.runtime
-                .request_peer_media_refresh(source, route, lookup.position, now, |ssrc| {
-                    Self::deliver_fabric_refresh(
-                        &mut self.registry,
-                        &mut self.dirty,
-                        self.registered_rtc_path.as_deref(),
-                        (now, unix_now),
-                        source,
-                        publisher,
-                        ssrc,
-                    )
-                });
+        self.quic_data_ready |= self.runtime.request_peer_media_refresh(
+            source,
+            route,
+            lookup.position,
+            now,
+            PeerMediaRefresh::RepairMiss,
+            |ssrc| {
+                Self::deliver_fabric_refresh(
+                    &mut self.registry,
+                    &mut self.dirty,
+                    self.registered_rtc_path.as_deref(),
+                    (now, unix_now),
+                    source,
+                    publisher,
+                    ssrc,
+                )
+            },
+        );
         None
     }
 
@@ -4236,13 +4245,14 @@ impl ShardExecution {
         }
         let unix_now = self.fabric_unix_time();
         let registry = &mut self.registry;
-        self.runtime.awaiting_fabric_refresh(source, |destination| {
-            registry
-                .resolve_mut(destination)
-                .is_some_and(|owner| owner.fabric_io_authorized())
-                || unix_now
-                    .is_some_and(|now| registry.current_quic_owner_authorized(destination, now))
-        })
+        self.runtime
+            .awaiting_fabric_refresh(source, |_, destination| {
+                registry
+                    .resolve_mut(destination)
+                    .is_some_and(|owner| owner.fabric_io_authorized())
+                    || unix_now
+                        .is_some_and(|now| registry.current_quic_owner_authorized(destination, now))
+            })
     }
 
     fn send_shard_fabric_refresh(
@@ -4449,9 +4459,21 @@ impl ShardExecution {
                 ?selected,
                 "Staged WAN VP9 projection"
             );
-            if let Some(interest) = self.runtime.network_media_refresh(source, Instant::now()) {
+            let now = Instant::now();
+            if let Some(interest) = self.runtime.network_media_refresh(source, now) {
                 self.pipeline
                     .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
+            } else if self.wan_vp9_followups.len() < MAX_WAN_VP9_FOLLOWUPS
+                && let Some(at) = self.runtime.network_vp9_followup_at(source, now)
+                && Self::wan_vp9_downshift(
+                    &self.runtime,
+                    &mut self.registry,
+                    branch,
+                    destination,
+                    now,
+                )
+            {
+                self.wan_vp9_followups.insert((at, source));
             }
         } else if requires_dd
             || matches!(
@@ -4460,6 +4482,68 @@ impl ShardExecution {
             )
         {
             self.pipeline.request_fabric_refresh(destination, branch);
+        }
+    }
+
+    fn wan_vp9_downshift(
+        runtime: &ShardRuntime,
+        registry: &mut ParticipantRegistry,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: Instant,
+    ) -> bool {
+        let Some(receiver) = registry
+            .resolve_mut(destination)
+            .filter(|owner| owner.fabric_io_authorized())
+        else {
+            return false;
+        };
+        let Some(old) = receiver
+            .staged_fabric_predecessor(branch)
+            .filter(|old| old.source() == branch.source())
+        else {
+            return false;
+        };
+        let Some((track, _)) = runtime.fabric_branch_video_source(branch) else {
+            return false;
+        };
+        let (Some(old), Some(next), Some((allowed, _))) = (
+            runtime.fabric_branch_target(old),
+            runtime.fabric_branch_target(branch),
+            receiver.wan_allowed_targets(track, now),
+        ) else {
+            return false;
+        };
+        allowed & (1 << old) == 0 && allowed & (1 << next) != 0
+    }
+
+    fn advance_wan_vp9_followups(&mut self, now: Instant) {
+        for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
+            if !self
+                .wan_vp9_followups
+                .first()
+                .is_some_and(|(at, _)| *at <= now)
+            {
+                break;
+            }
+            let Some((at, source)) = self.wan_vp9_followups.pop_first() else {
+                break;
+            };
+            if self.runtime.network_vp9_followup_at(source, now) != Some(at) {
+                continue;
+            }
+            let runtime = &self.runtime;
+            let registry = &mut self.registry;
+            let waiting = runtime.can_project_network_vp9(source)
+                && runtime
+                    .awaiting_fabric_refresh(source, |branch, destination| {
+                        Self::wan_vp9_downshift(runtime, registry, branch, destination, now)
+                    })
+                    .is_some();
+            if waiting && let Some(interest) = self.runtime.network_vp9_followup(source, now) {
+                self.pipeline
+                    .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
+            }
         }
     }
 
@@ -5970,6 +6054,7 @@ impl ShardExecution {
                     .map(|entry| entry.refresh_at.min(entry.lease.expires)),
             )
             .chain(self.runtime.next_endpoint_deadline())
+            .chain(self.wan_vp9_followups.first().map(|&(at, _)| at))
             .chain(
                 self.runtime
                     .next_fabric_data_propagation()
@@ -6189,6 +6274,7 @@ impl ShardExecution {
     }
 
     fn advance_fabric_control(&mut self, now: Instant, send: impl Fn(ShardId, ShardFrame)) {
+        self.advance_wan_vp9_followups(now);
         self.advance_publisher_data_expectations(now);
         for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
             let Some((deadline, source, publisher)) = self.runtime.next_shard_data_notice() else {

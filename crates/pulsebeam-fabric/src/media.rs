@@ -20,6 +20,7 @@ pub mod timing;
 #[derive(Default)]
 pub struct RefreshGate {
     last: Option<Instant>,
+    followed_up: bool,
 }
 
 impl RefreshGate {
@@ -38,7 +39,75 @@ impl RefreshGate {
         }
         let issued = issue()?;
         self.last = Some(now);
+        self.followed_up = false;
         Some(issued)
+    }
+
+    pub fn followup_at(
+        &self,
+        now: Instant,
+        spacing: Duration,
+        cooldown: Duration,
+    ) -> Option<Instant> {
+        let last = self.last?;
+        let at = last.checked_add(spacing)?;
+        (!self.followed_up && at.max(now) < last.checked_add(cooldown)?).then_some(at)
+    }
+
+    /// Allow one successful follow-up without moving the ordinary retry deadline.
+    pub fn try_followup<T>(
+        &mut self,
+        now: Instant,
+        spacing: Duration,
+        cooldown: Duration,
+        issue: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if self.followup_at(now, spacing, cooldown)? > now {
+            return None;
+        }
+        let issued = issue()?;
+        self.followed_up = true;
+        Some(issued)
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn followup_is_coalesced_and_does_not_move_the_normal_retry() {
+        let start = Instant::now();
+        let spacing = Duration::from_millis(200);
+        let cooldown = Duration::from_millis(500);
+        let followup = start + spacing;
+        let retry = start + cooldown;
+        let mut gate = RefreshGate::default();
+        assert_eq!(gate.followup_at(start, spacing, cooldown), None);
+        assert_eq!(gate.try_issue(start, cooldown, || Some(1)), Some(1));
+        assert_eq!(gate.followup_at(start, spacing, cooldown), Some(followup));
+        assert_eq!(
+            gate.try_followup(start, spacing, cooldown, || Some(2)),
+            None
+        );
+        assert_eq!(
+            gate.try_followup::<()>(followup, spacing, cooldown, || None),
+            None
+        );
+        assert_eq!(
+            gate.try_followup(followup, spacing, cooldown, || Some(2)),
+            Some(2)
+        );
+        assert_eq!(
+            gate.try_followup(followup, spacing, cooldown, || Some(3)),
+            None
+        );
+        assert_eq!(gate.try_issue(followup, cooldown, || Some(3)), None);
+        assert_eq!(gate.try_issue(retry, cooldown, || Some(3)), Some(3));
+        assert_eq!(
+            gate.followup_at(retry, spacing, cooldown),
+            Some(retry + spacing)
+        );
     }
 }
 

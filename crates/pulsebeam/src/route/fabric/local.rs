@@ -1552,7 +1552,7 @@ impl SourceFanout {
 
     pub(crate) fn awaiting_entry(
         &self,
-        mut authorized: impl FnMut(ParticipantHandle) -> bool,
+        mut authorized: impl FnMut(FabricBranchHandle, ParticipantHandle) -> bool,
     ) -> Option<(FabricBranchHandle, ParticipantHandle)> {
         if self.fenced {
             return None;
@@ -1562,7 +1562,7 @@ impl SourceFanout {
                 .filter
                 .as_ref()
                 .is_some_and(|filter| filter.awaiting_entry())
-                && authorized(branch.destination))
+                && authorized(handle, branch.destination))
             .then_some((handle, branch.destination))
         })
     }

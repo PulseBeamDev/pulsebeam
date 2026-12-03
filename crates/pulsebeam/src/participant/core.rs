@@ -1159,6 +1159,17 @@ impl Connection {
         })
     }
 
+    pub(crate) fn staged_fabric_predecessor(
+        &self,
+        branch: FabricLocalBranch,
+    ) -> Option<FabricLocalBranch> {
+        let output = self
+            .media_egress
+            .values()
+            .find(|output| output.branch == branch)?;
+        output.leg.committed_branch().filter(|&old| old != branch)
+    }
+
     pub(crate) fn wan_allowed_targets(
         &self,
         track: TrackHandle,
