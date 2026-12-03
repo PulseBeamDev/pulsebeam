@@ -7,7 +7,10 @@ use std::{
     task::Poll,
 };
 
-use agent_core::{MediaObservationControl, MediaObservationId, ResourceCommand, ResourceResult};
+use agent_core::{
+    MediaObservationControl, MediaObservationId, ResourceCommand, ResourceResult,
+    ffi::{ErrorCode, ErrorInfo},
+};
 use futures_channel::oneshot;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::spawn_local;
@@ -15,9 +18,9 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::AbortController;
 use web_sys::{AbortSignal, MediaStreamTrack};
 
-use super::{LocalOperationError, RuntimeInner, input_is_live, same_js_object};
+use super::{RuntimeInner, input_is_live, same_js_object};
 
-type Reply = oneshot::Sender<Result<BrowserMediaObservation, JsValue>>;
+type Reply = oneshot::Sender<Result<BrowserMediaObservation, ErrorInfo>>;
 
 struct AbortListener {
     signal: AbortSignal,
@@ -124,8 +127,8 @@ impl Drop for BrowserMediaObservation {
     }
 }
 
-fn closed_error() -> JsValue {
-    super::js_error("media observation is closed")
+fn closed_error() -> ErrorInfo {
+    ErrorInfo::new(ErrorCode::Closed, "Media observation is closed")
 }
 
 #[cfg(feature = "uniffi")]
@@ -143,8 +146,13 @@ impl RuntimeInner {
     pub(super) async fn observe_cancellable(
         self: &Rc<Self>,
         command: ResourceCommand,
-    ) -> Result<BrowserMediaObservation, JsValue> {
-        let cancellation = AbortObservationOnDrop(AbortController::new()?);
+    ) -> Result<BrowserMediaObservation, ErrorInfo> {
+        let cancellation = AbortObservationOnDrop(AbortController::new().map_err(|_| {
+            ErrorInfo::new(
+                ErrorCode::Unsupported,
+                "Media observation requires AbortController",
+            )
+        })?);
         let observation = self.observe_owned(command, Some(cancellation.0.signal()));
         let (send, receive) = oneshot::channel();
         // UniFFI can drop the caller future while Core is allocating the request.
@@ -155,11 +163,24 @@ impl RuntimeInner {
         receive.await.map_err(|_| closed_error())?
     }
 
+    async fn observation_resource(
+        &self,
+        command: ResourceCommand,
+    ) -> Result<ResourceResult, ErrorInfo> {
+        self.intent_actor()?
+            .send_resource(command)
+            .await
+            .map_err(|_| closed_error())?
+            .await
+            .map_err(|_| closed_error())?
+            .map_err(|error| ErrorInfo::from(&error))
+    }
+
     fn observe_owned(
         self: &Rc<Self>,
         command: ResourceCommand,
         signal: Option<AbortSignal>,
-    ) -> impl Future<Output = Result<BrowserMediaObservation, JsValue>> + use<> {
+    ) -> impl Future<Output = Result<BrowserMediaObservation, ErrorInfo>> + use<> {
         let weak = Rc::downgrade(self);
         async move {
             let inner = weak.upgrade().ok_or_else(closed_error)?;
@@ -170,11 +191,13 @@ impl RuntimeInner {
                 let mut observations = inner.observations.borrow_mut();
                 observations.beginning =
                     observations.beginning.checked_add(1).ok_or_else(|| {
-                        LocalOperationError::runtime("Too many pending media observations")
-                            .into_js()
+                        ErrorInfo::new(
+                            ErrorCode::CapacityExceeded,
+                            "Too many pending media observations",
+                        )
                     })?;
             }
-            let result = inner.input_resource(command).await;
+            let result = inner.observation_resource(command).await;
             let (sender, mut receiver) = oneshot::channel();
             let result = {
                 let mut observations = inner.observations.borrow_mut();
@@ -208,12 +231,11 @@ impl RuntimeInner {
                             Ok((id, control))
                         }
                     }
-                    Ok(_) => Err(LocalOperationError::runtime(
+                    Ok(_) => Err(ErrorInfo::new(
+                        ErrorCode::Internal,
                         "Core did not begin a media observation",
-                    )
-                    .into_js()),
-                    Err(_) if inner.is_closed() => Err(closed_error()),
-                    Err(error) => Err(error.into_js()),
+                    )),
+                    Err(error) => Err(error),
                 };
                 if observations.beginning == 0 {
                     observations.early.clear();
@@ -229,12 +251,12 @@ impl RuntimeInner {
                     inner.cancel_observation(id).await;
                     return Err(closed_error());
                 }
-                let (listener, mut aborted) = match AbortListener::new(signal.clone()) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        inner.cancel_observation(id).await;
-                        return Err(error);
-                    }
+                let Ok((listener, mut aborted)) = AbortListener::new(signal.clone()) else {
+                    inner.cancel_observation(id).await;
+                    return Err(ErrorInfo::new(
+                        ErrorCode::Internal,
+                        "Could not observe cancellation",
+                    ));
                 };
                 if signal.aborted() {
                     drop(listener);
@@ -410,13 +432,13 @@ impl RuntimeInner {
         source: MediaStreamTrack,
     ) {
         let authorized = self
-            .input_resource(ResourceCommand::AuthorizeMediaObservation {
+            .observation_resource(ResourceCommand::AuthorizeMediaObservation {
                 control: control.clone(),
             })
             .await;
         match authorized {
             Err(error) => {
-                self.fail_observation(control, error.into_js()).await;
+                self.fail_observation(control, error).await;
                 return;
             }
             Ok(ResourceResult::Updated) => {}
@@ -433,7 +455,7 @@ impl RuntimeInner {
         let track = source.clone();
         let succeeded = input_is_live(&track);
         let completed = self
-            .input_resource(ResourceCommand::CompleteMediaObservation {
+            .observation_resource(ResourceCommand::CompleteMediaObservation {
                 control: control.clone(),
                 succeeded,
             })
@@ -441,7 +463,7 @@ impl RuntimeInner {
         match completed {
             Err(error) => {
                 track.stop();
-                self.fail_observation(control, error.into_js()).await;
+                self.fail_observation(control, error).await;
                 return;
             }
             Ok(ResourceResult::Updated) => {}
@@ -453,7 +475,15 @@ impl RuntimeInner {
         }
         if !succeeded || !self.attempt_current(&control, &source) {
             track.stop();
-            self.fail_observation(control, closed_error()).await;
+            let error = if self.observation_matches(&control, &source) && !succeeded {
+                ErrorInfo::new(
+                    ErrorCode::PlaybackFailed,
+                    "Could not borrow the media track for playback",
+                )
+            } else {
+                ErrorInfo::new(ErrorCode::Replaced, "Media observation target changed")
+            };
+            self.fail_observation(control, error).await;
             return;
         }
         let lease = Rc::new(Lease {
@@ -498,7 +528,7 @@ impl RuntimeInner {
             .await;
     }
 
-    async fn fail_observation(&self, control: MediaObservationControl, error: JsValue) {
+    async fn fail_observation(&self, control: MediaObservationControl, error: ErrorInfo) {
         let entry = self
             .observations
             .borrow_mut()

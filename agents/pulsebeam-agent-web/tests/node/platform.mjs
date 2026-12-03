@@ -20,5 +20,11 @@ export class Stream {
   getTracks() {
     return this.tracks;
   }
+  addTrack(track) {
+    this.tracks.push(track);
+  }
+  removeTrack(track) {
+    this.tracks = this.tracks.filter((item) => item !== track);
+  }
 }
 Object.assign(globalThis, { MediaStreamTrack: Track, MediaStream: Stream });

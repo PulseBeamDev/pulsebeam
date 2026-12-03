@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createRoot } from "react-dom/client";
 import {
+  AgentError,
+  ErrorCode,
   AudioSource,
   VideoSource,
   VideoTrack,
@@ -9,7 +11,13 @@ import {
   type WebAudioOutput,
   type WebVideoOutput,
 } from "@pulsebeam/web";
-import { Audio, Video, useAgent, type Agent } from "../../src/index.js";
+import {
+  Audio,
+  Video,
+  useAgent,
+  type Agent,
+  type PlaybackError,
+} from "../../src/index.js";
 import { deferred, flush, Track } from "./platform.js";
 
 // This entry point is shared by the component lifecycle runner.
@@ -247,40 +255,122 @@ export async function playbackLifetimes() {
     const audioSource = AudioSource.fromTrack(
       capturedAudio as unknown as MediaStreamTrack,
     );
-    const blocked = deferred<void>();
-    const error = new Error("autoplay blocked");
-    let calls = 0;
+    const playAttempts = new Map<
+      HTMLMediaElement,
+      ReturnType<typeof deferred<void>>[]
+    >();
     let oldCallback = 0;
-    let failure: { error: unknown; retry(): Promise<void> } | undefined;
-    HTMLMediaElement.prototype.play = () => {
-      calls++;
-      return blocked.promise;
+    let failure: PlaybackError | undefined;
+    let secondFailure: PlaybackError | undefined;
+    HTMLMediaElement.prototype.play = function () {
+      const plays = playAttempts.get(this) ?? [];
+      const next = deferred<void>();
+      plays.push(next);
+      playAttempts.set(this, plays);
+      return next.promise;
+    };
+    const blocked = () =>
+      new DOMException("raw autoplay diagnostic", "NotAllowedError");
+    const info = (error: unknown) => {
+      assert.ok(AgentError.Operation.instanceOf(error));
+      return error.inner.info;
     };
     await flush(() =>
       root.render(
-        <Video source={videoSource} onPlaybackError={() => oldCallback++} />,
+        <>
+          <Video
+            source={videoSource}
+            data-testid="primary"
+            onPlaybackError={() => oldCallback++}
+          />
+          <Video
+            source={videoSource}
+            data-testid="secondary"
+            onPlaybackError={(value) => {
+              secondFailure = value;
+            }}
+          />
+        </>,
       ),
     );
     await flush(() =>
       root.render(
-        <Video
-          source={videoSource}
-          onPlaybackError={(value) => {
-            failure = value;
-          }}
-        />,
+        <>
+          <Video
+            source={videoSource}
+            data-testid="primary"
+            onPlaybackError={(value) => {
+              failure = value;
+            }}
+          />
+          <Video
+            source={videoSource}
+            data-testid="secondary"
+            onPlaybackError={(value) => {
+              secondFailure = value;
+            }}
+          />
+        </>,
       ),
     );
-    await flush(() => blocked.reject(error));
+    const primary = playAttempts.get(
+      host.querySelector<HTMLVideoElement>('[data-testid="primary"]')!,
+    )!;
+    const secondary = playAttempts.get(
+      host.querySelector<HTMLVideoElement>('[data-testid="secondary"]')!,
+    )!;
+    await flush(() => {
+      primary[0].reject(blocked());
+      secondary[0].reject(blocked());
+    });
     assert.equal(
       oldCallback,
       0,
       "the latest committed playback callback is used",
     );
-    assert.equal(failure?.error, error);
+    assert.equal(failure?.error.code, ErrorCode.PlaybackBlocked);
+    assert.equal(secondFailure?.error.code, ErrorCode.PlaybackBlocked);
+    const otherRetry = secondFailure!.retry;
+    const firstFailure = failure!;
+    let denied!: Promise<unknown>;
+    await flush(() => {
+      denied = firstFailure.retry().catch((error: unknown) => error);
+      assert.equal(
+        primary.length,
+        2,
+        "retry calls play in the caller's gesture",
+      );
+      assert.equal(secondary.length, 1);
+    });
+    await flush(() => primary[1].reject(blocked()));
+    assert.notEqual(failure, firstFailure);
+    assert.equal(info(await denied), failure!.error);
+    assert.equal(secondFailure!.retry, otherRetry);
     const retry = failure!.retry;
+    let resumed!: Promise<void>;
+    await flush(() => {
+      resumed = retry();
+    });
+    await flush(() => primary[2].resolve());
+    await resumed;
+    await assert.rejects(
+      retry(),
+      (error) => info(error).code === ErrorCode.Superseded,
+    );
+    assert.equal(secondary.length, 1);
+    let oldCompletion!: Promise<unknown>;
+    await flush(() => {
+      oldCompletion = otherRetry().catch((error: unknown) => error);
+    });
+    assert.equal(secondary.length, 2);
     await flush(() =>
       root.render(<Audio source={audioSource} autoPlay={false} />),
+    );
+    await flush(() => secondary[1].resolve());
+    assert.equal(
+      info(await oldCompletion).code,
+      ErrorCode.Cancelled,
+      "a fulfilled old play is not a successful retry after replacement",
     );
     const audioElement = host.querySelector("audio")!;
     assert.ok(
@@ -288,9 +378,15 @@ export async function playbackLifetimes() {
         .getTracks()
         .includes(capturedAudio as unknown as MediaStreamTrack),
     );
-    const beforeRetry = calls;
-    await flush(() => retry());
-    assert.equal(calls, beforeRetry, "retry from a retired source is inert");
+    await assert.rejects(
+      otherRetry(),
+      (error) => info(error).code === ErrorCode.Cancelled,
+    );
+    assert.equal(
+      secondary.length,
+      2,
+      "a retired source does not start playback",
+    );
     const stalePlay = deferred<void>();
     let staleCallbacks = 0;
     HTMLMediaElement.prototype.play = () => stalePlay.promise;

@@ -694,13 +694,10 @@ impl BrowserRuntime {
                 admission: admission.clone(),
             })
             .await
-            .or_else(|_| {
+            .or_else(|error| {
                 let actor = self.inner.intent_actor()?;
                 Err(if actor.admitted_media_current(&admission) {
-                    ErrorInfo::new(
-                        ErrorCode::NotReady,
-                        "Collection track output is unavailable",
-                    )
+                    error
                 } else {
                     ErrorInfo::new(ErrorCode::Replaced, "Collection track admission has ended")
                 })
@@ -711,7 +708,7 @@ impl BrowserRuntime {
     pub(crate) async fn observe_exact_media(
         &self,
         owner: u64,
-    ) -> Result<media_observation::BrowserMediaObservation, JsValue> {
+    ) -> Result<media_observation::BrowserMediaObservation, agent_core::ffi::ErrorInfo> {
         self.inner
             .observe_cancellable(agent_core::ResourceCommand::BeginMediaObservation { owner })
             .await
@@ -1766,18 +1763,15 @@ impl RuntimeInner {
             let Some(channel_id) = ChannelId::new(numeric) else {
                 return Err(FailureClass::Transient);
             };
-            let channel = match self.create_data_channel(generation, channel_id, &connection, spec)
-            {
-                Ok(channel) => channel,
-                Err(_) => {
-                    connection.set_onconnectionstatechange(None);
-                    connection.set_ontrack(None);
-                    for channel in channels.into_values() {
-                        channel.close();
-                    }
-                    connection.close();
-                    return Err(FailureClass::Transient);
+            let Ok(channel) = self.create_data_channel(generation, channel_id, &connection, spec)
+            else {
+                connection.set_onconnectionstatechange(None);
+                connection.set_ontrack(None);
+                for channel in channels.into_values() {
+                    channel.close();
                 }
+                connection.close();
+                return Err(FailureClass::Transient);
             };
             let previous = channels.insert(channel_id.get(), channel);
             debug_assert!(previous.is_none(), "channel IDs must be unique");
@@ -1808,17 +1802,14 @@ impl RuntimeInner {
             }
             Ok::<_, String>(transceivers)
         })();
-        let transceivers = match reserved {
-            Ok(transceivers) => transceivers,
-            Err(_) => {
-                connection.set_onconnectionstatechange(None);
-                connection.set_ontrack(None);
-                for channel in channels.into_values() {
-                    channel.close();
-                }
-                connection.close();
-                return Err(FailureClass::Transient);
+        let Ok(transceivers) = reserved else {
+            connection.set_onconnectionstatechange(None);
+            connection.set_ontrack(None);
+            for channel in channels.into_values() {
+                channel.close();
             }
+            connection.close();
+            return Err(FailureClass::Transient);
         };
         let bootstrap_reservations = transceivers.iter().map(|(slot, _)| slot.clone()).collect();
         Ok(Peer {
@@ -2055,7 +2046,7 @@ impl RuntimeInner {
                     resources,
                 })),
                 Err(_) => {
-                    inner.rtc_failed(generation, "browser offer resources are invalid".into())
+                    inner.rtc_failed(generation, "browser offer resources are invalid".into());
                 }
             }
         });

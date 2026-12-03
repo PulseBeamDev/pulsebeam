@@ -1,6 +1,6 @@
 (async () => {
   const early = "__GESTURE_ORDER__" === "before-media";
-  const { Agent } = pulsebeam;
+  const { Agent, ErrorCode } = pulsebeam;
   const { attachMedia } = await import("/sdk/dist/internal/react.js");
   const agent = new Agent({
     endpoint: "http://localhost",
@@ -75,17 +75,15 @@
       () => blocked,
       "real audio element did not report blocked autoplay",
     );
-    if (blocked.name !== "NotAllowedError" || !audio.paused)
+    if (blocked.code !== ErrorCode.PlaybackBlocked || !audio.paused)
       throw new Error(`unexpected autoplay result: ${blocked}`);
   }
   const button = document.createElement("button");
   button.id = "enable-audio";
   button.textContent = "Enable audio";
   button.onclick = () => {
-    clicked = Promise.all([
-      context.resume(),
-      retry ? retry() : attachment.retryPlayback(),
-    ]);
+    const resumed = context.resume();
+    clicked = early ? resumed : Promise.all([resumed, retry()]);
   };
   document.body.append(button);
   globalThis.__finishAudioGesture = async () => {

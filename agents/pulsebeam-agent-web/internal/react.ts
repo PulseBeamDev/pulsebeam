@@ -11,7 +11,11 @@ import {
   type VideoSource,
   type VideoSubscription,
 } from "../generated/bindings/pulsebeam_agent_web.js";
-import { ErrorCode } from "../generated/bindings/pulsebeam_agent_core.js";
+import {
+  ErrorCode,
+  SubscriptionSourceStatus,
+  type ErrorInfo,
+} from "../generated/bindings/pulsebeam_agent_core.js";
 import {
   attachPlayback,
   type BorrowedMediaAttachment,
@@ -32,10 +36,10 @@ export function attachMedia(
   kind: "video" | "audio",
   element: HTMLMediaElement,
   autoPlay: boolean,
-  blocked: (error: unknown, retry: () => Promise<void>) => void,
+  onPlaybackError: (error: ErrorInfo, retry: () => Promise<void>) => void,
   failed: (error: unknown) => void,
 ): BorrowedMediaAttachment {
-  const target = { kind, element, autoPlay, blocked, failed };
+  const target = { kind, element, autoPlay, onPlaybackError, failed };
   if ("previewTrack" in input) {
     return attachPlayback({
       ...target,
@@ -58,12 +62,12 @@ export function attachMedia(
       output = await input.playbackOutput({ signal });
     } catch (error) {
       if (
-        "sameAdmission" in input &&
         WebAgentError.Operation.instanceOf(error) &&
         (error.inner.info.code === ErrorCode.Replaced ||
-          error.inner.info.code === ErrorCode.Closed)
+          error.inner.info.code === ErrorCode.Closed ||
+          error.inner.info.code === ErrorCode.NotReady)
       ) {
-        // The parent snapshot supplies the successor capability.
+        // The subscription or collection snapshot supplies the successor.
         return undefined;
       }
       throw error;
@@ -83,11 +87,16 @@ export function attachMedia(
     };
   };
   if ("sameAdmission" in input)
-    return attachPlayback({ ...target, source: { observe, isClosed: () => false } });
+    return attachPlayback({
+      ...target,
+      source: { observe, isClosed: () => false },
+    });
 
   const source: PlaybackReceiver = {
     observe,
     isClosed: () => input.state().closed,
+    canRetryObservation: () =>
+      input.state().sourceStatus === SubscriptionSourceStatus.Available,
     updates() {
       const cursor = input.updates();
       return {

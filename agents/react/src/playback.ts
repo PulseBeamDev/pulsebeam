@@ -6,6 +6,7 @@ import {
   type AudioSource as WebAudioSource,
   type VideoSource as WebVideoSource,
   type AudioSubscription,
+  type ErrorInfo,
   type VideoSubscription,
 } from "@pulsebeam/web";
 import {
@@ -21,7 +22,7 @@ import {
 } from "./sources.js";
 
 export interface PlaybackError {
-  readonly error: unknown;
+  readonly error: ErrorInfo;
   readonly retry: () => Promise<void>;
 }
 type PlaybackErrorCallback = (failure: PlaybackError) => void;
@@ -64,7 +65,9 @@ function usePlayback(
       element.current,
       committedAutoPlay.current,
       (error, retry) => {
-        if (active) callback.current?.({ error, retry });
+        if (!active) return;
+        if (callback.current) callback.current({ error, retry });
+        else console.warn("PulseBeam playback failed", error.message);
       },
       (error) => {
         if (active) setFailure({ source, error });

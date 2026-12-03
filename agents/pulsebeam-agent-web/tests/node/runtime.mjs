@@ -339,3 +339,105 @@ assert.throws(() => agent.join("after-close"), rejectedWith(ErrorCode.Closed));
 await agent.close();
 
 await retiredPeer(sdk, config);
+
+{
+  const agent = new Agent(config);
+  const subscription = agent
+    .room("playback")
+    .participant("peer")
+    .video("camera")
+    .subscribe();
+  const state = subscription.state.bind(subscription);
+  let available = false;
+  subscription.state = () => ({
+    ...state(),
+    sourceStatus: available
+      ? sdk.SubscriptionSourceStatus.Available
+      : state().sourceStatus,
+  });
+  const observations = [];
+  subscription.playbackOutput = ({ signal }) =>
+    new Promise((resolve, reject) => {
+      observations.push({ signal, resolve, reject });
+    });
+  const element = new EventTarget();
+  let plays = 0;
+  element.play = async () => {
+    plays++;
+  };
+  const errors = [];
+  let blocked;
+  const attachment = sdk.attachMedia(
+    subscription,
+    "video",
+    element,
+    false,
+    (info, retry) => {
+      blocked = { info, retry };
+    },
+    (error) => errors.push(error),
+  );
+  const settle = async () => {
+    for (let i = 0; i < 24; i++) await Promise.resolve();
+  };
+  try {
+    await settle();
+    assert.equal(observations.length, 1);
+    await assert.rejects(
+      attachment.retryPlayback(),
+      rejectedWith(ErrorCode.NotReady),
+    );
+    assert.equal(plays, 0);
+    const info = {
+      code: ErrorCode.PlaybackFailed,
+      message: "Unable to clone for playback",
+    };
+    available = true;
+    observations[0].reject(AgentError.Operation.new({ info }));
+    await settle();
+    assert.equal(blocked.info, info);
+    assert.equal(
+      observations.length,
+      1,
+      "a rejected acquisition is not retried without a new decision",
+    );
+    const retry = blocked.retry();
+    await settle();
+    assert.equal(observations.length, 2);
+    const track = new Track();
+    const closeFailure = new Error("view lease cleanup failed");
+    observations[1].resolve({
+      track: () => track,
+      close: async () => {
+        track.stop();
+        throw closeFailure;
+      },
+    });
+    await retry;
+    assert.equal(plays, 1);
+    assert.deepEqual(element.srcObject.getTracks(), [track]);
+    element.play = async () => {
+      plays++;
+      throw new DOMException("gesture required", "NotAllowedError");
+    };
+    await assert.rejects(
+      attachment.retryPlayback(),
+      rejectedWith(ErrorCode.PlaybackBlocked),
+    );
+    const retiredRetry = blocked.retry;
+    // A remote lease can be stopped without dispatching an ended event.
+    track.stop();
+    await assert.rejects(retiredRetry(), rejectedWith(ErrorCode.Superseded));
+    assert.equal(plays, 2);
+    await assert.rejects(attachment.close(), (error) => error === closeFailure);
+    assert.equal(track.readyState, "ended");
+    assert.equal(element.srcObject, null);
+    assert.deepEqual(errors, []);
+    assert.equal(subscription.state().closed, false);
+  } finally {
+    for (const { resolve } of observations) resolve(undefined);
+    await attachment.close().catch(() => {});
+    await subscription.close();
+    await agent.close();
+  }
+}

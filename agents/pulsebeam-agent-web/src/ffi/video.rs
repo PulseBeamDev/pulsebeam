@@ -298,21 +298,7 @@ macro_rules! playback_output {
             pub async fn playback_output(&self) -> Result<Arc<$output>, WebAgentError> {
                 #[cfg(target_arch = "wasm32")]
                 {
-                    let observation = self
-                        .agent
-                        .runtime
-                        .observe_exact_media(self.owner)
-                        .await
-                        .map_err(|_| {
-                            if self.observer.state().closed {
-                                ErrorInfo::new(ErrorCode::Closed, "Media subscription is closed")
-                            } else {
-                                ErrorInfo::new(
-                                    ErrorCode::NotReady,
-                                    "Playback output is unavailable",
-                                )
-                            }
-                        })?;
+                    let observation = self.agent.runtime.observe_exact_media(self.owner).await?;
                     Ok(Arc::new($output {
                         output: playback::Output::new(observation)?,
                     }))
