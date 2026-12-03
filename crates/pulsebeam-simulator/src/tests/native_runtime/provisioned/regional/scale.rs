@@ -127,12 +127,21 @@ async fn exercise(
                 (frames + sample.frames, bytes + sample.bytes)
             })
     };
+    let counter = pulsebeam::sim_metrics::routing_counter;
     let delivery = async |stamp: Vec<u8>| {
+        let candidates = counter("fabric_data_drain_candidates");
+        let beyond_first = counter("fabric_data_drain_candidates_beyond_first");
         source.send(stamp.clone(), None).await?;
         let actual = tokio::time::timeout(WAIT, expect(&feed, &stamp))
             .await
             .context("established viewer lost delivery during room churn")??;
         anyhow::ensure!(actual == publication && viewer.snapshot().generation == Some(generation));
+        let candidates = counter("fabric_data_drain_candidates") - candidates;
+        let beyond_first = counter("fabric_data_drain_candidates_beyond_first") - beyond_first;
+        anyhow::ensure!(
+            candidates > 0 && beyond_first == 0,
+            "DATA drains should visit the bound receiver and no unrelated candidates: candidates={candidates}, beyond_first={beyond_first}"
+        );
         Ok::<(), anyhow::Error>(())
     };
     let mut first_room = 0;

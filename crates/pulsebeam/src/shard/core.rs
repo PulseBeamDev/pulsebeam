@@ -5055,6 +5055,15 @@ impl ShardExecution {
             let mut iter = self.runtime.fabric_destinations(source);
             std::array::from_fn(|_| iter.next())
         };
+        #[cfg(feature = "sim")]
+        {
+            let candidates = branches.iter().flatten().count();
+            crate::sim_metrics::record_routing_work("fabric_data_drain_candidates", candidates);
+            crate::sim_metrics::record_routing_work(
+                "fabric_data_drain_candidates_beyond_first",
+                candidates.saturating_sub(1),
+            );
+        }
         for (branch, destination) in branches.into_iter().flatten() {
             self.drain_fabric_data_branch(branch, destination, now);
         }
