@@ -1089,6 +1089,7 @@ impl NodeBuilder {
                     quic.as_ref().map(|_| quic_routes.clone()),
                     ice_aliases.clone(),
                     output,
+                    crate::shard::worker::LinkTransport::new(shard_id, frame_txs.clone(), clock_origin),
                 );
                 let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
                 let socket_id = shard_count.checked_add(shard_idx).context("socket service identity exhausted")?;

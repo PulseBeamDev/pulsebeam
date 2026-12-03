@@ -10,6 +10,11 @@ use crate::{
     quic_routes::{QuicRoutes, Routed},
 };
 
+use super::{
+    router::IngressTransport,
+    worker::{LinkTransport, ShardFrame},
+};
+
 pub(crate) enum SocketPacket {
     Rtc(RecvPacketBatch),
     Ice(IceTarget, RecvPacketBatch),
@@ -27,6 +32,7 @@ pub(crate) struct Classifier {
     routes: Option<QuicRoutes>,
     aliases: IceAliases,
     output: mailbox::Sender<SocketPacket>,
+    router: LinkTransport,
     rtc: Vec<RecvPacketBatch>,
 }
 
@@ -35,12 +41,39 @@ impl Classifier {
         routes: Option<QuicRoutes>,
         aliases: IceAliases,
         output: mailbox::Sender<SocketPacket>,
+        router: LinkTransport,
     ) -> Self {
         Self {
             routes,
             aliases,
             output,
+            router,
             rtc: Vec::with_capacity(net::BATCH_SIZE),
+        }
+    }
+
+    pub(super) fn publish(&self, packet: SocketPacket) {
+        let source_shard = self.router.shard_id;
+        match packet {
+            SocketPacket::Ice(target, batch) if target.address.shard() != source_shard => {
+                let destination = target.address.shard();
+                self.router.send_frame(
+                    destination,
+                    ShardFrame::Ingress {
+                        batch,
+                        address: target.address,
+                        connection: Some(target.connection),
+                        source_shard,
+                    },
+                );
+            }
+            SocketPacket::Native(target, datagram) if target.shard() != source_shard => {
+                self.router
+                    .send_frame(target.shard(), ShardFrame::QuicIngress { target, datagram });
+            }
+            packet => {
+                let _ = self.output.try_send(packet);
+            }
         }
     }
 }
@@ -86,16 +119,14 @@ impl UdpIngress for Classifier {
                     // Keep tuple and addressed input ordered at the mailbox.
                     rtc_remaining = rtc_remaining.saturating_sub(self.rtc.len().saturating_add(1));
                     publish_tuple(&self.output, &mut self.rtc);
-                    let _ = self
-                        .output
-                        .try_send(SocketPacket::Ice(target, RecvPacketBatch::single(datagram)));
+                    self.publish(SocketPacket::Ice(target, RecvPacketBatch::single(datagram)));
                 }
                 UdpDestination::Ice(None) => {
                     net::append_udp(&mut self.rtc, net::UdpMode::Scalar, datagram);
                 }
                 UdpDestination::Quic(target) => {
                     native_remaining = native_remaining.saturating_sub(1);
-                    let _ = self.output.try_send(SocketPacket::Native(
+                    self.publish(SocketPacket::Native(
                         target,
                         OwnedUdpDatagram::new(datagram),
                     ));

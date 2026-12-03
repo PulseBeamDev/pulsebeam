@@ -1223,10 +1223,22 @@ impl ShardCore {
     pub(super) fn on_socket_udp(
         &mut self,
         batch: net::RecvPacketBatch,
-        target: Option<crate::ice_aliases::Target>,
         router: &impl IngressTransport,
     ) {
-        self.execution.on_socket_udp(batch, target, router);
+        self.execution.on_socket_udp(batch, router);
+    }
+
+    pub(super) fn on_local_ice(
+        &mut self,
+        target: crate::ice_aliases::Target,
+        batch: net::RecvPacketBatch,
+    ) {
+        self.execution.on_owned_udp_batch(
+            batch,
+            target.address,
+            Some(target.connection),
+            self.execution.shard_id,
+        );
     }
 
     fn record_wan_capture_age(
@@ -5404,38 +5416,17 @@ impl ShardExecution {
         self.on_owned_udp_batch(batch, address, connection, self.shard_id);
     }
 
-    fn on_socket_udp(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        target: Option<crate::ice_aliases::Target>,
-        router: &impl IngressTransport,
-    ) {
-        let (address, connection) = match target {
-            Some(target) => (target.address, Some(target.connection)),
-            None => {
-                let Some(address) = self.registry.resolve_udp_tuple(batch.src) else {
-                    return;
-                };
-                (address, None)
-            }
+    fn on_socket_udp(&mut self, batch: net::RecvPacketBatch, router: &impl IngressTransport) {
+        let Some(address) = self.registry.resolve_udp_tuple(batch.src) else {
+            return;
         };
-        self.route_udp_batch(batch, address, connection, router);
-    }
-
-    fn route_udp_batch(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        address: NodeTransportAddress,
-        connection: Option<crate::entity::ConnectionId>,
-        router: &impl IngressTransport,
-    ) {
         if address.shard() != self.shard_id {
             router.send_frame(
                 address.shard(),
                 ShardFrame::Ingress {
                     batch,
                     address,
-                    connection,
+                    connection: None,
                     source_shard: self.shard_id,
                 },
             );
@@ -5444,7 +5435,7 @@ impl ShardExecution {
             crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
             return;
         }
-        self.on_owned_udp_batch(batch, address, connection, self.shard_id);
+        self.on_owned_udp_batch(batch, address, None, self.shard_id);
     }
 
     fn on_owned_udp_batch(
@@ -5454,8 +5445,9 @@ impl ShardExecution {
         connection: Option<crate::entity::ConnectionId>,
         source_shard: crate::id::ShardId,
     ) {
-        if connection
-            .is_some_and(|connection| self.registry.resolve_rtc(connection, address).is_none())
+        if address.shard() != self.shard_id
+            || connection
+                .is_some_and(|connection| self.registry.resolve_rtc(connection, address).is_none())
         {
             return;
         }
@@ -6792,56 +6784,6 @@ mod wrong_owner_tests {
         fn send_frame(&self, dst: ShardId, frame: ShardFrame) {
             self.frames.borrow_mut().push((dst, frame));
         }
-    }
-
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_datagram_for_another_shard_is_forwarded_to_its_owner() {
-        let shard = ShardId::new(0);
-        let (_writer, update_rx) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
-            shard,
-            4,
-            4,
-            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
-            update_rx,
-        );
-        let router = CaptureTransport {
-            frames: std::cell::RefCell::new(Vec::new()),
-        };
-        let foreign = TransportRoute::new(ShardId::new(3), 41);
-        let target = crate::ice_aliases::Target {
-            address: NodeTransportAddress::new(foreign, 9),
-            connection: crate::entity::ConnectionId::new(),
-        };
-        let data = stun_binding_request(
-            &IceUfrag::new(0, 0, pulsebeam_steer::WireIceToken::from_raw(5), 2).encode(),
-        );
-        let len = data.len();
-
-        core.on_socket_udp(
-            RecvPacketBatch {
-                src: "203.0.113.7:40000".parse().unwrap(),
-                dst: "198.51.100.1:3478".parse().unwrap(),
-                buf: data,
-                stride: len,
-                len,
-                transport: Transport::Udp(UdpMode::Scalar),
-                received_at: pulsebeam_runtime::net::ReceiveTime::now(),
-                ecn: None,
-                offset: 0,
-            },
-            Some(target),
-            &router,
-        );
-
-        let mut frames = router.frames.borrow_mut();
-        assert_eq!(frames.len(), 1);
-        let (dst, frame) = frames.pop().expect("wrong-owner ingress must be forwarded");
-        assert_eq!(dst, ShardId::new(3));
-        assert!(
-            matches!(frame, ShardFrame::Ingress { source_shard, address, connection: Some(connection), .. }
-            if source_shard == shard && address == target.address && connection == target.connection)
-        );
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

@@ -327,13 +327,25 @@ pub(crate) struct ShardContext {
     pub(crate) metrics: Arc<ShardMetrics>,
 }
 
-struct LinkTransport {
-    shard_id: ShardId,
+pub(crate) struct LinkTransport {
+    pub(super) shard_id: ShardId,
     frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
     clock_origin: Instant,
 }
 
 impl LinkTransport {
+    pub(crate) fn new(
+        shard_id: ShardId,
+        frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
+        clock_origin: Instant,
+    ) -> Self {
+        Self {
+            shard_id,
+            frame_txs,
+            clock_origin,
+        }
+    }
+
     fn enqueue(&self, dst: ShardId, ev: ShardFrame) -> bool {
         let Some(tx) = self.frame_txs.get(dst.index()) else {
             debug_assert!(
@@ -353,7 +365,10 @@ pub(crate) fn send_link_frame(
     ev: ShardFrame,
 ) -> bool {
     let (monotonic, wall) = match &ev {
-        ShardFrame::Ingress { batch, .. } => {
+        ShardFrame::Ingress { address, batch, .. } => {
+            if tx.local_delivery_tag() != Some(shard_tag(address.shard())) {
+                return false;
+            }
             (batch.received_at.monotonic, Some(batch.received_at.wall))
         }
         ShardFrame::QuicIngress { target, datagram } => {
@@ -447,7 +462,9 @@ pub(super) fn bind_received_frame(
             *address = destination;
             true
         }
-        ShardFrame::Ingress { .. } => true,
+        ShardFrame::Ingress { address, .. } => {
+            address.shard() == shard && received.tag == shard_tag(shard)
+        }
         ShardFrame::QuicIngress { target, .. } => {
             target.shard() == shard && received.tag == shard_tag(shard)
         }
@@ -614,11 +631,7 @@ impl ShardWorker {
         let shard_count = frame_txs.len();
         let mut core = ShardCore::new(shard_id, max_gso_segments, shard_count, wall, update_rx);
         core.set_global_clock(global_clock);
-        let router = LinkTransport {
-            shard_id,
-            frame_txs,
-            clock_origin,
-        };
+        let router = LinkTransport::new(shard_id, frame_txs, clock_origin);
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -929,16 +942,10 @@ impl ShardWorker {
                 };
                 received = received.saturating_add(1);
                 match packet {
-                    SocketPacket::Rtc(batch) => self.core.on_socket_udp(batch, None, &self.router),
-                    SocketPacket::Ice(target, batch) => {
-                        self.core.on_socket_udp(batch, Some(target), &self.router);
-                    }
+                    SocketPacket::Rtc(batch) => self.core.on_socket_udp(batch, &self.router),
+                    SocketPacket::Ice(target, batch) => self.core.on_local_ice(target, batch),
                     SocketPacket::Native(target, datagram) => {
-                        let shard = target.shard();
-                        if shard != self.router.shard_id {
-                            self.router
-                                .send_frame(shard, ShardFrame::QuicIngress { target, datagram });
-                        } else if let Some(quic) = &mut self.quic {
+                        if let Some(quic) = &mut self.quic {
                             quic.receive(target, datagram.as_received(), now);
                         }
                     }
@@ -1044,8 +1051,14 @@ mod tests {
 
     #[test]
     fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
-        use super::super::socket_ingress::{UdpDestination, classify_udp};
+        use super::super::socket_ingress::{
+            Classifier, SocketPacket, UdpDestination, classify_udp,
+        };
         use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
+        use crate::{
+            ice_aliases::{IceAliases, Target as IceTarget},
+            route::{NodeTransportAddress, TransportRoute},
+        };
         use pulsebeam_agent_quic::quiche_edge::ServerCid;
         use pulsebeam_link::{Destination, LinkControl, LinkTime};
         use std::num::NonZeroU64;
@@ -1067,11 +1080,14 @@ mod tests {
                 .unwrap();
             frame_txs.push(tx);
         }
-        let router = LinkTransport {
-            shard_id: ingress,
-            frame_txs,
-            clock_origin: now,
-        };
+        let router = LinkTransport::new(ingress, frame_txs.clone(), now);
+        let (local, mut local_inbox) = mailbox::bounded(core::num::NonZeroUsize::MIN);
+        let classifier = Classifier::new(
+            None,
+            IceAliases::new(),
+            local,
+            LinkTransport::new(ingress, frame_txs, now),
+        );
 
         let mut rtp = [0; 12];
         *rtp.first_mut().unwrap() = 0x80;
@@ -1132,11 +1148,60 @@ mod tests {
             target,
             datagram: OwnedUdpDatagram::new(rebound),
         };
+        let ice = IceTarget {
+            address: NodeTransportAddress::new(TransportRoute::new(owner, 9), 3),
+            connection: crate::entity::ConnectionId::new(),
+        };
+        classifier.publish(SocketPacket::Ice(ice, RecvPacketBatch::single(peer)));
         assert!(!router.enqueue(ingress, frame.clone()));
-        assert!(router.enqueue(owner, frame.clone()));
+        classifier.publish(SocketPacket::Native(target, OwnedUdpDatagram::new(rebound)));
         assert!((0..2048).any(|_| !router.enqueue(owner, frame.clone())));
+        assert!(local_inbox.try_recv().is_err());
+        let local_ice = IceTarget {
+            address: NodeTransportAddress::new(TransportRoute::new(ingress, 9), 3),
+            ..ice
+        };
+        classifier.publish(SocketPacket::Ice(local_ice, RecvPacketBatch::single(peer)));
+        assert!(
+            matches!(local_inbox.try_recv(), Ok(SocketPacket::Ice(target, batch))
+            if target == local_ice && batch.data() == peer.payload)
+        );
 
         let mut received = Vec::new();
+        assert_eq!(
+            receivers
+                .first_mut()
+                .unwrap()
+                .try_recv_batch(&mut received, 1),
+            0
+        );
+        assert_eq!(
+            receivers
+                .last_mut()
+                .unwrap()
+                .try_recv_batch(&mut received, 1),
+            1
+        );
+        let mut ice_frame = received.pop().unwrap();
+        assert!(!bind_received_frame(ingress, &mut ice_frame));
+        assert!(bind_received_frame(owner, &mut ice_frame));
+        let ShardFrame::Ingress {
+            address,
+            connection,
+            source_shard,
+            batch,
+        } = ice_frame.packet
+        else {
+            panic!("expected ICE ingress")
+        };
+        assert_eq!(address, ice.address);
+        assert_eq!(connection, Some(ice.connection));
+        assert_eq!(source_shard, ingress);
+        assert_eq!(batch.src, peer.source);
+        assert_eq!(batch.dst, peer.destination);
+        assert_eq!(batch.ecn, peer.ecn);
+        assert_eq!(batch.received_at, peer.received_at);
+        assert_eq!(batch.data(), peer.payload);
         assert_eq!(
             receivers
                 .last_mut()
