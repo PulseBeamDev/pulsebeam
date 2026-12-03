@@ -534,20 +534,33 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
             ..Limits::default()
         };
         let (service, bound, mut inbox) = start(limits).await;
+        let aliases = IceAliases::new();
+        let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
+        let target = crate::ice_aliases::Target {
+            address: address(1),
+            connection: ConnectionId::new(),
+        };
+        let (token, epoch) = writer.reserve(target, time::Instant::now()).unwrap();
+        assert!(writer.activate(target));
         let routing = Routing {
             cluster_id: 0,
             node_id: 0,
             shard_count: 1,
-            aliases: None,
+            aliases: Some(aliases),
         };
-        let valid = stun(address(1));
-        assert_eq!(routing.hint(&valid), Some(address(1)));
+        let valid = crate::ice_aliases::fixture_stun_request(pulsebeam_steer::IceUfrag::new(
+            0, 0, token, epoch,
+        ));
+        assert_eq!(
+            routing.candidate(&valid),
+            Some((target.address, Some(target.connection)))
+        );
         assert!(
             Routing {
                 cluster_id: 1,
                 ..routing.clone()
             }
-            .hint(&valid)
+            .candidate(&valid)
             .is_none()
         );
         assert!(
@@ -555,7 +568,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
                 node_id: 1,
                 ..routing.clone()
             }
-            .hint(&valid)
+            .candidate(&valid)
             .is_none()
         );
         assert!(
@@ -563,7 +576,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
                 shard_count: 0,
                 ..routing
             }
-            .hint(&valid)
+            .candidate(&valid)
             .is_none()
         );
         for excess_nulls in [false, true] {

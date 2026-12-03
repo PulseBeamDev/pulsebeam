@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::{ice_aliases::IceAliases, participant::batcher::Handoff, route::NodeTransportAddress};
+use crate::{
+    entity::ConnectionId, ice_aliases::IceAliases, participant::batcher::Handoff,
+    route::NodeTransportAddress,
+};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{
@@ -146,6 +149,7 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlowRoute {
     pub address: NodeTransportAddress,
+    pub connection: Option<ConnectionId>,
     pub id: TcpFlowId,
     pub local: SocketAddr,
     pub remote: SocketAddr,
@@ -307,6 +311,7 @@ pub(crate) fn fixture(
         TcpFlow {
             route: FlowRoute {
                 address,
+                connection: None,
                 id: next_flow_id().unwrap(),
                 local,
                 remote,
@@ -439,12 +444,12 @@ pub(crate) struct Routing {
 }
 
 impl Routing {
-    fn hint(&self, packet: &[u8]) -> Option<NodeTransportAddress> {
-        let address = if let Some(aliases) = &self.aliases {
-            aliases
+    fn candidate(&self, packet: &[u8]) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
+        let (address, connection) = if let Some(aliases) = &self.aliases {
+            let target = aliases
                 .resolve(self.cluster_id, self.node_id, packet)
-                .ok()??
-                .address
+                .ok()??;
+            (target.address, Some(target.connection))
         } else {
             #[cfg(test)]
             {
@@ -453,15 +458,18 @@ impl Routing {
                 if ufrag.cluster_id() != self.cluster_id || ufrag.node_id() != self.node_id {
                     return None;
                 }
-                NodeTransportAddress::new(
-                    crate::route::TransportRoute::from_raw(ufrag.token().get()),
-                    ufrag.epoch(),
+                (
+                    NodeTransportAddress::new(
+                        crate::route::TransportRoute::from_raw(ufrag.token().get()),
+                        ufrag.epoch(),
+                    ),
+                    None,
                 )
             }
             #[cfg(not(test))]
             return None;
         };
-        (address.shard().index() < self.shard_count).then_some(address)
+        (address.shard().index() < self.shard_count).then_some((address, connection))
     }
 }
 
@@ -646,9 +654,9 @@ async fn flow(
             }
         };
         let received_at = ReceiveTime::now();
-        let address = routing
-            .hint(&first)
-            .ok_or_else(|| io::Error::other("invalid first STUN route hint"))?;
+        let (address, connection) = routing
+            .candidate(&first)
+            .ok_or_else(|| io::Error::other("invalid first STUN route candidate"))?;
         let active = AdmissionPermit::new(
             active
                 .try_acquire_owned()
@@ -662,6 +670,7 @@ async fn flow(
             .clone();
         let route = FlowRoute {
             address,
+            connection,
             id,
             local,
             remote,

@@ -1269,7 +1269,7 @@ impl ShardCore {
                 if !self
                     .execution
                     .registry
-                    .accepts_tcp_bootstrap(route.address, &first_stun.packet) =>
+                    .accepts_tcp_bootstrap(route, &first_stun.packet) =>
             {
                 if let TcpIngress::Adopt { reply, .. } = event {
                     let _ = reply.send(false);

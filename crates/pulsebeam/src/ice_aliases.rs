@@ -272,6 +272,16 @@ impl IceAliasWriter {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_stun_request(ufrag: IceUfrag) -> Vec<u8> {
+    let mut packet = vec![0, 1, 0, 24, 0x21, 0x12, 0xa4, 0x42];
+    packet.resize(20, 0);
+    packet.extend_from_slice(&[0, 6, 0, 18]);
+    packet.extend_from_slice(&ufrag.encode_ascii());
+    packet.extend_from_slice(b":a\0\0");
+    packet
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{id::ShardId, route::TransportRoute};
@@ -284,13 +294,7 @@ mod tests {
     }
 
     fn stun((token, epoch): (WireIceToken, u16)) -> Vec<u8> {
-        let ufrag = IceUfrag::new(17, 19, token, epoch).encode_ascii();
-        let mut packet = vec![0, 1, 0, 24, 0x21, 0x12, 0xA4, 0x42];
-        packet.resize(20, 0);
-        packet.extend_from_slice(&[0, 6, 0, 18]);
-        packet.extend_from_slice(&ufrag);
-        packet.extend_from_slice(b":a\0\0");
-        packet
+        fixture_stun_request(IceUfrag::new(17, 19, token, epoch))
     }
 
     #[test]

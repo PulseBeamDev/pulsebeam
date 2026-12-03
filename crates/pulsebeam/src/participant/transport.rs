@@ -1608,6 +1608,7 @@ impl RtcDriver {
                     remote,
                     id,
                     address,
+                    ..
                 } = packet.route;
                 let Ok(length) = u16::try_from(packet.packet.len()) else {
                     return IngressResult::Received;

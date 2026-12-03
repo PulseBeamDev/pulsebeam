@@ -586,18 +586,20 @@ impl ParticipantRegistry {
 
     pub(super) fn accepts_tcp_bootstrap(
         &self,
-        address: NodeTransportAddress,
+        route: crate::ice_tcp::FlowRoute,
         packet: &[u8],
     ) -> bool {
         let Some(aliases) = &self.ice_aliases else {
-            return cfg!(test);
+            return cfg!(test) && route.connection.is_none();
         };
         aliases
             .resolve(0, 0, packet)
             .ok()
             .flatten()
             .is_some_and(|target| {
-                target.address == address && self.resolve_rtc(target.connection, address).is_some()
+                target.address == route.address
+                    && route.connection == Some(target.connection)
+                    && self.resolve_rtc(target.connection, route.address).is_some()
             })
     }
 
@@ -687,6 +689,42 @@ mod tests {
         assert_eq!(registry.resolve_connection(first), Some(first_handle));
         assert_eq!(registry.resolve_connection(second), Some(second_handle));
         assert!(registry.remove(first, second_transport).is_none());
+
+        let aliases = crate::ice_aliases::IceAliases::new();
+        let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
+        registry.set_ice_aliases(aliases);
+        let candidate = crate::ice_aliases::Target {
+            address: first_transport,
+            connection: first,
+        };
+        let (token, epoch) = writer
+            .reserve(candidate, pulsebeam_runtime::time::Instant::now())
+            .unwrap();
+        assert!(writer.activate(candidate));
+        let first_stun = crate::ice_aliases::fixture_stun_request(pulsebeam_steer::IceUfrag::new(
+            0, 0, token, epoch,
+        ));
+        let (flow, _writer) = crate::ice_tcp::fixture(
+            first_transport,
+            "127.0.0.1:3478".parse().unwrap(),
+            "127.0.0.1:5000".parse().unwrap(),
+            1,
+        );
+        let route = crate::ice_tcp::FlowRoute {
+            connection: Some(first),
+            ..flow.route
+        };
+        assert!(registry.accepts_tcp_bootstrap(route, &first_stun));
+        assert!(!registry.accepts_tcp_bootstrap(
+            crate::ice_tcp::FlowRoute {
+                connection: Some(second),
+                ..route
+            },
+            &first_stun
+        ));
+        writer.withdraw(candidate);
+        assert!(!registry.accepts_tcp_bootstrap(route, &first_stun));
+
         registry.retire_transport(first_transport);
         assert!(registry.resolve_transport(first_transport).is_none());
         let binding = registry.remove(first, first_transport).unwrap();
