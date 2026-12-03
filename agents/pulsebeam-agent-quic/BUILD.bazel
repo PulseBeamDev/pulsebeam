@@ -131,7 +131,7 @@ test_suite(name = "codec_interop", tests = ["//crates/pulsebeam-testdata:codec_i
 # Select native witnesses from their owning binaries without rebuilding or
 # running their unrelated protocol and topology cases.
 _QUIC_BINDING_WITNESSES = [
-    (":unit_tests", "transport::tests::control_frame_reports_only_full_write_and_keeps_original_partial_deadline"),
+    (":unit_tests", "transport::control::tests::control_frame_reports_only_full_write_and_keeps_original_partial_deadline"),
     (":unit_tests", "transport::framing::tests::a_lost_tail_expires_at_the_original_deadline_and_the_next_transfer_completes"),
     ("//crates/pulsebeam:unit_tests", "control::controller::replacement_tests::quic_issuance_pins_placement_without_committing_presence"),
     ("//crates/pulsebeam:unit_tests", "shard::core::fabric_tests::quic_data_ingress_fences_owner_association_and_binding_before_admission"),
@@ -236,7 +236,7 @@ rust_test(
     crate_features = ["executor", "portable-scalar"],
     aliases = aliases(normal = True, normal_dev = True),
     deps = all_crate_deps(normal_dev = True),
-    args = ["--exact", "executor::tests::portable_scalar_association_reaches_verified_admission"],
+    args = ["--exact", "executor::tests::portable::portable_scalar_association_admits_and_renews"],
     target_compatible_with = ["@platforms//os:linux"],
 )
 

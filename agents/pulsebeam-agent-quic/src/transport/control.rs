@@ -1,8 +1,5 @@
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use noq_proto::{Connection, Dir, ReadError, Side, StreamId, WriteError};
-
 use crate::{
     frame::{self, Decoder, Direction, Frame, Kind, Phase},
     quiche_driver::{ConnectionDriver, Error as QuicError},
@@ -29,7 +26,6 @@ struct Pending {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Frame(frame::Error),
-    UnexpectedStream,
     StreamRead,
     StreamWrite,
     PartialTimeout,
@@ -202,96 +198,5 @@ impl ControlFrames {
     }
 }
 
-/// Noq test peer adapter for the production control framing.
 #[cfg(test)]
-pub struct ControlStream {
-    id: StreamId,
-    frames: ControlFrames,
-}
-
-#[cfg(test)]
-impl ControlStream {
-    pub fn open(connection: &mut Connection) -> Result<Option<Self>, Error> {
-        if connection.side() != Side::Client {
-            return Err(Error::UnexpectedStream);
-        }
-        connection
-            .streams()
-            .open(Dir::Bi)
-            .map(|id| Self::new(id, Direction::Client))
-            .transpose()
-    }
-
-    /// Only call after validating the transport profile and before redemption.
-    pub fn accept(connection: &mut Connection) -> Result<Option<Self>, Error> {
-        if connection.side() != Side::Server || connection.streams().accept(Dir::Uni).is_some() {
-            return Err(Error::UnexpectedStream);
-        }
-        connection
-            .streams()
-            .accept(Dir::Bi)
-            .map(|id| Self::new(id, Direction::Server))
-            .transpose()
-    }
-
-    fn new(id: StreamId, outgoing: Direction) -> Result<Self, Error> {
-        if id.initiator() != Side::Client || id.index() != 0 {
-            return Err(Error::UnexpectedStream);
-        }
-        Ok(Self {
-            id,
-            frames: ControlFrames::new(outgoing),
-        })
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        self.frames.deadline()
-    }
-
-    pub fn read(
-        &mut self,
-        connection: &mut Connection,
-        phase: Phase,
-        now: Instant,
-    ) -> Result<Read, Error> {
-        self.frames.read_limit(now)?;
-        if connection.streams().accept(Dir::Bi).is_some()
-            || connection.streams().accept(Dir::Uni).is_some()
-        {
-            return Err(Error::UnexpectedStream);
-        }
-        let mut stream = connection.recv_stream(self.id);
-        let mut chunks = stream.read(true).map_err(|_| Error::StreamRead)?;
-        let result = (|| {
-            for _ in 0..READ_STEPS {
-                match chunks.next(self.frames.read_limit(now)?) {
-                    Ok(Some(chunk)) => {
-                        if let Some(frame) = self.frames.push(&chunk.bytes, phase, now)? {
-                            return Ok(Read::Frame(frame));
-                        }
-                    }
-                    Ok(None) => return self.frames.finish(),
-                    Err(ReadError::Blocked) => break,
-                    Err(ReadError::Reset(_)) => return Err(Error::StreamRead),
-                }
-            }
-            Ok(Read::Pending)
-        })();
-        let _ = chunks.finalize();
-        result
-    }
-
-    pub fn offer(&mut self, kind: Kind, body: &[u8], phase: Phase) -> Result<(), Error> {
-        self.frames.offer(kind, body, phase)
-    }
-
-    pub fn write(&mut self, connection: &mut Connection, now: Instant) -> Result<Write, Error> {
-        self.frames.write_with(now, |remaining| {
-            match connection.send_stream(self.id).write(remaining) {
-                Ok(count) => Ok(count),
-                Err(WriteError::Blocked) => Ok(0),
-                Err(_) => Err(Error::StreamWrite),
-            }
-        })
-    }
-}
+mod tests;

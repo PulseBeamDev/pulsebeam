@@ -35,6 +35,15 @@ fn datagram_capacity(capacity: Option<usize>) -> Result<(), DatagramAdmission> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn peer_datagram_capacity_is_an_admission_check_not_a_sizing_input() {
+    assert_eq!(datagram_capacity(None), Err(DatagramAdmission::Unsupported));
+    assert_eq!(datagram_capacity(Some(1149)), Err(DatagramAdmission::Size));
+    assert_eq!(datagram_capacity(Some(1150)), Ok(()));
+    assert_eq!(datagram_capacity(Some(1162)), Ok(()));
+}
+
 /// Dispatch an admitted association's DATAGRAM to the binding owner without
 /// copying its bytes. A frame prefix is not proof that the binding is live.
 pub enum NativeDatagram<'a> {
@@ -63,15 +72,6 @@ pub fn decode_native_datagram<T>(
 pub mod client;
 pub mod control;
 pub mod framing;
-#[cfg(test)]
-pub(crate) mod listener;
-#[cfg(test)]
-pub(crate) mod routing;
 pub mod server;
 pub mod server_tls;
 pub mod socket;
-
-#[cfg(test)]
-pub(crate) mod noq_peer;
-#[cfg(test)]
-mod tests;

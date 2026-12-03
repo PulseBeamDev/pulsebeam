@@ -396,11 +396,6 @@ impl Association {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn driver(&mut self) -> &mut ConnectionDriver<OutputAuthority> {
-        self.transport.connection()
-    }
-
     pub fn receive(&mut self, packet: ReceivedDatagram<'_>) {
         self.transport.receive(packet);
     }
@@ -903,6 +898,10 @@ mod tests {
     };
 
     pub(super) fn dial_effect() -> QuicAdmit {
+        dial().1
+    }
+
+    fn dial() -> (Agent, QuicAdmit) {
         let mut agent = Agent::new_quic(AgentConfig {
             endpoint: "https://api.example".into(),
             token: "token".into(),
@@ -920,147 +919,11 @@ mod tests {
         let Some(Effect::Quic(QuicEffect::Admit(admit))) = agent.next_effect() else {
             panic!("dial effect")
         };
-        admit
+        (agent, admit)
     }
 
     #[cfg(all(feature = "portable-scalar", not(feature = "sim")))]
-    #[tokio::test]
-    #[allow(
-        clippy::disallowed_types,
-        reason = "Noq and rustls require shared immutable TLS configuration"
-    )]
-    async fn portable_scalar_association_reaches_verified_admission() {
-        use std::sync::Arc;
-
-        use crate::{
-            records::{Accepted, encode_admit_result},
-            transport::{UDP_PAYLOAD_BYTES, listener::Listener, noq_peer, routing},
-        };
-        use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
-        use tokio::{net::UdpSocket, time};
-
-        let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-        let config = ClientTls::from_der([identity.cert.der()]).unwrap();
-        let tls = noq_peer::server_config(
-            vec![identity.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
-            Arc::new(DefaultTimeProvider),
-            Arc::new(noq_proto::StdSystemTime),
-            std::num::NonZeroUsize::MIN,
-        )
-        .unwrap();
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = server.local_addr().unwrap();
-        let mut admit = dial_effect();
-        admit.placement.port = NonZeroU16::new(address.port()).unwrap();
-        let dcid = routing::mint(0);
-        admit.placement.initial_dcid = dcid;
-        let generation = admit.generation;
-        let mut client = udp::UdpAssociation::connect(
-            time::Instant::now().into_std(),
-            address.ip(),
-            address.ip(),
-            config,
-            admit,
-        )
-        .await
-        .unwrap();
-        let client_work = async {
-            loop {
-                match client.progress(false, |_| None, |_| true).await.unwrap() {
-                    Some(Event::Core(QuicEvent::Accepted {
-                        generation: accepted,
-                        participant_id,
-                        ..
-                    })) => {
-                        assert_eq!(accepted, generation);
-                        assert_eq!(participant_id, "portable");
-                        break;
-                    }
-                    None => (),
-                    _ => panic!("portable client failed verified admission"),
-                }
-            }
-        };
-        let server_work = async {
-            let mut listener = Listener::on_shard(tls, 0).unwrap();
-            let mut bytes = [0; (UDP_PAYLOAD_BYTES as usize).saturating_add(1)];
-            let mut out = Vec::new();
-            let mut saw_initial = false;
-            loop {
-                let timer = async {
-                    if let Some(at) = listener.deadline() {
-                        time::sleep_until(time::Instant::from_std(at)).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
-                let packet = tokio::select! {
-                    received = server.recv_from(&mut bytes) => Some(received.unwrap()),
-                    () = timer => None,
-                };
-                let now = time::Instant::now().into_std();
-                if let Some((size, source)) = packet {
-                    assert!(size <= usize::from(UDP_PAYLOAD_BYTES));
-                    if !saw_initial {
-                        let header =
-                            quiche::Header::from_slice(&mut bytes[..size], dcid.len()).unwrap();
-                        assert_eq!(header.ty, quiche::Type::Initial);
-                        assert_eq!(header.dcid.as_ref(), &dcid);
-                        saw_initial = true;
-                    }
-                    if let Some(tx) = listener.receive(
-                        now,
-                        noq_proto::FourTuple::new(source, Some(address.ip())),
-                        None,
-                        &bytes[..size],
-                        &mut out,
-                    ) {
-                        server
-                            .send_to(&out[..tx.size], tx.destination)
-                            .await
-                            .unwrap();
-                    }
-                }
-                listener.begin_turn();
-                if let Some((_, Some(tx))) = listener.poll_one(now, &mut out, |_, peer| {
-                    if let Some(body) = peer.take_admit(now).unwrap() {
-                        assert_eq!(Admit::decode(&body).unwrap().token, "token");
-                        let accepted = encode_admit_result(Ok(Accepted {
-                            fabric: FabricOffer::CURRENT,
-                            connection: [0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1],
-                            participant: "portable",
-                            room: None,
-                            capabilities: &[],
-                        }))
-                        .unwrap();
-                        let control = peer.control.as_mut().unwrap();
-                        control
-                            .offer(Kind::AdmitResult, &accepted, Phase::Bootstrap)
-                            .unwrap();
-                        assert!(matches!(
-                            control.write(&mut peer.connection, now).unwrap(),
-                            Write::Admitted { .. }
-                        ));
-                        assert!(peer.finish_admission());
-                    }
-                }) {
-                    server
-                        .send_to(&out[..tx.size], tx.destination)
-                        .await
-                        .unwrap();
-                }
-            }
-        };
-        time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                () = client_work => (),
-                () = server_work => unreachable!(),
-            }
-        })
-        .await
-        .unwrap();
-    }
+    mod portable;
 
     #[test]
     fn expired_placement_does_not_start_transport() {

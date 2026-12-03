@@ -5,14 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-use noq_proto::Connection;
 use pulsebeam_core::fabric::packet::MAX_PACKET_BYTES;
 
 use crate::records::{PacketFrame, PacketFraming};
 
-#[cfg(test)]
-use super::noq_peer::PacketScheduler;
 use super::{APPLICATION_DATAGRAM_BYTES, DatagramAdmission};
 
 const MAX_ACTIVE: usize = 4;
@@ -94,18 +90,6 @@ impl Sender {
             sliced: None,
         });
         Ok(())
-    }
-
-    /// Offer at most one DATAGRAM. The scheduler checks Noq admission but
-    /// does not influence this binding's fixed Whole/Slice boundaries.
-    #[cfg(test)]
-    pub(super) fn offer(
-        &mut self,
-        scheduler: &mut PacketScheduler,
-        connection: &mut Connection,
-        now: Instant,
-    ) -> Result<SendProgress, SendError> {
-        self.offer_with(now, |bytes| scheduler.offer(connection, bytes))
     }
 
     /// Encode and offer one fragment without coupling the binding to a QUIC engine.

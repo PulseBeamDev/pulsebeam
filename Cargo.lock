@@ -4099,8 +4099,6 @@ name = "pulsebeam-agent-quic"
 version = "0.3.2"
 dependencies = [
  "boring",
- "bytes",
- "noq-proto",
  "pulsebeam-agent-core",
  "pulsebeam-core",
  "pulsebeam-proto",

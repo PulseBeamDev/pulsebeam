@@ -3,7 +3,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
     frame::{Direction, Kind, Phase},
-    quiche_edge::{Decision, Route, ServerCid, ServerEdge},
+    quiche_edge::{Decision, Route, ServerCid, ServerEdge, dispatch},
     records::{Accepted, Admit, Datagram, DatagramKind, encode_admit_result},
     transport::{
         DatagramAdmission, NativeDatagram,
@@ -75,9 +75,16 @@ impl Link {
         };
         let now = Instant::now();
         self.wire.push((now, Side::Client, peer, bytes.len()));
-        if let Some((_, server)) = self.server.as_mut() {
-            // The witness has a single registered lifetime; production must
-            // resolve the exact live CID before calling this owner boundary.
+        if let Some((initial_cid, server)) = self.server.as_mut() {
+            let cid = dispatch::destination(&bytes)
+                .filter(|destination| destination.live)
+                .and_then(|destination| ServerCid::parse(destination.cid))
+                .ok_or("missing live destination CID")?;
+            assert_eq!(self.edge.live_target(cid, route.ingress), Some(14));
+            if route.peer != self.initial_route.peer {
+                assert_ne!(cid, *initial_cid, "rebinding must use the rotated CID");
+            }
+            assert!(bytes.len() <= MTU);
             server.receive(now, route, &mut bytes);
             return Ok(());
         }
@@ -182,11 +189,18 @@ fn endpoint_payload(frame: NativeDatagram<'_>) -> Option<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Scenario {
+    StalledRedemption,
+    Rebind,
+    FailedRebind,
+}
+
 #[allow(
     clippy::unwrap_used,
     reason = "fixture assertions fail the qualification test"
 )]
-async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result {
+async fn witness(credentials: Rc<Credentials>, scenario: Scenario) -> Result {
     let mut link = Link::new(&credentials)?;
     link.until("TLS handshake", |link| {
         link.client.is_established() && link.server().application_ready()
@@ -202,7 +216,7 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
     let payload = Datagram {
         kind: DatagramKind::Rtcp,
         binding: NonZeroU16::MIN,
-        payload: b"bound-data",
+        payload: &[0x73; APPLICATION_DATAGRAM_BYTES - 3],
     };
     assert_eq!(
         link.server().offer_datagram(Datagram { ..payload }),
@@ -230,6 +244,18 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
     assert!(result.is_some_and(|body| body == admit));
     assert!(link.server().take_admit(Instant::now()).unwrap().is_none());
     assert_eq!(link.server().peer_fabric(), Some(FabricOffer::CURRENT));
+    if matches!(scenario, Scenario::StalledRedemption) {
+        let after = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .ok_or("admission deadline")?;
+        link.server().tick(after);
+        assert!(link.server().is_closing());
+        assert!(!link.server().finish_admission());
+        assert!(link.server().take_admit(after).unwrap().is_none());
+        return link
+            .until("stalled redemption close", |link| link.client.is_closing())
+            .await;
+    }
     let accepted = encode_admit_result(Ok(Accepted {
         connection: [7; 16],
         fabric: FabricOffer::CURRENT,
@@ -276,6 +302,7 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
     assert!(reply.is_some_and(|frame| frame.kind == Kind::AdmitResult && frame.body == accepted));
     let mut scratch = [0; APPLICATION_DATAGRAM_BYTES];
     let expected = payload.encode(APPLICATION_DATAGRAM_BYTES).unwrap();
+    assert_eq!(expected.len(), APPLICATION_DATAGRAM_BYTES);
     let mut read = None;
     link.until("server DATAGRAM delivery", |link| {
         read = link.client.read_datagram(&mut scratch).ok();
@@ -324,12 +351,17 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
         .offer_control(Kind::ServerState, b"staged-before-rebind")
         .unwrap();
     link.client.migrate_source(candidate.peer)?;
-    control(
-        &mut link.client,
-        Kind::ClientState,
-        b"candidate-input",
-        Phase::Admitted,
-    )?;
+    let mut coalesced = Vec::new();
+    for (kind, body) in [
+        (Kind::ClientState, b"candidate-input".as_slice()),
+        (Kind::Close, &[]),
+    ] {
+        coalesced.extend(
+            pulsebeam_agent_quic::frame::encode(kind, body, Direction::Client, Phase::Admitted)
+                .unwrap(),
+        );
+    }
+    assert_eq!(link.client.write_control(&coalesced)?, coalesced.len());
     link.client.send_datagram(&expected)?;
     for _ in 0..25 {
         // Do not deliver server output yet. No PATH_RESPONSE to the server's
@@ -365,7 +397,7 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
         Err(DatagramAdmission::Full)
     );
 
-    if fail_validation {
+    if matches!(scenario, Scenario::FailedRebind) {
         let after = Instant::now()
             .checked_add(Duration::from_secs(6))
             .ok_or("path deadline")?;
@@ -404,6 +436,16 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
         if let Read::Frame(frame) = link.server().read_control(Instant::now()).unwrap() {
             assert_eq!(frame.kind, Kind::ClientState);
             assert_eq!(frame.body, b"candidate-input");
+            // The next complete frame is already readable without another UDP wake.
+            assert!(link.server().control_readable());
+            assert!(matches!(
+                link.server().read_control(Instant::now()),
+                Ok(Read::Frame(close)) if close.kind == Kind::Close && close.body.is_empty()
+            ));
+            assert!(matches!(
+                link.server().read_control(Instant::now()),
+                Ok(Read::Pending)
+            ));
             state = true;
         }
         if let Some(result) = link.server().read_native_datagram(endpoint_payload) {
@@ -432,7 +474,11 @@ async fn witness(credentials: Rc<Credentials>, fail_validation: bool) -> Result 
 fn admitted_server_port_gates_application_io_until_authenticated_path_validation() -> Result {
     let _clock = SimClocksGuard::init();
     let credentials = Rc::new(Credentials::generate()?);
-    for fail_validation in [false, true] {
+    for scenario in [
+        Scenario::StalledRedemption,
+        Scenario::Rebind,
+        Scenario::FailedRebind,
+    ] {
         let mut sim = turmoil::Builder::new()
             .rng_seed(307)
             .simulation_duration(Duration::from_secs(8))
@@ -440,7 +486,7 @@ fn admitted_server_port_gates_application_io_until_authenticated_path_validation
             .build();
         let credentials = credentials.clone();
         sim.client("server-port", async move {
-            witness(credentials, fail_validation).await
+            witness(credentials, scenario).await
         });
         sim.run()?;
     }

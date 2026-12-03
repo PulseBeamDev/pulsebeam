@@ -46,8 +46,9 @@ unsafe extern "C" fn tls_time(_: *const boring_sys::SSL, out: *mut boring_sys::t
 }
 
 const SERVER_NAME: &str = "server.example.test";
-const SERVER_CID: &[u8] = b"server-0";
-const SERVER_ALIAS: &[u8] = b"server-1";
+const SERVER_CID: &[u8; quiche::MAX_CONN_ID_LEN] = b"qualification-srv-00";
+const SERVER_ALIAS: &[u8; quiche::MAX_CONN_ID_LEN] = b"qualification-srv-01";
+const CLIENT_CID: &[u8; quiche::MAX_CONN_ID_LEN] = b"qualification-cli-00";
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
 const TICK: Duration = Duration::from_millis(1);
 const DATAGRAM: &[u8] = &[0x73; APPLICATION_DATAGRAM_BYTES];
@@ -59,6 +60,7 @@ enum Case {
     WrongIssuer,
     Expired,
     WrongAlpn,
+    NoDatagrams,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +477,11 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     };
     let first = peer.recv(initial, info);
     let handshake = peer.handshake(first).await?;
+    if case == Case::NoDatagrams {
+        assert_eq!(handshake, Handshake::Established);
+        assert_eq!(peer.conn.datagram_capacity(), None);
+        return Ok(());
+    }
     if case != Case::LostInitial {
         assert_ne!(
             handshake,
@@ -624,16 +631,21 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     Ok(())
 }
 
-// Only the non-PulseBeam peer uses raw quiche: the driver's ALPN cannot be
-// overridden. The server still exercises the driver and its TLS close output.
+// Raw quiche exercises peers outside the profile without weakening driver configuration.
 async fn incompatible_client(
+    case: Case,
     udp: &mut UdpSocket,
     tls: SslContextBuilder,
     remote: SocketAddr,
     trace: &Trace,
 ) -> turmoil::Result {
     let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls)?;
-    config.set_application_protos(&[b"unsupported"])?;
+    let alpn = if case == Case::WrongAlpn {
+        b"unsupported".as_slice()
+    } else {
+        pulsebeam_agent_quic::transport::ALPN
+    };
+    config.set_application_protos(&[alpn])?;
     config.set_max_send_udp_payload_size(MTU);
     let mut conn = quiche::connect(
         Some(SERVER_NAME),
@@ -658,6 +670,10 @@ async fn incompatible_client(
                 Err(error) => return Err(error.into()),
             }
         }
+        if conn.is_established() {
+            assert_eq!(case, Case::NoDatagrams);
+            return Ok(());
+        }
         // The server can send an ACK before its TLS CONNECTION_CLOSE.
         let (len, info) = recv_udp(udp, &mut packet).await?;
         match conn.recv(
@@ -667,7 +683,6 @@ async fn incompatible_client(
             Ok(_) | Err(quiche::Error::Done) => (),
             Err(error) => return Err(error.into()),
         }
-        assert!(!conn.is_established());
     }
     let error = conn.peer_error().ok_or("expected TLS alert")?;
     assert!(!error.is_app && !conn.is_established());
@@ -688,13 +703,13 @@ async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     };
     let tls = credentials.tls(Side::Client, case, verified)?;
     let remote = SocketAddr::new(turmoil::lookup("server"), 4433);
-    if case == Case::WrongAlpn {
-        return incompatible_client(&mut udp, tls, remote, &trace).await;
+    if matches!(case, Case::WrongAlpn | Case::NoDatagrams) {
+        return incompatible_client(case, &mut udp, tls, remote, &trace).await;
     }
     let conn = ConnectionDriver::connect(
         &mut ClientConfig::new(tls)?,
         name,
-        &ConnectionId::from_ref(b"client-0"),
+        &ConnectionId::from_ref(CLIENT_CID),
         udp.local_addr(),
         remote,
     )?;
@@ -863,6 +878,13 @@ fn lost_initial_pto_and_live_send_preserve_authenticated_connection() -> Result 
         ]
     );
     assert_eq!(run(Case::LostInitial, &credentials)?, transcript);
+    Ok(())
+}
+
+#[test]
+fn authenticated_peer_without_datagrams_has_no_datagram_capacity() -> Result {
+    let credentials = Rc::new(Credentials::generate()?);
+    run(Case::NoDatagrams, &credentials)?;
     Ok(())
 }
 
