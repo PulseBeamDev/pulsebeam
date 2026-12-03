@@ -121,14 +121,8 @@ enum RtcPromotion {
     },
 }
 
-struct WhipSource {
-    handle: FabricSourceHandle,
-    authority: crate::participant::media_authority::MediaAuthority,
-}
-
 struct WhepRoute {
     binding: WhepBinding,
-    authority: crate::participant::media_authority::MediaAuthority,
     branch: Option<FabricLocalBranch>,
     pending: Option<PendingWhepAdmission>,
 }
@@ -150,7 +144,7 @@ struct RegisteredRtc {
     pending_output: Option<Box<RtcOutput>>,
     udp_ticket: Option<Handoff>,
     tcp_ticket: Option<(crate::ice_tcp::FlowRoute, Handoff)>,
-    whip: Option<WhipSource>,
+    authority: crate::participant::media_authority::MediaAuthority,
     whep: Option<WhepRoute>,
 }
 
@@ -159,12 +153,15 @@ impl RegisteredRtc {
         !self.retiring && !self.joined && !self.link.is_stopped()
     }
 
-    fn authorizes_whip(&self, source: FabricSourceHandle) -> bool {
-        self.is_live()
-            && self
-                .whip
-                .as_ref()
-                .is_some_and(|whip| whip.handle == source && whip.authority.authorizes_now())
+    fn authorizes_io(&self) -> bool {
+        self.is_live() && self.authority.authorizes_now()
+    }
+
+    fn authorizes_source(&self, runtime: &ShardRuntime, source: FabricSourceHandle) -> bool {
+        self.authorizes_io()
+            && runtime
+                .rtc_publisher_authority(source, self.who.handle)
+                .is_some_and(crate::participant::media_authority::MediaAuthority::authorizes_now)
     }
 
     fn active_writer(&self) -> Option<&crate::ice_tcp::WriterRetirement> {
@@ -1538,7 +1535,13 @@ impl ShardExecution {
             .registry
             .resolve_mut(handle)
             .is_some_and(|owner| match promotion {
-                RtcPromotion::Whip(source) => owner.can_register_whip_publisher(source),
+                RtcPromotion::Whip(source) => {
+                    owner.can_register_whip_publisher(source)
+                        && self
+                            .runtime
+                            .rtc_publisher_authority(source, handle)
+                            .is_some()
+                }
                 RtcPromotion::Whep { binding, branch } => {
                     self.runtime.fabric_handoff_owner(branch, handle).is_some()
                         && owner.can_register_whep(binding.publication, branch, binding.profile)
@@ -1571,46 +1574,28 @@ impl ShardExecution {
             .global_clock
             .as_ref()
             .map(|clock| clock.snapshot().clone());
-        let whip = match promotion {
-            RtcPromotion::Whip(source) => {
-                let Some(authority) = self
-                    .runtime
-                    .rtc_publisher_authority(source, handle)
-                    .cloned()
-                else {
-                    return;
-                };
-                Some(WhipSource {
-                    handle: source,
-                    authority,
-                })
-            }
-            RtcPromotion::Whep { .. } => None,
-        };
-        let mut whep = None;
-        let Ok((link, join)) = RtcLink::register(
+        let Ok((link, join, authority)) = RtcLink::register(
             &path.registrar,
             path.worker,
             who,
             clock,
             path.to_shard.clone(),
             || {
-                if let RtcPromotion::Whep { binding, branch } = promotion {
-                    let authority = self
-                        .registry
-                        .resolve_mut(handle)?
-                        .acquire_whep_authority()?;
-                    whep = Some(WhepRoute {
-                        binding,
-                        authority,
-                        branch: Some(branch),
-                        pending: None,
-                    });
-                }
-                self.registry.take_rtc_for_registration(handle)
+                let owner = self.registry.resolve_mut(handle)?;
+                let authority = owner.acquire_rtc_authority()?;
+                let connection = self.registry.take_rtc_for_registration(handle)?;
+                Some((connection, authority))
             },
         ) else {
             return;
+        };
+        let whep = match promotion {
+            RtcPromotion::Whip(_) => None,
+            RtcPromotion::Whep { binding, branch } => Some(WhepRoute {
+                binding,
+                branch: Some(branch),
+                pending: None,
+            }),
         };
         self.timers.cancel(handle);
         path.joins.track(who, join);
@@ -1626,7 +1611,7 @@ impl ShardExecution {
                 pending_output: None,
                 udp_ticket: None,
                 tcp_ticket: None,
-                whip,
+                authority,
                 whep,
             },
         );
@@ -1937,13 +1922,16 @@ impl ShardExecution {
             Some(FabricOwner::Local(publisher)) => {
                 let source = handoff.branch.source();
                 if let Some(owner) = registered.and_then(|owners| owners.get(publisher)) {
-                    owner.authorizes_whip(source)
-                } else if let Some(authority) = runtime.rtc_publisher_authority(source, publisher) {
-                    authority.authorizes_now()
+                    owner.authorizes_source(runtime, source)
                 } else {
-                    registry
-                        .resolve_mut(publisher)
-                        .is_some_and(|owner| owner.fabric_source_authorized(source))
+                    runtime
+                        .rtc_publisher_authority(source, publisher)
+                        .is_none_or(
+                            crate::participant::media_authority::MediaAuthority::authorizes_now,
+                        )
+                        && registry
+                            .resolve_mut(publisher)
+                            .is_some_and(|owner| owner.fabric_source_authorized(source))
                 }
             }
             Some(FabricOwner::Shard(_) | FabricOwner::Network) => true,
@@ -1953,15 +1941,16 @@ impl ShardExecution {
             return false;
         }
         if let Some(owner) = registered.and_then(|owners| owners.get(receiver)) {
-            return owner.is_live()
+            return owner.authorizes_io()
                 && owner.who.handle == receiver
                 && (owner.udp_ticket == Some(handoff)
                     || owner.tcp_ticket.is_some_and(|(route, ticket)| {
                         route.address == handoff.destination && ticket == handoff
                     }))
-                && owner.whep.as_ref().is_some_and(|whep| {
-                    whep.branch == Some(handoff.branch) && whep.authority.authorizes_now()
-                });
+                && owner
+                    .whep
+                    .as_ref()
+                    .is_some_and(|whep| whep.branch == Some(handoff.branch));
         }
         registry.resolve_mut(receiver).is_some_and(|receiver| {
             receiver.fabric_io_authorized()
@@ -3039,11 +3028,7 @@ impl ShardExecution {
             .as_ref()
             .and_then(|path| path.owners.get(publisher))
         {
-            return owner.is_live()
-                && owner
-                    .whip
-                    .as_ref()
-                    .is_some_and(|whip| whip.authority.authorizes_now());
+            return owner.authorizes_io() && owner.whep.is_none();
         }
         self.fabric_io_authorized(publisher)
     }
@@ -3824,18 +3809,24 @@ impl ShardExecution {
                         .quic_owner_authorized(publisher, association, now)
                 });
         }
-        if let Some(authority) = self.runtime.rtc_publisher_authority(source, publisher) {
-            let owner = self
-                .registered_rtc_path
-                .as_ref()
-                .and_then(|path| path.owners.get(publisher));
-            if !authority.authorizes_now()
-                || owner.is_some_and(|owner| !owner.authorizes_whip(source))
-            {
-                self.runtime.fence_local_fabric_source(source, publisher);
-                return false;
+        if let Some(owner) = self
+            .registered_rtc_path
+            .as_ref()
+            .and_then(|path| path.owners.get(publisher))
+        {
+            if owner.authorizes_source(&self.runtime, source) {
+                return true;
             }
-            return true;
+            self.runtime.fence_local_fabric_source(source, publisher);
+            return false;
+        }
+        if self
+            .runtime
+            .rtc_publisher_authority(source, publisher)
+            .is_some_and(|authority| !authority.authorizes_now())
+        {
+            self.runtime.fence_local_fabric_source(source, publisher);
+            return false;
         }
         if !self.fabric_io_authorized(publisher) {
             self.runtime.retire_fabric_participant(publisher);
@@ -4519,7 +4510,7 @@ impl ShardExecution {
         };
         let binding = whep.binding;
         let previous = whep.branch;
-        if binding.publication != publication || !whep.authority.authorizes_now() {
+        if binding.publication != publication || !self.fabric_io_authorized(destination) {
             return true;
         }
         let Some(source) = self.runtime.fabric_source_for_track(track) else {
@@ -5016,8 +5007,9 @@ impl ShardExecution {
                 && registry.enqueue_quic_publisher_refresh(publisher, source, ssrc, now);
         }
         if let Some(owner) = rtc.and_then(|path| path.owners.get(publisher)) {
-            let delivered = owner.authorizes_whip(source)
-                && owner.link.send(RtcControl::Refresh { source, ssrc });
+            // The registered connection checks the exact source and SSRC before requesting RTCP.
+            let delivered =
+                owner.authorizes_io() && owner.link.send(RtcControl::Refresh { source, ssrc });
             #[cfg(feature = "sim")]
             if delivered {
                 crate::sim_metrics::record_routing_counter("rtc_whip_refresh_routed");
@@ -5056,11 +5048,7 @@ impl ShardExecution {
         participant: ParticipantHandle,
     ) -> bool {
         if let Some(owner) = registered.and_then(|path| path.owners.get(participant)) {
-            return owner.is_live()
-                && owner
-                    .whep
-                    .as_ref()
-                    .is_some_and(|whep| whep.authority.authorizes_now());
+            return owner.authorizes_io() && owner.whep.is_some();
         }
         registry
             .resolve_mut(participant)

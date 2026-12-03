@@ -650,7 +650,9 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     let mut retained = Some(probe());
     assert_eq!(
         registrar
-            .try_register_on_with(0, || retained.take().unwrap())
+            .try_register_on_prepared_with_output(0, || {
+                Ok((retained.take().unwrap(), "owner metadata"))
+            })
             .unwrap_err()
             .kind(),
         io::ErrorKind::WouldBlock
@@ -674,9 +676,12 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     first.wait_started().await.unwrap();
 
     let clone = registrar.clone();
-    let second = clone
-        .try_register_on_with(0, || retained.take().unwrap())
+    let (second, output) = clone
+        .try_register_on_prepared_with_output(0, || {
+            Ok((retained.take().unwrap(), "owner metadata"))
+        })
         .unwrap();
+    assert_eq!(output, "owner metadata");
     assert!(retained.is_none());
     assert_eq!(second.id(), usize::MAX - 1);
     let second_command = incoming.try_recv().unwrap();

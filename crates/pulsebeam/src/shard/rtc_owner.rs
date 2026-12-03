@@ -19,6 +19,7 @@ use crate::{
         Connection, ConnectionTurn, ParticipantInput,
         batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
+        media_authority::MediaAuthority,
         transport::{PreparedHandoff, RtcIngress, RtcWriteResult},
     },
 };
@@ -118,43 +119,46 @@ impl RtcLink {
         who: ParticipantBinding,
         clock: Option<Snapshot>,
         output: mailbox::Sender<RtcMessage>,
-        take: impl FnOnce() -> Option<Connection>,
-    ) -> io::Result<(Self, RunnableJoin)> {
+        take: impl FnOnce() -> Option<(Connection, MediaAuthority)>,
+    ) -> io::Result<(Self, RunnableJoin, MediaAuthority)> {
         let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
         let (control, commands) = mailbox::bounded(INPUT_CAPACITY);
         // RTC offers at most one protected handoff at a time.
         let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
         let (recycle, return_path) = mailbox::bounded(NonZeroUsize::MIN);
         let stop = CancellationToken::new();
-        let mut writers = Vec::new();
-        let registration = registrar.try_register_on_prepared(worker, || {
-            let connection = take()
-                .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
-            writers = connection.tcp_writers();
-            Ok(RtcOwner {
-                connection,
-                inbox,
-                commands,
-                write_results,
-                return_path,
-                output,
-                batch: Some(Box::new(RtcOutput {
-                    who,
-                    events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
-                    rtp: Vec::new(),
-                    udp: OwnedPacketQueue::with_capacity(1),
-                    ticket: None,
-                    admission: None,
-                    tcp: None,
-                    write_completion: None,
-                    terminal: false,
-                })),
-                clock,
-                stop: stop.clone(),
-                wake: Some(Instant::now()),
-                exited: false,
-            })
-        })?;
+        let (registration, (authority, writers)) =
+            registrar.try_register_on_prepared_with_output(worker, || {
+                let (connection, authority) = take()
+                    .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
+                let writers = connection.tcp_writers();
+                Ok((
+                    RtcOwner {
+                        connection,
+                        inbox,
+                        commands,
+                        write_results,
+                        return_path,
+                        output,
+                        batch: Some(Box::new(RtcOutput {
+                            who,
+                            events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
+                            rtp: Vec::new(),
+                            udp: OwnedPacketQueue::with_capacity(1),
+                            ticket: None,
+                            admission: None,
+                            tcp: None,
+                            write_completion: None,
+                            terminal: false,
+                        })),
+                        clock,
+                        stop: stop.clone(),
+                        wake: Some(Instant::now()),
+                        exited: false,
+                    },
+                    (authority, writers),
+                ))
+            })?;
         Ok((
             Self {
                 ingress,
@@ -165,6 +169,7 @@ impl RtcLink {
                 writers,
             },
             registration.into_join(),
+            authority,
         ))
     }
 

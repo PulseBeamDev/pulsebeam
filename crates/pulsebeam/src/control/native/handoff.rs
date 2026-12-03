@@ -54,7 +54,7 @@ pub(crate) struct Opened {
     pub at: Instant,
 }
 
-// One control-rate wake/failure/cutoff word, never touched by media or topic forwarding.
+// One connection-local wake/failure/cutoff word.
 #[expect(
     clippy::disallowed_types,
     reason = "Independent per-connection native control readiness state, not packet state or a multi-atomic snapshot"
@@ -67,11 +67,24 @@ struct Readiness {
 
 #[expect(
     clippy::disallowed_types,
-    reason = "Two lifetime owners of one connection-local control wake word; cloned only at connection construction, never per message or packet"
+    reason = "Connection-local control readiness and cutoff shared by its lifetime owners, never cloned per message or packet"
 )]
 type Signal = std::sync::Arc<Readiness>;
 
+#[derive(Clone)]
+pub(crate) struct ExecutionAuthority(Signal);
+
+impl ExecutionAuthority {
+    pub(crate) fn is_live(&self) -> bool {
+        !self.0.execution_stopped()
+    }
+}
+
 impl Readiness {
+    fn execution_stopped(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0
+    }
+
     fn notify(&self) -> bool {
         let previous = self.state.fetch_or(READY, Ordering::AcqRel);
         if previous & FAILED != 0 {
@@ -294,7 +307,11 @@ impl EndpointHandoff {
     }
 
     pub(crate) fn execution_stopped(&self) -> bool {
-        self.signal.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0
+        self.signal.execution_stopped()
+    }
+
+    pub(crate) fn execution_authority(&self) -> ExecutionAuthority {
+        ExecutionAuthority(self.signal.clone())
     }
 
     pub(crate) fn commands_pending(&mut self) -> bool {

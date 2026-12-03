@@ -515,6 +515,16 @@ impl RunnableRegistrar {
         worker: usize,
         prepare: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<RunnableRegistration> {
+        self.try_register_on_prepared_with_output(worker, || Ok((prepare()?, ())))
+            .map(|(registration, ())| registration)
+    }
+
+    /// Return the old owner's preparation metadata with the registration.
+    pub fn try_register_on_prepared_with_output<R: RunnableService, T>(
+        &self,
+        worker: usize,
+        prepare: impl FnOnce() -> io::Result<(R, T)>,
+    ) -> io::Result<(RunnableRegistration, T)> {
         let worker = self.workers.get(worker).ok_or_else(unknown_worker)?;
         if self.shutdown.is_cancelled() {
             return Err(admission_stopped());
@@ -530,7 +540,8 @@ impl RunnableRegistrar {
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
-        let (task, join) = RunnableTask::new(prepare()?);
+        let (runnable, output) = prepare()?;
+        let (task, join) = RunnableTask::new(runnable);
         let (ready, started) = oneshot::channel();
         command.send(Command::Start {
             id,
@@ -538,7 +549,7 @@ impl RunnableRegistrar {
             slot,
             ready,
         });
-        Ok(RunnableRegistration::new(id, started, join))
+        Ok((RunnableRegistration::new(id, started, join), output))
     }
 }
 

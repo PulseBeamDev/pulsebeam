@@ -328,7 +328,7 @@ pub struct Connection {
     renewal_pending: bool,
     authorization_expiry: Option<pulsebeam_core::auth::AuthorizationExpiry>,
     authorization_revision: u64,
-    whep_grant: Option<MediaGrant>,
+    rtc_grant: Option<MediaGrant>,
     last_slow_poll: Instant,
     pub(crate) scope: entity::ConnectionScope,
 }
@@ -380,7 +380,7 @@ impl Connection {
             renewal_pending: false,
             authorization_expiry: cfg.authorization_expiry,
             authorization_revision: u64::from(cfg.authorization_expiry.is_some()),
-            whep_grant: None,
+            rtc_grant: None,
             last_slow_poll: now,
             last_keyframe_request: HashMap::new(),
             pending_keyframe_requests: HashSet::new(),
@@ -537,7 +537,7 @@ impl Connection {
                         expiry_seconds,
                     );
                     self.authorization_expiry = Some(expiry);
-                    if let Some(grant) = &self.whep_grant {
+                    if let Some(grant) = &self.rtc_grant {
                         grant.renew(expiry);
                     }
                     for binding in self.media_ingress.values() {
@@ -956,6 +956,7 @@ impl Connection {
                     }
                     RtcDrainResult::Closed => {
                         self.transport.set_drain_result(None);
+                        self.rtc_grant = None;
                         self.media_ingress.clear();
                         // Controller is responsible to clean up tracks.
                         events.exit();
@@ -1211,10 +1212,17 @@ impl Connection {
             && !self.transport.awaiting_tcp_write()
     }
 
-    pub(crate) fn acquire_whep_authority(&mut self) -> Option<MediaAuthority> {
-        let (grant, authority) = MediaGrant::pair(self.authorization_expiry?);
-        self.whep_grant = Some(grant);
-        Some(authority)
+    pub(crate) fn acquire_rtc_authority(&mut self) -> Option<MediaAuthority> {
+        if self.rtc_grant.is_some() || !self.fabric_io_authorized() {
+            return None;
+        }
+        let (grant, authority) = MediaGrant::pair(self.authorization_expiry);
+        self.rtc_grant = Some(grant);
+        let execution = self
+            .native_handoff
+            .as_ref()
+            .map(EndpointHandoff::execution_authority);
+        Some(authority.with_execution(execution))
     }
 
     #[cfg(feature = "sim")]
@@ -1978,17 +1986,16 @@ impl Connection {
         if !self.fabric_source_authorized(source) {
             return None;
         }
-        let (grant, authority) = self
-            .authorization_expiry
-            .filter(|_| {
-                self.signaling_profile == SignalingProtocol::Whip
-                    && self.native_handoff.is_none()
-                    && ingress.emission().is_some_and(|emission| {
-                        use pulsebeam_core::fabric::Profile;
-                        matches!(emission.profile(), Profile::Opus | Profile::H264)
-                    })
-            })
-            .map(MediaGrant::pair)
+        let managed = self.rtc_grant.is_some()
+            || (self.authorization_expiry.is_some()
+                && self.signaling_profile == SignalingProtocol::Whip
+                && self.native_handoff.is_none()
+                && ingress.emission().is_some_and(|emission| {
+                    use pulsebeam_core::fabric::Profile;
+                    matches!(emission.profile(), Profile::Opus | Profile::H264)
+                }));
+        let (grant, authority) = managed
+            .then(|| MediaGrant::pair(self.authorization_expiry))
             .unzip();
         if !self.bind_fabric_media(publication, ingress, Some(source), grant) {
             return None;
@@ -2055,7 +2062,12 @@ impl Connection {
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {
-        !self.native_terminal && self.media_ingress_authorized()
+        !self.native_terminal
+            && self.media_ingress_authorized()
+            && !self
+                .native_handoff
+                .as_ref()
+                .is_some_and(EndpointHandoff::execution_stopped)
     }
 
     pub(crate) fn fence_fabric_media(&mut self, source: FabricSourceHandle) -> bool {
@@ -2688,7 +2700,7 @@ impl Connection {
         }
         plog_info!(self.log_ctx(), %reason, "Connection disconnecting");
         self.disconnect_reason = Some(reason);
-        self.whep_grant = None;
+        self.rtc_grant = None;
         self.media_ingress.clear();
         self.fenced_fabric_sources.clear();
         self.fabric_data.clear();
