@@ -430,7 +430,8 @@ impl Connection {
             return true;
         };
         source.cursor = reference;
-        let (handle, retired, bound) = (source.handle, source.retired, source.bound);
+        let handle = source.handle;
+        let retired = source.retired;
         self.native_receivers.source_work.push_back(id);
         if retired {
             self.native_resource_ended(reference);
@@ -440,13 +441,10 @@ impl Connection {
             return true;
         };
         if receiver.fabric.is_some() && receiver.fabric_branch.is_none() {
-            if receiver.opened
-                && bound
-                && handle.is_some()
-                && let Some((work, policy)) = &receiver.preparation
-                && policy.enabled
+            if let Some((work, _)) = receiver.preparation
+                && let Some(stage) = self.prepared_native_fabric_receiver(work)
             {
-                events.stage_fabric_receiver(*work);
+                events.stage_fabric_receiver(stage);
             }
             return true;
         }
@@ -855,11 +853,14 @@ impl Connection {
         let installation = receiver
             .installation
             .filter(|installation| self.transport.supports_fabric_data(*installation))?;
+        let binding = data_fabric::PreparedSctp::from_negotiation(fabric.parameters, installation)?
+            .bind(pulsebeam_proto::data_endpoint::Endpoint::Subscriber(
+                fabric.endpoint,
+            ));
         Some(data_fabric::ReceiverStage {
+            work,
             source: receiver.source,
-            endpoint: fabric.endpoint,
-            prepared: data_fabric::PreparedSctp::from_negotiation(fabric.parameters, installation)?,
-            capture_clock: fabric.capture_clock.clone(),
+            binding,
         })
     }
 
@@ -869,33 +870,29 @@ impl Connection {
         attachment: Option<data_fabric::DataReceiverBinding>,
         events: &mut impl ParticipantSink,
     ) -> bool {
-        use pulsebeam_proto::data_endpoint::Endpoint;
-
         let Some(stage) = self.prepared_native_fabric_receiver(work) else {
             return false;
         };
         let reference = work.reference;
-        let Some(room) = self
-            .native_receivers
-            .receivers
-            .get(&reference)
-            .map(|receiver| receiver.source_room)
-        else {
+        let Some(receiver) = self.native_receivers.receivers.get(&reference) else {
             return false;
         };
-        let branch = attachment.and_then(|(branch, binding)| {
-            if binding != stage.prepared.bind(Endpoint::Subscriber(stage.endpoint)) {
-                return None;
-            }
-            let clock =
-                stage
-                    .capture_clock
-                    .as_ref()
-                    .map(|clock| pulsebeam_proto::data_record::Clock {
-                        id: &clock.id,
-                        epoch: clock.epoch,
-                    });
-            let output = data_fabric::Output::from_subscriber(branch, binding, clock)?;
+        let room = receiver.source_room;
+        let clock = receiver
+            .fabric
+            .as_ref()
+            .and_then(|fabric| fabric.capture_clock.as_ref())
+            .map(|clock| pulsebeam_proto::data_record::Clock {
+                id: &clock.id,
+                epoch: clock.epoch,
+            });
+        let output = attachment.and_then(|(branch, binding)| {
+            (binding == stage.binding)
+                .then(|| data_fabric::Output::from_subscriber(branch, binding, clock))
+                .flatten()
+        });
+        let branch = output.and_then(|output| {
+            let branch = output.branch;
             self.attach_fabric_data_output(output).then_some(branch)
         });
         let Some(branch) = branch else {

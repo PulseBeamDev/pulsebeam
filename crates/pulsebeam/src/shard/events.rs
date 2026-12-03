@@ -65,7 +65,7 @@ pub enum ShardInternalEvent {
     },
     StageFabricReceiver {
         receiver: ParticipantHandle,
-        work: crate::control::native::Preparation,
+        stage: Box<crate::participant::data_fabric::ReceiverStage>,
     },
     StageLocalRtpReceiver {
         receiver: ParticipantHandle,
@@ -463,13 +463,13 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn stage_fabric_receiver(&mut self, work: crate::control::native::Preparation) {
+    fn stage_fabric_receiver(&mut self, stage: crate::participant::data_fabric::ReceiverStage) {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Internal(
                 ShardInternalEvent::StageFabricReceiver {
                     receiver: self.key,
-                    work,
+                    stage: Box::new(stage),
                 },
             ));
     }

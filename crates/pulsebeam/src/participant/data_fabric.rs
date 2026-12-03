@@ -59,11 +59,11 @@ pub(crate) type InstalledBinding<I = pulsebeam_rtc::DataChannelInstallation> = B
 
 pub(crate) type DataReceiverBinding = (crate::shard::router::FabricLocalBranch, InstalledBinding);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReceiverStage {
+    pub(crate) work: crate::control::native::Preparation,
     pub(crate) source: crate::entity::PublicationKey,
-    pub(crate) endpoint: pulsebeam_proto::data_control::SubscriberBinding,
-    pub(crate) prepared: PreparedSctp,
-    pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
+    pub(crate) binding: InstalledBinding,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

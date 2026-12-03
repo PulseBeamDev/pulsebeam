@@ -3583,18 +3583,23 @@ impl ShardExecution {
     fn complete_fabric_receiver_stage(
         &mut self,
         receiver: ParticipantHandle,
-        work: crate::control::native::Preparation,
+        stage: crate::participant::data_fabric::ReceiverStage,
     ) {
         use pulsebeam_proto::data_endpoint::Endpoint;
 
-        let prepared = self
+        let work = stage.work;
+        if self
             .registry
             .resolve_mut(receiver)
-            .and_then(|owner| owner.prepared_native_fabric_receiver(work));
-        let Some(prepared) = prepared else {
+            .and_then(|owner| owner.prepared_native_fabric_receiver(work))
+            != Some(stage)
+        {
+            return;
+        }
+        let Endpoint::Subscriber(endpoint) = stage.binding.endpoint else {
             return;
         };
-        let Some(track) = self.runtime.track_handle(prepared.source) else {
+        let Some(track) = self.runtime.track_handle(stage.source) else {
             return;
         };
         let Some(source) = self.runtime.fabric_source_for_track(track) else {
@@ -3602,7 +3607,7 @@ impl ShardExecution {
             return;
         };
         let attachment = (|| {
-            if self.runtime.fabric_incarnation(source) != Some(prepared.endpoint.source) {
+            if self.runtime.fabric_incarnation(source) != Some(endpoint.source) {
                 return None;
             }
             let install_branch = if let Some(publisher) = self.runtime.source_origin(track) {
@@ -3626,10 +3631,7 @@ impl ShardExecution {
                 self.runtime.retire_fabric_branch(branch, receiver);
                 return None;
             }
-            let binding = prepared
-                .prepared
-                .bind(Endpoint::Subscriber(prepared.endpoint));
-            Some((branch, binding))
+            Some((branch, stage.binding))
         })();
         let completed = if let Some(owner) = self.registry.resolve_mut(receiver) {
             let mut sink =
@@ -5466,9 +5468,9 @@ impl ShardExecution {
                     }
                     crate::shard::events::ShardInternalEvent::StageFabricReceiver {
                         receiver,
-                        work,
+                        stage,
                     } => {
-                        self.complete_fabric_receiver_stage(receiver, work);
+                        self.complete_fabric_receiver_stage(receiver, *stage);
                     }
                     crate::shard::events::ShardInternalEvent::StageFabricPublisher {
                         publisher,
