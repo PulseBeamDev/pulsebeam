@@ -6,7 +6,7 @@ use pulsebeam_runtime::{
 };
 
 use crate::{
-    ice_aliases::{IceAliases, Target as IceTarget},
+    ice_aliases::{Addressed as IceIngress, IceAliases},
     quic_routes::{QuicRoutes, Routed},
 };
 
@@ -16,7 +16,7 @@ use super::{
 };
 
 pub(crate) enum SocketPacket {
-    Rtc(IceTarget, RecvPacketBatch),
+    Rtc(IceIngress, RecvPacketBatch),
     Native(Routed, OwnedUdpDatagram),
 }
 
@@ -56,7 +56,7 @@ impl Classifier {
         publish(&self.router, &self.output, packet);
     }
 
-    fn flush_rtc(&mut self, target: Option<IceTarget>) -> usize {
+    fn flush_rtc(&mut self, target: Option<IceIngress>) -> usize {
         let Some(target) = target else {
             debug_assert!(self.rtc.is_empty());
             return 0;
@@ -72,9 +72,9 @@ impl Classifier {
 fn publish(router: &LinkTransport, output: &mailbox::Sender<SocketPacket>, packet: SocketPacket) {
     let source_shard = router.shard_id;
     match packet {
-        SocketPacket::Rtc(target, batch) if target.address.shard() != source_shard => {
+        SocketPacket::Rtc(target, batch) if target.receiver != source_shard => {
             router.send_frame(
-                target.address.shard(),
+                target.receiver,
                 ShardFrame::Ingress {
                     batch,
                     target,
@@ -115,7 +115,7 @@ impl UdpIngress for Classifier {
                     }
                     #[cfg(feature = "sim")]
                     crate::sim_metrics::record_routing_work("stun_parses", 1);
-                    self.aliases.resolve(0, 0, payload)
+                    self.aliases.resolve_addressed(0, 0, payload)
                 },
                 |payload| {
                     (native_remaining != 0).then_some(())?;
@@ -137,12 +137,12 @@ impl UdpIngress for Classifier {
                 UdpDestination::Ice(Some(target)) => (Some(target), net::UdpMode::Scalar),
                 UdpDestination::Ice(None) => (
                     self.aliases
-                        .resolve_tuple(datagram.source, datagram.destination),
+                        .resolve_addressed_tuple(datagram.source, datagram.destination),
                     net::UdpMode::Scalar,
                 ),
                 UdpDestination::Rtc if rtc_available => (
                     self.aliases
-                        .resolve_tuple(datagram.source, datagram.destination),
+                        .resolve_addressed_tuple(datagram.source, datagram.destination),
                     mode,
                 ),
                 UdpDestination::Rtc => continue,
@@ -161,13 +161,13 @@ impl UdpIngress for Classifier {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UdpDestination {
     Rtc,
-    Ice(Option<IceTarget>),
+    Ice(Option<IceIngress>),
     Quic(Routed),
 }
 
 pub(super) fn classify_udp(
     packet: &[u8],
-    resolve_ice: impl FnOnce(&[u8]) -> Result<Option<IceTarget>, ()>,
+    resolve_ice: impl FnOnce(&[u8]) -> Result<Option<IceIngress>, ()>,
     resolve_quic: impl FnOnce(&[u8]) -> Option<Routed>,
 ) -> Option<UdpDestination> {
     use pulsebeam_transport::{PacketKind, classify};

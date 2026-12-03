@@ -153,6 +153,13 @@ impl ControllerCore {
         ))
     }
 
+    pub(super) fn ice_ingress_key(
+        &self,
+        target: IceTarget,
+    ) -> Option<pulsebeam_runtime::rt::IngressKey> {
+        self.ice_aliases.as_ref()?.key(target)
+    }
+
     pub(super) fn activate_ice_alias(&mut self, target: IceTarget) -> bool {
         self.ice_aliases
             .as_mut()

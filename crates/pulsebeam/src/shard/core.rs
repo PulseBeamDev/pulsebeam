@@ -96,6 +96,7 @@ const MAX_PUBLISHER_INTERESTS: usize = 128;
 
 struct PendingRtcInstall {
     transport: NodeTransportAddress,
+    ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
     predecessor: Option<RtcPredecessor>,
     config: ConnectionConfig,
     installed:
@@ -1222,7 +1223,7 @@ impl ShardCore {
 
     pub(super) fn on_local_rtc(
         &mut self,
-        target: crate::ice_aliases::Target,
+        target: crate::ice_aliases::Addressed,
         batch: net::RecvPacketBatch,
     ) {
         self.execution
@@ -5381,19 +5382,14 @@ impl ShardExecution {
     fn on_owned_udp_batch(
         &mut self,
         batch: net::RecvPacketBatch,
-        target: crate::ice_aliases::Target,
+        target: crate::ice_aliases::Addressed,
         source_shard: crate::id::ShardId,
     ) {
-        if target.address.shard() != self.shard_id
-            || self
-                .registry
-                .resolve_rtc(target.connection, target.address)
-                .is_none()
-        {
+        if target.receiver != self.shard_id || !self.registry.resolves_addressed_rtc(target) {
             return;
         }
         self.dispatch_rtc_ingress(RtcIngress::Udp {
-            destination: target.address,
+            destination: target.target.address,
             batch,
             source_shard,
         });
@@ -5724,6 +5720,7 @@ impl ShardExecution {
             }
             ShardCommand::MaterializeParticipant {
                 transport,
+                ingress_key,
                 config,
                 predecessor,
                 ack,
@@ -5747,6 +5744,7 @@ impl ShardExecution {
                 }
                 let pending = PendingRtcInstall {
                     transport,
+                    ingress_key,
                     predecessor,
                     config: *config,
                     installed,
@@ -6055,6 +6053,7 @@ impl ShardExecution {
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
         let PendingRtcInstall {
             transport,
+            ingress_key,
             config,
             installed,
             ..
@@ -6064,7 +6063,7 @@ impl ShardExecution {
             crate::control::controller::SignalingProtocol::State => "native-rtc",
             _ => "rtc",
         };
-        let accepted = self.add_participant(transport, config);
+        let accepted = self.add_bound_participant(transport, config, ingress_key);
         tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
             event = "shard_install", %candidate, shard = self.shard_id.index(),
             %transport, carrier, deferred, accepted);
@@ -6074,12 +6073,18 @@ impl ShardExecution {
         accepted
     }
 
-    fn add_participant(
+    #[cfg(test)]
+    fn add_participant(&mut self, transport: NodeTransportAddress, cfg: ConnectionConfig) -> bool {
+        self.add_bound_participant(transport, cfg, None)
+    }
+
+    fn add_bound_participant(
         &mut self,
-        transport: crate::route::NodeTransportAddress,
+        transport: NodeTransportAddress,
         cfg: ConnectionConfig,
+        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
     ) -> bool {
-        let Some(key) = self.registry.insert(cfg, transport) else {
+        let Some(key) = self.registry.insert_bound(cfg, transport, ingress_key) else {
             return false;
         };
         if let Some(participant) = self.registry.resolve_mut(key) {
@@ -6736,6 +6741,7 @@ mod wrong_owner_tests {
                 core.on_command(
                     ShardCommand::MaterializeParticipant {
                         transport: address,
+                        ingress_key: None,
                         config: Box::new(ConnectionConfig {
                             scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
                             participant_id,
@@ -6935,6 +6941,7 @@ mod wrong_owner_tests {
         core.on_command(
             ShardCommand::MaterializeParticipant {
                 transport: next_address,
+                ingress_key: None,
                 config: Box::new(config(next)),
                 predecessor: Some(RtcPredecessor {
                     connection: previous,
@@ -7054,6 +7061,7 @@ mod wrong_owner_tests {
                 core.on_command(
                     ShardCommand::MaterializeParticipant {
                         transport: address,
+                        ingress_key: None,
                         config: Box::new(config),
                         predecessor,
                         ack,

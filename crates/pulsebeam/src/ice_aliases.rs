@@ -7,7 +7,10 @@ mod tuples;
 use tuples::{Tuple, Tuples};
 
 use arc_swap::ArcSwapOption;
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{
+    rt::{IngressKey, PreparedIngress},
+    time::Instant,
+};
 use pulsebeam_steer::{IceUfrag, WireIceToken, stun};
 
 use crate::{
@@ -27,10 +30,48 @@ pub(crate) struct Target {
     pub connection: ConnectionId,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Addressed {
+    pub target: Target,
+    pub key: IngressKey,
+    pub receiver: crate::id::ShardId,
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "immutable wire aliases share one prepared ingress lifetime"
+)]
+struct Binding {
+    target: Target,
+    ingress: std::sync::Arc<PreparedIngress>,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "the controller creates a prepared lifetime before publishing aliases"
+)]
+impl Binding {
+    fn new(target: Target) -> Option<Self> {
+        Some(Self {
+            target,
+            ingress: std::sync::Arc::new(PreparedIngress::new(target.address.shard().index())?),
+        })
+    }
+
+    fn addressed(&self) -> Option<Addressed> {
+        Some(Addressed {
+            target: self.target,
+            key: self.ingress.key(),
+            receiver: crate::id::ShardId::new(self.ingress.destination()?),
+        })
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
     epoch: u16,
-    target: Target,
+    binding: Binding,
 }
 
 #[derive(Clone)]
@@ -51,11 +92,21 @@ impl IceAliases {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_tuple(
         &self,
         source: SocketAddr,
         destination: SocketAddr,
     ) -> Option<Target> {
+        self.resolve_addressed_tuple(source, destination)
+            .map(|addressed| addressed.target)
+    }
+
+    pub(crate) fn resolve_addressed_tuple(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Option<Addressed> {
         self.tuples.lookup(Tuple::new(source, destination))
     }
 
@@ -72,6 +123,16 @@ impl IceAliases {
         node_id: u16,
         payload: &[u8],
     ) -> Result<Option<Target>, ()> {
+        self.resolve_addressed(cluster_id, node_id, payload)
+            .map(|result| result.map(|entry| entry.target))
+    }
+
+    pub(crate) fn resolve_addressed(
+        &self,
+        cluster_id: u16,
+        node_id: u16,
+        payload: &[u8],
+    ) -> Result<Option<Addressed>, ()> {
         let Some(bytes) = stun::server_ufrag(payload) else {
             // STUN success and error responses set the high bit of the class.
             return if payload.first().is_some_and(|byte| byte & 1 != 0) {
@@ -84,16 +145,25 @@ impl IceAliases {
         if ufrag.cluster_id() != cluster_id || ufrag.node_id() != node_id {
             return Err(());
         }
-        self.lookup(ufrag.token(), ufrag.epoch())
+        self.lookup_addressed(ufrag.token(), ufrag.epoch())
             .map(Some)
             .ok_or(())
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup(&self, token: WireIceToken, epoch: u16) -> Option<Target> {
+        self.lookup_addressed(token, epoch)
+            .map(|entry| entry.target)
+    }
+
+    fn lookup_addressed(&self, token: WireIceToken, epoch: u16) -> Option<Addressed> {
         let (page, offset) = self.page(token)?;
         let view = page.load();
         let entry = view.as_ref()?.get(offset)?.as_ref()?;
-        (entry.epoch == epoch).then_some(entry.target)
+        if entry.epoch != epoch {
+            return None;
+        }
+        entry.binding.addressed()
     }
 
     #[allow(
@@ -104,7 +174,11 @@ impl IceAliases {
         let Some((page, offset)) = self.page(token) else {
             pulsebeam_runtime::fatal!("ICE alias slot must be within the node's namespace");
         };
-        let mut contents = page.load().as_deref().copied().unwrap_or([None; PAGE_SIZE]);
+        let mut contents = page
+            .load()
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| std::array::from_fn(|_| None));
         let Some(slot) = contents.get_mut(offset) else {
             pulsebeam_runtime::fatal!("ICE alias slot must be within its page");
         };
@@ -128,7 +202,7 @@ enum LeaseState {
 struct Lease {
     token: WireIceToken,
     epoch: u16,
-    target: Target,
+    binding: Binding,
     state: LeaseState,
     tuples: VecDeque<Tuple>,
 }
@@ -154,6 +228,7 @@ impl IceAliasWriter {
         if self.by_address.contains_key(&target.address) {
             return None;
         }
+        let binding = Binding::new(target)?;
         let (token, epoch) = if let Some(&(retired_at, token, epoch)) = self.retired.front()
             && now.saturating_duration_since(retired_at) >= ROUTE_QUARANTINE
         {
@@ -170,12 +245,19 @@ impl IceAliasWriter {
             Lease {
                 token,
                 epoch,
-                target,
+                binding,
                 state: LeaseState::Reserved,
                 tuples: VecDeque::new(),
             },
         );
         Some((token, epoch))
+    }
+
+    pub(crate) fn key(&self, target: Target) -> Option<IngressKey> {
+        self.by_address
+            .get(&target.address)
+            .filter(|lease| lease.binding.target == target)
+            .map(|lease| lease.binding.ingress.key())
     }
 
     /// The node publishes one immutable page to every classifier before
@@ -184,7 +266,7 @@ impl IceAliasWriter {
         let Some(lease) = self
             .by_address
             .get_mut(&target.address)
-            .filter(|lease| lease.target == target)
+            .filter(|lease| lease.binding.target == target)
         else {
             return false;
         };
@@ -196,7 +278,7 @@ impl IceAliasWriter {
                     lease.token,
                     Some(Entry {
                         epoch: lease.epoch,
-                        target,
+                        binding: lease.binding.clone(),
                     }),
                 );
                 lease.state = LeaseState::Live;
@@ -216,11 +298,16 @@ impl IceAliasWriter {
         let Some(lease) = self
             .by_address
             .get_mut(&target.address)
-            .filter(|lease| lease.target == target && lease.state == LeaseState::Live)
+            .filter(|lease| lease.binding.target == target && lease.state == LeaseState::Live)
         else {
             return false;
         };
-        if self.aliases.tuples.lookup(tuple) == Some(target) {
+        if self
+            .aliases
+            .tuples
+            .lookup(tuple)
+            .is_some_and(|entry| entry.target == target)
+        {
             return true;
         }
         if lease.tuples.len() == TUPLES_PER_LEASE
@@ -229,9 +316,12 @@ impl IceAliasWriter {
             self.aliases.tuples.remove(evicted, target);
         }
         lease.tuples.push_back(tuple);
-        if let Some((key, previous)) = self.aliases.tuples.install(tuple, target, now)
+        if let Some((key, previous)) =
+            self.aliases
+                .tuples
+                .install(tuple, lease.binding.clone(), now)
             && let Some(lease) = self.by_address.get_mut(&previous.address)
-            && lease.target == previous
+            && lease.binding.target == previous
         {
             lease.tuples.retain(|tuple| *tuple != key);
         }
@@ -242,8 +332,9 @@ impl IceAliasWriter {
         if let Some(lease) = self
             .by_address
             .get_mut(&target.address)
-            .filter(|lease| lease.target == target)
+            .filter(|lease| lease.binding.target == target)
         {
+            lease.binding.ingress.withdraw();
             if lease.state == LeaseState::Live {
                 self.aliases.publish(lease.token, None);
             }
@@ -258,11 +349,12 @@ impl IceAliasWriter {
         let Some(lease) = self.by_address.remove(&address) else {
             return;
         };
+        lease.binding.ingress.withdraw();
         if lease.state == LeaseState::Live {
             self.aliases.publish(lease.token, None);
         }
         for tuple in lease.tuples {
-            self.aliases.tuples.remove(tuple, lease.target);
+            self.aliases.tuples.remove(tuple, lease.binding.target);
         }
         // An exhausted slot is never issued again, even after quarantine.
         if let Some(epoch) = lease.epoch.checked_add(1) {
@@ -349,6 +441,15 @@ mod tests {
         assert_eq!(aliases.resolve_tuple(source(0), local), None);
         assert_eq!(aliases.resolve_tuple(source(1), local), Some(first));
         assert_eq!(aliases.resolve_tuple(source(last), other_local), None);
+        let named = aliases
+            .resolve_addressed(17, 19, &first_stun)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            aliases.resolve_addressed_tuple(source(1), local),
+            Some(named)
+        );
+        assert_eq!(Some(named.key), writer.key(first));
         assert!(writer.authenticate_tuple(source(last), local, replacement, now));
         assert!(writer.authenticate_tuple(source(last), other_local, replacement, now));
         writer.withdraw(first);

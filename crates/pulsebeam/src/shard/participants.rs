@@ -23,6 +23,7 @@ pub(super) struct RtcBinding {
     pub(super) connection: ConnectionId,
     pub(super) participant_id: ParticipantId,
     pub(super) ingress: NodeTransportAddress,
+    ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
 }
 
 pub(crate) struct ParticipantMeta {
@@ -172,10 +173,11 @@ impl ParticipantRegistry {
         }
     }
 
-    pub fn insert(
+    pub(super) fn insert_bound(
         &mut self,
         cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
+        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
     ) -> Option<ParticipantHandle> {
         let connection_id = cfg.connection_id;
         if !self.can_install(connection_id, ingress) {
@@ -185,6 +187,7 @@ impl ParticipantRegistry {
             connection: connection_id,
             participant_id: cfg.participant_id,
             ingress,
+            ingress_key,
         };
         let connection = Connection::new(cfg, ingress, self.max_gso_segments);
         let handle =
@@ -561,6 +564,12 @@ impl ParticipantRegistry {
         (self.rtc_binding(handle)?.ingress == transport).then_some(handle)
     }
 
+    pub(super) fn resolves_addressed_rtc(&self, ingress: crate::ice_aliases::Addressed) -> bool {
+        self.resolve_rtc(ingress.target.connection, ingress.target.address)
+            .and_then(|handle| self.rtc_binding(handle)?.ingress_key)
+            == Some(ingress.key)
+    }
+
     pub fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
         self.index.resolve_connection(connection_id)
     }
@@ -661,10 +670,20 @@ mod tests {
         let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
         let participant = crate::entity::fixture_participant_id();
         let mut registry = ParticipantRegistry::new(shard, 1);
+        let aliases = crate::ice_aliases::IceAliases::new();
+        let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
+        registry.set_ice_aliases(aliases.clone());
         let mut install = |scope, index| {
             let connection_id = ConnectionId::new();
             let transport = NodeTransportAddress::new(TransportRoute::new(shard, index), 1);
-            let handle = registry.insert(
+            let candidate = crate::ice_aliases::Target {
+                address: transport,
+                connection: connection_id,
+            };
+            let alias = writer
+                .reserve(candidate, pulsebeam_runtime::time::Instant::now())
+                .unwrap();
+            let handle = registry.insert_bound(
                 ConnectionConfig {
                     scope,
                     participant_id: participant,
@@ -675,35 +694,46 @@ mod tests {
                     resources: NegotiatedResources::empty_for_test(),
                 },
                 transport,
+                writer.key(candidate),
             );
-            (connection_id, transport, handle.unwrap())
+            assert!(writer.activate(candidate));
+            (connection_id, transport, handle.unwrap(), alias)
         };
         let roomless = ConnectionScope {
             project: room.project,
             room: None,
         };
-        let (first, first_transport, first_handle) = install(roomless, 1);
-        let (joined, joined_transport, joined_handle) = install(room.into(), 2);
-        let (second, second_transport, second_handle) = install(roomless, 3);
+        let (first, first_transport, first_handle, (token, epoch)) = install(roomless, 1);
+        let (joined, joined_transport, joined_handle, _) = install(room.into(), 2);
+        let (second, second_transport, second_handle, _) = install(roomless, 3);
         assert_eq!(registry.len(), 3);
         assert_eq!(registry.resolve_connection(first), Some(first_handle));
         assert_eq!(registry.resolve_connection(second), Some(second_handle));
         assert!(registry.remove(first, second_transport).is_none());
 
-        let aliases = crate::ice_aliases::IceAliases::new();
-        let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
-        registry.set_ice_aliases(aliases);
         let candidate = crate::ice_aliases::Target {
             address: first_transport,
             connection: first,
         };
-        let (token, epoch) = writer
-            .reserve(candidate, pulsebeam_runtime::time::Instant::now())
-            .unwrap();
-        assert!(writer.activate(candidate));
         let first_stun = crate::ice_aliases::fixture_stun_request(pulsebeam_steer::IceUfrag::new(
             0, 0, token, epoch,
         ));
+        let ingress = aliases
+            .resolve_addressed(0, 0, &first_stun)
+            .unwrap()
+            .unwrap();
+        assert!(registry.resolves_addressed_rtc(ingress));
+        assert!(
+            !registry.resolves_addressed_rtc(crate::ice_aliases::Addressed {
+                key: writer
+                    .key(crate::ice_aliases::Target {
+                        address: second_transport,
+                        connection: second
+                    })
+                    .unwrap(),
+                ..ingress
+            })
+        );
         let (flow, _writer) = crate::ice_tcp::fixture(
             first_transport,
             "127.0.0.1:3478".parse().unwrap(),

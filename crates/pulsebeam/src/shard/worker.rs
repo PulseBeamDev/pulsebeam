@@ -173,6 +173,7 @@ pub(crate) enum ShardCommand {
     },
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
+        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
         config: Box<ConnectionConfig>,
         predecessor: Option<RtcPredecessor>,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
@@ -208,7 +209,7 @@ pub(crate) enum ShardCommand {
 pub(crate) enum ShardFrame {
     Ingress {
         batch: RecvPacketBatch,
-        target: crate::ice_aliases::Target,
+        target: crate::ice_aliases::Addressed,
         source_shard: ShardId,
     },
     QuicIngress {
@@ -356,7 +357,7 @@ pub(crate) fn send_link_frame(
 ) -> bool {
     let (monotonic, wall) = match &ev {
         ShardFrame::Ingress { target, batch, .. } => {
-            if tx.local_delivery_tag() != Some(shard_tag(target.address.shard())) {
+            if tx.local_delivery_tag() != Some(shard_tag(target.receiver)) {
                 return false;
             }
             (batch.received_at.monotonic, Some(batch.received_at.wall))
@@ -453,7 +454,7 @@ pub(super) fn bind_received_frame(
             true
         }
         ShardFrame::Ingress { target, .. } => {
-            target.address.shard() == shard && received.tag == shard_tag(shard)
+            target.receiver == shard && received.tag == shard_tag(shard)
         }
         ShardFrame::QuicIngress { target, .. } => {
             target.shard() == shard && received.tag == shard_tag(shard)
@@ -1043,7 +1044,7 @@ mod tests {
         };
         use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
         use crate::{
-            ice_aliases::{IceAliases, Target as IceTarget},
+            ice_aliases::{IceAliasWriter, IceAliases, Target as IceTarget},
             route::{NodeTransportAddress, TransportRoute},
         };
         use pulsebeam_agent_quic::quiche_edge::ServerCid;
@@ -1069,9 +1070,11 @@ mod tests {
         }
         let router = LinkTransport::new(ingress, frame_txs.clone(), now);
         let (local, mut local_inbox) = mailbox::bounded(core::num::NonZeroUsize::MIN);
+        let ice_aliases = IceAliases::new();
+        let mut ice_writer = IceAliasWriter::new(ice_aliases.clone());
         let classifier = Classifier::new(
             None,
-            IceAliases::new(),
+            ice_aliases,
             local,
             LinkTransport::new(ingress, frame_txs, now),
         );
@@ -1139,13 +1142,23 @@ mod tests {
             address: NodeTransportAddress::new(TransportRoute::new(owner, 9), 3),
             connection: crate::entity::ConnectionId::new(),
         };
+        ice_writer.reserve(ice, now).unwrap();
+        let ice = crate::ice_aliases::Addressed {
+            target: ice,
+            key: ice_writer.key(ice).unwrap(),
+            receiver: owner,
+        };
         classifier.publish(SocketPacket::Rtc(ice, RecvPacketBatch::single(peer)));
         assert!(!router.enqueue(ingress, frame.clone()));
         classifier.publish(SocketPacket::Native(target, OwnedUdpDatagram::new(rebound)));
         assert!((0..2048).any(|_| !router.enqueue(owner, frame.clone())));
         assert!(local_inbox.try_recv().is_err());
-        let local_ice = IceTarget {
-            address: NodeTransportAddress::new(TransportRoute::new(ingress, 9), 3),
+        let local_ice = crate::ice_aliases::Addressed {
+            target: IceTarget {
+                address: NodeTransportAddress::new(TransportRoute::new(ingress, 9), 3),
+                ..ice.target
+            },
+            receiver: ingress,
             ..ice
         };
         classifier.publish(SocketPacket::Rtc(local_ice, RecvPacketBatch::single(peer)));

@@ -4750,6 +4750,10 @@ impl ControllerActor {
         } else {
             None
         };
+        let ingress_key = self.core.ice_ingress_key(crate::ice_aliases::Target {
+            address,
+            connection: state.connection_id,
+        });
         let config = self.core.prepare_participant(rtc, resources, state, scope);
         let (ack_tx, ack_rx) = oneshot::channel();
         if let (Some(room), Some(slot)) = (scope.joined_room(), slot) {
@@ -4763,6 +4767,7 @@ impl ControllerActor {
             partition_index: slot,
             command: Some(ShardCommand::MaterializeParticipant {
                 transport: address,
+                ingress_key,
                 config: Box::new(config),
                 predecessor: None,
                 ack: ack_tx,
@@ -6982,6 +6987,10 @@ mod replacement_tests {
                     partition_index: Some(0),
                     command: Some(ShardCommand::MaterializeParticipant {
                         transport,
+                        ingress_key: actor.core.ice_ingress_key(crate::ice_aliases::Target {
+                            address: transport,
+                            connection,
+                        }),
                         config: Box::new(crate::participant::ConnectionConfig {
                             scope: room.into(),
                             participant_id: participant,
@@ -7565,6 +7574,7 @@ mod replacement_tests {
                 partition_index: Some(0),
                 command: Some(ShardCommand::MaterializeParticipant {
                     transport,
+                    ingress_key: None,
                     config: old_config,
                     predecessor: None,
                     ack,
@@ -7603,6 +7613,7 @@ mod replacement_tests {
         shards[1].on_command(
             ShardCommand::MaterializeParticipant {
                 transport: other_transport,
+                ingress_key: None,
                 config: other_config,
                 predecessor: None,
                 ack,
@@ -9714,6 +9725,7 @@ mod replacement_tests {
         route_shard.on_command(
             ShardCommand::MaterializeParticipant {
                 transport: address,
+                ingress_key: None,
                 config: Box::new(crate::participant::ConnectionConfig {
                     scope: ProjectRoomKey::fixture(room).into(),
                     participant_id: subscriber,

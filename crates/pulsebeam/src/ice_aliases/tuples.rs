@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use arc_swap::ArcSwapOption;
 use pulsebeam_runtime::time::Instant;
 
-use super::Target;
+use super::{Addressed, Binding, Target};
 
 const STRIPES: usize = 256;
 const ENTRIES_PER_STRIPE: usize = 256;
@@ -26,10 +26,10 @@ impl Tuple {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     tuple: Tuple,
-    target: Target,
+    binding: Binding,
     installed: Instant,
 }
 
@@ -68,26 +68,26 @@ impl Tuples {
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("tuple page must exist"))
     }
 
-    pub(super) fn lookup(&self, tuple: Tuple) -> Option<Target> {
+    pub(super) fn lookup(&self, tuple: Tuple) -> Option<Addressed> {
         let page = self.page(tuple).load();
         let page = page.as_ref()?;
         let index = page
             .binary_search_by_key(&tuple, |entry| entry.tuple)
             .ok()?;
-        page.get(index).map(|entry| entry.target)
+        page.get(index)?.binding.addressed()
     }
 
     pub(super) fn install(
         &self,
         tuple: Tuple,
-        target: Target,
+        binding: Binding,
         now: Instant,
     ) -> Option<(Tuple, Target)> {
         let stripe = self.page(tuple);
         let mut entries = stripe.load().as_deref().cloned().unwrap_or_default();
         let entry = Entry {
             tuple,
-            target,
+            binding,
             installed: now,
         };
         let previous = match entries.binary_search_by_key(&tuple, |old| old.tuple) {
@@ -113,7 +113,7 @@ impl Tuples {
             }
         };
         stripe.store(Some(std::sync::Arc::new(entries)));
-        previous.map(|old| (old.tuple, old.target))
+        previous.map(|old| (old.tuple, old.binding.target))
     }
 
     pub(super) fn remove(&self, tuple: Tuple, target: Target) {
@@ -125,7 +125,10 @@ impl Tuples {
         let Ok(index) = page.binary_search_by_key(&tuple, |entry| entry.tuple) else {
             return;
         };
-        if page.get(index).is_none_or(|entry| entry.target != target) {
+        if page
+            .get(index)
+            .is_none_or(|entry| entry.binding.target != target)
+        {
             return;
         }
         let mut entries = page.clone();
