@@ -20,11 +20,9 @@ use pulsebeam_agent_quic::{
         timed::{Policy, Receive},
     },
     media::units::{Codec, Event, Unit},
+    transport::client::ClientTls,
 };
-use rustls::{
-    RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
-};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio::sync::{mpsc, oneshot};
 
 const USAGE: &str = "encoded_worker ENDPOINT ROOM PARTICIPANT TRACK opus|h264|vp8|vp9|av1 QUIC_CA_PEM fresh\n\
@@ -89,19 +87,15 @@ impl Settings {
     }
 }
 
-fn roots(path: &Path) -> Result<RootCertStore> {
-    let certs =
-        CertificateDer::pem_file_iter(path).map_err(|error| format!("read QUIC CA: {error}"))?;
-    let mut roots = RootCertStore::empty();
-    for cert in certs {
-        roots
-            .add(cert.map_err(|error| format!("parse QUIC CA: {error}"))?)
-            .map_err(|error| format!("install QUIC CA: {error}"))?;
-    }
-    if roots.is_empty() {
+fn roots(path: &Path) -> Result<ClientTls> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|error| format!("read QUIC CA: {error}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| format!("parse QUIC CA: {error}"))?;
+    if certs.is_empty() {
         return Err("QUIC CA file did not contain a certificate".into());
     }
-    Ok(roots)
+    ClientTls::from_der(certs).map_err(|error| format!("install QUIC CA: {error}"))
 }
 
 struct Storage {

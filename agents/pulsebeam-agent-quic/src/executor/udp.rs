@@ -4,12 +4,14 @@ use std::{
     time::Instant,
 };
 
-use noq_proto::ClientConfig;
 use pulsebeam_agent_core::{Generation, QuicAdmit, QuicEffect, QuicEvent};
 use pulsebeam_udp::UdpSocket;
 use tokio::time;
 
-use crate::transport::socket::{self, Egress, Flush};
+use crate::transport::{
+    client::ClientTls,
+    socket::{self, Flush},
+};
 
 use super::{Association, Event, SubmitError};
 
@@ -25,7 +27,7 @@ pub struct UdpAssociation {
     socket: UdpSocket,
     peer: SocketAddr,
     association: Association,
-    egress: Egress,
+    io_error: Option<io::Error>,
 }
 
 impl UdpAssociation {
@@ -33,7 +35,7 @@ impl UdpAssociation {
         clock_origin: Instant,
         local: IpAddr,
         remote: IpAddr,
-        config: ClientConfig,
+        tls: ClientTls,
         admit: QuicAdmit,
     ) -> Result<Self, OpenError> {
         if local.is_ipv4() != remote.is_ipv4() {
@@ -51,7 +53,8 @@ impl UdpAssociation {
         let association = Association::connect(
             clock_origin,
             time::Instant::now().into_std(),
-            config,
+            &tls,
+            socket.local_addr(),
             resolved,
             admit,
         )
@@ -60,7 +63,7 @@ impl UdpAssociation {
             socket,
             peer: resolved,
             association,
-            egress: Egress::default(),
+            io_error: None,
         })
     }
 
@@ -78,13 +81,8 @@ impl UdpAssociation {
             ));
         }
         let socket = socket::bind(SocketAddr::new(local, 0)).await?.activate()?;
+        self.association.transport.rebind(socket.local_addr())?;
         self.socket = socket;
-        // A packet staged for the old socket cannot advance the new path.
-        self.egress = Egress::default();
-        self.association
-            .transport
-            .connection()
-            .handle_network_change(None, time::Instant::now().into_std());
         Ok(())
     }
 
@@ -148,46 +146,66 @@ impl UdpAssociation {
         retry_payload_turn: bool,
         authorize: impl Fn(std::num::NonZeroU16) -> Option<(super::ReceiveBinding, bool)>,
     ) -> io::Result<Option<Event>> {
+        if let Some(error) = self.io_error.take() {
+            return Err(error);
+        }
         let now = time::Instant::now().into_std();
-        self.association.transport.service_timer(now);
-        let event = self.association.poll_event(now, authorize);
+        self.association.transport.service_timer();
         let mut more = false;
-        self.egress.stage(self.socket.local_addr(), |out| {
-            let (packet, pending) = self.association.poll_packet(now, out);
-            more = pending;
-            packet
-        })?;
-        let blocked = match self.egress.flush(&mut self.socket)? {
-            Flush::PathMtu => {
-                return Err(io::Error::other("QUIC path MTU below transport minimum"));
-            }
-            Flush::Sent => {
-                more = true;
-                false
-            }
-            Flush::Blocked => true,
-            Flush::Empty => false,
-        };
         match self.socket.try_recv_batch() {
             Ok(batch) => {
                 for datagram in batch.iter() {
                     more = true;
-                    self.association.receive(now, datagram);
+                    self.association.receive(datagram);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
+        let event = self.association.poll_event(now, authorize);
+        let flush = self
+            .association
+            .transport
+            .flush(&mut self.socket)
+            .and_then(|result| {
+                if result == Flush::PathMtu {
+                    Err(io::Error::other("QUIC path MTU below transport minimum"))
+                } else {
+                    Ok(result)
+                }
+            });
         if let Some(event) = event {
+            // A local application receipt is already committed. Do not
+            // replace it with a concurrent terminal socket outcome.
+            self.io_error = flush.err();
             return Ok(Some(event));
         }
-        // A control turn can unlock payload admission without emitting a packet.
-        if !(more || retry_payload_turn && !blocked) {
+        let flush = flush?;
+        let blocked = flush == Flush::Blocked;
+        let retry_payload = retry_payload_turn
+            && !blocked
+            && !self
+                .association
+                .transport
+                .connection()
+                .datagram_send_pending();
+        if !(more || self.association.more_work() || flush == Flush::Sent || retry_payload) {
             let socket = &self.socket;
-            let deadline = self.association.deadline().map(time::Instant::from_std);
             let sleep = async {
-                match deadline {
-                    Some(at) => time::sleep_until(at).await,
+                // Tokio and quiche's interposed std clock have different
+                // origins in the simulator. Compare durations, not epochs.
+                let quic = self
+                    .association
+                    .transport
+                    .deadline()
+                    .map(|at| at.saturating_duration_since(Instant::now()));
+                let app = self
+                    .association
+                    .deadline()
+                    .map(|at| at.saturating_duration_since(time::Instant::now().into_std()));
+                match quic.into_iter().chain(app).min() {
+                    Some(wait) if !wait.is_zero() => time::sleep(wait).await,
+                    Some(_) => (),
                     None => std::future::pending().await,
                 }
             };

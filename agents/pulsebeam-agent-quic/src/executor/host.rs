@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use noq_proto::ClientConfig;
 use pulsebeam_agent_core::{
     Agent as CoreAgent, AgentCommand, AgentConfig, AgentError, Effect, Failure, FailureClass,
     Generation, HostEvent, HttpEffect, HttpEvent, HttpMethod, HttpRequest, HttpResponse, MediaKind,
@@ -23,7 +22,6 @@ use pulsebeam_core::{
     },
     h264::{Depacketizer, MAX_ACCESS_UNIT_SIZE, Packetization, PacketizedChunk, Packetizer},
 };
-use rustls::RootCertStore;
 use tokio::time::{self, Instant};
 
 use crate::{
@@ -32,6 +30,7 @@ use crate::{
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
     transport::{
         self, DatagramAdmission,
+        client::ClientTls,
         framing::{SendError, SendProgress, Sender, WHOLE_CAPACITY},
     },
 };
@@ -63,7 +62,6 @@ struct SimServices {
 pub enum Error {
     Core(AgentError),
     Http(reqwest::Error),
-    Tls(transport::ConfigError),
     UnexpectedEffect,
     Capacity,
 }
@@ -201,7 +199,7 @@ struct MediaSender {
 pub struct Agent {
     core: CoreAgent,
     http: reqwest::Client,
-    tls: ClientConfig,
+    tls: ClientTls,
     local: IpAddr,
     clock_origin: Instant,
     request: Option<(OperationId, Work<HttpEvent>)>,
@@ -228,14 +226,9 @@ struct RawRtp {
 }
 
 impl Agent {
-    pub fn new(
-        config: AgentConfig,
-        local: IpAddr,
-        quic_roots: RootCertStore,
-    ) -> Result<Self, Error> {
+    pub fn new(config: AgentConfig, local: IpAddr, tls: ClientTls) -> Result<Self, Error> {
         let core = CoreAgent::new_quic(config).map_err(Error::Core)?;
         let http = Self::placement_client().build().map_err(Error::Http)?;
-        let tls = transport::system_client_config(quic_roots).map_err(Error::Tls)?;
         Ok(Self {
             core,
             http,

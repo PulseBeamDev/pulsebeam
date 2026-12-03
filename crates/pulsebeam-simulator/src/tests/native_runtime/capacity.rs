@@ -153,7 +153,7 @@ async fn quic_placement(
 fn quic_join(
     client: IpAddr,
     server: IpAddr,
-    roots: noq_proto::rustls::RootCertStore,
+    roots: pulsebeam_agent_quic::transport::client::ClientTls,
 ) -> anyhow::Result<QuicAgent> {
     let mut agent = QuicAgent::new(
         pulsebeam_agent_core::AgentConfig {
@@ -226,7 +226,7 @@ async fn wait_for_video(
 async fn exercise(
     client: IpAddr,
     server: IpAddr,
-    roots: Option<noq_proto::rustls::RootCertStore>,
+    roots: Option<pulsebeam_agent_quic::transport::client::ClientTls>,
 ) -> anyhow::Result<()> {
     let host = NativeHost::bind(client)?;
     let publisher = join(&host, server, PUBLISHER, &["join", "publish"], None)?;

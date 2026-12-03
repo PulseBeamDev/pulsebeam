@@ -146,6 +146,33 @@ impl ConnectionDriver {
         quiche::connect(Some(server_name), source_id, local, peer, &mut config.0).map(Self::new)
     }
 
+    /// Start with the destination CID from the authenticated HTTPS placement.
+    /// This is only a routing hint; TLS and application admission still run.
+    pub fn connect_placed(
+        config: &mut ClientConfig,
+        server_name: &str,
+        source_id: &ConnectionId<'_>,
+        initial_destination_id: &ConnectionId<'_>,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<Self, Error> {
+        check_cid(source_id)?;
+        if server_name.is_empty()
+            || initial_destination_id.len() != pulsebeam_proto::NATIVE_QUIC_INITIAL_CID_BYTES
+        {
+            return Err(Error::InvalidState);
+        }
+        quiche::connect_with_dcid(
+            Some(server_name),
+            source_id,
+            initial_destination_id,
+            local,
+            peer,
+            &mut config.0,
+        )
+        .map(Self::new)
+    }
+
     /// Accept after the caller has parsed/admitted an Initial. It must still be
     /// passed to `receive`. Supply the original destination CID only after Retry.
     pub fn accept(
@@ -194,12 +221,18 @@ impl ConnectionDriver {
     /// Fill the empty slot, if quiche can generate a packet. Calling this again
     /// with any unsettled output is a no-op, including after a blocked attempt.
     pub fn prepare_output(&mut self) -> Result<(), Error> {
+        self.prepare_output_on(None)
+    }
+
+    /// Restrict generation to an available bound local socket, e.g. after
+    /// client source migration closes the old socket.
+    pub fn prepare_output_on(&mut self, local: Option<SocketAddr>) -> Result<(), Error> {
         if self.pending.is_some() {
             return Ok(());
         }
         let id = self.last_id.checked_add(1).ok_or(Error::InvalidState)?;
         let close = self.conn.local_error().is_some();
-        match self.conn.send(&mut self.bytes) {
+        match self.conn.send_on_path(&mut self.bytes, local, None) {
             Ok((len, info)) => {
                 self.last_id = id;
                 self.pending = Some(Pending {
@@ -315,6 +348,14 @@ impl ConnectionDriver {
         self.conn.is_closed()
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.conn.is_closed() || self.conn.is_draining() || self.conn.local_error().is_some()
+    }
+
+    pub fn control_readable(&self) -> bool {
+        self.is_established() && self.conn.stream_readable(CONTROL_STREAM)
+    }
+
     pub fn close(&mut self, app: bool, code: u64, reason: &[u8]) -> Result<(), Error> {
         self.conn.close(app, code, reason)
     }
@@ -381,6 +422,20 @@ impl ConnectionDriver {
         } else {
             Err(Error::InvalidState)
         }
+    }
+
+    pub fn datagram_send_pending(&self) -> bool {
+        self.conn.dgram_send_queue_len() != 0
+    }
+
+    /// Initiate client path validation. The caller must still settle any
+    /// pending old-path output before it drops the old socket.
+    pub fn migrate_source(&mut self, local: SocketAddr) -> Result<(), Error> {
+        self.conn.migrate_source(local).map(|_| ())
+    }
+
+    pub fn source_id_capacity(&self) -> usize {
+        self.conn.scids_left()
     }
 
     /// The caller must publish its exact routing binding before issuing a CID.

@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use noq_proto::rustls::{
-    self, RootCertStore,
+    self,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     time_provider::DefaultTimeProvider,
 };
@@ -380,8 +380,7 @@ pub(super) async fn witness(
     rtc_probe: impl AsyncFn(&'static [u8]) -> Result<()>,
 ) -> Result<()> {
     let local = Ipv4Addr::LOCALHOST.into();
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.clone())?;
+    let roots = pulsebeam_agent_quic::transport::client::ClientTls::from_der([&certificate])?;
     let make = |name| -> Result<Agent> {
         Agent::new(config(endpoint, name)?.session, local, roots.clone())
             .and_then(|agent| agent.with_placement_root(certificate.as_ref()))

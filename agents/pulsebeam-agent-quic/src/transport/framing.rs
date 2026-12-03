@@ -104,7 +104,8 @@ impl Sender {
         self.offer_with(now, |bytes| scheduler.offer(connection, bytes))
     }
 
-    fn offer_with(
+    /// Encode and offer one fragment without coupling the binding to a QUIC engine.
+    pub fn offer_with(
         &mut self,
         now: Instant,
         offer: impl FnOnce(&[u8]) -> Result<(), DatagramAdmission>,

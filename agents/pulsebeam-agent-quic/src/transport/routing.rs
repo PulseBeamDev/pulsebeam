@@ -22,7 +22,8 @@ pub fn mint(shard: u16) -> [u8; ROUTED_CID_BYTES] {
     bytes
 }
 
-/// Install the exact destination CID returned by the HTTPS placement.
+/// Install the exact placement CID for the legacy server witnesses.
+#[cfg(test)]
 #[allow(
     clippy::disallowed_types,
     reason = "Noq requires a shared immutable Initial CID provider"

@@ -7,7 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use noq_proto::{ClientConfig, Transmit};
 use pulsebeam_agent_core::{
     ChannelId, Failure, FailureClass, Generation, OperationId, QuicAdmit, QuicDataSend, QuicEffect,
     QuicEvent,
@@ -25,6 +24,7 @@ use pulsebeam_udp::ReceivedDatagram;
 use crate::{
     data_bindings::FabricOffer,
     frame::{Kind, Phase},
+    quiche_driver::ConnectionDriver,
     records::{
         Admit, Datagram, DatagramKind, Denial, PictureLossIndication, Renew, RenewResult,
         RtcpSenderReport,
@@ -32,12 +32,11 @@ use crate::{
     transport::{
         DatagramAdmission, NativeDatagram,
         client::{
-            ClientTransport,
+            ClientTls, ClientTransport,
             admission::{AdmissionError, ClientAdmission},
         },
-        control::{self, ControlStream, Read, Write},
+        control::{self, ControlFrames, Read, Write},
         framing::{Receiver, SendError, SendProgress, Sender},
-        read_native_datagram,
     },
 };
 
@@ -150,7 +149,7 @@ impl PendingData {
 enum Stage {
     Admitting(ClientAdmission),
     Active {
-        control: ControlStream,
+        control: ControlFrames,
         pending: Option<PendingControl>,
         renewal: Option<PendingRenewal>,
         peer_fabric: crate::data_bindings::FabricOffer,
@@ -180,7 +179,8 @@ impl Association {
     pub fn connect(
         clock_origin: Instant,
         now: Instant,
-        mut config: ClientConfig,
+        tls: &ClientTls,
+        local: SocketAddr,
         resolved: SocketAddr,
         admit: QuicAdmit,
     ) -> Result<Self, QuicEvent> {
@@ -211,12 +211,14 @@ impl Association {
         )
         .map_err(|_| failed(protocol("invalid QUIC admission")))?;
         let address = SocketAddr::new(resolved.ip(), admit.placement.port.get());
-        crate::transport::routing::set_initial_destination(
-            &mut config,
+        let transport = ClientTransport::connect(
+            tls,
+            local,
+            address,
+            &admit.placement.host,
             admit.placement.initial_dcid,
-        );
-        let transport = ClientTransport::connect(now, config, address, &admit.placement.host)
-            .map_err(|_| failed(transient("could not start QUIC transport")))?;
+        )
+        .map_err(|_| failed(transient("could not start QUIC transport")))?;
         Ok(Self {
             generation,
             transport,
@@ -248,7 +250,7 @@ impl Association {
                 if !matches!(self.stage, Stage::Closing(_)) {
                     // A transport close also retires the server's association; no app
                     // record is required to close an incomplete admission.
-                    crate::transport::close(self.transport.connection(), now);
+                    let _ = self.transport.connection().close(true, 0, &[]);
                     self.pending_data.clear();
                     self.stage = Stage::Closing(now.checked_add(CLOSE_GRACE).unwrap_or(now));
                 }
@@ -355,16 +357,29 @@ impl Association {
         }
     }
 
-    pub fn receive(&mut self, now: Instant, packet: ReceivedDatagram<'_>) {
-        self.transport.receive(now, packet);
+    #[cfg(test)]
+    pub(crate) fn driver(&mut self) -> &mut ConnectionDriver {
+        self.transport.connection()
     }
 
-    pub fn poll_packet(&mut self, now: Instant, output: &mut Vec<u8>) -> (Option<Transmit>, bool) {
-        let (packet, more) = self.transport.poll(now, output);
-        (packet, more || self.more_data_work)
+    pub fn receive(&mut self, packet: ReceivedDatagram<'_>) {
+        self.transport.receive(packet);
     }
 
-    pub fn deadline(&mut self) -> Option<Instant> {
+    fn more_work(&mut self) -> bool {
+        self.more_data_work
+            || match &self.stage {
+                Stage::Admitting(admission) => {
+                    admission.has_buffered_control(self.transport.connection())
+                }
+                Stage::Active { .. } => self.transport.connection().control_readable(),
+                _ => false,
+            }
+    }
+
+    /// Application deadlines are on the caller's clock. The UDP owner waits on
+    /// quiche's deadline separately via a relative duration.
+    pub fn deadline(&self) -> Option<Instant> {
         let application = match &self.stage {
             Stage::Admitting(admission) => Some(admission.deadline()),
             Stage::Active {
@@ -379,7 +394,6 @@ impl Association {
         };
         application
             .into_iter()
-            .chain(self.transport.deadline())
             .chain(
                 self.receivers
                     .values()
@@ -434,6 +448,7 @@ impl Association {
                         },
                         _ => protocol("invalid QUIC admission response"),
                     };
+                    let _ = connection.close(true, 0, &[]);
                     self.stage = Stage::Finished;
                     return Some(Event::Core(QuicEvent::AdmissionFailed {
                         generation,
@@ -453,7 +468,6 @@ impl Association {
                         return Some(event.into());
                     }
                     let offer = self.peer_fabric()?;
-                    let connection = self.transport.connection();
                     let receivers = &mut self.receivers;
                     receivers.retain(|&id, receiver| match authorize(id) {
                         Some((binding, ready)) if binding == receiver.binding => {
@@ -469,47 +483,53 @@ impl Association {
                     const DATA_INPUT_BUDGET: usize = 16;
                     for _ in 0..DATA_INPUT_BUDGET {
                         let datagram =
-                            read_native_datagram(connection, |datagram| match datagram {
-                                NativeDatagram::Packet { binding, wire } => {
-                                    let (selected, true) = authorize(binding)? else {
-                                        return None;
-                                    };
-                                    receive_packet(
-                                        receivers, offer, generation, binding, selected, now, wire,
-                                    )
-                                }
-                                NativeDatagram::Endpoint(datagram)
-                                    if datagram.kind == DatagramKind::Rtcp =>
-                                {
-                                    if let Ok(report) = RtcpSenderReport::decode(datagram.payload) {
-                                        let (ReceiveBinding::Media { ssrc, .. }, true) =
-                                            authorize(datagram.binding)?
-                                        else {
+                            self.transport
+                                .read_native_datagram(|datagram| match datagram {
+                                    NativeDatagram::Packet { binding, wire } => {
+                                        let (selected, true) = authorize(binding)? else {
                                             return None;
                                         };
-                                        (ssrc == report.ssrc.get()).then_some(Event::SenderReport {
-                                            generation,
-                                            binding: datagram.binding,
-                                            report: crate::media::units::SenderReport {
-                                                rtp_timestamp: report.rtp_timestamp,
-                                                ntp: report.ntp,
-                                            },
-                                            received_at: now,
-                                        })
-                                    } else {
-                                        PictureLossIndication::decode(datagram.payload).ok().map(
-                                            |pli| {
-                                                Event::Core(QuicEvent::PictureLoss {
-                                                    generation,
-                                                    binding: datagram.binding,
-                                                    media_ssrc: pli.media_ssrc,
-                                                })
-                                            },
+                                        receive_packet(
+                                            receivers, offer, generation, binding, selected, now,
+                                            wire,
                                         )
                                     }
-                                }
-                                NativeDatagram::Endpoint(_) => None,
-                            })?;
+                                    NativeDatagram::Endpoint(datagram)
+                                        if datagram.kind == DatagramKind::Rtcp =>
+                                    {
+                                        if let Ok(report) =
+                                            RtcpSenderReport::decode(datagram.payload)
+                                        {
+                                            let (ReceiveBinding::Media { ssrc, .. }, true) =
+                                                authorize(datagram.binding)?
+                                            else {
+                                                return None;
+                                            };
+                                            (ssrc == report.ssrc.get()).then_some(
+                                                Event::SenderReport {
+                                                    generation,
+                                                    binding: datagram.binding,
+                                                    report: crate::media::units::SenderReport {
+                                                        rtp_timestamp: report.rtp_timestamp,
+                                                        ntp: report.ntp,
+                                                    },
+                                                    received_at: now,
+                                                },
+                                            )
+                                        } else {
+                                            PictureLossIndication::decode(datagram.payload)
+                                                .ok()
+                                                .map(|pli| {
+                                                    Event::Core(QuicEvent::PictureLoss {
+                                                        generation,
+                                                        binding: datagram.binding,
+                                                        media_ssrc: pli.media_ssrc,
+                                                    })
+                                                })
+                                        }
+                                    }
+                                    NativeDatagram::Endpoint(_) => None,
+                                })?;
                         if let Ok(Some(event)) = datagram {
                             return Some(event);
                         }
@@ -520,7 +540,7 @@ impl Association {
                 Err(failure) => failure,
             },
             Stage::Closing(deadline) => {
-                if connection.is_drained() || now >= *deadline {
+                if connection.is_closed() || now >= *deadline {
                     self.stage = Stage::Finished;
                     return Some(Event::Core(QuicEvent::Closed { generation }));
                 }
@@ -528,6 +548,7 @@ impl Association {
             }
             Stage::Finished => return None,
         };
+        let _ = connection.close(true, 0, &[]);
         self.stage = Stage::Finished;
         Some(Event::Core(QuicEvent::TransportLost {
             generation,
@@ -716,13 +737,13 @@ fn encode_data(agreement: Agreement, record: &[u8]) -> Result<Box<[u8]>, SendErr
 
 fn poll_active(
     generation: Generation,
-    connection: &mut noq_proto::Connection,
-    control: &mut ControlStream,
+    connection: &mut ConnectionDriver,
+    control: &mut ControlFrames,
     pending: &mut Option<PendingControl>,
     renewal: &mut Option<PendingRenewal>,
     now: Instant,
 ) -> Result<Option<QuicEvent>, Failure> {
-    if connection.is_closed() {
+    if connection.is_closing() {
         return Err(transient("QUIC association closed"));
     }
     if renewal.as_ref().is_some_and(|value| now >= value.deadline) {
@@ -854,16 +875,15 @@ mod tests {
     async fn portable_scalar_association_reaches_verified_admission() {
         use std::sync::Arc;
 
-        use crate::transport::{self, UDP_PAYLOAD_BYTES, listener::Listener};
-        use rustls::{
-            RootCertStore, pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider,
+        use crate::{
+            records::{Accepted, encode_admit_result},
+            transport::{self, UDP_PAYLOAD_BYTES, listener::Listener},
         };
+        use rustls::{pki_types::PrivatePkcs8KeyDer, time_provider::DefaultTimeProvider};
         use tokio::{net::UdpSocket, time};
 
         let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
-        let mut roots = RootCertStore::empty();
-        roots.add(identity.cert.der().clone()).unwrap();
-        let config = transport::system_client_config(roots).unwrap();
+        let config = ClientTls::from_der([identity.cert.der()]).unwrap();
         let tls = transport::server_config(
             vec![identity.cert.der().clone()],
             PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
@@ -876,7 +896,9 @@ mod tests {
         let address = server.local_addr().unwrap();
         let mut admit = dial_effect();
         admit.placement.port = NonZeroU16::new(address.port()).unwrap();
-        admit.placement.initial_dcid = transport::routing::mint(0);
+        let dcid = transport::routing::mint(0);
+        admit.placement.initial_dcid = dcid;
+        let generation = admit.generation;
         let mut client = udp::UdpAssociation::connect(
             time::Instant::now().into_std(),
             address.ip(),
@@ -888,16 +910,26 @@ mod tests {
         .unwrap();
         let client_work = async {
             loop {
-                assert!(
-                    client.progress(false, |_| None).await.unwrap().is_none(),
-                    "client ended admission before the server received it"
-                );
+                match client.progress(false, |_| None).await.unwrap() {
+                    Some(Event::Core(QuicEvent::Accepted {
+                        generation: accepted,
+                        participant_id,
+                        ..
+                    })) => {
+                        assert_eq!(accepted, generation);
+                        assert_eq!(participant_id, "portable");
+                        break;
+                    }
+                    None => (),
+                    _ => panic!("portable client failed verified admission"),
+                }
             }
         };
         let server_work = async {
             let mut listener = Listener::on_shard(tls, 0).unwrap();
             let mut bytes = [0; (UDP_PAYLOAD_BYTES as usize).saturating_add(1)];
             let mut out = Vec::new();
+            let mut saw_initial = false;
             loop {
                 let timer = async {
                     if let Some(at) = listener.deadline() {
@@ -913,6 +945,13 @@ mod tests {
                 let now = time::Instant::now().into_std();
                 if let Some((size, source)) = packet {
                     assert!(size <= usize::from(UDP_PAYLOAD_BYTES));
+                    if !saw_initial {
+                        let header =
+                            quiche::Header::from_slice(&mut bytes[..size], dcid.len()).unwrap();
+                        assert_eq!(header.ty, quiche::Type::Initial);
+                        assert_eq!(header.dcid.as_ref(), &dcid);
+                        saw_initial = true;
+                    }
                     if let Some(tx) = listener.receive(
                         now,
                         noq_proto::FourTuple::new(source, Some(address.ip())),
@@ -927,47 +966,57 @@ mod tests {
                     }
                 }
                 listener.begin_turn();
-                let mut received = None;
                 if let Some((_, Some(tx))) = listener.poll_one(now, &mut out, |_, peer| {
-                    received = peer.take_admit(now).unwrap();
+                    if let Some(body) = peer.take_admit(now).unwrap() {
+                        assert_eq!(Admit::decode(&body).unwrap().token, "token");
+                        let accepted = encode_admit_result(Ok(Accepted {
+                            fabric: FabricOffer::CURRENT,
+                            connection: [0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1],
+                            participant: "portable",
+                            room: None,
+                            capabilities: &[],
+                        }))
+                        .unwrap();
+                        let control = peer.control.as_mut().unwrap();
+                        control
+                            .offer(Kind::AdmitResult, &accepted, Phase::Bootstrap)
+                            .unwrap();
+                        assert!(matches!(
+                            control.write(&mut peer.connection, now).unwrap(),
+                            Write::Admitted { .. }
+                        ));
+                        assert!(peer.finish_admission());
+                    }
                 }) {
                     server
                         .send_to(&out[..tx.size], tx.destination)
                         .await
                         .unwrap();
                 }
-                if let Some(body) = received {
-                    assert_eq!(Admit::decode(&body).unwrap().token, "token");
-                    break;
-                }
             }
         };
-        tokio::select! {
-            () = client_work => unreachable!(),
-            result = time::timeout(Duration::from_secs(2), server_work) => result.unwrap(),
-        }
+        time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = client_work => (),
+                () = server_work => unreachable!(),
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
-    #[allow(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "the test owns an injected clock origin and rustls time provider"
-    )]
     fn expired_placement_does_not_start_transport() {
         let admit = dial_effect();
         let now = Instant::now();
         let elapsed = now.checked_add(admit.deadline).unwrap();
-        let config = crate::transport::client_config(
-            rustls::RootCertStore::empty(),
-            std::sync::Arc::new(rustls::time_provider::DefaultTimeProvider),
-        )
-        .unwrap();
+        let config = ClientTls::from_der(std::iter::empty::<&[u8]>()).unwrap();
         let generation = admit.generation;
         let result = Association::connect(
             now,
             elapsed,
-            config,
+            &config,
+            "127.0.0.1:4444".parse().unwrap(),
             "127.0.0.1:4443".parse().unwrap(),
             admit,
         );

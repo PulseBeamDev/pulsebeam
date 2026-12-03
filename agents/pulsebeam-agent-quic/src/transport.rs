@@ -6,16 +6,19 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
-use noq_proto::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
-use noq_proto::{
-    ClientConfig, ConnectionHandle, Endpoint, EndpointConfig, SendDatagramError, Transmit,
-    TransportConfig,
-};
+use noq_proto::crypto::rustls::{HandshakeData, QuicServerConfig};
+#[cfg(test)]
+use noq_proto::{ClientConfig, crypto::rustls::QuicClientConfig};
 pub use noq_proto::{Connection, ServerConfig};
+use noq_proto::{
+    ConnectionHandle, Endpoint, EndpointConfig, SendDatagramError, Transmit, TransportConfig,
+};
 
 use crate::records::Datagram;
+#[cfg(test)]
+use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{RootCertStore, time_provider::TimeProvider};
+use rustls::time_provider::TimeProvider;
 
 pub const ALPN: &[u8] = b"pulsebeam-rt-v1";
 pub const UDP_PAYLOAD_BYTES: u16 = 1200;
@@ -91,15 +94,7 @@ fn endpoint_with_generator(
     Ok(Endpoint::new(Arc::new(config), server.map(Arc::new), true))
 }
 
-#[cfg(feature = "executor")]
-#[allow(
-    clippy::disallowed_types,
-    reason = "rustls requires an immutable shared clock provider"
-)]
-pub(crate) fn system_client_config(roots: RootCertStore) -> Result<ClientConfig, ConfigError> {
-    client_config(roots, Arc::new(rustls::time_provider::DefaultTimeProvider))
-}
-
+#[cfg(test)]
 #[allow(
     clippy::disallowed_types,
     reason = "rustls and Noq require shared immutable TLS and transport configuration"
@@ -111,6 +106,7 @@ pub fn client_config(
     client_config_for_alpn(roots, time, ALPN)
 }
 
+#[cfg(test)]
 #[allow(
     clippy::disallowed_types,
     reason = "rustls and Noq require shared immutable TLS and transport configuration"
@@ -346,16 +342,22 @@ pub fn read_native_datagram<T>(
     receive: impl FnOnce(NativeDatagram<'_>) -> T,
 ) -> Option<Result<T, crate::frame::Error>> {
     let packet = connection.datagrams().recv()?;
-    if let Some(binding) = crate::records::PacketFrame::binding(&packet) {
-        return Some(Ok(receive(NativeDatagram::Packet {
+    Some(decode_native_datagram(&packet, receive))
+}
+
+/// Classify one application datagram; the caller still authorizes its binding.
+pub fn decode_native_datagram<T>(
+    packet: &[u8],
+    receive: impl FnOnce(NativeDatagram<'_>) -> T,
+) -> Result<T, crate::frame::Error> {
+    if let Some(binding) = crate::records::PacketFrame::binding(packet) {
+        return Ok(receive(NativeDatagram::Packet {
             binding,
-            wire: &packet,
-        })));
+            wire: packet,
+        }));
     }
-    Some(
-        Datagram::decode(&packet, usize::from(UDP_PAYLOAD_BYTES))
-            .map(|datagram| receive(NativeDatagram::Endpoint(datagram))),
-    )
+    Datagram::decode(packet, APPLICATION_DATAGRAM_BYTES)
+        .map(|datagram| receive(NativeDatagram::Endpoint(datagram)))
 }
 
 impl PacketScheduler {

@@ -12,4 +12,4 @@ path = "../empty.rs"
 [dependencies]
 boring = "=5.6.1"
 boring-sys = "=5.6.1"
-quiche = { version = "=0.30.1", default-features = false, features = ["boringssl-boring-crate"] }
+quiche = { version = "=0.30.1", default-features = false, features = ["boringssl-boring-crate", "custom-client-dcid"] }

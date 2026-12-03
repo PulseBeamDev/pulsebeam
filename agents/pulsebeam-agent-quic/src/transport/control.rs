@@ -2,16 +2,18 @@ use std::time::{Duration, Instant};
 
 use noq_proto::{Connection, Dir, ReadError, Side, StreamId, WriteError};
 
-use crate::frame::{self, Decoder, Direction, Frame, Kind, Phase};
+use crate::{
+    frame::{self, Decoder, Direction, Frame, Kind, Phase},
+    quiche_driver::{ConnectionDriver, Error as QuicError},
+};
 
 const PARTIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_STEPS: usize = 3;
 
-/// One ordered stream. The association owner decides admission and keeps the
-/// application deadline while an admission or renewal is pending in control.
-pub struct ControlStream {
-    id: StreamId,
-    side: Side,
+/// Ordered control framing and admission bookkeeping, independent of the
+/// QUIC engine. The association owner controls phase and admission deadlines.
+pub struct ControlFrames {
+    outgoing: Direction,
     input: Decoder,
     partial_since: Option<Instant>,
     output: Option<Pending>,
@@ -43,15 +45,156 @@ pub enum Read {
 pub enum Write {
     Empty,
     Pending,
-    /// The entire frame entered Noq's bounded send window, not the socket or peer.
+    /// The whole frame entered the transport send window, not the socket or peer.
     Admitted {
         kind: Kind,
         at: Instant,
     },
 }
 
+impl ControlFrames {
+    pub fn new(outgoing: Direction) -> Self {
+        Self {
+            outgoing,
+            input: Decoder::default(),
+            partial_since: None,
+            output: None,
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.partial_since
+            .and_then(|at| at.checked_add(PARTIAL_TIMEOUT))
+    }
+
+    fn read_limit(&self, now: Instant) -> Result<usize, Error> {
+        if self.deadline().is_some_and(|at| at <= now) {
+            return Err(Error::PartialTimeout);
+        }
+        self.input.read_limit().map_err(Error::Frame)
+    }
+
+    fn push(
+        &mut self,
+        mut bytes: &[u8],
+        phase: Phase,
+        now: Instant,
+    ) -> Result<Option<Frame>, Error> {
+        let incoming = match self.outgoing {
+            Direction::Client => Direction::Server,
+            Direction::Server => Direction::Client,
+        };
+        self.partial_since.get_or_insert(now);
+        let frame = self
+            .input
+            .push(&mut bytes, incoming, phase)
+            .map_err(Error::Frame)?;
+        if frame.is_some() {
+            self.partial_since = None;
+        }
+        Ok(frame)
+    }
+
+    fn finish(&self) -> Result<Read, Error> {
+        self.input.finish().map_err(Error::Frame)?;
+        Ok(Read::Finished)
+    }
+
+    pub fn offer(&mut self, kind: Kind, body: &[u8], phase: Phase) -> Result<(), Error> {
+        if self.output.is_some() {
+            return Err(Error::Backpressure);
+        }
+        let encoded = frame::encode(kind, body, self.outgoing, phase).map_err(Error::Frame)?;
+        self.output = Some(Pending {
+            encoded,
+            offset: 0,
+            kind,
+        });
+        Ok(())
+    }
+
+    fn write_with(
+        &mut self,
+        now: Instant,
+        write: impl FnOnce(&[u8]) -> Result<usize, Error>,
+    ) -> Result<Write, Error> {
+        let Some(pending) = self.output.as_mut() else {
+            return Ok(Write::Empty);
+        };
+        let remaining = pending
+            .encoded
+            .get(pending.offset..)
+            .ok_or(Error::StreamWrite)?;
+        let count = write(remaining)?;
+        if count > remaining.len() {
+            return Err(Error::StreamWrite);
+        }
+        if count == remaining.len() {
+            let kind = pending.kind;
+            self.output = None;
+            Ok(Write::Admitted { kind, at: now })
+        } else {
+            pending.offset = pending.offset.saturating_add(count);
+            Ok(Write::Pending)
+        }
+    }
+
+    /// At most one frame. If the bounded read turn leaves more input, the
+    /// owner checks the connection's control readability before sleeping.
+    pub fn read(
+        &mut self,
+        connection: &mut ConnectionDriver,
+        phase: Phase,
+        now: Instant,
+    ) -> Result<Read, Error> {
+        let mut scratch = [0; 2048];
+        for _ in 0..READ_STEPS {
+            let limit = self.read_limit(now)?.min(scratch.len());
+            let out = scratch.get_mut(..limit).ok_or(Error::StreamRead)?;
+            match connection.read_control(out) {
+                Ok((len, fin)) => {
+                    if len != 0 {
+                        let bytes = out.get(..len).ok_or(Error::StreamRead)?;
+                        if let Some(frame) = self.push(bytes, phase, now)? {
+                            return Ok(Read::Frame(frame));
+                        }
+                    }
+                    if fin {
+                        return self.finish();
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                }
+                Err(QuicError::Done | QuicError::InvalidStreamState(_)) => break,
+                Err(_) => return Err(Error::StreamRead),
+            }
+        }
+        Ok(Read::Pending)
+    }
+
+    pub fn write(
+        &mut self,
+        connection: &mut ConnectionDriver,
+        now: Instant,
+    ) -> Result<Write, Error> {
+        self.write_with(now, |remaining| match connection.write_control(remaining) {
+            Ok(count) => Ok(count),
+            Err(QuicError::Done | QuicError::StreamLimit) => Ok(0),
+            Err(_) => Err(Error::StreamWrite),
+        })
+    }
+}
+
+/// Compatibility adapter for the Noq listener and its witnesses. The quiche
+/// owner uses ControlFrames directly on stream zero.
+pub struct ControlStream {
+    id: StreamId,
+    frames: ControlFrames,
+}
+
 impl ControlStream {
-    /// Only call after validating peer identity, ALPN and the DATAGRAM budget.
+    #[cfg(test)]
     pub fn open(connection: &mut Connection) -> Result<Option<Self>, Error> {
         if connection.side() != Side::Client {
             return Err(Error::UnexpectedStream);
@@ -59,7 +202,7 @@ impl ControlStream {
         connection
             .streams()
             .open(Dir::Bi)
-            .map(|id| Self::new(id, Side::Client))
+            .map(|id| Self::new(id, Direction::Client))
             .transpose()
     }
 
@@ -71,39 +214,31 @@ impl ControlStream {
         connection
             .streams()
             .accept(Dir::Bi)
-            .map(|id| Self::new(id, Side::Server))
+            .map(|id| Self::new(id, Direction::Server))
             .transpose()
     }
 
-    fn new(id: StreamId, side: Side) -> Result<Self, Error> {
+    fn new(id: StreamId, outgoing: Direction) -> Result<Self, Error> {
         if id.initiator() != Side::Client || id.index() != 0 {
             return Err(Error::UnexpectedStream);
         }
         Ok(Self {
             id,
-            side,
-            input: Decoder::default(),
-            partial_since: None,
-            output: None,
+            frames: ControlFrames::new(outgoing),
         })
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.partial_since
-            .and_then(|at| at.checked_add(PARTIAL_TIMEOUT))
+        self.frames.deadline()
     }
 
-    /// Read no more than one frame and leave subsequent bytes in the flow-
-    /// controlled stream until the application owner is ready for them.
     pub fn read(
         &mut self,
         connection: &mut Connection,
         phase: Phase,
         now: Instant,
     ) -> Result<Read, Error> {
-        if self.deadline().is_some_and(|at| at <= now) {
-            return Err(Error::PartialTimeout);
-        }
+        self.frames.read_limit(now)?;
         if connection.streams().accept(Dir::Bi).is_some()
             || connection.streams().accept(Dir::Uni).is_some()
         {
@@ -111,31 +246,15 @@ impl ControlStream {
         }
         let mut stream = connection.recv_stream(self.id);
         let mut chunks = stream.read(true).map_err(|_| Error::StreamRead)?;
-        let direction = if self.side == Side::Client {
-            Direction::Server
-        } else {
-            Direction::Client
-        };
         let result = (|| {
             for _ in 0..READ_STEPS {
-                let limit = self.input.read_limit().map_err(Error::Frame)?;
-                match chunks.next(limit) {
+                match chunks.next(self.frames.read_limit(now)?) {
                     Ok(Some(chunk)) => {
-                        self.partial_since.get_or_insert(now);
-                        let mut input = chunk.bytes.as_ref();
-                        if let Some(frame) = self
-                            .input
-                            .push(&mut input, direction, phase)
-                            .map_err(Error::Frame)?
-                        {
-                            self.partial_since = None;
+                        if let Some(frame) = self.frames.push(&chunk.bytes, phase, now)? {
                             return Ok(Read::Frame(frame));
                         }
                     }
-                    Ok(None) => {
-                        self.input.finish().map_err(Error::Frame)?;
-                        return Ok(Read::Finished);
-                    }
+                    Ok(None) => return self.frames.finish(),
                     Err(ReadError::Blocked) => break,
                     Err(ReadError::Reset(_)) => return Err(Error::StreamRead),
                 }
@@ -147,43 +266,16 @@ impl ControlStream {
     }
 
     pub fn offer(&mut self, kind: Kind, body: &[u8], phase: Phase) -> Result<(), Error> {
-        if self.output.is_some() {
-            return Err(Error::Backpressure);
-        }
-        let direction = if self.side == Side::Client {
-            Direction::Client
-        } else {
-            Direction::Server
-        };
-        let encoded = frame::encode(kind, body, direction, phase).map_err(Error::Frame)?;
-        self.output = Some(Pending {
-            encoded,
-            offset: 0,
-            kind,
-        });
-        Ok(())
+        self.frames.offer(kind, body, phase)
     }
 
     pub fn write(&mut self, connection: &mut Connection, now: Instant) -> Result<Write, Error> {
-        let Some(pending) = self.output.as_mut() else {
-            return Ok(Write::Empty);
-        };
-        let remaining = pending
-            .encoded
-            .get(pending.offset..)
-            .ok_or(Error::StreamWrite)?;
-        match connection.send_stream(self.id).write(remaining) {
-            Ok(count) if count == remaining.len() => {
-                let kind = pending.kind;
-                self.output = None;
-                Ok(Write::Admitted { kind, at: now })
+        self.frames.write_with(now, |remaining| {
+            match connection.send_stream(self.id).write(remaining) {
+                Ok(count) => Ok(count),
+                Err(WriteError::Blocked) => Ok(0),
+                Err(_) => Err(Error::StreamWrite),
             }
-            Ok(count) => {
-                pending.offset = pending.offset.saturating_add(count);
-                Ok(Write::Pending)
-            }
-            Err(WriteError::Blocked) => Ok(Write::Pending),
-            Err(_) => Err(Error::StreamWrite),
-        }
+        })
     }
 }

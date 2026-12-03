@@ -146,15 +146,18 @@ fn credentials(trusted: bool) -> (RootCertStore, ServerConfig) {
     if trusted {
         roots.add(cert.cert.der().clone()).unwrap();
     }
-    let server = server_config(
+    (roots, fixture_server(&cert))
+}
+
+fn fixture_server(cert: &rcgen::CertifiedKey<rcgen::KeyPair>) -> ServerConfig {
+    server_config(
         vec![cert.cert.der().clone()],
         PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
         Arc::new(Clock),
         Arc::new(Clock),
         NonZeroUsize::MIN,
     )
-    .unwrap();
-    (roots, server)
+    .unwrap()
 }
 
 struct Pair {
@@ -675,12 +678,14 @@ fn listener_emits_exact_admit_once_and_fences_stalled_controller() {
 }
 
 #[cfg(feature = "executor")]
-#[test]
-fn executor_admits_and_renews_a_core_session() {
+#[tokio::test]
+async fn executor_admits_and_renews_a_core_session() {
     use crate::{
         executor::Association,
         frame::{Kind, Phase},
+        quiche_driver::{Output, Submission},
         records::{Accepted, Admit, Lease, Renew, RenewResult, encode_admit_result},
+        transport::client::ClientTls,
     };
     use pulsebeam_agent_core::{
         Agent, AgentCommand, AgentConfig, ConnectionState, Effect, HostEvent, HttpEffect,
@@ -704,20 +709,13 @@ fn executor_admits_and_renews_a_core_session() {
     let Some(Effect::Quic(QuicEffect::Admit(admit))) = core.next_effect() else {
         panic!("admission effect")
     };
-    let (roots, server) = credentials(true);
-    let mut listener = listener::Listener::new(server).unwrap();
+    let identity = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
+    let roots = ClientTls::from_der([identity.cert.der()]).unwrap();
+    let mut listener = listener::Listener::new(fixture_server(&identity)).unwrap();
     let edge: SocketAddr = "127.0.0.1:4443".parse().unwrap();
     let local: SocketAddr = "127.0.0.1:7000".parse().unwrap();
     let start = Instant::now();
-    let mut carrier = Association::connect(
-        start,
-        start,
-        client_config(roots, Arc::new(Clock)).unwrap(),
-        edge,
-        admit,
-    )
-    .unwrap();
-    let mut client_out = Vec::new();
+    let mut carrier = Association::connect(start, start, &roots, local, edge, admit).unwrap();
     let mut server_out = Vec::new();
     use pulsebeam_proto::state;
     use std::num::NonZeroU64;
@@ -726,8 +724,9 @@ fn executor_admits_and_renews_a_core_session() {
     let mut renewals = 0;
     let mut grant_to_send = None;
     let mut renewal_started = false;
-    for step in 0..1_000 {
-        let now = start + Duration::from_millis(step);
+    for _ in 0..250 {
+        let now = Instant::now();
+        carrier.driver().on_timeout();
         if let Some(crate::executor::Event::Core(event)) = carrier.poll_event(now, |_| None) {
             if matches!(event, pulsebeam_agent_core::QuicEvent::Accepted { .. }) {
                 assert_eq!(core.snapshot().connection, ConnectionState::Joining);
@@ -762,19 +761,23 @@ fn executor_admits_and_renews_a_core_session() {
         if core.snapshot().accepted_credential_revision == Some(1) {
             break;
         }
-        if let (Some(tx), _) = carrier.poll_packet(now, &mut client_out) {
-            assert_eq!(tx.destination, edge);
+        let driver = carrier.driver();
+        driver.prepare_output().unwrap();
+        if let Output::Ready(packet) = driver.output() {
+            assert_eq!((packet.from, packet.to), (local, edge));
             assert!(
                 listener
                     .receive(
                         now,
                         FourTuple::new(local, Some(edge.ip())),
-                        tx.ecn,
-                        &client_out[..tx.size],
-                        &mut server_out
+                        None,
+                        packet.payload,
+                        &mut server_out,
                     )
                     .is_none()
             );
+            let id = packet.id;
+            driver.settle_output(id, Submission::Submitted).unwrap();
         }
         listener.begin_turn();
         if let Some((_, Some(tx))) = listener.poll_one(now, &mut server_out, |_, peer| {
@@ -867,20 +870,18 @@ fn executor_admits_and_renews_a_core_session() {
             }
         }) {
             assert_eq!(tx.destination, local);
-            carrier.receive(
-                now,
-                pulsebeam_udp::ReceivedDatagram {
-                    source: edge,
-                    destination: local,
-                    payload: &server_out[..tx.size],
-                    received_at: pulsebeam_udp::ReceiveTime {
-                        monotonic: now.into(),
-                        wall: noq_proto::TimeSource::now(&Clock),
-                    },
-                    ecn: None,
+            carrier.receive(pulsebeam_udp::ReceivedDatagram {
+                source: edge,
+                destination: local,
+                payload: &server_out[..tx.size],
+                received_at: pulsebeam_udp::ReceiveTime {
+                    monotonic: now.into(),
+                    wall: noq_proto::TimeSource::now(&Clock),
                 },
-            );
+                ecn: None,
+            });
         }
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert_eq!(redemption_count, 1);
     assert_eq!(renewals, 1);

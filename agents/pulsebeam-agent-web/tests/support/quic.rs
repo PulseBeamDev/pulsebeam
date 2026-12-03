@@ -13,7 +13,6 @@ use agent_core::{
     PublicationIntent, ResourceCommand, ResourceResult, RtpSource, TopicMode, TrackSelector,
     TrackSpec, VideoSubscription,
 };
-use noq_proto::rustls::RootCertStore;
 use pulsebeam_agent_quic::{executor::host::Agent, transport::DatagramAdmission};
 use pulsebeam_core::identity::{ParticipantId, RoomId};
 use pulsebeam_testdata::{QualityAudioSource, QualityVideoLayer, QualityVideoSource};
@@ -154,8 +153,8 @@ pub async fn witness(
     let room = RoomId::new(ROOM)?;
     let browser_token = mint_development_token(&room, &ParticipantId::new(BROWSER)?, expiry)?;
     let native_token = mint_development_token(&room, &ParticipantId::new(NATIVE)?, expiry)?;
-    let mut roots = RootCertStore::empty();
-    roots.add(endpoint.certificate.clone().into())?;
+    let roots =
+        pulsebeam_agent_quic::transport::client::ClientTls::from_der([&endpoint.certificate])?;
     let mut agent = Agent::new(
         AgentConfig {
             endpoint: endpoint.https.clone(),
