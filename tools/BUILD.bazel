@@ -221,6 +221,7 @@ py_test(
     srcs = ["tests/runtime_boundary_test.py"],
     main = "tests/runtime_boundary_test.py",
     data = [
+        "//:Cargo.lock",
         "//crates/pulsebeam:Cargo.toml",
         "//crates/pulsebeam-fabric:Cargo.toml",
         "//crates/pulsebeam-runtime:Cargo.toml",

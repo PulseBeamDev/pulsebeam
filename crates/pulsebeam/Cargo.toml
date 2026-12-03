@@ -87,7 +87,6 @@ vstd = { workspace = true }
 tonic-prost-build = { version = "0.14.9", default-features = false, features = ["transport"] }
 
 [dev-dependencies]
-noq-proto = { version = "=1.4.0", default-features = false, features = ["rustls", "aws-lc-rs"] }
 rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.24"
 pulsebeam-agent-native = { path = "../../agents/pulsebeam-agent-native", features = ["transport-conformance"] }

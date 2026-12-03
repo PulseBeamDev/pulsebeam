@@ -4,7 +4,8 @@ from pathlib import Path
 import tomllib
 import unittest
 
-CRATES = Path(__file__).resolve().parents[2] / "crates"
+ROOT = Path(__file__).resolve().parents[2]
+CRATES = ROOT / "crates"
 DEPENDENCIES = {"dependencies", "dev-dependencies", "build-dependencies"}
 BACKENDS = {"tokio", "tokio-util"}
 
@@ -38,6 +39,12 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertIn("pulsebeam-runtime", set(dependencies({
             "dependencies": manifest("pulsebeam-fabric")["dependencies"],
         })))
+
+    def test_workspace_does_not_resolve_retired_noq_backend(self):
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+        noq = [pkg["name"] for pkg in lock["package"]
+               if pkg["name"] == "noq" or pkg["name"].startswith("noq-")]
+        self.assertFalse(noq, f"workspace resolves retired Noq packages: {noq}")
 
 
 if __name__ == "__main__":

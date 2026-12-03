@@ -14,7 +14,7 @@ def browser_test(name, source, assets, env, contracts = [], live = False, featur
         rustc_env_files = [":cargo_env"],
         lint_config = ":lints",
         aliases = aliases(normal = True, normal_dev = True, proc_macro = True, proc_macro_dev = True) | ({"//agents/pulsebeam-agent-core:pulsebeam-agent-core": "agent_core"} if live else {}),
-        deps = crate_deps(["serde", "serde_json", "thirtyfour", "tokio"] + (["noq-proto", "rcgen", "tokio-rustls", "tokio-util"] if live else [])) + [
+        deps = crate_deps(["serde", "serde_json", "thirtyfour", "tokio"] + (["rcgen", "tokio-rustls", "tokio-util"] if live else [])) + [
             "//crates/pulsebeam-core:pulsebeam-core",
             "//crates/pulsebeam-proto:pulsebeam-proto",
             "//server/rust:pulsebeam-server",
