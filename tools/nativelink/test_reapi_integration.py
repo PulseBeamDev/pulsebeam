@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Focused real-REAPI deduplication proof; requires Linux and the pinned tools.
+"""Real mTLS REAPI smoke for Siso deduplication and Bazel test parity/cache reuse.
 
-Pass --server, --binary, --host-bin-file, --runtime-root-file and --source-manifest
-(or set the corresponding REAPI_TEST_* environment variables).
-Include server.py, config.py, resources.py, tls.py and
-analyze.py together in the runfiles. The host-bin file must contain the
-absolute pinned host-tools directory. Pass --openssl to select OpenSSL 3 if it
-is not first on PATH. No existing service or checkout is used.
+Pass --server, --binary, --host-bin-file, --runtime-root-file, --source-manifest
+and --bazel (or set the corresponding REAPI_TEST_* environment variables).
+Include server.py, config.py, resources.py, tls.py and analyze.py together in
+runfiles. Pass --openssl to select OpenSSL 3 if it is not first on PATH.
 
-The test needs unprivileged bubblewrap support and /proc. It creates one tiny
-remote action per client, with an eight-second delay to make overlap observable.
-On failure all artifacts are retained under TEST_UNDECLARED_OUTPUTS_DIR if set,
-otherwise in the system temporary directory. Success removes the artifacts.
+Requires Linux x86_64, unprivileged bubblewrap and /proc. Uses a temporary
+service and caches. The nested Bazel resolves its built-in module dependencies
+into a private repository cache. On failure, selected diagnostics are retained
+under TEST_UNDECLARED_OUTPUTS_DIR or the system temporary directory.
 """
 
 import argparse
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 import tls
 
@@ -35,12 +35,24 @@ import tls
 STARTUP_TIMEOUT = 30
 CLIENT_TIMEOUT = 75
 STOP_TIMEOUT = 5
+BAZEL_TIMEOUT = 90
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+PEM = re.compile(r"-----BEGIN [^-]+-----.*?(?:-----END [^-]+-----|\Z)", re.S)
+BAZEL_RULE = '''\
+def _smoke(ctx):
+    script = ctx.actions.declare_file("smoke.sh")
+    ctx.actions.write(script, ctx.attr.program, is_executable = True)
+    return DefaultInfo(executable = script)
+
+smoke_test = rule(implementation = _smoke, test = True, attrs = {"program": attr.string()})
+'''
+ARTIFACT = b"authenticated REAPI smoke\n"
+XML = b'<testsuite name="smoke" tests="1" failures="0"><testcase name="parity"/></testsuite>\n'
 
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("server", "binary", "host-bin-file", "runtime-root-file", "source-manifest"):
+    for name in ("server", "binary", "host-bin-file", "runtime-root-file", "source-manifest", "bazel"):
         env = "REAPI_TEST_" + name.upper().replace("-", "_")
         parser.add_argument("--" + name, default=os.environ.get(env),
                             required=not os.environ.get(env), type=Path)
@@ -49,7 +61,7 @@ def arguments():
     if args.openssl is not None:
         args.openssl = args.openssl.resolve(strict=True)
         os.environ["PATH"] = str(args.openssl.parent) + os.pathsep + os.defpath
-    for name in ("server", "binary", "host_bin_file", "runtime_root_file", "source_manifest"):
+    for name in ("server", "binary", "host_bin_file", "runtime_root_file", "source_manifest", "bazel"):
         path = getattr(args, name).resolve(strict=True)
         if not path.is_file():
             parser.error(f"{name} is not a file: {path}")
@@ -259,13 +271,109 @@ def check_evidence(infos, server_log, analyze):
     a_start, a_done, b_start, b_done = times
     if not (a_start < a_done and b_start < b_done and max(a_start, b_start) < min(a_done, b_done)):
         raise AssertionError(f"client operations did not overlap: {times}")
-    summary = analyze(ANSI.sub("", server_log))
-    diagnostics = summary["diagnostics"]
-    if (summary["starts"] != 1 or summary["completions"] != 1
-            or summary["nonzero_exits"] != 0 or summary["incomplete_operation_ids"]
-            or summary["unmatched_completion_operation_ids"] or any(diagnostics.values())):
-        raise AssertionError(f"expected exactly one successful worker execution: {summary}")
+    check_executions(analyze, server_log, 1)
     return clients[0][0]
+
+
+def check_executions(analyze, server_log, count):
+    summary = analyze(server_log)
+    if (summary["starts"] != count or summary["completions"] != count
+            or summary["nonzero_exits"] or summary["incomplete_operation_ids"]
+            or summary["unmatched_completion_operation_ids"] or any(summary["diagnostics"].values())):
+        raise AssertionError(f"expected {count} successful worker executions: {summary}")
+
+
+def bazel_spawns(path, tls_dir):
+    # The JSON stream is not necessarily one physical line per spawn.
+    remaining = path.read_text().strip()
+    decoder = json.JSONDecoder()
+    credential_names = (tls.CA, tls.CLIENT_CERT, tls.CLIENT_KEY, tls.SERVER_CERT, tls.SERVER_KEY)
+    credential_hashes = [hashlib.sha256((tls_dir / name).read_bytes()).hexdigest() for name in credential_names]
+    markers = (str(tls_dir), "RBE_tls_", "--tls_client_", "--tls_certificate", "-----BEGIN ",
+               *credential_names, *credential_hashes)
+    tests = []
+    while remaining:
+        spawn, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+        action = json.dumps({key: spawn.get(key) for key in ("commandArgs", "environmentVariables", "inputs")})
+        if any(marker in action for marker in markers):
+            raise AssertionError("TLS credentials found in Bazel spawn metadata")
+        if spawn.get("mnemonic") == "TestRunner":
+            tests.append(spawn)
+    if len(tests) != 1:
+        raise AssertionError(f"expected one Bazel test spawn, got {len(tests)}")
+    return tests[0]
+
+
+def check_bazel(args, root, host, runtime, reapi_port, tls_dir, analyze):
+    workspace = root / "bazel-workspace"
+    workspace.mkdir()
+    (workspace / "MODULE.bazel").write_text('module(name = "reapi_smoke")\n')
+    (workspace / "smoke.bzl").write_text(BAZEL_RULE)
+    program = (f"#!{host / 'bash'}\nset -eu\n"
+               f"printf '%s' '{ARTIFACT.decode()}' > \"$TEST_UNDECLARED_OUTPUTS_DIR/artifact.txt\"\n"
+               f"printf '%s' '{XML.decode()}' > \"$XML_OUTPUT_FILE\"\n")
+    (workspace / "BUILD.bazel").write_text(
+        'load(":smoke.bzl", "smoke_test")\n'
+        f'smoke_test(name = "smoke", program = {json.dumps(program)})\n'
+    )
+    env = {"PATH": str(host), "HOME": str(root), "TMPDIR": str(root), "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+    version = subprocess.check_output([str(args.bazel), "--version"], cwd=workspace, env=env,
+                                      timeout=BAZEL_TIMEOUT, text=True).strip()
+    if version != "bazel 9.3.0":
+        raise AssertionError(f"expected pinned Bazel 9.3.0, got {version!r}")
+    endpoint = f"grpcs://127.0.0.1:{reapi_port}"
+    remote = [f"--remote_executor={endpoint}", f"--remote_cache={endpoint}", "--noremote_local_fallback",
+              "--remote_download_outputs=all", f"--tls_certificate={tls_dir / tls.CA}",
+              f"--tls_client_certificate={tls_dir / tls.CLIENT_CERT}", f"--tls_client_key={tls_dir / tls.CLIENT_KEY}",
+              "--remote_default_exec_properties=OSFamily=Linux",
+              f"--remote_default_exec_properties=pulsebeam-host-tools={host}",
+              f"--remote_default_exec_properties=pulsebeam-runtime={runtime}"]
+    local_outputs = None
+    remote_digest = None
+    # Fresh action/output bases rule out Bazel's local incremental cache. The
+    # three batch clients can safely share the fixture's installation and repo cache.
+    for mode, runner, starts in (("local", "local", 1), ("remote", "remote", 2), ("cached", "remote cache hit", 2)):
+        strategy = "local" if mode == "local" else "remote"
+        base = root / f"bazel-{mode}"
+        exec_log = root / f"bazel-{mode}.json"
+        command = [str(args.bazel), "--batch", "--ignore_all_rc_files", f"--output_user_root={root / 'bazel-user'}",
+                   f"--output_base={base}", "test", f"--repository_cache={root / 'bazel-repo'}", "--repo_contents_cache=",
+                   "--incompatible_autoload_externally=", f"--spawn_strategy={strategy}", "--test_strategy=standalone",
+                   f"--execution_log_json_file={exec_log}", "--color=no", "--curses=no", "--symlink_prefix=/",
+                   "--nozip_undeclared_test_outputs", "--test_output=errors", "--jobs=2"]
+        if strategy == "remote":
+            command.extend(remote)
+        with (root / f"bazel-{mode}.log").open("w") as log:
+            process = subprocess.Popen(command + ["//:smoke"], cwd=workspace, env=env,
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                status = process.wait(timeout=BAZEL_TIMEOUT)
+            finally:
+                stop_group(process)
+        if status:
+            raise RuntimeError(f"Bazel {mode} exited: {status}")
+        spawn = bazel_spawns(exec_log, tls_dir)
+        observed = (spawn.get("runner"), spawn.get("cacheHit", False))
+        if observed != (runner, mode == "cached"):
+            raise AssertionError(f"Bazel {mode} unexpected test runner/cache hit: {observed}")
+        if strategy == "remote":
+            digest = spawn["digest"]
+            if mode == "cached" and digest != remote_digest:
+                raise AssertionError("Bazel cache lookup must match the executed test action digest")
+            remote_digest = digest
+        outputs = base / "execroot/_main/bazel-out"  # No convenience symlinks into the fixture workspace.
+        xml, = outputs.glob("*/testlogs/smoke/test.xml")
+        actual = (xml.parent / "test.outputs/artifact.txt").read_bytes(), xml.read_bytes()
+        if mode == "local":
+            local_outputs = actual
+            if actual != (ARTIFACT, XML):
+                raise AssertionError("local Bazel test did not produce the expected artifact and XML")
+        elif actual != local_outputs:
+            raise AssertionError(f"Bazel {mode} artifact/XML differ from local results")
+        check_executions(analyze, (root / "server.log").read_text(), starts)
+    digest_ref = f"{remote_digest['hash']}/{remote_digest['sizeBytes']}"
+    print(f"PASS: Bazel 9.3.0 mTLS test executed once at {digest_ref}, then hit the backend cache; artifact/XML match local")
 
 
 def run(args, root, credentials):
@@ -332,10 +440,9 @@ def run(args, root, credentials):
             cached_digests = re.findall(r"cmd\.go:\d+\] [0-9a-f-]{36} action: ([0-9a-f]{64}/\d+)", info)
             if cached_digests != [digest] or not re.search(r"exec-remote-cache: n=1\b", info):
                 raise AssertionError(f"expected a completed cache hit for {digest}: {cached_digests}")
-            summary = analyze(ANSI.sub("", (root / "server.log").read_text()))
-            if summary["starts"] != 1 or summary["completions"] != 1 or summary["nonzero_exits"]:
-                raise AssertionError(f"cache hit unexpectedly executed work: {summary}")
+            check_executions(analyze, (root / "server.log").read_text(), 1)
             print(f"PASS: two executing Siso requests share digest {digest}; one execution and a subsequent cache hit")
+            check_bazel(args, root, host, runtime, reapi_port, tls_dir, analyze)
     finally:
         for process in processes:
             stop_group(process)
@@ -350,17 +457,27 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     args = arguments()
-    artifact_parent = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or None
-    root = Path(tempfile.mkdtemp(prefix="reapi-integration-", dir=artifact_parent)).resolve()
-    try:
-        with tempfile.TemporaryDirectory(prefix="pulsebeam-test-credentials-") as credentials:
-            run(args, root, Path(credentials).resolve())
-    except BaseException:
-        print(f"REAPI integration artifacts retained at {root}", file=sys.stderr, flush=True)
-        raise
-    else:
-        shutil.rmtree(root)
+    with (tempfile.TemporaryDirectory(prefix="reapi-integration-") as work,
+          tempfile.TemporaryDirectory(prefix="pulsebeam-test-credentials-") as credentials):
+        root, credentials = Path(work).resolve(), Path(credentials).resolve()
+        try:
+            run(args, root, credentials)
+        except BaseException:
+            # Never retain server state, Bazel command metadata, CAS, or runfiles.
+            # Copy only diagnostic logs, stripping credential locations and PEMs.
+            def scrub(text):
+                return PEM.sub("[redacted PEM]", text.replace(str(credentials), "[credentials]"))
+
+            retained = Path(tempfile.mkdtemp(prefix="reapi-integration-failure-",
+                                             dir=os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR") or None))
+            for log in [*root.glob("*.log"), *root.glob("*/out/Default/siso.INFO")]:
+                target = retained / (f"{log.parents[2].name}-siso.INFO" if log.name == "siso.INFO" else log.name)
+                target.write_text(scrub(log.read_text(errors="replace")))
+            print(scrub(traceback.format_exc()), file=sys.stderr)
+            print(f"REAPI integration diagnostics retained at {retained}", file=sys.stderr, flush=True)
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

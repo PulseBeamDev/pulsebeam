@@ -101,8 +101,18 @@ tools.cmake(version = "3.31.12", mode = "binary")
 tools.ninja(version = "1.13.2", mode = "binary")
 use_repo(tools, "rules_foreign_cc_toolchains")
 
-# utoipa-swagger-ui 9.0.2's default asset, fetched before sandboxed actions.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+# Raw client for the foreground REAPI fixture, independent of launcher policy.
+http_file(
+    name = "reapi_test_bazel_linux_x86_64",
+    urls = ["https://releases.bazel.build/9.3.0/release/bazel-9.3.0-linux-x86_64"],
+    sha256 = "d302d22ed77ee5658b87857249baa579db84300ecebe0a1e9a357b5b20f80eb8",
+    downloaded_file_path = "bazel",
+    executable = True,
+)
+
+# utoipa-swagger-ui 9.0.2's default asset, fetched before sandboxed actions.
 http_file(
     name = "swagger_ui_assets",
     urls = ["https://github.com/swagger-api/swagger-ui/archive/refs/tags/v5.17.14.zip"],
