@@ -345,6 +345,7 @@ async fn prove_h264(
     let before_refresh = counter("rtc_whip_refresh_requested");
     let before_whip = counter("rtc_publisher_registered");
     let before_whep_owner = counter("rtc_whep_registered");
+    let before_queued_udp = counter("rtc_whep_udp_writer_submitted");
     let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
     let (mut receiver, _, receive) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
     let request = SdpRequest::gather(
@@ -518,6 +519,10 @@ async fn prove_h264(
         );
     }
     let peaks = udp.peaks();
+    anyhow::ensure!(
+        cross_shard || counter("rtc_whep_udp_writer_submitted") > before_queued_udp,
+        "registered H.264 UDP never settled at the pinned writer"
+    );
     anyhow::ensure!(
         decoded.len() >= MIN_DECODED_FRAMES
             && counter("fabric_whep_rtp_enqueued") > before_whep

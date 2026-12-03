@@ -22,6 +22,8 @@ pub(crate) enum SocketPacket {
 
 pub(crate) struct SocketInbox {
     pub port: UdpPort,
+    pub remote_udp:
+        Option<pulsebeam_runtime::rt::RemoteUdpPort<crate::participant::batcher::Handoff>>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     pub service: usize,
     pub receiver: mailbox::Receiver<SocketPacket>,

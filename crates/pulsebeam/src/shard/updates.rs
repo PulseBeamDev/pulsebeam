@@ -72,6 +72,7 @@ impl ShardUpdateApplication {
         debug_assert!(budget > 0);
         let mut applied = 0;
         while applied < budget
+            && execution.finish_registered_udp_cutoff()
             && execution.finish_registered_rtc_retirement()
             && self.finish_cutoff()
         {
@@ -220,7 +221,9 @@ impl ShardUpdateApplication {
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     quic,
                 });
-                if execution.finish_registered_rtc_retirement() {
+                if execution.finish_registered_udp_cutoff()
+                    && execution.finish_registered_rtc_retirement()
+                {
                     self.finish_cutoff();
                 }
             }

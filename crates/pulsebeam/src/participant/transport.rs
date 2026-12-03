@@ -12,7 +12,7 @@ use pulsebeam_rtc::{
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::net::{
-    RecvPacketBatch, TxOffer, TxPath, TxTicket, UdpOutcome,
+    RecvPacketBatch, TxOffer, TxPath, TxTicket, UdpOutcome, UdpWindow,
     tcp::{WriteCompletion, WriteOutcome},
 };
 use pulsebeam_runtime::time::Instant;
@@ -35,6 +35,7 @@ use crate::track::SourceEncoding;
 pub(crate) const MAX_PENDING_INGRESS: usize = 256;
 pub(crate) const MAX_PENDING_FANOUT: usize = 256;
 const MAX_ENCODINGS: usize = super::upstream::MAX_UPSTREAM_ENCODED_STREAMS;
+const PROTECTED_UDP_MAX_QUEUE_AGE: Duration = Duration::from_millis(100);
 
 fn extend_serial(previous: Option<u64>, value: u64, bits: u32) -> u64 {
     let modulus = 1u64.wrapping_shl(bits);
@@ -655,7 +656,14 @@ impl RtcDriver {
                         TxPath::from_tuple(local, remote),
                         scoped.transmit.payload.to_vec(),
                         handoff,
-                        Default::default(),
+                        UdpWindow {
+                            send_at: None,
+                            deadline: Some(
+                                self.rtc_clock
+                                    .checked_add(PROTECTED_UDP_MAX_QUEUE_AGE)
+                                    .unwrap_or(self.rtc_clock),
+                            ),
+                        },
                     ) {
                         let queued = UdpHandoff {
                             permit: handoff,

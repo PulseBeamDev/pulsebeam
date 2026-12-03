@@ -25,7 +25,7 @@ pub struct RemoteUdpPort<H> {
 pub struct UdpDrainReceipt<H> {
     pub binding: UdpBinding,
     pub submission: UdpSubmission<H>,
-    pub batch: UdpTxBatch<H>,
+    pub batch: Box<UdpTxBatch<H>>,
 }
 
 pub struct PendingUdpDrain<H> {
@@ -34,6 +34,10 @@ pub struct PendingUdpDrain<H> {
 }
 
 impl<H> PendingUdpDrain<H> {
+    pub fn try_receive(&mut self) -> Result<UdpDrainReceipt<H>, oneshot::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+
     pub fn request_cutoff(&self) {
         self.cutoff.cancel();
     }
@@ -54,7 +58,7 @@ impl<H> Drop for PendingUdpDrain<H> {
 }
 
 struct Turn<H> {
-    batch: UdpTxBatch<H>,
+    batch: Box<UdpTxBatch<H>>,
     cutoff: CancellationToken,
     cutoff_wake: Pin<Box<dyn Future<Output = ()> + Send>>,
     authorized: Box<dyn FnMut(H) -> bool + Send>,
@@ -89,18 +93,18 @@ impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
 }
 
 impl<H: Copy> RemoteUdpPort<H> {
+    pub fn binding(&self) -> UdpBinding {
+        self.binding
+    }
+
     /// `authorized` checks the ticket's authority on the physical worker,
     /// on every submission attempt, including retries. A topology change not
     /// represented by the check must request cutoff and await the receipt.
-    #[allow(
-        clippy::result_large_err,
-        reason = "an unadmitted reusable batch stays with its producer"
-    )]
     pub fn try_submit(
         &self,
-        mut batch: UdpTxBatch<H>,
+        mut batch: Box<UdpTxBatch<H>>,
         authorized: impl FnMut(H) -> bool + Send + 'static,
-    ) -> Result<PendingUdpDrain<H>, UdpTxBatch<H>> {
+    ) -> Result<PendingUdpDrain<H>, Box<UdpTxBatch<H>>> {
         let Ok(reserved) = self.queue.try_reserve() else {
             return Err(batch);
         };
@@ -210,12 +214,12 @@ mod tests {
     }
 
     fn stage(
-        mut batch: UdpTxBatch<u8>,
+        mut batch: Box<UdpTxBatch<u8>>,
         source: SocketAddr,
         destination: SocketAddr,
         now: Instant,
         paced: bool,
-    ) -> io::Result<(UdpTxBatch<u8>, TxTicket)> {
+    ) -> io::Result<(Box<UdpTxBatch<u8>>, TxTicket)> {
         let mut queue = UdpPacketQueue::with_capacity(1);
         let offered = queue.submit_protected(
             TxPath::from_tuple(source, destination),
@@ -261,7 +265,7 @@ mod tests {
             .unwrap();
         let (socket, remote, writer) = port.await.unwrap();
         let (batch, ticket) = stage(
-            UdpTxBatch::preallocated(),
+            Box::new(UdpTxBatch::preallocated()),
             source,
             destination,
             Instant::now(),

@@ -522,6 +522,10 @@ impl<H: Copy> UdpTxBatch<H> {
         })
     }
 
+    pub fn contains_only_ticket(&self, ticket: TxTicket) -> bool {
+        matches!(self.packets.as_slice(), [packet] if packet.ticket == Some(ticket))
+    }
+
     pub(crate) fn prepare_remote(&mut self, binding: UdpBinding) -> bool {
         if self.binding.is_some_and(|current| current != binding)
             || self.source.is_none()

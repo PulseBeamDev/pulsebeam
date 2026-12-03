@@ -201,7 +201,49 @@ struct RegisteredRtcPath {
     deferred_promotion: VecDeque<(ParticipantHandle, RtcPromotion)>,
     udp: Option<Box<GsoSendBatch>>,
     udp_owner: Option<ParticipantHandle>,
+    remote_udp: Option<pulsebeam_runtime::rt::RemoteUdpPort<Handoff>>,
+    remote_write: Option<RegisteredUdpWrite>,
     ready_udp: VecDeque<ParticipantHandle>,
+}
+
+struct RegisteredUdpWrite {
+    owner: ParticipantHandle,
+    connection: crate::entity::ConnectionId,
+    handoff: UdpHandoff,
+    binding: net::UdpBinding,
+    receipt: pulsebeam_runtime::rt::PendingUdpDrain<Handoff>,
+    result: Option<RegisteredUdpDrain>,
+    cutoff: bool,
+}
+
+type RegisteredUdpDrain = Result<pulsebeam_runtime::rt::UdpDrainReceipt<Handoff>, std::io::Error>;
+
+impl RegisteredUdpWrite {
+    fn request_cutoff(&mut self) {
+        self.cutoff = true;
+        self.receipt.request_cutoff();
+    }
+
+    async fn readable(pending: Option<&mut Self>) {
+        let Some(pending) = pending else {
+            return std::future::pending().await;
+        };
+        if pending.result.is_none() {
+            pending.result = Some((&mut pending.receipt).await.map_err(std::io::Error::other));
+        }
+    }
+
+    fn ready(&mut self) -> bool {
+        use pulsebeam_runtime::sync::oneshot::error::TryRecvError;
+        if self.result.is_none() {
+            self.result = match self.receipt.try_receive() {
+                Ok(drain) => Some(Ok(drain)),
+                Err(TryRecvError::Empty) => None,
+                Err(error @ TryRecvError::Closed) => Some(Err(std::io::Error::other(error))),
+            };
+        }
+        self.result.is_some()
+    }
 }
 
 #[derive(Default)]
@@ -218,11 +260,17 @@ impl RegisteredRtcPath {
     }
 
     fn cancel_udp(&mut self, handle: ParticipantHandle) {
+        self.ready_udp.retain(|&key| key != handle);
+        if let Some(write) = &mut self.remote_write
+            && write.owner == handle
+        {
+            write.request_cutoff();
+            return;
+        }
         if let Some(owner) = self.owners.get_mut(handle) {
             owner.pending_output = None;
             owner.udp_ticket = None;
         }
-        self.ready_udp.retain(|&key| key != handle);
         if self.udp_owner == Some(handle) {
             if let Some(udp) = &mut self.udp {
                 udp.cancel();
@@ -299,6 +347,9 @@ impl RegisteredRtcPath {
     }
 
     fn stage_udp(&mut self) -> Option<ParticipantHandle> {
+        if self.remote_write.is_some() {
+            return None;
+        }
         if let Some(handle) = self.udp_owner {
             if self.owners.get(handle).is_some_and(RegisteredRtc::is_live) {
                 return Some(handle);
@@ -369,10 +420,12 @@ impl RegisteredRtcPath {
             .filter(|owner| owner.joined);
         pulsebeam_runtime::select! {
             () = self.joins.readable() => true,
+            () = RegisteredUdpWrite::readable(self.remote_write.as_mut()) => true,
             ready = self.output.readable() => ready,
             () = std::future::poll_fn(|cx| {
                 self.writer_wake.poll(cx, retired.and_then(RegisteredRtc::active_writer))
-            }), if retired.is_some() => true,
+            }), if retired.is_some()
+                && !self.remote_write.as_ref().is_some_and(|write| write.cutoff) => true,
         }
     }
 }
@@ -419,6 +472,7 @@ impl ShardCore {
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
+        remote_udp: Option<pulsebeam_runtime::rt::RemoteUdpPort<Handoff>>,
     ) {
         // One recyclable batch and one FIFO join marker per admitted owner.
         let (to_shard, output) = mailbox::bounded(RTC_OUTPUT_CAPACITY);
@@ -435,6 +489,8 @@ impl ShardCore {
             deferred_promotion: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
             udp: None,
             udp_owner: None,
+            remote_udp,
+            remote_write: None,
             ready_udp: VecDeque::with_capacity(REGISTERED_RTC_LIMIT),
         }));
     }
@@ -1063,6 +1119,10 @@ impl ShardCore {
         self.updates.apply(&mut self.execution, budget)
     }
 
+    pub(super) fn fence_queued_rtc_udp(&mut self) {
+        self.execution.fence_remote_registered_udp();
+    }
+
     pub(super) fn rtc_owner_health(&self) -> std::io::Result<()> {
         if let Some(connection) = self
             .execution
@@ -1071,7 +1131,7 @@ impl ShardCore {
             .and_then(|path| path.lost_owner)
         {
             return Err(std::io::Error::other(format!(
-                "RTC owner {connection} lost its retirement acknowledgment"
+                "RTC owner {connection} lost its retirement or UDP drain acknowledgment"
             )));
         }
         Ok(())
@@ -1081,7 +1141,8 @@ impl ShardCore {
         let Some(path) = &mut self.execution.registered_rtc_path else {
             return self.updates.readable().await;
         };
-        if !path.retiring.is_empty() {
+        if !path.retiring.is_empty() || path.remote_write.as_ref().is_some_and(|write| write.cutoff)
+        {
             return path.readable().await;
         }
         pulsebeam_runtime::select! {
@@ -1658,6 +1719,8 @@ impl ShardExecution {
     }
 
     fn flush_registered_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
+        self.collect_registered_udp_drain();
+        self.fence_remote_registered_udp();
         let unix_now = self.fabric_unix_time();
         let Some(path) = &mut self.registered_rtc_path else {
             return;
@@ -1690,6 +1753,12 @@ impl ShardExecution {
             let Some(handle) = path.stage_udp() else {
                 break;
             };
+            if self.try_queue_registered_udp(handle, unix_now) {
+                break;
+            }
+            let Some(path) = &mut self.registered_rtc_path else {
+                break;
+            };
             let Some(udp) = path.udp.as_deref_mut() else {
                 break;
             };
@@ -1708,6 +1777,144 @@ impl ShardExecution {
                 break;
             }
         }
+    }
+
+    fn try_queue_registered_udp(
+        &mut self,
+        handle: ParticipantHandle,
+        unix_now: Option<u64>,
+    ) -> bool {
+        use crate::shard::router::FabricOwner;
+        let Some(path) = &mut self.registered_rtc_path else {
+            return false;
+        };
+        let Some(port) = &path.remote_udp else {
+            return false;
+        };
+        let Some(receiver) = path.owners.get(handle) else {
+            return false;
+        };
+        let Some(handoff) = receiver.udp_ticket else {
+            return false;
+        };
+        let permit = handoff.permit;
+        if !path
+            .udp
+            .as_ref()
+            .is_some_and(|batch| batch.contains_only_ticket(handoff.ticket))
+        {
+            return false;
+        }
+        let Some(FabricOwner::Local(source)) =
+            self.runtime.fabric_handoff_owner(permit.branch, handle)
+        else {
+            return false;
+        };
+        let Some(publisher) = path.owners.get(source) else {
+            return false;
+        };
+        let Some(publication) = self
+            .runtime
+            .rtc_publisher_authority(permit.branch.source(), source)
+        else {
+            return false;
+        };
+        if !Self::authorize_media_handoff(
+            &self.runtime,
+            &mut self.registry,
+            permit,
+            unix_now,
+            Some(&path.owners),
+        ) {
+            return false;
+        }
+        let connection = receiver.who.connection_id;
+        let receiver = receiver.authority.clone();
+        let publisher = publisher.authority.clone();
+        let publication = publication.clone();
+        let Some(batch) = path.udp.take() else {
+            return false;
+        };
+        match port.try_submit(batch, move |check| {
+            check == permit
+                && receiver.authorizes_now()
+                && publisher.authorizes_now()
+                && publication.authorizes_now()
+        }) {
+            Ok(receipt) => {
+                path.remote_write = Some(RegisteredUdpWrite {
+                    owner: handle,
+                    connection,
+                    handoff,
+                    binding: port.binding(),
+                    receipt,
+                    result: None,
+                    cutoff: false,
+                });
+                true
+            }
+            Err(batch) => {
+                path.udp = Some(batch);
+                false
+            }
+        }
+    }
+
+    fn collect_registered_udp_drain(&mut self) {
+        let Some(path) = &mut self.registered_rtc_path else {
+            return;
+        };
+        let Some(write) = path.remote_write.take_if(RegisteredUdpWrite::ready) else {
+            return;
+        };
+        let Some(Ok(drain)) = write.result else {
+            path.lost_owner = Some(write.connection);
+            return;
+        };
+        if drain.binding != write.binding
+            || !drain.batch.is_empty()
+            || !matches!(
+                drain.submission.completions.as_slice(),
+                [completion] if completion.permit == Some(write.handoff.permit)
+                    && completion.ticket == Some(write.handoff.ticket)
+            )
+        {
+            path.lost_owner = Some(write.connection);
+            return;
+        }
+        #[cfg(feature = "sim")]
+        if drain.submission.accepted == 1 {
+            crate::sim_metrics::record_routing_counter("rtc_whep_udp_writer_submitted");
+        }
+        path.udp = Some(drain.batch);
+        self.complete_registered_udp(write.owner, drain.submission, true);
+    }
+
+    fn fence_remote_registered_udp(&mut self) {
+        let unix_now = self.fabric_unix_time();
+        let Some(path) = &mut self.registered_rtc_path else {
+            return;
+        };
+        if let Some(write) = &mut path.remote_write
+            && !write.cutoff
+            && !Self::authorize_media_handoff(
+                &self.runtime,
+                &mut self.registry,
+                write.handoff.permit,
+                unix_now,
+                Some(&path.owners),
+            )
+        {
+            write.request_cutoff();
+        }
+    }
+
+    pub(super) fn finish_registered_udp_cutoff(&mut self) -> bool {
+        self.collect_registered_udp_drain();
+        self.registered_rtc_path.as_ref().is_none_or(|path| {
+            path.lost_owner.is_none()
+                && !path.remote_write.as_ref().is_some_and(|write| write.cutoff)
+        })
     }
 
     fn complete_registered_udp(
@@ -1806,6 +2013,10 @@ impl ShardExecution {
         let Some(owner) = path.owners.get_mut(handle) else {
             return;
         };
+        if !owner.is_live() {
+            owner.pending_output = None;
+            return;
+        }
         if let Some(batch) = owner.pending_output.take_if(|batch| batch.udp.is_empty()) {
             debug_assert!(owner.udp_ticket.is_none());
             owner.link.recycle(batch);
@@ -1888,6 +2099,7 @@ impl ShardExecution {
     }
 
     pub(super) fn fence_udp_writes(&mut self) {
+        self.fence_remote_registered_udp();
         let unix_now = self.fabric_unix_time();
         let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
         let inline = self.udp_send_batch.fence(|ticket| {
@@ -2962,6 +3174,7 @@ impl ShardExecution {
             self.retire_data_publisher_reservation(pending);
         }
         self.registry.retire_transport(address);
+        self.fence_remote_registered_udp();
         let writers = self.fence_tcp_writes();
         if let Some(owner) = self
             .registered_rtc_path
@@ -6877,7 +7090,7 @@ mod wrong_owner_tests {
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             updates,
         );
-        core.enable_registered_rtc(executor.runnable_registrar(), 0);
+        core.enable_registered_rtc(executor.runnable_registrar(), 0, None);
         let participant = crate::entity::fixture_participant_id();
         let scope = crate::entity::ProjectRoomKey::fixture(
             crate::entity::RoomId::new("registered-replace").unwrap(),

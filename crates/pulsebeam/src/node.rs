@@ -1093,16 +1093,19 @@ impl NodeBuilder {
                 );
                 let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
                 let socket_id = shard_count.checked_add(shard_idx).context("socket service identity exhausted")?;
+                let writer_id = socket_id.checked_add(shard_count).context("writer service identity exhausted")?;
                 shard_executor.spawn_on(socket_id, worker, move |startup| {
                     let socket = udp_sock.activate()?;
                     let max_gso_segments = socket.capabilities().max_gso_segments;
-                    let (pump, port) = UdpPump::attach(startup, socket, classifier)?;
-                    let _ = announce.send((port, max_gso_segments));
+                    let (pump, port, remote, writer) = UdpPump::attach_with_writer(startup, socket, classifier)?;
+                    let _ = announce.send((port, remote, writer, max_gso_segments));
                     Ok(ManagedService::new(pump))
                 }).await?;
-                let (port, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
+                let (port, remote, writer, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
+                shard_executor.spawn_on(writer_id, worker, move |_| Ok(ManagedService::new(writer))).await?;
                 (Some(SocketInbox {
                     port,
+                    remote_udp: Some(remote),
                     receiver,
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     service: socket_id,

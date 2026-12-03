@@ -577,6 +577,7 @@ impl Service for ShardWorker {
                     )
                 })??;
             }
+            self.core.fence_queued_rtc_udp();
             self.flush_shard_events()
         });
         if let Err(error) = result {
@@ -657,12 +658,13 @@ impl ShardWorker {
 
     pub(crate) fn attach_socket(
         &mut self,
-        inbox: super::socket_ingress::SocketInbox,
+        mut inbox: super::socket_ingress::SocketInbox,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
+        self.core
+            .enable_registered_rtc(registrar, worker, inbox.remote_udp.take());
         self.socket_inbox = Some(inbox);
-        self.core.enable_registered_rtc(registrar, worker);
     }
 
     pub(crate) fn enable_quic(
