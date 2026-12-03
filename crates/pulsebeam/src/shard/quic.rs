@@ -314,8 +314,9 @@ impl QuicShard {
         self.connections.remove(&connection);
         link.identity = None;
         link.retiring = true;
+        link.binding.withdraw();
         for cid in link.aliases.drain(..) {
-            self.ingress.retire_alias(handle, cid);
+            self.ingress.retire_alias(&link.binding, cid);
         }
         link.wake();
     }
@@ -424,7 +425,7 @@ impl QuicShard {
 
     pub fn receive(
         &mut self,
-        target: crate::quic_routes::Target,
+        target: crate::quic_routes::Routed,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
     ) {
@@ -437,19 +438,23 @@ impl QuicShard {
                     link.receive(packet);
                 }
             }
-            Some(ingress::Input::Started(handle, cid, port)) => {
+            Some(ingress::Input::Started(handle, cid, binding, port)) => {
                 let Some((registrar, worker)) = self.registration.as_ref() else {
-                    self.ingress.retire_alias(handle, cid);
+                    self.ingress.retire_alias(&binding, cid);
                     return;
                 };
-                let (link, runnable) = owner::Owner::pair(handle, port, self.to_shard.clone(), cid);
+                let (link, runnable) =
+                    owner::Owner::pair(handle, port, self.to_shard.clone(), cid, binding);
                 let Ok(registered) = registrar.try_register_on(*worker, runnable) else {
-                    self.ingress.retire_alias(handle, cid);
+                    self.ingress.retire_alias(&link.binding, cid);
                     return;
                 };
                 self.joins.track(handle, registered.into_join());
-                self.links.insert(handle, link);
+                let link = self.links.entry(handle).or_insert(link);
                 self.pre_admission = self.pre_admission.saturating_add(1);
+                if !self.ingress.publish(cid, &link.binding, now) {
+                    self.unlink(handle);
+                }
             }
             None => {}
         }
@@ -580,7 +585,7 @@ impl QuicShard {
             self.pre_admission = self.pre_admission.saturating_sub(1);
         }
         self.ingress
-            .maintain_cids(handle, &mut port, &mut link.aliases, now);
+            .maintain_cids(&link.binding, &mut port, &mut link.aliases, now);
         // Application actions may have revoked a resource during this turn.
         port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
         if let Output::Invalidated(id) = port.output() {
@@ -606,7 +611,7 @@ impl QuicShard {
         }
         if port.is_closing() {
             self.ingress
-                .maintain_cids(handle, &mut port, &mut link.aliases, now);
+                .maintain_cids(&link.binding, &mut port, &mut link.aliases, now);
             self.closed(handle, session.installed.take(), events, core);
             app_deadline = None;
         }
@@ -642,8 +647,9 @@ impl QuicShard {
             self.pre_admission = self
                 .pre_admission
                 .saturating_sub(usize::from(link.pre_admission));
+            link.binding.withdraw();
             for cid in link.aliases {
-                self.ingress.retire_alias(handle, cid);
+                self.ingress.retire_alias(&link.binding, cid);
             }
         }
         self.protected.remove(&handle);

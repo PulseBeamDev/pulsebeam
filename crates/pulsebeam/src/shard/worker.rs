@@ -221,7 +221,7 @@ pub(crate) enum ShardFrame {
         source_shard: ShardId,
     },
     QuicIngress {
-        target: crate::quic_routes::Target,
+        target: crate::quic_routes::Routed,
         datagram: OwnedUdpDatagram,
     },
     Fabric(crate::route::fabric::ShardOffer),
@@ -1044,7 +1044,7 @@ mod tests {
     #[test]
     fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
         use super::super::socket_ingress::{UdpDestination, classify_udp};
-        use crate::quic_routes::{AssociationTarget, QuicRoutes, Target};
+        use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
         use pulsebeam_agent_quic::quiche_edge::ServerCid;
         use pulsebeam_link::{Destination, LinkControl, LinkTime};
         use std::num::NonZeroU64;
@@ -1095,14 +1095,7 @@ mod tests {
             assert_eq!(classify(short), None);
         }
         let cid = ServerCid::parse(&[0xa5; 16]).unwrap();
-        let association = AssociationTarget {
-            shard: owner,
-            incarnation: NonZeroU64::MIN,
-        };
-        let target = Target::Live {
-            cid,
-            owner: association,
-        };
+        let association = AssociationBinding::new(owner, NonZeroU64::MIN).unwrap();
         let mut short_header = Vec::new();
         short_header.push(0x40);
         short_header.extend_from_slice(cid.as_quiche().as_ref());
@@ -1113,7 +1106,16 @@ mod tests {
             ..peer
         };
         assert_eq!(classify(&short_header), None);
-        assert!(routes.insert_live(cid, association, now));
+        assert!(routes.insert_live(cid, &association, now));
+        let target = routes.resolve(&short_header, now).unwrap();
+        assert_eq!(target.shard(), owner);
+        assert_eq!(
+            target.target,
+            Target::Live {
+                cid,
+                owner: association.target()
+            }
+        );
         for item in [
             pulsebeam_udp::ReceivedDatagram {
                 payload: &short_header,
@@ -1151,7 +1153,7 @@ mod tests {
         assert_eq!(forwarded.destination, rebound.destination);
         assert_eq!(forwarded.ecn, rebound.ecn);
         assert_eq!(forwarded.received_at, rebound.received_at);
-        assert!(routes.retire(cid, association, now));
+        assert!(routes.retire(cid, association.target(), now));
         assert_eq!(classify(forwarded.payload), None);
     }
 

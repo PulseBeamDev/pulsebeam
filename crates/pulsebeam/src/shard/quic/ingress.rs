@@ -16,7 +16,7 @@ use pulsebeam_udp::ReceivedDatagram;
 
 use crate::{
     id::ShardId,
-    quic_routes::{AssociationTarget, QuicRoutes, Target},
+    quic_routes::{AssociationBinding, QuicRoutes, Routed, Target},
 };
 
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
@@ -41,7 +41,12 @@ pub(crate) struct Ingress {
 
 pub(crate) enum Input<A> {
     Live(ConnectionHandle, Packet),
-    Started(ConnectionHandle, ServerCid, Box<ServerAssociation<A>>),
+    Started(
+        ConnectionHandle,
+        ServerCid,
+        AssociationBinding,
+        Box<ServerAssociation<A>>,
+    ),
 }
 
 pub(crate) struct Packet {
@@ -94,7 +99,7 @@ impl Ingress {
 
     pub(crate) fn receive<A: Copy + Eq>(
         &mut self,
-        target: Target,
+        target: Routed,
         datagram: ReceivedDatagram<'_>,
         now: Instant,
         accept: bool,
@@ -110,7 +115,7 @@ impl Ingress {
             local: datagram.destination,
             peer: datagram.source,
         };
-        match target {
+        match target.target {
             Target::Live { cid, owner } => {
                 if self.edge.live_target(cid, self.ingress) != Some(owner.incarnation) {
                     return None;
@@ -155,11 +160,11 @@ impl Ingress {
                             now_std,
                         )
                         .ok()?;
-                        if !self.routes.insert_live(cid, self.target(handle), now) {
+                        let Some(binding) = AssociationBinding::new(self.shard, handle) else {
                             self.edge.retire(now_std, &cid.as_quiche(), handle);
                             return None;
-                        }
-                        Some(Input::Started(handle, cid, Box::new(port)))
+                        };
+                        Some(Input::Started(handle, cid, binding, Box::new(port)))
                     }
                     Decision::Drop | Decision::Forward(_) => None,
                 }
@@ -168,29 +173,36 @@ impl Ingress {
         }
     }
 
-    fn target(&self, incarnation: ConnectionHandle) -> AssociationTarget {
-        AssociationTarget {
-            shard: self.shard,
-            incarnation,
-        }
+    pub(crate) fn publish(
+        &self,
+        cid: ServerCid,
+        binding: &AssociationBinding,
+        now: Instant,
+    ) -> bool {
+        self.routes.insert_live(cid, binding, now)
     }
 
-    pub(crate) fn retire_alias(&mut self, handle: ConnectionHandle, cid: ServerCid) {
-        self.routes.retire(cid, self.target(handle), Instant::now());
-        self.edge
-            .retire(std::time::Instant::now(), &cid.as_quiche(), handle);
+    pub(crate) fn retire_alias(&mut self, binding: &AssociationBinding, cid: ServerCid) {
+        let target = binding.target();
+        self.routes.retire(cid, target, Instant::now());
+        self.edge.retire(
+            std::time::Instant::now(),
+            &cid.as_quiche(),
+            target.incarnation,
+        );
     }
 
     pub(crate) fn maintain_cids<A: Copy + Eq>(
         &mut self,
-        handle: ConnectionHandle,
+        binding: &AssociationBinding,
         port: &mut ServerAssociation<A>,
         aliases: &mut Vec<ServerCid>,
         now: Instant,
     ) {
+        let handle = binding.target().incarnation;
         while let Some(retired) = port.take_retired_source_id() {
             if let Some(cid) = ServerCid::parse(&retired) {
-                self.retire_alias(handle, cid);
+                self.retire_alias(binding, cid);
                 aliases.retain(|alias| *alias != cid);
             }
         }
@@ -202,8 +214,8 @@ impl Ingress {
                 let Ok(cid) = port.issue_alias(&mut self.edge, anchor, handle) else {
                     break;
                 };
-                if !self.routes.insert_live(cid, self.target(handle), now) {
-                    self.retire_alias(handle, cid);
+                if !self.routes.insert_live(cid, binding, now) {
+                    self.retire_alias(binding, cid);
                     port.close();
                     break;
                 }
@@ -212,8 +224,9 @@ impl Ingress {
             }
         }
         if port.is_closing() {
+            binding.withdraw();
             for cid in aliases.drain(..) {
-                self.retire_alias(handle, cid);
+                self.retire_alias(binding, cid);
             }
         }
     }

@@ -242,14 +242,15 @@ async fn witness(ip: IpAddr) -> Result<()> {
                     {
                         match ingress.receive(target, datagram, now, association.is_none()) {
                             Some(Input::Live(handle, packet)) => {
-                                if let Some((current, peer, _)) = &mut association
+                                if let Some((current, peer, _, _)) = &mut association
                                     && handle == *current
                                 {
                                     packet.receive(peer, std::time::Instant::now());
                                 }
                             }
-                            Some(Input::Started(handle, cid, peer)) => {
-                                association = Some((handle, *peer, vec![cid]));
+                            Some(Input::Started(handle, cid, binding, peer)) => {
+                                ensure!(ingress.publish(cid, &binding, now));
+                                association = Some((handle, *peer, vec![cid], binding));
                             }
                             None => {}
                         }
@@ -260,11 +261,11 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             let mut writer = server.writer();
             ingress.flush_reply(&mut writer, now)?;
-            if let Some((handle, peer, aliases)) = &mut association {
+            if let Some((handle, peer, aliases, binding)) = &mut association {
                 peer.tick(now.into_std());
                 echo.service(*handle, peer, now, &payload, &mut received)?;
                 selected = peer.published_route().peer == forwarded;
-                ingress.maintain_cids(*handle, peer, aliases, now);
+                ingress.maintain_cids(binding, peer, aliases, now);
                 peer.prepare_output()?;
                 ensure!(
                     ingress::flush(peer, &mut writer, |()| true)?

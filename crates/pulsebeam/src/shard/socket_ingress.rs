@@ -5,7 +5,7 @@ use pulsebeam_runtime::{
 };
 use pulsebeam_udp::ReceivedDatagram;
 
-use crate::quic_routes::{QuicRoutes, Target};
+use crate::quic_routes::{QuicRoutes, Routed};
 
 pub(super) fn receive(
     io: &mut ManagedIo,
@@ -13,7 +13,7 @@ pub(super) fn receive(
     now: Instant,
     rtc: &mut Vec<RecvPacketBatch>,
     native_budget: usize,
-    mut native: impl FnMut(Target, ReceivedDatagram<'_>),
+    mut native: impl FnMut(Routed, ReceivedDatagram<'_>),
 ) -> bool {
     let Ok(Some(batch)) = io.receive_udp() else {
         return false;
@@ -42,12 +42,12 @@ pub(super) fn receive(
 pub(super) enum UdpDestination {
     Rtc,
     Ice,
-    Quic(Target),
+    Quic(Routed),
 }
 
 pub(super) fn classify_udp(
     packet: &[u8],
-    resolve_quic: impl FnOnce(&[u8]) -> Option<Target>,
+    resolve_quic: impl FnOnce(&[u8]) -> Option<Routed>,
 ) -> Option<UdpDestination> {
     use pulsebeam_transport::{PacketKind, classify};
     // This server is an ICE endpoint, not a TURN client. A relay forwards

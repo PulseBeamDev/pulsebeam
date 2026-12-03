@@ -14,7 +14,7 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
-use crate::control::api::creation::Delivery;
+use crate::{control::api::creation::Delivery, quic_routes::AssociationBinding};
 
 use super::{
     Association, Control, InstallIdentity, Installed, Session,
@@ -47,6 +47,7 @@ pub(super) struct Link {
     ready: mailbox::Sender<()>,
     credit: mailbox::Sender<Credit>,
     pub aliases: Vec<ServerCid>,
+    pub binding: AssociationBinding,
     pub pre_admission: bool,
     pub redeeming: bool,
     pub identity: Option<InstallIdentity>,
@@ -60,12 +61,14 @@ impl Link {
         ready: mailbox::Sender<()>,
         credit: mailbox::Sender<Credit>,
         aliases: Vec<ServerCid>,
+        binding: AssociationBinding,
     ) -> Self {
         Self {
             ingress,
             ready,
             credit,
             aliases,
+            binding,
             pre_admission: true,
             redeeming: false,
             identity: None,
@@ -81,6 +84,7 @@ impl Link {
             mailbox::bounded(NonZeroUsize::MIN).0,
             mailbox::bounded(NonZeroUsize::MIN).0,
             Vec::new(),
+            AssociationBinding::new(crate::id::ShardId::new(0), std::num::NonZeroU64::MIN).unwrap(),
         );
         link.identity = Some(identity);
         link.pre_admission = false;
@@ -124,12 +128,13 @@ impl Owner {
         port: Box<Association>,
         turns: mailbox::Sender<Turn>,
         cid: ServerCid,
+        binding: AssociationBinding,
     ) -> (Link, Self) {
         let (send, ingress) = mailbox::bounded(NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN));
         let (wake, ready) = mailbox::bounded(NonZeroUsize::MIN);
         let (credit, returned) = mailbox::bounded(NonZeroUsize::MIN);
         (
-            Link::new(send, wake, credit, vec![cid]),
+            Link::new(send, wake, credit, vec![cid], binding),
             Self {
                 handle,
                 ingress,

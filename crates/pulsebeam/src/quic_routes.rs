@@ -9,7 +9,10 @@ use pulsebeam_agent_quic::quiche_edge::{
     ServerCid,
     dispatch::{self, PlacementCid},
 };
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{
+    rt::{IngressKey, PreparedIngress},
+    time::Instant,
+};
 
 use crate::id::ShardId;
 
@@ -18,8 +21,42 @@ const ENTRIES_PER_STRIPE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AssociationTarget {
-    pub shard: ShardId,
+    pub key: IngressKey,
     pub incarnation: NonZeroU64,
+}
+
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "aliases share one prepared receiver selection per native lifetime"
+)]
+pub(crate) struct AssociationBinding {
+    ingress: std::sync::Arc<PreparedIngress>,
+    incarnation: NonZeroU64,
+}
+
+#[allow(
+    clippy::disallowed_types,
+    reason = "alias publication clones only on the control path"
+)]
+impl AssociationBinding {
+    pub(crate) fn new(shard: ShardId, incarnation: NonZeroU64) -> Option<Self> {
+        Some(Self {
+            ingress: std::sync::Arc::new(PreparedIngress::new(shard.index())?),
+            incarnation,
+        })
+    }
+
+    pub(crate) fn target(&self) -> AssociationTarget {
+        AssociationTarget {
+            key: self.ingress.key(),
+            incarnation: self.incarnation,
+        }
+    }
+
+    pub(crate) fn withdraw(&self) {
+        self.ingress.withdraw();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +72,15 @@ pub(crate) enum Target {
     },
 }
 
-impl Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Routed {
+    pub(crate) target: Target,
+    shard: ShardId,
+}
+
+impl Routed {
     pub(crate) fn shard(self) -> ShardId {
-        match self {
-            Self::Placement { shard, .. } => shard,
-            Self::Live { owner, .. } => owner.shard,
-        }
+        self.shard
     }
 }
 
@@ -66,19 +106,18 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Entry {
-    Active(Target),
+    Placement { shard: ShardId, expires: Instant },
+    Live(AssociationBinding),
     Retired { expires: Instant },
 }
 
 impl Entry {
-    fn retains_slot(self, now: Instant) -> bool {
+    fn retains_slot(&self, now: Instant) -> bool {
         match self {
-            Self::Active(Target::Live { .. }) => true,
-            Self::Active(Target::Placement { expires, .. }) | Self::Retired { expires } => {
-                now < expires
-            }
+            Self::Live(_) => true,
+            Self::Placement { expires, .. } | Self::Retired { expires } => now < *expires,
         }
     }
 }
@@ -105,7 +144,7 @@ impl QuicRoutes {
         )
     }
 
-    pub(crate) fn resolve(&self, payload: &[u8], now: Instant) -> Option<Target> {
+    pub(crate) fn resolve(&self, payload: &[u8], now: Instant) -> Option<Routed> {
         self.resolve_destination(dispatch::destination(payload)?, now, || {
             dispatch::retry_hint(payload)
         })
@@ -116,11 +155,22 @@ impl QuicRoutes {
         dest: dispatch::Destination<'_>,
         now: Instant,
         retry_hint: impl FnOnce() -> Option<PlacementCid>,
-    ) -> Option<Target> {
+    ) -> Option<Routed> {
         // A known CID is never an unvalidated Initial, even when no longer live.
         if let Some(cid) = ServerCid::parse(dest.cid) {
-            match self.get(Key::Live(cid)) {
-                Some(Entry::Active(target)) if dest.live => return Some(target),
+            let key = Key::Live(cid);
+            let stripe = self.0.get(key.stripe())?.load();
+            match stripe.get(&key) {
+                Some(Entry::Live(binding)) if dest.live => {
+                    let shard = ShardId::new(binding.ingress.destination()?);
+                    return Some(Routed {
+                        target: Target::Live {
+                            cid,
+                            owner: binding.target(),
+                        },
+                        shard,
+                    });
+                }
                 Some(_) => return None,
                 None => {}
             }
@@ -129,14 +179,19 @@ impl QuicRoutes {
             return None;
         }
         let cid = dest.cid.try_into().ok().or_else(retry_hint)?;
-        match self.get(Key::Placement(cid)) {
-            Some(entry @ Entry::Active(target)) if entry.retains_slot(now) => Some(target),
-            _ => None,
-        }
-    }
-
-    fn get(&self, key: Key) -> Option<Entry> {
-        self.0.get(key.stripe())?.load().get(&key).copied()
+        let key = Key::Placement(cid);
+        let stripe = self.0.get(key.stripe())?.load();
+        let Entry::Placement { shard, expires } = *stripe.get(&key)? else {
+            return None;
+        };
+        (now < expires).then_some(Routed {
+            target: Target::Placement {
+                cid,
+                shard,
+                expires,
+            },
+            shard,
+        })
     }
 
     pub(crate) fn insert_placement(
@@ -148,11 +203,7 @@ impl QuicRoutes {
     ) -> bool {
         self.insert(
             Key::Placement(cid),
-            Target::Placement {
-                cid,
-                shard,
-                expires,
-            },
+            Entry::Placement { shard, expires },
             now,
         )
     }
@@ -160,13 +211,14 @@ impl QuicRoutes {
     pub(crate) fn insert_live(
         &self,
         cid: ServerCid,
-        owner: AssociationTarget,
+        binding: &AssociationBinding,
         now: Instant,
     ) -> bool {
-        self.insert(Key::Live(cid), Target::Live { cid, owner }, now)
+        binding.ingress.destination().is_some()
+            && self.insert(Key::Live(cid), Entry::Live(binding.clone()), now)
     }
 
-    fn insert(&self, key: Key, target: Target, now: Instant) -> bool {
+    fn insert(&self, key: Key, entry: Entry, now: Instant) -> bool {
         let Some(stripe) = self.0.get(key.stripe()) else {
             return false;
         };
@@ -184,7 +236,7 @@ impl QuicRoutes {
             if next.len() >= ENTRIES_PER_STRIPE {
                 return current.clone();
             }
-            next.insert(key, Entry::Active(target));
+            next.insert(key, entry.clone());
             inserted = true;
             std::sync::Arc::new(next)
         });
@@ -201,7 +253,7 @@ impl QuicRoutes {
         };
         let mut removed = false;
         stripe.rcu(|current| {
-            removed = matches!(current.get(&key), Some(Entry::Active(Target::Live { owner: live, .. })) if *live == owner);
+            removed = matches!(current.get(&key), Some(Entry::Live(binding)) if binding.target() == owner);
 
             if !removed {
                 return current.clone();
@@ -223,14 +275,11 @@ mod tests {
         let routes = QuicRoutes::new();
         let now = Instant::now();
         let shard = ShardId::new(0);
-        let owner = AssociationTarget {
-            shard,
-            incarnation: NonZeroU64::MIN,
-        };
-        let unrelated = AssociationTarget {
-            incarnation: NonZeroU64::new(2).unwrap(),
-            ..owner
-        };
+        let installed = AssociationBinding::new(shard, NonZeroU64::MIN).unwrap();
+        let successor = AssociationBinding::new(shard, NonZeroU64::MIN).unwrap();
+        let owner = installed.target();
+        let unrelated = successor.target();
+        assert_ne!(owner, unrelated);
         let binding = ServerCid::parse(&[1; 16]).unwrap();
         let other_binding = ServerCid::parse(&[2; 16]).unwrap();
         let placement = [3; dispatch::PLACEMENT_CID_LEN];
@@ -241,23 +290,25 @@ mod tests {
             now
         ));
         let resolve = |cid: ServerCid, live| {
-            routes.resolve_destination(
-                dispatch::Destination {
-                    cid: cid.as_quiche().as_ref(),
-                    live,
-                    placement: true,
-                },
-                now,
-                || Some(placement),
-            )
+            routes
+                .resolve_destination(
+                    dispatch::Destination {
+                        cid: cid.as_quiche().as_ref(),
+                        live,
+                        placement: true,
+                    },
+                    now,
+                    || Some(placement),
+                )
+                .map(|routed| routed.target)
         };
 
         assert!(matches!(
             resolve(binding, true),
             Some(Target::Placement { .. })
         ));
-        assert!(routes.insert_live(binding, owner, now));
-        assert!(routes.insert_live(other_binding, owner, now));
+        assert!(routes.insert_live(binding, &installed, now));
+        assert!(routes.insert_live(other_binding, &installed, now));
         assert!(!routes.retire(binding, unrelated, now));
         assert_eq!(
             resolve(binding, true),
@@ -270,7 +321,7 @@ mod tests {
 
         assert!(routes.retire(binding, owner, now));
         assert_eq!(resolve(binding, true), None);
-        assert!(!routes.insert_live(binding, unrelated, now));
+        assert!(!routes.insert_live(binding, &successor, now));
         assert_eq!(
             resolve(other_binding, true),
             Some(Target::Live {
@@ -278,8 +329,11 @@ mod tests {
                 owner
             })
         );
+        installed.withdraw();
+        assert_eq!(resolve(other_binding, true), None);
         let expires = now + dispatch::RETRY_TOKEN_LIFETIME;
-        assert!(routes.insert_live(binding, unrelated, expires));
+        assert!(routes.insert_live(binding, &successor, expires));
         assert!(!routes.retire(binding, owner, expires));
+        assert!(routes.retire(other_binding, owner, expires));
     }
 }

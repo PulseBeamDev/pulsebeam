@@ -2,6 +2,7 @@
 
 mod config;
 mod executor;
+mod ingress;
 mod managed;
 pub mod mesh;
 /// Affine service ownership across native and simulated worker handoffs.
@@ -29,6 +30,7 @@ pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
     ServiceSnapshot, WorkerSnapshot,
 };
+pub use ingress::{IngressKey, PreparedIngress};
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
 pub use worker_local::{WorkerSlot, WorkerStartup, current_worker};
