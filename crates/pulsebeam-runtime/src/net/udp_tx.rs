@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    io,
     net::SocketAddr,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
@@ -8,7 +9,10 @@ use std::{
 use arrayvec::ArrayVec;
 use pulsebeam_udp::{SendDatagram, SendReport, SendStop};
 
-use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBinding, UdpWriter};
+use super::{
+    BATCH_SIZE, DatagramSubmission, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBinding,
+    UdpWriter,
+};
 use crate::time::Instant;
 
 /// Bounded participant staging for protected datagrams.
@@ -92,6 +96,136 @@ pub struct UdpSubmission<H> {
 pub struct TxPath {
     source: Option<SocketAddr>,
     destination: SocketAddr,
+}
+
+/// One immutable protocol-owned datagram loaned to the writer at a time.
+/// The protocol keeps its bytes on WouldBlock; the slot keeps their ticket
+/// and the original writer. It never queues a second copy of the datagram.
+pub struct UdpTxSlot<K> {
+    issuer: Option<TxIssuer>,
+    pending: Option<Reservation<K>>,
+}
+
+struct Reservation<K> {
+    ticket: TxTicket,
+    output: K,
+    binding: UdpBinding,
+    path: TxPath,
+    window: UdpWindow,
+}
+
+pub struct TxDatagram<'a, K> {
+    pub output: K,
+    pub path: TxPath,
+    pub window: UdpWindow,
+    pub payload: &'a [u8],
+}
+
+impl<K> Default for UdpTxSlot<K> {
+    fn default() -> Self {
+        Self {
+            issuer: None,
+            pending: None,
+        }
+    }
+}
+
+impl<K: Eq> UdpTxSlot<K> {
+    /// Forget the ticket only after its protocol image has been withdrawn or
+    /// settled. A previously captured permit does not authorize later retries.
+    pub fn retain_output(&mut self, current: Option<K>) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Some(&pending.output) != current.as_ref())
+        {
+            self.pending = None;
+        }
+    }
+
+    pub fn submit(
+        &mut self,
+        writer: &mut UdpWriter<'_>,
+        now: Instant,
+        datagram: TxDatagram<'_, K>,
+    ) -> io::Result<DatagramSubmission> {
+        let binding = writer.binding();
+        self.submit_bound(binding, now, datagram, |path, payload| {
+            let Some(source) = path.source else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "protected datagram has no source",
+                ));
+            };
+            writer.submit_from(source, path.destination, payload)
+        })
+        .map(|(_, outcome)| outcome)
+    }
+
+    fn submit_bound(
+        &mut self,
+        binding: UdpBinding,
+        now: Instant,
+        datagram: TxDatagram<'_, K>,
+        send: impl FnOnce(TxPath, &[u8]) -> io::Result<DatagramSubmission>,
+    ) -> io::Result<(TxTicket, DatagramSubmission)> {
+        let TxDatagram {
+            output,
+            path,
+            window,
+            payload,
+        } = datagram;
+        if let Some(pending) = &self.pending {
+            if pending.output != output {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP write slot already contains another output",
+                ));
+            }
+            if pending.binding != binding || pending.path != path || pending.window != window {
+                self.pending = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "protected UDP path changed while pending",
+                ));
+            }
+        }
+        if window.deadline.is_some_and(|deadline| deadline <= now) {
+            self.pending = None;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let ticket = if let Some(pending) = &self.pending {
+            pending.ticket
+        } else {
+            if payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD_SIZE {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if self.issuer.is_none() {
+                self.issuer = TxIssuer::allocate();
+            }
+            let ticket = self
+                .issuer
+                .as_mut()
+                .and_then(TxIssuer::next)
+                .ok_or_else(|| io::Error::other("UDP ticket identities exhausted"))?;
+            self.pending = Some(Reservation {
+                ticket,
+                output,
+                binding,
+                path,
+                window,
+            });
+            ticket
+        };
+        if window.send_at.is_some_and(|at| at > now) {
+            return Ok((ticket, DatagramSubmission::Blocked));
+        }
+        let outcome = send(path, payload);
+        if !matches!(&outcome, Ok(DatagramSubmission::Blocked)) {
+            self.pending = None;
+        }
+        outcome.map(|outcome| (ticket, outcome))
+    }
 }
 
 impl TxPath {
@@ -846,6 +980,59 @@ mod tests {
             [(Some(1), UdpOutcome::Cancelled)]
         );
         assert!(batch.cancel().completions.is_empty());
+    }
+
+    #[test]
+    fn loaned_datagram_keeps_its_ticket_and_binding_until_settled() {
+        let now = Instant::now();
+        let initial = UdpBinding::allocate();
+        let replacement = UdpBinding::allocate();
+        let path = TxPath::from_tuple(create_test_addr(), create_test_addr());
+        let deadline = now + std::time::Duration::from_millis(2);
+        let datagram = |output| TxDatagram {
+            output,
+            path,
+            window: UdpWindow {
+                send_at: None,
+                deadline: Some(deadline),
+            },
+            payload: b"original payload",
+        };
+        let mut slot = UdpTxSlot::default();
+        let blocked = || Ok(DatagramSubmission::Blocked);
+        let first = slot
+            .submit_bound(initial, now, datagram(1), |_, _| blocked())
+            .unwrap();
+        assert_eq!(
+            slot.submit_bound(initial, now, datagram(1), |_, _| blocked())
+                .unwrap(),
+            first
+        );
+        assert!(
+            slot.submit_bound(initial, now, datagram(2), |_, _| panic!(
+                "another output was offered"
+            ))
+            .is_err()
+        );
+        assert!(
+            slot.submit_bound(replacement, now, datagram(1), |_, _| panic!(
+                "output reached a replacement listener"
+            ))
+            .is_err()
+        );
+        assert!(slot.pending.is_none());
+
+        let next = slot
+            .submit_bound(replacement, now, datagram(2), |_, _| blocked())
+            .unwrap();
+        assert_ne!(next.0, first.0);
+        assert!(
+            slot.submit_bound(replacement, deadline, datagram(2), |_, _| panic!(
+                "expired output was offered"
+            ))
+            .is_err()
+        );
+        assert!(slot.pending.is_none());
     }
 
     #[test]

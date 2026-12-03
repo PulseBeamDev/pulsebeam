@@ -6,9 +6,10 @@ use std::{
     task::{Context, Poll},
 };
 
-use pulsebeam_agent_quic::{quiche_edge::ServerCid, records::Denial};
+use pulsebeam_agent_quic::{quiche_driver::OutputId, quiche_edge::ServerCid, records::Denial};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
+    net::UdpTxSlot,
     rt::{RunnableIo, RunnableService},
     sync::oneshot,
     time::Instant,
@@ -48,6 +49,7 @@ pub(super) struct Link {
     credit: mailbox::Sender<Credit>,
     pub aliases: Vec<ServerCid>,
     pub binding: AssociationBinding,
+    pub tx: UdpTxSlot<OutputId>,
     pub pre_admission: bool,
     pub redeeming: bool,
     pub identity: Option<InstallIdentity>,
@@ -69,6 +71,7 @@ impl Link {
             credit,
             aliases,
             binding,
+            tx: Default::default(),
             pre_admission: true,
             redeeming: false,
             identity: None,

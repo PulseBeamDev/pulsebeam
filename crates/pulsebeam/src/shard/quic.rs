@@ -592,6 +592,7 @@ impl QuicShard {
             port.settle_output(id, Submission::Cancelled)
                 .map_err(std::io::Error::other)?;
         }
+        ingress::reconcile_output(&port, &mut link.tx);
         if self.blocked.contains(&handle) && !matches!(port.output(), Output::Ready(_)) {
             self.blocked.remove(&handle);
         }
@@ -599,7 +600,7 @@ impl QuicShard {
             if port.prepare_output().is_err() {
                 port.close();
             }
-            match ingress::flush(&mut port, writer, |tag| {
+            match ingress::flush(&mut port, &mut link.tx, writer, |tag| {
                 session.authorizes(tag, now, core.quic_execution())
             })? {
                 Some(DatagramSubmission::Blocked) => {

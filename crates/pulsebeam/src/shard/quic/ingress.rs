@@ -4,12 +4,12 @@
 use std::{io, num::NonZeroU64, time::Duration};
 
 use pulsebeam_agent_quic::{
-    quiche_driver::{ServerConfig, Submission},
+    quiche_driver::{Output, OutputId, ServerConfig, Submission},
     quiche_edge::{Decision, Route, ServerCid, ServerEdge},
     transport::{UDP_PAYLOAD_BYTES, server::ServerAssociation, server_tls::ServerTls},
 };
 use pulsebeam_runtime::{
-    net::{DatagramSubmission, UdpWriter},
+    net::{DatagramSubmission, TxDatagram, TxPath, UdpTxSlot, UdpWindow, UdpWriter},
     time::Instant,
 };
 use pulsebeam_udp::ReceivedDatagram;
@@ -248,13 +248,38 @@ impl Ingress {
     }
 }
 
+pub(crate) fn reconcile_output<A: Copy + Eq>(
+    port: &ServerAssociation<A>,
+    tx: &mut UdpTxSlot<OutputId>,
+) {
+    tx.retain_output(match port.output() {
+        Output::Ready(packet) => Some(packet.id),
+        Output::Paced { id, .. } => Some(id),
+        Output::Empty | Output::Invalidated(_) => None,
+    });
+}
+
 pub(crate) fn flush<A: Copy + Eq>(
     port: &mut ServerAssociation<A>,
+    tx: &mut UdpTxSlot<OutputId>,
     writer: &mut UdpWriter<'_>,
     live: impl FnMut(A) -> bool,
 ) -> io::Result<Option<DatagramSubmission>> {
     let outcome = port.submit_output(live, |packet| {
-        let outcome = writer.submit_from(packet.from, packet.to, packet.payload);
+        tx.retain_output(Some(packet.id));
+        let outcome = tx.submit(
+            writer,
+            Instant::now(),
+            TxDatagram {
+                output: packet.id,
+                path: TxPath::from_tuple(packet.from, packet.to),
+                window: UdpWindow {
+                    send_at: Some(Instant::from_std(packet.at)),
+                    deadline: None,
+                },
+                payload: packet.payload,
+            },
+        );
         let receipt = match &outcome {
             Ok(DatagramSubmission::Submitted) => Submission::Submitted,
             Ok(DatagramSubmission::Blocked) => Submission::Blocked,
@@ -265,5 +290,6 @@ pub(crate) fn flush<A: Copy + Eq>(
     if matches!(outcome, Some(Err(_) | Ok(DatagramSubmission::PathMtu))) {
         port.close();
     }
+    reconcile_output(port, tx);
     outcome.transpose()
 }

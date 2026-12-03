@@ -165,6 +165,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
     ensure!(routes.insert_placement(cid, shard, expires, now));
     let mut ingress = Ingress::new(&tls, shard, routes.clone())?;
     let mut association = None;
+    let mut native_tx = Default::default();
     let mut client = ClientTransport::connect(
         &roots,
         socket.local_addr(),
@@ -268,7 +269,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
                 ingress.maintain_cids(binding, peer, aliases, now);
                 peer.prepare_output()?;
                 ensure!(
-                    ingress::flush(peer, &mut writer, |()| true)?
+                    ingress::flush(peer, &mut native_tx, &mut writer, |()| true)?
                         != Some(DatagramSubmission::PathMtu)
                 );
             }
