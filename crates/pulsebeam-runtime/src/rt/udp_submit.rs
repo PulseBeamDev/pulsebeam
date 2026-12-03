@@ -57,6 +57,7 @@ struct Turn<H> {
     batch: UdpTxBatch<H>,
     cutoff: CancellationToken,
     cutoff_wake: Pin<Box<dyn Future<Output = ()> + Send>>,
+    authorized: Box<dyn FnMut(H) -> bool + Send>,
     receipt: oneshot::Sender<UdpDrainReceipt<H>>,
     submission: UdpSubmission<H>,
 }
@@ -71,7 +72,7 @@ pub struct PinnedUdpWriter<H> {
 }
 
 impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
-    pub fn lane(socket: UdpPort) -> (RemoteUdpPort<H>, Self) {
+    pub(super) fn lane(socket: UdpPort) -> (RemoteUdpPort<H>, Self) {
         let (queue, inbox) = mpsc::channel(1);
         (
             RemoteUdpPort {
@@ -88,6 +89,9 @@ impl<H: Copy + Send + Unpin + 'static> PinnedUdpWriter<H> {
 }
 
 impl<H: Copy> RemoteUdpPort<H> {
+    /// `authorized` checks the ticket's authority on the physical worker,
+    /// on every submission attempt, including retries. A topology change not
+    /// represented by the check must request cutoff and await the receipt.
     #[allow(
         clippy::result_large_err,
         reason = "an unadmitted reusable batch stays with its producer"
@@ -95,6 +99,7 @@ impl<H: Copy> RemoteUdpPort<H> {
     pub fn try_submit(
         &self,
         mut batch: UdpTxBatch<H>,
+        authorized: impl FnMut(H) -> bool + Send + 'static,
     ) -> Result<PendingUdpDrain<H>, UdpTxBatch<H>> {
         let Ok(reserved) = self.queue.try_reserve() else {
             return Err(batch);
@@ -109,6 +114,7 @@ impl<H: Copy> RemoteUdpPort<H> {
             batch,
             cutoff: cutoff.clone(),
             cutoff_wake,
+            authorized: Box::new(authorized),
             receipt,
             submission: UdpSubmission::default(),
         });
@@ -126,8 +132,9 @@ impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
         };
         let now = Instant::now();
         let submitted = self.socket.with_writer(|writer| {
-            turn.batch
-                .flush_checked(writer, now, |_| !turn.cutoff.is_cancelled())
+            turn.batch.flush_checked(writer, now, |permit| {
+                !turn.cutoff.is_cancelled() && (turn.authorized)(permit)
+            })
         })?;
         turn.submission.accepted = turn.submission.accepted.saturating_add(submitted.accepted);
         turn.submission.completions.extend(submitted.completions);
@@ -153,7 +160,7 @@ impl<H: Copy + Send + Unpin + 'static> Service for PinnedUdpWriter<H> {
                 .poll_deadline(cx, turn.batch.next_deadline(now))
                 .is_ready();
             let writable = if turn.batch.wants_write(now) {
-                match self.socket.poll_writable(cx) {
+                match self.socket.poll_queued_writable(cx) {
                     Poll::Ready(result) => {
                         result?;
                         true
@@ -245,14 +252,14 @@ mod tests {
         let (ready, port) = oneshot::channel();
         executor
             .spawn_on(0, 0, move |startup| {
-                let (pump, port) = UdpPump::attach(startup, socket.activate()?, Ignore)?;
-                let _ = ready.send(port);
+                let (pump, port, remote, writer) =
+                    UdpPump::attach_with_writer(startup, socket.activate()?, Ignore)?;
+                let _ = ready.send((port, remote, writer));
                 Ok(ManagedService::new(pump))
             })
             .await
             .unwrap();
-        let socket = port.await.unwrap();
-        let (remote, writer) = PinnedUdpWriter::lane(socket);
+        let (socket, remote, writer) = port.await.unwrap();
         let (batch, ticket) = stage(
             UdpTxBatch::preallocated(),
             source,
@@ -261,7 +268,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let mut pending = remote.try_submit(batch).ok().unwrap();
+        let mut pending = remote.try_submit(batch, |permit| permit == 7).ok().unwrap();
         assert!(matches!(
             pending.receiver.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -299,9 +306,25 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
 
-        let (batch, next) =
+        let (batch, rejected) =
             stage(drained.batch, source, destination, Instant::now(), false).unwrap();
-        let pending = remote.try_submit(batch).ok().unwrap();
+        let pending = remote.try_submit(batch, |permit| permit == 8).ok().unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.submission.accepted, 0);
+        let completed = refused.submission.completions.first().unwrap();
+        assert_eq!(completed.ticket, Some(rejected));
+        assert_eq!(completed.outcome, UdpOutcome::Cutoff);
+        assert_eq!(
+            peer.try_recv_from(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let (batch, next) =
+            stage(refused.batch, source, destination, Instant::now(), false).unwrap();
+        let pending = remote.try_submit(batch, |permit| permit == 7).ok().unwrap();
         let sent = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .unwrap()

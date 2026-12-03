@@ -1,10 +1,11 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::atomic::Ordering,
-    task::{Context, Poll},
+    sync::{Arc, atomic::Ordering},
+    task::{Context, Poll, Wake, Waker},
 };
 
+use futures::task::AtomicWaker;
 use pulsebeam_udp::{ReceivedDatagram, RecvBatch, SendDatagram, SendReport, SendStop, UdpSocket};
 
 use super::UdpMode;
@@ -31,6 +32,56 @@ impl UdpBinding {
     }
 }
 
+#[derive(Default)]
+struct WriteWaiters {
+    direct: AtomicWaker,
+    queued: AtomicWaker,
+}
+
+impl Wake for WriteWaiters {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.direct.wake();
+        self.queued.wake();
+    }
+}
+
+struct SplitWriteReadiness {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "one shared wake handle per socket with separate direct and queued write services"
+    )]
+    waiters: Arc<WriteWaiters>,
+    waker: Waker,
+}
+
+impl SplitWriteReadiness {
+    fn new() -> Self {
+        let waiters = Arc::new(WriteWaiters::default());
+        let waker = Waker::from(waiters.clone());
+        Self { waiters, waker }
+    }
+
+    fn poll(
+        &self,
+        waiter: &AtomicWaker,
+        cx: &mut Context<'_>,
+        poll_socket: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<()>>,
+    ) -> Poll<io::Result<()>> {
+        // The socket backend retains only the last write waker. Both services
+        // register the same backend waker, without replacing each other.
+        waiter.register(cx.waker());
+        let result = poll_socket(&mut Context::from_waker(&self.waker));
+        if result.is_ready() {
+            let _ = waiter.take();
+        }
+        result
+    }
+}
+
 /// Physical socket ownership. Classification observes receive bytes without
 /// borrowing a runnable's state; only dispatch decides which owner to drive.
 pub struct UdpListener {
@@ -38,6 +89,7 @@ pub struct UdpListener {
     local: SocketAddr,
     mode: UdpMode,
     socket: UdpSocket,
+    split_write: Option<SplitWriteReadiness>,
 }
 
 impl UdpListener {
@@ -52,6 +104,7 @@ impl UdpListener {
             local: socket.local_addr(),
             mode,
             socket,
+            split_write: None,
         }
     }
 
@@ -81,10 +134,25 @@ impl UdpListener {
         self.socket.poll_readable(cx)
     }
 
+    pub(crate) fn enable_split_write_readiness(&mut self) {
+        self.split_write
+            .get_or_insert_with(SplitWriteReadiness::new);
+    }
+
+    pub(crate) fn poll_queued_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(readiness) = &self.split_write else {
+            return Poll::Ready(Err(io::Error::other("missing queued UDP writer readiness")));
+        };
+        readiness.poll(&readiness.waiters.queued, cx, |cx| {
+            self.socket.poll_writable(cx)
+        })
+    }
+
     pub fn writer(&mut self) -> UdpWriter<'_> {
         UdpWriter {
             binding: self.binding,
             socket: &mut self.socket,
+            split_write: self.split_write.as_ref(),
         }
     }
 }
@@ -93,6 +161,7 @@ impl UdpListener {
 pub struct UdpWriter<'a> {
     binding: UdpBinding,
     socket: &'a mut UdpSocket,
+    split_write: Option<&'a SplitWriteReadiness>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +177,13 @@ impl UdpWriter<'_> {
     }
 
     pub fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.socket.poll_writable(cx)
+        if let Some(readiness) = self.split_write {
+            readiness.poll(&readiness.waiters.direct, cx, |cx| {
+                self.socket.poll_writable(cx)
+            })
+        } else {
+            self.socket.poll_writable(cx)
+        }
     }
 
     pub(super) fn submit_batch(
@@ -167,6 +242,43 @@ impl ListenerReceive<'_> {
 
     pub fn datagrams(&self) -> impl Iterator<Item = ReceivedDatagram<'_>> {
         self.batch.iter()
+    }
+}
+
+#[cfg(test)]
+mod write_readiness_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn last_backend_write_registration_wakes_both_services() {
+        let readiness = SplitWriteReadiness::new();
+        let direct = Arc::new(WakeCount::default());
+        let queued = Arc::new(WakeCount::default());
+        let mut backend = Waker::noop().clone();
+        for (waiter, count) in [
+            (&readiness.waiters.direct, &direct),
+            (&readiness.waiters.queued, &queued),
+        ] {
+            let waker = Waker::from(count.clone());
+            let result = readiness.poll(waiter, &mut Context::from_waker(&waker), |cx| {
+                backend.clone_from(cx.waker());
+                Poll::Pending
+            });
+            assert!(result.is_pending());
+        }
+        backend.wake_by_ref();
+        assert_eq!(direct.0.load(Ordering::Relaxed), 1);
+        assert_eq!(queued.0.load(Ordering::Relaxed), 1);
     }
 }
 

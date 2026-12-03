@@ -55,6 +55,24 @@ impl<I: UdpIngress> UdpPump<I> {
         }
         Ok((Self { listener, ingress }, UdpPort { worker, binding }))
     }
+
+    /// Reserve one bounded queued writer lane before the socket begins
+    /// serving direct and queued writers. Run the returned writer here too.
+    pub fn attach_with_writer<H: Copy + Send + Unpin + 'static>(
+        startup: &mut WorkerStartup<'_>,
+        socket: pulsebeam_udp::UdpSocket,
+        ingress: I,
+    ) -> io::Result<(
+        Self,
+        UdpPort,
+        super::RemoteUdpPort<H>,
+        super::PinnedUdpWriter<H>,
+    )> {
+        let (pump, port) = Self::attach(startup, socket, ingress)?;
+        pump.listener.borrow_mut().enable_split_write_readiness();
+        let (remote, writer) = super::PinnedUdpWriter::lane(port);
+        Ok((pump, port, remote, writer))
+    }
 }
 
 impl UdpPort {
@@ -62,7 +80,7 @@ impl UdpPort {
         self.binding
     }
 
-    pub fn with_writer<R>(self, write: impl FnOnce(&mut UdpWriter<'_>) -> R) -> io::Result<R> {
+    fn with_listener<R>(self, use_socket: impl FnOnce(&mut UdpListener) -> R) -> io::Result<R> {
         if current_worker() != Some(self.worker) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -73,7 +91,15 @@ impl UdpPort {
             .with(|writers| writers.get(&self.binding).and_then(Weak::upgrade))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "UDP pump retired"))?;
         let mut listener = listener.try_borrow_mut().map_err(io::Error::other)?;
-        Ok(write(&mut listener.writer()))
+        Ok(use_socket(&mut listener))
+    }
+
+    pub fn with_writer<R>(self, write: impl FnOnce(&mut UdpWriter<'_>) -> R) -> io::Result<R> {
+        self.with_listener(|listener| write(&mut listener.writer()))
+    }
+
+    pub(super) fn poll_queued_writable(self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with_listener(|listener| listener.poll_queued_writable(cx))?
     }
 
     pub fn poll_writable(self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
