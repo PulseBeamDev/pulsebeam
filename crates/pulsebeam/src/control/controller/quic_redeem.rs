@@ -140,7 +140,7 @@ impl ControllerActor {
                     .authorization
                     .take()
                     .ok_or(ControllerError::AuthorizationRejected)?;
-                let (control, handoff) = handoff::pair(connection, actor.native_ready_tx.clone());
+                let (control, handoff) = handoff::pair(connection, actor.native_ready_tx());
                 let mut native = StateProtocolHandler::with_binding_profile(
                     target.participant,
                     target.scope.room,

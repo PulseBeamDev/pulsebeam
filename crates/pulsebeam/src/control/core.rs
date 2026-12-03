@@ -77,6 +77,15 @@ impl ControllerCore {
         }
     }
 
+    pub(super) fn for_peer() -> Self {
+        Self {
+            registry: RoomRegistry::without_local_rooms(),
+            room_partition_size: DEFAULT_ROOM_PARTITION_SIZE,
+            placement: RoomPartitionPlacement::Balanced,
+            transport: TransportAddressAllocator::new(0),
+        }
+    }
+
     pub fn with_shards(
         shard_count: usize,
         room_partition_size: usize,

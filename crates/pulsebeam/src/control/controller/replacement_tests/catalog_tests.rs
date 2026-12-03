@@ -332,7 +332,7 @@ fn register_viewer(
         .core
         .registry
         .update_authorization(&participant, connection, lease.clone());
-    let (controller, mut endpoint) = handoff::pair(connection, actor.native_ready_tx.clone());
+    let (controller, mut endpoint) = handoff::pair(connection, actor.native_ready_tx());
     let mut native = StateProtocolHandler::new(
         participant,
         Some(viewer_room),

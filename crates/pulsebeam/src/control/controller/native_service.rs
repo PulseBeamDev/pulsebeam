@@ -462,7 +462,11 @@ impl ControllerActor {
             self.service_native_connection(connection);
         }
         for _ in 0..NATIVE_BUDGET {
-            let Ok(connection) = self.native_ready_rx.try_recv() else {
+            let Some(connection) = self
+                .native_ready
+                .as_mut()
+                .and_then(|lane| lane.rx.try_recv().ok())
+            else {
                 break;
             };
             self.service_native_connection(connection);

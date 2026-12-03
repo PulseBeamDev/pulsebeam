@@ -321,10 +321,12 @@ impl RegionTree {
             })
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn role(&self, node: NodeId) -> Option<Role> {
         self.members.get(&node).map(|(_, member)| member.role)
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn is_catalog_member(&self, node: NodeId) -> bool {
         self.members
             .get(&node)

@@ -43,6 +43,11 @@ struct RoomParticipants {
 }
 
 pub struct RoomRegistry {
+    local: Option<Box<LocalRooms>>,
+}
+
+#[derive(Default)]
+struct LocalRooms {
     room_shards: HashMap<ProjectRoomKey, RoomShard>,
     connections: HashMap<ConnectionId, ParticipantMeta>,
     endpoints: HashMap<EndpointKey, ConnectionId>,
@@ -53,16 +58,26 @@ pub struct RoomRegistry {
 impl RoomRegistry {
     pub fn new() -> Self {
         Self {
-            room_shards: HashMap::new(),
-            connections: HashMap::new(),
-            endpoints: HashMap::new(),
-            participants_by_room: HashMap::new(),
-            catalog_version: 0,
+            local: Some(Box::default()),
         }
     }
 
+    pub(super) fn without_local_rooms() -> Self {
+        Self { local: None }
+    }
+
+    pub(super) fn has_local_authority(&self) -> bool {
+        self.local.is_some()
+    }
+
+    fn local_mut(&mut self) -> &mut LocalRooms {
+        self.local.as_deref_mut().unwrap_or_else(|| {
+            pulsebeam_runtime::fatal!("local room mutation requires edge authority")
+        })
+    }
+
     pub fn get_room_shard(&self, room_id: &ProjectRoomKey) -> Option<&RoomShard> {
-        self.room_shards.get(room_id)
+        self.local.as_ref()?.room_shards.get(room_id)
     }
 
     pub fn reserve_partition(
@@ -73,7 +88,8 @@ impl RoomRegistry {
         shard: ShardId,
         index: usize,
     ) {
-        self.room_shards
+        self.local_mut()
+            .room_shards
             .entry(room)
             .or_insert_with(RoomShard::new)
             .reserve(participant, connection, shard, index);
@@ -87,8 +103,7 @@ impl RoomRegistry {
         shard: ShardId,
         index: usize,
     ) -> bool {
-        self.room_shards
-            .get(&room)
+        self.get_room_shard(&room)
             .is_some_and(|room| room.reserved(participant, connection, shard, index))
     }
 
@@ -98,14 +113,14 @@ impl RoomRegistry {
         participant: ParticipantId,
         connection: ConnectionId,
     ) {
-        let empty = if let Some(room) = self.room_shards.get_mut(&room_id) {
-            room.release(participant, connection);
-            room.is_empty()
-        } else {
-            false
+        let Some(local) = self.local.as_deref_mut() else {
+            return;
         };
-        if empty {
-            self.room_shards.remove(&room_id);
+        if let Some(room) = local.room_shards.get_mut(&room_id) {
+            room.release(participant, connection);
+            if room.is_empty() {
+                local.room_shards.remove(&room_id);
+            }
         }
     }
 
@@ -142,6 +157,7 @@ impl RoomRegistry {
         }
         self.index_participant(room_id, participant_id);
         let room = self
+            .local_mut()
             .room_shards
             .entry(room_id)
             .or_insert_with(RoomShard::new);
@@ -154,16 +170,22 @@ impl RoomRegistry {
 
     /// Installed incarnations, including roomless ones. Endpoint presence is not a charge unit.
     pub(super) fn connection_count(&self) -> usize {
-        self.connections.len()
+        self.local
+            .as_ref()
+            .map_or(0, |local| local.connections.len())
     }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = &ParticipantMeta> {
-        self.connections.values()
+        self.local
+            .iter()
+            .flat_map(|local| local.connections.values())
     }
 
     #[cfg(test)]
     fn fixture_endpoint(&self, participant_id: &ParticipantId) -> Option<EndpointKey> {
         let mut endpoints = self
+            .local
+            .as_ref()?
             .endpoints
             .keys()
             .filter(|key| &key.participant == participant_id);
@@ -181,14 +203,15 @@ impl RoomRegistry {
     }
 
     pub(super) fn get_endpoint(&self, endpoint: EndpointKey) -> Option<&ParticipantMeta> {
-        self.connections.get(self.endpoints.get(&endpoint)?)
+        let local = self.local.as_ref()?;
+        local.connections.get(local.endpoints.get(&endpoint)?)
     }
 
     pub(super) fn get_connection(
         &self,
         connection: ConnectionId,
     ) -> Option<(ParticipantId, &ParticipantMeta)> {
-        let meta = self.connections.get(&connection)?;
+        let meta = self.local.as_ref()?.connections.get(&connection)?;
         Some((meta.participant_id, meta))
     }
 
@@ -214,8 +237,9 @@ impl RoomRegistry {
         after: Option<&'a str>,
     ) -> impl Iterator<Item = (&'a str, ParticipantId, &'a ParticipantMeta)> + 'a {
         let room = *room_id;
-        self.participants_by_room
-            .get(room_id)
+        self.local
+            .as_ref()
+            .and_then(|local| local.participants_by_room.get(room_id))
             .into_iter()
             .flat_map(move |participants| {
                 participants
@@ -232,27 +256,30 @@ impl RoomRegistry {
     }
 
     pub(super) fn catalog_version(&self) -> u64 {
-        self.catalog_version
+        self.local.as_ref().map_or(0, |local| local.catalog_version)
     }
 
     pub(super) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
-        self.participants_by_room
-            .get(&room)
+        self.local
+            .as_ref()
+            .and_then(|local| local.participants_by_room.get(&room))
             .map_or(0, |room| room.version)
     }
 
     fn touch_catalog(&mut self, room: ProjectRoomKey) {
-        self.catalog_version = self
+        let local = self.local_mut();
+        local.catalog_version = local
             .catalog_version
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("registry catalog version exhausted"));
-        if let Some(participants) = self.participants_by_room.get_mut(&room) {
-            participants.version = self.catalog_version;
+        if let Some(participants) = local.participants_by_room.get_mut(&room) {
+            participants.version = local.catalog_version;
         }
     }
 
     fn index_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        self.participants_by_room
+        self.local_mut()
+            .participants_by_room
             .entry(room)
             .or_default()
             .ordered
@@ -261,10 +288,11 @@ impl RoomRegistry {
     }
 
     fn unindex_participant(&mut self, room: ProjectRoomKey, participant: ParticipantId) {
-        if let Some(participants) = self.participants_by_room.get_mut(&room) {
+        let local = self.local_mut();
+        if let Some(participants) = local.participants_by_room.get_mut(&room) {
             participants.ordered.remove(&participant.to_string());
             if participants.ordered.is_empty() {
-                self.participants_by_room.remove(&room);
+                local.participants_by_room.remove(&room);
             }
             self.touch_catalog(room);
         }
@@ -317,7 +345,7 @@ impl RoomRegistry {
             room: room_id,
             participant: participant_id,
         };
-        if self.connections.contains_key(&connection_id)
+        if self.local_mut().connections.contains_key(&connection_id)
             || self
                 .get_endpoint(endpoint)
                 .and_then(|current| current.claim)
@@ -343,12 +371,13 @@ impl RoomRegistry {
         if let Some(previous) = &previous {
             self.unindex_participant(room_id, participant_id);
             // Keep the partition table alive across replacement of its last participant.
-            if let Some(room) = self.room_shards.get_mut(&room_id) {
+            if let Some(room) = self.local_mut().room_shards.get_mut(&room_id) {
                 room.remove_participant(&participant_id, previous.shard_id);
             }
         }
         self.index_participant(room_id, participant_id);
-        self.room_shards
+        self.local_mut()
+            .room_shards
             .entry(room_id)
             .or_insert_with(RoomShard::new)
             .add_participant(&participant_id, shard_id, partition_index);
@@ -366,7 +395,7 @@ impl RoomRegistry {
     ) -> Result<(), CommitCandidateError> {
         use std::collections::hash_map::Entry;
 
-        let Entry::Vacant(entry) = self.connections.entry(connection_id) else {
+        let Entry::Vacant(entry) = self.local_mut().connections.entry(connection_id) else {
             return Err(CommitCandidateError::Superseded);
         };
         entry.insert(ParticipantMeta {
@@ -391,17 +420,18 @@ impl RoomRegistry {
         endpoint: EndpointKey,
         meta: ParticipantMeta,
     ) -> Option<ParticipantMeta> {
-        let previous = self.endpoints.insert(endpoint, meta.connection_id);
-        self.connections.insert(meta.connection_id, meta);
-        previous.and_then(|connection| self.connections.remove(&connection))
+        let local = self.local_mut();
+        let previous = local.endpoints.insert(endpoint, meta.connection_id);
+        local.connections.insert(meta.connection_id, meta);
+        previous.and_then(|connection| local.connections.remove(&connection))
     }
 
     #[cfg(test)]
     pub fn mark_materialized(&mut self, participant_id: &ParticipantId) {
-        if let Some(connection) = self
-            .fixture_endpoint(participant_id)
-            .and_then(|endpoint| self.endpoints.get(&endpoint))
-            && let Some(meta) = self.connections.get_mut(connection)
+        let endpoint = self.fixture_endpoint(participant_id);
+        let local = self.local_mut();
+        if let Some(connection) = endpoint.and_then(|endpoint| local.endpoints.get(&endpoint))
+            && let Some(meta) = local.connections.get_mut(connection)
         {
             meta.materialized = true;
         }
@@ -423,9 +453,10 @@ impl RoomRegistry {
         connection_id: ConnectionId,
     ) -> Option<ParticipantMeta> {
         self.get_incarnation(*participant_id, connection_id)?;
-        let meta = self.connections.remove(&connection_id)?;
+        let local = self.local_mut();
+        let meta = local.connections.remove(&connection_id)?;
         if let Some(endpoint) = meta.endpoint() {
-            self.endpoints.remove(&endpoint);
+            local.endpoints.remove(&endpoint);
             self.unindex_participant(endpoint.room, *participant_id);
             self.remove_from_room_shard(&endpoint.room, participant_id, meta.shard_id);
         }
@@ -438,7 +469,10 @@ impl RoomRegistry {
         connection_id: ConnectionId,
         authorization: super::controller::AuthorizationLease,
     ) {
-        if let Some(meta) = self.connections.get_mut(&connection_id)
+        if let Some(meta) = self
+            .local
+            .as_mut()
+            .and_then(|local| local.connections.get_mut(&connection_id))
             && meta.participant_id == *participant_id
         {
             meta.authorization = Some(authorization);
@@ -454,14 +488,12 @@ impl RoomRegistry {
         participant_id: &ParticipantId,
         shard_id: ShardId,
     ) {
-        let empty = if let Some(room) = self.room_shards.get_mut(room_id) {
+        let local = self.local_mut();
+        if let Some(room) = local.room_shards.get_mut(room_id) {
             room.remove_participant(participant_id, shard_id);
-            room.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            self.room_shards.remove(room_id);
+            if room.is_empty() {
+                local.room_shards.remove(room_id);
+            }
         }
     }
 }
@@ -740,10 +772,9 @@ mod tests {
                 .count(),
             0
         );
-        assert!(
-            !registry
-                .participants_by_room
-                .contains_key(&ProjectRoomKey::fixture(other))
+        assert_eq!(
+            registry.room_catalog_version(ProjectRoomKey::fixture(other)),
+            0
         );
     }
 

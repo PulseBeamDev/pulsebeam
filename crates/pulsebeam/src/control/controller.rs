@@ -807,10 +807,21 @@ struct NativeService {
     deadline: Option<pulsebeam_runtime::time::Instant>,
 }
 
+struct NativeReadyLane {
+    tx: mailbox::Sender<ConnectionId>,
+    rx: mailbox::Receiver<ConnectionId>,
+}
+
+impl NativeReadyLane {
+    fn new() -> Self {
+        let (tx, rx) = mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
+        Self { tx, rx }
+    }
+}
+
 pub struct ControllerActor {
     links: Option<super::link::Links>,
     router: crate::control::router::ShardRouter,
-    edge_enabled: bool,
     core: ControllerCore,
     placement: placement::Placement,
     execution: Option<MigrationHandle>,
@@ -857,8 +868,7 @@ pub struct ControllerActor {
     source_lookup_index: native_service::SourceLookupIndex,
     data_branches: super::native::DataBranchIds,
     catalog: catalog::CatalogRuntime,
-    native_ready_tx: mailbox::Sender<ConnectionId>,
-    native_ready_rx: mailbox::Receiver<ConnectionId>,
+    native_ready: Option<NativeReadyLane>,
     native_deadlines: BTreeSet<(pulsebeam_runtime::time::Instant, ConnectionId)>,
 }
 
@@ -899,14 +909,7 @@ impl ControllerActor {
     ) -> Self {
         let core =
             ControllerCore::with_shards(shard_contexts.len(), room_partition_size, placement);
-        Self::new(
-            ownership_entropy,
-            shard_contexts,
-            candidates,
-            core,
-            true,
-            updates,
-        )
+        Self::new(ownership_entropy, shard_contexts, candidates, core, updates)
     }
 
     pub(crate) fn for_peer(
@@ -914,16 +917,11 @@ impl ControllerActor {
         shard_contexts: Vec<ShardContext>,
         updates: Vec<crate::shard_update::ShardUpdateWriter>,
     ) -> Self {
-        let core = ControllerCore::with_placement(
-            crate::control::core::DEFAULT_ROOM_PARTITION_SIZE,
-            RoomPartitionPlacement::Balanced,
-        );
         Self::new(
             ownership_entropy,
             shard_contexts,
             Vec::new(),
-            core,
-            false,
+            ControllerCore::for_peer(),
             updates,
         )
     }
@@ -933,19 +931,19 @@ impl ControllerActor {
         shard_contexts: Vec<ShardContext>,
         candidates: Vec<LocalCandidate>,
         core: ControllerCore,
-        edge_enabled: bool,
         updates: Vec<crate::shard_update::ShardUpdateWriter>,
     ) -> Self {
         let shard_count = shard_contexts.len();
         debug_assert_eq!(updates.len(), shard_count);
-        let (native_ready_tx, native_ready_rx) =
-            mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
+        let native_ready = core
+            .registry
+            .has_local_authority()
+            .then(NativeReadyLane::new);
         let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
             links: None,
             router: crate::control::router::ShardRouter::new(shard_contexts),
-            edge_enabled,
             core,
             placement: placement::Placement::default(),
             execution: None,
@@ -991,10 +989,19 @@ impl ControllerActor {
             source_lookup_index: native_service::SourceLookupIndex::default(),
             data_branches: super::native::DataBranchIds::default(),
             catalog: catalog::CatalogRuntime::default(),
-            native_ready_tx,
-            native_ready_rx,
+            native_ready,
             native_deadlines: BTreeSet::new(),
         }
+    }
+
+    fn native_ready_tx(&self) -> mailbox::Sender<ConnectionId> {
+        self.native_ready
+            .as_ref()
+            .unwrap_or_else(|| {
+                pulsebeam_runtime::fatal!("native readiness requires edge authority")
+            })
+            .tx
+            .clone()
     }
 
     #[cfg(feature = "sim")]
@@ -1149,7 +1156,12 @@ impl ControllerActor {
                         authorization_deadline.unwrap_or_else(pulsebeam_runtime::time::Instant::now)
                     ), if authorization_deadline.is_some() => false,
                     true = shard_event_rx.readable() => false,
-                    true = self.native_ready_rx.readable() => false,
+                    true = async {
+                        match &mut self.native_ready {
+                            Some(lane) => lane.rx.readable().await,
+                            None => false,
+                        }
+                    } => false,
                     () = poll_fn(|cx| Self::poll_materializations(&mut self.materializations, cx)) => false,
                     () = poll_fn(|cx| {
                         let links = &mut self.links;
@@ -1202,7 +1214,8 @@ impl ControllerActor {
             };
             self.release_deletion(bytes);
         }
-        if self.edge_enabled {
+        let edge_enabled = self.core.registry.has_local_authority();
+        if edge_enabled {
             self.quic_placements
                 .expire(&mut self.core.registry, started, API_COMMAND_BUDGET);
             self.expire_authorizations(started, SystemTime::now());
@@ -1210,7 +1223,7 @@ impl ControllerActor {
         self.expire_peer_sources(started);
         self.drive_regional_boots(started);
         self.drive_provisioned_peers(started);
-        if self.edge_enabled {
+        if edge_enabled {
             self.advance_materializations();
         }
         if let Some(links) = &mut self.links {
@@ -1227,7 +1240,9 @@ impl ControllerActor {
         self.record_budget_hit("shard_events", shard_events, SHARD_EVENT_BUDGET);
 
         if maintenance_due {
-            self.ownership.expire(started, API_COMMAND_BUDGET);
+            if edge_enabled {
+                self.ownership.expire(started, API_COMMAND_BUDGET);
+            }
             self.router.poll_loads();
             self.maintain_placement(pulsebeam_runtime::time::Instant::now());
         }
@@ -1244,7 +1259,7 @@ impl ControllerActor {
         }
         self.record_budget_hit("api_commands", commands, API_COMMAND_BUDGET);
 
-        if self.edge_enabled {
+        if edge_enabled {
             self.service_native_connections();
             let mut catalog = std::mem::take(&mut self.catalog);
             catalog.service(self);
@@ -1258,7 +1273,7 @@ impl ControllerActor {
     }
 
     fn process_command(&mut self, command: ControllerCommand) -> Option<RequiredAction> {
-        if !self.edge_enabled && command.requires_edge() {
+        if command.requires_edge() && !self.core.registry.has_local_authority() {
             return None;
         }
         match command {
@@ -4484,7 +4499,7 @@ impl ControllerActor {
         let profile = state.profile;
         let native = if let Some(capabilities) = resources.native_rtp_capabilities.take() {
             let (control, endpoint) =
-                super::native::handoff::pair(connection_id, self.native_ready_tx.clone());
+                super::native::handoff::pair(connection_id, self.native_ready_tx());
             resources.native_handoff = Some(endpoint);
             let Ok(mut native) = StateProtocolHandler::new(
                 participant_id,
@@ -5629,10 +5644,6 @@ mod replacement_tests {
     fn actor_with_receivers(
         shard_count: usize,
     ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
-        let (native_ready_tx, native_ready_rx) =
-            mailbox::bounded(const { std::num::NonZeroUsize::new(16_384).unwrap() });
-        let (renewal_tx, renewal_rx) = pulsebeam_runtime::sync::mpsc::channel(MAX_PENDING_RENEWALS);
-        let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         let mut contexts = Vec::new();
         let mut updates = Vec::new();
         let mut receivers = Vec::new();
@@ -5648,59 +5659,14 @@ mod replacement_tests {
             updates.push(update);
         }
         (
-            ControllerActor {
-                links: None,
-                router: crate::control::router::ShardRouter::new(contexts),
-                edge_enabled: true,
-                core: ControllerCore::with_shards(shard_count, 1, RoomPartitionPlacement::Balanced),
-                placement: placement::Placement::default(),
-                execution: None,
-                migration: None,
-                negotiator: Negotiator::new(Vec::new()),
-                clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
-                cluster_id: 0,
-                node_id: 0,
+            ControllerActor::with_placement(
+                pulsebeam_runtime::rand::seeded_rng(19),
+                contexts,
+                Vec::new(),
+                1,
+                RoomPartitionPlacement::Balanced,
                 updates,
-                update_touched: vec![false; shard_count],
-                pending_updates: VecDeque::new(),
-                update_queued: vec![false; shard_count],
-                egress_ready: false,
-                lifecycle: TrackLifecycle::new(shard_count),
-                command_backlog: CommandBacklog::new(shard_count),
-                authorization_expiries: BTreeSet::new(),
-                key_registry: None,
-                renewal_tx,
-                renewal_rx,
-                renewals_inflight: 0,
-                deletion_tx,
-                deletion_rx,
-                deletion_bytes: 0,
-                ownership: ownership::Authority::default(),
-                quic_placements: quic_placement::Placements::default(),
-                quic_authority: None,
-                quic_routes: None,
-                peer_ownership: peer_ownership::new_observations(),
-                peer_selections: peer_ownership::Selections::default(),
-                provisioned_peers: Vec::new(),
-                regional_mesh: None,
-                regional_routing: None,
-                ownership_entropy: pulsebeam_runtime::rand::seeded_rng(19),
-                receipt_trust: None,
-                publisher_handoffs: publisher_handoffs::PublisherHandoffs::default(),
-                standby_outbox: standby_egress::Outbox::default(),
-                delivery_budget: creation::DeliveryBudget::new(),
-                steering: None,
-                max_connections: None,
-                materializations: VecDeque::new(),
-                native_connections: std::collections::HashMap::new(),
-                retiring_native: std::collections::HashMap::new(),
-                source_lookup_index: native_service::SourceLookupIndex::default(),
-                data_branches: crate::control::native::DataBranchIds::default(),
-                catalog: catalog::CatalogRuntime::default(),
-                native_ready_tx,
-                native_ready_rx,
-                native_deadlines: BTreeSet::new(),
-            },
+            ),
             receivers,
         )
     }
@@ -5788,7 +5754,7 @@ mod replacement_tests {
                 ));
             }
             let (controller, mut endpoint) =
-                handoff::pair(connection_id(3), actor.native_ready_tx.clone());
+                handoff::pair(connection_id(3), actor.native_ready_tx());
             let mut native = StateProtocolHandler::new(
                 subscriber,
                 Some(room),
@@ -6111,9 +6077,11 @@ mod replacement_tests {
     fn native_readiness_overflow_retires_without_a_queued_wake_or_stale_deadline() {
         let mut actor = actor();
         let (sender, receiver) = mailbox::bounded(std::num::NonZeroUsize::MIN);
-        actor.native_ready_tx = sender;
-        actor.native_ready_rx = receiver;
-        actor.native_ready_tx.try_send(connection_id(99)).unwrap();
+        actor.native_ready = Some(NativeReadyLane {
+            tx: sender,
+            rx: receiver,
+        });
+        actor.native_ready_tx().try_send(connection_id(99)).unwrap();
         let participant = crate::entity::fixture_participant_id();
         let connection = connection_id(1);
         let room = RoomId::new("native-overflow").unwrap();
@@ -6135,7 +6103,7 @@ mod replacement_tests {
             )
             .unwrap();
         let (handoff, endpoint) =
-            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+            super::super::native::handoff::pair(connection, actor.native_ready_tx());
         let native = StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
         assert!(native.model.deadline().is_none());
         let previous = pulsebeam_runtime::time::Instant::now() + Duration::from_secs(60);
@@ -6199,7 +6167,7 @@ mod replacement_tests {
                 )
                 .unwrap();
             let (handoff, mut endpoint) =
-                super::super::native::handoff::pair(old, actor.native_ready_tx.clone());
+                super::super::native::handoff::pair(old, actor.native_ready_tx());
             let mut native =
                 StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
             native
@@ -8111,7 +8079,7 @@ mod replacement_tests {
                 .unwrap();
             actor.core.registry.mark_materialized(&participant);
             let (handoff, endpoint) =
-                super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+                super::super::native::handoff::pair(connection, actor.native_ready_tx());
             let handler =
                 StateProtocolHandler::new(participant, Some(room_id), None, handoff).unwrap();
             actor.native_connections.insert(
@@ -9924,7 +9892,7 @@ mod replacement_tests {
             .set_publisher_handoff_store(Store::open(successor_dir.path()).unwrap())
             .unwrap();
         let (handoff, _owner_endpoint) =
-            super::super::native::handoff::pair(connection, actor.native_ready_tx.clone());
+            super::super::native::handoff::pair(connection, actor.native_ready_tx());
         actor.native_connections.insert(
             connection,
             NativeService {

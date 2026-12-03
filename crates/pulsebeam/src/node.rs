@@ -620,10 +620,12 @@ impl NodeBuilder {
             .cluster
             .as_ref()
             .filter(|options| options.topology == Topology::MultiNode);
-        let role = self.role.unwrap_or(if clustered.is_some() {
-            NodeRole::Combined
-        } else {
-            NodeRole::Standalone
+        let role = self.role.unwrap_or_else(|| {
+            if clustered.is_some() {
+                NodeRole::Combined
+            } else {
+                NodeRole::Standalone
+            }
         });
         anyhow::ensure!(
             (role == NodeRole::Standalone) == clustered.is_none(),

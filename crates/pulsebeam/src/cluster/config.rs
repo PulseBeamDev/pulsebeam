@@ -448,6 +448,7 @@ pub struct Options {
 }
 
 impl Options {
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn regional_role(&self) -> Option<Role> {
         let (local, control) = self
             .ownership_peers
@@ -464,6 +465,7 @@ impl Options {
             .or_else(|| control.map(|control| control.role))
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
     pub(crate) fn has_catalog_authority(&self) -> bool {
         let local = self
             .ownership_peers
