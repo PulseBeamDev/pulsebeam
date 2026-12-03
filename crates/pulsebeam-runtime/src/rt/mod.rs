@@ -1,4 +1,4 @@
-//! Owned process execution and movable shard services.
+//! Local worker execution and exclusive runnable ownership.
 
 mod config;
 mod executor;
@@ -15,19 +15,23 @@ mod monitor;
 pub use monitor::monitor;
 mod process;
 pub mod readiness;
+mod reserved_lane;
 mod runnable;
 pub use runnable::{
     RunnableIo, RunnableJoin, RunnableJoins, RunnableRegistration, RunnableRetirement,
     RunnableService,
 };
 
-pub use config::{ExecutionConfig, Profile};
+mod worker_local;
+
+pub use config::ExecutionConfig;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
     ServiceSnapshot, WorkerSnapshot,
 };
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
+pub use worker_local::{WorkerSlot, WorkerStartup, current_worker};
 
 pub use tokio::task::JoinSet;
 

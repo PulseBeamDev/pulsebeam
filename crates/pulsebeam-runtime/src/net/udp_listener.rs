@@ -32,9 +32,7 @@ pub struct UdpListener {
     binding: UdpBinding,
     local: SocketAddr,
     mode: UdpMode,
-    attached: Option<UdpSocket>,
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    detached: Option<pulsebeam_udp::DetachedUdpSocket>,
+    socket: UdpSocket,
 }
 
 impl UdpListener {
@@ -48,9 +46,7 @@ impl UdpListener {
             binding: UdpBinding::allocate(),
             local: socket.local_addr(),
             mode,
-            attached: Some(socket),
-            #[cfg(all(target_os = "linux", not(feature = "sim")))]
-            detached: None,
+            socket,
         }
     }
 
@@ -72,43 +68,9 @@ impl UdpListener {
         })
     }
 
-    pub(crate) fn active(&self) -> Option<&UdpSocket> {
-        self.attached.as_ref()
-    }
-
-    /// Access for transport owners not yet using the listener's packet path.
-    #[allow(
-        clippy::expect_used,
-        reason = "the exclusive driver only uses an attached listener"
-    )]
+    /// Access for pinned service code that does not yet use the packet path.
     pub fn socket(&mut self) -> &mut UdpSocket {
-        self.attached
-            .as_mut()
-            .expect("driving a detached UDP listener")
-    }
-
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn detach(&mut self) {
-        if let Some(socket) = self.attached.take() {
-            self.detached = Some(socket.detach());
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    pub(crate) fn attach(&mut self) -> io::Result<()> {
-        let Some(socket) = self.detached.take() else {
-            return Ok(());
-        };
-        match socket.activate() {
-            Ok(socket) => {
-                self.attached = Some(socket);
-                Ok(())
-            }
-            Err((socket, error)) => {
-                self.detached = Some(*socket);
-                Err(error)
-            }
-        }
+        &mut self.socket
     }
 }
 

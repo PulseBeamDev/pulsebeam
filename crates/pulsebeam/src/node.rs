@@ -47,7 +47,10 @@ enum ListenerSource {
 }
 
 pub(crate) use pulsebeam_runtime::net::tcp::bind as bind_tcp_listener;
-use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig, Profile};
+use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig};
+use std::num::NonZeroUsize;
+
+const RESIDENT_CEILING: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
 
 type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
@@ -100,11 +103,28 @@ impl NodeRole {
     }
 }
 
+#[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmissionResidence {
+    pub(crate) connection: crate::entity::ConnectionId,
+    pub(crate) service: usize,
+    pub(crate) worker: usize,
+}
+
+#[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+pub(crate) struct AdmissionPlacement {
+    pub(crate) order: std::collections::VecDeque<usize>,
+    pub(crate) active: pulsebeam_runtime::sync::mpsc::Sender<AdmissionResidence>,
+    pub(crate) services: Vec<(usize, usize)>,
+}
+
 pub struct NodeBuilder {
     role: Option<NodeRole>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     runtime_control:
         Option<pulsebeam_runtime::sync::mpsc::Sender<pulsebeam_runtime::rt::MigrationHandle>>,
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    admission_placement: Option<AdmissionPlacement>,
     #[cfg(feature = "sim")]
     sim_startup_notification: Option<pulsebeam_runtime::sync::mpsc::Sender<()>>,
     #[cfg(feature = "sim")]
@@ -119,12 +139,8 @@ pub struct NodeBuilder {
     sim_standby_control: Option<
         pulsebeam_runtime::sync::mpsc::Sender<crate::control::controller::SimStandbyControl>,
     >,
-    // Data-plane topology
-    //
-    // `data_threads` is physical executor width. Logical shard count is derived
-    // from it and `shard_runtime`.
     data_threads: usize,
-    shard_runtime: ExecutionConfig,
+    current_runtime: bool,
 
     // Configuration
     local_addr: Option<SocketAddr>,
@@ -188,6 +204,8 @@ impl NodeBuilder {
             role: None,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             runtime_control: None,
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+            admission_placement: None,
             #[cfg(feature = "sim")]
             sim_startup_notification: None,
             #[cfg(feature = "sim")]
@@ -201,7 +219,7 @@ impl NodeBuilder {
             #[cfg(feature = "sim")]
             sim_standby_control: None,
             data_threads: 1,
-            shard_runtime: ExecutionConfig::default(),
+            current_runtime: false,
             local_addr: None,
             external_addrs: Vec::new(),
             advertise_bound_udp: false,
@@ -349,67 +367,29 @@ impl NodeBuilder {
         self
     }
 
-    /// Set the number of physical data-plane executor threads.
-    ///
-    /// In thread-per-core mode this is also the number of logical shards. In
-    /// work-stealing mode the logical shard count is this value multiplied by
-    /// `shards_per_worker`.
+    /// Set the number of local data-plane workers.
     pub fn data_threads(mut self, data_threads: usize) -> Self {
         assert!(data_threads > 0, "a node needs at least one data thread");
         self.data_threads = data_threads;
-        self.shard_runtime.workers = data_threads;
         self
     }
 
-    /// Backward-compatible alias for `data_threads`.
-    ///
-    /// Prefer `data_threads`: a Tokio work-stealing worker is no longer the same
-    /// thing as a logical PulseBeam shard.
-    pub fn workers(self, workers: usize) -> Self {
-        self.data_threads(workers)
-    }
-
-    /// Execute one logical shard per dedicated OS thread/current-thread runtime.
-    pub fn thread_per_core(mut self) -> Self {
-        self.shard_runtime = ExecutionConfig::new(Profile::ThreadPerCore, self.data_threads, 1);
-        self
-    }
-
-    /// Execute oversharded logical shards on a Tokio multi-thread work-stealing runtime.
-    ///
-    /// For example, `data_threads(4).work_stealing(16)` creates four Tokio
-    /// scheduler workers and sixty-four independently owned logical shards.
-    pub fn work_stealing(mut self, shards_per_worker: usize) -> Self {
-        assert!(
-            shards_per_worker > 0,
-            "a work-stealing worker must own at least one shard"
-        );
-        self.shard_runtime =
-            ExecutionConfig::new(Profile::WorkStealing, self.data_threads, shards_per_worker);
-        self
-    }
-
-    /// Run shards as local tasks on the caller's runtime.
-    ///
-    /// This is retained for simulation. It deliberately does not mean
-    /// work-stealing: `spawn_local` tasks stay on the local executor thread.
+    /// Keep each logical worker on the caller's local runtime in simulation.
     pub fn with_current_runtime(mut self) -> Self {
-        self.shard_runtime = ExecutionConfig::on_current_runtime(self.data_threads);
+        self.current_runtime = true;
         self
     }
 
-    /// Select a restart-time process runtime profile and logical oversharding.
-    pub fn runtime_profile(mut self, profile: Profile, shards_per_worker: usize) -> Self {
-        self.shard_runtime = ExecutionConfig::new(profile, self.data_threads, shards_per_worker);
-        self
-    }
-
-    pub fn adaptive(self, shards_per_worker: usize) -> Self {
-        self.runtime_profile(Profile::Adaptive, shards_per_worker)
-    }
-
-    fn configured_shard_count(&self) -> std::io::Result<usize> {
-        self.shard_runtime.shard_count()
+    fn execution_config(&self) -> Result<ExecutionConfig> {
+        let workers = NonZeroUsize::new(self.data_threads).context("missing dataplane workers")?;
+        let capacity = self
+            .max_connections
+            .map_or(RESIDENT_CEILING, |limit| limit.min(RESIDENT_CEILING));
+        Ok(if self.current_runtime {
+            ExecutionConfig::on_current_runtime(workers, capacity)
+        } else {
+            ExecutionConfig::new(workers, capacity)
+        })
     }
 
     /// Serve authenticated native QUIC on the RTC UDP port using this DNS authority and TLS identity.
@@ -761,7 +741,7 @@ impl NodeBuilder {
             let sockets = bind_udp_sockets(
                 local_addr,
                 advertised.first().copied(),
-                self.configured_shard_count()?,
+                self.data_threads,
                 self.udp_mode,
                 self.native_quic.is_some(),
             )
@@ -834,8 +814,7 @@ impl NodeBuilder {
         relay_node: Option<crate::log::RelayNode>,
     ) -> Result<()> {
         let data_threads = self.data_threads;
-        let shard_runtime = self.shard_runtime;
-        let requested_shard_count = self.configured_shard_count()?;
+        let execution = self.execution_config()?;
         let local_addr = self
             .local_addr
             .unwrap_or_else(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
@@ -867,16 +846,8 @@ impl NodeBuilder {
             debug_assert!(!udp_sockets.is_empty());
             udp_sockets.len()
         } else {
-            requested_shard_count
+            data_threads
         };
-
-        if shard_count != requested_shard_count {
-            tracing::warn!(
-                requested = requested_shard_count,
-                running = shard_count,
-                "node is running fewer logical shards than configured"
-            );
-        }
 
         let quic_routes = crate::quic_routes::QuicRoutes::new();
         let (quic_authority, quic_tls) = if let Some(NativeQuic { host, tls }) = self.native_quic {
@@ -916,23 +887,8 @@ impl NodeBuilder {
 
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
-        tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        let quic_slots = if quic_tls.is_some() {
-            crate::shard::quic::ingress::MAX_CONNECTIONS
-        } else {
-            0
-        };
-        let owner_slots = if role.has_edge() {
-            crate::shard::core::REGISTERED_RTC_LIMIT
-                .checked_add(quic_slots)
-                .and_then(|slots| shard_count.checked_mul(slots))
-                .context("transport owner capacity exceeds available slots")?
-        } else {
-            0
-        };
-        let mut shard_executor =
-            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), owner_slots)
-                .await?;
+        tracing::info!(workers = data_threads, "starting data workers");
+        let mut shard_executor = DataExecutor::new(execution, shutdown.clone()).await?;
         let rtc_registrar = shard_executor.runnable_registrar();
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if let Some(control) = self.runtime_control
@@ -944,6 +900,8 @@ impl NodeBuilder {
         let mut tcp_service = None;
         let mut link_results = Vec::new();
         let mut boot_results = Vec::new();
+        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+        let mut admission_placement = self.admission_placement;
         let result: Result<()> = async {
         let mut tcp_rxs = Vec::with_capacity(shard_count);
         let mut tcp_txs = Vec::new();
@@ -1101,12 +1059,20 @@ impl NodeBuilder {
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
-            let worker = crate::control::placement::initial_worker(shard_id, shard_executor.worker_count())
+            let worker = shard_idx
+                .checked_rem(shard_executor.worker_count())
                 .context("missing dataplane workers")?;
             let rtc_registrar = rtc_registrar.clone();
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+            let (record, residence) = if admission_placement.is_some() {
+                let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
 
             let launch =
-                move || -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
+                move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let udp_sock = udp_sock.map(pulsebeam_udp::BoundUdpSocket::activate).transpose()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
@@ -1127,6 +1093,12 @@ impl NodeBuilder {
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller, rtc_registrar.clone(), worker);
                     }
+                    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+                    if let Some(record) = record {
+                        let worker = pulsebeam_runtime::rt::current_worker()
+                            .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
+                        let _ = record.send((shard_id.index(), worker));
+                    }
                     Ok(if let Some(udp_sock) = udp_sock {
                         shard.enable_registered_rtc(rtc_registrar, worker);
                         pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock)
@@ -1136,6 +1108,10 @@ impl NodeBuilder {
                 };
 
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+            if let (Some(placement), Some(residence)) = (admission_placement.as_mut(), residence) {
+                placement.services.push(residence.await.context("pinned service residence")?);
+            }
 
             shard_contexts.push(ShardContext {
                 command_tx: shard_command_tx,
@@ -1168,6 +1144,8 @@ impl NodeBuilder {
                 self.room_placement,
                 view_writers,
             );
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+            controller.set_admission_placement(admission_placement);
             controller.set_max_connections(self.max_connections);
             controller.set_ownership_mode(ownership_mode);
             controller.set_quic_authority(quic_authority, quic_routes);
@@ -1353,7 +1331,6 @@ impl NodeBuilder {
             #[cfg(not(feature = "sim"))]
             control_tasks.spawn(task);
         }
-        controller.set_execution(shard_executor.migration_handle());
         controller.set_steering(steering);
         controller.set_key_registry(self.key_registry.clone());
         if let Some(ready) = self.link_control {
@@ -1925,11 +1902,10 @@ mod tests {
     /// configuration it starts from, where a silent change turns into a differently-shaped node
     /// with every test still green.
     #[test]
-    fn the_defaults_describe_a_single_thread_per_core_shard() {
+    fn the_defaults_describe_one_data_worker() {
         let builder = NodeBuilder::new();
 
         assert_eq!(builder.data_threads, 1);
-        assert_eq!(builder.configured_shard_count().unwrap(), 1);
         assert!(builder.local_addr.is_none());
         assert!(builder.external_addrs.is_empty());
         assert!(builder.http_api.is_none(), "no API is exposed unless asked");
@@ -1941,7 +1917,7 @@ mod tests {
         assert!(builder.steering.is_some());
         #[cfg(not(feature = "sim"))]
         assert!(builder.steering.is_none());
-        assert_eq!(builder.shard_runtime.profile, Profile::Adaptive);
+        assert!(!builder.current_runtime);
         assert!(matches!(
             builder.room_placement,
             crate::control::core::RoomPartitionPlacement::Balanced
@@ -2073,45 +2049,21 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_and_current_runtime_preserve_explicit_topology() {
-        let adaptive = NodeBuilder::new().data_threads(2).adaptive(16);
-        assert_eq!(adaptive.shard_runtime.profile, Profile::Adaptive);
-        assert_eq!(adaptive.configured_shard_count().unwrap(), 32);
-        let current = adaptive.with_current_runtime();
-        assert!(current.shard_runtime.is_current_runtime());
-        assert_eq!(current.configured_shard_count().unwrap(), 2);
-        assert!(
-            NodeBuilder::new()
-                .runtime_profile(Profile::ThreadPerCore, 16)
-                .configured_shard_count()
-                .is_err()
+    fn current_runtime_preserves_worker_count_and_independent_capacity() {
+        let workers = NonZeroUsize::new(2).unwrap();
+        let builder = NodeBuilder::new()
+            .data_threads(workers.get())
+            .with_current_runtime();
+        assert_eq!(
+            builder.execution_config().unwrap(),
+            ExecutionConfig::on_current_runtime(workers, RESIDENT_CEILING)
         );
-    }
-
-    #[test]
-    fn work_stealing_overshards_each_scheduler_worker() {
-        let builder = NodeBuilder::new().data_threads(4).work_stealing(16);
-
-        assert_eq!(builder.data_threads, 4);
-        assert_eq!(builder.configured_shard_count().unwrap(), 64);
-        assert_eq!(builder.shard_runtime.profile, Profile::WorkStealing);
-        assert_eq!(builder.shard_runtime.shards_per_worker, 16);
-    }
-
-    #[test]
-    fn thread_per_core_keeps_one_shard_per_data_thread() {
-        let builder = NodeBuilder::new().data_threads(8).thread_per_core();
-
-        assert_eq!(builder.data_threads, 8);
-        assert_eq!(builder.configured_shard_count().unwrap(), 8);
-    }
-
-    #[test]
-    fn the_workers_alias_still_sets_data_threads() {
-        let builder = NodeBuilder::new().workers(6);
-
-        assert_eq!(builder.data_threads, 6);
-        assert_eq!(builder.configured_shard_count().unwrap(), 6);
+        let cap = NonZeroUsize::new(7).unwrap();
+        let limited = builder.max_connections(Some(cap));
+        assert_eq!(
+            limited.execution_config().unwrap(),
+            ExecutionConfig::on_current_runtime(workers, cap)
+        );
     }
 
     #[test]
@@ -2145,12 +2097,6 @@ mod tests {
         let _ = NodeBuilder::new().data_threads(0);
     }
 
-    #[test]
-    #[should_panic(expected = "at least one shard")]
-    fn a_work_stealing_worker_must_have_a_shard() {
-        let _ = NodeBuilder::new().work_stealing(0);
-    }
-
     /// A zero-participant slot would divide by zero when placement asks which slot a room is on.
     /// Rejecting it at the builder is the difference between a misconfiguration and a crash on the
     /// first join.
@@ -2166,7 +2112,7 @@ mod tests {
     fn default_is_new() {
         let (a, b) = (NodeBuilder::default(), NodeBuilder::new());
         assert_eq!(a.data_threads, b.data_threads);
-        assert_eq!(a.shard_runtime, b.shard_runtime);
+        assert_eq!(a.current_runtime, b.current_runtime);
         assert_eq!(a.room_partition_size, b.room_partition_size);
         assert_eq!(a.tcp_only, b.tcp_only);
         assert_eq!(a.udp_only, b.udp_only);

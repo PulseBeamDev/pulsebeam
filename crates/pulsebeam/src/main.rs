@@ -8,10 +8,7 @@ use pulsebeam_core::auth::{
     KeyRegistryEntry,
 };
 use pulsebeam_runtime::rand;
-use pulsebeam_runtime::{
-    rt::{ExecutionConfig, Profile},
-    sync::CancellationToken,
-};
+use pulsebeam_runtime::sync::CancellationToken;
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     num::{NonZeroU16, NonZeroUsize},
@@ -67,12 +64,9 @@ struct Args {
     /// Pin to a specific network interface name (e.g., enp0s13f0u1u2)
     #[arg(short = 'i', long = "iface")]
     iface: Option<String>,
-    /// Process runtime profile. Changing profiles requires a restart.
-    #[arg(long = "rt", default_value_t = Profile::Adaptive)]
-    runtime: Profile,
-    /// Logical shards per worker (default 16, or 1 for thread-per-core).
-    #[arg(short, long)]
-    shards: Option<usize>,
+    /// Data worker threads (default: available parallelism).
+    #[arg(long)]
+    data_threads: Option<NonZeroUsize>,
     /// Maximum committed and materializing connections on this node.
     #[arg(long)]
     max_connections: Option<NonZeroUsize>,
@@ -249,26 +243,6 @@ fn main() {
         Some(registry)
     };
 
-    // Control thread is floating between threads
-    let total_cores = pulsebeam_runtime::rt::available_workers();
-    let workers = total_cores;
-    tracing::info!(
-        "using {} data plane worker threads ({} total cores)",
-        workers,
-        total_cores
-    );
-
-    let shards = args
-        .shards
-        .unwrap_or(if args.runtime == Profile::ThreadPerCore {
-            1
-        } else {
-            16
-        });
-    let execution = ExecutionConfig::new(args.runtime, workers, shards);
-    if let Err(error) = execution.shard_count() {
-        pulsebeam_runtime::fatal!("invalid runtime configuration: {error}");
-    }
     let config =
         pulsebeam::cluster::ServerConfig::read(args.config.as_deref()).unwrap_or_else(|error| {
             pulsebeam_runtime::fatal!("invalid server configuration: {error:#}")
@@ -279,7 +253,7 @@ fn main() {
             .resolve(args.data_dir.take())
             .await
             .context("invalid cluster configuration")?;
-        run(shutdown.clone(), execution, args, registry, cluster).await
+        run(shutdown.clone(), args, registry, cluster).await
     })
     .unwrap_or_else(|error| pulsebeam_runtime::fatal!("cannot build the node runtime: {error}"))
     {
@@ -305,16 +279,17 @@ fn configured_key_registry(args: &Args, path: &Path) -> Result<KeyRegistry> {
 
 async fn run(
     shutdown: CancellationToken,
-    execution: ExecutionConfig,
     args: Args,
     key_registry: Option<KeyRegistry>,
     cluster: Option<pulsebeam::cluster::Options>,
 ) -> Result<()> {
+    let data_threads = args
+        .data_threads
+        .map_or_else(pulsebeam_runtime::rt::available_workers, NonZeroUsize::get);
     let mut node_builder = NodeBuilder::new()
         .host_utc_policy(args.host_clock.utc_policy, args.host_clock.unsmeared_utc)
-        .workers(execution.workers)
+        .data_threads(data_threads)
         .rng(rand::os_rng())
-        .runtime_profile(execution.profile, execution.shards_per_worker)
         .with_internal_metrics(args.internal_listen);
     if let Some(role) = args.role {
         node_builder = node_builder.with_role(role.into());
@@ -469,14 +444,16 @@ mod tests {
     }
 
     #[test]
-    fn runtime_profile_selection_has_an_adaptive_restart_default() {
+    fn worker_count_is_nonzero_and_obsolete_flags_are_rejected() {
         let default = Args::try_parse_from(["pulsebeam"]).unwrap();
-        assert_eq!(default.runtime, Profile::Adaptive);
-        assert!(default.shards.is_none());
-        let fallback =
-            Args::try_parse_from(["pulsebeam", "--rt", "work-stealing", "--shards", "32"]).unwrap();
-        assert_eq!(fallback.runtime, Profile::WorkStealing);
-        assert_eq!(fallback.shards, Some(32));
+        assert!(default.data_threads.is_none());
+        let configured = Args::try_parse_from(["pulsebeam", "--data-threads", "2"]).unwrap();
+        assert_eq!(configured.data_threads.map(NonZeroUsize::get), Some(2));
+        assert!(Args::try_parse_from(["pulsebeam", "--data-threads", "0"]).is_err());
+        for (flag, value) in [("--rt", "adaptive"), ("--shards", "16"), ("-s", "16")] {
+            let error = Args::try_parse_from(["pulsebeam", flag, value]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
         assert!(Args::try_parse_from(["pulsebeam", "--rt", "unknown"]).is_err());
     }
 

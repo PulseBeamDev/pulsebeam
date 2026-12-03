@@ -1,7 +1,7 @@
 # `pulsebeam-runtime`
 
-Owned execution underneath PulseBeam's shard model: process profiles, control
-bootstrap, dataplane workers, movable services, clocks, cancellation, task joins,
+Owned execution underneath PulseBeam's dataplane: control bootstrap, local
+workers, pinned services, movable runnables, clocks, cancellation, task joins,
 TCP/HTTP adapters and host-owned network simulation. Tokio implements these APIs;
 application scheduling policy does not depend on its handles or builders.
 Reusable UDP socket I/O belongs to [`pulsebeam-udp`](../pulsebeam-udp/README.md),
@@ -16,30 +16,22 @@ registered transport owners. Read the
 [dataplane ownership contract](../pulsebeam/docs/shard-owned-dataplane.md)
 before changing an ownership or synchronization boundary.
 
-`rt::ExecutionConfig` defaults to one adaptive worker and one logical service.
-Adaptive workers own current-thread runtimes. The executor publishes complete
-low-rate execution observations and executes explicit placement requests; the
-SFU node controller owns placement policy. Consumers borrow observations rather
-than maintaining another residency registry. Poll occupancy and runnable-to-poll
-delay stay local until publication. Each service observation carries its own
-sampling time and migration generation: poll busy time restarts with the worker
-envelope, while scheduling wait follows the pinned service lifetime. Consumers
-must fence baselines across moves and rollback rather than difference unrelated
-counters. No shared packet-rate polling registry is required.
+`rt::ExecutionConfig` sets the worker count and per-worker resident capacity.
+Each production worker owns a local Tokio runtime. Simulated workers use
+`ExecutionConfig::on_current_runtime` to drive independent local task scopes on
+the host's virtual-time runtime. Workers exchange owned messages through bounded
+Tachyonix lanes.
 
-`rt::ManagedService` is allocated and pinned once. Its application logic performs
-one bounded poll/tick using runtime-owned UDP readiness and absolute deadlines.
-A handoff drops reactor-bound waits, deregisters the same Linux socket and
-transfers the same pinned box through reserved bounded control capacity. Failed
-destination registration retains ownership for one source rollback. Failed
-restoration or a dead service stops the runtime; services are not reconstructed.
-`DataExecutor::finish` joins owned workers and accounts for queued handoffs.
+`rt::ManagedService` stays on the worker that starts it. It may own UDP readiness
+and other worker-local resources. Pinned services have separate capacity and
+cannot be moved. Startup can register typed worker-local state; that state is
+only accessible synchronously from the worker driving the operation.
 
-`work-stealing` and `thread-per-core` profiles remain restart-time alternatives.
-Synthetic sockets use `ExecutionConfig::on_current_runtime` and never leave the
-simulation thread. Cross-reactor migration is native Linux only; other native
-platforms retain local-worker execution without automatic moves. This default
-cutover is correctness-qualified, not evidence of improved latency or efficiency.
+A `RunnableService` can transfer to a different worker at a poll boundary.
+The runtime reserves destination capacity before transfer and retains the source
+slot for one rollback. Installation re-arms runtime waits against the same
+absolute deadlines. If rollback fails, the executor stops rather than creating a
+second owner. `DataExecutor::finish` joins the workers and drains queued handoffs.
 
 UDP implementations preserve complete-packet receive clock samples through
 batching and simulated steering queues. Keep `RecvPacketBatch.received_at`

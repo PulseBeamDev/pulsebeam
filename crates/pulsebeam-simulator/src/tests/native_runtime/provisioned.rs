@@ -1614,7 +1614,7 @@ fn install_nodes(
                     let rng = pulsebeam_runtime::rand::seeded_rng(seed);
                     if role == NodeRole::PeerOnly {
                         NodeBuilder::new()
-                            .workers(shards)
+                            .data_threads(shards)
                             .rng(rng)
                             .with_current_runtime()
                             .sim_utc_clock(crate::sim_unix_nanos)

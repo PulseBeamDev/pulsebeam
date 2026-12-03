@@ -184,11 +184,8 @@ fn consumer_and_prepared_publication_route_survive_owner_handoff() {
                 2
             );
 
-            let config = if cfg!(target_os = "linux") {
-                rt::ExecutionConfig::new(rt::Profile::Adaptive, 2, 1)
-            } else {
-                rt::ExecutionConfig::on_current_runtime(2)
-            };
+            let two = NonZeroUsize::new(2).unwrap();
+            let config = rt::ExecutionConfig::new(two, two);
             let mut executor = rt::DataExecutor::new(config, CancellationToken::new())
                 .await
                 .expect("executor");

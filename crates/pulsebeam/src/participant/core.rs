@@ -80,10 +80,12 @@ enum RtcDrainResult {
 #[cfg(test)]
 fn movable_rtc_test_execution() -> pulsebeam_runtime::rt::ExecutionConfig {
     use pulsebeam_runtime::rt::ExecutionConfig;
-    if cfg!(all(target_os = "linux", not(feature = "sim"))) {
-        ExecutionConfig::new(pulsebeam_runtime::rt::Profile::Adaptive, 2, 1)
+    let workers = std::num::NonZeroUsize::new(2).unwrap();
+    let capacity = workers;
+    if cfg!(feature = "sim") {
+        ExecutionConfig::on_current_runtime(workers, capacity)
     } else {
-        ExecutionConfig::on_current_runtime(2)
+        ExecutionConfig::new(workers, capacity)
     }
 }
 
@@ -2988,10 +2990,9 @@ mod rtc_clock_tests {
         }
 
         async fn exercise_movable_ingress() {
-            let executor = DataExecutor::new_with_extra_slots(
+            let executor = DataExecutor::new(
                 movable_rtc_test_execution(),
                 CancellationToken::new(),
-                1,
             )
             .await
             .unwrap();

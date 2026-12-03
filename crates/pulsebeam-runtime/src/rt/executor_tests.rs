@@ -1,11 +1,60 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use super::super::managed::Transferable;
+
 use super::super::{ManagedIo, RunnableIo};
 use super::*;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+
+async fn test_worker(
+    worker: usize,
+    commands: LaneRx<Command>,
+    events: pulsebeam_queue::Sender<Event>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let (_, pinned) = reserved_lane(NonZeroUsize::MIN);
+    tokio::task::LocalSet::new()
+        .run_until(worker_loop(worker, commands, pinned, events, shutdown))
+        .await
+}
+
+struct AttachFault {
+    task: RunnableTask<Probe>,
+    fail_detach: bool,
+    fail_activations: usize,
+}
+
+impl Future for AttachFault {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().task).poll(cx)
+    }
+}
+
+impl Transferable for AttachFault {
+    fn detach(mut self: Pin<&mut Self>) -> io::Result<()> {
+        if std::mem::take(&mut self.fail_detach) {
+            return Err(io::Error::other("injected detach failure"));
+        }
+        Pin::new(&mut self.task).detach()
+    }
+
+    fn attach(mut self: Pin<&mut Self>) -> io::Result<()> {
+        if self.fail_activations > 0 {
+            self.fail_activations -= 1;
+            return Err(io::Error::other("injected registration failure"));
+        }
+        Pin::new(&mut self.task).attach()
+    }
+
+    fn scheduling_wait(&self) -> Duration {
+        self.task.scheduling_wait()
+    }
+}
 
 struct Probe {
     inbox: mpsc::Receiver<u32>,
@@ -52,13 +101,14 @@ impl RunnableService for Probe {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn same_runnable_observes_bounded_input_and_timer_after_transit() {
     let shutdown = CancellationToken::new();
-    let (events, mut completed) = mpsc::channel(64);
-    let (source, source_rx) = mpsc::channel(8);
-    let (destination, mut destination_rx) = mpsc::channel(8);
-    let source_task = tokio::spawn(worker_loop(0, source_rx, events.clone(), shutdown.clone()));
+    let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(64).unwrap());
+    let (source, source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let (destination, mut destination_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let source_task =
+        tokio::task::spawn_local(test_worker(0, source_rx, events.clone(), shutdown.clone()));
     let source_slots = Arc::new(Semaphore::new(2));
     let dest_slots = Arc::new(Semaphore::new(2));
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -90,7 +140,7 @@ async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
     send.send(1).await.unwrap();
     let (address, value) = reports.recv().await.unwrap();
     assert_eq!(value, 1);
-    let (blocked, blocked_receiver) = mpsc::channel(1);
+    let (blocked, blocked_receiver) = reserved_lane(NonZeroUsize::new(1).unwrap());
     blocked.try_send(Command::Snapshot(0)).unwrap();
     let commands = [source.clone(), blocked.clone()];
     let slots = [source_slots.clone(), dest_slots.clone()];
@@ -141,7 +191,8 @@ async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(reports.try_recv().is_err());
     destination.send(handoff).await.unwrap();
-    let destination_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown.clone()));
+    let destination_task =
+        tokio::task::spawn_local(test_worker(1, destination_rx, events, shutdown.clone()));
     match completed.recv().await.unwrap() {
         Event::Moved(MoveStamp {
             id,
@@ -192,14 +243,14 @@ async fn same_pinned_runnable_observes_bounded_input_and_timer_after_transit() {
     assert_eq!(dest_slots.available_permits(), 2);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "local", start_paused = true)]
 async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
     let shutdown = CancellationToken::new();
-    let (events, mut completed) = mpsc::channel(8);
-    let (source, receiver) = mpsc::channel(8);
-    let worker = tokio::spawn(worker_loop(0, receiver, events, shutdown.clone()));
+    let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(8).unwrap());
+    let (source, receiver) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let worker = tokio::task::spawn_local(test_worker(0, receiver, events, shutdown.clone()));
     let slots = Arc::new(Semaphore::new(2));
-    let (dest, dest_receiver) = mpsc::channel(1);
+    let (dest, dest_receiver) = reserved_lane(NonZeroUsize::new(1).unwrap());
     let delivery = dest.clone().try_reserve_owned().unwrap();
     let rollback = source.clone().try_reserve_owned().unwrap();
     source
@@ -224,27 +275,24 @@ async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
     worker.await.unwrap().unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "local", start_paused = true)]
 async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
     for (fail_detach, fail_activations, fatal) in
         [(true, 0, false), (false, 1, false), (false, 2, true)]
     {
         let shutdown = CancellationToken::new();
-        let (events, mut completed) = mpsc::channel(8);
-        let (source, source_rx) = mpsc::channel(8);
-        let (destination, destination_rx) = mpsc::channel(8);
-        let source_task = tokio::spawn(worker_loop(0, source_rx, events.clone(), shutdown.clone()));
-        let dest_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown.clone()));
+        let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(8).unwrap());
+        let (source, source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+        let (destination, destination_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+        let source_task =
+            tokio::task::spawn_local(test_worker(0, source_rx, events.clone(), shutdown.clone()));
+        let dest_task =
+            tokio::task::spawn_local(test_worker(1, destination_rx, events, shutdown.clone()));
         let source_slots = Arc::new(Semaphore::new(2));
         let dest_slots = Arc::new(Semaphore::new(2));
         let dropped = Arc::new(AtomicUsize::new(0));
         let (send, inbox) = mpsc::channel(8);
         let (observed, mut reports) = mpsc::unbounded_channel();
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
         let drop_counter = dropped.clone();
         let deadline = Instant::now() + Duration::from_secs(3600);
         let (ready, started) = oneshot::channel();
@@ -254,19 +302,18 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
                 ready,
                 slot: source_slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
-                    Ok(Box::pin(
-                        ManagedService::new(
-                            Probe {
-                                inbox,
-                                observed,
-                                dropped: drop_counter,
-                                deadline,
-                                timer_fired: false,
-                            },
-                            socket.activate()?,
-                        )
-                        .inject_failures(fail_detach, fail_activations),
-                    ))
+                    let (task, _) = RunnableTask::new(Probe {
+                        inbox,
+                        observed,
+                        dropped: drop_counter,
+                        deadline,
+                        timer_fired: false,
+                    });
+                    Ok(Box::pin(AttachFault {
+                        task,
+                        fail_detach,
+                        fail_activations,
+                    }))
                 }),
             })
             .await
@@ -307,22 +354,18 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "local", start_paused = true)]
 async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     let shutdown = CancellationToken::new();
-    let (events, mut completed) = mpsc::channel(8);
-    let (source, source_rx) = mpsc::channel(8);
-    let (destination, mut destination_rx) = mpsc::channel(8);
-    let source_task = tokio::spawn(worker_loop(0, source_rx, events.clone(), shutdown.clone()));
+    let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(8).unwrap());
+    let (source, source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let (destination, mut destination_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let source_task =
+        tokio::task::spawn_local(test_worker(0, source_rx, events.clone(), shutdown.clone()));
     let slots = Arc::new(Semaphore::new(4));
     let dropped = Arc::new(AtomicUsize::new(0));
     let (send, inbox) = mpsc::channel(8);
     let (observed, mut reports) = mpsc::unbounded_channel();
-    let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-        "127.0.0.1:0".parse().unwrap(),
-    ))
-    .await
-    .unwrap();
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(3600);
     let (ready, started) = oneshot::channel();
@@ -332,16 +375,14 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
             ready,
             slot: slots.clone().try_acquire_owned().unwrap(),
             factory: Box::new(move || {
-                Ok(Box::pin(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline,
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                )))
+                let (task, _) = RunnableTask::new(Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline,
+                    timer_fired: false,
+                });
+                Ok(Box::pin(task))
             }),
         })
         .await
@@ -369,7 +410,7 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     destination.send(arrival).await.unwrap();
     shutdown.cancel();
-    let dest_task = tokio::spawn(worker_loop(1, destination_rx, events, shutdown));
+    let dest_task = tokio::task::spawn_local(test_worker(1, destination_rx, events, shutdown));
     source_task.await.unwrap().unwrap();
     dest_task.await.unwrap().unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
@@ -385,8 +426,8 @@ struct Hot {
     deadline: Instant,
 }
 
-impl Service for Hot {
-    fn poll_service(&mut self, io: &mut ManagedIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+impl RunnableService for Hot {
+    fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if std::mem::take(&mut self.first) {
             let _ = self.observed.send((self.id, false));
         }
@@ -399,20 +440,15 @@ impl Service for Hot {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "local", start_paused = true)]
 async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_live() {
     let shutdown = CancellationToken::new();
-    let (events, mut snapshots) = mpsc::channel(8);
-    let (commands, receiver) = mpsc::channel(8);
-    let worker = tokio::spawn(worker_loop(0, receiver, events, shutdown.clone()));
+    let (events, mut snapshots) = pulsebeam_queue::bounded(NonZeroUsize::new(8).unwrap());
+    let (commands, receiver) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let worker = tokio::task::spawn_local(test_worker(0, receiver, events, shutdown.clone()));
     let (observed, mut reports) = mpsc::unbounded_channel();
     let slots = Arc::new(Semaphore::new(2));
     for id in 0..2 {
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
         let observed = observed.clone();
         let deadline = Instant::now() + Duration::from_secs(1);
         let (ready, started) = oneshot::channel();
@@ -422,16 +458,14 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
                 ready,
                 slot: slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
-                    Ok(Box::pin(ManagedService::new(
-                        Hot {
-                            id,
-                            observed,
-                            first: true,
-                            timer: false,
-                            deadline,
-                        },
-                        socket.activate()?,
-                    )))
+                    let (task, _) = RunnableTask::new(Hot {
+                        id,
+                        observed,
+                        first: true,
+                        timer: false,
+                        deadline,
+                    });
+                    Ok(Box::pin(task))
                 }),
             })
             .await
@@ -467,11 +501,12 @@ async fn continuously_ready_services_share_a_worker_and_keep_timers_and_control_
     assert_eq!(slots.available_permits(), 2);
 }
 
-async fn acknowledge_started(events: &mut mpsc::Receiver<Event>, expected: usize) {
+async fn acknowledge_started(events: &mut pulsebeam_queue::Receiver<Event>, expected: usize) {
     let Some(Event::Started {
         id,
         worker: 0,
         ready,
+        ..
     }) = events.recv().await
     else {
         panic!("missing source installation");
@@ -480,12 +515,12 @@ async fn acknowledge_started(events: &mut mpsc::Receiver<Event>, expected: usize
     ready.send(Ok(())).unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "local", start_paused = true)]
 async fn observations_do_not_move_services_without_an_explicit_request() {
     let shutdown = CancellationToken::new();
-    let (source, mut source_rx) = mpsc::channel(8);
-    let (destination, mut destination_rx) = mpsc::channel(8);
-    let (events, receiver) = mpsc::channel(8);
+    let (source, mut source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let (destination, mut destination_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
+    let (events, receiver) = pulsebeam_queue::bounded(NonZeroUsize::new(8).unwrap());
     let (observations, observed) = watch::channel(None);
     let (requests, relocations) = mpsc::channel(1);
     let handle = MigrationHandle { requests, observed };
@@ -506,7 +541,12 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
     for (id, worker) in [(0, 0), (1, 0), (2, 1)] {
         let (ready, installed) = oneshot::channel();
         events
-            .send(Event::Started { id, worker, ready })
+            .send(Event::Started {
+                id,
+                worker,
+                ready,
+                movable: true,
+            })
             .await
             .unwrap();
         installed.await.unwrap().unwrap();
@@ -587,9 +627,10 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
 
 #[tokio::test]
 async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
-    let (commands, mut incoming) = mpsc::channel(2);
+    let (commands, _incoming) = reserved_lane(NonZeroUsize::new(2).unwrap());
+    let (pinned, mut incoming) = reserved_lane(NonZeroUsize::new(2).unwrap());
     let mut executor = DataExecutor {
-        config: ExecutionConfig::new(Profile::ThreadPerCore, 1, 1),
+        config: ExecutionConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
         started: HashSet::new(),
         next_runnable_id: Arc::new(AtomicUsize::new(FIRST_REGISTERED_ID)),
         control: None,
@@ -598,6 +639,8 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
                 commands,
                 slots: Arc::new(Semaphore::new(2)),
             },
+            pinned,
+            pinned_slots: Arc::new(Semaphore::new(2)),
             thread: None,
         }],
         local: JoinSet::new(),
@@ -605,27 +648,24 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
         shutdown: CancellationToken::new(),
     };
 
-    let mut launch = Box::pin(executor.spawn_on::<Probe>(0, 0, || unreachable!()));
+    let mut launch = Box::pin(executor.spawn_on::<Probe>(0, 0, |_| unreachable!()));
     assert!(matches!(futures::poll!(&mut launch), Poll::Pending));
     drop(launch);
     assert_eq!(
         executor
-            .spawn_on::<Probe>(0, 0, || unreachable!())
+            .spawn_on::<Probe>(0, 0, |_| unreachable!())
             .await
             .unwrap_err()
             .kind(),
         io::ErrorKind::AlreadyExists
     );
-    assert!(matches!(
-        incoming.try_recv(),
-        Ok(Command::Start { id: 0, .. })
-    ));
+    assert!(matches!(incoming.try_recv(), Ok(PinnedStart { id: 0, .. })));
     assert!(incoming.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
-    let (commands, mut incoming) = mpsc::channel(1);
+    let (commands, mut incoming) = reserved_lane(NonZeroUsize::new(1).unwrap());
     let slots = Arc::new(Semaphore::new(2));
     let registrar = RunnableRegistrar {
         workers: Arc::new([WorkerControl {
@@ -703,16 +743,118 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
     assert_eq!(dropped.load(Ordering::SeqCst), 4);
 }
 
+#[tokio::test(flavor = "local")]
+async fn logical_workers_on_one_thread_have_disjoint_local_slots_and_admission() {
+    use super::super::{WorkerSlot, current_worker};
+    use std::cell::RefCell;
+
+    struct Idle;
+    impl Service for Idle {
+        fn poll_service(&mut self, _: &mut ManagedIo, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            assert!(current_worker().is_some());
+            Poll::Pending
+        }
+    }
+
+    type Observation = (usize, usize, std::thread::ThreadId);
+    struct LocalProbe {
+        input: mpsc::Receiver<bool>,
+        output: mpsc::UnboundedSender<Observation>,
+    }
+    impl RunnableService for LocalProbe {
+        fn poll_runnable(
+            &mut self,
+            _: &mut RunnableIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            match std::task::ready!(self.input.poll_recv(cx)) {
+                Some(true) => {
+                    let worker = current_worker().expect("local poll scope");
+                    let state = WorkerSlot::<usize>::FABRIC.with(|state| {
+                        *state += 1;
+                        *state
+                    })?;
+                    self.output
+                        .send((worker, state, std::thread::current().id()))
+                        .unwrap();
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(false) | None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    let config =
+        ExecutionConfig::on_current_runtime(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN);
+    let mut executor = DataExecutor::new(config, CancellationToken::new())
+        .await
+        .unwrap();
+    for worker in 0..2 {
+        executor
+            .spawn_on(worker, worker, move |startup| {
+                assert_eq!(current_worker(), Some(worker));
+                startup.register(WorkerSlot::FABRIC, Rc::new(RefCell::new(worker * 10)))?;
+                startup.register(WorkerSlot::TX, Rc::new(RefCell::new(0usize)))?;
+                Ok(ManagedService::without_udp(Idle))
+            })
+            .await
+            .unwrap();
+    }
+    let duplicate = executor
+        .spawn_on::<Idle>(2, 0, |startup| {
+            startup.register(WorkerSlot::FABRIC, Rc::new(RefCell::new(99usize)))?;
+            Ok(ManagedService::without_udp(Idle))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(current_worker(), None);
+    assert!(WorkerSlot::<usize>::FABRIC.with(|_| ()).is_err());
+
+    let registrar = executor.runnable_registrar();
+    let migration = executor.migration_handle().unwrap();
+    assert_eq!(
+        migration.move_service(0, 1).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    let probe = || {
+        let (send, input) = mpsc::channel(1);
+        let (output, recv) = mpsc::unbounded_channel();
+        (send, recv, LocalProbe { input, output })
+    };
+    let (left, mut seen, owner) = probe();
+    let mut owner = registrar.try_register_on(0, owner).unwrap();
+    owner.wait_started().await.unwrap();
+    let (right, mut other_seen, other) = probe();
+    let mut other = registrar.try_register_on(1, other).unwrap();
+    other.wait_started().await.unwrap();
+    left.send(true).await.unwrap();
+    right.send(true).await.unwrap();
+    let thread = std::thread::current().id();
+    assert_eq!(seen.recv().await, Some((0, 1, thread)));
+    assert_eq!(other_seen.recv().await, Some((1, 11, thread)));
+    assert_eq!(
+        registrar.try_register_on(0, probe().2).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(migration.move_service(owner.id(), 1).await.is_err());
+    left.send(true).await.unwrap();
+    assert_eq!(seen.recv().await, Some((0, 2, thread)));
+    right.send(false).await.unwrap();
+    other.into_join().join().await.unwrap();
+    migration.move_service(owner.id(), 1).await.unwrap();
+    left.send(true).await.unwrap();
+    assert_eq!(seen.recv().await, Some((1, 12, thread)));
+    executor.finish().await.unwrap();
+}
+
 #[tokio::test]
 async fn repeated_instances_and_failed_service_start_are_joined() {
-    for profile in [
-        Profile::Adaptive,
-        Profile::WorkStealing,
-        Profile::ThreadPerCore,
-    ] {
+    {
         let healthy_shutdown = CancellationToken::new();
         let mut healthy = DataExecutor::new(
-            ExecutionConfig::new(profile, 1, 1),
+            ExecutionConfig::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
             healthy_shutdown.clone(),
         )
         .await
@@ -727,7 +869,7 @@ async fn repeated_instances_and_failed_service_start_are_joined() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let drop_counter = dropped.clone();
         healthy
-            .spawn_on(0, 0, move || {
+            .spawn_on(0, 0, move |_| {
                 Ok(ManagedService::new(
                     Probe {
                         inbox,
@@ -746,7 +888,7 @@ async fn repeated_instances_and_failed_service_start_are_joined() {
         assert_eq!(value, 1);
         assert_eq!(
             healthy
-                .spawn_on::<Probe>(0, 0, || panic!("duplicate launch must not run"))
+                .spawn_on::<Probe>(0, 0, |_| panic!("duplicate launch must not run"))
                 .await
                 .unwrap_err()
                 .kind(),
@@ -754,7 +896,7 @@ async fn repeated_instances_and_failed_service_start_are_joined() {
         );
         assert_eq!(
             healthy
-                .spawn_on::<Probe>(2, 1, || panic!("invalid worker launch must not run"))
+                .spawn_on::<Probe>(2, 1, |_| panic!("invalid worker launch must not run"))
                 .await
                 .unwrap_err()
                 .kind(),
@@ -762,11 +904,14 @@ async fn repeated_instances_and_failed_service_start_are_joined() {
         );
         for _ in 0..2 {
             let shutdown = CancellationToken::new();
-            let mut executor = DataExecutor::new(ExecutionConfig::new(profile, 2, 1), shutdown)
-                .await
-                .unwrap();
+            let mut executor = DataExecutor::new(
+                ExecutionConfig::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
+                shutdown,
+            )
+            .await
+            .unwrap();
             let result = executor
-                .spawn_on::<Probe>(0, 0, || Err(io::Error::other("failed service startup")))
+                .spawn_on::<Probe>(0, 0, |_| Err(io::Error::other("failed service startup")))
                 .await;
             assert!(result.is_err());
             executor.finish().await.unwrap();

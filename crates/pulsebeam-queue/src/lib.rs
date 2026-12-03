@@ -50,6 +50,11 @@ pub struct Receiver<T> {
 }
 
 impl<T> Receiver<T> {
+    /// Close admission while keeping already accepted values available to drain.
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
     /// Returns the next value, Empty, or Closed after all producers are gone and
     /// accepted values have drained.
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {

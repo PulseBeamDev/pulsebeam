@@ -20,10 +20,6 @@ pub trait Service: Unpin + 'static {
 pub struct ManagedIo {
     primary: Option<UdpListener>,
     runnable: RunnableIo,
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    fail_detach: bool,
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    fail_activations: usize,
 }
 
 impl ManagedIo {
@@ -35,10 +31,6 @@ impl ManagedIo {
         Self {
             primary,
             runnable: RunnableIo::default(),
-            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-            fail_detach: false,
-            #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-            fail_activations: 0,
         }
     }
 
@@ -66,9 +58,7 @@ impl ManagedIo {
             let Some(primary) = self.primary.as_mut() else {
                 return self.runnable.poll_deadline(cx, deadline).map(Ok);
             };
-            let Some(socket) = primary.active() else {
-                return Poll::Ready(Err(io::Error::other("waiting on detached service")));
-            };
+            let socket = primary.socket();
             if let Poll::Ready(result) = socket.poll_readable(cx) {
                 return Poll::Ready(result);
             }
@@ -83,58 +73,15 @@ impl ManagedIo {
     pub fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
         self.runnable.poll_deadline(cx, deadline)
     }
-
-    #[cfg(not(feature = "sim"))]
-    fn detach(&mut self) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-        if std::mem::take(&mut self.fail_detach) {
-            return Err(io::Error::other("injected detach failure"));
-        }
-        #[cfg(all(target_os = "linux", not(feature = "sim")))]
-        {
-            self.runnable.detach();
-            if let Some(primary) = &mut self.primary {
-                primary.detach();
-            }
-            Ok(())
-        }
-        #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cross-reactor transfer requires native Linux sockets",
-        ))
-    }
-
-    #[cfg(not(feature = "sim"))]
-    fn attach(&mut self) -> io::Result<()> {
-        #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-        if self.fail_activations > 0 {
-            self.fail_activations = self.fail_activations.saturating_sub(1);
-            return Err(io::Error::other("injected registration failure"));
-        }
-        #[cfg(all(target_os = "linux", not(feature = "sim")))]
-        {
-            self.primary.as_mut().map_or(Ok(()), UdpListener::attach)
-        }
-        #[cfg(not(all(target_os = "linux", not(feature = "sim"))))]
-        Ok(())
-    }
 }
 
-/// Created once and pinned once. Handoffs move the owning box, never its contents.
+/// A service with resources that stay on the worker that starts it.
 pub struct ManagedService<S> {
     service: S,
     io: ManagedIo,
 }
 
 impl<S: Service> ManagedService<S> {
-    #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
-    pub(super) fn inject_failures(mut self, detach: bool, activations: usize) -> Self {
-        self.io.fail_detach = detach;
-        self.io.fail_activations = activations;
-        self
-    }
-
     pub fn new(service: S, socket: pulsebeam_udp::UdpSocket) -> Self {
         Self {
             service,
@@ -170,19 +117,6 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn scheduling_wait(&self) -> std::time::Duration;
 }
 
-#[cfg(not(feature = "sim"))]
-impl<S: Service + Send> Transferable for ManagedService<S> {
-    fn detach(self: Pin<&mut Self>) -> io::Result<()> {
-        self.get_mut().io.detach()
-    }
-    fn attach(self: Pin<&mut Self>) -> io::Result<()> {
-        self.get_mut().io.attach()
-    }
-    fn scheduling_wait(&self) -> std::time::Duration {
-        self.io.runnable.scheduling_wait()
-    }
-}
-
 pub(super) type ServiceFuture = Pin<Box<dyn Transferable>>;
 
 #[cfg(all(test, target_os = "linux", not(feature = "sim")))]
@@ -192,7 +126,7 @@ mod tests {
 
     #[allow(clippy::unwrap_used, clippy::panic)]
     #[tokio::test]
-    async fn udp_wakes_a_parked_service_after_wait_future_drop_and_reattachment() {
+    async fn udp_wakes_a_parked_service_after_wait_future_drop() {
         struct Signal(tokio::sync::Notify);
         impl std::task::Wake for Signal {
             fn wake(self: Arc<Self>) {
@@ -210,22 +144,7 @@ mod tests {
         let signal = Arc::new(Signal(tokio::sync::Notify::new()));
         let waker = std::task::Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
-        for reattach in [false, true] {
-            if reattach {
-                sender
-                    .send_to(b"before migration", destination)
-                    .await
-                    .unwrap();
-                io.detach().unwrap();
-                io.attach().unwrap();
-                assert_eq!(io.socket().unwrap().local_addr(), destination);
-                tokio::time::timeout(Duration::from_secs(1), io.udp_ready(None, false))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let batch = io.socket().unwrap().try_recv_batch().unwrap();
-                assert_eq!(batch.iter().next().unwrap().payload, b"before migration");
-            }
+        for _ in 0..2 {
             match io.socket().unwrap().try_recv_batch() {
                 Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
                 Ok(_) => panic!("unexpected queued datagram"),

@@ -39,7 +39,7 @@ listen = "[::1]:{ports['gossip']}"
     policy.write_text("#@ 4500000000\n2272060800 10 # 1972 origin\n2287785600 11 # July 1972\n")
     log = root / "server.log"
     with log.open("wb") as output, subprocess.Popen([
-        binary, "--config", config, "--data-dir", root / "state", "--shards", "1",
+        binary, "--config", config, "--data-dir", root / "state", "--data-threads", "1",
         "--rtc-port", str(ports["rtc"]), "--utc-policy", policy,
         "--http-listen", f"127.0.0.1:{ports['http']}", "--internal-listen", f"127.0.0.1:{ports['internal']}",
     ], cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT) as node:

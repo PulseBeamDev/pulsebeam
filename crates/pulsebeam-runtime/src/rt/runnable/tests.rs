@@ -207,7 +207,7 @@ async fn exercise(config: ExecutionConfig) {
     let Some(Event::Pulse(2, destination)) = observed.recv().await else {
         panic!("original route did not reach the moved owner");
     };
-    if !config.is_current_runtime() {
+    if !config.current_runtime {
         assert_ne!(neighbour_thread, destination);
     }
     assert!(matches!(input.try_send(44), Err(TrySendError::Full(44))));
@@ -245,12 +245,13 @@ async fn exercise(config: ExecutionConfig) {
 
 #[test]
 fn late_runnables_use_configured_slots_and_reuse_capacity_after_join() {
+    let capacity = NonZeroUsize::new(2).unwrap();
     #[cfg(not(feature = "sim"))]
-    let config = ExecutionConfig::default();
+    let config = ExecutionConfig::new(NonZeroUsize::MIN, capacity);
     #[cfg(feature = "sim")]
-    let config = ExecutionConfig::on_current_runtime(1);
+    let config = ExecutionConfig::on_current_runtime(NonZeroUsize::MIN, capacity);
     run_local(test_host_ip("192.168.250.191"), async move {
-        let mut executor = DataExecutor::new_with_extra_slots(config, CancellationToken::new(), 1)
+        let mut executor = DataExecutor::new(config, CancellationToken::new())
             .await
             .unwrap();
         let probe = || {
@@ -355,12 +356,11 @@ fn dropped_retirement_receipt_does_not_confirm_an_exit() {
 
 #[test]
 fn live_runnable_keeps_its_prepared_routes_and_unfinished_work() {
-    #[cfg(all(not(target_os = "linux"), not(feature = "sim")))]
-    let config = ExecutionConfig::on_current_runtime(2);
-    #[cfg(all(target_os = "linux", not(feature = "sim")))]
-    let config = ExecutionConfig::new(crate::rt::Profile::Adaptive, 2, 1);
+    let workers = NonZeroUsize::new(2).unwrap();
+    #[cfg(not(feature = "sim"))]
+    let config = ExecutionConfig::new(workers, workers);
     #[cfg(feature = "sim")]
-    let config = ExecutionConfig::on_current_runtime(2);
+    let config = ExecutionConfig::on_current_runtime(workers, workers);
     run_local(test_host_ip("192.168.250.191"), async move {
         tokio::time::timeout(Duration::from_secs(10), exercise(config))
             .await

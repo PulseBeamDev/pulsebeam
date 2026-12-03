@@ -3824,7 +3824,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         1
     };
     let builder = builder
-        .workers(shards)
+        .data_threads(shards)
         .room_partition_size(1)
         .round_robin_rooms()
         .with_native_quic("edge.example".to_owned(), tls);

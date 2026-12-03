@@ -6902,10 +6902,9 @@ mod wrong_owner_tests {
         };
 
         let shard = ShardId::new(0);
-        let executor = DataExecutor::new_with_extra_slots(
-            ExecutionConfig::on_current_runtime(1),
+        let executor = DataExecutor::new(
+            ExecutionConfig::on_current_runtime(NonZeroUsize::MIN, NonZeroUsize::MIN),
             CancellationToken::new(),
-            1,
         )
         .await
         .unwrap();

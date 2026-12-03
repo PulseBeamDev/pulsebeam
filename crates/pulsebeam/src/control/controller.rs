@@ -52,7 +52,6 @@ use pulsebeam_core::auth::{
 use pulsebeam_proto::state::CloseReason;
 use pulsebeam_queue as mailbox;
 use pulsebeam_rtc::LocalCandidate;
-use pulsebeam_runtime::rt::{Migration, MigrationHandle};
 use pulsebeam_runtime::sync::CancellationToken;
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
@@ -846,9 +845,8 @@ pub struct ControllerActor {
     links: Option<super::link::Links>,
     router: crate::control::router::ShardRouter,
     core: ControllerCore,
-    placement: placement::Placement,
-    execution: Option<MigrationHandle>,
-    migration: Option<(placement::ShardMove, Migration)>,
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    admission_placement: Option<crate::node::AdmissionPlacement>,
     negotiator: Negotiator,
     clock: crate::clock::WallAnchor,
     cluster_id: u16,
@@ -970,9 +968,8 @@ impl ControllerActor {
             links: None,
             router: crate::control::router::ShardRouter::new(shard_contexts),
             core,
-            placement: placement::Placement::default(),
-            execution: None,
-            migration: None,
+            #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+            admission_placement: None,
             negotiator: Negotiator::new(candidates),
             clock: crate::clock::WallAnchor::from(pulsebeam_runtime::net::ReceiveTime::now()),
             cluster_id: 0,
@@ -1081,45 +1078,12 @@ impl ControllerActor {
         };
     }
 
-    pub(crate) fn set_execution(&mut self, execution: Option<MigrationHandle>) {
-        self.execution = execution;
-    }
-
-    fn maintain_placement(&mut self, now: pulsebeam_runtime::time::Instant) {
-        if let Some((_, migration)) = self.migration.as_mut() {
-            match migration.try_complete() {
-                Ok(false) => return,
-                result => {
-                    if let Some((movement, _)) = self.migration.take() {
-                        self.placement.attempted(now);
-                        if let Err(error) = result {
-                            tracing::warn!(?movement, %error, "shard move failed");
-                        }
-                    }
-                }
-            }
-        }
-        let Some(execution) = self.execution.as_ref() else {
-            return;
-        };
-        let decision = execution.with_snapshot(|snapshot| {
-            snapshot.and_then(|snapshot| {
-                self.placement.rebalance(
-                    pulsebeam_runtime::time::Instant::now(),
-                    snapshot,
-                    self.router.shard_count(),
-                )
-            })
-        });
-        if let Some(movement) = decision {
-            match execution.try_move_service(movement.shard, movement.destination) {
-                Ok(migration) => self.migration = Some((movement, migration)),
-                Err(error) => {
-                    self.placement.attempted(now);
-                    tracing::warn!(?movement, %error, "shard move unavailable");
-                }
-            }
-        }
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    pub(crate) fn set_admission_placement(
+        &mut self,
+        placement: Option<crate::node::AdmissionPlacement>,
+    ) {
+        self.admission_placement = placement;
     }
 
     pub(crate) fn set_key_registry(&mut self, registry: Option<KeyRegistry>) {
@@ -1285,7 +1249,6 @@ impl ControllerActor {
                 self.ownership.expire(started, API_COMMAND_BUDGET);
             }
             self.router.poll_loads();
-            self.maintain_placement(pulsebeam_runtime::time::Instant::now());
         }
 
         let mut commands: usize = 0;
@@ -4462,25 +4425,14 @@ impl ControllerActor {
         scope: crate::entity::ConnectionScope,
         participant: ParticipantId,
     ) -> Result<(Option<usize>, ShardId), ControllerError> {
-        let choose = |snapshot: Option<&pulsebeam_runtime::rt::ExecutionSnapshot>| {
-            let now = pulsebeam_runtime::time::Instant::now();
-            let shards = self.router.shard_count();
-            if let Some(room) = scope.joined_room() {
-                self.placement
-                    .admit(&self.core, &room, &participant, shards, snapshot, now)
-                    .map(|(slot, shard)| (Some(slot), shard))
-            } else {
-                self.placement
-                    .admit_without_partition(&self.core, shards, snapshot, now)
-                    .map(|shard| (None, shard))
-            }
-        };
-        let selected = if let Some(execution) = self.execution.as_ref() {
-            execution.with_snapshot(choose)
+        let shards = self.router.shard_count();
+        if let Some(room) = scope.joined_room() {
+            placement::admit(&self.core, &room, &participant, shards)
+                .map(|(slot, shard)| (Some(slot), shard))
         } else {
-            choose(None)
-        };
-        selected.ok_or(ControllerError::ServiceUnavailable)
+            placement::admit_without_partition(&self.core, shards).map(|shard| (None, shard))
+        }
+        .ok_or(ControllerError::ServiceUnavailable)
     }
 
     fn begin_create_participant(
@@ -4545,6 +4497,23 @@ impl ControllerActor {
         };
         self.check_connection_capacity()?;
         let (slot, shard) = self.select_placement(scope, participant_id)?;
+        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+        let shard = if state.profile == SignalingProtocol::State
+            && let Some(placement) = self.admission_placement.as_mut()
+        {
+            let worker = placement
+                .order
+                .pop_front()
+                .ok_or(ControllerError::ServiceUnavailable)?;
+            let (service, _) = placement
+                .services
+                .iter()
+                .find(|(_, resident)| *resident == worker)
+                .ok_or(ControllerError::ServiceUnavailable)?;
+            ShardId::new(*service)
+        } else {
+            shard
+        };
         let at = self
             .clock
             .observe_execution(pulsebeam_runtime::net::ReceiveTime::now());
@@ -4824,6 +4793,20 @@ impl ControllerActor {
             for outcome in outcomes {
                 self.publish_track_lifecycle(outcome);
             }
+        }
+        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+        if pending.profile == SignalingProtocol::State
+            && let Some(placement) = &self.admission_placement
+            && let Some(&(service, worker)) = placement
+                .services
+                .iter()
+                .find(|(service, _)| *service == pending.shard.index())
+        {
+            let _ = placement.active.try_send(crate::node::AdmissionResidence {
+                connection: installed.connection,
+                service,
+                worker,
+            });
         }
         Ok(pending.answer)
     }

@@ -1,6 +1,5 @@
 //! Real dual-stack UDP and isolated ICE-TCP SDK/application witnesses.
 use super::*;
-use crate::route::NodeTransportAddress;
 use anyhow::{anyhow, bail, ensure};
 use pulsebeam_agent_native::agent_core::{
     AgentConfig, ConnectionState, DataEvent, DataUpdate, Generation, TopicMode,
@@ -45,27 +44,34 @@ impl Protocol {
 
 #[derive(Clone, Copy)]
 enum DataWitness {
-    LiveUdp { cross_shard: bool },
-    ReliableUdp { cross_shard: bool },
+    LiveUdp { cross_worker: bool },
+    ReliableUdp { cross_worker: bool },
     LiveTcp,
 }
 
 impl DataWitness {
-    fn needs_migration(self) -> bool {
-        matches!(self, Self::LiveUdp { cross_shard: false } | Self::LiveTcp)
+    fn checks_pinned_move(self) -> bool {
+        matches!(
+            self,
+            Self::LiveUdp {
+                cross_worker: false
+            } | Self::LiveTcp
+        )
     }
 
     fn checks_fresh_reconnect(self) -> bool {
         matches!(
             self,
-            Self::ReliableUdp { cross_shard: false } | Self::LiveTcp
+            Self::ReliableUdp {
+                cross_worker: false
+            } | Self::LiveTcp
         )
     }
 
-    fn crosses_shards(self) -> bool {
+    fn crosses_workers(self) -> bool {
         matches!(
             self,
-            Self::LiveUdp { cross_shard: true } | Self::ReliableUdp { cross_shard: true }
+            Self::LiveUdp { cross_worker: true } | Self::ReliableUdp { cross_worker: true }
         )
     }
 
@@ -102,11 +108,10 @@ impl Family {
     }
 }
 
-// Retain candidate addresses and the allocated route identity, never credentials or SDP.
+// Retain candidate addresses, never credentials or SDP.
 #[derive(Clone, Debug)]
 struct AnswerEvidence {
     candidates: Vec<SocketAddr>,
-    route: Option<NodeTransportAddress>,
 }
 
 fn constrain_answer(
@@ -160,12 +165,7 @@ fn constrain_answer(
             "actual server answer lacks required candidate {required}"
         );
     }
-    let route = answer
-        .lines()
-        .filter_map(|line| line.strip_prefix("a=ice-ufrag:"))
-        .find_map(crate::control::ufrag::IceUfrag::decode)
-        .map(|ufrag| ufrag.node_address());
-    Ok((filtered.join("\r\n"), AnswerEvidence { candidates, route }))
+    Ok((filtered.join("\r\n"), AnswerEvidence { candidates }))
 }
 
 struct FamilyHttp {
@@ -567,9 +567,6 @@ async fn connect_data(
     let mode = candidate.topic_mode();
     let started = Instant::now();
     let (pair_a, pair_b, sender_a, sender_b) = pulsebeam_runtime::time::timeout(CONNECT, async {
-        pulsebeam_runtime::try_join!(a.connect(), b.connect())?;
-        a.join(ROOM.to_owned())?;
-        b.join(ROOM.to_owned())?;
         let (pair_a, pair_b) = pulsebeam_runtime::try_join!(
             ready(a, Family::V4.address(port), None, protocol),
             ready(b, Family::V6.address(port), None, protocol),
@@ -622,7 +619,7 @@ async fn witness(
     b: &Agent,
     port: u16,
     candidate: DataWitness,
-    migration: Option<&pulsebeam_runtime::rt::MigrationHandle>,
+    pinned_move: Option<(&pulsebeam_runtime::rt::MigrationHandle, AdmissionResidence)>,
     native_worker: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
@@ -650,7 +647,7 @@ async fn witness(
             const LOSSY_TOPIC: &str = "dual-stack-lossy";
             let leg_a = DataLeg::open(a, sender_b, LOSSY_TOPIC, TopicMode::Lossy)?;
             let leg_b = DataLeg::open(b, sender_a, LOSSY_TOPIC, TopicMode::Lossy)?;
-            tracing::info!("waiting for both Lossy DATA routes before migration");
+            tracing::info!("waiting for both Lossy DATA routes");
             pulsebeam_runtime::try_join!(
                 async { leg_a.ready().await.context("IPv4 Lossy DATA route") },
                 async { leg_b.ready().await.context("IPv6 Lossy DATA route") },
@@ -659,49 +656,37 @@ async fn witness(
         } else {
             None
         };
-        if let Some(migration) = migration {
-            let during_a = b"IPv4 application delivery during shard handoff";
-            let during_b = b"IPv6 application delivery during shard handoff";
+        if let Some((migration, residence)) = pinned_move {
+            let during_a = b"IPv4 application delivery during pinned move attempt";
+            let during_b = b"IPv6 application delivery during pinned move attempt";
             pulsebeam_runtime::try_join!(
                 async {
-                    tracing::info!(
-                        ?protocol,
-                        service = 0,
-                        destination = 1,
-                        "requesting managed-shard move"
-                    );
-                    migration
-                        .move_service(0, 1)
-                        .await
-                        .context("first managed-shard move")?;
-                    tracing::info!(
-                        ?protocol,
-                        service = 0,
-                        destination = 1,
-                        "completed managed-shard move"
-                    );
-                    migration
-                        .move_service(1, 0)
-                        .await
-                        .context("second managed-shard move")?;
-                    tracing::info!(
-                        ?protocol,
-                        service = 1,
-                        destination = 0,
-                        "completed managed-shard move"
+                    let destination = usize::from(residence.worker == 0);
+                    let result = migration.move_service(residence.service, destination).await;
+                    ensure!(
+                        result
+                            .as_ref()
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported),
+                        "expected pinned service {residence:?} to reject placement move: {result:?}"
                     );
                     anyhow::Ok(())
                 },
                 async {
                     data_a.sender.send(during_a.to_vec()).await?;
                     received(&data_b.receiver, sender_a, during_a).await?;
-                    tracing::info!(?protocol, "EXERCISED IPv4-to-IPv6 delivery during handoff");
+                    tracing::info!(
+                        ?protocol,
+                        "EXERCISED IPv4-to-IPv6 delivery during pinned move attempt"
+                    );
                     anyhow::Ok(())
                 },
                 async {
                     data_b.sender.send(during_b.to_vec()).await?;
                     received(&data_a.receiver, sender_b, during_b).await?;
-                    tracing::info!(?protocol, "EXERCISED IPv6-to-IPv4 delivery during handoff");
+                    tracing::info!(
+                        ?protocol,
+                        "EXERCISED IPv6-to-IPv4 delivery during pinned move attempt"
+                    );
                     anyhow::Ok(())
                 },
             )?;
@@ -731,17 +716,11 @@ async fn witness(
             .context("receive maximum-fragment Lossy DATA")?;
             tracing::info!("EXERCISED capped maximum-fragment Lossy DATA on both families");
         }
-        if migration.is_some() {
-            tracing::info!(
-                "EXERCISED two completed same-future adaptive moves and fresh delivery on both families"
-            );
-        } else {
-            tracing::info!(
-                cross_shard = candidate.crosses_shards(),
-                ?mode,
-                "EXERCISED capped maximum-fragment DATA on the selected pair"
-            );
-        }
+        tracing::info!(
+            cross_worker = candidate.crosses_workers(),
+            ?mode,
+            "EXERCISED capped maximum-fragment DATA on the selected pair"
+        );
         pulsebeam_runtime::try_join!(
             ready(a, pair_a.remote, Some(pair_a), protocol),
             ready(b, pair_b.remote, Some(pair_b), protocol)
@@ -770,7 +749,9 @@ async fn spawn_peers(
     witness: DataWitness,
     agents: &mut Vec<Agent>,
     answers: &mut Vec<watch::Receiver<Option<AnswerEvidence>>>,
-) -> Result<()> {
+    activation: &mut pulsebeam_runtime::sync::mpsc::Receiver<AdmissionResidence>,
+) -> Result<[AdmissionResidence; 2]> {
+    let mut placements = Vec::new();
     for (family, name) in [(Family::V4, "v4"), (Family::V6, "v6")] {
         let (answer, evidence) = watch::channel(None);
         let agent = Agent::spawn(
@@ -784,20 +765,28 @@ async fn spawn_peers(
             })),
         )
         .await?;
-        agents.push(agent);
+        agents.push(agent.clone());
         answers.push(evidence);
+        agent.connect().await?;
+        agent.join(ROOM.to_owned())?;
+        // Consume the exact committed admission before starting the next one.
+        placements.push(
+            activation
+                .recv()
+                .await
+                .context("missing admission residence")?,
+        );
     }
-    Ok(())
+    placements
+        .try_into()
+        .map_err(|_| anyhow!("expected two activated sessions"))
 }
 
-fn answer_routes(
-    answers: &[watch::Receiver<Option<AnswerEvidence>>],
-    port: u16,
-) -> Result<[NodeTransportAddress; 2]> {
+fn check_answers(answers: &[watch::Receiver<Option<AnswerEvidence>>], port: u16) -> Result<()> {
     let [a, b] = answers else {
         bail!("expected both actual Native HTTP answers");
     };
-    let route = |answer: &watch::Receiver<Option<AnswerEvidence>>| {
+    for answer in [a, b] {
         let evidence = answer.borrow();
         let evidence = evidence
             .as_ref()
@@ -807,11 +796,8 @@ fn answer_routes(
                 && evidence.candidates.contains(&Family::V6.address(port)),
             "both actual answers must advertise both IP families"
         );
-        evidence
-            .route
-            .context("answer missing the allocated transport route")
-    };
-    Ok([route(a)?, route(b)?])
+    }
+    Ok(())
 }
 
 async fn run(candidate: DataWitness) -> Result<()> {
@@ -835,7 +821,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         .context("bind dual-stack UDP conformance listener with the required socket policy")?;
     let port = first.local_addr().port();
     let mut sockets = vec![first];
-    if candidate.needs_migration() || candidate.crosses_shards() {
+    if candidate.checks_pinned_move() || candidate.crosses_workers() {
         sockets.push(
             bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
                 .await
@@ -846,21 +832,11 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let http_addr = http.local_addr()?;
     let endpoint = format!("http://{http_addr}");
     let (control, runtime_control) = pulsebeam_runtime::sync::mpsc::channel(1);
+    let (active, mut activation) = pulsebeam_runtime::sync::mpsc::channel(2);
+    let requested = [0, usize::from(candidate.crosses_workers())];
     let mut builder = NodeBuilder::new()
-        .data_threads(if candidate.crosses_shards() {
-            1
-        } else {
-            sockets.len()
-        })
-        .adaptive(if candidate.crosses_shards() { 2 } else { 1 })
-        .room_partition_size(
-            if candidate.needs_migration() || candidate.crosses_shards() {
-                1
-            } else {
-                2
-            },
-        )
-        .round_robin_rooms()
+        .data_threads(sockets.len())
+        .room_partition_size(1)
         .local_addr(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
         .external_addrs(vec![Family::V4.address(port), Family::V6.address(port)])
         .rng(pulsebeam_runtime::rand::os_rng())
@@ -872,7 +848,21 @@ async fn run(candidate: DataWitness) -> Result<()> {
                 public_key: *DEVELOPMENT_API_PUBLIC_KEY,
             }],
         )?);
-    let runtime_control = if candidate.needs_migration() {
+    builder.admission_placement = Some(AdmissionPlacement {
+        order: requested
+            .into_iter()
+            .chain(
+                candidate
+                    .checks_fresh_reconnect()
+                    .then_some(requested)
+                    .into_iter()
+                    .flatten(),
+            )
+            .collect(),
+        active,
+        services: Vec::new(),
+    });
+    let runtime_control = if candidate.checks_pinned_move() {
         builder = builder.with_runtime_control(control);
         Some(runtime_control)
     } else {
@@ -883,7 +873,12 @@ async fn run(candidate: DataWitness) -> Result<()> {
         Protocol::Tcp => builder.tcp_only(),
     };
     let shutdown = CancellationToken::new();
-    let (builder, placement) = if matches!(candidate, DataWitness::LiveUdp { cross_shard: false }) {
+    let (builder, placement) = if matches!(
+        candidate,
+        DataWitness::LiveUdp {
+            cross_worker: false
+        }
+    ) {
         let tls = worker::tls()?;
         let https = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("https://{}", https.local_addr()?);
@@ -908,25 +903,28 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let mut agents = Vec::new();
     let mut answers = Vec::new();
     let result = async {
-        let migration = pulsebeam_runtime::time::timeout(CONNECT, async {
-            spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers).await?;
+        let (original, migration) = pulsebeam_runtime::time::timeout(CONNECT, async {
+            let original = spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers, &mut activation).await?;
             let migration = match runtime_control {
-                Some(mut control) => Some(control.recv().await.context("adaptive runtime control missing")?),
+                Some(mut control) => Some(control.recv().await.context("runtime control missing")?),
                 None => None,
             };
-            anyhow::Ok(migration)
+            anyhow::Ok((original, migration))
         })
         .await
         .context("FAILED: 30s owned SDK/node startup deadline")??;
         let a = agents.first().context("IPv4 agent missing")?;
         let b = agents.get(1).context("IPv6 agent missing")?;
+        ensure!(original.map(|active| active.worker) == requested, "unexpected activated DATA placement: {original:?}");
+        let [first, _] = original;
+        let pinned_move = migration.as_ref().map(|control| (control, first));
         let clients = async {
             match placement {
                 Some((origin, certificate, proxy)) => pulsebeam_runtime::select! {
-                    result = witness(a, b, port, candidate, migration.as_ref(), Some((&origin, certificate))) => result,
+                    result = witness(a, b, port, candidate, pinned_move, Some((&origin, certificate))) => result,
                     result = proxy => result.and_then(|()| Err(anyhow::anyhow!("placement proxy stopped before the witness"))),
                 },
-                None => witness(a, b, port, candidate, migration.as_ref(), None).await,
+                None => witness(a, b, port, candidate, pinned_move, None).await,
             }
         };
         pulsebeam_runtime::select! {
@@ -936,14 +934,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
                 bail!("production node exited before qualification: {result:?}");
             }
         }
-        let original = answer_routes(&answers, port)?;
-        if !candidate.needs_migration() {
-            let [a, b] = original.map(NodeTransportAddress::shard);
-            ensure!(
-                (a != b) == candidate.crosses_shards(),
-                "unexpected DATA placement: {a:?}, {b:?}"
-            );
-        }
+        check_answers(&answers, port)?;
         if candidate.checks_fresh_reconnect() {
             pulsebeam_runtime::time::timeout(CLEANUP, close_agents(&agents))
                 .await
@@ -951,9 +942,9 @@ async fn run(candidate: DataWitness) -> Result<()> {
             agents.clear();
             answers.clear();
             let fresh = async {
-                pulsebeam_runtime::time::timeout(
+                let reconnected = pulsebeam_runtime::time::timeout(
                     CONNECT,
-                    spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers),
+                    spawn_peers(&endpoint, port, candidate, &mut agents, &mut answers, &mut activation),
                 )
                 .await
                 .context("spawn fresh SDK sessions")??;
@@ -961,10 +952,11 @@ async fn run(candidate: DataWitness) -> Result<()> {
                     bail!("expected two fresh SDK sessions");
                 };
                 let data = connect_data(a, b, port, candidate).await?;
-                let reconnected = answer_routes(&answers, port)?;
+                check_answers(&answers, port)?;
+                ensure!(reconnected.map(|active| active.worker) == requested, "unexpected reconnected placement: {reconnected:?}");
                 ensure!(
-                    reconnected.into_iter().all(|route| !original.contains(&route)),
-                    "fresh reconnect reused an original transport identity"
+                    reconnected.iter().all(|active| original.iter().all(|old| old.connection != active.connection)),
+                    "fresh reconnect reused an original connection identity"
                 );
                 pulsebeam_runtime::time::timeout(DELIVERY, data.exchange())
                     .await
@@ -1021,28 +1013,32 @@ async fn run(candidate: DataWitness) -> Result<()> {
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
 async fn concurrent_dual_stack_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveUdp { cross_shard: false }))
+        .run_until(run(DataWitness::LiveUdp {
+            cross_worker: false,
+        }))
         .await
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn cross_shard_dual_stack_latest_and_lossy_sdk_payloads() -> Result<()> {
+async fn cross_worker_dual_stack_latest_and_lossy_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::LiveUdp { cross_shard: true }))
+        .run_until(run(DataWitness::LiveUdp { cross_worker: true }))
         .await
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn same_shard_dual_stack_ordered_sdk_payloads() -> Result<()> {
+async fn same_worker_dual_stack_ordered_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::ReliableUdp { cross_shard: false }))
+        .run_until(run(DataWitness::ReliableUdp {
+            cross_worker: false,
+        }))
         .await
 }
 
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn cross_shard_dual_stack_ordered_sdk_payloads() -> Result<()> {
+async fn cross_worker_dual_stack_ordered_sdk_payloads() -> Result<()> {
     pulsebeam_runtime::task::LocalSet::new()
-        .run_until(run(DataWitness::ReliableUdp { cross_shard: true }))
+        .run_until(run(DataWitness::ReliableUdp { cross_worker: true }))
         .await
 }
 

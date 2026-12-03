@@ -130,7 +130,7 @@ pub fn sfu_node_builder(
     let http_api_addr = unspecified_addr(ip, 7070);
 
     let mut builder = pulsebeam::node::NodeBuilder::new()
-        .workers(shards)
+        .data_threads(shards)
         .local_addr(local_addr)
         .external_addrs(vec![external_addr])
         .rng(rng)

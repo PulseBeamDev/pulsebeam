@@ -52,8 +52,7 @@ impl DestinationServer {
             tokio::task::LocalSet::new().block_on(&runtime, async move {
                 let listener = TcpListener::from_std(listener)?;
                 let node = pulsebeam::node::NodeBuilder::new()
-                    .workers(1)
-                    .work_stealing(1)
+                    .data_threads(1)
                     .local_addr("127.0.0.1:0".parse()?)
                     .advertise_bound_udp()
                     .host_utc_policy(utc_policy, false)
