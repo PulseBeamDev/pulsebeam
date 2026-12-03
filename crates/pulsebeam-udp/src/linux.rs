@@ -325,17 +325,13 @@ impl Socket {
     pub(crate) fn send_one(
         &mut self,
         entry: &SendDatagram<'_>,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         ect0: bool,
-    ) -> SendReport {
+    ) -> io::Result<usize> {
         let remote = entry.destination.ip().to_canonical();
-        if source.is_some_and(|ip| ip.is_unspecified() || ip.is_ipv4() != remote.is_ipv4()) {
-            return SendReport {
-                accepted: 0,
-                stop: Some(SendStop::Error(invalid(
-                    "UDP source IP family does not match destination",
-                ))),
-            };
+        let source_ip = source.map(|addr| addr.ip().to_canonical());
+        if source_ip.is_some_and(|ip| ip.is_unspecified() || ip.is_ipv4() != remote.is_ipv4()) {
+            return Err(invalid("UDP source IP family does not match destination"));
         }
         let destination = match (self.local_addr, entry.destination) {
             (SocketAddr::V6(_), SocketAddr::V4(addr)) => {
@@ -353,7 +349,7 @@ impl Socket {
         });
         let v4;
         let v6;
-        let pktinfo = match source {
+        let pktinfo = match source_ip {
             Some(IpAddr::V4(ip)) => {
                 v4 = libc::in_pktinfo {
                     ipi_ifindex: 0,
@@ -369,50 +365,56 @@ impl Socket {
                     ipi6_addr: libc::in6_addr {
                         s6_addr: ip.octets(),
                     },
-                    ipi6_ifindex: 0,
+                    ipi6_ifindex: match source {
+                        Some(SocketAddr::V6(addr)) => addr.scope_id(),
+                        _ => 0,
+                    },
                 };
                 Some(ControlMessage::Ipv6PacketInfo(&v6))
             }
             None => None,
         };
-        submit_prefix(std::slice::from_ref(entry), 1, |_| {
-            let transmit = |socket: &socket2::Socket| {
-                let send = |controls: &[ControlMessage<'_>]| {
-                    sendmsg(
-                        socket.as_raw_fd(),
-                        &[IoSlice::new(entry.payload)],
-                        controls,
-                        MsgFlags::MSG_DONTWAIT,
-                        Some(&address),
-                    )
-                };
-                match (pktinfo.as_ref(), ecn.as_ref()) {
-                    (Some(pktinfo), Some(ecn)) => send(&[*pktinfo, *ecn]),
-                    (Some(control), None) | (None, Some(control)) => {
-                        send(std::slice::from_ref(control))
-                    }
-                    (None, None) => send(&[]),
-                }
-                .map_err(io::Error::from)
-                .and_then(|bytes| {
-                    if bytes == entry.payload.len() {
-                        Ok(1)
-                    } else {
-                        Err(io::ErrorKind::WriteZero.into())
-                    }
-                })
+        let segment = entry.gso_segment_size.map(NonZeroU16::get);
+        let gso = segment.as_ref().map(ControlMessage::UdpGsoSegments);
+        let transmit = |socket: &socket2::Socket| {
+            let send = |controls: &[ControlMessage<'_>]| {
+                sendmsg(
+                    socket.as_raw_fd(),
+                    &[IoSlice::new(entry.payload)],
+                    controls,
+                    MsgFlags::MSG_DONTWAIT,
+                    Some(&address),
+                )
             };
-            let mut attempted = false;
-            let result = self.socket.try_io(tokio::io::Interest::WRITABLE, |socket| {
-                attempted = true;
-                transmit(socket)
-            });
-            if attempted {
-                result
-            } else {
-                transmit(self.socket.get_ref())
+            match (pktinfo, ecn, gso) {
+                (Some(a), Some(b), Some(c)) => send(&[a, b, c]),
+                (Some(a), Some(b), None) | (Some(a), None, Some(b)) | (None, Some(a), Some(b)) => {
+                    send(&[a, b])
+                }
+                (Some(a), None, None) | (None, Some(a), None) | (None, None, Some(a)) => {
+                    send(std::slice::from_ref(&a))
+                }
+                (None, None, None) => send(&[]),
             }
-        })
+            .map_err(io::Error::from)
+            .and_then(|bytes| {
+                if bytes == entry.payload.len() {
+                    Ok(1)
+                } else {
+                    Err(io::ErrorKind::WriteZero.into())
+                }
+            })
+        };
+        let mut attempted = false;
+        let result = self.socket.try_io(tokio::io::Interest::WRITABLE, |socket| {
+            attempted = true;
+            transmit(socket)
+        });
+        if attempted {
+            result
+        } else {
+            transmit(self.socket.get_ref())
+        }
     }
 
     pub(crate) fn send(&mut self, entries: &[SendDatagram<'_>]) -> SendReport {

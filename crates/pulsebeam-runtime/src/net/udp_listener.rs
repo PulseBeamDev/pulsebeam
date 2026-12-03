@@ -111,8 +111,15 @@ impl UdpWriter<'_> {
         self.socket.poll_writable(cx)
     }
 
-    pub(super) fn submit_batch(&mut self, datagrams: &[SendDatagram<'_>]) -> SendReport {
-        self.socket.try_send_batch(datagrams)
+    pub(super) fn submit_batch(
+        &mut self,
+        source: Option<SocketAddr>,
+        datagrams: &[SendDatagram<'_>],
+    ) -> SendReport {
+        match source {
+            Some(source) => self.socket.try_send_batch_from(datagrams, source),
+            None => self.socket.try_send_batch(datagrams),
+        }
     }
 
     /// Submit one protected datagram with its original local address. The
@@ -123,19 +130,14 @@ impl UdpWriter<'_> {
         destination: SocketAddr,
         payload: &[u8],
     ) -> io::Result<DatagramSubmission> {
-        let bound = self.socket.local_addr();
-        if source.port() != bound.port()
-            || (!bound.ip().is_unspecified()
-                && source.ip().to_canonical() != bound.ip().to_canonical())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "protected UDP source does not match the bound socket",
-            ));
-        }
-        let report = self
-            .socket
-            .try_send_one(destination, payload, Some(source.ip()), false);
+        let report = self.submit_batch(
+            Some(source),
+            &[SendDatagram {
+                destination,
+                payload,
+                gso_segment_size: None,
+            }],
+        );
         match (report.accepted, report.stop) {
             (1, _) => Ok(DatagramSubmission::Submitted),
             (0, Some(SendStop::Blocked)) => Ok(DatagramSubmission::Blocked),

@@ -179,17 +179,15 @@ impl Socket {
     pub(crate) fn send_one(
         &mut self,
         entry: &SendDatagram<'_>,
-        source: Option<IpAddr>,
+        source: Option<SocketAddr>,
         ect0: bool,
-    ) -> SendReport {
-        submit_prefix(std::slice::from_ref(entry), 1, |_| {
-            if ect0 {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            self.io
-                .submit_from(entry, source.ok_or(io::ErrorKind::InvalidInput)?)?;
-            Ok(1)
-        })
+    ) -> io::Result<usize> {
+        if ect0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let source = source.ok_or(io::ErrorKind::InvalidInput)?;
+        self.io.submit_from(entry, source.ip().to_canonical())?;
+        Ok(1)
     }
 
     pub(crate) fn send(&mut self, entries: &[SendDatagram<'_>]) -> SendReport {

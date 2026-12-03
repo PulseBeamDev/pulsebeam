@@ -434,6 +434,39 @@ impl UdpSocket {
         self.try_send(datagrams, None)
     }
 
+    /// Submit a bounded prefix using the original socket address as source.
+    pub fn try_send_batch_from(
+        &mut self,
+        datagrams: &[SendDatagram<'_>],
+        source: SocketAddr,
+    ) -> SendReport {
+        let bound = self.local_addr();
+        let ip = source.ip().to_canonical();
+        if datagrams.len() > BATCH_SIZE
+            || source.port() != bound.port()
+            || ip.is_unspecified()
+            || (!bound.ip().is_unspecified() && ip != bound.ip().to_canonical())
+            || datagrams
+                .iter()
+                .any(|entry| entry.destination.ip().to_canonical().is_ipv4() != ip.is_ipv4())
+        {
+            return SendReport {
+                accepted: 0,
+                stop: Some(SendStop::Error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "protected UDP source does not match the bound socket or destination family",
+                ))),
+            };
+        }
+        let scope = |addr| match addr {
+            SocketAddr::V6(addr) if addr.ip().is_unicast_link_local() => addr.scope_id(),
+            _ => 0,
+        };
+        let controls = (ip != bound.ip().to_canonical() || scope(source) != scope(bound))
+            .then_some((Some(source), false));
+        self.try_send(datagrams, controls)
+    }
+
     pub const fn supports_ect0(&self) -> bool {
         cfg!(all(
             target_os = "linux",
@@ -455,23 +488,25 @@ impl UdpSocket {
         source_ip: Option<IpAddr>,
         ect0: bool,
     ) -> SendReport {
-        let source_ip = source_ip
+        let bound = self.local_addr();
+        let source = source_ip
             .map(|ip| ip.to_canonical())
-            .filter(|ip| *ip != self.local_addr().ip().to_canonical());
+            .filter(|ip| *ip != bound.ip().to_canonical())
+            .map(|ip| SocketAddr::new(ip, bound.port()));
         self.try_send(
             &[SendDatagram {
                 destination,
                 payload,
                 gso_segment_size: None,
             }],
-            (source_ip.is_some() || ect0).then_some((source_ip, ect0)),
+            (source.is_some() || ect0).then_some((source, ect0)),
         )
     }
 
     fn try_send(
         &mut self,
         datagrams: &[SendDatagram<'_>],
-        controls: Option<(Option<IpAddr>, bool)>,
+        controls: Option<(Option<SocketAddr>, bool)>,
     ) -> SendReport {
         self.try_send_with(datagrams, controls, backend::Socket::send)
     }
@@ -479,7 +514,7 @@ impl UdpSocket {
     fn try_send_with(
         &mut self,
         datagrams: &[SendDatagram<'_>],
-        controls: Option<(Option<IpAddr>, bool)>,
+        controls: Option<(Option<SocketAddr>, bool)>,
         send: impl FnOnce(&mut backend::Socket, &[SendDatagram<'_>]) -> SendReport,
     ) -> SendReport {
         let max_datagram = self
@@ -491,7 +526,12 @@ impl UdpSocket {
             datagrams,
         ) {
             (Ok(()), None, _) => send(&mut self.inner, datagrams),
-            (Ok(()), Some((source, ect0)), [entry]) => self.inner.send_one(entry, source, ect0),
+            (Ok(()), Some((source, ect0)), _) => submit_prefix(datagrams, 1, |group| {
+                let [entry] = group else {
+                    return Err(io::Error::other("invalid controlled UDP group"));
+                };
+                self.inner.send_one(entry, source, ect0)
+            }),
             (result, _, _) => SendReport {
                 accepted: 0,
                 stop: Some(SendStop::Error(

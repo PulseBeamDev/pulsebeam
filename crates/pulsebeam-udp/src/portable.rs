@@ -124,13 +124,10 @@ impl Socket {
     pub(crate) fn send_one(
         &mut self,
         _: &SendDatagram<'_>,
-        _: Option<IpAddr>,
+        _: Option<SocketAddr>,
         _: bool,
-    ) -> SendReport {
-        SendReport {
-            accepted: 0,
-            stop: Some(SendStop::Error(io::ErrorKind::Unsupported.into())),
-        }
+    ) -> io::Result<usize> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     pub(crate) fn send(&mut self, entries: &[SendDatagram<'_>]) -> SendReport {

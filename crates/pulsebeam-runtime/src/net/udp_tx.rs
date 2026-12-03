@@ -41,8 +41,23 @@ pub struct UdpSubmission<H> {
     pub completions: ArrayVec<UdpCompletion<H>, BATCH_SIZE>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxPath {
+    source: Option<SocketAddr>,
+    destination: SocketAddr,
+}
+
+impl TxPath {
+    pub fn from_tuple(source: SocketAddr, destination: SocketAddr) -> Self {
+        Self {
+            source: Some(source),
+            destination,
+        }
+    }
+}
+
 struct OwnedPacket<H> {
-    dst: SocketAddr,
+    path: TxPath,
     contents: Vec<u8>,
     handoff: Option<H>,
     window: UdpWindow,
@@ -77,11 +92,29 @@ impl<H: Copy> UdpPacketQueue<H> {
         handoff: Option<H>,
         window: UdpWindow,
     ) -> bool {
+        self.push_on_path(
+            TxPath {
+                source: None,
+                destination: dst,
+            },
+            contents,
+            handoff,
+            window,
+        )
+    }
+
+    pub fn push_on_path(
+        &mut self,
+        path: TxPath,
+        contents: Vec<u8>,
+        handoff: Option<H>,
+        window: UdpWindow,
+    ) -> bool {
         if self.is_full() || contents.is_empty() || contents.len() > MAX_UDP_PAYLOAD_SIZE {
             return false;
         }
         self.packets.push_back(OwnedPacket {
-            dst,
+            path,
             contents,
             handoff,
             window,
@@ -115,7 +148,7 @@ impl<H: Copy> UdpPacketQueue<H> {
     pub fn pop_packet(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
         self.packets
             .pop_front()
-            .map(|packet| (packet.dst, packet.contents))
+            .map(|packet| (packet.path.destination, packet.contents))
     }
 }
 
@@ -140,6 +173,7 @@ struct UdpEgressCounters {
 /// Exclusive reusable submission arena and driver-local completion state.
 pub struct UdpTxBatch<H> {
     binding: Option<UdpBinding>,
+    source: Option<SocketAddr>,
     arena: Vec<u8>,
     packets: ArrayVec<GsoPacketMeta<H>, BATCH_SIZE>,
     counters: UdpEgressCounters,
@@ -149,6 +183,7 @@ impl<H: Copy> UdpTxBatch<H> {
     pub fn preallocated() -> Self {
         Self {
             binding: None,
+            source: None,
             arena: Vec::with_capacity(BATCH_SIZE.saturating_mul(MAX_UDP_GSO_PAYLOAD_SIZE)),
             packets: ArrayVec::new(),
             counters: UdpEgressCounters::default(),
@@ -174,7 +209,11 @@ impl<H: Copy> UdpTxBatch<H> {
             return false;
         }
 
-        let dst = first.dst;
+        let path = first.path;
+        if !self.is_empty() && self.source != path.source {
+            return false;
+        }
+        self.source = path.source;
         let handoff = first.handoff;
         let window = first.window;
         let segment_size = first.contents.len();
@@ -192,7 +231,7 @@ impl<H: Copy> UdpTxBatch<H> {
 
             // A revocable datagram cannot share a GSO submission with
             // datagrams whose authority and outcomes are independent.
-            if packet.dst != dst
+            if packet.path != path
                 || packet.window != window
                 || (segment_count != 0 && (handoff.is_some() || packet.handoff.is_some()))
                 || segment_count >= queue.max_segments
@@ -221,7 +260,7 @@ impl<H: Copy> UdpTxBatch<H> {
         debug_assert!(end > start);
         debug_assert!(end.saturating_sub(start) <= MAX_UDP_GSO_PAYLOAD_SIZE);
         self.packets.push(GsoPacketMeta {
-            dst,
+            dst: path.destination,
             segment_size,
             start,
             end,
@@ -260,8 +299,9 @@ impl<H: Copy> UdpTxBatch<H> {
         now: Instant,
         authorized: impl FnMut(H) -> bool,
     ) -> UdpSubmission<H> {
+        let source = self.source;
         self.submit_bound(writer.binding(), now, authorized, |packets| {
-            let report = writer.submit_batch(packets);
+            let report = writer.submit_batch(source, packets);
             if let Some(SendStop::Error(error)) = report.stop.as_ref() {
                 tracing::debug!(accepted = report.accepted, offered = packets.len(), %error, "UDP submission failed");
             }
@@ -547,6 +587,8 @@ mod tests {
         packets.push_back(addr, vec![1; 500]);
         packets.push_back(addr, vec![2; 600]);
         packets.push_back(other, vec![3; 600]);
+        let selected = TxPath::from_tuple("127.0.0.2:8080".parse().unwrap(), other);
+        assert!(packets.push_on_path(selected, vec![4; 600], None, UdpWindow::default()));
 
         let mut batch = UdpTxBatch::preallocated();
         assert!(batch.append_from(&mut packets));
@@ -557,6 +599,11 @@ mod tests {
         assert_eq!(&batch.arena[500..1100], &[2; 600]);
         assert_eq!(&batch.arena[1100..1700], &[3; 600]);
         assert_eq!(batch.packets[2].dst, other);
+        assert!(!batch.append_from(&mut packets));
+        assert_eq!(packets.packets.front().unwrap().path, selected);
+        batch.cancel();
+        assert!(batch.append_from(&mut packets));
+        assert_eq!(batch.source, selected.source);
     }
 
     #[test]

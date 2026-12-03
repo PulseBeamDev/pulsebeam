@@ -12,7 +12,7 @@ use pulsebeam_rtc::{
     NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
 };
 use pulsebeam_runtime::net::{
-    RecvPacketBatch, UdpOutcome,
+    RecvPacketBatch, TxPath, UdpOutcome,
     tcp::{WriteCompletion, WriteOutcome},
 };
 use pulsebeam_runtime::time::Instant;
@@ -644,11 +644,12 @@ impl RtcDriver {
         let scoped = self.take_scoped_handoff(handoff)?;
         if self.rtc.handoff_pending(handoff.id) {
             match scoped.transmit.target {
-                TransmitTarget::Udp { remote, .. } => {
-                    if self.udp_packets.push_with_handoff(
-                        remote,
+                TransmitTarget::Udp { local, remote, .. } => {
+                    if self.udp_packets.push_on_path(
+                        TxPath::from_tuple(local, remote),
                         scoped.transmit.payload.to_vec(),
                         Some(handoff),
+                        Default::default(),
                     ) {
                         self.pending_udp_write = Some(handoff);
                         return Some(PreparedHandoff::Udp);
@@ -858,8 +859,13 @@ impl RtcDriver {
             }
             Output::Transmit(tx) => {
                 match tx.target {
-                    TransmitTarget::Udp { remote, .. } => {
-                        if !self.udp_packets.push_back(remote, tx.payload.to_vec()) {
+                    TransmitTarget::Udp { local, remote, .. } => {
+                        if !self.udp_packets.push_on_path(
+                            TxPath::from_tuple(local, remote),
+                            tx.payload.to_vec(),
+                            None,
+                            Default::default(),
+                        ) {
                             metrics::counter!("participant_udp_egress_dropped_bytes", "reason" => "queue_full")
                                 .increment(tx.payload.len() as u64);
                         }

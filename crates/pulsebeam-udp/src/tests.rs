@@ -480,6 +480,31 @@ async fn dual_stack_preserves_actual_ipv4_and_ipv6_reply_addresses() {
                 assert_eq!(source.is_ipv4(), receiver.local_addr().unwrap().is_ipv4());
             }
         }
+
+        let local = SocketAddr::from(([127, 0, 0, 2], port));
+        let remote = v4.local_addr().unwrap();
+        if mode == Mode::Batch {
+            assert!(socket.capabilities().max_gso_segments >= 2);
+            let entries = [
+                SendDatagram {
+                    destination: remote,
+                    ..entry(b"aaaabbbb", Some(4))
+                },
+                SendDatagram {
+                    destination: remote,
+                    ..entry(b"cccc", None)
+                },
+            ];
+            socket.writable().await.unwrap();
+            let report = socket.try_send_batch_from(&entries, local);
+            assert_eq!(report.accepted, entries.len(), "{report:?}");
+            for expected in [b"aaaa", b"bbbb", b"cccc"] {
+                let mut reply = [0; 8];
+                let (len, actual) = v4.recv_from(&mut reply).await.unwrap();
+                assert_eq!(&reply[..len], expected);
+                assert_eq!(actual, local);
+            }
+        }
     }
 }
 
