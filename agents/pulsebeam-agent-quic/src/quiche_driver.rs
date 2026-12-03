@@ -1,17 +1,76 @@
 //! One PulseBeam QUIC connection. The caller owns UDP, CID routing and TLS
 //! credentials; no socket, task or runtime is stored here.
 
-use std::{fmt, net::SocketAddr, time::Instant};
+use std::{
+    cell::Cell, collections::VecDeque, fmt, net::SocketAddr, ops::Range, sync::Weak, time::Instant,
+};
 
 use boring::ssl::{SslContextBuilder, SslOptions, SslSessionCacheMode};
+use quiche::{BufFactory, BufSplit, RecvInfo, SendInfo};
 pub use quiche::{ConnectionError, ConnectionId, Error};
-use quiche::{RecvInfo, SendInfo};
 
 use crate::transport::{ALPN, APPLICATION_DATAGRAM_BYTES, CONTROL_WINDOW, UDP_PAYLOAD_BYTES};
 
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
 const CONTROL_STREAM: u64 = 0;
 const DATAGRAM_QUEUE: usize = 8;
+
+// An admitted stream range retains a strong reference in quiche until the
+// bytes are ACKed or discarded. Packetization and loss recovery keep that
+// buffer; a weak reference is a release witness, not a send receipt.
+#[expect(
+    clippy::disallowed_types,
+    reason = "Immutable stream storage and its release witness stay inside one movable QUIC owner"
+)]
+type StreamBytes = std::sync::Arc<[u8]>;
+
+#[derive(Clone, Debug)]
+struct StreamBuffer {
+    bytes: StreamBytes,
+    range: Range<usize>,
+}
+
+impl StreamBuffer {
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            bytes: StreamBytes::from(bytes),
+            range: 0..bytes.len(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for StreamBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.get(self.range.clone()).unwrap_or_default()
+    }
+}
+
+impl BufSplit for StreamBuffer {
+    fn split_at(&mut self, at: usize) -> Self {
+        let middle = self.range.start.saturating_add(at).min(self.range.end);
+        let end = std::mem::replace(&mut self.range.end, middle);
+        Self {
+            bytes: self.bytes.clone(),
+            range: middle..end,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Buffers;
+
+impl BufFactory for Buffers {
+    type Buf = StreamBuffer;
+    type DgramBuf = Vec<u8>;
+
+    fn buf_from_slice(bytes: &[u8]) -> Self::Buf {
+        StreamBuffer::new(bytes)
+    }
+
+    fn dgram_buf_from_slice(bytes: &[u8]) -> Self::DgramBuf {
+        bytes.to_vec()
+    }
+}
 
 pub struct ClientConfig(quiche::Config);
 pub struct ServerConfig(quiche::Config);
@@ -108,11 +167,21 @@ pub enum Output<'a> {
     Invalidated(OutputId),
 }
 
-struct Pending {
+struct Pending<A> {
     id: OutputId,
     len: usize,
     info: SendInfo,
     close: bool,
+    datagrams: [Option<A>; DATAGRAM_QUEUE],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputCutoff {
+    /// No later submission can carry an image denied by the check.
+    Enforced,
+    /// Separation could not be proved. The driver is inert and its owner must
+    /// retire the association, including its routes and application resources.
+    AssociationRetired,
 }
 
 /// Movable, single-owner QUIC state, including one fixed-size prepared output
@@ -124,14 +193,20 @@ struct Pending {
 /// waiting on `next_deadline` for pacing and on socket readiness after `Blocked`.
 /// An asynchronous sender must not offer the same ID twice while its receipt is
 /// outstanding, and must enforce its own source binding and final TX cutoff.
-pub struct ConnectionDriver {
-    conn: quiche::Connection,
+pub struct ConnectionDriver<A = ()> {
+    conn: quiche::Connection<Buffers>,
     bytes: [u8; MTU],
-    pending: Option<Pending>,
+    pending: Option<Pending<A>>,
+    datagrams: VecDeque<Option<A>>,
+    // Stock quiche does not report which stream ranges contributed to each
+    // image. Keep the original authority until the buffer is released. If a
+    // live range is revoked, the entire association must be retired.
+    stream: Vec<(A, Weak<[u8]>)>,
+    retired: bool,
     last_id: u64,
 }
 
-impl ConnectionDriver {
+impl<A> ConnectionDriver<A> {
     pub fn connect(
         config: &mut ClientConfig,
         server_name: &str,
@@ -143,7 +218,14 @@ impl ConnectionDriver {
         if server_name.is_empty() {
             return Err(Error::InvalidState);
         }
-        quiche::connect(Some(server_name), source_id, local, peer, &mut config.0).map(Self::new)
+        quiche::connect_with_buffer_factory(
+            Some(server_name),
+            source_id,
+            local,
+            peer,
+            &mut config.0,
+        )
+        .map(Self::new)
     }
 
     /// Start with the destination CID from the authenticated HTTPS placement.
@@ -162,7 +244,7 @@ impl ConnectionDriver {
         {
             return Err(Error::InvalidState);
         }
-        quiche::connect_with_dcid(
+        quiche::connect_with_dcid_and_buffer_factory(
             Some(server_name),
             source_id,
             initial_destination_id,
@@ -185,7 +267,7 @@ impl ConnectionDriver {
     ) -> Result<Self, Error> {
         check_cid(source_id)?;
         config.0.set_stateless_reset_token(reset_token);
-        quiche::accept(
+        quiche::accept_with_buf_factory(
             source_id,
             original_destination_id,
             local,
@@ -195,11 +277,14 @@ impl ConnectionDriver {
         .map(Self::new)
     }
 
-    fn new(conn: quiche::Connection) -> Self {
+    fn new(conn: quiche::Connection<Buffers>) -> Self {
         Self {
             conn,
             bytes: [0; MTU],
             pending: None,
+            datagrams: VecDeque::new(),
+            stream: Vec::new(),
+            retired: false,
             last_id: 0,
         }
     }
@@ -212,7 +297,7 @@ impl ConnectionDriver {
         from: SocketAddr,
         to: SocketAddr,
     ) -> Result<usize, Error> {
-        if payload.len() > MTU {
+        if self.retired || payload.len() > MTU {
             return Err(Error::Done);
         }
         self.conn.recv(payload, RecvInfo { from, to })
@@ -227,12 +312,35 @@ impl ConnectionDriver {
     /// Restrict generation to an available bound local socket, e.g. after
     /// client source migration closes the old socket.
     pub fn prepare_output_on(&mut self, local: Option<SocketAddr>) -> Result<(), Error> {
-        if self.pending.is_some() {
+        if self.retired || self.pending.is_some() {
             return Ok(());
         }
         let id = self.last_id.checked_add(1).ok_or(Error::InvalidState)?;
         let close = self.conn.local_error().is_some();
-        match self.conn.send_on_path(&mut self.bytes, local, None) {
+        let before = (!self.datagrams.is_empty()).then(|| self.conn.stats().dgram_sent);
+        let sealed = self.conn.send_on_path(&mut self.bytes, local, None);
+        // quiche 0.30.1 emits DATAGRAMs from the FIFO front. Only use that
+        // correspondence if every removal is accounted for by a frame emitted
+        // in this send call. A silent MTU purge (or a partial/error seal) is
+        // ambiguous, so fail closed rather than shifting the authority queue.
+        let emitted = before.map_or(Some(0), |before| {
+            self.conn.stats().dgram_sent.checked_sub(before)
+        });
+        let Some(emitted) = emitted else {
+            self.retire();
+            return Err(Error::InvalidState);
+        };
+        if self
+            .datagrams
+            .len()
+            .checked_sub(self.conn.dgram_send_queue_len())
+            != Some(emitted)
+            || (sealed.is_err() && emitted != 0)
+        {
+            self.retire();
+            return Err(Error::InvalidState);
+        }
+        match sealed {
             Ok((len, info)) => {
                 self.last_id = id;
                 self.pending = Some(Pending {
@@ -240,6 +348,13 @@ impl ConnectionDriver {
                     len,
                     info,
                     close,
+                    datagrams: std::array::from_fn(|i| {
+                        if i < emitted {
+                            self.datagrams.pop_front().flatten()
+                        } else {
+                            None
+                        }
+                    }),
                 });
                 Ok(())
             }
@@ -273,7 +388,7 @@ impl ConnectionDriver {
         })
     }
 
-    fn invalidated(&self, packet: &Pending) -> bool {
+    fn invalidated(&self, packet: &Pending<A>) -> bool {
         self.conn.is_closed()
             || self.conn.peer_error().is_some()
             || (!packet.close && self.conn.local_error().is_some())
@@ -296,8 +411,97 @@ impl ConnectionDriver {
         Ok(())
     }
 
+    /// Enforce the owner's current authorization before sealing or submitting.
+    /// This is synchronous with this driver's UDP owner, not a claim about
+    /// datagrams already accepted by the kernel. A sealed UDP image is atomic:
+    /// any denied contributor cancels the entire image, even while paced or
+    /// blocked. Reliable stream bytes cannot safely be retained after cutoff.
+    pub fn fence_output(&mut self, mut live: impl FnMut(&A) -> bool) -> OutputCutoff {
+        // A held wire image may contain bytes acknowledged since sealing
+        // (e.g. a retransmission). Keep the release witnesses until that
+        // image is resolved, too.
+        if self.pending.is_none() {
+            self.stream.retain(|(_, bytes)| bytes.strong_count() != 0);
+        }
+        if self.retired || self.stream.iter().any(|(authority, _)| !live(authority)) {
+            self.retire();
+            return OutputCutoff::AssociationRetired;
+        }
+        if self.pending.as_ref().is_some_and(|packet| {
+            packet
+                .datagrams
+                .iter()
+                .flatten()
+                .any(|authority| !live(authority))
+        }) {
+            self.pending = None;
+        }
+        // The quiche purge API uses FIFO VecDeque::retain. Match positions,
+        // not payload equality: identical bytes can have different owners.
+        let keep: [bool; DATAGRAM_QUEUE] = std::array::from_fn(|i| {
+            self.datagrams
+                .get(i)
+                .is_none_or(|tag| tag.as_ref().is_none_or(&mut live))
+        });
+        if keep.contains(&false) {
+            let index = Cell::new(0usize);
+            self.conn.dgram_purge_outgoing(|_| {
+                let i = index.get();
+                index.set(i.saturating_add(1));
+                !keep.get(i).copied().unwrap_or(false)
+            });
+            if index.get() != self.datagrams.len() {
+                self.retire();
+                return OutputCutoff::AssociationRetired;
+            }
+            let mut i = 0usize;
+            self.datagrams.retain(|_| {
+                let retain = keep.get(i).copied().unwrap_or(false);
+                i = i.saturating_add(1);
+                retain
+            });
+        }
+        OutputCutoff::Enforced
+    }
+
+    /// Gate the exact image at the synchronous physical submit boundary. A
+    /// blocked retry re-enters this gate; there is no transferable send permit.
+    pub fn submit_output<T>(
+        &mut self,
+        live: impl FnMut(&A) -> bool,
+        submit: impl FnOnce(PreparedDatagram<'_>) -> (Submission, T),
+    ) -> Option<T> {
+        self.fence_output(live);
+        match self.output() {
+            Output::Ready(packet) => {
+                let id = packet.id;
+                let (receipt, result) = submit(packet);
+                // Same exclusive slot, no await and no loan past the call.
+                debug_assert!(self.pending.as_ref().is_some_and(|packet| packet.id == id));
+                if receipt != Submission::Blocked {
+                    self.pending = None;
+                }
+                Some(result)
+            }
+            Output::Invalidated(_) => {
+                self.pending = None;
+                None
+            }
+            Output::Empty | Output::Paced { .. } => None,
+        }
+    }
+
+    pub fn retire(&mut self) {
+        self.retired = true;
+        self.pending = None;
+        self.datagrams.clear();
+        self.stream.clear();
+    }
+
     pub fn quic_deadline(&self) -> Option<Instant> {
-        self.conn.timeout_instant()
+        (!self.retired)
+            .then(|| self.conn.timeout_instant())
+            .flatten()
     }
 
     /// Earliest protocol timeout or future pacing release. Ready, blocked or
@@ -324,7 +528,8 @@ impl ConnectionDriver {
     /// Handshake complete and not closing. Application admission/authorization
     /// remains with the caller; this is not a client HANDSHAKE_DONE signal.
     pub fn is_established(&self) -> bool {
-        self.conn.is_established()
+        !self.retired
+            && self.conn.is_established()
             && !self.conn.is_in_early_data()
             && !self.conn.is_draining()
             && !self.conn.is_closed()
@@ -345,11 +550,11 @@ impl ConnectionDriver {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.conn.is_closed()
+        self.retired || self.conn.is_closed()
     }
 
     pub fn is_closing(&self) -> bool {
-        self.conn.is_closed() || self.conn.is_draining() || self.conn.local_error().is_some()
+        self.is_closed() || self.conn.is_draining() || self.conn.local_error().is_some()
     }
 
     pub fn control_readable(&self) -> bool {
@@ -364,8 +569,29 @@ impl ConnectionDriver {
     /// partial-write offsets. A peer stop closes the connection; there is no
     /// way to open a replacement control stream.
     pub fn write_control(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        self.write_control_authorized(bytes, None)
+    }
+
+    pub fn write_control_authorized(
+        &mut self,
+        bytes: &[u8],
+        authority: Option<A>,
+    ) -> Result<usize, Error> {
         self.require_established()?;
-        let result = self.conn.stream_send(CONTROL_STREAM, bytes, false);
+        let result = if let Some(authority) = authority {
+            let buf = StreamBuffer::new(bytes);
+            let witness = StreamBytes::downgrade(&buf.bytes);
+            self.conn
+                .stream_send_zc(CONTROL_STREAM, buf, false)
+                .map(|(written, _)| {
+                    if written != 0 {
+                        self.stream.push((authority, witness));
+                    }
+                    written
+                })
+        } else {
+            self.conn.stream_send(CONTROL_STREAM, bytes, false)
+        };
         if matches!(result, Err(Error::StreamStopped(_))) {
             self.close(true, 0, &[])?;
         }
@@ -393,11 +619,29 @@ impl ConnectionDriver {
     }
 
     pub fn send_datagram(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.send_datagram_authorized(bytes, None)
+    }
+
+    pub fn send_datagram_authorized(
+        &mut self,
+        bytes: &[u8],
+        authority: Option<A>,
+    ) -> Result<(), Error> {
         self.require_established()?;
         if bytes.len() > APPLICATION_DATAGRAM_BYTES {
             return Err(Error::BufferTooShort);
         }
-        self.conn.dgram_send(bytes)
+        let result = self.conn.dgram_send(bytes);
+        if result.is_ok() {
+            self.datagrams.push_back(authority);
+        }
+        if self.datagrams.len() != self.conn.dgram_send_queue_len()
+            || self.datagrams.len() > DATAGRAM_QUEUE
+        {
+            self.retire();
+            return Err(Error::InvalidState);
+        }
+        result
     }
 
     /// Drop peer DATAGRAMs above the profile cap. A short caller buffer does
@@ -499,6 +743,23 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn paced_output_is_cut_off_without_waiting_for_its_release() {
+        let mut conn = client();
+        conn.prepare_output().unwrap();
+        let packet = conn.pending.as_mut().unwrap();
+        let id = packet.id;
+        packet.datagrams[0] = Some(());
+        packet.info.at = packet.info.at.checked_add(Duration::from_secs(60)).unwrap();
+        assert!(matches!(conn.output(), Output::Paced { .. }));
+        assert_eq!(conn.fence_output(|_| false), OutputCutoff::Enforced);
+        assert!(matches!(conn.output(), Output::Empty));
+        assert_eq!(
+            conn.settle_output(id, Submission::Cancelled),
+            Err(OutputMismatch)
+        );
     }
 
     #[test]

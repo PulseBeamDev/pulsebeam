@@ -14,8 +14,8 @@ use crate::{
     data_bindings::FabricOffer,
     frame::{Direction, Kind, Phase},
     quiche_driver::{
-        ConnectionDriver, ConnectionId, Error as QuicError, Output, OutputId, OutputMismatch,
-        ServerConfig, Submission,
+        ConnectionDriver, ConnectionId, Error as QuicError, Output, OutputCutoff, OutputId,
+        OutputMismatch, PreparedDatagram, ServerConfig, Submission,
     },
     quiche_edge::{EdgeError, Route, ServerCid, ServerEdge, ValidatedInitial},
     records::{Admit, Datagram, decode_admit_result},
@@ -60,9 +60,10 @@ struct Candidate {
     deadline: Instant,
 }
 
-pub struct ServerAssociation {
-    driver: ConnectionDriver,
+pub struct ServerAssociation<A = ()> {
+    driver: ConnectionDriver<A>,
     control: ControlFrames,
+    control_authority: Option<A>,
     route: Route,
     candidate: Option<Candidate>,
     admission: Admission,
@@ -71,7 +72,7 @@ pub struct ServerAssociation {
     closing: bool,
 }
 
-impl ServerAssociation {
+impl<A: Copy + Eq> ServerAssociation<A> {
     /// Consume the exact Initial validated by the edge, registering its first
     /// server CID for `target`. The edge and its routing table stay with the
     /// caller; the association owns neither them nor a socket.
@@ -87,13 +88,14 @@ impl ServerAssociation {
             .ok_or(StartError::InvalidDeadline)?;
         let route = proof.route();
         let (cid, driver) = edge
-            .admit(now, proof, target, config)
+            .admit_authorized(now, proof, target, config)
             .map_err(StartError::Edge)?;
         Ok((
             cid,
             Self {
                 driver,
                 control: ControlFrames::new(Direction::Server),
+                control_authority: None,
                 route,
                 candidate: None,
                 admission: Admission::Awaiting,
@@ -114,7 +116,10 @@ impl ServerAssociation {
     /// The listener must make that selection before calling this method. The
     /// ingress identity and local destination stay fixed during peer rebinding.
     pub fn receive(&mut self, now: Instant, route: Route, packet: &mut [u8]) {
-        if route.ingress != self.route.ingress || route.local != self.route.local {
+        if self.driver.is_closed()
+            || route.ingress != self.route.ingress
+            || route.local != self.route.local
+        {
             return;
         }
         let alternate = route.peer != self.route.peer;
@@ -242,7 +247,12 @@ impl ServerAssociation {
         self.peer_fabric
     }
 
-    pub fn offer_control(&mut self, kind: Kind, bytes: &[u8]) -> Result<(), ControlError> {
+    pub fn offer_control_authorized(
+        &mut self,
+        kind: Kind,
+        bytes: &[u8],
+        authority: Option<A>,
+    ) -> Result<(), ControlError> {
         if !self.application_ready() {
             return Err(ControlError::Backpressure);
         }
@@ -258,7 +268,9 @@ impl ServerAssociation {
             Admission::WritingResult { .. } => Err(ControlError::Backpressure),
             Admission::Admitted => self.control.offer(kind, bytes, Phase::Admitted),
             _ => Err(ControlError::StreamWrite),
-        }
+        }?;
+        self.control_authority = authority;
+        Ok(())
     }
 
     pub fn control_readable(&self) -> bool {
@@ -284,7 +296,12 @@ impl ServerAssociation {
         if !self.application_ready() {
             return Ok(Write::Pending);
         }
-        let write = self.control.write(&mut self.driver, now)?;
+        let write = self
+            .control
+            .write_authorized(&mut self.driver, now, self.control_authority)?;
+        if matches!(write, Write::Admitted { .. }) {
+            self.control_authority = None;
+        }
         if matches!(
             write,
             Write::Admitted {
@@ -312,22 +329,27 @@ impl ServerAssociation {
         true
     }
 
-    pub fn offer_datagram(&mut self, datagram: Datagram<'_>) -> Result<(), DatagramAdmission> {
+    pub fn offer_datagram_authorized(
+        &mut self,
+        datagram: Datagram<'_>,
+        authority: A,
+    ) -> Result<(), DatagramAdmission> {
         let bytes = datagram
             .encode(APPLICATION_DATAGRAM_BYTES)
             .map_err(|_| DatagramAdmission::Size)?;
-        self.offer_payload(&bytes)
+        self.offer_payload(&bytes, authority)
     }
 
-    pub fn offer_packet(
+    pub fn offer_packet_authorized(
         &mut self,
         sender: &mut framing::Sender,
         now: Instant,
+        authority: A,
     ) -> Result<framing::SendProgress, framing::SendError> {
-        sender.offer_with(now, |bytes| self.offer_payload(bytes))
+        sender.offer_with(now, |bytes| self.offer_payload(bytes, authority))
     }
 
-    fn offer_payload(&mut self, bytes: &[u8]) -> Result<(), DatagramAdmission> {
+    fn offer_payload(&mut self, bytes: &[u8], authority: A) -> Result<(), DatagramAdmission> {
         if self.admission != Admission::Admitted
             || !self.application_ready()
             || self.driver.datagram_send_pending()
@@ -338,11 +360,13 @@ impl ServerAssociation {
         if bytes.is_empty() || bytes.len() > APPLICATION_DATAGRAM_BYTES {
             return Err(DatagramAdmission::Size);
         }
-        self.driver.send_datagram(bytes).map_err(|err| match err {
-            QuicError::Done => DatagramAdmission::Full,
-            QuicError::BufferTooShort => DatagramAdmission::Size,
-            _ => DatagramAdmission::Unsupported,
-        })
+        self.driver
+            .send_datagram_authorized(bytes, Some(authority))
+            .map_err(|err| match err {
+                QuicError::Done => DatagramAdmission::Full,
+                QuicError::BufferTooShort => DatagramAdmission::Size,
+                _ => DatagramAdmission::Unsupported,
+            })
     }
 
     pub fn read_native_datagram<T>(
@@ -412,6 +436,40 @@ impl ServerAssociation {
         self.driver.prepare_output()
     }
 
+    /// Enforce before writing queued control or sealing a new image. A staged
+    /// control record may be partially admitted and cannot be spliced out of
+    /// the only control stream.
+    pub fn fence_output(&mut self, mut live: impl FnMut(A) -> bool) -> OutputCutoff {
+        if self
+            .control_authority
+            .is_some_and(|authority| !live(authority))
+        {
+            self.retire_output();
+            return OutputCutoff::AssociationRetired;
+        }
+        self.driver.fence_output(|tag| live(*tag))
+    }
+
+    pub fn retire_output(&mut self) {
+        self.closing = true;
+        self.driver.retire();
+    }
+
+    pub fn submit_output<T>(
+        &mut self,
+        mut live: impl FnMut(A) -> bool,
+        submit: impl FnOnce(PreparedDatagram<'_>) -> (Submission, T),
+    ) -> Option<T> {
+        if self
+            .control_authority
+            .is_some_and(|authority| !live(authority))
+        {
+            self.retire_output();
+            return None;
+        }
+        self.driver.submit_output(|tag| live(*tag), submit)
+    }
+
     pub fn output(&self) -> Output<'_> {
         self.driver.output()
     }
@@ -447,5 +505,23 @@ impl ServerAssociation {
         target: T,
     ) -> Result<ServerCid, EdgeError> {
         edge.issue_alias(anchor, target, &mut self.driver)
+    }
+}
+
+impl ServerAssociation {
+    pub fn offer_control(&mut self, kind: Kind, bytes: &[u8]) -> Result<(), ControlError> {
+        self.offer_control_authorized(kind, bytes, None)
+    }
+
+    pub fn offer_datagram(&mut self, datagram: Datagram<'_>) -> Result<(), DatagramAdmission> {
+        self.offer_datagram_authorized(datagram, ())
+    }
+
+    pub fn offer_packet(
+        &mut self,
+        sender: &mut framing::Sender,
+        now: Instant,
+    ) -> Result<framing::SendProgress, framing::SendError> {
+        self.offer_packet_authorized(sender, now, ())
     }
 }

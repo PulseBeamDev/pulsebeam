@@ -648,7 +648,7 @@ impl ShardWorker {
 
     pub(crate) fn enable_quic(
         &mut self,
-        ingress: super::quic::ingress::Ingress,
+        ingress: super::quic::ingress::Ingress<super::quic::OutputAuthority>,
         controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
     ) {
         self.quic_routes = Some(ingress.routes().clone());
@@ -833,14 +833,21 @@ impl ShardWorker {
             self.tick_budget_hit("commands");
         }
         let quic = &mut self.quic;
-        if self.core.apply_updates_with_retirement(
-            SHARD_UPDATE_OP_BUDGET,
-            |connection, transport| {
+        if self
+            .core
+            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |execution, update| {
                 if let Some(quic) = quic {
-                    quic.retire(connection, transport, now);
+                    match update {
+                        super::updates::QuicUpdate::Retire(connection, transport) => {
+                            quic.retire(connection, transport, now);
+                        }
+                        super::updates::QuicUpdate::FenceOutput => {
+                            quic.fence_output(now, execution);
+                        }
+                    }
                 }
-            },
-        ) >= SHARD_UPDATE_OP_BUDGET
+            })
+            >= SHARD_UPDATE_OP_BUDGET
         {
             self.tick_budget_hit("shard_update");
         }

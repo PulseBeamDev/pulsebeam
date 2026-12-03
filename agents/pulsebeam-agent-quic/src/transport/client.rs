@@ -4,7 +4,9 @@ use boring::rand::rand_bytes;
 use pulsebeam_udp::{ReceivedDatagram, SendStop, UdpSocket};
 
 use crate::{
-    quiche_driver::{ClientConfig, ConnectionDriver, ConnectionId, Error, Output, Submission},
+    quiche_driver::{
+        ClientConfig, ConnectionDriver, ConnectionId, Error, Output, OutputCutoff, Submission,
+    },
     quiche_edge::dispatch::PlacementCid,
     records::Datagram,
 };
@@ -25,11 +27,11 @@ pub enum StartError {
 }
 
 /// The native client UDP and application adapter for a single quiche owner.
-pub struct ClientTransport {
-    connection: ConnectionDriver,
+pub struct ClientTransport<A = ()> {
+    connection: ConnectionDriver<A>,
 }
 
-impl ClientTransport {
+impl<A> ClientTransport<A> {
     pub fn connect(
         tls: &ClientTls,
         local: SocketAddr,
@@ -53,7 +55,7 @@ impl ClientTransport {
         Ok(Self { connection })
     }
 
-    pub fn connection(&mut self) -> &mut ConnectionDriver {
+    pub fn connection(&mut self) -> &mut ConnectionDriver<A> {
         &mut self.connection
     }
 
@@ -62,22 +64,27 @@ impl ClientTransport {
     }
 
     /// The association owner must resolve the accepted binding before offering payload.
-    pub fn offer_datagram(&mut self, datagram: Datagram<'_>) -> Result<(), DatagramAdmission> {
+    pub fn offer_datagram_authorized(
+        &mut self,
+        datagram: Datagram<'_>,
+        authority: A,
+    ) -> Result<(), DatagramAdmission> {
         let bytes = datagram
             .encode(APPLICATION_DATAGRAM_BYTES)
             .map_err(|_| DatagramAdmission::Size)?;
-        self.offer(&bytes)
+        self.offer(&bytes, authority)
     }
 
-    pub fn offer_packet(
+    pub fn offer_packet_authorized(
         &mut self,
         sender: &mut framing::Sender,
         now: Instant,
+        authority: A,
     ) -> Result<framing::SendProgress, framing::SendError> {
-        sender.offer_with(now, |bytes| self.offer(bytes))
+        sender.offer_with(now, |bytes| self.offer(bytes, authority))
     }
 
-    fn offer(&mut self, bytes: &[u8]) -> Result<(), DatagramAdmission> {
+    fn offer(&mut self, bytes: &[u8], authority: A) -> Result<(), DatagramAdmission> {
         datagram_capacity(self.datagram_limit())?;
         if bytes.is_empty() || bytes.len() > APPLICATION_DATAGRAM_BYTES {
             return Err(DatagramAdmission::Size);
@@ -88,7 +95,7 @@ impl ClientTransport {
             return Err(DatagramAdmission::Full);
         }
         self.connection
-            .send_datagram(bytes)
+            .send_datagram_authorized(bytes, Some(authority))
             .map_err(|error| match error {
                 Error::Done => DatagramAdmission::Full,
                 Error::BufferTooShort => DatagramAdmission::Size,
@@ -154,8 +161,17 @@ impl ClientTransport {
             .map_err(io::Error::other)
     }
 
+    pub fn fence_output(&mut self, live: impl FnMut(&A) -> bool) -> OutputCutoff {
+        self.connection.fence_output(live)
+    }
+
     /// Try a single nonblocking send. No UDP loan spans an await.
-    pub fn flush(&mut self, socket: &mut UdpSocket) -> io::Result<Flush> {
+    pub fn flush_authorized(
+        &mut self,
+        socket: &mut UdpSocket,
+        mut live: impl FnMut(&A) -> bool,
+    ) -> io::Result<Flush> {
+        self.connection.fence_output(&mut live);
         if matches!(self.connection.output(), Output::Invalidated(_)) {
             self.cancel_output()?;
         }
@@ -164,36 +180,33 @@ impl ClientTransport {
         self.connection
             .prepare_output_on(Some(local))
             .map_err(io::Error::other)?;
-        let Output::Ready(packet) = self.connection.output() else {
-            return Ok(Flush::Empty);
-        };
-        let id = packet.id;
-        let (disposition, result) = if packet.from != local {
-            (
-                Submission::Cancelled,
-                Err(io::Error::other("invalid QUIC output source")),
-            )
-        } else {
-            let report = socket.try_send_one(packet.to, packet.payload, Some(local.ip()), false);
-            match (report.accepted, report.stop) {
-                (1, _) => (Submission::Submitted, Ok(Flush::Sent)),
-                (0, Some(SendStop::Blocked)) => (Submission::Blocked, Ok(Flush::Blocked)),
-                (0, Some(ref stop)) if stop.is_path_mtu_error() => {
-                    (Submission::Failed, Ok(Flush::PathMtu))
-                }
-                (0, Some(SendStop::Error(error))) => (Submission::Failed, Err(error)),
-                _ => (
-                    Submission::Failed,
-                    Err(io::Error::other(
-                        "UDP backend did not account for QUIC output",
-                    )),
-                ),
-            }
-        };
         self.connection
-            .settle_output(id, disposition)
-            .map_err(io::Error::other)?;
-        result
+            .submit_output(live, |packet| {
+                if packet.from != local {
+                    (
+                        Submission::Cancelled,
+                        Err(io::Error::other("invalid QUIC output source")),
+                    )
+                } else {
+                    let report =
+                        socket.try_send_one(packet.to, packet.payload, Some(local.ip()), false);
+                    match (report.accepted, report.stop) {
+                        (1, _) => (Submission::Submitted, Ok(Flush::Sent)),
+                        (0, Some(SendStop::Blocked)) => (Submission::Blocked, Ok(Flush::Blocked)),
+                        (0, Some(ref stop)) if stop.is_path_mtu_error() => {
+                            (Submission::Failed, Ok(Flush::PathMtu))
+                        }
+                        (0, Some(SendStop::Error(error))) => (Submission::Failed, Err(error)),
+                        _ => (
+                            Submission::Failed,
+                            Err(io::Error::other(
+                                "UDP backend did not account for QUIC output",
+                            )),
+                        ),
+                    }
+                }
+            })
+            .unwrap_or(Ok(Flush::Empty))
     }
 
     fn refresh_source_ids(&mut self) -> io::Result<()> {
@@ -212,5 +225,23 @@ impl ClientTransport {
             }
         }
         Ok(())
+    }
+}
+
+impl ClientTransport {
+    pub fn offer_datagram(&mut self, datagram: Datagram<'_>) -> Result<(), DatagramAdmission> {
+        self.offer_datagram_authorized(datagram, ())
+    }
+
+    pub fn offer_packet(
+        &mut self,
+        sender: &mut framing::Sender,
+        now: Instant,
+    ) -> Result<framing::SendProgress, framing::SendError> {
+        self.offer_packet_authorized(sender, now, ())
+    }
+
+    pub fn flush(&mut self, socket: &mut UdpSocket) -> io::Result<Flush> {
+        self.flush_authorized(socket, |_| true)
     }
 }

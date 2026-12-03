@@ -761,7 +761,7 @@ impl ShardCore {
     pub(super) fn take_quic_subscriber_control(
         &mut self,
         receiver: ParticipantHandle,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(crate::participant::data_fabric::SubscriberLease, Vec<u8>)> {
         use crate::shard::router::FabricOwner;
         use pulsebeam_proto::state::codec;
         let execution = &mut self.execution;
@@ -788,7 +788,7 @@ impl ShardCore {
                 && let Ok(frame) = lease.observation(record)
                 && let Ok(bytes) = codec::encode_data_control(&frame)
             {
-                return Some(bytes);
+                return Some((lease, bytes));
             }
         }
         None
@@ -982,19 +982,12 @@ impl ShardCore {
         transport: crate::route::NodeTransportAddress,
         association: std::num::NonZeroU64,
     ) -> Option<(super::participants::QuicGrant, u64)> {
-        let unix_now = self
-            .execution
-            .wall
-            .execution_time()
-            .wall
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        let grant =
-            self.execution
-                .registry
-                .quic_grant(connection, transport, association, unix_now)?;
-        Some((grant, unix_now))
+        self.execution
+            .current_quic_grant(connection, transport, association)
+    }
+
+    pub(super) fn quic_execution(&mut self) -> &mut ShardExecution {
+        &mut self.execution
     }
 
     pub(super) fn receive_quic_data_control(
@@ -1037,10 +1030,10 @@ impl ShardCore {
     pub(super) fn apply_updates_with_retirement(
         &mut self,
         budget: usize,
-        retire: impl FnMut(crate::entity::ConnectionId, crate::route::NodeTransportAddress),
+        quic_update: impl FnMut(&mut ShardExecution, super::updates::QuicUpdate),
     ) -> usize {
         self.updates
-            .apply_with_retirement(&mut self.execution, budget, retire)
+            .apply_with_retirement(&mut self.execution, budget, quic_update)
     }
 
     #[cfg(test)]
@@ -1420,7 +1413,7 @@ impl ShardExecution {
         )
     }
 
-    fn quic_rtp_branch_live(
+    pub(super) fn quic_rtp_branch_live(
         &mut self,
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
@@ -3904,6 +3897,38 @@ impl ShardExecution {
         result
     }
 
+    pub(super) fn current_quic_grant(
+        &self,
+        connection: crate::entity::ConnectionId,
+        transport: crate::route::NodeTransportAddress,
+        association: std::num::NonZeroU64,
+    ) -> Option<(super::participants::QuicGrant, u64)> {
+        let now = self.fabric_unix_time()?;
+        Some((
+            self.registry
+                .quic_grant(connection, transport, association, now)?,
+            now,
+        ))
+    }
+
+    pub(super) fn quic_output_owner(
+        &self,
+        transport: crate::route::NodeTransportAddress,
+    ) -> Option<ParticipantHandle> {
+        self.registry.resolve_transport(transport)
+    }
+
+    pub(super) fn quic_receiver_output_live(
+        &self,
+        receiver: ParticipantHandle,
+        branch: FabricLocalBranch,
+        expected: Option<crate::participant::data_fabric::SubscriberLease>,
+    ) -> bool {
+        self.registry
+            .reliable_receiver(receiver, branch, self.fabric_unix_time())
+            .is_some_and(|lease| expected.is_none_or(|expected| lease == expected))
+    }
+
     fn fabric_unix_time(&self) -> Option<u64> {
         self.wall
             .execution_time()
@@ -3913,7 +3938,7 @@ impl ShardExecution {
             .map(|duration| duration.as_secs())
     }
 
-    fn fabric_publisher_authorized(
+    pub(super) fn fabric_publisher_authorized(
         &mut self,
         publisher: ParticipantHandle,
         source: FabricSourceHandle,

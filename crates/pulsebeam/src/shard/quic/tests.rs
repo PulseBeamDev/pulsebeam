@@ -13,7 +13,7 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-fn ingress(shard: ShardId, now: Instant) -> Ingress {
+fn ingress(shard: ShardId, now: Instant) -> Ingress<OutputAuthority> {
     let cert = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
     let tls = ServerTls::from_der([cert.cert.der()], &cert.signing_key.serialize_der()).unwrap();
     Ingress::new(&tls, shard, crate::quic_routes::QuicRoutes::new(), now).unwrap()
@@ -96,7 +96,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     );
     assert!(live_control.wake_endpoint());
 
-    // A delayed close for the old Noq handle runs after its route slot has
+    // A delayed close for the old QUIC handle runs after its route slot has
     // been used again. It emits the old identity and must leave the new owner.
     let mut events = VecDeque::new();
     QuicShard::closed(&mut quic.sessions, old_handle, &mut events, &mut core);
@@ -153,6 +153,43 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
 
     assert!(quic.native_ready(live_connection));
     assert!(live_control.wake_endpoint());
+    let old_authority = OutputAuthority {
+        revision: 1,
+        resource: OutputResource::Connection,
+    };
+    assert!(QuicShard::authorizes(
+        &quic.sessions,
+        live_handle,
+        old_authority,
+        now,
+        core.quic_execution()
+    ));
+    core.update_quic_grant(live_connection, 2, Some(300));
+    assert!(!QuicShard::authorizes(
+        &quic.sessions,
+        live_handle,
+        old_authority,
+        now,
+        core.quic_execution()
+    ));
+    let fresh_authority = OutputAuthority {
+        revision: 2,
+        ..old_authority
+    };
+    assert!(QuicShard::authorizes(
+        &quic.sessions,
+        live_handle,
+        fresh_authority,
+        now,
+        core.quic_execution()
+    ));
+    assert!(!QuicShard::authorizes(
+        &quic.sessions,
+        old_handle,
+        old_authority,
+        now,
+        core.quic_execution()
+    ));
     assert!(quic.authorization_result(live_connection, 2, Some(300)));
     assert_eq!(
         renewal_result(&quic.sessions[&live_handle]),

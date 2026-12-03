@@ -21,6 +21,11 @@ pub(crate) struct ShardUpdateApplication {
     pending_cutoff: Option<CutoffAcknowledgements>,
 }
 
+pub(super) enum QuicUpdate {
+    Retire(ConnectionId, crate::route::NodeTransportAddress),
+    FenceOutput,
+}
+
 struct CutoffAcknowledgements {
     writers: Vec<WriterRetirement>,
     wake: WriterRetirementWake,
@@ -59,7 +64,7 @@ impl ShardUpdateApplication {
         &mut self,
         execution: &mut ShardExecution,
         budget: usize,
-        mut retire: impl FnMut(ConnectionId, crate::route::NodeTransportAddress),
+        mut quic_update: impl FnMut(&mut ShardExecution, QuicUpdate),
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
@@ -138,7 +143,7 @@ impl ShardUpdateApplication {
                     address,
                 } = op
                 {
-                    retire(*connection, *address);
+                    quic_update(execution, QuicUpdate::Retire(*connection, *address));
                 }
                 self.apply_lifecycle_op(execution, op);
             }
@@ -204,6 +209,7 @@ impl ShardUpdateApplication {
                 execution.sample_viewer_projection(sample);
             }
             if !delta.cutoff_acks.is_empty() {
+                quic_update(execution, QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: execution.fence_tcp_writes(),
                     wake: Default::default(),

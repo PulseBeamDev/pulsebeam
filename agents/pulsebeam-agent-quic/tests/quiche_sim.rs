@@ -6,6 +6,7 @@ use std::{
     net::SocketAddr,
     rc::Rc,
     sync::mpsc::{self, Receiver, Sender},
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,10 +16,14 @@ use boring::{
     x509::{X509, X509VerifyError},
 };
 use pulsebeam_agent_quic::{
-    quiche_driver::{ClientConfig, ConnectionDriver, Output, ServerConfig, Submission},
+    quiche_driver::{
+        ClientConfig, ConnectionDriver, Output, OutputCutoff, ServerConfig, Submission,
+    },
     transport::{APPLICATION_DATAGRAM_BYTES, UDP_PAYLOAD_BYTES},
 };
-use pulsebeam_udp::{BindOptions, SendDatagram, UdpSocket};
+use pulsebeam_udp::{
+    BindOptions, Capabilities, Mode, SendDatagram, SendStop, UdpSocket, simulation,
+};
 use quiche::{ConnectionId, RecvInfo};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -257,8 +262,41 @@ fn submit(udp: &mut UdpSocket, from: SocketAddr, to: SocketAddr, payload: &[u8])
     assert!(report.stop.is_none(), "UDP send: {report:?}");
 }
 
+// Use the real UDP short-batch accounting with one available socket slot.
+// Only this capacity fault is simulated; the suffix is a real quiche seal.
+struct PrefixOnly(SocketAddr, bool);
+
+impl simulation::Io for PrefixOnly {
+    fn local_addr(&self) -> SocketAddr {
+        self.0
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            max_batch_messages: 2,
+            max_gso_segments: 1,
+            gro: false,
+        }
+    }
+    fn poll_readable(&self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+    fn writable(&self) -> simulation::Readiness<'_> {
+        Box::pin(std::future::pending())
+    }
+    fn receive(&mut self, _: &mut [u8]) -> io::Result<simulation::Metadata> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+    fn submit(&mut self, _: &SendDatagram<'_>) -> io::Result<()> {
+        if std::mem::replace(&mut self.1, true) {
+            Err(io::ErrorKind::WouldBlock.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 struct Peer {
-    conn: ConnectionDriver,
+    conn: ConnectionDriver<u8>,
     udp: UdpSocket,
     side: Side,
     trace: Trace,
@@ -292,6 +330,15 @@ impl Peer {
                 Output::Empty => return Ok(sent),
             }
         }
+    }
+
+    async fn pace(&mut self) -> Result {
+        self.conn.prepare_output()?;
+        if let Output::Paced { at, .. } = self.conn.output() {
+            tokio::time::sleep(at.saturating_duration_since(Instant::now())).await;
+        }
+        assert!(matches!(self.conn.output(), Output::Ready(_)));
+        Ok(())
     }
 
     fn recv(&mut self, packet: &mut [u8], info: RecvInfo) -> quiche::Result<usize> {
@@ -449,7 +496,7 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     );
     peer.conn.send_datagram(DATAGRAM)?;
     peer.conn.prepare_output()?;
-    let prepared_id = |conn: &ConnectionDriver| match conn.output() {
+    let prepared_id = |conn: &ConnectionDriver<u8>| match conn.output() {
         Output::Ready(packet) => Ok(packet.id),
         Output::Paced { id, .. } => Ok(id),
         _ => Err("no prepared output"),
@@ -471,6 +518,109 @@ async fn server(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     peer.expect_control(b"finish").await?;
     peer.send_control(b"ok")?;
     peer.flush().await?;
+    peer.expect_control(b"fence").await?;
+    // One quiche seal can contain two different application DATAGRAM owners.
+    // A blocked loan is still the original image, and revoking one contributor
+    // is not permission to send the other contributor's encrypted bytes.
+    peer.conn.send_datagram_authorized(b"revoked", Some(1))?;
+    peer.conn.send_datagram_authorized(b"co-sealed", Some(2))?;
+    peer.pace().await?;
+    assert!(
+        !peer.conn.datagram_send_pending(),
+        "expected both contributors in one image"
+    );
+    let mut options = BindOptions::new(peer.udp.local_addr());
+    options.mode = Mode::Batch;
+    let mut short =
+        simulation::from_io(options, Box::new(PrefixOnly(peer.udp.local_addr(), false)))?
+            .activate()?;
+    let id = peer
+        .conn
+        .submit_output(
+            |_| true,
+            |packet| {
+                let report = short.try_send_batch(&[
+                    SendDatagram {
+                        destination: packet.to,
+                        payload: b"unrelated prefix",
+                        gso_segment_size: None,
+                    },
+                    SendDatagram {
+                        destination: packet.to,
+                        payload: packet.payload,
+                        gso_segment_size: None,
+                    },
+                ]);
+                assert_eq!(report.accepted, 1);
+                assert!(matches!(report.stop, Some(SendStop::Blocked)));
+                (Submission::Blocked, packet.id)
+            },
+        )
+        .ok_or("missing mixed image at the short batch boundary")?;
+    assert_eq!(short.counters().submitted_datagrams, 1);
+    assert!(
+        peer.conn
+            .submit_output(|tag| *tag != 1, |_| (Submission::Failed, ()))
+            .is_none()
+    );
+    assert!(peer.conn.settle_output(id, Submission::Submitted).is_err());
+    // A denied unsealed DATAGRAM with identical bytes does not revoke its
+    // neighbour. Only the still-authorized occurrence reaches the peer.
+    peer.conn.send_datagram_authorized(b"fresh", Some(1))?;
+    peer.conn.send_datagram_authorized(b"fresh", Some(2))?;
+    assert_eq!(
+        peer.conn.fence_output(|tag| *tag != 1),
+        OutputCutoff::Enforced
+    );
+    peer.pace().await?;
+    peer.conn
+        .submit_output(
+            |tag| *tag != 1,
+            |packet| {
+                submit(&mut peer.udp, packet.from, packet.to, packet.payload);
+                (Submission::Submitted, ())
+            },
+        )
+        .ok_or("fresh authorized UDP submission")?;
+    peer.expect_control(b"fresh-ack").await?;
+
+    // Submit a real reliable stream packet to a partition, then let quiche's
+    // own loss timer prepare a retransmission. No peer ACK can clear the range.
+    turmoil::partition_oneway("server", "client");
+    assert_eq!(
+        peer.conn
+            .write_control_authorized(b"never deliver", Some(3))?,
+        13
+    );
+    peer.pace().await?;
+    peer.conn
+        .submit_output(
+            |_| true,
+            |packet| {
+                submit(&mut peer.udp, packet.from, packet.to, packet.payload);
+                (Submission::Submitted, ())
+            },
+        )
+        .ok_or("initial reliable submission")?;
+    let deadline = peer
+        .conn
+        .quic_deadline()
+        .ok_or("missing reliable timeout")?;
+    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+    assert!(peer.conn.on_timeout());
+    peer.pace().await?;
+    assert_eq!(
+        peer.conn.fence_output(|tag| *tag != 3),
+        OutputCutoff::AssociationRetired
+    );
+    turmoil::repair_oneway("server", "client");
+    assert!(
+        peer.conn
+            .write_control_authorized(b"fresh grant", Some(4))
+            .is_err()
+    );
+    peer.conn.prepare_output()?;
+    assert!(matches!(peer.conn.output(), Output::Empty));
     Ok(())
 }
 
@@ -630,6 +780,39 @@ async fn client(case: Case, credentials: Rc<Credentials>, trace: Trace) -> turmo
     peer.send_control(b"finish")?;
     peer.expect_control(b"ok").await?;
     peer.record(Event::RoundTripAfterMove);
+    peer.send_control(b"fence")?;
+    loop {
+        match peer.conn.read_datagram(&mut datagram) {
+            Ok(len) => {
+                assert_eq!(datagram.get(..len), Some(b"fresh".as_slice()));
+                break;
+            }
+            Err(quiche::Error::Done) => peer.pump().await?,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert_eq!(
+        peer.conn.read_datagram(&mut datagram),
+        Err(quiche::Error::Done)
+    );
+    peer.send_control(b"fresh-ack")?;
+    peer.flush().await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut packet = [0; MTU];
+    let deadline = Instant::now()
+        .checked_add(TICK)
+        .ok_or("invalid cutoff receive deadline")?;
+    while let Some((len, info)) = recv_until(&mut peer.udp, &mut packet, deadline).await? {
+        let received = peer.recv(
+            packet.get_mut(..len).ok_or("invalid UDP receive length")?,
+            info,
+        );
+        peer.check_recv(received);
+    }
+    assert_eq!(
+        peer.conn.read_control(&mut datagram),
+        Err(quiche::Error::Done)
+    );
     Ok(())
 }
 

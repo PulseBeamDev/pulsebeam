@@ -59,7 +59,7 @@ impl ClientAdmission {
         })
     }
 
-    pub fn has_buffered_control(&self, connection: &ConnectionDriver) -> bool {
+    pub fn has_buffered_control<A>(&self, connection: &ConnectionDriver<A>) -> bool {
         matches!(self.stage, Stage::Reading(_)) && connection.control_readable()
     }
 
@@ -72,9 +72,9 @@ impl ClientAdmission {
         }
     }
 
-    pub fn poll(
+    pub fn poll<A>(
         &mut self,
-        connection: &mut ConnectionDriver,
+        connection: &mut ConnectionDriver<A>,
         now: Instant,
     ) -> Result<Option<(Admission, ControlFrames)>, AdmissionError> {
         let mut stage = mem::replace(&mut self.stage, Stage::Finished);

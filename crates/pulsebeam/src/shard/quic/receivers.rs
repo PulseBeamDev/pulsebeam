@@ -11,7 +11,6 @@ use pulsebeam_agent_quic::{
     transport::{
         DatagramAdmission,
         framing::{SendProgress, Sender},
-        server::ServerAssociation as Association,
     },
 };
 use pulsebeam_core::{
@@ -28,7 +27,7 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{Fact, Installed, ShardEvent};
+use super::{Association, Fact, Installed, OutputAuthority, OutputResource, ShardEvent};
 use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,
@@ -86,7 +85,7 @@ struct RtpOutput {
     last_branch: Option<FabricLocalBranch>,
     packets: u32,
     octets: u32,
-    pending_report: Option<(Instant, RtcpSenderReport)>,
+    pending_report: Option<(Instant, RtcpSenderReport, OutputAuthority)>,
     last_report: Option<Instant>,
 }
 
@@ -108,6 +107,7 @@ struct RtpEvidenceKey {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputKey {
+    authority: OutputAuthority,
     branch: FabricLocalBranch,
     position: u64,
     repair: Option<RepairRequest>,
@@ -179,11 +179,18 @@ impl<T> FramedOutput<T> {
         peer: &mut Association,
         prepare: impl FnOnce(Agreement, &mut [u8]) -> Option<(usize, T)>,
     ) -> Result<T, OutputError> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(current, _)| *current != key)
+        if let Some((previous, _)) = &self.pending
+            && *previous != key
         {
+            if previous.authority != key.authority
+                && previous.branch == key.branch
+                && previous.position == key.position
+            {
+                // The same staged packet may already have slices in quiche
+                // and at the peer. Do not reframe it under a new grant.
+                peer.retire_output();
+                return Err(OutputError::Rejected);
+            }
             self.discard();
         }
         if self.pending.is_none() {
@@ -195,7 +202,7 @@ impl<T> FramedOutput<T> {
                 .map_err(|_| OutputError::Rejected)?;
             self.pending = Some((key, commit));
         }
-        let result = peer.offer_packet(&mut self.sender, now.into_std());
+        let result = peer.offer_packet_authorized(&mut self.sender, now.into_std(), key.authority);
         match result {
             Ok(SendProgress::Admitted) => self
                 .pending
@@ -217,7 +224,7 @@ impl<T> FramedOutput<T> {
 impl RtpOutput {
     fn offer(
         &mut self,
-        branch: FabricLocalBranch,
+        (branch, authority): (FabricLocalBranch, OutputAuthority),
         now: Instant,
         packet: PacketView<'_>,
         sequence: u64,
@@ -244,6 +251,7 @@ impl RtpOutput {
         }
         let position = evidence.output_position;
         let key = OutputKey {
+            authority,
             branch,
             position,
             repair: None,
@@ -363,6 +371,7 @@ impl RtpOutput {
                     packets: self.packets,
                     octets: self.octets,
                 },
+                authority,
             ));
         }
         self.admitted = Some(
@@ -372,19 +381,28 @@ impl RtpOutput {
         Ok(())
     }
 
-    fn poll_report(&mut self, binding: NonZeroU16, now: Instant, peer: &mut Association) -> bool {
-        let Some((sampled, report)) = self.pending_report else {
+    fn poll_report(
+        &mut self,
+        binding: NonZeroU16,
+        now: Instant,
+        peer: &mut Association,
+        current: OutputAuthority,
+    ) -> bool {
+        let Some((sampled, report, authority)) = self.pending_report else {
             return false;
         };
-        if now.saturating_duration_since(sampled) > Duration::from_secs(1) {
+        if authority != current || now.saturating_duration_since(sampled) > Duration::from_secs(1) {
             self.pending_report = None;
             return false;
         }
-        match peer.offer_datagram(Datagram {
-            kind: DatagramKind::Rtcp,
-            binding,
-            payload: &report.encode(),
-        }) {
+        match peer.offer_datagram_authorized(
+            Datagram {
+                kind: DatagramKind::Rtcp,
+                binding,
+                payload: &report.encode(),
+            },
+            authority,
+        ) {
             Err(DatagramAdmission::ControlTurn) => return true,
             Err(DatagramAdmission::Full) => return false,
             Ok(()) => self.last_report = Some(now),
@@ -607,6 +625,7 @@ impl Installed {
         scope: crate::participant::policy::ExecutionScope,
         core: &mut ShardCore,
         events: &mut VecDeque<ShardEvent>,
+        fence: impl FnOnce(&Self, &mut ShardCore),
     ) -> Option<bool> {
         let subscriber = self.subscribers.owned.get(&scope.binding)?;
         if subscriber.sequence > scope.sequence {
@@ -620,6 +639,7 @@ impl Installed {
         {
             core.retire_quic_data_branch(branch, receiver);
         }
+        fence(self, core);
         events.push_back(ShardEvent::OwnedSubscriptionRemoved {
             source_room: subscriber.source_room,
             subscriber: self.participant,
@@ -675,7 +695,23 @@ impl Installed {
         core.request_quic_receiver_refresh(receiver, branch);
     }
 
-    /// Commit the Fabric handoff only after Noq admits every frame.
+    pub(super) fn subscriber_output_live(
+        &self,
+        reference: u64,
+        sequence: u64,
+        branch: FabricLocalBranch,
+    ) -> bool {
+        self.subscribers
+            .owned
+            .get(&reference)
+            .is_some_and(|subscriber| {
+                subscriber.execution.enabled
+                    && subscriber.sequence == sequence
+                    && subscriber.branch == Some(branch)
+            })
+    }
+
+    /// Commit the Fabric handoff only after quiche admits every frame.
     pub(super) fn poll_data_output(
         &mut self,
         association: NonZeroU64,
@@ -683,13 +719,9 @@ impl Installed {
         core: &mut ShardCore,
         now: Instant,
     ) -> bool {
-        if self.handoff.execution_stopped()
-            || core
-                .current_quic_grant(self.connection, self.transport, association)
-                .is_none()
-        {
+        let Some(revision) = self.output_revision(association, core) else {
             return false;
-        }
+        };
         let Some(receiver) = core.quic_owner_handle(self.transport) else {
             return false;
         };
@@ -761,6 +793,15 @@ impl Installed {
             let Some(branch) = subscriber.branch else {
                 continue;
             };
+            let authority = OutputAuthority {
+                revision,
+                resource: OutputResource::Subscriber {
+                    reference,
+                    sequence: subscriber.sequence,
+                    branch,
+                    reliable: matches!(subscriber.binding, PayloadBinding::Data(binding) if binding.format.delivery() == Delivery::Reliable),
+                },
+            };
             let (capture_clock, wire) = match &mut subscriber.payload {
                 SubscriberPayload::Data {
                     capture_clock,
@@ -774,14 +815,26 @@ impl Installed {
                         {
                             output.pending_report = None;
                         } else {
-                            retry |= output.poll_report(subscriber.binding.binding_id(), now, peer);
+                            retry |= output.poll_report(
+                                subscriber.binding.binding_id(),
+                                now,
+                                peer,
+                                authority,
+                            );
                         }
                     }
                     let mut rejected_filtered = false;
                     let handoff =
                         core.admit_quic_rtp(branch, receiver, now, |sequence, packet, evidence| {
                             let filtered = matches!(evidence.mode, output::Mode::Filtered(_));
-                            match output.offer(branch, now, packet, sequence, evidence, peer) {
+                            match output.offer(
+                                (branch, authority),
+                                now,
+                                packet,
+                                sequence,
+                                evidence,
+                                peer,
+                            ) {
                                 Ok(()) => Ok(()),
                                 Err(OutputError::Rejected) => {
                                     output.wire.discard();
@@ -830,6 +883,7 @@ impl Installed {
                 binding.format.delivery() == Delivery::Reliable,
                 |position, packet, repair| {
                     let key = OutputKey {
+                        authority,
                         branch,
                         position,
                         repair,

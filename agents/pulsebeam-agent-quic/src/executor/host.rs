@@ -36,7 +36,7 @@ use crate::{
 };
 
 use super::{
-    Event, ReceiveBinding,
+    Event, OutputAuthority, ReceiveBinding,
     rtp::{Binding, Publication, Receive, ReceivedPacket, SendPacket, SendPacketError},
     timed,
     udp::{OpenError, UdpAssociation},
@@ -644,11 +644,18 @@ impl Agent {
             .find(|socket| socket.generation() == publication.binding.generation)
             .ok_or(SendPacketError::NotReady)?;
         socket
-            .offer_media(Datagram {
-                kind: DatagramKind::Rtcp,
-                binding: publication.binding.id,
-                payload: &report.encode(),
-            })
+            .offer_media(
+                Datagram {
+                    kind: DatagramKind::Rtcp,
+                    binding: publication.binding.id,
+                    payload: &report.encode(),
+                },
+                OutputAuthority::Publisher {
+                    kind: publication.kind,
+                    track: publication.track_id.as_str().into(),
+                    binding: publication.binding.id,
+                },
+            )
             .map_err(SendPacketError::Datagram)
     }
 
@@ -764,7 +771,15 @@ impl Agent {
             .start(now, Box::from(bytes))
             .map_err(media_send_error)?;
         match socket
-            .offer_media_packet(&mut sender.framer, now)
+            .offer_media_packet(
+                &mut sender.framer,
+                now,
+                OutputAuthority::Publisher {
+                    kind,
+                    track: track_id.into(),
+                    binding,
+                },
+            )
             .map_err(media_send_error)?
         {
             SendProgress::Admitted | SendProgress::Partial => {
@@ -798,10 +813,10 @@ impl Agent {
     fn offer_pending_media(&mut self) -> Option<Generation> {
         self.retain_media_senders();
         let now = Instant::now().into_std();
-        for sender in self
+        for ((kind, track), sender) in self
             .media_senders
-            .values_mut()
-            .filter(|sender| sender.framer.is_pending())
+            .iter_mut()
+            .filter(|(_, sender)| sender.framer.is_pending())
         {
             let Some(socket) = self
                 .sockets
@@ -814,8 +829,15 @@ impl Agent {
             };
             if let Ok(
                 SendProgress::Partial | SendProgress::Deferred(DatagramAdmission::ControlTurn),
-            ) = socket.offer_media_packet(&mut sender.framer, now)
-            {
+            ) = socket.offer_media_packet(
+                &mut sender.framer,
+                now,
+                OutputAuthority::Publisher {
+                    kind: *kind,
+                    track: track.as_str().into(),
+                    binding: sender.binding,
+                },
+            ) {
                 return Some(sender.generation);
             }
         }
@@ -988,11 +1010,14 @@ impl Agent {
             media_ssrc,
         }
         .encode();
-        socket.offer_media(Datagram {
-            kind: DatagramKind::Rtcp,
-            binding: live.binding,
-            payload: &pli,
-        })
+        socket.offer_media(
+            Datagram {
+                kind: DatagramKind::Rtcp,
+                binding: live.binding,
+                payload: &pli,
+            },
+            OutputAuthority::Receiver(live.binding),
+        )
     }
 
     /// Read a complete access unit for a current pinned video binding.
@@ -1661,7 +1686,20 @@ async fn socket_turn(
                 ))
             })
     };
-    let Ok(event) = socket.progress(retry, authorize).await else {
+    let media_live = |tag: &OutputAuthority| match tag {
+        OutputAuthority::Publisher {
+            kind,
+            track,
+            binding,
+        } => core.quic_rtp_publication(*kind, track).is_some_and(|live| {
+            live.generation == generation && live.binding == *binding && live.ready
+        }),
+        OutputAuthority::Receiver(binding) => core
+            .quic_rtp_receivers(MediaKind::Video)
+            .any(|live| live.generation == generation && live.binding == *binding),
+        _ => false,
+    };
+    let Ok(event) = socket.progress(retry, authorize, media_live).await else {
         let event = socket.io_failure();
         *slot = None;
         return Some(event.into());

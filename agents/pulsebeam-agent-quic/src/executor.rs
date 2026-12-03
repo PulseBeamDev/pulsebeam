@@ -8,8 +8,8 @@ use std::{
 };
 
 use pulsebeam_agent_core::{
-    ChannelId, Failure, FailureClass, Generation, OperationId, QuicAdmit, QuicDataSend, QuicEffect,
-    QuicEvent,
+    ChannelId, Failure, FailureClass, Generation, MediaKind, OperationId, QuicAdmit, QuicDataSend,
+    QuicEffect, QuicEvent,
 };
 use pulsebeam_core::{
     fabric::{
@@ -85,7 +85,7 @@ pub enum SubmitError {
 /// verifier and UDP scheduling. Core remains the authority for intent and retries.
 pub struct Association {
     generation: Generation,
-    transport: ClientTransport,
+    transport: ClientTransport<OutputAuthority>,
     stage: Stage,
     pending_data: VecDeque<PendingData>,
     data_senders: BTreeMap<NonZeroU16, DataSender>,
@@ -94,6 +94,21 @@ pub struct Association {
     data_staging: DataStaging,
     bulk_due: bool,
     more_data_work: bool,
+}
+
+pub(crate) enum OutputAuthority {
+    Control,
+    DataControl,
+    Data {
+        channel: ChannelId,
+        binding: NonZeroU16,
+    },
+    Publisher {
+        kind: MediaKind,
+        track: Box<str>,
+        binding: NonZeroU16,
+    },
+    Receiver(NonZeroU16),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +175,7 @@ enum Stage {
 
 struct PendingControl {
     operation: OperationId,
+    kind: Kind,
     payload: Option<Vec<u8>>,
 }
 
@@ -250,6 +266,7 @@ impl Association {
                 if !matches!(self.stage, Stage::Closing(_)) {
                     // A transport close also retires the server's association; no app
                     // record is required to close an incomplete admission.
+                    self.transport.fence_output(|_| false);
                     let _ = self.transport.connection().close(true, 0, &[]);
                     self.pending_data.clear();
                     self.stage = Stage::Closing(now.checked_add(CLOSE_GRACE).unwrap_or(now));
@@ -267,8 +284,16 @@ impl Association {
                 if pending.is_some() {
                     return Err(SubmitError::Control(control::Error::Backpressure));
                 }
+                let kind = if pulsebeam_proto::state::codec::decode_data_control_frame(&payload)
+                    .is_some()
+                {
+                    Kind::DataControl
+                } else {
+                    Kind::ClientState
+                };
                 *pending = Some(PendingControl {
                     operation,
+                    kind,
                     payload: Some(payload),
                 });
                 Ok(())
@@ -281,6 +306,20 @@ impl Association {
                     .retain(|data| data.send.channel != channel);
                 self.data_senders
                     .retain(|_, sender| sender.channel != channel);
+                // The portable effect identifies a DATA channel; reliable
+                // control records use server references instead. Until the
+                // owner can prove that mapping, do not preserve outstanding
+                // DATA control through a channel cutoff.
+                if matches!(&self.stage, Stage::Active { pending: Some(pending), .. } if pending.kind == Kind::DataControl)
+                {
+                    self.transport.connection().retire();
+                } else {
+                    self.transport.fence_output(|tag| match tag {
+                        OutputAuthority::Data { channel: owner, .. } => *owner != channel,
+                        OutputAuthority::DataControl => false,
+                        _ => true,
+                    });
+                }
                 Ok(())
             }
             QuicEffect::SendData(send) if send.generation == self.generation => {
@@ -358,7 +397,7 @@ impl Association {
     }
 
     #[cfg(test)]
-    pub(crate) fn driver(&mut self) -> &mut ConnectionDriver {
+    pub(crate) fn driver(&mut self) -> &mut ConnectionDriver<OutputAuthority> {
         self.transport.connection()
     }
 
@@ -555,7 +594,11 @@ impl Association {
             failure,
         }))
     }
-    fn offer_media(&mut self, datagram: Datagram<'_>) -> Result<(), DatagramAdmission> {
+    fn offer_media(
+        &mut self,
+        datagram: Datagram<'_>,
+        authority: OutputAuthority,
+    ) -> Result<(), DatagramAdmission> {
         if !matches!(self.stage, Stage::Active { .. }) {
             return Err(DatagramAdmission::Unsupported);
         }
@@ -564,7 +607,8 @@ impl Association {
         if self.bulk_due && !self.pending_data.is_empty() {
             return Err(DatagramAdmission::Full);
         }
-        self.transport.offer_datagram(datagram)?;
+        self.transport
+            .offer_datagram_authorized(datagram, authority)?;
         self.bulk_due = true;
         Ok(())
     }
@@ -573,6 +617,7 @@ impl Association {
         &mut self,
         sender: &mut Sender,
         now: Instant,
+        authority: OutputAuthority,
     ) -> Result<SendProgress, SendError> {
         if self.peer_fabric().is_none() {
             return Err(SendError::Unsupported);
@@ -580,7 +625,9 @@ impl Association {
         if self.bulk_due && !self.pending_data.is_empty() {
             return Ok(SendProgress::Deferred(DatagramAdmission::Full));
         }
-        let status = self.transport.offer_packet(sender, now)?;
+        let status = self
+            .transport
+            .offer_packet_authorized(sender, now, authority)?;
         if matches!(status, SendProgress::Partial | SendProgress::Admitted) {
             self.bulk_due = true;
         }
@@ -598,7 +645,14 @@ impl Association {
                     let bytes = encode_data(sender.agreement, &pending.payload)?;
                     sender.framer.start(_now, bytes)?;
                 }
-                self.transport.offer_packet(&mut sender.framer, _now)
+                self.transport.offer_packet_authorized(
+                    &mut sender.framer,
+                    _now,
+                    OutputAuthority::Data {
+                        channel: pending.channel,
+                        binding: pending.binding,
+                    },
+                )
             });
         let result = match result {
             Ok(SendProgress::Admitted) => Ok(()),
@@ -737,7 +791,7 @@ fn encode_data(agreement: Agreement, record: &[u8]) -> Result<Box<[u8]>, SendErr
 
 fn poll_active(
     generation: Generation,
-    connection: &mut ConnectionDriver,
+    connection: &mut ConnectionDriver<OutputAuthority>,
     control: &mut ControlFrames,
     pending: &mut Option<PendingControl>,
     renewal: &mut Option<PendingRenewal>,
@@ -755,18 +809,19 @@ fn poll_active(
         .is_some_and(|value| matches!(value.frame, RenewalFrame::Writing));
     if !writing_renewal && let Some(value) = pending.as_mut() {
         if let Some(payload) = value.payload.take() {
-            let kind =
-                if pulsebeam_proto::state::codec::decode_data_control_frame(&payload).is_some() {
-                    Kind::DataControl
-                } else {
-                    Kind::ClientState
-                };
             control
-                .offer(kind, &payload, Phase::Admitted)
+                .offer(value.kind, &payload, Phase::Admitted)
                 .map_err(write_error)?;
         }
+        let authority = if value.kind == Kind::DataControl {
+            OutputAuthority::DataControl
+        } else {
+            OutputAuthority::Control
+        };
         if matches!(
-            control.write(connection, now).map_err(write_error)?,
+            control
+                .write_authorized(connection, now, Some(authority))
+                .map_err(write_error)?,
             Write::Admitted { .. }
         ) {
             return Ok(pending.take().map(|value| QuicEvent::ControlSent {
@@ -783,7 +838,9 @@ fn poll_active(
         }
         if matches!(value.frame, RenewalFrame::Writing)
             && matches!(
-                control.write(connection, now).map_err(write_error)?,
+                control
+                    .write_authorized(connection, now, Some(OutputAuthority::Control))
+                    .map_err(write_error)?,
                 Write::Admitted { .. }
             )
         {
@@ -910,7 +967,7 @@ mod tests {
         .unwrap();
         let client_work = async {
             loop {
-                match client.progress(false, |_| None).await.unwrap() {
+                match client.progress(false, |_| None, |_| true).await.unwrap() {
                     Some(Event::Core(QuicEvent::Accepted {
                         generation: accepted,
                         participant_id,

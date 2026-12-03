@@ -238,6 +238,16 @@ impl<T: Copy + Eq> ServerEdge<T> {
         target: T,
         config: &mut ServerConfig,
     ) -> Result<(ServerCid, ConnectionDriver), EdgeError> {
+        self.admit_authorized(now, initial, target, config)
+    }
+
+    pub(crate) fn admit_authorized<A: Copy + Eq>(
+        &mut self,
+        now: Instant,
+        initial: ValidatedInitial<'_>,
+        target: T,
+        config: &mut ServerConfig,
+    ) -> Result<(ServerCid, ConnectionDriver<A>), EdgeError> {
         self.observe(now);
         let ValidatedInitial {
             packet,
@@ -278,11 +288,11 @@ impl<T: Copy + Eq> ServerEdge<T> {
     /// Publish a fresh alias for the exact live target before asking quiche to
     /// advertise it. Roll back the binding if quiche refuses the CID. The
     /// required NEW_CONNECTION_ID reset token is random and not kept by the edge.
-    pub fn issue_alias(
+    pub fn issue_alias<A: Copy + Eq>(
         &mut self,
         anchor: ServerCid,
         target: T,
-        driver: &mut ConnectionDriver,
+        driver: &mut ConnectionDriver<A>,
     ) -> Result<ServerCid, EdgeError> {
         let Some(Alias::Live(binding)) = self.aliases.get(&anchor) else {
             return Err(EdgeError::UnknownBinding);

@@ -146,9 +146,9 @@ impl ControlFrames {
 
     /// At most one frame. If the bounded read turn leaves more input, the
     /// owner checks the connection's control readability before sleeping.
-    pub fn read(
+    pub fn read<A>(
         &mut self,
-        connection: &mut ConnectionDriver,
+        connection: &mut ConnectionDriver<A>,
         phase: Phase,
         now: Instant,
     ) -> Result<Read, Error> {
@@ -178,15 +178,26 @@ impl ControlFrames {
         Ok(Read::Pending)
     }
 
-    pub fn write(
+    pub fn write<A>(
         &mut self,
-        connection: &mut ConnectionDriver,
+        connection: &mut ConnectionDriver<A>,
         now: Instant,
     ) -> Result<Write, Error> {
-        self.write_with(now, |remaining| match connection.write_control(remaining) {
-            Ok(count) => Ok(count),
-            Err(QuicError::Done | QuicError::StreamLimit) => Ok(0),
-            Err(_) => Err(Error::StreamWrite),
+        self.write_authorized(connection, now, None)
+    }
+
+    pub(crate) fn write_authorized<A>(
+        &mut self,
+        connection: &mut ConnectionDriver<A>,
+        now: Instant,
+        authority: Option<A>,
+    ) -> Result<Write, Error> {
+        self.write_with(now, |remaining| {
+            match connection.write_control_authorized(remaining, authority) {
+                Ok(count) => Ok(count),
+                Err(QuicError::Done | QuicError::StreamLimit) => Ok(0),
+                Err(_) => Err(Error::StreamWrite),
+            }
         })
     }
 }

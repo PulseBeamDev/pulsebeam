@@ -1,7 +1,10 @@
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use quiche::{Config, Connection, ConnectionId, RecvInfo};
+use pulsebeam_agent_quic::{
+    quiche_driver::{ConnectionDriver, ConnectionId, Output, OutputCutoff, Submission},
+    transport::server_tls::ServerTls,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
@@ -16,21 +19,40 @@ const DATAGRAM_SIZE: usize = 1200;
 const LIMIT: Duration = Duration::from_secs(5);
 
 async fn send_pending(
-    connection: &mut Connection,
+    connection: &mut ConnectionDriver<u8>,
     udp: &UdpSocket,
     end: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut packet = [0u8; DATAGRAM_SIZE];
+    let local = udp.local_addr()?;
     loop {
-        let (len, info) = match connection.send(&mut packet) {
-            Ok(send) => send,
-            Err(quiche::Error::Done) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        assert!(info.at <= end, "send paced beyond the smoke deadline");
-        time::sleep_until(info.at.into()).await;
-        let payload = packet.get(..len).ok_or("invalid QUIC datagram length")?;
-        assert_eq!(udp.send_to(payload, info.to).await?, len);
+        connection.prepare_output()?;
+        match connection.output() {
+            Output::Paced { at, .. } => {
+                assert!(at <= end, "send paced beyond the smoke deadline");
+                time::sleep_until(at.into()).await;
+            }
+            Output::Empty => return Ok(()),
+            _ => (),
+        }
+        time::timeout_at(end.into(), udp.writable()).await??;
+        if let Some(result) = connection.submit_output(
+            |_| true,
+            |packet| {
+                assert_eq!(packet.from, local);
+                match udp.try_send_to(packet.payload, packet.to) {
+                    Ok(len) => {
+                        assert_eq!(len, packet.payload.len());
+                        (Submission::Submitted, Ok(()))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        (Submission::Blocked, Ok(()))
+                    }
+                    Err(error) => (Submission::Failed, Err(error)),
+                }
+            },
+        ) {
+            result?;
+        }
     }
 }
 
@@ -48,21 +70,10 @@ async fn openssl_client_verifies_quiche_and_exchanges_a_stream_on_loopback() {
         .await
         .unwrap();
     let local = udp.local_addr().unwrap();
-    let mut config = Config::new(quiche::PROTOCOL_VERSION).unwrap();
-    config
-        .load_cert_chain_from_pem_file(ca.to_str().unwrap())
+    let mut config = ServerTls::from_pem(&ca, &key)
+        .unwrap()
+        .listener_config()
         .unwrap();
-    config
-        .load_priv_key_from_pem_file(key.to_str().unwrap())
-        .unwrap();
-    config.verify_peer(false);
-    config.set_application_protos(&[ALPN]).unwrap();
-    config.set_max_idle_timeout(u64::try_from(LIMIT.as_millis()).unwrap());
-    config.set_max_send_udp_payload_size(DATAGRAM_SIZE);
-    config.set_max_recv_udp_payload_size(DATAGRAM_SIZE);
-    config.set_initial_max_data(4096);
-    config.set_initial_max_streams_bidi(1);
-    config.set_initial_max_stream_data_bidi_remote(4096);
 
     let mut peer = Command::new(openssl)
         .args([
@@ -100,16 +111,16 @@ async fn openssl_client_verifies_quiche_and_exchanges_a_stream_on_loopback() {
         .await
         .expect("OpenSSL QUIC Initial timed out")
         .unwrap();
-    let mut quic = quiche::accept(
+    let mut quic = ConnectionDriver::accept(
+        &mut config,
         &ConnectionId::from_ref(b"hostcid0"),
+        None,
         None,
         local,
         from,
-        &mut config,
     )
     .unwrap();
-    quic.recv(&mut packet[..len], RecvInfo { from, to: local })
-        .unwrap();
+    quic.receive(&mut packet[..len], from, local).unwrap();
 
     let mut request = Vec::new();
     while request != REQUEST {
@@ -117,21 +128,26 @@ async fn openssl_client_verifies_quiche_and_exchanges_a_stream_on_loopback() {
         send_pending(&mut quic, &udp, end).await.unwrap();
         let remaining = end.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "OpenSSL stream request timed out");
-        let timeout = quic.timeout().expect("active association").min(remaining);
+        let timeout = quic
+            .quic_deadline()
+            .expect("active association")
+            .saturating_duration_since(Instant::now())
+            .min(remaining);
         if let Ok(packet_result) = time::timeout(timeout, udp.recv_from(&mut packet)).await {
             let (len, from) = packet_result.unwrap();
-            quic.recv(&mut packet[..len], RecvInfo { from, to: local })
-                .unwrap();
+            quic.receive(&mut packet[..len], from, local).unwrap();
         } else {
             quic.on_timeout();
         }
-        if let Ok((len, _)) = quic.stream_recv(0, &mut packet) {
+        if let Ok((len, _)) = quic.read_control(&mut packet) {
             request.extend_from_slice(&packet[..len]);
         }
     }
     assert!(quic.is_established());
-    assert_eq!(quic.application_proto(), ALPN);
-    assert_eq!(quic.stream_send(0, RESPONSE, true).unwrap(), RESPONSE.len());
+    assert_eq!(
+        quic.write_control_authorized(RESPONSE, Some(1)).unwrap(),
+        RESPONSE.len()
+    );
     send_pending(&mut quic, &udp, end).await.unwrap();
 
     let mut response = [0; RESPONSE.len()];
@@ -143,5 +159,19 @@ async fn openssl_client_verifies_quiche_and_exchanges_a_stream_on_loopback() {
     .expect("OpenSSL stream response timed out")
     .unwrap();
     assert_eq!(&response, RESPONSE);
+    assert_eq!(
+        quic.write_control_authorized(b"revoked", Some(2)).unwrap(),
+        7
+    );
+    quic.prepare_output().unwrap();
+    assert_ne!(
+        quic.fence_output(|tag| *tag != 1 && *tag != 2),
+        OutputCutoff::Enforced
+    );
+    assert!(quic.is_closed());
+    assert!(
+        quic.submit_output::<()>(|_| true, |_| panic!("retired image sent on loopback"))
+            .is_none()
+    );
     peer.kill().await.unwrap();
 }

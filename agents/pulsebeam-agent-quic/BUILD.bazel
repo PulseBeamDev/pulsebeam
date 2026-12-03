@@ -185,6 +185,7 @@ rust_test(
     data = [":quiche_qualification_licenses", "@webrtc_test_tools//:bin/openssl"],
     env = {"PULSEBEAM_QUIC_TEST_OPENSSL": "$(rootpath @webrtc_test_tools//:bin/openssl)"},
     deps = [
+        ":pulsebeam-agent-quic",
         "//crates/pulsebeam-libwebrtc-sys:pulsebeam-webrtc-sys",
         "@crates//:rcgen",
         "@crates//:tempfile",

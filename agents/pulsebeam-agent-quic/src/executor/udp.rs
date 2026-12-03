@@ -13,7 +13,7 @@ use crate::transport::{
     socket::{self, Flush},
 };
 
-use super::{Association, Event, SubmitError};
+use super::{Association, Event, OutputAuthority, SubmitError};
 
 #[derive(Debug)]
 pub enum OpenError {
@@ -123,15 +123,17 @@ impl UdpAssociation {
         &mut self,
         sender: &mut crate::transport::framing::Sender,
         now: std::time::Instant,
+        authority: OutputAuthority,
     ) -> Result<crate::transport::framing::SendProgress, crate::transport::framing::SendError> {
-        self.association.offer_media_packet(sender, now)
+        self.association.offer_media_packet(sender, now, authority)
     }
 
     pub(super) fn offer_media(
         &mut self,
         datagram: crate::records::Datagram<'_>,
+        authority: OutputAuthority,
     ) -> Result<(), crate::transport::DatagramAdmission> {
-        self.association.offer_media(datagram)
+        self.association.offer_media(datagram, authority)
     }
 
     pub fn submit(&mut self, effect: QuicEffect) -> Result<(), SubmitError> {
@@ -145,6 +147,7 @@ impl UdpAssociation {
         &mut self,
         retry_payload_turn: bool,
         authorize: impl Fn(std::num::NonZeroU16) -> Option<(super::ReceiveBinding, bool)>,
+        media_live: impl Fn(&OutputAuthority) -> bool,
     ) -> io::Result<Option<Event>> {
         if let Some(error) = self.io_error.take() {
             return Err(error);
@@ -163,10 +166,21 @@ impl UdpAssociation {
             Err(error) => return Err(error),
         }
         let event = self.association.poll_event(now, authorize);
+        let active = matches!(self.association.stage, super::Stage::Active { .. });
+        let data_senders = &self.association.data_senders;
         let flush = self
             .association
             .transport
-            .flush(&mut self.socket)
+            .flush_authorized(&mut self.socket, |tag| {
+                active
+                    && match tag {
+                        OutputAuthority::Control | OutputAuthority::DataControl => true,
+                        OutputAuthority::Data { channel, binding } => data_senders
+                            .get(binding)
+                            .is_some_and(|sender| sender.channel == *channel),
+                        _ => media_live(tag),
+                    }
+            })
             .and_then(|result| {
                 if result == Flush::PathMtu {
                     Err(io::Error::other("QUIC path MTU below transport minimum"))

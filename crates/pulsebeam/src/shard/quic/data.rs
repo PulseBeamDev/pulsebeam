@@ -6,10 +6,7 @@ use pulsebeam_agent_quic::{
         BindingId, Bindings, DataBinding, FabricBinding, FabricOffer, InstallError, PayloadBinding,
     },
     records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
-    transport::{
-        DatagramAdmission, NativeDatagram, framing::Receiver,
-        server::ServerAssociation as Association,
-    },
+    transport::{DatagramAdmission, NativeDatagram, framing::Receiver},
 };
 use pulsebeam_core::fabric::{MAJOR, Profile};
 use pulsebeam_proto::{
@@ -18,7 +15,10 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed, ShardEvent};
+use super::{
+    Association, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed,
+    OutputAuthority, OutputResource, ShardEvent,
+};
 use crate::{
     control::native::{
         DataPublication, Preparation, PreparedResource, Publication, QuicRtpPublication,
@@ -41,7 +41,7 @@ const MAX_PUBLISHERS: usize = 64;
 pub(super) struct Publishers {
     bindings: Bindings<PayloadBinding, (FabricSourceHandle, u64)>,
     owned: BTreeMap<u64, Publisher>,
-    pending_refresh: Option<(FabricSourceHandle, u32, Instant)>,
+    pending_refresh: Option<((FabricSourceHandle, u32, Instant), OutputAuthority)>,
 }
 
 struct Publisher {
@@ -59,6 +59,13 @@ struct Publisher {
 }
 
 impl Publisher {
+    fn output_resource(&self) -> OutputResource {
+        OutputResource::Publisher {
+            source: self.source,
+            sequence: self.sequence,
+        }
+    }
+
     fn reliable_live(&self) -> bool {
         !self.retiring
             && self.execution.enabled
@@ -81,6 +88,8 @@ impl Installed {
         &mut self,
         association: NonZeroU64,
         action: ExecutionAction,
+        peer: &mut Association,
+        now: Instant,
         core: &mut ShardCore,
         events: &mut VecDeque<ShardEvent>,
     ) -> bool {
@@ -123,7 +132,18 @@ impl Installed {
                 }
             }
             ExecutionAction::Retire(scope) => {
-                if let Some(released) = self.retire_receiver(scope, core, events) {
+                if let Some(released) =
+                    self.retire_receiver(scope, core, events, |installed, core| {
+                        peer.fence_output(|authority| {
+                            installed.authorizes_output(
+                                association,
+                                authority,
+                                now,
+                                core.quic_execution(),
+                            )
+                        });
+                    })
+                {
                     return released;
                 }
                 if let Some(previous) = self.publishers.owned.get_mut(&scope.binding) {
@@ -411,20 +431,15 @@ impl Installed {
         core: &mut ShardCore,
         now: Instant,
     ) -> bool {
-        if self.handoff.execution_stopped()
-            || core
-                .current_quic_grant(self.connection, self.transport, association)
-                .is_none()
-        {
+        let Some(revision) = self.output_revision(association, core) else {
             return false;
-        }
+        };
         let Some(owner) = core.quic_owner_handle(self.transport) else {
             return false;
         };
-        let Some((source, ssrc, at)) = self
-            .publishers
-            .pending_refresh
-            .take()
+        let pending = self.publishers.pending_refresh.take();
+        let Some((source, ssrc, at)) = pending
+            .map(|(request, _)| request)
             .or_else(|| core.pop_quic_publisher_refresh(owner))
         else {
             return false;
@@ -432,7 +447,7 @@ impl Installed {
         if now.saturating_duration_since(at) >= crate::track::KEYFRAME_DEBOUNCE {
             return true;
         }
-        let Some(binding) = self.publishers.owned.values().find_map(|publisher| {
+        let Some((binding, resource)) = self.publishers.owned.values().find_map(|publisher| {
             let PayloadBinding::Rtp { id, .. } = publisher.binding else {
                 return None;
             };
@@ -442,10 +457,14 @@ impl Installed {
                 && publisher.execution.enabled
                 && matches!(ingress.profile(), Profile::H264 | Profile::Vp9)
                 && parameters.primary_ssrc == ssrc)
-                .then_some(id)
+                .then_some((id, publisher.output_resource()))
         }) else {
             return true;
         };
+        let authority = OutputAuthority { revision, resource };
+        if pending.is_some_and(|(_, previous)| previous != authority) {
+            return true;
+        }
         let Some(media_ssrc) = NonZeroU32::new(ssrc) else {
             return true;
         };
@@ -454,14 +473,17 @@ impl Installed {
             media_ssrc,
         }
         .encode();
-        if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) =
-            peer.offer_datagram(Datagram {
-                kind: DatagramKind::Rtcp,
-                binding,
-                payload: &pli,
-            })
+        if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) = peer
+            .offer_datagram_authorized(
+                Datagram {
+                    kind: DatagramKind::Rtcp,
+                    binding,
+                    payload: &pli,
+                },
+                authority,
+            )
         {
-            self.publishers.pending_refresh = Some((source, ssrc, at));
+            self.publishers.pending_refresh = Some(((source, ssrc, at), authority));
         }
         true
     }
@@ -582,7 +604,24 @@ impl Installed {
         }
     }
 
-    pub(super) fn publisher_admission(&self, reference: u64, unit_seq: u64) -> Option<Vec<u8>> {
+    pub(super) fn publisher_output_live(&self, source: FabricSourceHandle, sequence: u64) -> bool {
+        self.publishers.owned.values().any(|publisher| {
+            publisher.source == source
+                && publisher.sequence == sequence
+                && !publisher.retiring
+                && publisher.execution.enabled
+        })
+    }
+
+    pub(super) fn publisher_authority(&self, reference: u64) -> Option<OutputResource> {
+        Some(self.publishers.owned.get(&reference)?.output_resource())
+    }
+
+    pub(super) fn publisher_admission(
+        &self,
+        reference: u64,
+        unit_seq: u64,
+    ) -> Option<(Vec<u8>, OutputResource)> {
         use pulsebeam_proto::{data_control::PublisherBinding, state::codec};
         let publisher = self.publishers.owned.get(&reference)?;
         if publisher.retiring || !publisher.execution.enabled {
@@ -595,14 +634,17 @@ impl Installed {
             unit_seq,
         )
         .ok()?;
-        codec::encode_data_control(&frame).ok()
+        Some((
+            codec::encode_data_control(&frame).ok()?,
+            publisher.output_resource(),
+        ))
     }
 
     pub(super) fn publisher_control(
         &self,
         source: FabricSourceHandle,
         record: pulsebeam_proto::data_control::publisher_observation::Record,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, OutputResource)> {
         use pulsebeam_proto::{data_control::PublisherBinding, state::codec};
         let (&owned, publisher) = self
             .publishers
@@ -614,7 +656,10 @@ impl Installed {
         };
         let frame =
             crate::participant::data_fabric::publisher_observation(owned, endpoint, record).ok()?;
-        codec::encode_data_control(&frame).ok()
+        Some((
+            codec::encode_data_control(&frame).ok()?,
+            publisher.output_resource(),
+        ))
     }
 
     pub(super) fn receive_publisher_control(

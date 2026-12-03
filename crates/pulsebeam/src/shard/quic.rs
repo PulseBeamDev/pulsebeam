@@ -12,7 +12,7 @@ use pulsebeam_agent_quic::{
     records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
     transport::{
         control::{Read, Write},
-        server::ServerAssociation as Association,
+        server::ServerAssociation,
     },
 };
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
@@ -47,8 +47,32 @@ mod tests;
 const CONTROL_CHANNEL: ChannelId = ChannelId::from_value(0);
 const MAX_PENDING_ADMISSIONS: usize = 64;
 
+type Association = ServerAssociation<OutputAuthority>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputAuthority {
+    revision: u64,
+    resource: OutputResource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputResource {
+    Connection,
+    Publisher {
+        source: super::router::FabricSourceHandle,
+        sequence: u64,
+    },
+    Subscriber {
+        reference: u64,
+        sequence: u64,
+        branch: super::router::FabricLocalBranch,
+        reliable: bool,
+    },
+    SubscriberControl(crate::participant::data_fabric::SubscriberLease),
+}
+
 pub(super) struct QuicShard {
-    ingress: Ingress,
+    ingress: Ingress<OutputAuthority>,
     controller: mailbox::Sender<ControllerCommand>,
     sessions: HashMap<ConnectionHandle, Session>,
     next: u64,
@@ -74,7 +98,7 @@ pub(super) struct Installed {
     subscribers: receivers::Subscribers,
     peer_fabric: Option<FabricOffer>,
     output: Option<SignalingOutput>,
-    admissions: VecDeque<(u64, u64)>,
+    admissions: VecDeque<(u64, u64, OutputAuthority)>,
     data_control_staged: bool,
     renewal: Option<Renewal>,
     last_renewal: u64,
@@ -116,35 +140,96 @@ impl Installed {
         &mut self,
         association: NonZeroU64,
         core: &mut super::core::ShardCore,
-    ) -> Option<Vec<u8>> {
-        if self.handoff.execution_stopped()
-            || core
-                .current_quic_grant(self.connection, self.transport, association)
-                .is_none()
-        {
+    ) -> Option<(Vec<u8>, OutputAuthority)> {
+        let Some(revision) = self.output_revision(association, core) else {
             self.admissions.clear();
             return None;
-        }
-        while let Some((reference, unit_seq)) = self.admissions.pop_front() {
-            if let Some(frame) = self.publisher_admission(reference, unit_seq) {
-                return Some(frame);
+        };
+        while let Some((reference, unit_seq, authority)) = self.admissions.pop_front() {
+            if authority.revision == revision
+                && let Some((frame, resource)) = self.publisher_admission(reference, unit_seq)
+                && authority.resource == resource
+            {
+                return Some((frame, authority));
             }
         }
         let owner = core.quic_owner_handle(self.transport)?;
-        if let Some(frame) = core.take_quic_subscriber_control(owner) {
-            return Some(frame);
+        if let Some((lease, frame)) = core.take_quic_subscriber_control(owner) {
+            return Some((
+                frame,
+                OutputAuthority {
+                    revision,
+                    resource: OutputResource::SubscriberControl(lease),
+                },
+            ));
         }
         while let Some((source, record)) = core.pop_quic_publisher_control(owner) {
-            if let Some(frame) = self.publisher_control(source, record) {
-                return Some(frame);
+            if let Some((frame, resource)) = self.publisher_control(source, record) {
+                return Some((frame, OutputAuthority { revision, resource }));
             }
         }
         None
     }
+
+    fn output_revision(&self, serial: NonZeroU64, core: &super::core::ShardCore) -> Option<u64> {
+        if self.failed || self.handoff.execution_stopped() {
+            return None;
+        }
+        core.current_quic_grant(self.connection, self.transport, serial)
+            .map(|(grant, _)| grant.revision)
+    }
+
+    fn authorizes_output(
+        &self,
+        serial: NonZeroU64,
+        authority: OutputAuthority,
+        now: Instant,
+        execution: &mut super::core::ShardExecution,
+    ) -> bool {
+        if self.failed
+            || self.handoff.execution_stopped()
+            || execution
+                .current_quic_grant(self.connection, self.transport, serial)
+                .is_none_or(|(grant, _)| grant.revision != authority.revision)
+            || self
+                .output
+                .as_ref()
+                .is_some_and(|output| now >= output.deadline)
+        {
+            return false;
+        }
+        let Some(owner) = execution.quic_output_owner(self.transport) else {
+            return false;
+        };
+        match authority.resource {
+            OutputResource::Connection => true,
+            OutputResource::Publisher { source, sequence } => {
+                self.publisher_output_live(source, sequence)
+                    && execution.fabric_publisher_authorized(owner, source)
+            }
+            OutputResource::Subscriber {
+                reference,
+                sequence,
+                branch,
+                reliable,
+            } => {
+                self.subscriber_output_live(reference, sequence, branch)
+                    && execution.quic_rtp_branch_live(branch, owner)
+                    && (!reliable || execution.quic_receiver_output_live(owner, branch, None))
+            }
+            OutputResource::SubscriberControl(lease) => {
+                execution.quic_rtp_branch_live(lease.branch, owner)
+                    && execution.quic_receiver_output_live(owner, lease.branch, Some(lease))
+            }
+        }
+    }
 }
 
 impl QuicShard {
-    pub fn new(ingress: Ingress, controller: mailbox::Sender<ControllerCommand>) -> Self {
+    pub fn new(
+        ingress: Ingress<OutputAuthority>,
+        controller: mailbox::Sender<ControllerCommand>,
+    ) -> Self {
         Self {
             ingress,
             controller,
@@ -178,7 +263,7 @@ impl QuicShard {
         &mut self,
         connection: ConnectionId,
         transport: NodeTransportAddress,
-        _now: Instant,
+        now: Instant,
     ) {
         let handle = self.sessions.iter().find_map(|(&handle, session)| {
             session
@@ -191,11 +276,29 @@ impl QuicShard {
         });
         if let Some(handle) = handle {
             self.sessions.remove(&handle);
-            if let Some(peer) = self.ingress.get(handle) {
-                peer.close();
-            }
-            self.ingress.schedule();
+            self.ingress.retire_output(handle, now);
         }
+    }
+
+    pub fn fence_output(&mut self, now: Instant, execution: &mut super::core::ShardExecution) {
+        let sessions = &self.sessions;
+        self.ingress.fence_output(now, |handle, authority| {
+            Self::authorizes(sessions, handle, authority, now, execution)
+        });
+    }
+
+    fn authorizes(
+        sessions: &HashMap<ConnectionHandle, Session>,
+        handle: ConnectionHandle,
+        authority: OutputAuthority,
+        now: Instant,
+        execution: &mut super::core::ShardExecution,
+    ) -> bool {
+        sessions.get(&handle).is_some_and(|session| {
+            session.installed.as_ref().is_some_and(|installed| {
+                installed.authorizes_output(session.serial, authority, now, execution)
+            })
+        })
     }
 
     pub fn authorization_result(
@@ -343,60 +446,69 @@ impl QuicShard {
         }
         let now_std = now.into_std();
         let mut commands_pending = false;
-        self.ingress.poll(socket, now, |handle, peer| {
-            if peer.is_closing() {
-                Self::closed(&mut self.sessions, handle, events, core);
-                return;
-            }
-            if let Some(session) = self.sessions.get_mut(&handle) {
-                if !session.poll(peer, now, events, core) {
-                    peer.close();
-                    Self::closed(&mut self.sessions, handle, events, core);
-                } else if let Some(installed) = session.installed.as_mut() {
-                    commands_pending |= session.admitted
-                        && peer.application_ready()
-                        && (session.data_runnable || installed.handoff.commands_pending());
+        let context = &mut (&mut self.sessions, core, events, &mut commands_pending);
+        self.ingress.poll_authorized(
+            socket,
+            now,
+            context,
+            |(sessions, core, events, commands_pending), handle, peer| {
+                if peer.is_closing() {
+                    Self::closed(sessions, handle, events, core);
+                    return;
                 }
-                return;
-            }
-            let body = match peer.take_admit(now_std) {
-                Ok(Some(body)) => body,
-                Ok(None) => return,
-                Err(_) => {
+                if let Some(session) = sessions.get_mut(&handle) {
+                    if !session.poll(peer, now, events, core) {
+                        peer.close();
+                        Self::closed(sessions, handle, events, core);
+                    } else if let Some(installed) = session.installed.as_mut() {
+                        **commands_pending |= session.admitted
+                            && peer.application_ready()
+                            && (session.data_runnable || installed.handoff.commands_pending());
+                    }
+                    return;
+                }
+                let body = match peer.take_admit(now_std) {
+                    Ok(Some(body)) => body,
+                    Ok(None) => return,
+                    Err(_) => {
+                        peer.close();
+                        return;
+                    }
+                };
+                let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
+                    peer.close();
+                    return;
+                };
+                self.next = serial.get();
+                let (reply, receive) = oneshot::channel();
+                let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
+                    shard,
+                    association: serial,
+                    body,
+                    reply,
+                });
+                if self.controller.try_send(command.into()).is_err() {
                     peer.close();
                     return;
                 }
-            };
-            let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
-                peer.close();
-                return;
-            };
-            self.next = serial.get();
-            let (reply, receive) = oneshot::channel();
-            let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
-                shard,
-                association: serial,
-                body,
-                reply,
-            });
-            if self.controller.try_send(command.into()).is_err() {
-                peer.close();
-                return;
-            }
-            self.sessions.insert(
-                handle,
-                Session {
-                    serial,
-                    reply: Some(receive),
-                    response: None,
-                    installed: None,
-                    admitted: false,
-                    denying: false,
-                    data_runnable: false,
-                },
-            );
-        })?;
-        if core.take_quic_data_ready() || commands_pending {
+                sessions.insert(
+                    handle,
+                    Session {
+                        serial,
+                        reply: Some(receive),
+                        response: None,
+                        installed: None,
+                        admitted: false,
+                        denying: false,
+                        data_runnable: false,
+                    },
+                );
+            },
+            |(sessions, core, _, _), handle, authority| {
+                Self::authorizes(sessions, handle, authority, now, core.quic_execution())
+            },
+        )?;
+        if context.1.take_quic_data_ready() || *context.3 {
             self.ingress.schedule();
         }
         Ok(())
@@ -439,10 +551,14 @@ impl Installed {
         }) else {
             return false;
         };
-        if let Ok(Some(admission)) = received
-            && !self.admissions.contains(&admission)
+        if let Ok(Some((reference, unit_seq))) = received
+            && let Some(revision) = self.output_revision(serial, core)
+            && let Some(resource) = self.publisher_authority(reference)
         {
-            self.admissions.push_back(admission);
+            let admission = (reference, unit_seq, OutputAuthority { revision, resource });
+            if !self.admissions.contains(&admission) {
+                self.admissions.push_back(admission);
+            }
         }
         true
     }
@@ -473,8 +589,22 @@ impl Session {
         if let Some(result) = self.response.take() {
             match result {
                 Ok(reply) if self.installed.is_some() => {
+                    let Some(revision) = self
+                        .installed
+                        .as_ref()
+                        .and_then(|installed| installed.output_revision(self.serial, core))
+                    else {
+                        return false;
+                    };
                     if peer
-                        .offer_control(Kind::AdmitResult, reply.as_ref())
+                        .offer_control_authorized(
+                            Kind::AdmitResult,
+                            reply.as_ref(),
+                            Some(OutputAuthority {
+                                revision,
+                                resource: OutputResource::Connection,
+                            }),
+                        )
                         .is_err()
                     {
                         return false;
@@ -485,7 +615,10 @@ impl Session {
                     let Ok(bytes) = encode_admit_result(Err(denial)) else {
                         return false;
                     };
-                    if peer.offer_control(Kind::AdmitResult, &bytes).is_err() {
+                    if peer
+                        .offer_control_authorized(Kind::AdmitResult, &bytes, None)
+                        .is_err()
+                    {
                         return false;
                     }
                     self.denying = true;
@@ -497,7 +630,7 @@ impl Session {
                 return false;
             };
             if let Some(command) = installed.handoff.command()
-                && !installed.execute(self.serial, command.into_action(), core, events)
+                && !installed.execute(self.serial, command.into_action(), peer, now, core, events)
             {
                 return false;
             }
@@ -556,6 +689,13 @@ impl Session {
                 Ok(Read::Frame(frame)) if frame.kind == Kind::Close => return false,
                 _ => return false,
             }
+            let Some(revision) = installed.output_revision(self.serial, core) else {
+                return false;
+            };
+            let authority = Some(OutputAuthority {
+                revision,
+                resource: OutputResource::Connection,
+            });
             let mut renewal_staged = installed
                 .renewal
                 .as_ref()
@@ -566,7 +706,7 @@ impl Session {
                 && let Some(result) = renewal.result.take()
             {
                 if peer
-                    .offer_control(Kind::RenewResult, &result.encode())
+                    .offer_control_authorized(Kind::RenewResult, &result.encode(), authority)
                     .is_err()
                 {
                     return false;
@@ -580,7 +720,7 @@ impl Session {
                 && let Some(output) = installed.handoff.output()
             {
                 if peer
-                    .offer_control(Kind::ServerState, &output.bytes)
+                    .offer_control_authorized(Kind::ServerState, &output.bytes, authority)
                     .is_err()
                 {
                     return false;
@@ -590,9 +730,12 @@ impl Session {
             if !renewal_staged
                 && !installed.data_control_staged
                 && installed.output.is_none()
-                && let Some(frame) = installed.next_data_control(self.serial, core)
+                && let Some((frame, authority)) = installed.next_data_control(self.serial, core)
             {
-                if peer.offer_control(Kind::DataControl, &frame).is_err() {
+                if peer
+                    .offer_control_authorized(Kind::DataControl, &frame, Some(authority))
+                    .is_err()
+                {
                     return false;
                 }
                 installed.data_control_staged = true;

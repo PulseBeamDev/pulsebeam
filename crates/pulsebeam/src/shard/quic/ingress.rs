@@ -31,14 +31,14 @@ const REPLY_LIFETIME: Duration = Duration::from_secs(1);
 
 pub(crate) type ConnectionHandle = NonZeroU64;
 
-pub(crate) struct Ingress {
+pub(crate) struct Ingress<A = ()> {
     config: ServerConfig,
     edge: ServerEdge<ConnectionHandle>,
     routes: QuicRoutes,
     shard: ShardId,
     ingress: u64,
     last_handle: u64,
-    peers: HashMap<ConnectionHandle, Peer>,
+    peers: HashMap<ConnectionHandle, Peer<A>>,
     ready: VecDeque<ConnectionHandle>,
     scan: usize,
     blocked: Option<ConnectionHandle>,
@@ -46,8 +46,8 @@ pub(crate) struct Ingress {
     reply_bytes: [u8; MTU],
 }
 
-struct Peer {
-    port: ServerAssociation,
+struct Peer<A> {
+    port: ServerAssociation<A>,
     aliases: Vec<ServerCid>,
 }
 
@@ -57,7 +57,7 @@ struct Reply {
     expires: Instant,
 }
 
-impl Ingress {
+impl<A: Copy + Eq> Ingress<A> {
     pub(crate) fn new(
         tls: &ServerTls,
         shard: ShardId,
@@ -84,8 +84,47 @@ impl Ingress {
         &self.routes
     }
 
-    pub(super) fn get(&mut self, handle: ConnectionHandle) -> Option<&mut ServerAssociation> {
+    pub(super) fn get(&mut self, handle: ConnectionHandle) -> Option<&mut ServerAssociation<A>> {
         self.peers.get_mut(&handle).map(|peer| &mut peer.port)
+    }
+
+    pub(super) fn retire_output(&mut self, handle: ConnectionHandle, now: Instant) {
+        if let Some(mut peer) = self.peers.remove(&handle) {
+            let owner = AssociationTarget {
+                shard: self.shard,
+                incarnation: handle,
+            };
+            peer.port.retire_output();
+            Self::maintain_cids(&mut peer, &self.routes, &mut self.edge, owner, now);
+            self.ready.retain(|candidate| *candidate != handle);
+        }
+        if self.blocked == Some(handle) {
+            self.blocked = None;
+        }
+        self.schedule();
+    }
+
+    /// Shard cutoff barrier. Retire aliases now, even if UDP is blocked;
+    /// normal service later releases the installed application resources.
+    pub(super) fn fence_output(
+        &mut self,
+        now: Instant,
+        mut live: impl FnMut(ConnectionHandle, A) -> bool,
+    ) {
+        for (&handle, peer) in &mut self.peers {
+            peer.port.fence_output(|tag| live(handle, tag));
+            if peer.port.is_closed() {
+                let owner = AssociationTarget {
+                    shard: self.shard,
+                    incarnation: handle,
+                };
+                Self::maintain_cids(peer, &self.routes, &mut self.edge, owner, now);
+            }
+            if self.blocked == Some(handle) && !matches!(peer.port.output(), Output::Ready(_)) {
+                self.blocked = None;
+            }
+        }
+        self.schedule();
     }
 
     pub(super) fn schedule(&mut self) {
@@ -113,7 +152,7 @@ impl Ingress {
         target: Target,
         datagram: ReceivedDatagram<'_>,
         now: Instant,
-        service: impl FnOnce(ConnectionHandle, &mut ServerAssociation),
+        service: impl FnOnce(ConnectionHandle, &mut ServerAssociation<A>),
     ) {
         if target.shard() != self.shard
             || self.routes.resolve(datagram.payload, now) != Some(target)
@@ -212,11 +251,13 @@ impl Ingress {
         self.schedule();
     }
 
-    pub(crate) fn poll(
+    pub(super) fn poll_authorized<C>(
         &mut self,
         socket: &mut UdpSocket,
         now: Instant,
-        mut service: impl FnMut(ConnectionHandle, &mut ServerAssociation),
+        context: &mut C,
+        mut service: impl FnMut(&mut C, ConnectionHandle, &mut ServerAssociation<A>),
+        mut live: impl FnMut(&mut C, ConnectionHandle, A) -> bool,
     ) -> io::Result<()> {
         if self.deadline().is_some_and(|deadline| deadline <= now) {
             self.schedule();
@@ -234,9 +275,15 @@ impl Ingress {
             && let Some(peer) = self.peers.get_mut(&handle)
         {
             peer.port.tick(now.into_std());
-            if Self::flush(&mut peer.port, socket)? == Write::Blocked {
+            if Self::flush(&mut peer.port, socket, |tag| live(context, handle, tag))?
+                == Write::Blocked
+            {
                 self.blocked = Some(handle);
                 return Ok(());
+            }
+            if peer.port.is_closed() {
+                service(context, handle, &mut peer.port);
+                self.retire_output(handle, now);
             }
         }
         let mut generated = false;
@@ -253,7 +300,8 @@ impl Ingress {
                 incarnation: handle,
             };
             peer.port.tick(now.into_std());
-            service(handle, &mut peer.port);
+            peer.port.fence_output(|tag| live(context, handle, tag));
+            service(context, handle, &mut peer.port);
             Self::maintain_cids(peer, &self.routes, &mut self.edge, owner, now);
             if peer.port.is_closed() {
                 self.peers.remove(&handle);
@@ -267,17 +315,23 @@ impl Ingress {
                     .settle_output(id, Submission::Cancelled)
                     .map_err(io::Error::other)?;
             }
+            peer.port.fence_output(|tag| live(context, handle, tag));
             if peer.port.prepare_output().is_err() {
                 peer.port.close();
-                continue;
             }
-            match Self::flush(&mut peer.port, socket)? {
+            // Service may have revoked a resource as well as staged output.
+            // Recheck before sealing and, separately, at each socket attempt.
+            match Self::flush(&mut peer.port, socket, |tag| live(context, handle, tag))? {
                 Write::Blocked => {
                     self.blocked = Some(handle);
                     break;
                 }
                 Write::Sent => generated = true,
                 Write::Idle | Write::PathMtu => (),
+            }
+            if peer.port.is_closed() {
+                service(context, handle, &mut peer.port);
+                self.retire_output(handle, now);
             }
         }
         if generated {
@@ -287,7 +341,7 @@ impl Ingress {
     }
 
     fn maintain_cids(
-        peer: &mut Peer,
+        peer: &mut Peer<A>,
         routes: &QuicRoutes,
         edge: &mut ServerEdge<ConnectionHandle>,
         owner: AssociationTarget,
@@ -326,29 +380,42 @@ impl Ingress {
         }
     }
 
-    fn flush(port: &mut ServerAssociation, socket: &mut UdpSocket) -> io::Result<Write> {
-        let (id, outcome) = match port.output() {
-            Output::Ready(packet) => (
-                packet.id,
-                submit(socket, packet.from, packet.to, packet.payload),
-            ),
-            Output::Invalidated(id) => {
-                port.settle_output(id, Submission::Cancelled)
-                    .map_err(io::Error::other)?;
-                return Ok(Write::Idle);
-            }
-            Output::Paced { .. } | Output::Empty => return Ok(Write::Idle),
-        };
-        let receipt = match &outcome {
-            Ok(Write::Sent) => Submission::Submitted,
-            Ok(Write::Blocked) => Submission::Blocked,
-            _ => Submission::Failed,
-        };
-        port.settle_output(id, receipt).map_err(io::Error::other)?;
-        if receipt == Submission::Failed {
+    fn flush(
+        port: &mut ServerAssociation<A>,
+        socket: &mut UdpSocket,
+        live: impl FnMut(A) -> bool,
+    ) -> io::Result<Write> {
+        let outcome = port.submit_output(live, |packet| {
+            let outcome = submit(socket, packet.from, packet.to, packet.payload);
+            let receipt = match &outcome {
+                Ok(Write::Sent) => Submission::Submitted,
+                Ok(Write::Blocked) => Submission::Blocked,
+                _ => Submission::Failed,
+            };
+            (receipt, outcome)
+        });
+        if matches!(outcome, Some(Err(_) | Ok(Write::PathMtu))) {
             port.close();
         }
-        outcome
+        outcome.unwrap_or(Ok(Write::Idle))
+    }
+}
+
+#[cfg(all(test, feature = "transport-conformance"))]
+impl Ingress {
+    pub(crate) fn poll(
+        &mut self,
+        socket: &mut UdpSocket,
+        now: Instant,
+        mut service: impl FnMut(ConnectionHandle, &mut ServerAssociation),
+    ) -> io::Result<()> {
+        self.poll_authorized(
+            socket,
+            now,
+            &mut (),
+            |_, handle, port| service(handle, port),
+            |_, _, ()| true,
+        )
     }
 }
 
