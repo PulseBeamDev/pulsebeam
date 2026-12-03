@@ -796,7 +796,7 @@ async fn logical_workers_on_one_thread_have_disjoint_local_slots_and_admission()
                 assert_eq!(current_worker(), Some(worker));
                 startup.register(WorkerSlot::FABRIC, Rc::new(RefCell::new(worker * 10)))?;
                 startup.register(WorkerSlot::TX, Rc::new(RefCell::new(0usize)))?;
-                Ok(ManagedService::without_udp(Idle))
+                Ok(ManagedService::new(Idle))
             })
             .await
             .unwrap();
@@ -804,7 +804,7 @@ async fn logical_workers_on_one_thread_have_disjoint_local_slots_and_admission()
     let duplicate = executor
         .spawn_on::<Idle>(2, 0, |startup| {
             startup.register(WorkerSlot::FABRIC, Rc::new(RefCell::new(99usize)))?;
-            Ok(ManagedService::without_udp(Idle))
+            Ok(ManagedService::new(Idle))
         })
         .await
         .unwrap_err();
@@ -859,27 +859,19 @@ async fn repeated_instances_and_failed_service_start_are_joined() {
         )
         .await
         .unwrap();
-        let socket = pulsebeam_udp::bind(pulsebeam_udp::BindOptions::new(
-            "127.0.0.1:0".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
         let (send, inbox) = mpsc::channel(8);
         let (observed, mut reports) = mpsc::unbounded_channel();
         let dropped = Arc::new(AtomicUsize::new(0));
         let drop_counter = dropped.clone();
         healthy
             .spawn_on(0, 0, move |_| {
-                Ok(ManagedService::new(
-                    Probe {
-                        inbox,
-                        observed,
-                        dropped: drop_counter,
-                        deadline: Instant::now() + Duration::from_secs(3600),
-                        timer_fired: false,
-                    },
-                    socket.activate()?,
-                ))
+                Ok(ManagedService::new(Probe {
+                    inbox,
+                    observed,
+                    dropped: drop_counter,
+                    deadline: Instant::now() + Duration::from_secs(3600),
+                    timer_fired: false,
+                }))
             })
             .await
             .unwrap();

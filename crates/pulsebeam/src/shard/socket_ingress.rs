@@ -1,41 +1,73 @@
+use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
-    net::{self, RecvPacketBatch},
-    rt::ManagedIo,
+    net::{self, ListenerReceive, OwnedUdpDatagram, RecvPacketBatch},
+    rt::{UdpIngress, UdpPort},
     time::Instant,
 };
-use pulsebeam_udp::ReceivedDatagram;
 
 use crate::quic_routes::{QuicRoutes, Routed};
 
-pub(super) fn receive(
-    io: &mut ManagedIo,
-    routes: Option<&QuicRoutes>,
-    now: Instant,
-    rtc: &mut Vec<RecvPacketBatch>,
-    native_budget: usize,
-    mut native: impl FnMut(Routed, ReceivedDatagram<'_>),
-) -> bool {
-    let Ok(Some(batch)) = io.receive_udp() else {
-        return false;
-    };
-    let mode = batch.mode();
-    let mut remaining = native_budget;
-    for (destination, datagram) in
-        batch.classify(|payload| classify_udp(payload, |payload| routes?.resolve(payload, now)))
-    {
-        match destination {
-            UdpDestination::Rtc => net::append_udp(rtc, mode, datagram),
-            // A STUN request may name a different owner than another packet
-            // on the same tuple, even when their wire lengths match.
-            UdpDestination::Ice => net::append_udp(rtc, net::UdpMode::Scalar, datagram),
-            UdpDestination::Quic(target) if remaining != 0 => {
-                remaining = remaining.saturating_sub(1);
-                native(target, datagram);
-            }
-            UdpDestination::Quic(_) => {}
+pub(crate) enum SocketPacket {
+    Rtc(RecvPacketBatch),
+    Native(Routed, OwnedUdpDatagram),
+}
+
+pub(crate) struct SocketInbox {
+    pub port: UdpPort,
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    pub service: usize,
+    pub receiver: mailbox::Receiver<SocketPacket>,
+}
+
+pub(crate) struct Classifier {
+    routes: Option<QuicRoutes>,
+    output: mailbox::Sender<SocketPacket>,
+    rtc: Vec<RecvPacketBatch>,
+}
+
+impl Classifier {
+    pub(crate) fn new(routes: Option<QuicRoutes>, output: mailbox::Sender<SocketPacket>) -> Self {
+        Self {
+            routes,
+            output,
+            rtc: Vec::with_capacity(net::BATCH_SIZE),
         }
     }
-    remaining == 0
+}
+
+impl UdpIngress for Classifier {
+    fn receive(&mut self, batch: ListenerReceive<'_>) {
+        use super::worker::SHARD_UDP_BATCH_BUDGET;
+
+        let now = Instant::now();
+        let mode = batch.mode();
+        let routes = self.routes.as_ref();
+        let mut native_remaining = SHARD_UDP_BATCH_BUDGET;
+        for (destination, datagram) in
+            batch.classify(|payload| classify_udp(payload, |payload| routes?.resolve(payload, now)))
+        {
+            match destination {
+                UdpDestination::Rtc if self.rtc.len() < SHARD_UDP_BATCH_BUDGET => {
+                    net::append_udp(&mut self.rtc, mode, datagram);
+                }
+                // A STUN request can name a different owner on the same tuple.
+                UdpDestination::Ice if self.rtc.len() < SHARD_UDP_BATCH_BUDGET => {
+                    net::append_udp(&mut self.rtc, net::UdpMode::Scalar, datagram);
+                }
+                UdpDestination::Quic(target) if native_remaining != 0 => {
+                    native_remaining = native_remaining.saturating_sub(1);
+                    let _ = self.output.try_send(SocketPacket::Native(
+                        target,
+                        OwnedUdpDatagram::new(datagram),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for packet in self.rtc.drain(..) {
+            let _ = self.output.try_send(SocketPacket::Rtc(packet));
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

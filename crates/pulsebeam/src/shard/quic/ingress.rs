@@ -85,10 +85,6 @@ impl Ingress {
         })
     }
 
-    pub(crate) fn routes(&self) -> &QuicRoutes {
-        &self.routes
-    }
-
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.reply.as_ref().map(|reply| reply.expires)
     }

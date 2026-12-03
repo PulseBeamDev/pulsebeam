@@ -475,8 +475,7 @@ impl IngressTransport for LinkTransport {
 pub(crate) struct ShardWorker {
     core: ShardCore,
     quic: Option<super::quic::QuicShard>,
-    quic_routes: Option<crate::quic_routes::QuicRoutes>,
-    recv_batch: Vec<RecvPacketBatch>,
+    socket_inbox: Option<super::socket_ingress::SocketInbox>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
@@ -557,16 +556,18 @@ impl Service for ShardWorker {
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
-            self.tick(at, io)?;
-            if let (Some(quic), Some(mut writer)) = (&mut self.quic, io.udp_writer()) {
-                quic.poll(
-                    self.router.shard_id,
-                    &mut writer,
-                    Instant::now(),
-                    &mut self.shard_event_backlog,
-                    &mut self.core,
-                    cx,
-                )?;
+            self.tick(at)?;
+            if let (Some(quic), Some(inbox)) = (&mut self.quic, &self.socket_inbox) {
+                inbox.port.with_writer(|writer| {
+                    quic.poll(
+                        self.router.shard_id,
+                        writer,
+                        Instant::now(),
+                        &mut self.shard_event_backlog,
+                        &mut self.core,
+                        cx,
+                    )
+                })??;
             }
             self.flush_shard_events()
         });
@@ -625,8 +626,7 @@ impl ShardWorker {
         Self {
             core,
             quic: None,
-            quic_routes: None,
-            recv_batch: Vec::with_capacity(net::BATCH_SIZE),
+            socket_inbox: None,
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
@@ -651,11 +651,13 @@ impl ShardWorker {
         self.core.set_ice_aliases(aliases);
     }
 
-    pub(crate) fn enable_registered_rtc(
+    pub(crate) fn attach_socket(
         &mut self,
+        inbox: super::socket_ingress::SocketInbox,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
+        self.socket_inbox = Some(inbox);
         self.core.enable_registered_rtc(registrar, worker);
     }
 
@@ -666,7 +668,6 @@ impl ShardWorker {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
-        self.quic_routes = Some(ingress.routes().clone());
         self.quic = Some(super::quic::QuicShard::new(
             ingress,
             controller,
@@ -737,7 +738,9 @@ impl ShardWorker {
             deadline = deadline.into_iter().chain(quic.deadline()).min();
             quic.wants_write()
         });
-        let wait_for_write = quic_wants_write || self.core.udp_wants_write(Instant::now());
+        let socket = self.socket_inbox.as_ref().map(|inbox| inbox.port);
+        let wait_for_write =
+            socket.filter(|_| quic_wants_write || self.core.udp_wants_write(Instant::now()));
 
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
@@ -747,7 +750,16 @@ impl ShardWorker {
             () = async {
                 if let Some(quic) = &mut self.quic { quic.ready().await; }
             }, if quic_enabled => {}
-            ready = io.udp_ready(deadline, wait_for_write) => { ready?; }
+            () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
+            ready = std::future::poll_fn(|cx| {
+                wait_for_write.map_or(Poll::Pending, |port| port.poll_writable(cx))
+            }), if wait_for_write.is_some() => { ready?; }
+            true = async {
+                match self.socket_inbox.as_mut() {
+                    Some(inbox) => inbox.receiver.readable().await,
+                    None => false,
+                }
+            }, if socket.is_some() => {}
             true = self.frame_rx.readable() => {}
             true = async {
                 match self.tcp_inbox.as_mut() {
@@ -762,11 +774,7 @@ impl ShardWorker {
         Ok(())
     }
 
-    fn tick(
-        &mut self,
-        at: pulsebeam_runtime::net::ReceiveTime,
-        io: &mut ManagedIo,
-    ) -> std::io::Result<()> {
+    fn tick(&mut self, at: pulsebeam_runtime::net::ReceiveTime) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
@@ -910,46 +918,36 @@ impl ShardWorker {
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
         }
-        if self.recv_batch.is_empty() {
-            let router = &self.router;
-            let quic = &mut self.quic;
-            if super::socket_ingress::receive(
-                io,
-                self.quic_routes.as_ref(),
-                now,
-                &mut self.recv_batch,
-                SHARD_UDP_BATCH_BUDGET,
-                |target, datagram| {
-                    let shard = target.shard();
-                    if shard != router.shard_id {
-                        router.send_frame(
-                            shard,
-                            ShardFrame::QuicIngress {
-                                target,
-                                datagram: OwnedUdpDatagram::new(datagram),
-                            },
-                        );
-                    } else if let Some(quic) = quic {
-                        quic.receive(target, datagram, now);
+        let socket = self.socket_inbox.as_ref().map(|inbox| inbox.port);
+        if let Some(inbox) = &mut self.socket_inbox {
+            use super::socket_ingress::SocketPacket;
+
+            let mut received = 0usize;
+            for _ in 0..SHARD_UDP_BATCH_BUDGET {
+                let Ok(packet) = inbox.receiver.try_recv() else {
+                    break;
+                };
+                received = received.saturating_add(1);
+                match packet {
+                    SocketPacket::Rtc(batch) => self.core.on_udp_batch_routed(batch, &self.router),
+                    SocketPacket::Native(target, datagram) => {
+                        let shard = target.shard();
+                        if shard != self.router.shard_id {
+                            self.router
+                                .send_frame(shard, ShardFrame::QuicIngress { target, datagram });
+                        } else if let Some(quic) = &mut self.quic {
+                            quic.receive(target, datagram.as_received(), now);
+                        }
                     }
-                },
-            ) {
-                self.tick_budget_hit("quic_udp");
+                }
+            }
+            if received == SHARD_UDP_BATCH_BUDGET {
+                self.tick_budget_hit("udp");
             }
         }
-        let received = self.recv_batch.len();
-        for batch in self
-            .recv_batch
-            .drain(..SHARD_UDP_BATCH_BUDGET.min(received))
-        {
-            self.core.on_udp_batch_routed(batch, &self.router);
-        }
-        if received >= SHARD_UDP_BATCH_BUDGET {
-            self.tick_budget_hit("udp");
-        }
 
-        if let Some(mut writer) = io.udp_writer() {
-            self.poll_rtc(&mut writer);
+        if let Some(port) = socket {
+            port.with_writer(|writer| self.poll_rtc(writer))?;
         }
         if self
             .core
@@ -958,8 +956,8 @@ impl ShardWorker {
         {
             self.tick_budget_hit("pipeline");
         }
-        if let Some(mut writer) = io.udp_writer() {
-            self.poll_rtc(&mut writer);
+        if let Some(port) = socket {
+            port.with_writer(|writer| self.poll_rtc(writer))?;
         }
         if self
             .core

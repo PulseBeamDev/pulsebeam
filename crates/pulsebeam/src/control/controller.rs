@@ -4613,10 +4613,10 @@ impl ControllerActor {
                 .order
                 .pop_front()
                 .ok_or(ControllerError::ServiceUnavailable)?;
-            let (service, _) = placement
+            let (service, _, _) = placement
                 .services
                 .iter()
-                .find(|(_, resident)| *resident == worker)
+                .find(|(_, resident, _)| *resident == worker)
                 .ok_or(ControllerError::ServiceUnavailable)?;
             ShardId::new(*service)
         } else {
@@ -4916,15 +4916,16 @@ impl ControllerActor {
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if pending.profile == SignalingProtocol::State
             && let Some(placement) = &self.admission_placement
-            && let Some(&(service, worker)) = placement
+            && let Some(&(service, worker, socket_service)) = placement
                 .services
                 .iter()
-                .find(|(service, _)| *service == pending.shard.index())
+                .find(|(service, _, _)| *service == pending.shard.index())
         {
             let _ = placement.active.try_send(crate::node::AdmissionResidence {
                 connection: installed.connection,
                 service,
                 worker,
+                socket_service,
             });
         }
         Ok(pending.answer)

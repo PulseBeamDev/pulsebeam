@@ -662,7 +662,13 @@ async fn witness(
             pulsebeam_runtime::try_join!(
                 async {
                     let destination = usize::from(residence.worker == 0);
-                    let result = migration.move_service(residence.service, destination).await;
+                    let service = match candidate {
+                        DataWitness::LiveUdp { .. } => {
+                            residence.socket_service.context("UDP pump missing")?
+                        }
+                        _ => residence.service,
+                    };
+                    let result = migration.move_service(service, destination).await;
                     ensure!(
                         result
                             .as_ref()

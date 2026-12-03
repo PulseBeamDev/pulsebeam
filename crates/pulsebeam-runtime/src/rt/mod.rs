@@ -23,6 +23,7 @@ pub use runnable::{
     RunnableService,
 };
 
+mod udp_pump;
 mod worker_local;
 
 pub use config::ExecutionConfig;
@@ -33,6 +34,7 @@ pub use executor::{
 pub use ingress::{IngressKey, PreparedIngress};
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
+pub use udp_pump::{UdpIngress, UdpPort, UdpPump};
 pub use worker_local::{WorkerSlot, WorkerStartup, current_worker};
 
 pub use tokio::task::JoinSet;

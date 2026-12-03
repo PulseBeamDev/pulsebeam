@@ -11,7 +11,7 @@ pub(crate) mod recorder;
 pub(crate) mod router;
 mod rtc_owner;
 mod rtc_sources;
-mod socket_ingress;
+pub(crate) mod socket_ingress;
 mod timer;
 mod updates;
 pub(crate) mod worker;

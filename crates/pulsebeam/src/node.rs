@@ -109,13 +109,14 @@ pub(crate) struct AdmissionResidence {
     pub(crate) connection: crate::entity::ConnectionId,
     pub(crate) service: usize,
     pub(crate) worker: usize,
+    pub(crate) socket_service: Option<usize>,
 }
 
 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
 pub(crate) struct AdmissionPlacement {
     pub(crate) order: std::collections::VecDeque<usize>,
     pub(crate) active: pulsebeam_runtime::sync::mpsc::Sender<AdmissionResidence>,
-    pub(crate) services: Vec<(usize, usize)>,
+    pub(crate) services: Vec<(usize, usize, Option<usize>)>,
 }
 
 pub struct NodeBuilder {
@@ -1077,6 +1078,33 @@ impl NodeBuilder {
             let worker = shard_idx
                 .checked_rem(shard_executor.worker_count())
                 .context("missing dataplane workers")?;
+            let (socket_inbox, max_gso_segments) = if let Some(udp_sock) = udp_sock {
+                use crate::shard::socket_ingress::{Classifier, SocketInbox};
+                use pulsebeam_runtime::rt::{ManagedService, UdpPump};
+
+                let (output, receiver) = mailbox::bounded(const {
+                    core::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
+                });
+                let classifier = Classifier::new(quic.as_ref().map(|_| quic_routes.clone()), output);
+                let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
+                let socket_id = shard_count.checked_add(shard_idx).context("socket service identity exhausted")?;
+                shard_executor.spawn_on(socket_id, worker, move |startup| {
+                    let socket = udp_sock.activate()?;
+                    let max_gso_segments = socket.capabilities().max_gso_segments;
+                    let (pump, port) = UdpPump::attach(startup, socket, classifier)?;
+                    let _ = announce.send((port, max_gso_segments));
+                    Ok(ManagedService::new(pump))
+                }).await?;
+                let (port, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
+                (Some(SocketInbox {
+                    port,
+                    receiver,
+                    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+                    service: socket_id,
+                }), max_gso_segments)
+            } else {
+                (None, 1)
+            };
             let rtc_registrar = rtc_registrar.clone();
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             let (record, residence) = if admission_placement.is_some() {
@@ -1088,10 +1116,9 @@ impl NodeBuilder {
 
             let launch =
                 move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
-                    let udp_sock = udp_sock.map(pulsebeam_udp::BoundUdpSocket::activate).transpose()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
-                        udp_sock.as_ref().map_or(1, |socket| socket.capabilities().max_gso_segments),
+                        max_gso_segments,
                         tcp_rx,
                         shard_command_rx,
                         update_reader,
@@ -1113,14 +1140,13 @@ impl NodeBuilder {
                     if let Some(record) = record {
                         let worker = pulsebeam_runtime::rt::current_worker()
                             .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
-                        let _ = record.send((shard_id.index(), worker));
+                        let socket_service = socket_inbox.as_ref().map(|inbox| inbox.service);
+                        let _ = record.send((shard_id.index(), worker, socket_service));
                     }
-                    Ok(if let Some(udp_sock) = udp_sock {
-                        shard.enable_registered_rtc(rtc_registrar, worker);
-                        pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock)
-                    } else {
-                        pulsebeam_runtime::rt::ManagedService::without_udp(shard)
-                    })
+                    if let Some(inbox) = socket_inbox {
+                        shard.attach_socket(inbox, rtc_registrar, worker);
+                    }
+                    Ok(pulsebeam_runtime::rt::ManagedService::new(shard))
                 };
 
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
