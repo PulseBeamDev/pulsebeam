@@ -902,24 +902,35 @@ impl FabricRtpFixture {
             .reserve_fabric_data_publisher(track, self.publisher, prepared(subscribe), None)
             .unwrap();
         assert!(
-            !self
-                .execution
+            self.execution
                 .registry
                 .resolve_mut(self.publisher)
                 .unwrap()
                 .attach_fabric_data_source(stale, binding)
+                .is_none()
         );
         assert!(self.execution.runtime.retire_fabric_source(stale));
         let (handle, binding) = self
             .execution
             .reserve_fabric_data_publisher(track, self.publisher, prepared(publish), None)
             .unwrap();
-        assert!(
-            self.execution
-                .registry
-                .resolve_mut(self.publisher)
-                .unwrap()
-                .attach_fabric_data_source(handle, binding)
+        assert_eq!(self.execution.runtime.fabric_source_for_track(track), None);
+        let attached = self
+            .execution
+            .registry
+            .resolve_mut(self.publisher)
+            .unwrap()
+            .attach_fabric_data_source(handle, binding)
+            .unwrap();
+        assert_eq!(self.execution.runtime.fabric_source_for_track(track), None);
+        assert!(self.execution.runtime.publish_reserved_data_source(
+            track,
+            self.publisher,
+            attached
+        ));
+        assert_eq!(
+            self.execution.runtime.fabric_source_for_track(track),
+            Some(handle)
         );
         let Endpoint::Publisher(publisher) = binding.endpoint else {
             panic!("expected a publisher binding");

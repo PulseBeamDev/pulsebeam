@@ -3251,6 +3251,7 @@ impl ShardExecution {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn install_fabric_source(
         &mut self,
         track: crate::keys::TrackHandle,
@@ -3377,7 +3378,10 @@ impl ShardExecution {
     )> {
         use pulsebeam_proto::{data_control::PublisherBinding, data_endpoint::Endpoint};
 
-        let source = self.install_fabric_source(track, publisher, Emission::DATA, None)?;
+        if !self.fabric_io_authorized(publisher) {
+            return None;
+        }
+        let source = self.runtime.reserve_fabric_data_source(track, publisher)?;
         let Some(incarnation) = self.runtime.fabric_incarnation(source) else {
             self.runtime.retire_fabric_source(source);
             return None;
@@ -3674,15 +3678,11 @@ impl ShardExecution {
             capture_clock,
         } = stage;
         let publication = preparation.publication;
-        let mut reserved = false;
-        let attachment = (|| {
-            if self.runtime.track_handle(publication).is_some() {
-                return None;
-            }
-            let track = self
-                .runtime
-                .install_track(publication, None, Some(publisher), None);
-            reserved = true;
+        let track = self.runtime.track_handle(publication).is_none().then(|| {
+            self.runtime
+                .install_track(publication, None, Some(publisher), None)
+        });
+        let attachment = track.and_then(|track| {
             let clock = capture_clock
                 .as_ref()
                 .map(|clock| pulsebeam_proto::data_record::Clock {
@@ -3690,8 +3690,8 @@ impl ShardExecution {
                     epoch: clock.epoch,
                 });
             self.reserve_fabric_data_publisher(track, publisher, prepared, clock)
-        })();
-        let completed = if let Some(owner) = self.registry.resolve_mut(publisher) {
+        });
+        let completed = self.registry.resolve_mut(publisher).and_then(|owner| {
             let mut sink =
                 self.pipeline
                     .participant_sink(crate::shard::events::ParticipantBinding {
@@ -3703,10 +3703,13 @@ impl ShardExecution {
                 owner.complete_native_fabric_publisher(preparation, attachment, &mut sink);
             self.dirty.mark(publisher, owner);
             completed
-        } else {
-            false
-        };
-        if reserved && !completed {
+        });
+        if let Some(track) = track
+            && !completed.is_some_and(|attached| {
+                self.runtime
+                    .publish_reserved_data_source(track, publisher, attached)
+            })
+        {
             self.runtime.retire_track(publication);
         }
     }

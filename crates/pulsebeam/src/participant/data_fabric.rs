@@ -230,6 +230,12 @@ pub(crate) struct PublisherStage {
     pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
 }
 
+pub(crate) struct AttachedPublisher {
+    pub(crate) source: crate::shard::router::FabricSourceHandle,
+    pub(crate) installation: pulsebeam_rtc::DataChannelInstallation,
+    pub(crate) authority: super::media_authority::MediaAuthority,
+}
+
 pub(crate) type PreparedSctp = PreparedBinding<pulsebeam_rtc::DataChannelInstallation>;
 
 #[derive(Debug)]
@@ -348,14 +354,14 @@ impl Output {
 }
 
 pub(super) enum Lease {
-    Input(Input),
+    Input(Input, super::media_authority::MediaGrant),
     Output(Output),
 }
 
 impl Lease {
     pub(super) const fn installation(&self) -> pulsebeam_rtc::DataChannelInstallation {
         match self {
-            Self::Input(input) => input.installation,
+            Self::Input(input, _) => input.installation,
             Self::Output(output) => output.installation,
         }
     }

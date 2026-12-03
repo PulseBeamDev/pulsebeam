@@ -638,6 +638,14 @@ impl ShardRuntime {
         )
     }
 
+    pub(super) fn reserve_fabric_data_source(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+    ) -> Option<FabricSourceHandle> {
+        self.allocate_local_fabric_source(track, publisher, Emission::DATA, None, None, true)
+    }
+
     fn allocate_local_fabric_source(
         &mut self,
         track: TrackHandle,
@@ -739,6 +747,38 @@ impl ShardRuntime {
             track.reserved_media.remove_fabric(source);
             track.media.insert_fabric(source);
         }
+        true
+    }
+
+    pub(super) fn publish_reserved_data_source(
+        &mut self,
+        track: TrackHandle,
+        publisher: ParticipantHandle,
+        attached: crate::participant::data_fabric::AttachedPublisher,
+    ) -> bool {
+        let Some(local) = self.tracks.get_mut(track) else {
+            return false;
+        };
+        let Some(bound) = self.fabric_sources.get_mut(attached.source) else {
+            return false;
+        };
+        if !local.reserved_media.sources().contains(&attached.source) || bound.track != track {
+            return false;
+        }
+        let FabricIngress::Publisher {
+            participant, data, ..
+        } = &bound.ingress
+        else {
+            return false;
+        };
+        if *participant != publisher
+            || !matches!(data.as_deref(), Some(DataPublisher::Rtc(data)) if data.matches(attached.installation))
+        {
+            return false;
+        }
+        bound.rtc_publisher = Some(attached.authority);
+        local.reserved_media.remove_fabric(attached.source);
+        local.media.insert_fabric(attached.source);
         true
     }
 

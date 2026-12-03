@@ -545,6 +545,11 @@ impl Connection {
                             grant.renew(expiry);
                         }
                     }
+                    for lease in self.fabric_data.values() {
+                        if let FabricDataLease::Input(_, grant) = lease {
+                            grant.renew(expiry);
+                        }
+                    }
                     self.renewal_pending = false;
                 } else if revision == self.authorization_revision
                     && expiry.is_none()
@@ -1534,20 +1539,24 @@ impl Connection {
         &mut self,
         source: FabricSourceHandle,
         binding: data_fabric::InstalledBinding,
-    ) -> bool {
+    ) -> Option<data_fabric::AttachedPublisher> {
         if !self.can_stage_fabric_data(binding.channel.association, true)
             || self.fabric_data.values().any(
-                |entry| matches!(entry, FabricDataLease::Input(input) if input.source == source),
+                |entry| matches!(entry, FabricDataLease::Input(input, _) if input.source == source),
             )
         {
-            return false;
+            return None;
         }
-        let Some(input) = data_fabric::Input::from_publisher(source, binding) else {
-            return false;
-        };
+        let input = data_fabric::Input::from_publisher(source, binding)?;
+        let installation = input.installation;
+        let (grant, authority) = MediaGrant::pair(self.authorization_expiry);
         self.fabric_data
-            .insert(input.installation.channel(), FabricDataLease::Input(input));
-        true
+            .insert(installation.channel(), FabricDataLease::Input(input, grant));
+        Some(data_fabric::AttachedPublisher {
+            source,
+            installation,
+            authority,
+        })
     }
 
     pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
@@ -1562,7 +1571,7 @@ impl Connection {
             return None;
         }
         self.fabric_data.values().find_map(|entry| match entry {
-            FabricDataLease::Input(input)
+            FabricDataLease::Input(input, _)
                 if input.source == source
                     && self.transport.supports_fabric_data(input.installation) =>
             {
@@ -1574,6 +1583,9 @@ impl Connection {
 
     fn remove_fabric_data(&mut self, cid: crate::media::ChannelId) -> Option<FabricDataLease> {
         let entry = self.fabric_data.remove(&cid)?;
+        if let FabricDataLease::Input(_, grant) = &entry {
+            grant.fence();
+        }
         self.transport
             .cancel_data_channel_installation(entry.installation());
         Some(entry)
@@ -1584,7 +1596,7 @@ impl Connection {
         cid: crate::media::ChannelId,
         events: &mut impl ParticipantSink,
     ) {
-        if let Some(FabricDataLease::Input(input)) = self.remove_fabric_data(cid) {
+        if let Some(FabricDataLease::Input(input, _)) = self.remove_fabric_data(cid) {
             events.fence_fabric_source(input.source);
         }
     }
@@ -1597,7 +1609,7 @@ impl Connection {
         let cid = installation.channel();
         if !matches!(
             self.fabric_data.get(&cid),
-            Some(FabricDataLease::Input(input))
+            Some(FabricDataLease::Input(input, _))
                 if input.source == source && input.installation == installation
         ) {
             return false;
@@ -1625,7 +1637,7 @@ impl Connection {
             return Ok(());
         }
         if let DataMessage::Binary(bytes) = message
-            && let FabricDataLease::Input(input) = entry
+            && let FabricDataLease::Input(input, _) = entry
             && (input.reliable_endpoint.is_none() || self.native_data.can_write(cid))
         {
             events.publisher_input(PublisherInput {
@@ -1647,7 +1659,7 @@ impl Connection {
     ) -> Option<(u64, pulsebeam_proto::data_control::PublisherBinding)> {
         let cid = installation.channel();
         let &owned = self.native_data.channels.get(&cid)?;
-        let FabricDataLease::Input(input) = self.fabric_data.get(&cid)? else {
+        let FabricDataLease::Input(input, _) = self.fabric_data.get(&cid)? else {
             return None;
         };
         if input.source != source
@@ -1693,7 +1705,7 @@ impl Connection {
         let Some(cid) = self.native_data.publication_channel(frame.owned) else {
             return;
         };
-        let Some(FabricDataLease::Input(input)) = self.fabric_data.get(&cid) else {
+        let Some(FabricDataLease::Input(input, _)) = self.fabric_data.get(&cid) else {
             return;
         };
         let Some((owned, endpoint)) =
@@ -1852,7 +1864,7 @@ impl Connection {
         let Some(control) = frame.exchange else {
             return;
         };
-        let Some(FabricDataLease::Input(input)) = self
+        let Some(FabricDataLease::Input(input, _)) = self
             .native_data
             .publication_channel(control.owned)
             .and_then(|cid| self.fabric_data.get(&cid))
