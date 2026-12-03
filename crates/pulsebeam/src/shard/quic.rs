@@ -1,21 +1,24 @@
 use std::{
-    collections::{HashMap, VecDeque},
-    future::Future,
-    num::NonZeroU64,
-    pin::Pin,
+    collections::{BTreeSet, HashMap, VecDeque},
+    num::{NonZeroU64, NonZeroUsize},
     task::{Context, Poll},
 };
 
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
     frame::Kind,
+    quiche_driver::{Output, Submission},
     records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
     transport::{
         control::{Read, Write},
         server::ServerAssociation,
     },
 };
-use pulsebeam_runtime::{sync::oneshot, time::Instant};
+use pulsebeam_runtime::{
+    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement},
+    sync::oneshot,
+    time::Instant,
+};
 
 use super::worker::{RenewalToken, ShardEvent};
 use crate::{
@@ -37,6 +40,7 @@ use pulsebeam_queue as mailbox;
 
 mod data;
 pub(crate) mod ingress;
+mod owner;
 mod receivers;
 
 use ingress::{ConnectionHandle, Ingress};
@@ -46,6 +50,8 @@ mod tests;
 
 const CONTROL_CHANNEL: ChannelId = ChannelId::from_value(0);
 const MAX_PENDING_ADMISSIONS: usize = 64;
+const MAX_PENDING_CONTROLS: usize = 32;
+const POLL_BUDGET: usize = 32;
 
 type Association = ServerAssociation<OutputAuthority>;
 
@@ -72,17 +78,38 @@ enum OutputResource {
 }
 
 pub(super) struct QuicShard {
-    ingress: Ingress<OutputAuthority>,
+    ingress: Ingress,
     controller: mailbox::Sender<ControllerCommand>,
-    sessions: HashMap<ConnectionHandle, Session>,
-    next: u64,
+    registration: Option<(RunnableRegistrar, usize)>,
+    to_shard: mailbox::Sender<owner::Turn>,
+    turns: mailbox::Receiver<owner::Turn>,
+    joins: RunnableJoins<ConnectionHandle>,
+    links: HashMap<ConnectionHandle, owner::Link>,
+    connections: HashMap<ConnectionId, ConnectionHandle>,
+    protected: BTreeSet<ConnectionHandle>,
+    blocked: BTreeSet<ConnectionHandle>,
+    cutoff: Option<(BTreeSet<ConnectionHandle>, oneshot::Sender<()>)>,
+    pre_admission: usize,
+}
+
+#[derive(Clone, Copy)]
+struct InstallIdentity {
+    connection: ConnectionId,
+    participant: ParticipantId,
+    transport: NodeTransportAddress,
+}
+
+enum Control {
+    Install(Box<Installed>),
+    Authorization(Option<Lease>),
+    PublicationCutoff { reference: u64, success: bool },
+    NativeReady,
 }
 
 struct Session {
     serial: NonZeroU64,
-    reply: Option<oneshot::Receiver<Result<Delivery, Denial>>>,
     response: Option<Result<Delivery, Denial>>,
-    installed: Option<Installed>,
+    installed: Option<Box<Installed>>,
     admitted: bool,
     denying: bool,
     data_runnable: bool,
@@ -227,78 +254,97 @@ impl Installed {
 
 impl QuicShard {
     pub fn new(
-        ingress: Ingress<OutputAuthority>,
+        ingress: Ingress,
         controller: mailbox::Sender<ControllerCommand>,
+        registration: Option<(RunnableRegistrar, usize)>,
     ) -> Self {
+        let (to_shard, turns) = mailbox::bounded(
+            NonZeroUsize::new(ingress::MAX_CONNECTIONS).unwrap_or(NonZeroUsize::MIN),
+        );
         Self {
             ingress,
             controller,
-            sessions: HashMap::new(),
-            next: 0,
+            registration,
+            to_shard,
+            turns,
+            joins: RunnableJoins::default(),
+            links: HashMap::new(),
+            connections: HashMap::new(),
+            protected: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            cutoff: None,
+            pre_admission: 0,
         }
     }
 
     pub fn install(&mut self, serial: NonZeroU64, installed: Installed) -> bool {
-        let Some((&handle, session)) = self
-            .sessions
-            .iter_mut()
-            .find(|(_, session)| session.serial == serial)
-        else {
+        let Some(link) = self.links.get_mut(&serial) else {
             return false;
         };
-        if session.installed.is_some()
-            || session.reply.is_none()
-            || self
-                .ingress
-                .get(handle)
-                .is_none_or(|peer| peer.is_closing())
-        {
+        if link.identity.is_some() || !link.redeeming || link.retiring {
             return false;
         }
-        session.installed = Some(installed);
+        let identity = InstallIdentity {
+            connection: installed.connection,
+            participant: installed.participant,
+            transport: installed.transport,
+        };
+        link.identity = Some(identity);
+        self.connections.insert(identity.connection, serial);
+        link.controls
+            .push_back(Control::Install(Box::new(installed)));
+        link.wake();
         true
     }
 
-    pub fn retire(
-        &mut self,
-        connection: ConnectionId,
-        transport: NodeTransportAddress,
-        now: Instant,
-    ) {
-        let handle = self.sessions.iter().find_map(|(&handle, session)| {
-            session
-                .installed
-                .as_ref()
-                .filter(|installed| {
-                    installed.connection == connection && installed.transport == transport
-                })
-                .map(|_| handle)
-        });
-        if let Some(handle) = handle {
-            self.sessions.remove(&handle);
-            self.ingress.retire_output(handle, now);
+    pub fn retire(&mut self, connection: ConnectionId, transport: NodeTransportAddress) {
+        let Some(handle) = self.connections.get(&connection).copied() else {
+            return;
+        };
+        let Some(link) = self.links.get_mut(&handle) else {
+            return;
+        };
+        if link
+            .identity
+            .is_none_or(|identity| identity.transport != transport)
+        {
+            return;
         }
+        self.connections.remove(&connection);
+        link.identity = None;
+        link.retiring = true;
+        for cid in link.aliases.drain(..) {
+            self.ingress.retire_alias(handle, cid);
+        }
+        link.wake();
     }
 
-    pub fn fence_output(&mut self, now: Instant, execution: &mut super::core::ShardExecution) {
-        let sessions = &self.sessions;
-        self.ingress.fence_output(now, |handle, authority| {
-            Self::authorizes(sessions, handle, authority, now, execution)
-        });
+    /// No new authorized writes or UDP submission can occur outside a shard
+    /// turn. Wait only for owners with protected state, not every association.
+    pub fn fence_output(&mut self) -> Option<oneshot::Receiver<()>> {
+        if self.protected.is_empty() {
+            return None;
+        }
+        debug_assert!(self.cutoff.is_none());
+        let (done, receipt) = oneshot::channel();
+        for handle in &self.protected {
+            if let Some(link) = self.links.get(handle) {
+                link.wake();
+            }
+        }
+        self.cutoff = Some((self.protected.clone(), done));
+        Some(receipt)
     }
 
-    fn authorizes(
-        sessions: &HashMap<ConnectionHandle, Session>,
-        handle: ConnectionHandle,
-        authority: OutputAuthority,
-        now: Instant,
-        execution: &mut super::core::ShardExecution,
-    ) -> bool {
-        sessions.get(&handle).is_some_and(|session| {
-            session.installed.as_ref().is_some_and(|installed| {
-                installed.authorizes_output(session.serial, authority, now, execution)
-            })
-        })
+    fn fenced(&mut self, handle: ConnectionHandle) {
+        if let Some((pending, _)) = &mut self.cutoff {
+            pending.remove(&handle);
+            if pending.is_empty()
+                && let Some((_, done)) = self.cutoff.take()
+            {
+                let _ = done.send(());
+            }
+        }
     }
 
     pub fn authorization_result(
@@ -307,34 +353,17 @@ impl QuicShard {
         revision: u64,
         expiry: Option<i64>,
     ) -> bool {
-        let Some(installed) = self
-            .sessions
-            .values_mut()
-            .filter_map(|s| s.installed.as_mut())
-            .find(|i| i.connection == connection)
-        else {
-            return false;
-        };
-        if let Some(renewal) = &mut installed.renewal
-            && !renewal.staged
-        {
-            let accepted = NonZeroU64::new(revision)
-                .zip(
-                    expiry
-                        .and_then(|expiry| u64::try_from(expiry).ok())
-                        .and_then(NonZeroU64::new),
-                )
-                .map(|(revision, expires_unix_seconds)| Lease {
-                    revision,
-                    expires_unix_seconds,
-                });
-            renewal.result = Some(RenewResult {
-                request: renewal.request,
-                accepted,
+        let lease = NonZeroU64::new(revision)
+            .zip(
+                expiry
+                    .and_then(|expiry| u64::try_from(expiry).ok())
+                    .and_then(NonZeroU64::new),
+            )
+            .map(|(revision, expires_unix_seconds)| Lease {
+                revision,
+                expires_unix_seconds,
             });
-            self.ingress.schedule();
-        }
-        true
+        self.queue_control(connection, Control::Authorization(lease))
     }
 
     pub fn publication_cutoff_result(
@@ -343,31 +372,38 @@ impl QuicShard {
         reference: u64,
         success: bool,
     ) -> bool {
-        let Some(installed) = self
-            .sessions
-            .values_mut()
-            .filter_map(|session| session.installed.as_mut())
-            .find(|installed| installed.connection == connection)
-        else {
-            return false;
-        };
-        installed.publication_cutoff_result(reference, success);
-        self.ingress.schedule();
-        true
+        self.queue_control(
+            connection,
+            Control::PublicationCutoff { reference, success },
+        )
     }
 
     pub fn native_ready(&mut self, connection: ConnectionId) -> bool {
-        let Some(installed) = self
-            .sessions
-            .values()
-            .filter_map(|session| session.installed.as_ref())
-            .find(|installed| installed.connection == connection)
+        self.queue_control(connection, Control::NativeReady)
+    }
+
+    fn queue_control(&mut self, connection: ConnectionId, control: Control) -> bool {
+        let Some(link) = self
+            .connections
+            .get(&connection)
+            .and_then(|handle| self.links.get_mut(handle))
         else {
             return false;
         };
-        installed.handoff.acknowledge_wakeup();
-        self.ingress.schedule();
+        if link.controls.len() == MAX_PENDING_CONTROLS {
+            link.retiring = true;
+        }
+        if !link.retiring {
+            link.controls.push_back(control);
+        }
+        link.wake();
         true
+    }
+
+    fn wake(&self, handle: ConnectionHandle) {
+        if let Some(link) = self.links.get(&handle) {
+            link.wake();
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -375,41 +411,13 @@ impl QuicShard {
     }
 
     pub fn wants_write(&self) -> bool {
-        self.ingress.wants_write()
+        self.ingress.wants_write() || !self.blocked.is_empty()
     }
 
     pub async fn ready(&mut self) {
-        std::future::poll_fn(|cx| {
-            if Self::poll_replies(&mut self.sessions, cx).is_ready() {
-                self.ingress.schedule();
-            }
-            if self.ingress.runnable() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-
-    fn poll_replies(
-        sessions: &mut HashMap<ConnectionHandle, Session>,
-        cx: &mut Context<'_>,
-    ) -> Poll<()> {
-        let mut ready = false;
-        for session in sessions.values_mut() {
-            if let Some(reply) = session.reply.as_mut()
-                && let Poll::Ready(result) = Pin::new(reply).poll(cx)
-            {
-                session.reply = None;
-                session.response = Some(result.unwrap_or(Err(Denial::AttemptUnavailable)));
-                ready = true;
-            }
-        }
-        if ready {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+        pulsebeam_runtime::select! {
+            _ = self.turns.readable() => {},
+            () = self.joins.readable() => {},
         }
     }
 
@@ -418,19 +426,32 @@ impl QuicShard {
         target: crate::quic_routes::Target,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
-        core: &mut super::core::ShardCore,
     ) {
-        let sessions = &mut self.sessions;
-        self.ingress.receive(target, datagram, now, |handle, peer| {
-            if let Some(session) = sessions.get_mut(&handle)
-                && session.admitted
-                && let Some(installed) = &mut session.installed
-                && !installed.failed
-                && !installed.handoff.failed()
-            {
-                installed.receive_datagram(session.serial, peer, now, core);
+        let accept = self.registration.is_some()
+            && self.links.len() < ingress::MAX_CONNECTIONS
+            && self.pre_admission < ingress::MAX_PRE_ADMISSION;
+        match self.ingress.receive(target, datagram, now, accept) {
+            Some(ingress::Input::Live(handle, packet)) => {
+                if let Some(link) = self.links.get(&handle) {
+                    link.receive(packet);
+                }
             }
-        });
+            Some(ingress::Input::Started(handle, cid, port)) => {
+                let Some((registrar, worker)) = self.registration.as_ref() else {
+                    self.ingress.retire_alias(handle, cid);
+                    return;
+                };
+                let (link, runnable) = owner::Owner::pair(handle, port, self.to_shard.clone(), cid);
+                let Ok(registered) = registrar.try_register_on(*worker, runnable) else {
+                    self.ingress.retire_alias(handle, cid);
+                    return;
+                };
+                self.joins.track(handle, registered.into_join());
+                self.links.insert(handle, link);
+                self.pre_admission = self.pre_admission.saturating_add(1);
+            }
+            None => {}
+        }
     }
 
     pub fn poll(
@@ -440,98 +461,221 @@ impl QuicShard {
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
+        cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
-        if core.take_quic_data_ready() {
-            self.ingress.schedule();
+        while let Some(handle) = core.pop_ready_quic() {
+            self.wake(handle);
         }
-        let now_std = now.into_std();
-        let mut commands_pending = false;
-        let context = &mut (&mut self.sessions, core, events, &mut commands_pending);
-        self.ingress.poll_authorized(
-            socket,
-            now,
-            context,
-            |(sessions, core, events, commands_pending), handle, peer| {
-                if peer.is_closing() {
-                    Self::closed(sessions, handle, events, core);
-                    return;
+        self.ingress.flush_reply(socket, now)?;
+        for _ in 0..POLL_BUDGET {
+            let Some((handle, retirement)) = self.joins.try_recv() else {
+                break;
+            };
+            if self.links.contains_key(&handle) {
+                if let RunnableRetirement::Joined(Err(error)) = retirement {
+                    tracing::warn!(%error, "QUIC owner execution ended");
                 }
-                if let Some(session) = sessions.get_mut(&handle) {
-                    if !session.poll(peer, now, events, core) {
-                        peer.close();
-                        Self::closed(sessions, handle, events, core);
-                    } else if let Some(installed) = session.installed.as_mut() {
-                        **commands_pending |= session.admitted
-                            && peer.application_ready()
-                            && (session.data_runnable || installed.handoff.commands_pending());
-                    }
-                    return;
-                }
-                let body = match peer.take_admit(now_std) {
-                    Ok(Some(body)) => body,
-                    Ok(None) => return,
-                    Err(_) => {
-                        peer.close();
-                        return;
-                    }
+                self.closed(handle, None, events, core);
+                self.unlink(handle);
+            }
+        }
+        if !self.blocked.is_empty()
+            && let Poll::Ready(result) = socket.poll_writable(cx)
+        {
+            result?;
+            for _ in 0..POLL_BUDGET {
+                let Some(handle) = self.blocked.pop_first() else {
+                    break;
                 };
-                let Some(serial) = self.next.checked_add(1).and_then(NonZeroU64::new) else {
-                    peer.close();
-                    return;
-                };
-                self.next = serial.get();
-                let (reply, receive) = oneshot::channel();
-                let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
-                    shard,
-                    association: serial,
-                    body,
-                    reply,
-                });
-                if self.controller.try_send(command.into()).is_err() {
-                    peer.close();
-                    return;
-                }
-                sessions.insert(
-                    handle,
-                    Session {
-                        serial,
-                        reply: Some(receive),
-                        response: None,
-                        installed: None,
-                        admitted: false,
-                        denying: false,
-                        data_runnable: false,
-                    },
-                );
-            },
-            |(sessions, core, _, _), handle, authority| {
-                Self::authorizes(sessions, handle, authority, now, core.quic_execution())
-            },
-        )?;
-        if context.1.take_quic_data_ready() || *context.3 {
-            self.ingress.schedule();
+                self.wake(handle);
+            }
+        }
+        for _ in 0..POLL_BUDGET {
+            let Ok(turn) = self.turns.try_recv() else {
+                break;
+            };
+            self.service(shard, socket, now, events, core, turn)?;
+        }
+        while let Some(handle) = core.pop_ready_quic() {
+            self.wake(handle);
         }
         Ok(())
     }
 
+    fn service(
+        &mut self,
+        shard: ShardId,
+        socket: &mut pulsebeam_udp::UdpSocket,
+        now: Instant,
+        events: &mut VecDeque<ShardEvent>,
+        core: &mut super::core::ShardCore,
+        owner::Turn {
+            handle,
+            mut port,
+            mut session,
+            response,
+            received,
+        }: owner::Turn,
+    ) -> std::io::Result<()> {
+        let Some(link) = self.links.get_mut(&handle) else {
+            return Ok(());
+        };
+        if link.retiring {
+            self.closed(handle, session.installed.take(), events, core);
+            self.unlink(handle);
+            return Ok(());
+        }
+        for control in link.controls.drain(..) {
+            session.control(control);
+        }
+        if let Some(response) = response {
+            link.redeeming = false;
+            session.response = Some(response);
+        }
+        port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
+        let transport_now = std::time::Instant::now();
+        let (mut reply, mut again, mut app_deadline) = (None, false, None);
+        if !port.is_closing() {
+            match port.take_admit(transport_now) {
+                Ok(Some(body)) => {
+                    let (respond, receive) = oneshot::channel();
+                    let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
+                        shard,
+                        association: handle,
+                        body,
+                        reply: respond,
+                    });
+                    if self.controller.try_send(command.into()).is_ok() {
+                        link.redeeming = true;
+                        reply = Some(receive);
+                    } else {
+                        port.close();
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => port.close(),
+            }
+            if received
+                && session.admitted
+                && let Some(installed) = &mut session.installed
+                && !installed.failed
+                && !installed.handoff.failed()
+            {
+                installed.receive_datagram(session.serial, &mut port, now, core);
+            }
+            if !port.is_closing() {
+                if !session.poll(&mut port, now, transport_now, events, core) {
+                    port.close();
+                } else if let Some(installed) = session.installed.as_mut() {
+                    app_deadline = installed.output.as_ref().map(|output| output.deadline);
+                    again = session.admitted
+                        && port.application_ready()
+                        && (session.data_runnable || installed.handoff.commands_pending());
+                }
+            }
+        }
+
+        if port.is_admitted() && std::mem::take(&mut link.pre_admission) {
+            self.pre_admission = self.pre_admission.saturating_sub(1);
+        }
+        self.ingress
+            .maintain_cids(handle, &mut port, &mut link.aliases, now);
+        // Application actions may have revoked a resource during this turn.
+        port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
+        if let Output::Invalidated(id) = port.output() {
+            port.settle_output(id, Submission::Cancelled)
+                .map_err(std::io::Error::other)?;
+        }
+        if self.blocked.contains(&handle) && !matches!(port.output(), Output::Ready(_)) {
+            self.blocked.remove(&handle);
+        }
+        if !port.is_closed() && !self.blocked.contains(&handle) {
+            if port.prepare_output().is_err() {
+                port.close();
+            }
+            match ingress::flush(&mut port, socket, |tag| {
+                session.authorizes(tag, now, core.quic_execution())
+            })? {
+                ingress::Write::Blocked => {
+                    self.blocked.insert(handle);
+                }
+                ingress::Write::Sent => again = true,
+                ingress::Write::Idle | ingress::Write::PathMtu => {}
+            }
+        }
+        if port.is_closing() {
+            self.ingress
+                .maintain_cids(handle, &mut port, &mut link.aliases, now);
+            self.closed(handle, session.installed.take(), events, core);
+            app_deadline = None;
+        }
+        self.fenced(handle);
+        if port.is_closed() {
+            self.unlink(handle);
+        } else {
+            if port.has_output_authority() {
+                self.protected.insert(handle);
+            } else {
+                self.protected.remove(&handle);
+            }
+            let again = again && !self.blocked.contains(&handle);
+            let Some(link) = self.links.get(&handle) else {
+                return Ok(());
+            };
+            if let Err(installed) = link.recycle(owner::Credit {
+                port,
+                session,
+                again,
+                app_deadline,
+                reply,
+            }) {
+                self.closed(handle, installed, events, core);
+                self.unlink(handle);
+            }
+        }
+        Ok(())
+    }
+
+    fn unlink(&mut self, handle: ConnectionHandle) {
+        if let Some(link) = self.links.remove(&handle) {
+            self.pre_admission = self
+                .pre_admission
+                .saturating_sub(usize::from(link.pre_admission));
+            for cid in link.aliases {
+                self.ingress.retire_alias(handle, cid);
+            }
+        }
+        self.protected.remove(&handle);
+        self.blocked.remove(&handle);
+        self.fenced(handle);
+    }
+
     fn closed(
-        sessions: &mut HashMap<ConnectionHandle, Session>,
+        &mut self,
         handle: ConnectionHandle,
+        installed: Option<Box<Installed>>,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) {
-        if let Some((serial, installed)) = sessions
-            .remove(&handle)
-            .and_then(|session| Some((session.serial, session.installed?)))
-        {
+        let Some(identity) = self
+            .links
+            .get_mut(&handle)
+            .and_then(|link| link.identity.take())
+        else {
+            return;
+        };
+        self.connections.remove(&identity.connection);
+        if let Some(installed) = installed {
             installed.retire_publishers(core);
             installed.retire_receivers(core);
-            core.retire_quic_owner(installed.connection, installed.transport, serial);
-            events.push_back(ShardEvent::ParticipantClosed {
-                participant: installed.participant,
-                connection_id: installed.connection,
-            });
+        } else {
+            core.fence_lost_quic_owner(identity.connection, identity.transport, handle);
         }
+        core.retire_quic_owner(identity.connection, identity.transport, handle);
+        events.push_back(ShardEvent::ParticipantClosed {
+            participant: identity.participant,
+            connection_id: identity.connection,
+        });
     }
 }
 
@@ -565,10 +709,65 @@ impl Installed {
 }
 
 impl Session {
+    fn new(serial: NonZeroU64) -> Self {
+        Self {
+            serial,
+            response: None,
+            installed: None,
+            admitted: false,
+            denying: false,
+            data_runnable: false,
+        }
+    }
+
+    fn control(&mut self, control: Control) {
+        let installed = &mut self.installed;
+        match control {
+            Control::Install(value) => {
+                debug_assert!(installed.is_none());
+                *installed = Some(value);
+            }
+            Control::Authorization(accepted) => {
+                if let Some(renewal) = installed
+                    .as_mut()
+                    .and_then(|installed| installed.renewal.as_mut())
+                    .filter(|renewal| !renewal.staged)
+                {
+                    renewal.result = Some(RenewResult {
+                        request: renewal.request,
+                        accepted,
+                    });
+                }
+            }
+            Control::PublicationCutoff { reference, success } => {
+                if let Some(installed) = installed {
+                    installed.publication_cutoff_result(reference, success);
+                }
+            }
+            Control::NativeReady => {
+                if let Some(installed) = installed {
+                    installed.handoff.acknowledge_wakeup();
+                }
+            }
+        }
+    }
+
+    fn authorizes(
+        &self,
+        authority: OutputAuthority,
+        now: Instant,
+        execution: &mut super::core::ShardExecution,
+    ) -> bool {
+        self.installed.as_ref().is_some_and(|installed| {
+            installed.authorizes_output(self.serial, authority, now, execution)
+        })
+    }
+
     fn poll(
         &mut self,
         peer: &mut Association,
         now: Instant,
+        transport_now: std::time::Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) -> bool {
@@ -635,7 +834,7 @@ impl Session {
                 return false;
             }
             self.data_runnable = installed.receive_datagram(self.serial, peer, now, core);
-            let input = peer.read_control(now.into_std());
+            let input = peer.read_control(transport_now);
             // A single QUIC read can leave another complete frame buffered without a UDP wake.
             self.data_runnable |= matches!(input, Ok(Read::Frame(_)));
             match input {
@@ -748,7 +947,7 @@ impl Session {
                 return false;
             }
         }
-        let live = match peer.write_control(now.into_std()) {
+        let live = match peer.write_control(transport_now) {
             Ok(Write::Admitted {
                 kind: Kind::AdmitResult,
                 ..

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::ops::{Deref, DerefMut};
@@ -181,6 +181,7 @@ pub(crate) struct ParticipantRegistry {
     index: ParticipantIndex,
     demuxer: Demuxer,
     pending_close: VecDeque<(NodeTransportAddress, Vec<SocketAddr>)>,
+    ready_quic: BTreeSet<NonZeroU64>,
 }
 
 impl ParticipantRegistry {
@@ -197,6 +198,7 @@ impl ParticipantRegistry {
             index: ParticipantIndex::default(),
             demuxer: Demuxer::for_node(0, 0, shard_count),
             pending_close: VecDeque::new(),
+            ready_quic: BTreeSet::new(),
         }
     }
 
@@ -279,6 +281,18 @@ impl ParticipantRegistry {
         )
     }
 
+    pub(super) fn wake_quic(&mut self, handle: ParticipantHandle) -> bool {
+        let Some(ShardOwner::Quic(owner)) = self.participants.get(handle).map(Box::as_ref) else {
+            return false;
+        };
+        self.ready_quic.insert(owner.association);
+        true
+    }
+
+    pub(super) fn pop_ready_quic(&mut self) -> Option<NonZeroU64> {
+        self.ready_quic.pop_first()
+    }
+
     pub(super) fn bind_quic_data_receiver(
         &mut self,
         handle: ParticipantHandle,
@@ -327,6 +341,7 @@ impl ParticipantRegistry {
             return false;
         }
         owner.data_control.push_back((lease, record));
+        self.ready_quic.insert(owner.association);
         true
     }
 
@@ -355,6 +370,7 @@ impl ParticipantRegistry {
             return false;
         }
         owner.publisher_control.push_back((source, record));
+        self.ready_quic.insert(owner.association);
         true
     }
 
@@ -387,6 +403,7 @@ impl ParticipantRegistry {
             return false;
         }
         pending.push_back((source, ssrc, now));
+        self.ready_quic.insert(owner.association);
         true
     }
 
@@ -489,14 +506,21 @@ impl ParticipantRegistry {
         ingress: NodeTransportAddress,
         association: NonZeroU64,
     ) {
-        let Some(handle) = self.resolve_connection(connection) else {
-            return;
-        };
-        if matches!(self.participants.get(handle).map(Box::as_ref),
-            Some(ShardOwner::Quic(owner)) if owner.ingress == ingress && owner.association == association)
-        {
+        if let Some(handle) = self.resolve_quic(connection, ingress, association) {
             self.remove_quic_owner(handle, connection, ingress);
         }
+    }
+
+    pub(super) fn resolve_quic(
+        &self,
+        connection: ConnectionId,
+        ingress: NodeTransportAddress,
+        association: NonZeroU64,
+    ) -> Option<ParticipantHandle> {
+        let handle = self.resolve_connection(connection)?;
+        matches!(self.participants.get(handle).map(Box::as_ref),
+            Some(ShardOwner::Quic(owner)) if owner.ingress == ingress && owner.association == association)
+            .then_some(handle)
     }
 
     fn remove_quic_owner(

@@ -28,7 +28,7 @@ use pulsebeam_runtime::time::Instant;
 use crate::{
     id::ShardId,
     quic_routes::QuicRoutes,
-    shard::quic::ingress::{ConnectionHandle, Ingress},
+    shard::quic::ingress::{self, ConnectionHandle, Ingress, Input},
 };
 
 const AUTHORITY: &str = "edge.example";
@@ -160,7 +160,8 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let expires = now + Duration::from_secs(5);
     let cid = mint_placement()?;
     ensure!(routes.insert_placement(cid, shard, expires, now));
-    let mut ingress = Ingress::new(&tls, shard, routes.clone(), now)?;
+    let mut ingress = Ingress::new(&tls, shard, routes.clone())?;
+    let mut association = None;
     let mut client = ClientTransport::connect(
         &roots,
         socket.local_addr(),
@@ -232,26 +233,38 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             ensure!(client.flush(&mut socket)? != Flush::PathMtu);
             forward(&relay, &upstream, server.local_addr())?;
-            let mut outcome = Ok(());
-            let mut service = |handle, peer: &mut ServerAssociation| {
-                if outcome.is_ok() {
-                    outcome = echo.service(handle, peer, now, &payload, &mut received);
-                    selected = peer.published_route().peer == forwarded;
-                }
-            };
             match server.try_recv_batch() {
                 Ok(batch) => {
                     for datagram in batch.iter() {
                         if let Some(target) = routes.resolve(datagram.payload, now) {
-                            ingress.receive(target, datagram, now, &mut service);
+                            match ingress.receive(target, datagram, now, association.is_none()) {
+                                Some(Input::Live(handle, packet)) => {
+                                    if let Some((current, peer, _)) = &mut association
+                                        && handle == *current
+                                    {
+                                        packet.receive(peer, std::time::Instant::now());
+                                    }
+                                }
+                                Some(Input::Started(handle, cid, peer)) => {
+                                    association = Some((handle, *peer, vec![cid]));
+                                }
+                                None => {}
+                            }
                         }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 Err(error) => return Err(error.into()),
             }
-            ingress.poll(&mut server, now, service)?;
-            outcome?;
+            ingress.flush_reply(&mut server, now)?;
+            if let Some((handle, peer, aliases)) = &mut association {
+                peer.tick(now.into_std());
+                echo.service(*handle, peer, now, &payload, &mut received)?;
+                selected = peer.published_route().peer == forwarded;
+                ingress.maintain_cids(*handle, peer, aliases, now);
+                peer.prepare_output()?;
+                ensure!(ingress::flush(peer, &mut server, |()| true)? != ingress::Write::PathMtu);
+            }
             forward(&upstream, &relay, local)?;
             match socket.try_recv_batch() {
                 Ok(batch) => {

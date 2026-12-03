@@ -557,6 +557,7 @@ impl Service for ShardWorker {
                     Instant::now(),
                     &mut self.shard_event_backlog,
                     &mut self.core,
+                    cx,
                 )?;
             }
             self.flush_shard_events()
@@ -648,11 +649,17 @@ impl ShardWorker {
 
     pub(crate) fn enable_quic(
         &mut self,
-        ingress: super::quic::ingress::Ingress<super::quic::OutputAuthority>,
+        ingress: super::quic::ingress::Ingress,
         controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
+        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
+        worker: usize,
     ) {
         self.quic_routes = Some(ingress.routes().clone());
-        self.quic = Some(super::quic::QuicShard::new(ingress, controller));
+        self.quic = Some(super::quic::QuicShard::new(
+            ingress,
+            controller,
+            Some((registrar, worker)),
+        ));
     }
 
     /// What every shard reports whether or not it is carrying traffic.
@@ -835,16 +842,14 @@ impl ShardWorker {
         let quic = &mut self.quic;
         if self
             .core
-            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |execution, update| {
-                if let Some(quic) = quic {
-                    match update {
-                        super::updates::QuicUpdate::Retire(connection, transport) => {
-                            quic.retire(connection, transport, now);
-                        }
-                        super::updates::QuicUpdate::FenceOutput => {
-                            quic.fence_output(now, execution);
-                        }
+            .apply_updates_with_retirement(SHARD_UPDATE_OP_BUDGET, |update| {
+                let quic = quic.as_mut()?;
+                match update {
+                    super::updates::QuicUpdate::Retire(connection, transport) => {
+                        quic.retire(connection, transport);
+                        None
                     }
+                    super::updates::QuicUpdate::FenceOutput => quic.fence_output(),
                 }
             })
             >= SHARD_UPDATE_OP_BUDGET
@@ -882,7 +887,7 @@ impl ShardWorker {
                     if let Some(quic) = &mut self.quic {
                         #[cfg(feature = "sim")]
                         crate::sim_metrics::record_routing_counter("quic_wrong_ingress_received");
-                        quic.receive(target, datagram.as_received(), now, &mut self.core);
+                        quic.receive(target, datagram.as_received(), now);
                     }
                 }
                 frame => self
@@ -919,7 +924,7 @@ impl ShardWorker {
                                 },
                             );
                         } else if let Some(quic) = &mut self.quic {
-                            quic.receive(target, datagram, now, &mut self.core);
+                            quic.receive(target, datagram, now);
                         }
                     }
                     _ => {}

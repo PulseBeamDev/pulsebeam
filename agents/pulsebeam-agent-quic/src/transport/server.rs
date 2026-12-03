@@ -1,6 +1,6 @@
 //! One native server association after edge admission. The listener owns CID
-//! lookup, UDP, output scheduling, and connection and admission budgets. The
-//! application owner retains authorization, installed resources, and lease policy.
+//! lookup, UDP, and admission budgets. The association carries the engine,
+//! packet receipts, control progress, and path validation across owner moves.
 
 use std::{
     net::SocketAddr,
@@ -434,6 +434,12 @@ impl<A: Copy + Eq> ServerAssociation<A> {
     /// This API does not claim probe-only output; it gates application I/O.
     pub fn prepare_output(&mut self) -> Result<(), QuicError> {
         self.driver.prepare_output()
+    }
+
+    /// Whether this association must participate in a resource cutoff. No
+    /// authority can be added by processing packets or engine timers alone.
+    pub fn has_output_authority(&self) -> bool {
+        self.control_authority.is_some() || self.driver.has_output_authority()
     }
 
     /// Enforce before writing queued control or sealing a new image. A staged

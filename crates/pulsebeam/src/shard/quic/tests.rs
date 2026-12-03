@@ -13,10 +13,10 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-fn ingress(shard: ShardId, now: Instant) -> Ingress<OutputAuthority> {
+fn ingress(shard: ShardId) -> Ingress {
     let cert = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
     let tls = ServerTls::from_der([cert.cert.der()], &cert.signing_key.serialize_der()).unwrap();
-    Ingress::new(&tls, shard, crate::quic_routes::QuicRoutes::new(), now).unwrap()
+    Ingress::new(&tls, shard, crate::quic_routes::QuicRoutes::new()).unwrap()
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (commands, _rx) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(shard, now), commands);
+    let mut quic = QuicShard::new(ingress(shard), commands, None);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();
@@ -66,9 +66,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         });
         Session {
             serial,
-            reply: None,
             response: None,
-            installed: Some(installed),
+            installed: Some(Box::new(installed)),
             admitted: true,
             denying: false,
             data_runnable: false,
@@ -78,10 +77,16 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     // Start at the admitted local state. The socket-level admission and
     // reconnect are exercised by the mixed native owner witness.
     assert!(core.register_quic_owner(old_connection, old_transport, old_serial, grant));
-    quic.sessions.insert(
+    let mut old = session(old_serial, old_connection, old_transport, old_handoff);
+    quic.links.insert(
         old_handle,
-        session(old_serial, old_connection, old_transport, old_handoff),
+        owner::Link::attached_for_test(InstallIdentity {
+            connection: old_connection,
+            participant,
+            transport: old_transport,
+        }),
     );
+    quic.connections.insert(old_connection, old_handle);
     assert!(old_control.wake_endpoint());
     assert!(
         core.current_quic_grant(old_connection, old_transport, old_serial)
@@ -90,16 +95,22 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     old_control.stop_execution();
     core.retire_quic_owner(old_connection, old_transport, old_serial);
     assert!(core.register_quic_owner(live_connection, live_transport, live_serial, grant));
-    quic.sessions.insert(
+    let mut live = session(live_serial, live_connection, live_transport, live_handoff);
+    quic.links.insert(
         live_handle,
-        session(live_serial, live_connection, live_transport, live_handoff),
+        owner::Link::attached_for_test(InstallIdentity {
+            connection: live_connection,
+            participant,
+            transport: live_transport,
+        }),
     );
+    quic.connections.insert(live_connection, live_handle);
     assert!(live_control.wake_endpoint());
 
     // A delayed close for the old QUIC handle runs after its route slot has
     // been used again. It emits the old identity and must leave the new owner.
     let mut events = VecDeque::new();
-    QuicShard::closed(&mut quic.sessions, old_handle, &mut events, &mut core);
+    quic.closed(old_handle, old.installed.take(), &mut events, &mut core);
     assert!(
         matches!(events.pop_front(), Some(ShardEvent::ParticipantClosed {
         participant: closed, connection_id
@@ -125,7 +136,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     assert!(!quic.native_ready(old_connection));
     assert!(!quic.authorization_result(old_connection, 2, Some(200)));
     assert!(!quic.publication_cutoff_result(old_connection, 1, true));
-    quic.retire(old_connection, old_transport, now);
+    quic.retire(old_connection, old_transport);
     assert!(
         !live_control.wake_endpoint(),
         "old readiness must not consume the live wake"
@@ -141,58 +152,33 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             .result
             .as_ref()
     }
-    assert_eq!(renewal_result(&quic.sessions[&live_handle]), None);
-    assert!(
-        !quic.sessions[&live_handle]
-            .installed
-            .as_ref()
-            .unwrap()
-            .handoff
-            .execution_stopped()
-    );
+    assert_eq!(renewal_result(&live), None);
+    assert!(!live.installed.as_ref().unwrap().handoff.execution_stopped());
 
     assert!(quic.native_ready(live_connection));
+    for control in quic.links.get_mut(&live_handle).unwrap().controls.drain(..) {
+        live.control(control);
+    }
     assert!(live_control.wake_endpoint());
     let old_authority = OutputAuthority {
         revision: 1,
         resource: OutputResource::Connection,
     };
-    assert!(QuicShard::authorizes(
-        &quic.sessions,
-        live_handle,
-        old_authority,
-        now,
-        core.quic_execution()
-    ));
+    assert!(live.authorizes(old_authority, now, core.quic_execution()));
     core.update_quic_grant(live_connection, 2, Some(300));
-    assert!(!QuicShard::authorizes(
-        &quic.sessions,
-        live_handle,
-        old_authority,
-        now,
-        core.quic_execution()
-    ));
+    assert!(!live.authorizes(old_authority, now, core.quic_execution()));
     let fresh_authority = OutputAuthority {
         revision: 2,
         ..old_authority
     };
-    assert!(QuicShard::authorizes(
-        &quic.sessions,
-        live_handle,
-        fresh_authority,
-        now,
-        core.quic_execution()
-    ));
-    assert!(!QuicShard::authorizes(
-        &quic.sessions,
-        old_handle,
-        old_authority,
-        now,
-        core.quic_execution()
-    ));
+    assert!(live.authorizes(fresh_authority, now, core.quic_execution()));
+    assert!(!old.authorizes(old_authority, now, core.quic_execution()));
     assert!(quic.authorization_result(live_connection, 2, Some(300)));
+    for control in quic.links.get_mut(&live_handle).unwrap().controls.drain(..) {
+        live.control(control);
+    }
     assert_eq!(
-        renewal_result(&quic.sessions[&live_handle]),
+        renewal_result(&live),
         Some(&RenewResult {
             request: NonZeroU64::MIN,
             accepted: Some(Lease {

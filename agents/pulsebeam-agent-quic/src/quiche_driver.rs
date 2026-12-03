@@ -411,6 +411,17 @@ impl<A> ConnectionDriver<A> {
         Ok(())
     }
 
+    /// Whether a cutoff needs to visit this driver. An acknowledged stream
+    /// range may remain relevant until a sealed image receives its receipt.
+    pub(crate) fn has_output_authority(&self) -> bool {
+        !self.stream.is_empty()
+            || self.datagrams.iter().any(Option::is_some)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|packet| packet.datagrams.iter().any(Option::is_some))
+    }
+
     /// Enforce the owner's current authorization before sealing or submitting.
     /// This is synchronous with this driver's UDP owner, not a claim about
     /// datagrams already accepted by the kernel. A sealed UDP image is atomic:

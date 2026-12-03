@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use pulsebeam_runtime::sync::oneshot;
+
 use pulsebeam_queue as mailbox;
 
 use crate::entity::ConnectionId;
@@ -29,7 +31,8 @@ pub(super) enum QuicUpdate {
 struct CutoffAcknowledgements {
     writers: Vec<WriterRetirement>,
     wake: WriterRetirementWake,
-    replies: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
+    replies: Vec<oneshot::Sender<()>>,
+    quic: Option<oneshot::Receiver<()>>,
 }
 
 impl CutoffAcknowledgements {
@@ -57,14 +60,14 @@ impl ShardUpdateApplication {
 
     #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
-        self.apply_with_retirement(execution, budget, |_, _| {})
+        self.apply_with_retirement(execution, budget, |_| None)
     }
 
     pub(super) fn apply_with_retirement(
         &mut self,
         execution: &mut ShardExecution,
         budget: usize,
-        mut quic_update: impl FnMut(&mut ShardExecution, QuicUpdate),
+        mut quic_update: impl FnMut(QuicUpdate) -> Option<oneshot::Receiver<()>>,
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
@@ -143,7 +146,7 @@ impl ShardUpdateApplication {
                     address,
                 } = op
                 {
-                    quic_update(execution, QuicUpdate::Retire(*connection, *address));
+                    quic_update(QuicUpdate::Retire(*connection, *address));
                 }
                 self.apply_lifecycle_op(execution, op);
             }
@@ -209,11 +212,12 @@ impl ShardUpdateApplication {
                 execution.sample_viewer_projection(sample);
             }
             if !delta.cutoff_acks.is_empty() {
-                quic_update(execution, QuicUpdate::FenceOutput);
+                let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: execution.fence_tcp_writes(),
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
+                    quic,
                 });
                 if execution.finish_registered_rtc_retirement() {
                     self.finish_cutoff();
@@ -226,13 +230,16 @@ impl ShardUpdateApplication {
     }
 
     fn finish_cutoff(&mut self) -> bool {
-        if self
-            .pending_cutoff
-            .as_ref()
-            .and_then(CutoffAcknowledgements::active_writer)
-            .is_some()
-        {
-            return false;
+        if let Some(cutoff) = &mut self.pending_cutoff {
+            if cutoff.active_writer().is_some() {
+                return false;
+            }
+            if let Some(quic) = &mut cutoff.quic {
+                if quic.try_recv().is_err() {
+                    return false;
+                }
+                cutoff.quic = None;
+            }
         }
         if let Some(cutoff) = self.pending_cutoff.take() {
             for reply in cutoff.replies {
@@ -244,6 +251,13 @@ impl ShardUpdateApplication {
 
     pub(crate) async fn readable(&mut self) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
+            if let Some(quic) = &mut cutoff.quic {
+                if quic.await.is_err() {
+                    // Losing the exact barrier receipt cannot acknowledge a cutoff.
+                    return std::future::pending().await;
+                }
+                cutoff.quic = None;
+            }
             let writer = cutoff.writers.iter().find(|writer| !writer.is_retired());
             std::future::poll_fn(|cx| cutoff.wake.poll(cx, writer)).await;
             return true;
@@ -339,6 +353,7 @@ mod tests {
                     writers: vec![first, second],
                     wake: Default::default(),
                     replies: vec![reply],
+                    quic: None,
                 });
 
                 assert!(!updates.finish_cutoff());

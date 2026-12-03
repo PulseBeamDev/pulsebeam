@@ -36,6 +36,7 @@ use pulsebeam_proto::state::DataV1Delivery;
 use pulsebeam_runtime::{
     net::tcp::{TcpListener, TcpStream},
     rand::{self, SeedableRng},
+    rt::MigrationHandle,
     sync::CancellationToken,
     time::Instant,
 };
@@ -1007,6 +1008,80 @@ fn subscriber_control_frame(
     .map_err(|error| anyhow::anyhow!("subscriber control envelope: {error:?}"))
 }
 
+struct ReliableOwners {
+    execution: MigrationHandle,
+    placement: Vec<(usize, usize, u64)>,
+}
+
+impl ReliableOwners {
+    async fn observe(execution: MigrationHandle, shards: usize) -> Result<Self> {
+        // The publisher and subscriber are the only registered connections at
+        // this point; the node's managed shard services use IDs below `shards`.
+        let placement = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let placement = execution.with_snapshot(|snapshot| {
+                    snapshot.map(|snapshot| {
+                        snapshot
+                            .workers
+                            .iter()
+                            .flat_map(|worker| {
+                                worker
+                                    .services
+                                    .iter()
+                                    .filter(|service| service.id >= shards)
+                                    .map(|service| (service.id, worker.worker, service.generation))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                });
+                if let Some(placement) = placement
+                    && placement.len() == 2
+                {
+                    return placement;
+                }
+                pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("observe both native connection owners")?;
+        Ok(Self {
+            execution,
+            placement,
+        })
+    }
+
+    async fn relocate(&self) -> Result<()> {
+        for &(id, worker, _) in &self.placement {
+            self.execution
+                .move_service(id, usize::from(worker == 0))
+                .await
+                .context("move native owner with a reliable repair outstanding")?;
+        }
+        Ok(())
+    }
+
+    async fn verify_relocated(&self) -> Result<()> {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+            while !self.execution.with_snapshot(|snapshot| {
+                snapshot.is_some_and(|snapshot| {
+                    self.placement.iter().all(|&(id, worker, generation)| {
+                        snapshot.workers.iter().any(|current| {
+                            current.worker != worker
+                                && current.services.iter().any(|service| {
+                                    service.id == id && service.generation > generation
+                                })
+                        })
+                    })
+                })
+            }) {
+                pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("observe both moved native owners")
+    }
+}
+
 async fn confirm_reliable_delivery(
     subscriber: &mut Client,
     subscriber_control: &mut ControlFrames,
@@ -1014,6 +1089,7 @@ async fn confirm_reliable_delivery(
     publisher_control: &mut ControlFrames,
     installed: (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
     missing_fragment: &[u8],
+    owners: &ReliableOwners,
 ) -> Result<()> {
     use pulsebeam_proto::data_control::{
         ControlOutcome, ExpectationOutcome, PublisherBinding, PublisherObservation, RepairDemand,
@@ -1085,6 +1161,7 @@ async fn confirm_reliable_delivery(
         "unexpected publisher control while awaiting repair: {:?}",
         demand.record
     );
+    owners.relocate().await?;
     publisher
         .send_data(std::num::NonZeroU16::MIN, missing_fragment)
         .await?;
@@ -1113,7 +1190,7 @@ async fn confirm_reliable_delivery(
     ensure!(
         matches!(delivery.record, Some(publisher_observation::Record::Delivery(result)) if result.expectation == Some(expectation) && result.outcome == ControlOutcome::Confirmed as i32)
     );
-    Ok(())
+    owners.verify_relocated().await
 }
 
 async fn open_subscriber(
@@ -3701,23 +3778,31 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .with_http_api_listener(http)
         .with_key_registry(keys)
         .with_sim_startup_notification(notify);
-    let shards = if matches!(
+    let relocate_reliable = matches!(
         scenario,
         Scenario::Data {
-            sctp_host: Some(_),
-            ..
-        } | Scenario::DataRecordDd
-            | Scenario::MixedOpus { .. }
-            | Scenario::SpatialVp9Bandwidth(_)
-            | Scenario::DdVideoTargets {
-                cross_shard: true,
+            delivery: DataV1Delivery::Reliable,
+            sctp_host: None
+        }
+    );
+    let shards = if relocate_reliable
+        || matches!(
+            scenario,
+            Scenario::Data {
+                sctp_host: Some(_),
                 ..
-            }
-            | Scenario::MixedH264 {
-                cross_shard: true,
-                ..
-            }
-    ) {
+            } | Scenario::DataRecordDd
+                | Scenario::MixedOpus { .. }
+                | Scenario::SpatialVp9Bandwidth(_)
+                | Scenario::DdVideoTargets {
+                    cross_shard: true,
+                    ..
+                }
+                | Scenario::MixedH264 {
+                    cross_shard: true,
+                    ..
+                }
+        ) {
         2
     } else {
         1
@@ -3727,6 +3812,12 @@ async fn witness(scenario: Scenario) -> Result<()> {
         .room_partition_size(1)
         .round_robin_rooms()
         .with_native_quic("edge.example".to_owned(), tls);
+    let (execution_tx, mut execution_rx) = pulsebeam_runtime::sync::mpsc::channel(1);
+    let builder = if relocate_reliable {
+        builder.with_runtime_control(execution_tx)
+    } else {
+        builder
+    };
     let mut node = pulsebeam_runtime::task::spawn_local(builder.run(shutdown.clone()));
     pulsebeam_runtime::select! {
         notification = ready.recv() => ensure!(notification.is_some(), "node stopped before startup"),
@@ -3972,11 +4063,13 @@ async fn witness(scenario: Scenario) -> Result<()> {
         let (mut subscriber, mut subscription_control, offer) =
             open_subscriber(address, edge, roots.clone(), &subscriber_token, delivery).await?;
         let independent = if delivery == DataV1Delivery::Reliable {
+            let execution = execution_rx.recv().await.context("native runtime control")?;
+            let owners = ReliableOwners::observe(execution, shards).await?;
             let independent_token = sign("carol", 60)?.token;
             let second =
                 open_subscriber(address, edge, roots.clone(), &independent_token, delivery).await?;
             ensure!(second.2.1.source == offer.1.source && second.2.1.branch != offer.1.branch);
-            Some(second)
+            Some((second, owners))
         } else {
             None
         };
@@ -3997,15 +4090,17 @@ async fn witness(scenario: Scenario) -> Result<()> {
         };
         client.send_data(std::num::NonZeroU16::MIN, &bytes).await?;
         subscriber.receive_data(2, &bytes).await?;
-        if let Some((mut independent, mut independent_control, independent_offer)) = independent {
+        let second_record = if let Some(((mut independent, mut independent_control, independent_offer), owners)) = independent {
             independent.receive_data(2, &bytes).await?;
+            let repair = data_record(1, 1, 2, FRAGMENT_BYTES + 1, b"b")?;
             confirm_reliable_delivery(
                 &mut subscriber,
                 &mut subscription_control,
                 &mut client,
                 &mut control,
                 offer,
-                &data_record(1, 1, 2, FRAGMENT_BYTES + 1, b"b")?,
+                &repair,
+                &owners,
             )
             .await?;
             reject_reliable_expectation(
@@ -4016,12 +4111,14 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 independent_offer,
             )
             .await?;
+            repair
         } else {
             let payload = b"DATA after skipped unit 2";
             let third = data_record(3, 0, 1, payload.len(), payload)?;
             client.send_data(std::num::NonZeroU16::MIN, &third).await?;
             subscriber.receive_data(2, &third).await?;
-        }
+            third
+        };
         use pulsebeam_proto::state as wire;
         let retire = codec::encode_quic_client(&wire::ClientStateBatch {
             records: vec![wire::ClientStateRecord {
@@ -4081,14 +4178,24 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 && lease.revision.get() == 2
                 && lease.expires_unix_seconds.get() == now.saturating_add(120)
         );
-        if let Ok(received) = pulsebeam_runtime::time::timeout(
-            Duration::from_secs(1),
-            subscriber.receive_data(2, &retired_packet),
-        )
+        // Retirement cannot recall already submitted datagrams. A reliable
+        // repair may leave a second copy of an earlier fragment on the wire.
+        if let Ok(result) = pulsebeam_runtime::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Err(error) = subscriber
+                    .receive_data_matching(2, |payload| {
+                        delivery == DataV1Delivery::Reliable
+                            && (payload == bytes || payload == second_record)
+                    })
+                    .await
+                {
+                    return Err::<(), _>(error.context("unexpected DATA after retirement"));
+                }
+            }
+        })
         .await
         {
-            received?;
-            anyhow::bail!("subscriber received the fresh datagram sent after publisher retirement");
+            result?;
         }
         let issued = issue(address, &renewal, Some((&owner, &successor))).await?;
         ensure!(
@@ -4096,7 +4203,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
             "continuation must not mint a fresh owner proof"
         );
         let mut next = Client::new(edge, roots, &issued).await?;
-        let (accepted, mut control) = next
+        let (accepted, mut next_control) = next
             .admit(Admit {
                 fabric: LEGACY_FABRIC_OFFER,
                 attempt: NonZeroU64::new(2).context("valid attempt")?,
@@ -4107,10 +4214,26 @@ async fn witness(scenario: Scenario) -> Result<()> {
             })
             .await?;
         ensure!(accepted.connection != predecessor && accepted.room.as_deref() == Some("stage"));
-        while !client.transport.connection().is_closed() {
-            client.progress().await?;
+        // Replacement retires output even when the predecessor has not yet
+        // noticed the loss of its association. It must not renew again.
+        if !client.transport.connection().is_closing() {
+            let stale = Renew {
+                revision: NonZeroU64::new(2).context("valid renewal")?,
+                token: &renewal,
+            }
+            .encode()
+            .map_err(|error| anyhow::anyhow!("encoding predecessor renewal: {error:?}"))?;
+            client.send(&mut control, Kind::Renew, &stale, Phase::Admitted).await?;
+            match pulsebeam_runtime::time::timeout(
+                Duration::from_secs(1),
+                client.receive(&mut control, Kind::RenewResult, Phase::Admitted),
+            ).await {
+                Ok(Ok(_)) => anyhow::bail!("superseded association answered renewal"),
+                Ok(Err(error)) if !client.transport.connection().is_closing() => return Err(error),
+                _ => {}
+            }
         }
-        next.send(&mut control, Kind::Close, &[], Phase::Admitted)
+        next.send(&mut next_control, Kind::Close, &[], Phase::Admitted)
             .await?;
         while !next.transport.connection().is_closed() {
             next.progress().await?;

@@ -392,7 +392,6 @@ pub(crate) struct ShardExecution {
     udp_send_batch: GsoSendBatch,
     tcp_writes: HashMap<NodeTransportAddress, ActiveTcpWrite>,
     pipeline: EventPipeline,
-    quic_data_ready: bool,
     wall: WallAnchor,
     global_clock: Option<crate::clock::reference::ShardClock>,
 }
@@ -490,6 +489,21 @@ impl ShardCore {
         self.execution
             .registry
             .retire_quic(connection, transport, association);
+    }
+
+    pub(super) fn fence_lost_quic_owner(
+        &mut self,
+        connection: crate::entity::ConnectionId,
+        transport: crate::route::NodeTransportAddress,
+        association: std::num::NonZeroU64,
+    ) {
+        if let Some(handle) =
+            self.execution
+                .registry
+                .resolve_quic(connection, transport, association)
+        {
+            self.execution.runtime.retire_fabric_participant(handle);
+        }
     }
 
     pub(super) fn quic_owner_handle(
@@ -715,8 +729,8 @@ impl ShardCore {
             .map(|admission| admission.unit.unit_seq)
     }
 
-    pub(super) fn take_quic_data_ready(&mut self) -> bool {
-        std::mem::take(&mut self.execution.quic_data_ready)
+    pub(super) fn pop_ready_quic(&mut self) -> Option<std::num::NonZeroU64> {
+        self.execution.registry.pop_ready_quic()
     }
 
     pub(super) fn pop_quic_publisher_refresh(
@@ -1032,7 +1046,9 @@ impl ShardCore {
     pub(super) fn apply_updates_with_retirement(
         &mut self,
         budget: usize,
-        quic_update: impl FnMut(&mut ShardExecution, super::updates::QuicUpdate),
+        quic_update: impl FnMut(
+            super::updates::QuicUpdate,
+        ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>>,
     ) -> usize {
         self.updates
             .apply_with_retirement(&mut self.execution, budget, quic_update)
@@ -1527,7 +1543,6 @@ impl ShardExecution {
             udp_send_batch: GsoSendBatch::preallocated(),
             tcp_writes: HashMap::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
-            quic_data_ready: false,
             wall,
             global_clock: None,
         }
@@ -2073,17 +2088,17 @@ impl ShardExecution {
         publication: crate::entity::PublicationKey,
     ) {
         if publication.kind() != crate::entity::TrackKind::Data {
-            self.quic_data_ready |= self.plans.get(track).is_some_and(|plan| {
-                plan.local
-                    .iter()
-                    .any(|&member| self.registry.is_quic_owner(member))
-            });
+            if let Some(plan) = self.plans.get(track) {
+                for &member in &plan.local {
+                    self.registry.wake_quic(member);
+                }
+            }
             self.bind_installed_fabric_rtp_receivers(track, publication);
         } else if let Some(plan) = self.plans.get(track) {
             for member in &plan.local {
-                if self.registry.is_quic_owner(*member) {
-                    self.quic_data_ready = true;
-                } else if let Some(receiver) = self.registry.resolve_mut(*member) {
+                if !self.registry.wake_quic(*member)
+                    && let Some(receiver) = self.registry.resolve_mut(*member)
+                {
                     receiver.wake_fabric_receiver(publication);
                     self.dirty.mark(*member, receiver);
                 }
@@ -2255,7 +2270,6 @@ impl ShardExecution {
                                 ssrc,
                             )
                         });
-                self.quic_data_ready |= refreshed;
                 // Initial feedback establishes a real window, which may arrive
                 // before any child can see the keyframe. Request one more once
                 // a downstream WAN route can actually carry it.
@@ -2574,7 +2588,8 @@ impl ShardExecution {
                         )
                     },
                 );
-                self.quic_data_ready |= requested;
+                #[cfg(not(feature = "sim"))]
+                let _ = requested;
                 #[cfg(feature = "sim")]
                 if requested && profile == pulsebeam_core::fabric::Profile::H264 {
                     crate::sim_metrics::record_routing_counter("fabric_wan_h264_refresh");
@@ -2600,7 +2615,7 @@ impl ShardExecution {
             return Some(located);
         }
         let unix_now = self.fabric_unix_time();
-        self.quic_data_ready |= self.runtime.request_peer_media_refresh(
+        self.runtime.request_peer_media_refresh(
             source,
             route,
             lookup.position,
@@ -3158,9 +3173,9 @@ impl ShardExecution {
                         handle
                     })
                     .collect();
-                self.quic_data_ready |= local
-                    .iter()
-                    .any(|&handle| self.registry.is_quic_owner(handle));
+                for &member in &local {
+                    self.registry.wake_quic(member);
+                }
                 self.plans.insert(
                     track_handle,
                     crate::shard::router::InstalledTrackPlan {
@@ -3482,7 +3497,7 @@ impl ShardExecution {
                 }
                 if quic_connection.is_some() {
                     use pulsebeam_proto::data_control::subscriber_observation::Record;
-                    self.quic_data_ready |= self.registry.enqueue_quic_subscriber_control(
+                    self.registry.enqueue_quic_subscriber_control(
                         destination,
                         feedback.lease,
                         Record::ReceiptAck(feedback.lease.expectation(unit)),
@@ -3569,7 +3584,7 @@ impl ShardExecution {
                 .reliable_receiver(destination, lease.branch, self.fabric_unix_time())
                 == Some(lease)
             {
-                self.quic_data_ready |= self.registry.enqueue_quic_subscriber_control(
+                self.registry.enqueue_quic_subscriber_control(
                     destination,
                     lease,
                     lease.repair_outcome(request, status),
@@ -3897,7 +3912,7 @@ impl ShardExecution {
             .runtime
             .request_quic_data_original(source, publisher, fragment, now);
         if let OriginalResolution::Request(demand) = &result {
-            self.quic_data_ready |= self.registry.enqueue_quic_publisher_control(
+            self.registry.enqueue_quic_publisher_control(
                 publisher,
                 source,
                 Record::RequestOriginal(*demand),
@@ -4608,8 +4623,7 @@ impl ShardExecution {
                 continue;
             }
             let video_source = self.runtime.fabric_branch_video_source(branch);
-            if self.registry.is_quic_owner(destination) {
-                self.quic_data_ready = true;
+            if self.registry.wake_quic(destination) {
                 continue;
             }
             if !self
@@ -5072,8 +5086,7 @@ impl ShardExecution {
         {
             return;
         }
-        if self.registry.is_quic_owner(destination) {
-            self.quic_data_ready = true;
+        if self.registry.wake_quic(destination) {
             return;
         }
         if !self.fabric_io_authorized(destination) {
@@ -5207,19 +5220,18 @@ impl ShardExecution {
         let registry = &mut self.registry;
         let dirty = &mut self.dirty;
         let rtc = self.registered_rtc_path.as_deref();
-        self.quic_data_ready |=
-            self.runtime
-                .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
-                    Self::deliver_fabric_refresh(
-                        registry,
-                        dirty,
-                        rtc,
-                        (now, unix_now),
-                        branch.source(),
-                        publisher,
-                        ssrc,
-                    )
-                });
+        self.runtime
+            .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
+                Self::deliver_fabric_refresh(
+                    registry,
+                    dirty,
+                    rtc,
+                    (now, unix_now),
+                    branch.source(),
+                    publisher,
+                    ssrc,
+                )
+            });
     }
 
     fn deliver_fabric_refresh(
@@ -5864,7 +5876,8 @@ impl ShardExecution {
                         )
                     },
                 );
-                self.quic_data_ready |= delivered;
+                #[cfg(not(feature = "sim"))]
+                let _ = delivered;
                 #[cfg(feature = "sim")]
                 if delivered {
                     crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
@@ -6335,7 +6348,6 @@ impl ShardExecution {
                                 source,
                             });
                         let registry = &mut self.registry;
-                        let ready = &mut self.quic_data_ready;
                         self.runtime
                             .tick_fabric_delivery_report(source, now, |report| {
                                 let Some(endpoint) = endpoint else {
@@ -6348,7 +6360,6 @@ impl ShardExecution {
                                 if registry
                                     .enqueue_quic_publisher_control(publisher, source, record)
                                 {
-                                    *ready = true;
                                     ExpectationWrite::Queued
                                 } else {
                                     ExpectationWrite::Backpressured
@@ -6396,7 +6407,6 @@ impl ShardExecution {
             };
             let unix_now = self.fabric_unix_time();
             let (registry, dirty) = (&mut self.registry, &mut self.dirty);
-            let quic_ready = &mut self.quic_data_ready;
             let step = self.runtime.tick_fabric_data_propagation(
                 source,
                 now,
@@ -6417,7 +6427,6 @@ impl ShardExecution {
                             lease,
                             Record::Expectation(lease.expectation(unit)),
                         ) {
-                            *quic_ready = true;
                             ExpectationWrite::Queued
                         } else {
                             ExpectationWrite::Backpressured

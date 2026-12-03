@@ -818,11 +818,18 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(profile = %shard_runtime.profile, workers = data_threads, shards = shard_count, "starting node runtime");
-        let rtc_slots = shard_count
-            .checked_mul(crate::shard::core::REGISTERED_RTC_LIMIT)
-            .context("RTC runtime capacity exceeds available slots")?;
+        let quic_slots = if quic_tls.is_some() {
+            crate::shard::quic::ingress::MAX_CONNECTIONS
+        } else {
+            0
+        };
+        let owner_slots = crate::shard::core::REGISTERED_RTC_LIMIT
+            .checked_add(quic_slots)
+            .and_then(|slots| shard_count.checked_mul(slots))
+            .context("transport owner capacity exceeds available slots")?;
         let mut shard_executor =
-            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), rtc_slots).await?;
+            DataExecutor::new_with_extra_slots(shard_runtime, shutdown.clone(), owner_slots)
+                .await?;
         let rtc_registrar = shard_executor.runnable_registrar();
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if let Some(control) = self.runtime_control
@@ -987,7 +994,7 @@ impl NodeBuilder {
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
             let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
-                crate::shard::quic::ingress::Ingress::new(tls, shard_id, quic_routes.clone(), pulsebeam_runtime::time::Instant::now())
+                crate::shard::quic::ingress::Ingress::new(tls, shard_id, quic_routes.clone())
                     .context("configuring shard QUIC endpoint")
             }).transpose()?;
             let controller = controller_command_tx.clone();
@@ -1015,7 +1022,7 @@ impl NodeBuilder {
                         clock_rx,
                     );
                     if let Some(ingress) = quic {
-                        shard.enable_quic(ingress, controller);
+                        shard.enable_quic(ingress, controller, rtc_registrar.clone(), worker);
                     }
                     shard.enable_registered_rtc(rtc_registrar, worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
