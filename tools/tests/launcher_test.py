@@ -19,11 +19,13 @@ class LauncherContractTest(unittest.TestCase):
         arch = "amd64" if os.uname().machine == "x86_64" else "arm64"
         source = Path(options.launcher).read_text()
         cache_name = re.search(r"/pulsebeam/(bazelisk-[0-9.]+-)", source).group(1) + arch
-        probe = b"#!/usr/bin/env bash\nprintf '%s\\0' \"$BAZELISK_SKIP_WRAPPER\" \"$@\"\n"
+        probe = b"#!/usr/bin/env bash\nprintf '%s\\0' \"$BAZELISK_SKIP_WRAPPER\" \"$@\"\nexit \"${PROBE_EXIT:-0}\"\n"
         digest = hashlib.sha256(probe).hexdigest()
         self.launcher = self.root / "bazel"
         self.launcher.write_text(re.sub(r"sha=[0-9a-f]{64}", "sha=" + digest, source))
         self.launcher.chmod(0o755)
+        self.set_default(0)
+        (self.root / ".bazelrc").touch()
         cache = self.root / "cache"
         self.binary = cache / "pulsebeam" / cache_name / "bazelisk"
         self.binary.parent.mkdir(parents=True)
@@ -35,8 +37,11 @@ class LauncherContractTest(unittest.TestCase):
         runtime.mkdir()
         (runtime / "python3").symlink_to(sys.executable)
         tools = Path(options.bash).absolute().parent
+        self.tls_dir = home / ".cache/pulsebeam/nativelink/v2/tls/gen-abcdefgh"
+        self.tls_dir.mkdir(parents=True)
         self.env = {
             "HOME": str(home),
+            "TLS_DIR": str(self.tls_dir),
             "PATH": str(runtime) + os.pathsep + str(tools),
             "XDG_CACHE_HOME": str(cache),
             "PULSEBEAM_NATIVELINK_AUTOSTART": "1",
@@ -46,7 +51,14 @@ class LauncherContractTest(unittest.TestCase):
         helper.parent.mkdir(parents=True)
         helper.write_text("import os, sys\nfrom pathlib import Path\n"
                           "Path(os.environ['AUTOSTART_LOG']).write_text('\\n'.join(sys.argv[1:]))\n"
-                          "print('/nix/store/pinned-tools/bin')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\n")
+                          "print('/nix/store/pinned-tools/bin')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\n"
+                          "print(os.environ['TLS_DIR'])\n")
+
+    def set_default(self, value):
+        source = self.launcher.read_text()
+        source, count = re.subn(r"(?m)^native_default=[01]$", f"native_default={value}", source)
+        self.assertEqual(count, 1)
+        self.launcher.write_text(source)
 
     def run_launcher(self, *arguments, cwd=None, launcher=None):
         return subprocess.run([str(launcher or self.launcher), *arguments], env=self.env,
@@ -62,8 +74,21 @@ class LauncherContractTest(unittest.TestCase):
 
     @property
     def service_properties(self):
-        return ["--remote_default_exec_properties=pulsebeam-host-tools=/nix/store/pinned-tools/bin",
+        return ["--remote_executor=grpcs://127.0.0.1:50051", "--remote_cache=grpcs://127.0.0.1:50051",
+                f"--tls_certificate={self.tls_dir}/ca.pem", f"--tls_client_certificate={self.tls_dir}/client.pem",
+                f"--tls_client_key={self.tls_dir}/client.key",
+                "--remote_default_exec_properties=pulsebeam-host-tools=/nix/store/pinned-tools/bin",
                 "--remote_default_exec_properties=pulsebeam-runtime=/nix/store/pinned-pulsebeam-worker-runtime", "--jobs=36"]
+
+    @property
+    def siso_properties(self):
+        prefix = "--//crates/pulsebeam-libwebrtc-sys:"
+        return [prefix + "reapi=grpcs://127.0.0.1:50051", prefix + f"reapi_tls_dir={self.tls_dir}",
+                prefix + "reapi_runtime=/nix/store/pinned-pulsebeam-worker-runtime"]
+
+    @property
+    def bootstrap(self):
+        return Path(self.env["AUTOSTART_LOG"])
 
     def test_default_output_stays_in_checkout_from_nested_directory(self):
         nested = self.root / "package"
@@ -99,17 +124,16 @@ class LauncherContractTest(unittest.TestCase):
     def test_boolean_startup_flags_do_not_consume_command(self):
         args = ("--host_jvm_debug", "--idle_server_tasks", "build", "--config=nativelink", "//:example")
         self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
-                         ["1", self.output_base, *args[:3], *self.service_properties, *args[3:]])
+                         ["1", self.output_base, *args[:3], *self.service_properties, *self.siso_properties, *args[3:]])
         self.assertTrue(Path(self.env["AUTOSTART_LOG"]).exists())
 
     def test_local_config_follows_actual_command_not_matching_startup_value(self):
         args = ("--bazelrc", "run", "run", "//tools/nativelink:server")
         self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
-                         ["1", self.output_base, "--bazelrc", "run", "run",
-                          "--config=local", "//tools/nativelink:server"])
+                         ["1", self.output_base, *args, "--config=local"])
         self.assertFalse(Path(self.env["AUTOSTART_LOG"]).exists())
 
-    def test_arm_inserts_local_config_after_actual_command(self):
+    def test_arm_stays_local_and_rejects_explicit_managed_route(self):
         commands = self.root / "bin"
         commands.mkdir()
         uname = commands / "uname"
@@ -120,11 +144,13 @@ class LauncherContractTest(unittest.TestCase):
         arm_binary.parent.mkdir(exist_ok=True)
         arm_binary.write_bytes(self.binary.read_bytes())
         arm_binary.chmod(0o755)
-        args = ("--bazelrc", "build", "build", "//:example")
-        self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
-                         ["1", self.output_base, "--bazelrc", "build", "build",
-                          "--config=local", "//:example"])
-        self.assertFalse(Path(self.env["AUTOSTART_LOG"]).exists())
+        self.set_default(1)
+        args = ("--nosystem_rc", "build", "--config=release", "//:example")
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)), ["1", self.output_base, *args])
+        result = self.run_launcher("test", "--config=nativelink", "//:example")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"requires Linux x86_64", result.stderr)
+        self.assertFalse(self.bootstrap.exists())
 
     def test_retirement_lock_blocks_builds_without_leaving_per_worktree_files(self):
         key = hashlib.sha256(os.fsencode(str(self.root.resolve()))).hexdigest()[:2]
@@ -141,13 +167,14 @@ class LauncherContractTest(unittest.TestCase):
     def test_build_commands_pin_worker_tools_and_preserve_user_arguments(self):
         for command in ("build", "test", "run", "coverage"):
             with self.subTest(command=command):
-                result = self.run_launcher(command, "--config=nativelink", "//:example")
+                args = ("--config=nativelink", "--jobs=7", "--remote_default_exec_properties=cpu_count=2", "//:example")
+                result = self.run_launcher(command, *args)
                 self.assertEqual(self.forwarded_arguments(result), [
-                    "1", self.output_base, command, *self.service_properties, "--config=nativelink", "//:example",
+                    "1", self.output_base, command, *self.service_properties, *self.siso_properties, *args,
                 ])
                 self.assertEqual(Path(self.env["AUTOSTART_LOG"]).read_text().splitlines(), [
                     "--workspace", str(self.root), "--bazelisk", str(self.binary),
-                    "--output-base", str(self.root / ".bazel/output"), "--print-host-tools",
+                    "--output-base", str(self.root / ".bazel/output"), "--print-session",
                 ])
                 Path(self.env["AUTOSTART_LOG"]).unlink()
 
@@ -169,22 +196,119 @@ class LauncherContractTest(unittest.TestCase):
         for config in ("local", "nativelink", "webrtc-cache", "webrtc-reapi"):
             for split in (False, True):
                 with self.subTest(config=config, split=split):
-                    args = ["build", "--config=local"]
+                    args = ["build"]
                     args.extend(["--config", config] if split else [f"--config={config}"])
-                    properties = [] if config == "local" else self.service_properties
+                    properties = [] if config == "local" else self.siso_properties
+                    if config == "nativelink":
+                        properties = self.service_properties + properties
                     self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
                                      ["1", self.output_base, args[0], *properties, *args[1:]])
-                    log = Path(self.env["AUTOSTART_LOG"])
-                    self.assertEqual(log.exists(), config != "local")
-                    log.unlink(missing_ok=True)
+                    self.assertEqual(self.bootstrap.exists(), config != "local")
+                    self.bootstrap.unlink(missing_ok=True)
 
     def test_local_webrtc_still_starts_bazel_coordinator(self):
-        self.forwarded_arguments(self.run_launcher("build", "--config=nativelink", "--//crates/pulsebeam-libwebrtc-sys:executor=local"))
-        self.assertTrue(Path(self.env["AUTOSTART_LOG"]).exists())
+        args = ("--config=nativelink", "--//crates/pulsebeam-libwebrtc-sys:executor=local")
+        self.assertEqual(self.forwarded_arguments(self.run_launcher("build", *args)),
+                         ["1", self.output_base, "build", *self.service_properties, *args])
+        self.assertTrue(self.bootstrap.exists())
 
     def test_manual_service_bootstraps_locally(self):
-        self.assertEqual(self.forwarded_arguments(self.run_launcher("run", "//tools/nativelink:server")),
-                         ["1", self.output_base, "run", "--config=local", "//tools/nativelink:server"])
+        args = ("run", "--config=nativelink", "//tools/nativelink:server", "--", "--manual-plaintext")
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)),
+                         ["1", self.output_base, *args[:3], "--config=local", *args[3:]])
+        self.assertFalse(self.bootstrap.exists())
+
+    def test_local_escape_never_starts_service_in_either_order(self):
+        self.set_default(1)
+        for configs in (("--config=local", "--config=nativelink"), ("--config=nativelink", "--config=local")):
+            args = ("--nosystem_rc", "run", *configs, "//:example", "--", "--config=nativelink")
+            result = self.forwarded_arguments(self.run_launcher(*args))
+            fence = result.index("--")
+            self.assertEqual(result[fence - 2:fence].count("--config=local"), 1)
+            self.assertEqual(result[fence + 1:], ["--config=nativelink"])
+            self.assertFalse(self.bootstrap.exists())
+        args = ("test", "--config=local", "--remote_executor", "grpc://127.0.0.1:50052")
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)), ["1", self.output_base, *args, "--config=local"])
+        self.assertFalse(self.bootstrap.exists())
+
+    def test_custom_transport_never_borrows_managed_credentials(self):
+        prefix = "--//crates/pulsebeam-libwebrtc-sys:"
+        self.set_default(1)
+        for args in (("build", "--config=webrtc-cache", prefix + "reapi=grpc://127.0.0.1:50051"),
+                     ("test", "--config=nativelink", "--remote_executor=grpcs://other:1234",
+                      "--config=webrtc-reapi", prefix + "reapi", "grpc://127.0.0.1:50052"),
+                     ("test", "--remote_executor=grpcs://other:1234"),
+                     ("test", "--remote_header=x=y")):
+            args = ("--nosystem_rc", *args)
+            with self.subTest(args=args):
+                self.assertEqual(self.forwarded_arguments(self.run_launcher(*args)), ["1", self.output_base, *args])
+                self.assertFalse(self.bootstrap.exists())
+        self.env["PULSEBEAM_NATIVELINK_AUTOSTART"] = "0"
+        result = self.run_launcher("test", "--config=webrtc-reapi")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Manual WebRTC cache/REAPI requires", result.stderr)
+        result = self.run_launcher("test", "--config=nativelink")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Manual NativeLink requires", result.stderr)
+        self.assertFalse(self.bootstrap.exists())
+
+    def test_default_full_route_is_equivalent_to_explicit_with_project_rc(self):
+        self.set_default(1)
+        startup = ("--nosystem_rc", "--bazelrc", str(self.root / ".bazelrc"))
+        for command in ("build", "test", "run"):
+            args = ("--jobs", "7", "//:example", "--", "--config=local")
+            with self.subTest(command=command):
+                result = self.forwarded_arguments(self.run_launcher(*startup, command, *args))
+                self.assertEqual(result, ["1", self.output_base, *startup, command,
+                                         "--config=nativelink", *self.service_properties, *self.siso_properties, *args])
+                self.assertTrue(self.bootstrap.exists())
+                self.bootstrap.unlink()
+
+    def test_user_rc_profiles_nonbuild_ci_and_disabled_autostart_preempt_default(self):
+        self.set_default(1)
+        for args in (("--bazelrc", "custom", "build"),
+                     ("--bazelrc=/dev/null", "test"), ("--ignore_all_rc_files", "run"),
+                     ("--noworkspace_rc", "test"), ("test", "--config=unknown"),
+                     ("test", "--config=release"), ("build", "--config=profile"),
+                     ("coverage", "//:example"), ("query", "//:example")):
+            argv = ("--nosystem_rc", *args)
+            self.assertEqual(self.forwarded_arguments(self.run_launcher(*argv)), ["1", self.output_base, *argv])
+            self.assertFalse(self.bootstrap.exists())
+        home_rc = Path(self.env["HOME"]) / ".bazelrc"
+        home_rc.write_text("build --remote_executor=grpcs://other:1234\n")
+        argv = ("--nosystem_rc", "test")
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*argv)), ["1", self.output_base, *argv])
+        self.assertFalse(self.bootstrap.exists())
+        self.forwarded_arguments(self.run_launcher("--nosystem_rc", "--nohome_rc", "test"))
+        self.assertTrue(self.bootstrap.exists())
+        self.bootstrap.unlink()
+        home_rc.unlink()
+        self.env["CI"] = "true"
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*argv)), ["1", self.output_base, *argv])
+        self.assertFalse(self.bootstrap.exists())
+        self.forwarded_arguments(self.run_launcher(*argv, "--config=nativelink", "--remote_download_regex=.*testlogs/.*"))
+        self.assertTrue(self.bootstrap.exists())
+        self.bootstrap.unlink()
+        del self.env["CI"]
+        self.env["PULSEBEAM_NATIVELINK_AUTOSTART"] = "0"
+        self.assertEqual(self.forwarded_arguments(self.run_launcher(*argv)), ["1", self.output_base, *argv])
+        self.assertFalse(self.bootstrap.exists())
+
+    def test_only_implicit_bootstrap_failure_falls_back_and_never_retries_bazel(self):
+        self.set_default(1)
+        self.env["PROBE_EXIT"] = "42"
+        args = ("--nosystem_rc", "test", "//:example")
+        result = self.run_launcher(*args)
+        self.assertEqual(result.returncode, 42)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.stdout.decode().split("\0").count("//:example"), 1)
+        self.assertIn("--remote_executor=grpcs://127.0.0.1:50051", result.stdout.decode().split("\0"))
+        helper = self.root / "tools/nativelink/autostart.py"
+        helper.write_text("raise SystemExit('service failed')\n")
+        result = self.run_launcher(*args)
+        self.assertEqual(result.returncode, 42)
+        self.assertEqual(result.stderr.decode().splitlines(), ["NativeLink unavailable; using local Bazel: service failed"])
+        self.assertEqual(result.stdout.decode().split("\0")[:-1], ["1", self.output_base, *args])
 
     def test_autostart_failure_stops_bazel(self):
         helper = self.root / "tools/nativelink/autostart.py"
@@ -196,7 +320,7 @@ class LauncherContractTest(unittest.TestCase):
 
     def test_invalid_worker_identity_stops_bazel(self):
         helper = self.root / "tools/nativelink/autostart.py"
-        helper.write_text("print('bad-identity')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\n")
+        helper.write_text("import os\nprint('bad-identity')\nprint('/nix/store/pinned-pulsebeam-worker-runtime')\nprint('36')\nprint(os.environ['TLS_DIR'])\n")
         result = self.run_launcher("build", "--config=nativelink", "//:example")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"invalid host-tools identity", result.stderr)

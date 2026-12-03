@@ -9,6 +9,9 @@ def init(ctx):
         "OSFamily": "Linux",
         "pulsebeam-host-tools": "@PULSEBEAM_HOST_TOOLS@",
     }
+    runtime = "@PULSEBEAM_RUNTIME@"
+    if runtime:
+        properties["pulsebeam-runtime"] = runtime
     steps["platforms"] = {"default": properties, "large": properties}
     for rule in steps["rules"]:
         # NativeLink uses the declared Nix tools, not Chromium's worker image.

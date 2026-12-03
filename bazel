@@ -29,27 +29,47 @@ mkdir -p "$lock_dir"
 exec {worktree_lock}<>"$lock_dir/${lock_key:0:2}"
 flock --shared --nonblock --conflict-exit-code 75 "$worktree_lock"
 
-# Locate the first non-startup token, without confusing separated option values
-# for commands. Keep its position for local-config insertion below. The unary
-# flags match Bazel 9.3.0 startup_options.cc and bazel_startup_options.cc.
+# The default is bound to the deployment qualification report.
+native_default=0
+workspace_rc=1
+system_rc=1
+home_rc=1
+ignore_rc=0
+custom_rc=0
+project_rc=0
+is_project_rc() { [[ $(readlink -f -- "$1") == "$workspace/.bazelrc" ]]; }
+select_rc() {
+  if is_project_rc "$1"; then project_rc=1; else custom_rc=1; fi
+}
+
+# Bazel 9.3.0 startup_options.cc and bazel_startup_options.cc define these unary options.
 command_name=
 command_index=0
 index=0
-startup_value=0
+startup_value=
 for arg in "$@"; do
   ((index+=1))
-  if [[ "$startup_value" == 1 ]]; then
-    startup_value=0
+  if [[ -n "$startup_value" ]]; then
+    if [[ "$startup_value" == bazelrc ]]; then select_rc "$arg"; fi
+    startup_value=
     continue
   fi
   case "$arg" in
-    --bazelrc|--command_port|--connect_timeout_secs|--local_startup_timeout_secs|\
+    --bazelrc) startup_value=bazelrc ;;
+    --bazelrc=*) select_rc "${arg#*=}" ;;
+    --noworkspace_rc) workspace_rc=0 ;; --workspace_rc) workspace_rc=1 ;;
+    --nosystem_rc) system_rc=0 ;; --system_rc) system_rc=1 ;;
+    --nohome_rc) home_rc=0 ;; --home_rc) home_rc=1 ;;
+    --ignore_all_rc_files) ignore_rc=1 ;; --noignore_all_rc_files) ignore_rc=0 ;;
+    --invocation_policy=*) custom_rc=1 ;;
+    --invocation_policy) custom_rc=1; startup_value=skip ;;
+    --command_port|--connect_timeout_secs|--local_startup_timeout_secs|\
     --digest_function|--unix_digest_hash_attribute_name|--server_javabase|\
-    --host_jvm_args|--host_jvm_profile|--invocation_policy|--io_nice_level|\
+    --host_jvm_args|--host_jvm_profile|--io_nice_level|\
     --install_base|--macos_qos_class|--max_idle_secs|--output_base|\
     --output_user_root|--server_jvm_out|--failure_detail_out|\
     --experimental_cgroup_parent|--extra_classpath)
-      startup_value=1 ;;
+      startup_value=skip ;;
     --) break ;;
     -*) ;;
     *)
@@ -58,20 +78,28 @@ for arg in "$@"; do
   esac
 done
 
-# Start the service only for commands that opt into its endpoint.
 executor=local
-endpoint=grpc://127.0.0.1:50051
+full=0
+force_local=0
+implicit_blocked=0
+unknown_config=0
+remote_policy=0
+manual_server=0
+endpoint=
 remote_executor=
 remote_cache=
+webrtc=--//crates/pulsebeam-libwebrtc-sys:
 apply_config() {
   case "$1" in
-    local) executor=local; remote_executor=; remote_cache= ;;
-    nativelink) executor=reapi; remote_executor=grpc://127.0.0.1:50051; remote_cache=$remote_executor ;;
+    local) force_local=1; full=0; executor=local; remote_executor=; remote_cache= ;;
+    nativelink) full=1; executor=reapi ;;
     webrtc-reapi) executor=reapi ;;
     webrtc-cache) executor=cache ;;
+    release|profile) implicit_blocked=1 ;;
+    dev|sim) ;;
+    *) unknown_config=1 ;;
   esac
 }
-manual_server=0
 expect=
 index=0
 for arg in "$@"; do
@@ -89,55 +117,111 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
-    --//crates/pulsebeam-libwebrtc-sys:executor=*) executor=${arg#*=} ;;
-    --//crates/pulsebeam-libwebrtc-sys:executor) expect=executor ;;
-    --//crates/pulsebeam-libwebrtc-sys:reapi=*) endpoint=${arg#*=} ;;
-    --//crates/pulsebeam-libwebrtc-sys:reapi) expect=endpoint ;;
-    --remote_executor=*) remote_executor=${arg#*=} ;;
-    --remote_executor) expect=remote_executor ;;
-    --remote_cache=*) remote_cache=${arg#*=} ;;
-    --remote_cache) expect=remote_cache ;;
+    "${webrtc}executor="*) executor=${arg#*=} ;;
+    "${webrtc}executor") expect=executor ;;
+    "${webrtc}reapi="*) endpoint=${arg#*=}; remote_policy=1 ;;
+    "${webrtc}reapi") expect=endpoint; remote_policy=1 ;;
+    "${webrtc}reapi_tls_dir"|"${webrtc}reapi_runtime") remote_policy=1; expect=skip ;;
+    "${webrtc}reapi_tls_dir="*|"${webrtc}reapi_runtime="*) remote_policy=1 ;;
+    --remote_executor=*) remote_executor=${arg#*=}; remote_policy=1 ;;
+    --remote_executor) expect=remote_executor; remote_policy=1 ;;
+    --remote_cache=*) remote_cache=${arg#*=}; remote_policy=1 ;;
+    --remote_cache) expect=remote_cache; remote_policy=1 ;;
+    --remote_default_exec_properties|--remote_download_outputs|--remote_download_regex|--remote_timeout|--jobs) expect=skip ;;
+    --remote_default_exec_properties=*|--remote_download_outputs=*|--remote_download_regex=*|--remote_timeout=*|--jobs=*) ;;
+    --remote_*|--noremote_*|--experimental_remote_*|--noexperimental_remote_*|--tls_*|--notls_*) remote_policy=1 ;;
     --config=*) apply_config "${arg#*=}" ;;
     --config) expect=config ;;
     //tools/nativelink:server) manual_server=1 ;;
   esac
 done
-needs_service=0
-if [[ "$remote_executor" == grpc://127.0.0.1:50051 || "$remote_cache" == grpc://127.0.0.1:50051 || \
-      ( "$executor" != local && "$endpoint" == grpc://127.0.0.1:50051 ) ]]; then
-  needs_service=1
-fi
-host_tools=
-runtime=
-client_jobs=
-if [[ "$arch" == amd64 && -n "$command_name" && "$needs_service" == 1 && \
-      ! ( "$command_name" == run && "$manual_server" == 1 ) && \
-      "${PULSEBEAM_NATIVELINK_AUTOSTART:-1}" != 0 ]]; then
-  service_info=$(python3 "$workspace/tools/nativelink/autostart.py" \
-    --workspace "$workspace" --bazelisk "$launcher" --output-base "$workspace/.bazel/output" --print-host-tools)
-  mapfile -t service_fields <<< "$service_info"
-  [[ ${#service_fields[@]} == 3 ]] || { echo 'NativeLink returned incomplete service information' >&2; exit 1; }
-  host_tools=${service_fields[0]}
-  runtime=${service_fields[1]}
-  client_jobs=${service_fields[2]}
-  [[ "$host_tools" == /nix/store/*/bin ]] || { echo 'NativeLink returned an invalid host-tools identity' >&2; exit 1; }
-  [[ "$runtime" == /nix/store/*-pulsebeam-worker-runtime ]] || { echo 'NativeLink returned an invalid runtime identity' >&2; exit 1; }
-  [[ "$client_jobs" =~ ^[0-9]+$ ]] && ((client_jobs > 0)) || { echo 'NativeLink returned an invalid client job limit' >&2; exit 1; }
-fi
-if [[ -n "$command_name" && ( -n "$host_tools" || "$arch" != amd64 || ( "$command_name" == run && "$manual_server" == 1 ) ) ]]; then
-  arguments=()
-  index=0
-  for arg in "$@"; do
-    ((index+=1))
-    arguments+=("$arg")
-    if ((index == command_index)); then
-      if [[ -n "$host_tools" ]]; then
-        arguments+=("--remote_default_exec_properties=pulsebeam-host-tools=$host_tools" "--remote_default_exec_properties=pulsebeam-runtime=$runtime" "--jobs=$client_jobs")
-      else
-        arguments+=(--config=local)
+
+front=()
+back=()
+route=none
+if [[ -n "$command_name" && -z "$expect" ]]; then
+  if [[ "$command_name" == run && "$manual_server" == 1 ]] || [[ "$force_local" == 1 ]]; then
+    # Do not start a service even if a later managed config would set reapi.
+    if [[ "$force_local" == 0 || "$full" == 1 || "$executor" != local || -n "$remote_executor$remote_cache" ]]; then back+=(--config=local); fi
+  elif [[ "$unknown_config" == 0 && ( "$full" == 1 || "$executor" != local ) ]]; then
+    if [[ "$remote_policy" == 1 || "${PULSEBEAM_NATIVELINK_AUTOSTART:-1}" == 0 ]]; then
+      if [[ "$full" == 1 && -z "$remote_executor" && -z "$remote_cache" ]]; then
+        echo 'Manual NativeLink requires --remote_executor or --remote_cache; no managed credentials will be supplied.' >&2
+        exit 1
       fi
+      if [[ "$executor" != local && -z "$endpoint" ]]; then
+        echo "Manual WebRTC cache/REAPI requires ${webrtc}reapi=<loopback-endpoint>." >&2
+        exit 1
+      fi
+    elif [[ "$executor" == local || "$executor" == reapi || "$executor" == cache ]]; then
+      route=explicit
     fi
+  elif [[ "$native_default" == 1 && "$unknown_config" == 0 && "$remote_policy" == 0 && \
+          "$implicit_blocked" == 0 && "$ignore_rc" == 0 && "$custom_rc" == 0 && -f "$workspace/.bazelrc" && \
+          ( "$workspace_rc" == 1 || "$project_rc" == 1 ) && \
+          "${PULSEBEAM_NATIVELINK_AUTOSTART:-1}" != 0 && \
+          ( -z "${CI:-}" || "${CI:-}" == false || "${CI:-}" == 0 ) && \
+          ( "$command_name" == build || "$command_name" == test || "$command_name" == run ) ]]; then
+    if ! { [[ "$system_rc" == 1 && -f /etc/bazel.bazelrc ]] && ! is_project_rc /etc/bazel.bazelrc; } && \
+       ! { [[ "$home_rc" == 1 && -f "$HOME/.bazelrc" ]] && ! is_project_rc "$HOME/.bazelrc"; }; then
+      full=1
+      executor=reapi
+      route=implicit
+    fi
+  fi
+fi
+
+if [[ "$route" != none ]]; then
+  reason=
+  if [[ "$arch" != amd64 ]]; then
+    reason='managed service requires Linux x86_64'
+  elif ! command -v python3 >/dev/null; then
+    reason='managed service requires python3'
+  elif service_info=$(python3 "$workspace/tools/nativelink/autostart.py" \
+      --workspace "$workspace" --bazelisk "$launcher" --output-base "$workspace/.bazel/output" --print-session 2>&1); then
+    mapfile -t fields <<< "$service_info"
+    if [[ ${#fields[@]} != 4 ]]; then
+      reason='incomplete service information'
+    elif [[ ! ${fields[0]} =~ ^/nix/store/[^/]+/bin$ ]]; then
+      reason='invalid host-tools identity'
+    elif [[ ! ${fields[1]} =~ ^/nix/store/[^/]+-pulsebeam-worker-runtime$ ]]; then
+      reason='invalid runtime identity'
+    elif [[ ! ${fields[2]} =~ ^[1-9][0-9]{0,2}$ || ${fields[3]} != /*/tls/gen-* || ! -d ${fields[3]} ]]; then
+      reason='invalid client job limit or TLS directory'
+    fi
+  else
+    reason=${service_info##*$'\n'}
+    reason=${reason:-managed bootstrap failed}
+  fi
+  if [[ -n "$reason" ]]; then
+    if [[ "$route" == explicit ]]; then
+      echo "NativeLink unavailable: $reason" >&2
+      exit 1
+    fi
+    echo "NativeLink unavailable; using local Bazel: $reason" >&2
+  else
+    managed_endpoint=grpcs://127.0.0.1:50051
+    tls_dir=${fields[3]}
+    if [[ "$route" == implicit ]]; then front+=(--config=nativelink); fi
+    if [[ "$full" == 1 ]]; then
+      front+=("--remote_executor=$managed_endpoint" "--remote_cache=$managed_endpoint"
+              "--tls_certificate=$tls_dir/ca.pem" "--tls_client_certificate=$tls_dir/client.pem" "--tls_client_key=$tls_dir/client.key"
+              "--remote_default_exec_properties=pulsebeam-host-tools=${fields[0]}"
+              "--remote_default_exec_properties=pulsebeam-runtime=${fields[1]}" "--jobs=${fields[2]}")
+    fi
+    if [[ "$executor" != local ]]; then
+      front+=("${webrtc}reapi=$managed_endpoint" "${webrtc}reapi_tls_dir=$tls_dir" "${webrtc}reapi_runtime=${fields[1]}")
+    fi
+  fi
+fi
+
+# Insert defaults before caller flags and any forced offline profile before --.
+if (( ${#front[@]} || ${#back[@]} )); then
+  arguments=("${@:1:command_index}" "${front[@]}")
+  for arg in "${@:command_index+1}"; do
+    if [[ "$arg" == -- ]]; then arguments+=("${back[@]}"); back=(); fi
+    arguments+=("$arg")
   done
-  set -- "${arguments[@]}"
+  set -- "${arguments[@]}" "${back[@]}"
 fi
 exec "$launcher" "--output_base=$workspace/.bazel/output" "$@"

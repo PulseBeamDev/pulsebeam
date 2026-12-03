@@ -227,7 +227,13 @@ def start(workspace, bazelisk, output_base, state):
             raise StartupError(f"An unrecognized service holds {state / 'server.lock'}; identify it with fuser {state / 'server.lock'}, stop it and retry (it will not be killed)")
         ports_free()
         tls_dir = tls.prepare(state / "tls")
-        subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", "//tools/nativelink:server"], cwd=workspace, check=True, stdout=sys.stderr)
+        log_path = state / "autostart.log"
+        with os.fdopen(open_private(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a") as log:
+            try:
+                subprocess.run([str(bazelisk), f"--output_base={output_base}", "build", "--config=local", "//tools/nativelink:server"],
+                               cwd=workspace, check=True, stdout=log, stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as error:
+                raise StartupError(f"Bazel bootstrap exited {error.returncode}; inspect {log_path}") from error
         if identity(workspace) != expected:
             raise StartupError("NativeLink inputs changed during bootstrap; retry")
         binary = output_base / "external/+http_archive+nativelink/nativelink"
@@ -274,9 +280,7 @@ def main():
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--bazelisk", type=Path, required=True)
     parser.add_argument("--output-base", type=Path, required=True)
-    report = parser.add_mutually_exclusive_group()
-    report.add_argument("--print-host-tools", action="store_true")
-    report.add_argument("--print-session", action="store_true")
+    parser.add_argument("--print-session", action="store_true")
     args = parser.parse_args()
     if not all(path.is_absolute() for path in (args.workspace, args.bazelisk, args.output_base)):
         parser.error("all paths must be absolute")
@@ -285,8 +289,6 @@ def main():
         session = start(args.workspace, args.bazelisk, args.output_base, state)
         if args.print_session:
             print(*session, sep="\n")
-        elif args.print_host_tools:
-            print(*session[:3], sep="\n")
     except (StartupError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"NativeLink autostart failed: {error}", file=sys.stderr)
         return 1

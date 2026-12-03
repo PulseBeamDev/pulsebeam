@@ -59,10 +59,15 @@ class StartupTests(unittest.TestCase):
         return {"pid": 42, "start": "123", "boot": "boot", "identity": identity, "tls_generation": self.tls_dir.name}
 
     def test_first_start_and_reuse(self):
+        self.run.side_effect = lambda *args, stdout, **kwargs: stdout.write("bootstrap output\n")
         self.assertEqual(self.start(), self.session)
-        self.run.assert_called_once_with(
-            [str(self.bazelisk), f"--output_base={self.output}", "build", "--config=local", "//tools/nativelink:server"],
-            cwd=self.workspace, check=True, stdout=sys.stderr)
+        self.run.assert_called_once()
+        args, kwargs = self.run.call_args
+        self.assertEqual(args[0], [str(self.bazelisk), f"--output_base={self.output}", "build", "--config=local", "//tools/nativelink:server"])
+        self.assertEqual(kwargs["cwd"], self.workspace)
+        self.assertTrue(kwargs["check"])
+        self.assertEqual((self.state / "autostart.log").read_text(), "bootstrap output\n")
+        self.assertEqual(kwargs["stderr"], autostart.subprocess.STDOUT)
         args, kwargs = self.popen.call_args
         self.assertEqual(args[0][1:], [str(self.workspace / "tools/nativelink/server.py"),
                          "--binary", str(self.output / "external/+http_archive+nativelink/nativelink"),

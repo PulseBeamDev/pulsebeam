@@ -31,8 +31,7 @@ build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 build --@rules_rust//rust/settings:extra_rustc_flags=--cfg=tokio_unstable,--cfg=tracing_unstable,-Cforce-frame-pointers=yes
 build --@rules_rust//rust/settings:extra_exec_rustc_flags=--cfg=tokio_unstable,--cfg=tracing_unstable
 test --nobuild_runfile_links
-build:nativelink --remote_executor=grpc://127.0.0.1:50051
-build:nativelink --remote_cache=grpc://127.0.0.1:50051
+# The launcher supplies the authenticated endpoints and worker identity.
 build:nativelink --//crates/pulsebeam-libwebrtc-sys:executor=reapi
 build:local --remote_executor=
 build:local --remote_cache=

@@ -17,7 +17,6 @@ def _native_build_impl(ctx):
     flavor = ctx.attr._flavor[BuildSettingInfo].value
     asan = ctx.attr._asan[BuildSettingInfo].value
     executor = ctx.attr._executor[BuildSettingInfo].value
-    endpoint = ctx.attr._reapi[BuildSettingInfo].value
     identity = flavor + ("-asan" if asan else "")
     capture = ctx.file.capture
     prefix = ctx.label.name + "/" + identity + "/"
@@ -29,7 +28,10 @@ def _native_build_impl(ctx):
     args.add("--host-bin", ctx.file._python.dirname)
     args.add("--flavor", flavor)
     args.add("--executor", executor)
-    args.add("--reapi", endpoint)
+    if executor != "local":
+        args.add("--reapi", ctx.attr._reapi[BuildSettingInfo].value)
+        args.add("--reapi-tls-dir", ctx.attr._reapi_tls_dir[BuildSettingInfo].value)
+        args.add("--reapi-runtime", ctx.attr._reapi_runtime[BuildSettingInfo].value)
     if asan:
         args.add("--asan")
     if capture:
@@ -93,6 +95,8 @@ native_build = rule(
         "_asan": attr.label(default = ":asan"),
         "_executor": attr.label(default = ":executor"),
         "_reapi": attr.label(default = ":reapi"),
+        "_reapi_tls_dir": attr.label(default = ":reapi_tls_dir"),
+        "_reapi_runtime": attr.label(default = ":reapi_runtime"),
         "_linux": attr.label(default = "@platforms//os:linux"),
         "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
         "_runner": attr.label(default = ":native_build.py", allow_single_file = True),
