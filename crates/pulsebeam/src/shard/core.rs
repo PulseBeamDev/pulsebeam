@@ -4346,6 +4346,7 @@ impl ShardExecution {
             .then(|| receiver.selected_fabric_video_encoding(mid, track))
             .flatten();
         let mut committed = None;
+        let mut restaged = None;
         if let Some((bound, active)) = receiver.fabric_rtp_output_branches(mid) {
             let live = |branch| {
                 self.runtime
@@ -4376,6 +4377,22 @@ impl ShardExecution {
                 // A new request can replace a staged branch, but it cannot replace
                 // the sender's committed epoch until a qualified packet is accepted.
                 if Some(bound) != committed {
+                    if project_wan
+                        && track_source == Some(bound.source())
+                        && let Some(target) = selected.and_then(|(_, index)| {
+                            pulsebeam_core::dd::evidence::DecodeTarget::new(index)
+                        })
+                        && self.fabric_io_authorized(destination)
+                        && let Some(plan) = self.plans.get(track)
+                    {
+                        restaged = self.runtime.restage_network_vp9_branch(
+                            Instant::now(),
+                            bound,
+                            destination,
+                            plan,
+                            target,
+                        );
+                    }
                     self.retire_bound_fabric_rtp(destination, bound);
                 }
             }
@@ -4411,8 +4428,8 @@ impl ShardExecution {
             branch.source() == source
                 && self.runtime.fabric_branch_target(branch) == selected.map(|(_, target)| target)
         });
-        let branch = if reuse.is_some() {
-            reuse
+        let branch = if let Some(branch) = reuse.or(restaged) {
+            Some(branch)
         } else if install_branch && requires_dd {
             let Some(target) = selected
                 .and_then(|(_, index)| pulsebeam_core::dd::evidence::DecodeTarget::new(index))

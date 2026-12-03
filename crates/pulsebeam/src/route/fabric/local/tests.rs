@@ -1900,6 +1900,186 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
 }
 
 #[test]
+fn wan_vp9_downshift_requalifies_only_a_live_unforwarded_entry() {
+    use pulsebeam_core::dd::{
+        DecodeTargetIndication::{NotPresent, Switch},
+        DependencyDescriptor, FrameDependencyTemplate, TemplateDependencyStructure,
+        output::Mode,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Prefix {
+        Live,
+        Expired,
+        RevokedIngress,
+        MixedIngress,
+        Fenced,
+        Forwarded,
+    }
+
+    let base = FrameDependencyTemplate {
+        dtis: [Switch, Switch].into_iter().collect(),
+        ..Default::default()
+    };
+    let upper = FrameDependencyTemplate {
+        spatial_id: 1,
+        dtis: [NotPresent, Switch].into_iter().collect(),
+        frame_diffs: [1].into_iter().collect(),
+        ..Default::default()
+    };
+    let structure = TemplateDependencyStructure {
+        decode_target_count: 2,
+        templates: [base.clone(), upper.clone()].into_iter().collect(),
+        ..Default::default()
+    };
+    let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
+    let now = Instant::now();
+    let ingress = NonZeroU64::MIN;
+    for prefix in [
+        Prefix::Live,
+        Prefix::Expired,
+        Prefix::RevokedIngress,
+        Prefix::MixedIngress,
+        Prefix::Fenced,
+        Prefix::Forwarded,
+    ] {
+        let mut fanout = SourceFanout::new(emission);
+        let destination = SlotMap::with_key().insert(());
+        let high = fanout
+            .install_filtered_branch(destination, emission, DecodeTarget::new(1).unwrap())
+            .unwrap();
+        let mut writer = DependencyDescriptorWriter::new();
+        let mut offer = |fanout: &mut SourceFanout, at, position, path| {
+            let start = matches!(position, 68078 | 68083 | 68084);
+            let end = matches!(position, 68082..=68084);
+            let enhancement = position == 68083;
+            let fresh = position == 68084;
+            let packet = write_dd_test_packet(
+                &mut writer,
+                Profile::Vp9,
+                position,
+                if fresh { 12000 } else { 9000 },
+                &DependencyDescriptor {
+                    start_of_frame: start,
+                    end_of_frame: end,
+                    template_id: u8::from(enhancement),
+                    frame_number: if fresh {
+                        12
+                    } else {
+                        10 + u16::from(enhancement)
+                    },
+                    attached_structure: (start && !enhancement)
+                        .then(|| Box::new(structure.clone())),
+                    frame_dependencies: if enhancement {
+                        upper.clone()
+                    } else {
+                        base.clone()
+                    },
+                    ..Default::default()
+                },
+            );
+            fanout
+                .offer_bound_network(at, at, u64::from(position), path, packet, None)
+                .unwrap();
+        };
+        let take = |fanout: &mut SourceFanout, at, branch| {
+            fanout
+                .admit_with_evidence(
+                    at,
+                    branch,
+                    destination,
+                    |_| true,
+                    |sequence, _, evidence| {
+                        Ok::<_, std::convert::Infallible>((
+                            sequence,
+                            evidence.output_position,
+                            evidence.mode,
+                            evidence.entry,
+                            evidence.marker,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        offer(&mut fanout, now, 68078, ingress);
+        let second_ingress = if matches!(prefix, Prefix::MixedIngress) {
+            ingress.checked_add(1).unwrap()
+        } else {
+            ingress
+        };
+        offer(&mut fanout, now, 68079, second_ingress);
+        assert_eq!(take(&mut fanout, now, high), None);
+        let mut suffix = 68080..=68082;
+        if matches!(prefix, Prefix::Fenced) {
+            assert!(fanout.lose_output_context(high, destination));
+        }
+        if matches!(prefix, Prefix::Forwarded) {
+            for position in suffix.by_ref().chain([68083]) {
+                offer(&mut fanout, now, position, ingress);
+            }
+            assert_eq!(
+                take(&mut fanout, now, high),
+                Some((68078, 68078, Mode::Filtered(1), true, false))
+            );
+        }
+        let restage_at = if matches!(prefix, Prefix::Expired) {
+            now + MAX_AGE
+        } else {
+            now
+        };
+        let low = fanout
+            .restage_wan_vp9_branch(
+                restage_at,
+                high,
+                destination,
+                DecodeTarget::new(0).unwrap(),
+                |_| !matches!(prefix, Prefix::RevokedIngress),
+            )
+            .unwrap();
+        assert_ne!(high, low);
+        assert_eq!(take(&mut fanout, restage_at, high), None);
+        assert_eq!(take(&mut fanout, restage_at, low), None);
+        for position in suffix {
+            offer(&mut fanout, restage_at, position, ingress);
+            if position < 68082 {
+                assert_eq!(take(&mut fanout, restage_at, low), None);
+            }
+        }
+        if matches!(prefix, Prefix::Live) {
+            for position in 68078..=68082 {
+                assert_eq!(
+                    take(&mut fanout, restage_at, low),
+                    Some((
+                        position,
+                        position,
+                        Mode::Filtered(0),
+                        position == 68078,
+                        position == 68082
+                    ))
+                );
+            }
+        }
+        assert_eq!(take(&mut fanout, restage_at, low), None, "{prefix:?}");
+        if !matches!(prefix, Prefix::Forwarded) {
+            offer(&mut fanout, restage_at, 68083, ingress);
+        }
+        offer(&mut fanout, restage_at, 68084, ingress);
+        let entered = matches!(prefix, Prefix::Live);
+        assert_eq!(
+            take(&mut fanout, restage_at, low),
+            Some((
+                68084,
+                68084 - u64::from(entered),
+                Mode::Filtered(0),
+                !entered,
+                true
+            )),
+            "{prefix:?}"
+        );
+    }
+}
+
+#[test]
 fn wan_projection_flushes_unproved_or_oversized_runs() {
     use crate::{
         link::wan_host::SendFixture,

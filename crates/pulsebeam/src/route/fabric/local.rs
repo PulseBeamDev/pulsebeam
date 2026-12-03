@@ -415,6 +415,18 @@ struct SourceEvidence {
 }
 
 impl SourceEvidence {
+    fn replay(&self, queued: &Queued, packet: &OwnedPacket) -> Option<(u64, Qualified)> {
+        let frame = queued.frame?;
+        let raw = packet
+            .extensions()
+            .find(|e| e.kind == ExtensionKind::DependencyDescriptor)?
+            .value;
+        let qualified =
+            self.dd
+                .replay(queued.sequence, raw, frame.number, frame.structure_sequence)?;
+        Some((frame.number, qualified))
+    }
+
     fn qualify_position(
         &mut self,
         sequence: u64,
@@ -499,6 +511,28 @@ struct Queued {
     frame: Option<FrameReservation>,
 }
 
+impl Branch {
+    fn new(
+        destination: ParticipantHandle,
+        filter: Option<Box<FilteredBranch>>,
+        qualified_whole: bool,
+    ) -> Self {
+        Self {
+            destination,
+            admissions: LiveAdmissions::default(),
+            repairs: None,
+            queue: VecDeque::with_capacity(QUEUE_PACKETS),
+            qualified_whole,
+            filter,
+            dd_reset: None,
+            dd_structure: None,
+            omitted: 0,
+            last_omitted: None,
+            missing: VecDeque::new(),
+        }
+    }
+}
+
 impl SourceFanout {
     pub(crate) fn emission(&self) -> Emission {
         self.emission
@@ -577,19 +611,88 @@ impl SourceFanout {
         if self.emission.includes(ExtensionKind::DependencyDescriptor) {
             self.evidence.get_or_insert_with(Box::default);
         }
-        Some(self.branches.insert(Branch {
-            destination,
-            admissions: LiveAdmissions::default(),
-            repairs: None,
-            queue: VecDeque::with_capacity(QUEUE_PACKETS),
-            qualified_whole,
-            filter,
-            dd_reset: None,
-            dd_structure: None,
-            omitted: 0,
-            last_omitted: None,
-            missing: VecDeque::new(),
-        }))
+        Some(
+            self.branches
+                .insert(Branch::new(destination, filter, qualified_whole)),
+        )
+    }
+
+    /// Replace a caller-identified uncommitted WAN VP9 candidate, never the
+    /// committed output. The new handle must qualify the prefix for its own target.
+    pub(crate) fn restage_wan_vp9_branch(
+        &mut self,
+        now: Instant,
+        previous: FabricBranchHandle,
+        destination: ParticipantHandle,
+        target: DecodeTarget,
+        permits: impl FnOnce(NonZeroU64) -> bool,
+    ) -> Option<FabricBranchHandle> {
+        if self.fenced
+            || self.emission.profile() != Profile::Vp9
+            || !self.authorizes(previous, destination)
+            || self.branch_target(previous)?.index() <= target.index()
+        {
+            return None;
+        }
+        let old = self.branches.remove(previous)?;
+        let replacement = self.install_filtered_branch(destination, self.emission, target)?;
+        let next = self.branches.get_mut(replacement)?;
+        next.dd_reset = old.dd_reset;
+        let replayed = (|| {
+            let evidence = self.evidence.as_ref()?;
+            let first = old.queue.front().filter(|queued| queued.entry)?;
+            let ingress = first.ingress.filter(|ingress| permits(*ingress))?;
+            let timestamp = self.fates.get(&first.sequence)?.packet.header().timestamp;
+            // Only replay the live edge of the source, not a buffered older entry
+            // followed by DD decisions the new target has never seen.
+            if evidence.ordered_through != old.queue.back().map(|queued| queued.sequence) {
+                return None;
+            }
+            let mut report = Offers::default();
+            for (offset, queued) in (0u64..).zip(&old.queue) {
+                let frozen = self.fates.get(&queued.sequence)?;
+                if queued.sequence != first.sequence.checked_add(offset)?
+                    || queued.repair_only.is_some()
+                    || queued.ingress != Some(ingress)
+                    || frozen.live_ingress != Some(ingress)
+                    || !frozen.live(now)
+                    || frozen.packet.header().timestamp != timestamp
+                {
+                    return None;
+                }
+                let (frame, qualified) = evidence.replay(queued, &frozen.packet)?;
+                if qualified.structure_sequence != first.sequence {
+                    return None;
+                }
+                let work = LiveWork::new(
+                    self.high?,
+                    queued.sequence,
+                    frozen.live_arrival?,
+                    queued.hops,
+                )?;
+                next.offer(
+                    now,
+                    work,
+                    Some(ingress),
+                    Some(&(qualified, FrameStatus::Resolved(frame))),
+                    true,
+                    &mut report,
+                );
+            }
+            (next.queue.front().is_some_and(|packet| packet.entry)
+                && report.enqueued + report.omitted == old.queue.len())
+            .then_some(())
+        })()
+        .is_some();
+        if !replayed {
+            *next = Branch::new(
+                destination,
+                Some(Box::new(FilteredBranch::new(target, true))),
+                false,
+            );
+            next.dd_reset = old.dd_reset;
+        }
+        Some(replacement)
     }
 
     pub(crate) fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
@@ -2220,24 +2323,14 @@ impl SourceFanout {
             .filter(|queued| queued.repair_only.is_none())?;
         let frozen = self.fates.get(&queued.sequence)?;
         let packet = frozen.packet.arrival_view(queued.hops)?;
-        let qualify = |queued: &Queued, packet: &PacketView<'_>| {
-            let frame = queued.frame?;
-            let evidence = self.evidence.as_ref()?;
+        let qualify = |queued: &Queued, packet: &OwnedPacket| {
             if branch
                 .dd_reset
                 .is_some_and(|fence| queued.sequence <= fence)
             {
                 return None;
             }
-            let raw = packet
-                .extensions()
-                .find(|e| e.kind == ExtensionKind::DependencyDescriptor)?
-                .value;
-            let qualified =
-                evidence
-                    .dd
-                    .replay(queued.sequence, raw, frame.number, frame.structure_sequence)?;
-            Some((frame.number, qualified))
+            self.evidence.as_ref()?.replay(queued, packet)
         };
         let marker_for = |target, qualified: &Qualified| {
             self.evidence
@@ -2245,7 +2338,7 @@ impl SourceFanout {
                 .dd
                 .spatial_filtered_marker(qualified, target)
         };
-        let dd = qualify(queued, &packet);
+        let dd = qualify(queued, &frozen.packet);
         let header = packet.header();
         let mut marker = header.marker;
         if let (
@@ -2272,7 +2365,7 @@ impl SourceFanout {
                         {
                             return None;
                         }
-                        let (_, qualified) = qualify(next, &packet)?;
+                        let (_, qualified) = qualify(next, &frozen.packet)?;
                         marker_for(target, &qualified)
                     })();
                     match bound_marker {

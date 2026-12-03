@@ -1994,6 +1994,43 @@ impl ShardRuntime {
             })
     }
 
+    pub(super) fn restage_network_vp9_branch(
+        &mut self,
+        now: pulsebeam_runtime::time::Instant,
+        previous: FabricLocalBranch,
+        destination: ParticipantHandle,
+        plan: &InstalledTrackPlan,
+        target: pulsebeam_core::dd::evidence::DecodeTarget,
+    ) -> Option<FabricLocalBranch> {
+        let bound = self.fabric_sources.get_mut(previous.source)?;
+        let FabricIngress::Network {
+            members, children, ..
+        } = &bound.ingress
+        else {
+            return None;
+        };
+        if !plan.local.contains(&destination) || !members.contains(&destination) {
+            return None;
+        }
+        let branch = bound.fanout.restage_wan_vp9_branch(
+            now,
+            previous.branch,
+            destination,
+            target,
+            |ingress| {
+                children.iter().any(|child| {
+                    child.ingress == ingress
+                        && child.spec.window.is_some()
+                        && child.lifetime.is_live()
+                })
+            },
+        )?;
+        Some(FabricLocalBranch {
+            source: previous.source,
+            branch,
+        })
+    }
+
     pub(super) fn retire_unbound_network_video_branch(
         &mut self,
         source: FabricSourceHandle,
