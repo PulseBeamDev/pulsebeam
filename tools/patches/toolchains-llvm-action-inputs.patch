@@ -1,0 +1,33 @@
+--- a/toolchain/internal/configure.bzl
++++ b/toolchain/internal/configure.bzl
+@@ -760,6 +760,13 @@
+ filegroup(name = "strip-files-{suffix}", srcs = [{extra_files_str}])
+ """
+     else:
++        tool_groups = ["bin"]
++        if (exec_os, exec_arch, target_os, target_arch) == ("linux", "x86_64", "linux", "x86_64"):
++            # The compiler and linker groups already carry clang, ld and ar.
++            tool_groups = ["as", "nm", "objcopy", "objdump", "profdata", "dwp", "ranlib", "readelf", "strip", "symbolizer"]
++        all_component_tools = ",\n        ".join([
++            repr(toolchain_info.toolchain_root + ":" + group) for group in tool_groups
++        ])
+         template = template + """
+ filegroup(
+     name = "cxx_builtin_include_files-{suffix}",
+@@ -795,7 +802,7 @@
+ filegroup(
+     name = "all-components-{suffix}",
+     srcs = [
+-        "{toolchain_root}:bin",
++        {all_component_tools},
+         ":compiler-components-{suffix}",
+         ":linker-components-{suffix}",
+     ],
+@@ -916,6 +923,7 @@
+         llvm_dist_label_prefix = toolchain_info.llvm_dist_label_prefix,
+         llvm_dist_path_prefix = toolchain_info.llvm_dist_path_prefix,
+         toolchain_root = toolchain_info.toolchain_root,
++        all_component_tools = all_component_tools if not use_absolute_paths_llvm else "",
+         target_toolchain_root = target_toolchain_root,
+         target_toolchain_path_prefix = target_toolchain_path_prefix,
+         tools_path_prefix = toolchain_info.tools_path_prefix,
