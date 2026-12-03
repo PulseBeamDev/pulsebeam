@@ -137,7 +137,7 @@ impl EventPipeline {
         }
     }
 
-    pub(super) fn absorb_publisher_output(&mut self, output: &mut Self) {
+    pub(super) fn absorb_registered_rtc_output(&mut self, output: &mut Self) {
         self.participant_events
             .extend(output.participant_events.drain(..).filter(|event| {
                 !matches!(
@@ -151,7 +151,7 @@ impl EventPipeline {
         }
     }
 
-    pub(super) fn publisher_owner_closed(&mut self, who: ParticipantBinding) {
+    pub(super) fn registered_rtc_closed(&mut self, who: ParticipantBinding) {
         self.participant_events
             .push_back(ParticipantEvent::Lifecycle(
                 ParticipantLifecycleEvent::Exited {
@@ -564,8 +564,8 @@ mod tests {
         sink.exit();
 
         let mut pipeline = EventPipeline::with_capacity(2);
-        pipeline.absorb_publisher_output(&mut final_output);
-        pipeline.publisher_owner_closed(who);
+        pipeline.absorb_registered_rtc_output(&mut final_output);
+        pipeline.registered_rtc_closed(who);
         assert!(pipeline.pop_shard_event().is_none());
         assert!(matches!(
             pipeline.pop_participant_event(),

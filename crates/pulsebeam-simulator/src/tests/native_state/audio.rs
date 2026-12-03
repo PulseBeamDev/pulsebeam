@@ -901,17 +901,27 @@ pub(super) async fn prove_whip_whep_opus(
         fault: "none",
         sample_min_frames: MIN_ENCODED_FRAMES,
     })?;
-    whip.delete().await?;
-    if let Some((execution, id, ..)) = moved_publisher {
-        wait_rtc_retirement(execution, id)
-            .await
-            .context("moved WHIP DELETE")?;
-    }
     whep.delete().await?;
     if let Some((execution, id, _)) = moved_whep {
         wait_rtc_retirement(execution, id)
             .await
             .context("moved WHEP DELETE")?;
+    }
+    let after_delete = corpus
+        .frame(2)
+        .context("post-delete Opus fixture")?
+        .opus_packet;
+    anyhow::ensure!(after_delete != expected && after_delete != previous);
+    push_payload(&source, 6, after_delete).await?;
+    anyhow::ensure!(
+        std::iter::from_fn(|| sink.try_next_frame()).all(|frame| frame.data != after_delete),
+        "retired WHEP received new Opus from its still-active source"
+    );
+    whip.delete().await?;
+    if let Some((execution, id, ..)) = moved_publisher {
+        wait_rtc_retirement(execution, id)
+            .await
+            .context("moved WHIP DELETE")?;
     }
     receiver.close()?;
     publisher.close()?;

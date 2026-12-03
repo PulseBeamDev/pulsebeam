@@ -210,10 +210,12 @@ pub(crate) struct RtpReceipt {
 }
 
 impl RtpReceipt {
+    fn take(&self, queue: &mut VecDeque<Queued>) -> Option<Queued> {
+        queue.pop_front_if(|front| front.sequence == self.sequence && front.repair_only.is_none())
+    }
+
     fn accept(self, queue: &mut VecDeque<Queued>) -> bool {
-        let Some(queued) = queue
-            .pop_front_if(|front| front.sequence == self.sequence && front.repair_only.is_none())
-        else {
+        let Some(queued) = self.take(queue) else {
             return false;
         };
         if let Some(arrival) = self.capture_arrival {
@@ -2327,6 +2329,13 @@ impl SourceFanout {
             .get_mut(receipt.branch)
             .filter(|branch| branch.destination == receipt.destination)
             .is_some_and(|branch| receipt.accept(&mut branch.queue))
+    }
+
+    pub(crate) fn discard_whole_rtp(&mut self, receipt: RtpReceipt) -> bool {
+        self.branches
+            .get_mut(receipt.branch)
+            .filter(|branch| branch.destination == receipt.destination && !branch.requires_dd())
+            .is_some_and(|branch| receipt.take(&mut branch.queue).is_some())
     }
 
     #[cfg(test)]

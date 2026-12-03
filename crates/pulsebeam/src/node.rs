@@ -1021,7 +1021,7 @@ impl NodeBuilder {
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller);
                     }
-                    shard.enable_rtc_publishers(rtc_registrar, worker, udp_only);
+                    shard.enable_registered_rtc(rtc_registrar, worker, udp_only);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard, udp_sock))
                 };
 

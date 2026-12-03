@@ -1476,7 +1476,13 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     );
     let receipt = admission.into_receipt();
     assert!(fanout.accept_rtp(receipt));
-    assert!(!fanout.accept_rtp(first_receipt));
+    assert!(!fanout.discard_whole_rtp(first_receipt));
+    let (second, admission) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
+    assert_eq!(second.sequence, first_sequence.checked_add(1).unwrap());
+    let rejected = admission.into_receipt();
+    assert!(fanout.discard_whole_rtp(rejected));
+    let (next, _) = fanout.prepare_rtp(now, left, slow, |_| true).unwrap();
+    assert_eq!(next.sequence, first_sequence.checked_add(2).unwrap());
     let retry_at = now.checked_add(Duration::from_millis(1)).unwrap();
     let report = offer(&mut fanout, retry_at, count, b"retry").unwrap();
     let transit = fanout.transit(count.into(), 0).unwrap();
@@ -1500,12 +1506,26 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
         }
     );
     assert!(fanout.take(retry_at, right, fast).is_none());
-    for _ in 1..count {
+    for _ in 2..count {
         fanout.take(retry_at, left, slow).unwrap();
     }
     let retry = fanout.take(retry_at, left, slow).unwrap();
     assert_eq!(retry.payload().as_ptr(), fast_payload);
     assert_eq!(retry.payload(), b"retry");
+
+    let late = count.checked_add(1).unwrap();
+    offer(&mut fanout, retry_at, late, b"retained by receiver").unwrap();
+    let (_, detached) = fanout.prepare_rtp(retry_at, left, slow, |_| true).unwrap();
+    let detached = detached.into_receipt();
+    let expires = retry_at.checked_add(MAX_AGE).unwrap();
+    let successor = late.checked_add(1).unwrap();
+    let report = offer(&mut fanout, expires, successor, b"fresh").unwrap();
+    assert_eq!(report.enqueued, 2);
+    assert!(!fanout.accept_rtp(detached));
+    assert_eq!(
+        fanout.take(expires, left, slow).unwrap().payload(),
+        b"fresh"
+    );
 }
 
 fn dd_switch_packet(

@@ -19,7 +19,7 @@ use crate::{
         Connection, ConnectionTurn, ParticipantInput,
         batcher::{AppendStatus, Handoff, NetworkEgress, OwnedPacketQueue},
         effect::ApplyEffect,
-        transport::RtcIngress,
+        transport::{RtcIngress, RtcWriteResult},
     },
 };
 
@@ -36,8 +36,9 @@ const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const INPUT_BUDGET: usize = 8;
 const PUBLICATIONS_PER_TURN: usize = 128;
 
-pub(super) enum PublisherControl {
+pub(super) enum RtcControl {
     Input(ParticipantInput),
+    Write(RtcWriteResult),
     Effect(ApplyEffect),
     Fence(crate::shard::router::FabricSourceHandle),
     BindWhep {
@@ -51,8 +52,8 @@ pub(super) enum PublisherControl {
     Clock(Snapshot),
 }
 
-pub(super) enum PublisherMessage {
-    Batch(Box<PublisherOutput>),
+pub(super) enum RtcMessage {
+    Batch(Box<RtcOutput>),
     Joined(ParticipantBinding),
 }
 
@@ -69,15 +70,17 @@ pub(super) struct WhepAdmission {
         Result<Option<FabricLocalBranch>, crate::rtp::fabric_egress::AdmissionError>,
 }
 
-pub(super) struct PublisherOutput {
+pub(super) struct RtcOutput {
     pub(super) who: ParticipantBinding,
     pub(super) events: EventPipeline,
     pub(super) udp: OwnedPacketQueue,
     pub(super) ticket: Option<Handoff>,
     pub(super) admission: Option<WhepAdmission>,
+    pub(super) udp_completion: Option<RtcWriteResult>,
+    pub(super) terminal: bool,
 }
 
-impl NetworkEgress for PublisherOutput {
+impl NetworkEgress for RtcOutput {
     fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
         if packets.transfer_to_empty(&mut self.udp) {
             AppendStatus::Drained
@@ -91,21 +94,21 @@ impl NetworkEgress for PublisherOutput {
     }
 }
 
-pub(super) struct PublisherLink {
+pub(super) struct RtcLink {
     ingress: mailbox::Sender<RtcIngress>,
-    control: mailbox::Sender<PublisherControl>,
-    recycle: mailbox::Sender<Box<PublisherOutput>>,
+    control: mailbox::Sender<RtcControl>,
+    recycle: mailbox::Sender<Box<RtcOutput>>,
     stop: CancellationToken,
     writers: Vec<WriterRetirement>,
 }
 
-impl PublisherLink {
+impl RtcLink {
     pub(super) fn register(
         registrar: &RunnableRegistrar,
         worker: usize,
         who: ParticipantBinding,
         clock: Option<Snapshot>,
-        output: mailbox::Sender<PublisherMessage>,
+        output: mailbox::Sender<RtcMessage>,
         take: impl FnOnce() -> Option<Connection>,
     ) -> io::Result<(Self, RunnableJoin)> {
         let (ingress, inbox) = mailbox::bounded(INPUT_CAPACITY);
@@ -114,21 +117,23 @@ impl PublisherLink {
         let stop = CancellationToken::new();
         let mut writers = Vec::new();
         let registration = registrar.try_register_on_prepared(worker, || {
-            let connection =
-                take().ok_or_else(|| io::Error::other("inline RTC publisher no longer present"))?;
+            let connection = take()
+                .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
             writers = connection.tcp_writers();
-            Ok(PublisherOwner {
+            Ok(RtcOwner {
                 connection,
                 inbox,
                 commands,
                 return_path,
                 output,
-                batch: Some(Box::new(PublisherOutput {
+                batch: Some(Box::new(RtcOutput {
                     who,
                     events: EventPipeline::with_capacity(PUBLICATIONS_PER_TURN),
                     udp: OwnedPacketQueue::with_capacity(1),
                     ticket: None,
                     admission: None,
+                    udp_completion: None,
+                    terminal: false,
                 })),
                 clock,
                 stop: stop.clone(),
@@ -149,6 +154,9 @@ impl PublisherLink {
     }
 
     pub(super) fn ingress(&mut self, input: RtcIngress) -> bool {
+        if let RtcIngress::Write(result) = input {
+            return self.send(RtcControl::Write(result));
+        }
         let discardable = matches!(&input, RtcIngress::Udp { .. } | RtcIngress::AdoptTcp { .. });
         let retirement = match &input {
             RtcIngress::AdoptTcp { flow, .. } => Some(flow.retirement()),
@@ -168,7 +176,7 @@ impl PublisherLink {
         }
     }
 
-    pub(super) fn send(&self, control: PublisherControl) -> bool {
+    pub(super) fn send(&self, control: RtcControl) -> bool {
         if self.control.try_send(control).is_ok() {
             true
         } else {
@@ -177,8 +185,12 @@ impl PublisherLink {
         }
     }
 
-    pub(super) fn recycle(&self, batch: Box<PublisherOutput>) {
+    pub(super) fn recycle(&self, batch: Box<RtcOutput>) {
         let _ = self.recycle.try_send(batch);
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stop.is_cancelled()
     }
 
     pub(super) fn stop(&self) {
@@ -196,25 +208,25 @@ impl PublisherLink {
     }
 }
 
-struct PublisherOwner {
+struct RtcOwner {
     connection: Connection,
     inbox: mailbox::Receiver<RtcIngress>,
-    commands: mailbox::Receiver<PublisherControl>,
-    return_path: mailbox::Receiver<Box<PublisherOutput>>,
-    output: mailbox::Sender<PublisherMessage>,
-    batch: Option<Box<PublisherOutput>>,
+    commands: mailbox::Receiver<RtcControl>,
+    return_path: mailbox::Receiver<Box<RtcOutput>>,
+    output: mailbox::Sender<RtcMessage>,
+    batch: Option<Box<RtcOutput>>,
     clock: Option<Snapshot>,
     stop: CancellationToken,
     wake: Option<Instant>,
     exited: bool,
 }
 
-impl PublisherOwner {
+impl RtcOwner {
     fn publish(&mut self, cx: &mut Context<'_>, io: &mut RunnableIo) -> Poll<io::Result<()>> {
         let Some(batch) = self.batch.take() else {
-            return Poll::Ready(Err(io::Error::other("RTC publisher lost its output slot")));
+            return Poll::Ready(Err(io::Error::other("RTC owner lost its output slot")));
         };
-        match self.output.try_send(PublisherMessage::Batch(batch)) {
+        match self.output.try_send(RtcMessage::Batch(batch)) {
             Ok(()) if self.exited => return Poll::Ready(Ok(())),
             Ok(()) => {}
             Err(mailbox::TrySendError::Full(_)) => {
@@ -229,7 +241,7 @@ impl PublisherOwner {
     }
 }
 
-impl RunnableService for PublisherOwner {
+impl RunnableService for RtcOwner {
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.stop.is_cancelled() {
             return Poll::Ready(Ok(()));
@@ -242,9 +254,15 @@ impl RunnableService for PublisherOwner {
                 Poll::Ready(true) => self.batch = self.return_path.try_recv().ok(),
             }
         }
+        let completed_write = self
+            .batch
+            .as_mut()
+            .and_then(|batch| batch.udp_completion.take())
+            .is_some_and(|result| self.connection.accept_ingress(RtcIngress::Write(result)));
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
-        if control_ready.is_pending()
+        if !completed_write
+            && control_ready.is_pending()
             && network_ready.is_pending()
             && io.poll_deadline(cx, self.wake).is_pending()
         {
@@ -260,18 +278,21 @@ impl RunnableService for PublisherOwner {
                 break;
             };
             match command {
-                PublisherControl::Input(input) => self.connection.input(input),
-                PublisherControl::Effect(effect) => {
+                RtcControl::Input(input) => self.connection.input(input),
+                RtcControl::Write(result) => {
+                    self.connection.accept_ingress(RtcIngress::Write(result));
+                }
+                RtcControl::Effect(effect) => {
                     if self.connection.apply_routed_effect(effect).is_some() {
                         return Poll::Ready(Err(io::Error::other(
-                            "registered WHIP publisher was reconfigured",
+                            "registered RTC owner offered a new publication",
                         )));
                     }
                 }
-                PublisherControl::Fence(source) => {
+                RtcControl::Fence(source) => {
                     self.connection.fence_fabric_media(source);
                 }
-                PublisherControl::BindWhep {
+                RtcControl::BindWhep {
                     branch,
                     mid,
                     primary,
@@ -286,10 +307,10 @@ impl RunnableService for PublisherOwner {
                         )));
                     }
                 }
-                PublisherControl::RetireWhep(branch) => {
+                RtcControl::RetireWhep(branch) => {
                     self.connection.retire_fabric_rtp_scope(branch);
                 }
-                PublisherControl::Rtp(offer) => {
+                RtcControl::Rtp(offer) => {
                     let Some(batch) = self.batch.as_mut() else {
                         return Poll::Ready(Err(io::Error::other(
                             "WHEP admission requires an output credit",
@@ -313,7 +334,7 @@ impl RunnableService for PublisherOwner {
                         ),
                     });
                 }
-                PublisherControl::Clock(clock) => self.clock = Some(clock),
+                RtcControl::Clock(clock) => self.clock = Some(clock),
             }
         }
         for _ in 0..INPUT_BUDGET {
@@ -323,15 +344,16 @@ impl RunnableService for PublisherOwner {
             self.connection.accept_ingress(input);
         }
         let Some(batch) = self.batch.as_mut() else {
-            return Poll::Ready(Err(io::Error::other(
-                "RTC publisher output slot was not returned",
-            )));
+            return Poll::Ready(Err(io::Error::other("RTC output slot was not returned")));
         };
         let mut sink = batch.events.participant_sink(batch.who);
         sink.media_clock = self.clock.as_ref();
         match self.connection.poll(Instant::now(), &mut sink) {
             ConnectionTurn::WakeAt(deadline) => self.wake = Some(deadline),
-            ConnectionTurn::Exited => self.exited = true,
+            ConnectionTurn::Exited => {
+                self.exited = true;
+                batch.terminal = true;
+            }
             ConnectionTurn::ProtectedWrite { ticket, .. } => {
                 // Staging UDP does not submit it. The shard checks the
                 // ticket at the socket; scoped TCP stays inline.

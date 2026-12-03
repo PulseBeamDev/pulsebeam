@@ -9,7 +9,7 @@ pub(crate) mod participants;
 mod quic;
 pub(crate) mod recorder;
 pub(crate) mod router;
-mod rtc_publisher;
+mod rtc_owner;
 mod timer;
 mod updates;
 pub(crate) mod worker;

@@ -3840,6 +3840,12 @@ impl ShardRuntime {
             .is_some_and(|source| source.fanout.accept_rtp(receipt.local))
     }
 
+    pub(super) fn discard_whole_fabric_rtp(&mut self, receipt: FabricRtpReceipt) -> bool {
+        self.fabric_sources
+            .get_mut(receipt.source)
+            .is_some_and(|source| source.fanout.discard_whole_rtp(receipt.local))
+    }
+
     pub(super) fn admit_fabric<T, E>(
         &mut self,
         handle: FabricLocalBranch,

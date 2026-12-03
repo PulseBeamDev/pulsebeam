@@ -934,8 +934,8 @@ impl Connection {
                     }
                 }
             }
-            if self.transport.awaiting_tcp_write() {
-                // Completion or flow retirement wakes this exact owner.
+            if self.transport.awaiting_tcp_write() || self.transport.awaiting_udp_write() {
+                // Submission or transport retirement wakes this exact owner.
                 // RTC reports an immediate wake while the offer is outstanding.
                 return ConnectionTurn::WaitingForWrite;
             }
@@ -2662,6 +2662,7 @@ impl Connection {
         }
         plog_info!(self.log_ctx(), %reason, "Connection disconnecting");
         self.disconnect_reason = Some(reason);
+        self.whep_grant = None;
         self.media_ingress.clear();
         self.fenced_fabric_sources.clear();
         self.fabric_data.clear();
