@@ -1197,13 +1197,13 @@ impl Connection {
         &self,
         publication: PublicationKey,
         branch: FabricLocalBranch,
+        profile: pulsebeam_core::fabric::Profile,
     ) -> bool {
-        use pulsebeam_core::fabric::Profile;
         matches!(self.negotiated.media_sections(), [_])
             && self.authorization_expiry.is_some()
             && self.fabric_io_authorized()
             && self
-                .whep_rtp_output(publication, Profile::Opus)
+                .whep_rtp_output(publication, profile)
                 .and_then(|(mid, _)| self.media_egress.get(&mid))
                 .is_some_and(|output| output.leg.committed_branch() == Some(branch))
             && !self.network_pending()
@@ -1918,7 +1918,8 @@ impl Connection {
 
     pub(crate) fn can_register_whip_publisher(&self, source: FabricSourceHandle) -> bool {
         matches!(self.negotiated.media_sections(), [media]
-            if media.kind == MediaKind::Audio && media.direction == Direction::RecvOnly)
+            if matches!(media.kind, MediaKind::Audio | MediaKind::Video)
+                && media.direction == Direction::RecvOnly)
             && self.media_ingress.len() == 1
             && self.media_ingress.values().any(|binding| {
                 binding.publisher_source == Some(source) && binding.publisher_grant.is_some()
@@ -1981,8 +1982,11 @@ impl Connection {
             .authorization_expiry
             .filter(|_| {
                 self.signaling_profile == SignalingProtocol::Whip
-                    && publication.kind() == TrackKind::Audio
                     && self.native_handoff.is_none()
+                    && ingress.emission().is_some_and(|emission| {
+                        use pulsebeam_core::fabric::Profile;
+                        matches!(emission.profile(), Profile::Opus | Profile::H264)
+                    })
             })
             .map(MediaGrant::pair)
             .unzip();
@@ -2030,6 +2034,24 @@ impl Connection {
 
     pub(crate) fn request_fabric_refresh(&mut self, ssrc: u32) -> bool {
         self.fabric_io_authorized() && self.transport.request_fabric_refresh(ssrc)
+    }
+
+    pub(crate) fn request_registered_fabric_refresh(
+        &mut self,
+        source: FabricSourceHandle,
+        ssrc: u32,
+    ) {
+        if self
+            .media_ingress
+            .get(&ssrc)
+            .is_some_and(|binding| binding.publisher_source == Some(source))
+            && self.fabric_source_authorized(source)
+            && self.request_fabric_refresh(ssrc)
+        {
+            metrics::counter!("rtc_whip_refresh_requested").increment(1);
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("rtc_whip_refresh_requested");
+        }
     }
 
     pub(crate) fn fabric_io_authorized(&self) -> bool {

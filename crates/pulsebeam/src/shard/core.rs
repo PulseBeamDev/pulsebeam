@@ -1,6 +1,7 @@
 #[cfg(test)]
 use crate::entity::EndpointKey;
 use ahash::{HashMap, HashMapExt};
+use pulsebeam_core::fabric::Profile;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
@@ -102,6 +103,7 @@ struct ActiveTcpWrite {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WhepBinding {
     publication: crate::entity::PublicationKey,
+    profile: Profile,
     mid: crate::media::Mid,
     primary: u32,
 }
@@ -113,6 +115,11 @@ enum RtcPromotion {
         binding: WhepBinding,
         branch: FabricLocalBranch,
     },
+}
+
+struct WhipSource {
+    handle: FabricSourceHandle,
+    authority: crate::participant::media_authority::MediaAuthority,
 }
 
 struct WhepRoute {
@@ -139,12 +146,21 @@ struct RegisteredRtc {
     pending_output: Option<Box<RtcOutput>>,
     udp_ticket: Option<Handoff>,
     tcp_ticket: Option<(crate::ice_tcp::FlowRoute, Handoff)>,
+    whip: Option<WhipSource>,
     whep: Option<WhepRoute>,
 }
 
 impl RegisteredRtc {
     fn is_live(&self) -> bool {
         !self.retiring && !self.joined && !self.link.is_stopped()
+    }
+
+    fn authorizes_whip(&self, source: FabricSourceHandle) -> bool {
+        self.is_live()
+            && self
+                .whip
+                .as_ref()
+                .is_some_and(|whip| whip.handle == source && whip.authority.authorizes_now())
     }
 
     fn active_writer(&self) -> Option<&crate::ice_tcp::WriterRetirement> {
@@ -156,6 +172,8 @@ impl RegisteredRtc {
     }
 }
 
+type RegisteredRtcOwners = SecondaryMap<ParticipantHandle, RegisteredRtc>;
+
 struct RegisteredRtcPath {
     registrar: pulsebeam_runtime::rt::RunnableRegistrar,
     worker: usize,
@@ -163,7 +181,7 @@ struct RegisteredRtcPath {
     to_shard: mailbox::Sender<RtcMessage>,
     joins: pulsebeam_runtime::rt::RunnableJoins<crate::shard::events::ParticipantBinding>,
     lost_owner: Option<crate::entity::ConnectionId>,
-    owners: SecondaryMap<ParticipantHandle, RegisteredRtc>,
+    owners: RegisteredRtcOwners,
     retiring: VecDeque<ParticipantHandle>,
     writer_wake: crate::ice_tcp::WriterRetirementWake,
     deferred_promotion: VecDeque<(ParticipantHandle, RtcPromotion)>,
@@ -1515,7 +1533,7 @@ impl ShardExecution {
                 RtcPromotion::Whip(source) => owner.can_register_whip_publisher(source),
                 RtcPromotion::Whep { binding, branch } => {
                     self.runtime.fabric_handoff_owner(branch, handle).is_some()
-                        && owner.can_register_whep(binding.publication, branch)
+                        && owner.can_register_whep(binding.publication, branch, binding.profile)
                 }
             })
         {
@@ -1545,6 +1563,22 @@ impl ShardExecution {
             .global_clock
             .as_ref()
             .map(|clock| clock.snapshot().clone());
+        let whip = match promotion {
+            RtcPromotion::Whip(source) => {
+                let Some(authority) = self
+                    .runtime
+                    .rtc_publisher_authority(source, handle)
+                    .cloned()
+                else {
+                    return;
+                };
+                Some(WhipSource {
+                    handle: source,
+                    authority,
+                })
+            }
+            RtcPromotion::Whep { .. } => None,
+        };
         let mut whep = None;
         let Ok((link, join)) = RtcLink::register(
             &path.registrar,
@@ -1584,6 +1618,7 @@ impl ShardExecution {
                 pending_output: None,
                 udp_ticket: None,
                 tcp_ticket: None,
+                whip,
                 whep,
             },
         );
@@ -1621,8 +1656,7 @@ impl ShardExecution {
             let Some(handle) = path.stage_udp() else {
                 break;
             };
-            let (Some(udp), Some(owner)) = (path.udp.as_deref_mut(), path.owners.get_mut(handle))
-            else {
+            let Some(udp) = path.udp.as_deref_mut() else {
                 break;
             };
             let submission = udp.flush_checked(socket, Instant::now(), |ticket| {
@@ -1631,10 +1665,13 @@ impl ShardExecution {
                     &mut self.registry,
                     ticket,
                     unix_now,
-                    Some(owner),
+                    Some(&path.owners),
                 )
             });
             let drained = udp.is_empty();
+            let Some(owner) = path.owners.get_mut(handle) else {
+                break;
+            };
             for completion in submission.completions {
                 if let Some(ticket) = completion.permit
                     && owner.udp_ticket == Some(ticket)
@@ -1655,11 +1692,10 @@ impl ShardExecution {
 
     fn submit_registered_tcp(&mut self, handle: ParticipantHandle, unix_now: Option<u64>) {
         use pulsebeam_runtime::net::tcp::{WriteCompletion, WriteOutcome};
-        let Some(owner) = self
-            .registered_rtc_path
-            .as_mut()
-            .and_then(|path| path.live_owner(handle))
-        else {
+        let Some(path) = &mut self.registered_rtc_path else {
+            return;
+        };
+        let Some(owner) = path.live_owner(handle) else {
             return;
         };
         let Some(write) = owner
@@ -1677,8 +1713,11 @@ impl ShardExecution {
             &mut self.registry,
             ticket,
             unix_now,
-            Some(owner),
+            Some(&path.owners),
         );
+        let Some(owner) = path.owners.get_mut(handle) else {
+            return;
+        };
         if let Some(retirement) = authorized.then(|| write.submit()).flatten() {
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_counter("rtc_whep_tcp_enqueued");
@@ -1761,7 +1800,7 @@ impl ShardExecution {
             &mut self.registry,
             ticket,
             unix_now,
-            None,
+            self.registered_rtc_path.as_ref().map(|path| &path.owners),
         );
         if let Some(participant) = self.registry.resolve_mut(key)
             && let Some((route, retirement)) = participant.dispatch_handoff(ticket, authorized)
@@ -1801,14 +1840,10 @@ impl ShardExecution {
 
     pub(super) fn fence_tcp_writes(&mut self) -> Vec<crate::ice_tcp::WriterRetirement> {
         let unix_now = self.fabric_unix_time();
+        let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
         self.tcp_writes
             .values()
             .filter_map(|active| {
-                let registered = self
-                    .registry
-                    .resolve_transport(active.route.address)
-                    .and_then(|handle| self.registered_rtc_path.as_ref()?.owners.get(handle))
-                    .filter(|owner| owner.tcp_ticket == Some((active.route, active.ticket)));
                 if active.retirement.is_retired()
                     || Self::authorize_media_handoff(
                         &self.runtime,
@@ -1830,10 +1865,11 @@ impl ShardExecution {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
+        let registered = self.registered_rtc_path.as_ref().map(|path| &path.owners);
         let submission = self
             .udp_send_batch
             .flush_checked(udp, Instant::now(), |handoff| {
-                Self::authorize_media_handoff(runtime, registry, handoff, unix_now, None)
+                Self::authorize_media_handoff(runtime, registry, handoff, unix_now, registered)
             });
         self.resolve_media_submissions(submission.completions);
         submission.accepted != 0
@@ -1867,7 +1903,7 @@ impl ShardExecution {
         registry: &mut ParticipantRegistry,
         handoff: Handoff,
         unix_now: Option<u64>,
-        registered: Option<&RegisteredRtc>,
+        registered: Option<&RegisteredRtcOwners>,
     ) -> bool {
         use crate::shard::router::FabricOwner;
         let Some(receiver) = registry.resolve_transport(handoff.destination) else {
@@ -1882,7 +1918,9 @@ impl ShardExecution {
                 }),
             Some(FabricOwner::Local(publisher)) => {
                 let source = handoff.branch.source();
-                if let Some(authority) = runtime.rtc_publisher_authority(source, publisher) {
+                if let Some(owner) = registered.and_then(|owners| owners.get(publisher)) {
+                    owner.authorizes_whip(source)
+                } else if let Some(authority) = runtime.rtc_publisher_authority(source, publisher) {
                     authority.authorizes_now()
                 } else {
                     registry
@@ -1896,7 +1934,7 @@ impl ShardExecution {
         if !allowed || !runtime.fabric_ingress_live(handoff.branch, handoff.ingress) {
             return false;
         }
-        if let Some(owner) = registered {
+        if let Some(owner) = registered.and_then(|owners| owners.get(receiver)) {
             return owner.is_live()
                 && owner.who.handle == receiver
                 && (owner.udp_ticket == Some(handoff)
@@ -2187,12 +2225,14 @@ impl ShardExecution {
                 }
                 let registry = &mut self.registry;
                 let dirty = &mut self.dirty;
+                let rtc = self.registered_rtc_path.as_deref();
                 let refreshed =
                     self.runtime
                         .request_interested_publisher_refresh(source, now, |ssrc| {
                             Self::deliver_fabric_refresh(
                                 registry,
                                 dirty,
+                                rtc,
                                 (now, unix_now),
                                 source,
                                 publisher,
@@ -2499,6 +2539,7 @@ impl ShardExecution {
                 let unix_now = self.fabric_unix_time();
                 let registry = &mut self.registry;
                 let dirty = &mut self.dirty;
+                let rtc = self.registered_rtc_path.as_deref();
                 let requested = self.runtime.request_peer_media_refresh(
                     source,
                     &route,
@@ -2508,6 +2549,7 @@ impl ShardExecution {
                         Self::deliver_fabric_refresh(
                             registry,
                             dirty,
+                            rtc,
                             (now, unix_now),
                             source,
                             publisher,
@@ -2540,17 +2582,20 @@ impl ShardExecution {
         {
             return Some(located);
         }
-        self.runtime
-            .request_peer_media_refresh(source, route, lookup.position, now, |ssrc| {
-                let Some(owner) = self.registry.resolve_mut(publisher) else {
-                    return false;
-                };
-                if !owner.request_fabric_refresh(ssrc) {
-                    return false;
-                }
-                self.dirty.mark(publisher, owner);
-                true
-            });
+        let unix_now = self.fabric_unix_time();
+        self.quic_data_ready |=
+            self.runtime
+                .request_peer_media_refresh(source, route, lookup.position, now, |ssrc| {
+                    Self::deliver_fabric_refresh(
+                        &mut self.registry,
+                        &mut self.dirty,
+                        self.registered_rtc_path.as_deref(),
+                        (now, unix_now),
+                        source,
+                        publisher,
+                        ssrc,
+                    )
+                });
         None
     }
 
@@ -3061,9 +3106,7 @@ impl ShardExecution {
             return;
         };
         for destination in plan.local.clone() {
-            if whole_profile == Some(pulsebeam_core::fabric::Profile::Opus)
-                && self.rebind_registered_whep(destination, track, publication)
-            {
+            if self.rebind_registered_whep(destination, track, publication) {
                 continue;
             }
             let Some(receiver) = self.registry.resolve_mut(destination) else {
@@ -3672,7 +3715,13 @@ impl ShardExecution {
                 });
         }
         if let Some(authority) = self.runtime.rtc_publisher_authority(source, publisher) {
-            if !authority.authorizes_now() {
+            let owner = self
+                .registered_rtc_path
+                .as_ref()
+                .and_then(|path| path.owners.get(publisher));
+            if !authority.authorizes_now()
+                || owner.is_some_and(|owner| !owner.authorizes_whip(source))
+            {
                 self.runtime.fence_local_fabric_source(source, publisher);
                 return false;
             }
@@ -4198,18 +4247,25 @@ impl ShardExecution {
         };
         for (branch, destination) in branches.into_iter().flatten() {
             if self.registered_whep(destination).is_none()
+                && let Some(profile) = self
+                    .runtime
+                    .fabric_emission(source)
+                    .map(Emission::profile)
+                    .filter(|profile| matches!(profile, Profile::Opus | Profile::H264))
+                && self.runtime.fabric_dd_source(source).is_none()
                 && let Some(track) = self.runtime.fabric_branch_track(branch)
                 && let Some(publication) = self.runtime.publication_id(track)
-                && let Some((mid, primary)) =
-                    self.registry.resolve_mut(destination).and_then(|owner| {
-                        owner.whep_rtp_output(publication, pulsebeam_core::fabric::Profile::Opus)
-                    })
+                && let Some((mid, primary)) = self
+                    .registry
+                    .resolve_mut(destination)
+                    .and_then(|owner| owner.whep_rtp_output(publication, profile))
             {
                 self.register_attached_rtc(
                     destination,
                     RtcPromotion::Whep {
                         binding: WhepBinding {
                             publication,
+                            profile,
                             mid,
                             primary,
                         },
@@ -4371,9 +4427,16 @@ impl ShardExecution {
         if let Some(previous) = previous {
             self.retire_bound_fabric_rtp(destination, previous);
         }
-        let Some(emission) = self.runtime.fabric_emission(source) else {
+        let Some(emission) = self
+            .runtime
+            .fabric_emission(source)
+            .filter(|emission| emission.profile() == binding.profile)
+        else {
             return true;
         };
+        if self.runtime.fabric_dd_source(source).is_some() {
+            return true;
+        }
         let branch = if self.runtime.source_origin(track).is_some()
             || self.runtime.is_shard_fabric_source(source)
         {
@@ -4466,6 +4529,8 @@ impl ShardExecution {
             return;
         }
         let Some(current) = whep.branch else { return };
+        #[cfg(feature = "sim")]
+        let profile = whep.binding.profile;
         let now = Instant::now();
         if current != pending.branch {
             self.queue_whep_offer(destination, current, now);
@@ -4514,14 +4579,21 @@ impl ShardExecution {
             crate::sim_metrics::record_routing_counter("fabric_rtp_enqueued");
             crate::sim_metrics::record_routing_counter("fabric_whep_rtp_enqueued");
             crate::sim_metrics::record_routing_counter("rtc_whep_rtp_admitted");
-            if self
+            let cross_shard = self
                 .runtime
-                .is_shard_fabric_source(admission.branch.source())
-            {
+                .is_shard_fabric_source(admission.branch.source());
+            if cross_shard {
                 crate::sim_metrics::record_routing_counter("fabric_rtp_shard_enqueued");
-                crate::sim_metrics::record_routing_counter("fabric_rtp_opus_shard_enqueued");
-            } else {
-                crate::sim_metrics::record_routing_counter("fabric_rtp_opus_local_enqueued");
+            }
+            let counter = match (profile, cross_shard) {
+                (Profile::Opus, false) => Some("fabric_rtp_opus_local_enqueued"),
+                (Profile::Opus, true) => Some("fabric_rtp_opus_shard_enqueued"),
+                (Profile::H264, false) => Some("fabric_rtp_h264_local_enqueued"),
+                (Profile::H264, true) => Some("fabric_rtp_h264_shard_enqueued"),
+                _ => None,
+            };
+            if let Some(counter) = counter {
+                crate::sim_metrics::record_routing_counter(counter);
             }
         }
     }
@@ -4803,12 +4875,14 @@ impl ShardExecution {
         let unix_now = self.fabric_unix_time();
         let registry = &mut self.registry;
         let dirty = &mut self.dirty;
+        let rtc = self.registered_rtc_path.as_deref();
         self.quic_data_ready |=
             self.runtime
                 .request_fabric_refresh(branch, destination, now, |publisher, ssrc| {
                     Self::deliver_fabric_refresh(
                         registry,
                         dirty,
+                        rtc,
                         (now, unix_now),
                         branch.source(),
                         publisher,
@@ -4820,6 +4894,7 @@ impl ShardExecution {
     fn deliver_fabric_refresh(
         registry: &mut ParticipantRegistry,
         dirty: &mut DirtyTracker,
+        rtc: Option<&RegisteredRtcPath>,
         (now, unix_now): (Instant, Option<u64>),
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
@@ -4829,6 +4904,15 @@ impl ShardExecution {
             return unix_now
                 .is_some_and(|at| registry.current_quic_owner_authorized(publisher, at))
                 && registry.enqueue_quic_publisher_refresh(publisher, source, ssrc, now);
+        }
+        if let Some(owner) = rtc.and_then(|path| path.owners.get(publisher)) {
+            let delivered = owner.authorizes_whip(source)
+                && owner.link.send(RtcControl::Refresh { source, ssrc });
+            #[cfg(feature = "sim")]
+            if delivered {
+                crate::sim_metrics::record_routing_counter("rtc_whip_refresh_routed");
+            }
+            return delivered;
         }
         let Some(owner) = registry.resolve_mut(publisher) else {
             return false;
@@ -5431,6 +5515,7 @@ impl ShardExecution {
                 let unix_now = self.fabric_unix_time();
                 let registry = &mut self.registry;
                 let dirty = &mut self.dirty;
+                let rtc = self.registered_rtc_path.as_deref();
                 let delivered = self.runtime.request_shard_fabric_refresh(
                     binding,
                     now,
@@ -5438,6 +5523,7 @@ impl ShardExecution {
                         Self::deliver_fabric_refresh(
                             registry,
                             dirty,
+                            rtc,
                             (now, unix_now),
                             source,
                             publisher,

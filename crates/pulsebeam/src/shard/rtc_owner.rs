@@ -40,6 +40,10 @@ pub(super) enum RtcControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
     Fence(crate::shard::router::FabricSourceHandle),
+    Refresh {
+        source: crate::shard::router::FabricSourceHandle,
+        ssrc: u32,
+    },
     BindWhep {
         branch: FabricLocalBranch,
         mid: Mid,
@@ -307,6 +311,10 @@ impl RunnableService for RtcOwner {
                 }
                 RtcControl::Fence(source) => {
                     self.connection.fence_fabric_media(source);
+                }
+                RtcControl::Refresh { source, ssrc } => {
+                    self.connection
+                        .request_registered_fabric_refresh(source, ssrc);
                 }
                 RtcControl::BindWhep {
                     branch,

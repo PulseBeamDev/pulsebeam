@@ -937,7 +937,7 @@ pub(super) async fn prove_whip_whep_opus(
     Ok(())
 }
 
-async fn wait_rtc_retirement(
+pub(super) async fn wait_rtc_retirement(
     execution: &pulsebeam_runtime::rt::MigrationHandle,
     id: usize,
 ) -> anyhow::Result<()> {
@@ -957,7 +957,7 @@ async fn wait_rtc_retirement(
     .context("registered RTC owner did not retire")
 }
 
-async fn rtc_placement(
+pub(super) async fn rtc_placement(
     execution: &pulsebeam_runtime::rt::MigrationHandle,
     matches: impl Fn(usize, u64) -> bool,
 ) -> anyhow::Result<(usize, usize, u64)> {

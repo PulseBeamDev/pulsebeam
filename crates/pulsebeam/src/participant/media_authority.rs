@@ -10,6 +10,7 @@ type Deadline = std::sync::Arc<std::sync::atomic::AtomicU64>;
 
 pub(crate) struct MediaGrant(Deadline);
 
+#[derive(Clone)]
 pub(crate) struct MediaAuthority(Deadline);
 
 impl MediaGrant {

@@ -332,9 +332,19 @@ async fn join_whip_camera(peer: &PeerConnection, server: IpAddr) -> anyhow::Resu
     .await
 }
 
-async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> anyhow::Result<()> {
+async fn prove_h264(
+    host: &NativeHost,
+    server: IpAddr,
+    shards: usize,
+    execution: Option<&pulsebeam_runtime::rt::MigrationHandle>,
+) -> anyhow::Result<()> {
     use RtpTransceiverDirection::{ReceiveOnly, SendOnly};
 
+    let cross_shard = shards > 1;
+    let counter = pulsebeam::sim_metrics::routing_counter;
+    let before_refresh = counter("rtc_whip_refresh_requested");
+    let before_whip = counter("rtc_publisher_registered");
+    let before_whep_owner = counter("rtc_whep_registered");
     let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
     let (mut receiver, _, receive) = camera(&factory, ReceiveOnly, b"1", b"42001f")?;
     let request = SdpRequest::gather(
@@ -359,6 +369,11 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         push_camera(&source, frame, 40)?;
         tokio::time::sleep(Duration::from_millis(34)).await;
     }
+    let publisher_owner = if let Some(execution) = execution {
+        Some(audio::rtc_placement(execution, |id, _| id >= shards).await?)
+    } else {
+        None
+    };
 
     if !cross_shard {
         let (mut incompatible, _, _) = camera(&factory, ReceiveOnly, b"0", b"42001f")?;
@@ -428,7 +443,6 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         .context("WHEP H.264 video track")?;
     let sink = remote.attach_sink()?;
     let udp = host.observe_udp_rtp(server);
-    let counter = pulsebeam::sim_metrics::routing_counter;
     let before_whep = counter("fabric_whep_rtp_enqueued");
     let h264_enqueued = || {
         counter(if cross_shard {
@@ -439,21 +453,69 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
     };
     let before_h264 = h264_enqueued();
     const MIN_DECODED_FRAMES: usize = 3;
+    const BEFORE_MOVE: u8 = 140;
+    const AFTER_MOVE: u8 = 195;
     let mut decoded = std::collections::BTreeSet::new();
-    for frame in 9..=48 {
-        push_camera(&source, frame, 140)?;
+    let mut viewer_owner = None;
+    let mut luma = BEFORE_MOVE;
+    for frame in 9..=72 {
+        push_camera(&source, frame, luma)?;
         tokio::time::sleep(Duration::from_millis(34)).await;
         while let Some(picture) = sink.try_next_frame() {
             assert_eq!((picture.width, picture.height), (WIDTH, HEIGHT));
+            let observed = picture.buffer.as_bytes()[0];
+            if luma == AFTER_MOVE && observed.abs_diff(BEFORE_MOVE) <= 8 {
+                continue;
+            }
             anyhow::ensure!(
-                picture.buffer.as_bytes()[0].abs_diff(140) <= 8,
-                "WHEP output was not from the post-answer source window"
+                observed.abs_diff(luma) <= 8,
+                "WHEP decoded a frame outside the expected source window"
             );
             decoded.insert(picture.rtp_timestamp);
         }
-        if decoded.len() >= MIN_DECODED_FRAMES {
+        if decoded.len() < MIN_DECODED_FRAMES {
+            continue;
+        }
+        if let (None, Some(execution), Some((publisher_id, ..))) =
+            (viewer_owner, execution, publisher_owner)
+        {
+            let (id, worker, generation) =
+                audio::rtc_placement(execution, |id, _| id >= shards && id != publisher_id).await?;
+            let target = (0..shards)
+                .find(|&candidate| candidate != worker)
+                .context("second H.264 receiver worker")?;
+            execution
+                .move_service(id, target)
+                .await
+                .context("move H.264 WHEP receiver")?;
+            let moved = audio::rtc_placement(execution, |candidate, current| {
+                id == candidate && current > generation
+            })
+            .await?;
+            anyhow::ensure!(moved.1 == target);
+            viewer_owner = Some(id);
+            luma = AFTER_MOVE;
+            decoded.clear();
+        } else {
             break;
         }
+    }
+    anyhow::ensure!(
+        execution.is_none() || viewer_owner.is_some(),
+        "H.264 WHEP owner never moved"
+    );
+    anyhow::ensure!(
+        counter("rtc_publisher_registered").saturating_sub(before_whip) == 1
+            && counter("rtc_whep_registered").saturating_sub(before_whep_owner) == 1
+            && counter("rtc_whip_refresh_requested") > before_refresh,
+        "H.264 WHIP/WHEP did not retain exact RTC owners and scoped refresh"
+    );
+    if let (Some(execution), Some(publisher)) = (execution, publisher_owner) {
+        let actual = audio::rtc_placement(execution, |id, _| id == publisher.0).await?;
+        anyhow::ensure!(
+            actual == publisher,
+            "H.264 WHIP owner moved with the viewer"
+        );
     }
     let peaks = udp.peaks();
     anyhow::ensure!(
@@ -488,6 +550,12 @@ async fn prove_h264(host: &NativeHost, server: IpAddr, cross_shard: bool) -> any
         whep.delete().await?;
     }
     whip.delete().await?;
+    if let (Some(execution), Some(viewer), Some((publisher, ..))) =
+        (execution, viewer_owner, publisher_owner)
+    {
+        audio::wait_rtc_retirement(execution, viewer).await?;
+        audio::wait_rtc_retirement(execution, publisher).await?;
+    }
     receiver.close()?;
     publisher.close()?;
     require_status(
@@ -573,16 +641,16 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
             }
             PublicRtcCase::Media | PublicRtcCase::TcpOpus => {
                 let tcp_only = matches!(case, PublicRtcCase::TcpOpus);
-                if !tcp_only {
-                    prove_h264(&host, server, shards > 1)
-                        .await
-                        .context("WHIP/WHEP H.264")?;
-                }
                 let execution = if shards > 1 {
                     Some(execution_rx.recv().await.context("node runtime control")?)
                 } else {
                     None
                 };
+                if !tcp_only {
+                    prove_h264(&host, server, shards, execution.as_ref())
+                        .await
+                        .context("WHIP/WHEP H.264")?;
+                }
                 audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref(), tcp_only)
                     .await
                     .map_err(|error| anyhow::anyhow!("WHIP/WHEP Opus: {error:#}"))?;
