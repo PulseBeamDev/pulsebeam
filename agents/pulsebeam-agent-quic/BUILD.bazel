@@ -205,6 +205,7 @@ rust_test(
     srcs = [
         "tests/quiche_qualification.rs",
         "tests/quiche_sim.rs",
+        "tests/quiche_sim/server_port.rs",
         "//crates/pulsebeam-simulator:src/sim_clock.rs",
     ],
     size = "small",

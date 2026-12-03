@@ -434,6 +434,22 @@ impl ConnectionDriver {
         self.conn.migrate_source(local).map(|_| ())
     }
 
+    pub(crate) fn paths(&self) -> impl Iterator<Item = quiche::PathStats> + '_ {
+        self.conn.path_stats()
+    }
+
+    pub(crate) fn path_validated(
+        &self,
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> Result<bool, Error> {
+        self.conn.is_path_validated(local, peer)
+    }
+
+    pub(crate) fn take_path_event(&mut self) -> Option<quiche::PathEvent> {
+        self.conn.path_event_next()
+    }
+
     pub fn source_id_capacity(&self) -> usize {
         self.conn.scids_left()
     }

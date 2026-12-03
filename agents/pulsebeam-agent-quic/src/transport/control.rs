@@ -67,6 +67,10 @@ impl ControlFrames {
             .and_then(|at| at.checked_add(PARTIAL_TIMEOUT))
     }
 
+    pub(super) fn has_pending_write(&self) -> bool {
+        self.output.is_some()
+    }
+
     fn read_limit(&self, now: Instant) -> Result<usize, Error> {
         if self.deadline().is_some_and(|at| at <= now) {
             return Err(Error::PartialTimeout);

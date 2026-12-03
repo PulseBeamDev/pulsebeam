@@ -27,6 +27,8 @@ use rcgen::{
 
 use crate::sim_clock::{SimClocksGuard, unix_time};
 
+mod server_port;
+
 unsafe extern "C" fn tls_time(_: *const boring_sys::SSL, out: *mut boring_sys::timeval) {
     let now = unix_time();
     // SAFETY: BoringSSL supplies writable storage for a timeval.

@@ -81,6 +81,12 @@ pub struct ValidatedInitial<'packet> {
     token: Vec<u8>,
 }
 
+impl ValidatedInitial<'_> {
+    pub(crate) const fn route(&self) -> Route {
+        self.route
+    }
+}
+
 #[derive(Debug)]
 pub enum EdgeError {
     Capacity,
