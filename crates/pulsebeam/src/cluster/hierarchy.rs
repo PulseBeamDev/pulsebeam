@@ -297,6 +297,13 @@ impl RegionTree {
             .flatten()
     }
 
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(crate) fn has_media_origin_pin(&self, node: NodeId) -> bool {
+        self.members
+            .get(&node)
+            .is_some_and(|(_, slot)| slot.media_key.is_some())
+    }
+
     pub(crate) fn media_key(&self, origin: Member) -> Option<ApiPublicKey> {
         let (_, member) = self.members.get(&origin.node)?;
         (self.current(*member)? == origin)

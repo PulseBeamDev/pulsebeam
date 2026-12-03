@@ -186,11 +186,13 @@ Choose the local services independently of the peer listener addresses:
 | `standalone` | Client admission, signaling, and media without multi-node routing. The default without a multi-node cluster. |
 | `edge` | Client services and authorized peer adjacencies, without transit. |
 | `combined` | Client services and configured peer routing. The default with a multi-node cluster. |
-| `peer-only` | A provisioned router or gateway without catalog authority. Listens only on the configured peer, gossip, and private internal endpoints. |
+| `peer-only` | A provisioned router or gateway without catalog or media-origin authority. Listens only on the configured peer, gossip, and private internal endpoints. |
 
 Start a dedicated gateway with `pulsebeam --role peer-only --config ./cluster.toml --data-dir ./state/gateway`.
 It does not load `key-registry.json` or bind client HTTP, RTC, or QUIC listeners.
-Do not pass client listener or tenant options to this role.
+Keep its boot and adjacency credentials configured, but omit a local `media_key` pin.
+Keep its data directory: provisioned peers record durable publisher handoff acknowledgments even without client services.
+Do not pass client listener or tenant options to this role. Offline `--enroll-regional-boots` does not accept `--role`.
 
 Give each client-facing node a stable HTTP origin. Route a Native admission attempt and its
 `Location` to the same node. Recovery on another node requires a new

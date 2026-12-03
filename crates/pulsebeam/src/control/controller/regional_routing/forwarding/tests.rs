@@ -127,6 +127,8 @@ fn inconsistent_local_routes_run_out_of_budget_without_forking() {
     };
     let start = &routes[0];
     let relay = &routes[1];
+    assert!(!destination.can_transit());
+    assert!(relay.can_transit());
     let retry = now.checked_add(ROUTED_READ_TTL).unwrap();
     forwarding[0]
         .request(start, target, 1, b"query", retry, ROUTED_READ_TTL)

@@ -449,16 +449,20 @@ pub struct Options {
 
 impl Options {
     #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn regional_role(&self) -> Option<Role> {
-        let (local, control) = self
-            .ownership_peers
+    fn regional_local(&self) -> Option<(NodeId, Option<&RegionalControlConfig>)> {
+        self.ownership_peers
             .first()
             .map(|peer| (peer.local.0, peer.regional_control.as_ref()))
             .or_else(|| {
                 self.enrolled_peers
                     .first()
                     .map(|peer| (peer.local.0, peer.regional_control.as_ref()))
-            })?;
+            })
+    }
+
+    #[cfg(not(all(test, feature = "cluster-tests")))]
+    pub(crate) fn regional_role(&self) -> Option<Role> {
+        let (local, control) = self.regional_local()?;
         self.region_tree
             .as_ref()
             .and_then(|tree| tree.role(local))
@@ -466,16 +470,13 @@ impl Options {
     }
 
     #[cfg(not(all(test, feature = "cluster-tests")))]
-    pub(crate) fn has_catalog_authority(&self) -> bool {
-        let local = self
-            .ownership_peers
-            .first()
-            .map(|peer| peer.local.0)
-            .or_else(|| self.enrolled_peers.first().map(|peer| peer.local.0));
+    pub(crate) fn has_regional_origin_authority(&self) -> bool {
         self.region_tree
             .as_ref()
-            .zip(local)
-            .is_some_and(|(tree, local)| tree.is_catalog_member(local))
+            .zip(self.regional_local())
+            .is_some_and(|(tree, (local, _))| {
+                tree.is_catalog_member(local) || tree.has_media_origin_pin(local)
+            })
     }
 
     pub(super) fn validate_topology(&self) -> Result<()> {

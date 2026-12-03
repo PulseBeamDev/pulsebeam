@@ -5637,12 +5637,19 @@ mod replacement_tests {
         actor_with_receivers(shard_count).0
     }
 
+    fn actor_with_receivers(
+        shard_count: usize,
+    ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
+        actor_with_role(shard_count, true)
+    }
+
     #[allow(
         clippy::disallowed_types,
         reason = "the production ShardContext owns the sanctioned shared occupancy counters"
     )]
-    fn actor_with_receivers(
+    fn actor_with_role(
         shard_count: usize,
+        edge: bool,
     ) -> (ControllerActor, Vec<mailbox::Receiver<ShardCommand>>) {
         let mut contexts = Vec::new();
         let mut updates = Vec::new();
@@ -5658,17 +5665,20 @@ mod replacement_tests {
             let (update, _update_rx) = new_shard_update(ShardId::new(index));
             updates.push(update);
         }
-        (
+        let rng = pulsebeam_runtime::rand::seeded_rng(19);
+        let actor = if edge {
             ControllerActor::with_placement(
-                pulsebeam_runtime::rand::seeded_rng(19),
+                rng,
                 contexts,
                 Vec::new(),
                 1,
                 RoomPartitionPlacement::Balanced,
                 updates,
-            ),
-            receivers,
-        )
+            )
+        } else {
+            ControllerActor::for_peer(rng, contexts, updates)
+        };
+        (actor, receivers)
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -10250,7 +10260,8 @@ mod replacement_tests {
                 .is_none()
         );
 
-        let mut witness = self::actor();
+        let (mut witness, _peer_commands) = actor_with_role(1, false);
+        assert!(!witness.core.registry.has_local_authority());
         install_view(&mut witness_trust, local, issuer_checkpoint());
         install_view(&mut witness_trust, remote, remote_checkpoint);
         let predecessor_view = open_view(

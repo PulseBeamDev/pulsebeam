@@ -646,8 +646,9 @@ impl NodeBuilder {
             NodeRole::PeerOnly => {
                 anyhow::ensure!(
                     matches!(local_role, Some(Role::Router | Role::Gateway))
-                        && clustered.is_some_and(|options| !options.has_catalog_authority()),
-                    "peer-only requires a provisioned router or gateway without catalog authority"
+                        && clustered
+                            .is_some_and(|options| !options.has_regional_origin_authority()),
+                    "peer-only requires a provisioned router or gateway without catalog or media-origin authority"
                 );
                 anyhow::ensure!(
                     self.http_api.is_none()
@@ -705,8 +706,8 @@ impl NodeBuilder {
                 "operator socket requires provisioned peers and a participant key registry"
             );
         }
-        let handoff_directory =
-            (role.has_edge() && has_configured_links).then(|| options.data_dir.clone());
+        // Provisioned peers are durable handoff witnesses even without an edge.
+        let handoff_directory = has_configured_links.then(|| options.data_dir.clone());
         let enrolled = options.enrolled_peers.clone();
         let mut membership = crate::cluster::Service::start(options).await?;
         if let Some(boot) = membership.boot.take() {
@@ -1203,7 +1204,9 @@ impl NodeBuilder {
             }));
             let (local, key) = identity.context("region tree requires local identity")?;
             controller.set_region_tree(local, tree.clone(), clock_origin, self.protected_base_stream_bps);
-            controller.set_regional_media_key(key)?;
+            if role.has_edge() {
+                controller.set_regional_media_key(key)?;
+            }
         }
         #[cfg(feature = "sim")]
         let mut sim_enrolled_ports = self.sim_enrolled_ports;
@@ -1947,6 +1950,97 @@ mod tests {
             builder.room_partition_size,
             crate::control::core::DEFAULT_ROOM_PARTITION_SIZE
         );
+    }
+
+    #[test]
+    fn peer_only_accepts_boot_pins_but_not_local_origin_pins() {
+        use crate::cluster::{Options, ProvisionedPeer, RegionTree, Topology, mesh::Member};
+        use pulsebeam_core::auth::ApiSigningKey;
+        use pulsebeam_link::{NetworkClass, NetworkPeer, PeerRole, SecretCredential};
+        use serde_json::json;
+        use std::num::NonZeroU64;
+
+        let local = Member {
+            node: pulsebeam_core::identity::NodeId::new(),
+            generation: NonZeroU64::MIN,
+        };
+        let remote = Member {
+            node: pulsebeam_core::identity::NodeId::new(),
+            generation: NonZeroU64::MIN,
+        };
+        let key = ApiSigningKey::from_seed([8; 32]);
+        let remote_key = ApiSigningKey::from_seed([9; 32]);
+        let listen: SocketAddr = "[::1]:7400".parse().unwrap();
+        let endpoint: SocketAddr = "[::1]:7401".parse().unwrap();
+        let enrolled = ProvisionedPeer {
+            listen,
+            local: (local.node, local.generation),
+            remote: (remote.node, remote.generation),
+            transport: endpoint,
+            regional_control: None,
+            relay_from: None,
+            protected_egress_bps: None,
+            authority_epoch: [3; 16],
+            receipt_key: key.clone(),
+            peer_receipt_key: remote_key.public_key(),
+        };
+        let credential = SecretCredential::generate().unwrap();
+        let fixed = ProvisionedPeer {
+            listen: enrolled.listen,
+            local: enrolled.local,
+            remote: enrolled.remote,
+            transport: NetworkPeer {
+                endpoint,
+                expected_peer: credential.fingerprint(),
+                credential,
+                role: PeerRole::Initiator,
+                class: NetworkClass::Wan,
+            },
+            regional_control: enrolled.regional_control.clone(),
+            relay_from: enrolled.relay_from,
+            protected_egress_bps: enrolled.protected_egress_bps,
+            authority_epoch: enrolled.authority_epoch,
+            receipt_key: enrolled.receipt_key.clone(),
+            peer_receipt_key: enrolled.peer_receipt_key,
+        };
+        for (ownership_peers, enrolled_peers) in [(vec![fixed], vec![]), (vec![], vec![enrolled])] {
+            for local_origin in [false, true] {
+                let tree: RegionTree = serde_json::from_value(json!({
+                    "regions": [{"name":"region", "parent":null, "members":[
+                        {"node":local.node, "generation":local.generation, "role":"router",
+                         "boot_key":key.public_key(), "media_key":local_origin.then(|| key.public_key())},
+                        {"node":remote.node, "generation":remote.generation, "role":"edge",
+                         "boot_key":remote_key.public_key(), "media_key":remote_key.public_key()}
+                    ]}],
+                    "borders":[]
+                })).unwrap();
+                assert_eq!(tree.media_key(remote), Some(remote_key.public_key()));
+                let node = NodeBuilder::new()
+                    .with_role(NodeRole::PeerOnly)
+                    .with_cluster(Options {
+                        cluster_id: "role-test".into(),
+                        topology: Topology::MultiNode,
+                        listen,
+                        advertise: listen,
+                        seeds: Vec::new(),
+                        data_dir: Default::default(),
+                        ownership_peers: ownership_peers.clone(),
+                        enrolled_peers: enrolled_peers.clone(),
+                        region_tree: Some(tree),
+                        protected_base_stream_bps: None,
+                    });
+                if local_origin {
+                    assert!(
+                        node.resolve_role()
+                            .unwrap_err()
+                            .to_string()
+                            .contains("media-origin")
+                    );
+                } else {
+                    assert_eq!(node.resolve_role().unwrap(), NodeRole::PeerOnly);
+                }
+            }
+        }
     }
 
     #[cfg(feature = "sim")]

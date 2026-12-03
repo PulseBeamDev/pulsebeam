@@ -145,6 +145,13 @@ impl<L: Links> Router<'_, L> {
             })
     }
 
+    fn can_transit(&self) -> bool {
+        matches!(
+            self.tree.role(self.local.node),
+            Some(crate::cluster::Role::Router | crate::cluster::Role::Gateway)
+        )
+    }
+
     fn validate_ingress(&self, incoming: Member, request: &mut Request<'_>) -> Option<()> {
         let ingress = self.tree.adjacency(self.local, incoming)?;
         let target_region = self.tree.region(request.target)?;
@@ -246,6 +253,9 @@ impl Forwarding {
                 };
                 if request.target == router.local {
                     return Some(Arrival::Request(ticket, request.payload));
+                }
+                if !router.can_transit() {
+                    return None;
                 }
                 if self.flights.values().any(|flight| {
                     now < flight.expires && matches!(flight.origin, Return::Remote(previous) if previous.link == from && previous.id == id)

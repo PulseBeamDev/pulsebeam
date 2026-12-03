@@ -86,7 +86,7 @@ struct Args {
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Enroll the regional peer generation floors offline, then exit.
-    #[arg(long, requires_all = ["config", "data_dir"], conflicts_with = "dev")]
+    #[arg(long, requires_all = ["config", "data_dir"], conflicts_with_all = ["dev", "role"])]
     enroll_regional_boots: bool,
     /// Enable the private publisher ownership socket under --data-dir/operator.
     #[arg(long, requires = "data_dir")]
@@ -547,6 +547,28 @@ mod tests {
             let args = [provisioned.as_slice(), invalid].concat();
             assert!(Args::try_parse_from(args).unwrap().validate_role().is_err());
         }
+    }
+
+    #[test]
+    fn offline_enrollment_does_not_accept_a_runtime_role() {
+        let enrollment = [
+            "pulsebeam",
+            "--config",
+            "cluster.toml",
+            "--data-dir",
+            "state",
+            "--enroll-regional-boots",
+        ];
+        assert!(
+            Args::try_parse_from(enrollment)
+                .unwrap()
+                .enroll_regional_boots
+        );
+        let with_role = [enrollment.as_slice(), &["--role", "peer-only"]].concat();
+        assert_eq!(
+            Args::try_parse_from(with_role).unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]
