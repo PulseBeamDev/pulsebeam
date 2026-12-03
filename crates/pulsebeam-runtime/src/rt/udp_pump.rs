@@ -58,6 +58,10 @@ impl<I: UdpIngress> UdpPump<I> {
 }
 
 impl UdpPort {
+    pub(super) fn binding(self) -> UdpBinding {
+        self.binding
+    }
+
     pub fn with_writer<R>(self, write: impl FnOnce(&mut UdpWriter<'_>) -> R) -> io::Result<R> {
         if current_worker() != Some(self.worker) {
             return Err(io::Error::new(

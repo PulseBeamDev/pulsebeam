@@ -92,6 +92,15 @@ pub struct UdpSubmission<H> {
     pub completions: ArrayVec<UdpCompletion<H>, BATCH_SIZE>,
 }
 
+impl<H> Default for UdpSubmission<H> {
+    fn default() -> Self {
+        Self {
+            accepted: 0,
+            completions: ArrayVec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxPath {
     source: Option<SocketAddr>,
@@ -513,6 +522,22 @@ impl<H: Copy> UdpTxBatch<H> {
         })
     }
 
+    pub(crate) fn prepare_remote(&mut self, binding: UdpBinding) -> bool {
+        if self.binding.is_some_and(|current| current != binding)
+            || self.source.is_none()
+            || self.is_empty()
+            || self.packets.iter().any(|packet| {
+                packet.handoff.is_none()
+                    || packet.ticket.is_none()
+                    || packet.window.deadline.is_none()
+            })
+        {
+            return false;
+        }
+        self.binding = Some(binding);
+        true
+    }
+
     /// Validate immediately before the synchronous socket call. The caller
     /// exclusively owns both cutoff state and the batch for this whole step.
     pub fn flush_checked(
@@ -634,7 +659,7 @@ impl<H: Copy> UdpTxBatch<H> {
     ) -> UdpSubmission<H> {
         let mut result = UdpSubmission {
             accepted,
-            completions: ArrayVec::new(),
+            ..UdpSubmission::default()
         };
         let mut retained_end = 0;
         for (mut packet, outcome) in std::mem::take(&mut self.packets).into_iter().zip(outcomes) {
