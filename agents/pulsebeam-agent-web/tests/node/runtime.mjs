@@ -21,6 +21,7 @@ const {
   AgentStatus,
   CollectionStatus,
   ErrorCode,
+  LogLevel,
   PipeStatus,
   VideoCodec,
   VideoSource,
@@ -37,6 +38,68 @@ assert.throws(
     !String(error).includes(secret) &&
     !error.inner.info.message.includes(secret),
 );
+
+{
+  const probes = [];
+  const globals = new Map();
+  const schedule = globalThis.queueMicrotask;
+  let scheduled = 0;
+  for (const name of ["Window", "RTCPeerConnection", "navigator"]) {
+    globals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        probes.push(name);
+        return undefined;
+      },
+    });
+  }
+  globalThis.queueMicrotask = (callback) => {
+    scheduled++;
+    return schedule(callback);
+  };
+  try {
+    const dormant = new Agent({ ...config, logLevel: LogLevel.Trace });
+    const initial = dormant.state();
+    const room = dormant.room("dormant-room");
+    const remote = room.participant("peer").video("camera");
+    assert.equal(dormant.state(), initial);
+    assert.equal(dormant.room("dormant-room"), room);
+    assert.equal(room.participant("peer").video("camera"), remote);
+    assert.throws(
+      () => dormant.join(""),
+      rejectedWith(ErrorCode.InvalidArgument),
+    );
+    assert.throws(
+      () => dormant.renew(""),
+      rejectedWith(ErrorCode.InvalidArgument),
+    );
+    const cursor = dormant.updates();
+    assert.equal(
+      scheduled,
+      0,
+      "construction and observation never schedule the worker",
+    );
+    assert.deepEqual(probes, []);
+    await dormant.close();
+    const closed = dormant.state();
+    assert.equal(closed.status, AgentStatus.Closed);
+    assert.equal(dormant.state(), closed);
+    assert.deepEqual(await cursor.next(), closed);
+    assert.equal(await cursor.next(), undefined);
+    assert.deepEqual(
+      probes,
+      [],
+      "closing while dormant never queries the browser",
+    );
+  } finally {
+    globalThis.queueMicrotask = schedule;
+    for (const [name, descriptor] of globals) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  }
+}
 
 const agent = new Agent(config);
 const independent = new Agent(config);

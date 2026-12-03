@@ -98,7 +98,7 @@ impl Agent {
     pub fn new(config: WebAgentConfig) -> Result<Arc<Self>, WebAgentError> {
         #[cfg(target_arch = "wasm32")]
         {
-            let runtime = crate::BrowserRuntime::start(
+            let runtime = crate::BrowserRuntime::new(
                 config.endpoint,
                 config.token,
                 config.log_level.unwrap_or_default().into(),
@@ -120,6 +120,17 @@ impl Agent {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = room;
+            Err(browser_required())
+        }
+    }
+
+    pub fn leave(&self) -> Result<(), WebAgentError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.runtime.leave_room().map_err(Into::into)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
             Err(browser_required())
         }
     }

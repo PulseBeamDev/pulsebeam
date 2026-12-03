@@ -7,9 +7,9 @@ use std::{
 
 use agent_core::{
     AgentConfig, ChannelId, DataChannelBinding, DataChannelEffect, DataChannelEvent,
-    DataChannelReliability, DataChannelSpec, Effect, Generation, HostEvent, HttpEffect, HttpEvent,
-    HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot, OfferResources, OperationId,
-    RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
+    DataChannelReliability, DataChannelSpec, Effect, FailureClass, Generation, HostEvent,
+    HttpEffect, HttpEvent, HttpHeader, HttpMethod, HttpResponse, MediaKind, MediaSlot,
+    OfferResources, OperationId, RetryPolicy, RtcEffect, RtcEvent, TimerEffect, TimerEvent,
 };
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
@@ -22,7 +22,9 @@ use web_sys::{
     RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
-use crate::engine::{ActorHandle, Host, PublicCommand, Turn, TurnErrorSource, spawn_actor};
+use crate::engine::{
+    ActorHandle, ActorWorker, Host, PublicCommand, Turn, TurnErrorSource, prepare_actor,
+};
 use crate::local_operation::LocalOperationGate;
 use crate::logger::{BrowserLogger, LogLevel};
 #[cfg(feature = "uniffi")]
@@ -403,6 +405,8 @@ impl Host for BrowserHost {
 
 struct RuntimeInner {
     actor: RefCell<Option<ActorHandle>>,
+    worker: RefCell<Option<ActorWorker<BrowserHost>>>,
+    launched: Cell<bool>,
     agent_state: Rc<agent_core::observer::AgentStateObserver>,
     publication_observers:
         RefCell<BTreeMap<u64, Rc<agent_core::observer::PublicationStateObserver>>>,
@@ -440,7 +444,7 @@ pub(crate) struct BrowserRuntime {
 }
 
 impl BrowserRuntime {
-    pub(crate) fn start(
+    pub(crate) fn new(
         endpoint: String,
         token: String,
         log_level: LogLevel,
@@ -453,6 +457,8 @@ impl BrowserRuntime {
         };
         let inner = Rc::new(RuntimeInner {
             actor: RefCell::new(None),
+            worker: RefCell::new(None),
+            launched: Cell::new(false),
             agent_state: Rc::new(agent_core::observer::AgentStateObserver::new(
                 (&agent_core::Snapshot::default()).into(),
             )),
@@ -479,15 +485,28 @@ impl BrowserRuntime {
             closing: Cell::new(false),
             closed: Cell::new(false),
         });
-        let actor = spawn_actor(core_config, BrowserHost::new(&inner))
-            .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?;
+        let weak = Rc::downgrade(&inner);
+        let (actor, worker) = prepare_actor(core_config, BrowserHost::new(&inner), move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.launch();
+            }
+        })
+        .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?;
         *inner.actor.borrow_mut() = Some(actor);
+        *inner.worker.borrow_mut() = Some(worker);
         Ok(Self { inner })
     }
 
     pub(crate) fn join_room(&self, room: String) -> Result<(), agent_core::ffi::ErrorInfo> {
         let actor = self.inner.intent_actor()?;
         actor.join(room)?;
+        self.inner.agent_state();
+        Ok(())
+    }
+
+    pub(crate) fn leave_room(&self) -> Result<(), agent_core::ffi::ErrorInfo> {
+        let actor = self.inner.intent_actor()?;
+        actor.leave()?;
         self.inner.agent_state();
         Ok(())
     }
@@ -500,11 +519,16 @@ impl BrowserRuntime {
     }
 
     pub(crate) fn close_locally(&self) {
+        if self.inner.is_closed() {
+            return;
+        }
         self.inner.shutdown();
         let actor = self.inner.actor.borrow_mut().take();
         if let Some(actor) = actor {
-            let _ = actor.abort();
+            actor.abort();
         }
+        let worker = self.inner.worker.borrow_mut().take();
+        drop(worker);
     }
 
     #[cfg(feature = "uniffi")]
@@ -908,6 +932,18 @@ impl Drop for BrowserRuntime {
 }
 
 impl RuntimeInner {
+    fn launch(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let worker = self.worker.borrow_mut().take();
+        if let Some(worker) = worker {
+            self.launched.set(true);
+            BrowserLogger::register_core_sink();
+            worker.launch();
+        }
+    }
+
     fn is_closed(&self) -> bool {
         self.closing.get() || self.closed.get()
     }
@@ -1548,12 +1584,9 @@ impl RuntimeInner {
                 Ok(peer) => {
                     let previous = self.peers.borrow_mut().insert(generation.get(), peer);
                     debug_assert!(previous.is_none(), "generation must own one peer");
-                    let inner = Rc::clone(self);
-                    spawn_local(async move {
-                        inner.create_offer(generation);
-                    });
+                    self.create_offer(generation);
                 }
-                Err(error) => self.rtc_failed(generation, error),
+                Err(class) => self.rtc_setup_failed(generation, class),
             },
             RtcEffect::ApplyAnswer {
                 generation,
@@ -1664,11 +1697,29 @@ impl RuntimeInner {
         self: &Rc<Self>,
         generation: Generation,
         specs: &[DataChannelSpec],
-    ) -> Result<Peer, String> {
+    ) -> Result<Peer, FailureClass> {
+        let global = js_sys::global();
+        if web_sys::window().is_none()
+            || [
+                "RTCPeerConnection",
+                "Request",
+                "Headers",
+                "AbortController",
+                "fetch",
+            ]
+            .iter()
+            .any(|name| {
+                !Reflect::get(&global, &JsValue::from_str(name))
+                    .is_ok_and(|value| value.is_function())
+            })
+        {
+            return Err(FailureClass::Unsupported);
+        }
         let config = RtcConfiguration::new();
         config.set_bundle_policy(RtcBundlePolicy::MaxBundle);
         config.set_ice_servers(&Array::new());
-        let connection = RtcPeerConnection::new_with_configuration(&config).map_err(js_message)?;
+        let connection = RtcPeerConnection::new_with_configuration(&config)
+            .map_err(|error| rtc_setup_class(&error))?;
 
         let weak = Rc::downgrade(self);
         let state_connection = connection.clone();
@@ -1767,19 +1818,19 @@ impl RuntimeInner {
         for (index, spec) in specs.iter().enumerate() {
             let numeric = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
             let Some(channel_id) = ChannelId::new(numeric) else {
-                return Err("data channel ID space exhausted".into());
+                return Err(FailureClass::Transient);
             };
             let channel = match self.create_data_channel(generation, channel_id, &connection, spec)
             {
                 Ok(channel) => channel,
-                Err(error) => {
+                Err(_) => {
                     connection.set_onconnectionstatechange(None);
                     connection.set_ontrack(None);
                     for channel in channels.into_values() {
                         channel.close();
                     }
                     connection.close();
-                    return Err(error);
+                    return Err(FailureClass::Transient);
                 }
             };
             let previous = channels.insert(channel_id.get(), channel);
@@ -1813,14 +1864,14 @@ impl RuntimeInner {
         })();
         let transceivers = match reserved {
             Ok(transceivers) => transceivers,
-            Err(error) => {
+            Err(_) => {
                 connection.set_onconnectionstatechange(None);
                 connection.set_ontrack(None);
                 for channel in channels.into_values() {
                     channel.close();
                 }
                 connection.close();
-                return Err(error);
+                return Err(FailureClass::Transient);
             }
         };
         let bootstrap_reservations = transceivers.iter().map(|(slot, _)| slot.clone()).collect();
@@ -2018,32 +2069,47 @@ impl RuntimeInner {
         };
         let weak = Rc::downgrade(self);
         spawn_local(async move {
-            let result = async {
-                let offer_value = JsFuture::from(connection.create_offer()).await?;
-                let offer: RtcSessionDescriptionInit = offer_value.unchecked_into();
-                JsFuture::from(connection.set_local_description(&offer)).await?;
-                let description = connection
-                    .local_description()
-                    .ok_or_else(|| js_error("browser omitted local description"))?;
-                Ok::<String, JsValue>(description.sdp())
+            let current = || {
+                weak.upgrade().filter(|inner| {
+                    !inner.is_closed() && inner.peers.borrow().contains_key(&generation.get())
+                })
+            };
+            if current().is_none() {
+                return;
             }
-            .await;
-            if let Some(inner) = weak.upgrade() {
-                if !inner.peers.borrow().contains_key(&generation.get()) {
+            let offered = JsFuture::from(connection.create_offer()).await;
+            let Some(inner) = current() else {
+                return;
+            };
+            let offer: RtcSessionDescriptionInit = match offered {
+                Ok(value) => value.unchecked_into(),
+                Err(error) => {
+                    inner.rtc_setup_failed(generation, rtc_setup_class(&error));
                     return;
                 }
-                match result {
-                    Ok(offer) => match inner.offer_resources(generation, &offer) {
-                        Ok(resources) => {
-                            inner.send_event(HostEvent::Rtc(RtcEvent::OfferCreated {
-                                generation,
-                                offer,
-                                resources,
-                            }));
-                        }
-                        Err(error) => inner.rtc_failed(generation, error),
-                    },
-                    Err(error) => inner.rtc_failed(generation, js_message(error)),
+            };
+            drop(inner);
+            let applied = JsFuture::from(connection.set_local_description(&offer)).await;
+            let Some(inner) = current() else {
+                return;
+            };
+            if let Err(error) = applied {
+                inner.rtc_setup_failed(generation, rtc_setup_class(&error));
+                return;
+            }
+            let Some(description) = connection.local_description() else {
+                inner.rtc_failed(generation, "browser omitted local description".into());
+                return;
+            };
+            let offer = description.sdp();
+            match inner.offer_resources(generation, &offer) {
+                Ok(resources) => inner.send_event(HostEvent::Rtc(RtcEvent::OfferCreated {
+                    generation,
+                    offer,
+                    resources,
+                })),
+                Err(_) => {
+                    inner.rtc_failed(generation, "browser offer resources are invalid".into())
                 }
             }
         });
@@ -2214,6 +2280,23 @@ impl RuntimeInner {
                 }
             }
         });
+    }
+
+    fn rtc_setup_failed(&self, generation: Generation, class: FailureClass) {
+        if matches!(
+            class,
+            FailureClass::Unsupported | FailureClass::Initialization
+        ) {
+            self.send_event(HostEvent::Rtc(RtcEvent::InitializationFailed {
+                generation,
+                class,
+            }));
+        } else {
+            self.send_event(HostEvent::Rtc(RtcEvent::Failed {
+                generation,
+                message: "WebRTC offer setup failed".into(),
+            }));
+        }
     }
 
     fn rtc_failed(self: &Rc<Self>, generation: Generation, message: String) {
@@ -2421,15 +2504,18 @@ impl RuntimeInner {
         for (_, request) in std::mem::take(&mut *self.requests.borrow_mut()) {
             request.abort();
         }
-        if let Some(window) = web_sys::window() {
-            for (_, timer) in std::mem::take(&mut *self.timers.borrow_mut()) {
+        let timers = std::mem::take(&mut *self.timers.borrow_mut());
+        if !timers.is_empty()
+            && let Some(window) = web_sys::window()
+        {
+            for timer in timers.into_values() {
                 window.clear_timeout_with_handle(timer.browser_id);
             }
-        } else {
-            self.timers.borrow_mut().clear();
         }
-        self.logger
-            .info(LOG_TARGET, "browser agent runtime aborted");
+        if self.launched.get() {
+            self.logger
+                .info(LOG_TARGET, "browser agent runtime aborted");
+        }
     }
 }
 
@@ -2825,6 +2911,17 @@ fn set(object: &Object, name: &str, value: impl Into<JsValue>) {
         result.is_ok(),
         "plain object property assignment must succeed"
     );
+}
+
+fn rtc_setup_class(error: &JsValue) -> FailureClass {
+    let name = Reflect::get(error, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|value| value.as_string());
+    match name.as_deref() {
+        Some("NotSupportedError") => FailureClass::Unsupported,
+        Some("SecurityError" | "NotAllowedError") => FailureClass::Initialization,
+        _ => FailureClass::Transient,
+    }
 }
 
 fn js_error(message: impl AsRef<str>) -> JsValue {

@@ -24,10 +24,14 @@ pub(crate) struct BrowserLogger {
 
 impl BrowserLogger {
     pub(crate) fn new(level: LogLevel) -> Self {
-        let _ = log::set_logger(&CORE_CONSOLE_LOGGER);
-        log::set_max_level(log::LevelFilter::Trace);
         Self {
             level: Cell::new(level),
+        }
+    }
+
+    pub(crate) fn register_core_sink() {
+        if log::set_logger(&CORE_CONSOLE_LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Trace);
         }
     }
 

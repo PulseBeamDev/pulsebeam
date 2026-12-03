@@ -82,6 +82,7 @@ impl fmt::Display for TurnError {
 struct Control {
     agent: RefCell<Agent>,
     accepting: Cell<bool>,
+    aborted: Cell<bool>,
     wake_pending: Cell<bool>,
     publication_owners: RefCell<BTreeMap<u64, ()>>,
     resource_observers: RefCell<BTreeMap<u64, (ResourceKind, ResourceState)>>,
@@ -123,6 +124,7 @@ impl Driver {
             control: Rc::new(Control {
                 agent: RefCell::new(agent),
                 accepting: Cell::new(true),
+                aborted: Cell::new(false),
                 wake_pending: Cell::new(false),
                 publication_owners: RefCell::new(BTreeMap::new()),
                 resource_observers: RefCell::new(BTreeMap::new()),
@@ -362,13 +364,6 @@ pub(crate) enum PublicCommand {
 }
 
 #[derive(Debug)]
-pub(crate) enum LifecycleCommand {
-    #[cfg(test)]
-    Close,
-    Abort,
-}
-
-#[derive(Debug)]
 pub(crate) enum Message {
     CoreChanged,
     Public(PublicCommand),
@@ -390,16 +385,35 @@ pub(crate) enum Message {
         completion: oneshot::Sender<Result<agent_core::ResourceResult, AgentError>>,
     },
     HostEvent(HostEvent),
-    Lifecycle(LifecycleCommand),
+    #[cfg(test)]
+    Close,
     #[cfg(test)]
     HostFailure(Failure),
+}
+
+impl Message {
+    fn abort(self) {
+        match self {
+            Self::DataSend { completion, .. } => {
+                let _ = completion.send(Err(DataSendError::Closed));
+            }
+            Self::Resource { completion, .. } => {
+                let _ = completion.send(Err(resource_closed()));
+            }
+            _ => (),
+        }
+    }
+}
+
+fn resource_closed() -> AgentError {
+    AgentError::OperationFailed(ErrorInfo::new(ErrorCode::Closed, "Actor is not running"))
 }
 
 pub(crate) struct ActorHandle {
     control: Rc<Control>,
     sender: mpsc::Sender<Message>,
     snapshots: watch::Receiver<Snapshot>,
-    closed: Cell<bool>,
+    on_work: Option<Rc<dyn Fn()>>,
 }
 
 impl Clone for ActorHandle {
@@ -408,7 +422,7 @@ impl Clone for ActorHandle {
             control: Rc::clone(&self.control),
             sender: self.sender.clone(),
             snapshots: self.snapshots.clone(),
-            closed: Cell::new(self.closed.get()),
+            on_work: self.on_work.clone(),
         }
     }
 }
@@ -424,6 +438,17 @@ impl ActorHandle {
 
     pub(crate) fn renew(&self, token: String) -> Result<(), ErrorInfo> {
         self.intent(AgentCommand::RenewAuthorization(token))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn leave(&self) -> Result<(), ErrorInfo> {
+        self.intent(AgentCommand::LeaveRoom)
+    }
+
+    fn accepted_work(&self) {
+        if let Some(on_work) = &self.on_work {
+            on_work();
+        }
     }
 
     fn intent(&self, command: AgentCommand) -> Result<(), ErrorInfo> {
@@ -559,7 +584,9 @@ impl ActorHandle {
     }
 
     pub(crate) fn send_public(&self, message: PublicCommand) -> Result<(), String> {
-        self.send(Message::Public(message))
+        self.send(Message::Public(message))?;
+        self.accepted_work();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -618,7 +645,7 @@ impl ActorHandle {
         options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
         use agent_core::ffi::{ErrorCode, ErrorInfo};
-        if self.closed.get() || !self.control.accepting.get() || self.sender.is_closed() {
+        if !self.control.accepting.get() || self.sender.is_closed() {
             return Err(ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed"));
         }
         let (completion, receiver) = oneshot::channel();
@@ -638,6 +665,7 @@ impl ActorHandle {
                     ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed")
                 }
             })?;
+        self.accepted_work();
         Ok(receiver)
     }
 
@@ -645,7 +673,7 @@ impl ActorHandle {
         &self,
         command: agent_core::ResourceCommand,
     ) -> Result<oneshot::Receiver<Result<agent_core::ResourceResult, AgentError>>, String> {
-        if self.closed.get() {
+        if self.control.aborted.get() {
             return Err("actor is not running".to_owned());
         }
         let (completion, receiver) = oneshot::channel();
@@ -656,6 +684,7 @@ impl ActorHandle {
             })
             .await
             .map_err(|_| "actor is not running".to_owned())?;
+        self.accepted_work();
         Ok(receiver)
     }
 
@@ -666,16 +695,16 @@ impl ActorHandle {
     #[cfg(test)]
     pub(crate) fn request_close(&self) -> Result<(), String> {
         self.control.accepting.set(false);
-        self.send(Message::Lifecycle(LifecycleCommand::Close))
+        self.send(Message::Close)
     }
 
-    pub(crate) fn abort(&self) -> Result<(), String> {
+    pub(crate) fn abort(&self) {
         self.control.accepting.set(false);
-        if self.closed.get() {
-            return Ok(());
+        if !self.control.aborted.replace(true) {
+            for message in self.sender.abort() {
+                message.abort();
+            }
         }
-        self.closed.set(true);
-        self.send(Message::Lifecycle(LifecycleCommand::Abort))
     }
 
     fn send(&self, message: Message) -> Result<(), String> {
@@ -723,7 +752,7 @@ impl<H: Host> Actor<H> {
             control: Rc::clone(&self.driver.control),
             sender,
             snapshots: receiver,
-            closed: Cell::new(false),
+            on_work: None,
         }
     }
 
@@ -802,6 +831,9 @@ impl<H: Host> Actor<H> {
     }
 
     fn publish_turn(&mut self, mut turn: Turn) {
+        if self.stop_if_aborted() {
+            return;
+        }
         // Commit the entire turn before any foreign wake can reenter and change Core.
         let publications = turn
             .publications
@@ -866,6 +898,9 @@ impl<H: Host> Actor<H> {
         }
 
         for effect in turn.effects.drain(..) {
+            if self.stop_if_aborted() {
+                return;
+            }
             match effect {
                 Effect::Timer(TimerEffect::Schedule { timer, after }) if after.is_zero() => {
                     if !self.core_wakes.contains(&timer) {
@@ -884,6 +919,9 @@ impl<H: Host> Actor<H> {
             }
         }
 
+        if self.stop_if_aborted() {
+            return;
+        }
         self.host.progress_receiver_preferences();
         if !turn.notifications.is_empty() || turn.error.is_some() {
             self.host.publish_turn(&turn);
@@ -934,11 +972,16 @@ impl<H: Host> Actor<H> {
         }
     }
 
+    fn stop_if_aborted(&mut self) -> bool {
+        if self.driver.control.aborted.get() {
+            self.shutdown();
+        }
+        self.closed
+    }
+
     fn process(&mut self, message: Message) {
-        if self.closed {
-            if let Message::DataSend { completion, .. } = message {
-                let _ = completion.send(Err(DataSendError::Closed));
-            }
+        if self.stop_if_aborted() {
+            message.abort();
             return;
         }
 
@@ -1022,17 +1065,18 @@ impl<H: Host> Actor<H> {
                     self.host.publication_input_state(state);
                 }
                 self.publish_turn(turn);
-                if let Some(owner) = release {
-                    self.host.resource_released(owner);
+                if self.stop_if_aborted() {
+                    let _ = completion.send(Err(resource_closed()));
+                } else {
+                    if let Some(owner) = release {
+                        self.host.resource_released(owner);
+                    }
+                    let _ = completion.send(result);
                 }
-                let _ = completion.send(result);
             }
             Message::HostEvent(event) => self.event(event),
-            Message::Lifecycle(lifecycle) => match lifecycle {
-                #[cfg(test)]
-                LifecycleCommand::Close => self.close(),
-                LifecycleCommand::Abort => self.shutdown(),
-            },
+            #[cfg(test)]
+            Message::Close => self.close(),
             #[cfg(test)]
             Message::HostFailure(failure) => self.host_failure(failure),
         }
@@ -1041,7 +1085,7 @@ impl<H: Host> Actor<H> {
 
 #[cfg(any(test, target_arch = "wasm32"))]
 async fn run_actor<H: Host>(mut actor: Actor<H>, message_rx: mpsc::Receiver<Message>) -> Actor<H> {
-    loop {
+    while !actor.stop_if_aborted() {
         if actor.wake_core() && !actor.core_wakes.is_empty() {
             // A rearmed wake must not monopolize the actor or the executor.
             let mut yielded = false;
@@ -1055,6 +1099,9 @@ async fn run_actor<H: Host>(mut actor: Actor<H>, message_rx: mpsc::Receiver<Mess
                 }
             })
             .await;
+            if actor.stop_if_aborted() {
+                break;
+            }
             if let Some(message) = message_rx.try_recv() {
                 actor.process(message);
             }
@@ -1070,19 +1117,31 @@ async fn run_actor<H: Host>(mut actor: Actor<H>, message_rx: mpsc::Receiver<Mess
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn spawn_actor<H: Host + 'static>(
+pub(crate) struct ActorWorker<H: Host> {
+    actor: Actor<H>,
+    receiver: mpsc::Receiver<Message>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<H: Host + 'static> ActorWorker<H> {
+    pub(crate) fn launch(self) {
+        wasm_bindgen_futures::spawn_local(async move {
+            run_actor(self.actor, self.receiver).await;
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn prepare_actor<H: Host>(
     config: AgentConfig,
     host: H,
-) -> Result<ActorHandle, AgentError> {
+    on_work: impl Fn() + 'static,
+) -> Result<(ActorHandle, ActorWorker<H>), AgentError> {
     let mut actor = Actor::new(config, host)?;
-    let (message_tx, message_rx) = channel::mpsc::channel(32);
-    let handle = actor.handle(message_tx);
-
-    wasm_bindgen_futures::spawn_local(async move {
-        run_actor(actor, message_rx).await;
-    });
-
-    Ok(handle)
+    let (sender, receiver) = channel::mpsc::channel(32);
+    let mut handle = actor.handle(sender);
+    handle.on_work = Some(Rc::new(on_work));
+    Ok((handle, ActorWorker { actor, receiver }))
 }
 
 #[cfg(test)]
@@ -1137,8 +1196,8 @@ mod tests {
     use std::cell::RefCell;
 
     use super::{
-        Actor, DataSendTarget, Driver, Host, Input, LifecycleCommand, Message, PublicCommand,
-        SerialQueue, TurnErrorSource,
+        Actor, DataSendTarget, Driver, Host, Input, Message, PublicCommand, SerialQueue,
+        TurnErrorSource,
     };
     use agent_core::{
         AgentCommand, ChannelId, ConnectionState, DesiredState, Effect, Failure, FailureClass,
@@ -1332,8 +1391,9 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Rtc(RtcEffect::Close { .. })))
         );
-        handle.abort().unwrap();
-        actor.process(receiver.try_recv().unwrap());
+        handle.abort();
+        assert!(receiver.try_recv().is_none());
+        assert!(actor.stop_if_aborted());
         assert!(handle.join("after-shutdown".into()).is_err());
         assert_eq!(
             handle.send_data(data.clone(), vec![1]).unwrap_err().code,
@@ -1351,6 +1411,50 @@ mod tests {
             handle.send_data(data, vec![1]).unwrap_err().code,
             ErrorCode::Closed
         );
+    }
+
+    #[tokio::test]
+    async fn abort_settles_a_full_mailbox_before_the_actor_polls() {
+        use agent_core::{ResourceCommand, TrackSpec, ffi::ErrorCode};
+
+        let mut actor = Actor::new(config(), FakeHost::default()).unwrap();
+        let (sender, receiver) = super::channel::mpsc::channel(3);
+        let handle = actor.handle(sender);
+        let retained = handle.clone();
+        handle.join("not-polled".into()).unwrap();
+        let data = handle
+            .send_data(
+                TrackSpec::Data {
+                    track_id: "mailbox".into(),
+                    delivery: agent_core::TopicMode::Latest,
+                },
+                vec![1],
+            )
+            .unwrap();
+        let resource = handle
+            .send_resource(ResourceCommand::claim_publication(TrackSpec::Video {
+                track_id: "pipe".into(),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            retained
+                .send_public(PublicCommand::SetLogLevel(agent_core::LogLevel::Off))
+                .is_err()
+        );
+
+        handle.abort();
+        assert!(retained.sender.is_closed());
+        assert!(retained.join("must-not-run".into()).is_err());
+        assert!(matches!(data.await, Ok(Err(super::DataSendError::Closed))));
+        let error = resource.await.unwrap().unwrap_err();
+        assert_eq!(
+            agent_core::ffi::ErrorInfo::from(&error).code,
+            ErrorCode::Closed
+        );
+        let actor = super::run_actor(actor, receiver).await;
+        assert!(actor.closed);
+        assert!(actor.host.effect_events().is_empty());
     }
 
     #[tokio::test]
@@ -2058,10 +2162,10 @@ mod tests {
         let host = FakeHost::default();
         let mut actor = Actor::new(config(), host).unwrap();
 
-        actor.process(Message::Lifecycle(LifecycleCommand::Close));
-        actor.process(Message::Lifecycle(LifecycleCommand::Close));
-        actor.process(Message::Lifecycle(LifecycleCommand::Abort));
-        actor.process(Message::Lifecycle(LifecycleCommand::Abort));
+        actor.process(Message::Close);
+        actor.process(Message::Close);
+        actor.shutdown();
+        actor.shutdown();
 
         let host = &actor.host;
         assert_eq!(*host.shutdowns.borrow(), 1);

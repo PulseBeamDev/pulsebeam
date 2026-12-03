@@ -114,6 +114,26 @@ impl<T> Sender<T> {
         shared.closed || !shared.receiver_present
     }
 
+    /// Close ingress immediately, returning work that will not be delivered.
+    pub fn abort(&self) -> VecDeque<T> {
+        let (queue, senders, receiver) = {
+            let mut shared = self.shared.lock();
+            shared.closed = true;
+            (
+                std::mem::take(&mut shared.queue),
+                std::mem::take(&mut shared.waiting_senders),
+                shared.receiver_waker.take(),
+            )
+        };
+        for (_, waker) in senders {
+            waker.wake();
+        }
+        if let Some(waker) = receiver {
+            waker.wake();
+        }
+        queue
+    }
+
     #[cfg(test)]
     pub fn sender_count(&self) -> usize {
         self.shared.lock().sender_count
@@ -309,7 +329,7 @@ impl<T> Future for Recv<T> {
                 return Poll::Ready(Some(value));
             }
 
-            if shared.closed && shared.sender_count == 0 {
+            if shared.closed {
                 return Poll::Ready(None);
             }
 
@@ -399,6 +419,58 @@ mod tests {
         assert_eq!(receiver.try_recv(), Some(1));
         assert_eq!(receiver.try_recv(), Some(2));
         assert_eq!(receiver.try_recv(), None);
+    }
+
+    #[test]
+    // A standard Waker requires thread-safe Wake ownership even for this local queue.
+    #[allow(clippy::disallowed_types)]
+    fn abort_discards_the_queue_and_wakes_every_waiting_sender() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Wake;
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (sender, receiver) = channel(1);
+        let sibling = sender.clone();
+        assert_eq!(sender.try_send(1), Ok(()));
+        let mut first = sender.send(2);
+        let mut second = sibling.send(3);
+        let first_wakes = Arc::new(WakeCount::default());
+        let second_wakes = Arc::new(WakeCount::default());
+        let first_waker = Waker::from(Arc::clone(&first_wakes));
+        let second_waker = Waker::from(Arc::clone(&second_wakes));
+        assert!(
+            core::future::Future::poll(
+                Pin::new(&mut first),
+                &mut Context::from_waker(&first_waker),
+            )
+            .is_pending()
+        );
+        assert!(
+            core::future::Future::poll(
+                Pin::new(&mut second),
+                &mut Context::from_waker(&second_waker),
+            )
+            .is_pending()
+        );
+
+        assert_eq!(sender.abort(), [1]);
+        assert_eq!(first_wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second_wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(poll(&mut first), Poll::Ready(Err(SendError::Closed(2))));
+        assert_eq!(poll(&mut second), Poll::Ready(Err(SendError::Closed(3))));
+        assert_eq!(receiver.try_recv(), None);
+        assert_eq!(poll(&mut receiver.recv()), Poll::Ready(None));
+        assert_eq!(sibling.try_send(4), Err(TrySendError::Closed(4)));
     }
 
     #[test]

@@ -103,6 +103,9 @@ impl ActorHandle {
     }
 
     pub(crate) fn schedule_core_change(&self) -> Result<(), ErrorInfo> {
+        if self.sender.is_closed() {
+            return Err(ErrorInfo::new(ErrorCode::Closed, "Actor is not running"));
+        }
         if !self.control.wake_pending.replace(true) {
             match self.sender.try_send(Message::CoreChanged) {
                 Ok(()) => {}
@@ -113,6 +116,7 @@ impl ActorHandle {
                 }
             }
         }
+        self.accepted_work();
         Ok(())
     }
 }
