@@ -518,9 +518,7 @@ class Measurement:
         if timeout < 10:
             result["not_run"] = "declared measurement time budget exhausted"
             return result
-        scratch = self.scratch / name
         log_root = self.retained / name
-        scratch.mkdir()
         if disk is not None:
             disk.mkdir(mode=0o700, exist_ok=True)
         result["disk_cache"] = str(disk) if disk is not None else None
@@ -533,7 +531,10 @@ class Measurement:
         try:
             opts = [flags + ([f"--remote_grpc_log={log_root / str(i) / 'reapi.grpc'}"] if svc else []) for i in range(len(paths))]
             offset = svc["log"].stat().st_size if svc is not None else 0
-            result.update(wave(paths, scratch, log_root, targets, self.common, opts, timeout, analysis=analysis))
+            # Bazel leaves read-only directories in local runfiles trees.
+            # TemporaryDirectory resets their permissions without following symlinks.
+            with tempfile.TemporaryDirectory(prefix=f"{name}-", dir=self.scratch) as scratch:
+                result.update(wave(paths, Path(scratch), log_root, targets, self.common, opts, timeout, analysis=analysis))
             if not analysis and all(c["returncode"] == 0 for c in result["clients"]):
                 worker_log = ""
                 if svc is not None:
@@ -546,35 +547,28 @@ class Measurement:
                 result["telemetry"] = collect_evidence(result, svc, worker_log)
         except (OSError, ValueError, RuntimeError) as error:
             result["error"] = str(error)
-        finally:
-            shutil.rmtree(scratch)
         return result
 
     def cold(self, family, index, mode, targets):
         name = sample_id(family, index, mode)
-        state = self.scratch / f"{name}.state"
-        disk = self.scratch / f"{name}.disk"
         reason = self.scope.get("not_run", {}).get(family)
         if self.time_left(100) < 10:
             reason = reason or "declared measurement time budget exhausted"
         if reason is not None:
             self.report["samples"][name] = self.case(name, mode, targets, None, reason=reason)
             return
-        if family == "llvm":
-            # Compare only the action inputs, with both profiles using empty NativeLink stores.
-            disk = None
-        native = mode != "local"
         try:
-            with self.service(name, state) if native else nullcontext() as svc:
-                row = self.case(name, mode, targets, disk, svc=svc)
-                if svc is not None:
-                    row["service_ready_seconds"] = svc["ready_seconds"]
+            with tempfile.TemporaryDirectory(prefix=f"{name}-stores-", dir=self.scratch) as stores:
+                stores = Path(stores)
+                # LLVM pairs differ only in the action inputs and start with empty NativeLink stores.
+                disk = None if family == "llvm" else stores / "disk"
+                service = self.service(name, stores / "native") if mode != "local" else nullcontext()
+                with service as svc:
+                    row = self.case(name, mode, targets, disk, svc=svc)
+                    if svc is not None:
+                        row["service_ready_seconds"] = svc["ready_seconds"]
         except (OSError, ValueError, RuntimeError) as error:
-            row = {"id": name, "mode": mode, "targets": list(targets), "not_run": f"isolated service unavailable: {error}"}
-        finally:
-            for owned in (disk, state):
-                if owned is not None and owned.exists():
-                    shutil.rmtree(owned)
+            row = {"id": name, "mode": mode, "targets": list(targets), "error": f"isolated stores or service: {error}"}
         self.report["samples"][name] = row
         print(f"{name}: {row.get('wall_seconds', row.get('not_run', row.get('error')))}", flush=True)
         self.store()
@@ -586,29 +580,33 @@ class Measurement:
         with self.service("warm-native", state) as native:
             reference = self.report["samples"]
             service = {"local": None, "native": native}
-            for mode in ("local", "native"):
-                name = sample_id("cold-webrtc", 0, mode)
-                reason = self.scope.get("not_run", {}).get("cold-webrtc")
-                reference[name] = self.case(name, mode, (WEBRTC,), warm_disk[mode], svc=service[mode], reason=reason)
-                self.store()
             seeds = self.report["seeds"]
-            for owner, target in (("small", SMALL), ("clock", CLOCK)):
-                for mode in ("local", "native"):
-                    name = f"seed-{owner}-{mode}"
-                    seeds[name] = self.case(name, mode, (target,), warm_disk[mode], svc=service[mode])
-                    self.store()
+            seeded = set()
             for family, i, modes, targets in matrix:
                 if not family.startswith(("warm-", "edit-")):
                     continue
+                owner = "webrtc" if family.startswith("edit-") else family.removeprefix("warm-")
+                if owner not in seeded:
+                    # The cold WebRTC pair doubles as the seed for warm and edit waves.
+                    for mode in ("local", "native"):
+                        target = targets[0]
+                        if owner == "webrtc":
+                            name = sample_id("cold-webrtc", 0, mode)
+                            reason = self.scope.get("not_run", {}).get("cold-webrtc")
+                            reference[name] = self.case(name, mode, (WEBRTC,), warm_disk[mode], svc=service[mode], reason=reason)
+                        else:
+                            name = f"seed-{owner}-{mode}"
+                            seeds[name] = self.case(name, mode, (target,), warm_disk[mode], svc=service[mode])
+                        self.store()
+                    seeded.add(owner)
                 for mode in modes:
                     name = sample_id(family, i, mode)
                     reason = self.scope.get("not_run", {}).get(family)
-                    owner = family.removeprefix("warm-")
-                    if owner == "webrtc" or family.startswith("edit-"):
+                    if owner == "webrtc":
                         seed = reference[sample_id("cold-webrtc", 0, mode)]
                     else:
                         seed = seeds[f"seed-{owner}-{mode}"]
-                    if not seed.get("clients") or any(c.get("returncode") != 0 for c in seed["clients"]):
+                    if seed.get("error") or not seed.get("clients") or any(c.get("returncode") != 0 for c in seed["clients"]):
                         reason = reason or f"no passing seed: {seed['id']}"
                     row = self.case(name, mode, targets, warm_disk[mode], svc=service[mode], reason=reason)
                     row["seed"] = seed["id"]
