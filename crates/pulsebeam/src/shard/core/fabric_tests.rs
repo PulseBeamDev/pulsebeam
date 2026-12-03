@@ -1006,6 +1006,12 @@ impl FabricRtpFixture {
         (links, rx)
     }
 
+    #[cfg(feature = "transport-conformance")]
+    pub(crate) fn retry_receiver_fabric(&mut self, now: Instant) {
+        self.execution.rearm_rtc_fabric_readers(self.receiver);
+        self.execution.drive_rtc_fabric_readers(now);
+    }
+
     pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
         self.publisher_execution().flush_stream_buffers(now, 64)
     }

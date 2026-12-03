@@ -666,12 +666,6 @@ impl SourceFanout {
             .reduce(Projection::union)
     }
 
-    pub fn destinations(&self) -> impl Iterator<Item = (FabricBranchHandle, Subscriber)> + '_ {
-        self.branches
-            .iter()
-            .map(|(handle, branch)| (handle, branch.destination))
-    }
-
     #[cfg(test)]
     fn accept_data_expectation(
         &mut self,
@@ -1481,6 +1475,8 @@ impl SourceFanout {
     pub fn retain_destinations(&mut self, mut authorized: impl FnMut(Subscriber) -> bool) {
         self.branches
             .retain(|_, branch| authorized(branch.destination));
+        self.live_readiness
+            .retain(|&handle| self.branches.contains_key(handle));
     }
 
     pub fn authorizes(&self, handle: FabricBranchHandle, destination: Subscriber) -> bool {

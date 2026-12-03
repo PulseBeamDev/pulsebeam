@@ -154,6 +154,15 @@ impl<K: Copy + Ord + Hash> Readiness<K> {
         Some((owner, ready))
     }
 
+    /// Earliest time the owner can select work without waiting on input.
+    pub fn next_action(&self, now: Instant) -> Option<Instant> {
+        if self.ready.is_empty() {
+            self.timers.first().map(|&(at, _)| at)
+        } else {
+            Some(now)
+        }
+    }
+
     async fn local(&mut self) -> Wake<K> {
         loop {
             if let Some((owner, ready)) = self.take(Instant::now()) {

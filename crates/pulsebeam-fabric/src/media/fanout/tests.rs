@@ -2735,8 +2735,21 @@ fn expiry_and_branch_incarnation_fence_queued_work() {
         fanout.offer(expired, expired, 2, packet(2, b"current")),
         Err(Rejection::Stale)
     );
+    let other = fanout.install_branch(stranger, emission()).unwrap();
+    fanout
+        .offer(expired, expired, 3, packet(3, b"revoked"))
+        .unwrap();
     fanout.retain_destinations(|_| false);
-    assert!(fanout.take(now, replacement, receiver).is_none());
+    assert!(fanout.live_readiness.is_empty());
+    assert!(fanout.take(expired, replacement, receiver).is_none());
+    assert!(fanout.take(expired, other, stranger).is_none());
+    let resumed = fanout.install_branch(receiver, emission()).unwrap();
+    assert!(fanout.pop_live_readiness().is_none());
+    fanout
+        .offer(expired, expired, 4, packet(4, b"resumed"))
+        .unwrap();
+    assert_eq!(fanout.pop_live_readiness(), Some((resumed, receiver)));
+    assert!(fanout.pop_live_readiness().is_none());
 }
 
 #[test]

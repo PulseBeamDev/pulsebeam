@@ -62,6 +62,7 @@ fn record_routing_drop(lane: &'static str, stage: &'static str, origin: &'static
 }
 
 const FABRIC_CONTROL_TURN_BUDGET: usize = 16;
+const RTC_FABRIC_READ_BUDGET: usize = 16;
 const PUBLISHER_LOOKUP_LIMIT: usize = 32;
 const MAX_WAN_VP9_FOLLOWUPS: usize = 128;
 const PUBLISHER_LOOKUP_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -124,6 +125,56 @@ enum RtcPromotion {
         binding: WhepBinding,
         branch: FabricLocalBranch,
     },
+}
+
+type RtcFabricReader = (ParticipantHandle, FabricLocalBranch);
+type ReaderQueue = pulsebeam_runtime::rt::readiness::Readiness<RtcFabricReader>;
+
+#[derive(Default)]
+struct RtcFabricReaders {
+    lanes: [ReaderQueue; 2],
+    video_next: bool,
+}
+
+impl RtcFabricReaders {
+    fn signal(&mut self, reader: RtcFabricReader, profile: Profile) {
+        let video = !matches!(profile, Profile::Data | Profile::Opus);
+        let lane = &mut self.lanes[usize::from(video)];
+        lane.register(reader);
+        lane.update(
+            reader,
+            pulsebeam_runtime::rt::readiness::Work {
+                read: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn take(&mut self, now: Instant) -> Option<RtcFabricReader> {
+        let first = usize::from(self.video_next);
+        for index in [first, 1 - first] {
+            let queue = &mut self.lanes[index];
+            if let Some((reader, _)) = queue.take(now) {
+                queue.retire(reader);
+                self.video_next = index == 0;
+                return Some(reader);
+            }
+        }
+        None
+    }
+
+    fn retire(&mut self, reader: RtcFabricReader) {
+        for lane in &mut self.lanes {
+            lane.retire(reader);
+        }
+    }
+
+    fn next_action(&self, now: Instant) -> Option<Instant> {
+        self.lanes
+            .iter()
+            .filter_map(|lane| lane.next_action(now))
+            .min()
+    }
 }
 
 enum RtcFabricRtpStep {
@@ -452,6 +503,7 @@ pub(crate) struct ShardExecution {
     plans: SecondaryMap<crate::keys::TrackHandle, crate::shard::router::InstalledTrackPlan>,
     timers: TimerWheel,
     dirty: DirtyTracker,
+    ready_rtc_fabric: RtcFabricReaders,
     udp_send_batch: GsoSendBatch,
     tcp_writes: HashMap<NodeTransportAddress, ActiveTcpWrite>,
     pipeline: EventPipeline,
@@ -1508,6 +1560,7 @@ impl ShardCore {
                 .next_timer_deadline()
                 .into_iter()
                 .chain(self.execution.udp_send_batch.next_deadline(now))
+                .chain(self.execution.ready_rtc_fabric.next_action(now))
                 .chain(
                     self.execution
                         .registered_rtc_path
@@ -1700,6 +1753,7 @@ impl ShardExecution {
             plans: SecondaryMap::new(),
             timers: TimerWheel::new(PARTICIPANT_CAPACITY_HINT),
             dirty: DirtyTracker::with_capacity(PARTICIPANT_CAPACITY_HINT),
+            ready_rtc_fabric: RtcFabricReaders::default(),
             udp_send_batch: GsoSendBatch::preallocated(),
             tcp_writes: HashMap::new(),
             pipeline: EventPipeline::with_capacity(PARTICIPANT_CAPACITY_HINT),
@@ -4995,6 +5049,7 @@ impl ShardExecution {
         branch: FabricLocalBranch,
     ) {
         self.runtime.retire_fabric_branch(branch, destination);
+        self.ready_rtc_fabric.retire((destination, branch));
         if let Some(owner) = self
             .registered_rtc_path
             .as_mut()
@@ -5015,10 +5070,69 @@ impl ShardExecution {
 
     fn dispatch_fabric_rtp_ready(&mut self, source: FabricSourceHandle, now: Instant) {
         while let Some((branch, destination)) = self.runtime.pop_fabric_live_readiness(source) {
-            if !self
+            self.schedule_live_fabric_reader(branch, destination);
+        }
+        self.drive_rtc_fabric_readers(now);
+    }
+
+    fn schedule_live_fabric_reader(
+        &mut self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+    ) {
+        if !self
+            .registry
+            .schedule_quic_fabric_reader(destination, branch)
+        {
+            self.schedule_rtc_fabric_reader(branch, destination);
+        }
+    }
+
+    fn schedule_rtc_fabric_reader(
+        &mut self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+    ) {
+        if self.runtime.fabric_branch_has_pending(branch, destination)
+            && let Some(profile) = self
+                .runtime
+                .fabric_emission(branch.source())
+                .map(Emission::profile)
+            && !self
                 .registry
-                .schedule_quic_fabric_reader(destination, branch)
-            {
+                .resolve_mut(destination)
+                .is_some_and(|receiver| receiver.blocked_fabric_rtp.contains(&branch))
+        {
+            self.ready_rtc_fabric.signal((destination, branch), profile);
+        }
+    }
+
+    fn rearm_rtc_fabric_readers(&mut self, destination: ParticipantHandle) {
+        let Some(receiver) = self.registry.resolve_mut(destination) else {
+            return;
+        };
+        for branch in std::mem::take(&mut receiver.blocked_fabric_rtp) {
+            self.schedule_rtc_fabric_reader(branch, destination);
+        }
+    }
+
+    fn drive_rtc_fabric_readers(&mut self, now: Instant) {
+        for _ in 0..RTC_FABRIC_READ_BUDGET {
+            let Some((destination, branch)) = self.ready_rtc_fabric.take(now) else {
+                break;
+            };
+            let Some(profile) = self
+                .runtime
+                .fabric_emission(branch.source())
+                .map(Emission::profile)
+            else {
+                continue;
+            };
+            if profile == Profile::Data {
+                if self.drain_fabric_data_branch(branch, destination, now) {
+                    self.schedule_rtc_fabric_reader(branch, destination);
+                }
+            } else {
                 self.drive_rtc_fabric_rtp(branch, destination, now);
             }
         }
@@ -5055,9 +5169,7 @@ impl ShardExecution {
         {
             return;
         }
-        // One ordered DD offer can release a burst. Each successful
-        // admission consumes one item from this bounded queue.
-        while self.runtime.fabric_branch_has_pending(branch, destination) {
+        if self.runtime.fabric_branch_has_pending(branch, destination) {
             match self.deliver_fabric_rtp(branch, destination, now, video_source) {
                 RtcFabricRtpStep::Accepted(_profile, replaced) => {
                     if let Some(branch) = replaced {
@@ -5122,13 +5234,13 @@ impl ShardExecution {
                             }
                         }
                     }
+                    self.schedule_rtc_fabric_reader(branch, destination);
                 }
-                RtcFabricRtpStep::Empty => break,
+                RtcFabricRtpStep::Empty => {}
                 RtcFabricRtpStep::Deferred => {
                     if let Some(receiver) = self.registry.resolve_mut(destination) {
                         receiver.blocked_fabric_rtp.insert(branch);
                     }
-                    break;
                 }
                 RtcFabricRtpStep::Rejected { reason, discarded } => {
                     #[cfg(feature = "sim")]
@@ -5140,8 +5252,8 @@ impl ShardExecution {
                         crate::sim_metrics::record_routing_counter("fabric_rtp_egress_too_large");
                     }
                     tracing::debug!(?reason, "Rejected local Fabric RTP");
-                    if !discarded {
-                        break;
+                    if discarded {
+                        self.schedule_rtc_fabric_reader(branch, destination);
                     }
                 }
             }
@@ -5474,12 +5586,9 @@ impl ShardExecution {
             {
                 candidates += 1;
             }
-            // Every successful iteration settles a retained position. There
-            // is no concurrent producer inside this owner turn.
-            while self.drain_fabric_data_branch(branch, destination, now)
-                && self.runtime.fabric_branch_has_pending(branch, destination)
-            {}
+            self.schedule_live_fabric_reader(branch, destination);
         }
+        self.drive_rtc_fabric_readers(now);
         #[cfg(feature = "sim")]
         {
             crate::sim_metrics::record_routing_work("fabric_data_drain_candidates", candidates);
@@ -6911,6 +7020,7 @@ impl ShardExecution {
             router.send_frame(destination, frame);
         });
         debug_assert!(budget > 0);
+        self.drive_rtc_fabric_readers(now);
         self.flush_registered_rtc(udp);
         if !self.udp_send_batch.is_empty() {
             self.flush_udp(udp);
@@ -7011,15 +7121,7 @@ impl ShardExecution {
             self.register_attached_rtc(handle, promotion);
         }
         for handle in rtp_retries {
-            let Some(participant) = self.registry.resolve_mut(handle) else {
-                continue;
-            };
-            let waiting = std::mem::take(&mut participant.blocked_fabric_rtp);
-            for branch in waiting {
-                if self.runtime.fabric_branch_has_pending(branch, handle) {
-                    self.drive_rtc_fabric_rtp(branch, handle, now);
-                }
-            }
+            self.rearm_rtc_fabric_readers(handle);
         }
         processed
     }
