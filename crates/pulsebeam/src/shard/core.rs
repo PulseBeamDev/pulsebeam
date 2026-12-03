@@ -1359,7 +1359,7 @@ impl ShardCore {
                         .refresh_after_fabric_offer(source, now, &report);
                 }
             } else if report.enqueued != 0 {
-                self.execution.drain_fabric_data(source, now);
+                self.execution.dispatch_fabric_data_ready(source, now);
             }
         }
     }
@@ -4621,7 +4621,7 @@ impl ShardExecution {
                     sequence,
                 );
             }
-            self.drain_fabric_data(source, now);
+            self.dispatch_fabric_data_ready(source, now);
         }
     }
 
@@ -5447,25 +5447,27 @@ impl ShardExecution {
             .is_some_and(|owner| owner.attach_fabric_data_output(output))
     }
 
-    fn drain_fabric_data(&mut self, source: FabricSourceHandle, now: Instant) {
-        self.wake_live_quic_receivers(source);
-        let branches: [_; crate::route::fabric::local::MAX_BRANCHES] = {
-            let mut iter = self.runtime.fabric_destinations(source);
-            std::array::from_fn(|_| iter.next())
-        };
+    fn dispatch_fabric_data_ready(&mut self, source: FabricSourceHandle, now: Instant) {
+        #[cfg(feature = "sim")]
+        let mut candidates = 0usize;
+        while let Some((branch, destination)) = self.runtime.pop_fabric_live_readiness(source) {
+            #[cfg(feature = "sim")]
+            {
+                candidates += 1;
+            }
+            // Every successful iteration settles a retained position. There
+            // is no concurrent producer inside this owner turn.
+            while self.drain_fabric_data_branch(branch, destination, now)
+                && self.runtime.fabric_branch_has_pending(branch, destination)
+            {}
+        }
         #[cfg(feature = "sim")]
         {
-            let candidates = branches.iter().flatten().count();
             crate::sim_metrics::record_routing_work("fabric_data_drain_candidates", candidates);
             crate::sim_metrics::record_routing_work(
                 "fabric_data_drain_candidates_beyond_first",
                 candidates.saturating_sub(1),
             );
-        }
-        for (branch, destination) in branches.into_iter().flatten() {
-            if !self.registry.is_quic_owner(destination) {
-                self.drain_fabric_data_branch(branch, destination, now);
-            }
         }
     }
 
@@ -5499,28 +5501,28 @@ impl ShardExecution {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
         now: Instant,
-    ) {
+    ) -> bool {
         use crate::shard::router::FabricOwner;
         let Some(owner) = self.runtime.fabric_handoff_owner(branch, destination) else {
-            return;
+            return false;
         };
         if let FabricOwner::Local(publisher) = owner
             && !self.fabric_publisher_authorized(publisher, branch.source())
         {
-            return;
+            return false;
         }
         if self
             .registry
             .schedule_quic_fabric_reader(destination, branch)
         {
-            return;
+            return false;
         }
         if !self.fabric_io_authorized(destination) {
             self.runtime.retire_fabric_participant(destination);
-            return;
+            return false;
         }
         let Some(receiver) = self.registry.resolve_mut(destination) else {
-            return;
+            return false;
         };
         let current_branch = receiver
             .reliable_subscriber_branch(branch)
@@ -5532,8 +5534,9 @@ impl ShardExecution {
             self.runtime
                 .prepare_fabric_data(branch, destination, now, current_branch)
         else {
-            return;
+            return false;
         };
+        let repair = offer.repair.is_some();
         #[cfg(feature = "sim")]
         let stale = matches!(owner, FabricOwner::Shard(_))
             && crate::sim_metrics::is_stale_shard_data(
@@ -5542,7 +5545,7 @@ impl ShardExecution {
             );
         let result = receiver.accept_fabric_data(branch, offer);
         let Some(handoff) = admission.settle(result) else {
-            return;
+            return false;
         };
         #[cfg(feature = "sim")]
         if handoff.written && stale {
@@ -5562,6 +5565,7 @@ impl ShardExecution {
         } else {
             record_routing_drop("packet", "fabric_data", "local");
         }
+        handoff.written || !repair
     }
 
     fn authorize_fabric_delivery(
@@ -6201,7 +6205,7 @@ impl ShardExecution {
                             self.send_shard_fabric_refresh(destination, branch, now, router);
                         }
                     } else if report.enqueued != 0 {
-                        self.drain_fabric_data(source, now);
+                        self.dispatch_fabric_data_ready(source, now);
                     }
                 }
             }

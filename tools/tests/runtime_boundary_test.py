@@ -64,6 +64,14 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn(".install_quic_data_branch(", output)
         self.assertNotIn(".install_quic_rtp_branch(", output)
 
+    def test_rtc_data_dispatch_consumes_live_readiness(self):
+        source = (CRATES / "pulsebeam" / "src/shard/core.rs").read_text()
+        dispatch = source.split("fn dispatch_fabric_data_ready(", 1)[1]
+        dispatch = dispatch.split("fn receive_network_repair(", 1)[0]
+        self.assertIn("pop_fabric_live_readiness(source)", dispatch)
+        self.assertNotIn("fabric_destinations(", dispatch)
+        self.assertNotIn("fn drain_fabric_data(", source)
+
     def test_workspace_does_not_resolve_retired_noq_backend(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         noq = [pkg["name"] for pkg in lock["package"]
