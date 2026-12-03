@@ -301,7 +301,7 @@ pub struct Connection {
     /// frame reaches its fanout without hashing a room, a publisher or a
     /// topic — the identity it would otherwise have to reassemble on every
     /// packet.
-    fabric_data: HashMap<crate::media::ChannelId, FabricDataLease>,
+    fabric_data: data_fabric::Leases,
     native_data: native_data::NativeData,
     native_execution: native_data::NativeExecution,
     native_preparation_budget: usize,
@@ -384,7 +384,7 @@ impl Connection {
             last_slow_poll: now,
             last_keyframe_request: HashMap::new(),
             pending_keyframe_requests: HashSet::new(),
-            fabric_data: HashMap::new(),
+            fabric_data: data_fabric::Leases::default(),
             native_data: native_data::NativeData::default(),
             native_execution: native_data::NativeExecution::default(),
             native_preparation_budget: NATIVE_PREPARATION_BUDGET,
@@ -1444,12 +1444,16 @@ impl Connection {
         packet: &crate::route::fabric::local::OwnedPacket,
     ) -> bool {
         self.connection_id == child.receiver
-            && self.reliable_subscriber_branch(branch).is_some_and(|lease| {
-                lease.endpoint.source == child.route.source && lease.endpoint.branch == child.route.branch
-            })
-            && self.fabric_data.values().any(|lease| {
-                matches!(lease, FabricDataLease::Output(output) if output.branch == branch && output.matches_repair(packet, child.demand.request.fragment))
-            })
+            && self
+                .reliable_subscriber_branch(branch)
+                .is_some_and(|lease| {
+                    lease.endpoint.source == child.route.source
+                        && lease.endpoint.branch == child.route.branch
+                })
+            && self
+                .fabric_data
+                .output(branch)
+                .is_some_and(|output| output.matches_repair(packet, child.demand.request.fragment))
     }
 
     pub(crate) fn accept_fabric_data(
@@ -1474,11 +1478,7 @@ impl Connection {
     ) -> Result<(), data_fabric::WriteError> {
         let output = self
             .fabric_data
-            .values()
-            .find_map(|lease| match lease {
-                FabricDataLease::Output(output) if output.branch == branch => Some(output),
-                _ => None,
-            })
+            .output(branch)
             .ok_or(data_fabric::WriteError::Binding)?;
         let installation = output.installation;
         if !self.fabric_io_authorized()
@@ -1497,16 +1497,8 @@ impl Connection {
     }
 
     pub(crate) fn attach_fabric_data_output(&mut self, output: data_fabric::Output) -> bool {
-        if !self.can_stage_fabric_data(output.installation, false)
-            || self.fabric_data.values().any(|entry| matches!(entry, FabricDataLease::Output(other) if other.branch == output.branch))
-        {
-            return false;
-        }
-        self.fabric_data.insert(
-            output.installation.channel(),
-            FabricDataLease::Output(output),
-        );
-        true
+        self.can_stage_fabric_data(output.installation, false)
+            && self.fabric_data.attach(FabricDataLease::Output(output))
     }
 
     fn can_stage_fabric_data(
@@ -1540,23 +1532,19 @@ impl Connection {
         source: FabricSourceHandle,
         binding: data_fabric::InstalledBinding,
     ) -> Option<data_fabric::AttachedPublisher> {
-        if !self.can_stage_fabric_data(binding.channel.association, true)
-            || self.fabric_data.values().any(
-                |entry| matches!(entry, FabricDataLease::Input(input, _) if input.source == source),
-            )
-        {
+        if !self.can_stage_fabric_data(binding.channel.association, true) {
             return None;
         }
         let input = data_fabric::Input::from_publisher(source, binding)?;
         let installation = input.installation;
         let (grant, authority) = MediaGrant::pair(self.authorization_expiry);
         self.fabric_data
-            .insert(installation.channel(), FabricDataLease::Input(input, grant));
-        Some(data_fabric::AttachedPublisher {
-            source,
-            installation,
-            authority,
-        })
+            .attach(FabricDataLease::Input(input, grant))
+            .then_some(data_fabric::AttachedPublisher {
+                source,
+                installation,
+                authority,
+            })
     }
 
     pub(crate) fn fabric_data_source_authorized(&self, source: FabricSourceHandle) -> bool {
@@ -1570,15 +1558,9 @@ impl Connection {
         if !self.fabric_io_authorized() {
             return None;
         }
-        self.fabric_data.values().find_map(|entry| match entry {
-            FabricDataLease::Input(input, _)
-                if input.source == source
-                    && self.transport.supports_fabric_data(input.installation) =>
-            {
-                Some(input.installation)
-            }
-            _ => None,
-        })
+        self.fabric_data
+            .input_installation(source)
+            .filter(|&installation| self.transport.supports_fabric_data(installation))
     }
 
     fn remove_fabric_data(&mut self, cid: crate::media::ChannelId) -> Option<FabricDataLease> {

@@ -49,7 +49,7 @@ fn fabric_reservations_full(sources: &SlotMap<FabricSourceHandle, FabricSource>)
         == MAX_RESERVED_FABRIC_SOURCES
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FabricLocalBranch {
     source: FabricSourceHandle,
     branch: FabricBranchHandle,

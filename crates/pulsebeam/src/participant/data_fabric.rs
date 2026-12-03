@@ -12,6 +12,7 @@
 use core::mem::size_of;
 use std::{collections::BTreeMap, time::Duration};
 
+use ahash::HashMap;
 use pulsebeam_clock::{
     domain::{ClockDomain, DataCapture, DataReceipt, Provenance, Quality},
     time::{ClockRate, GlobalDuration, MonotonicTime, SourceTime},
@@ -26,7 +27,10 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use crate::route::fabric::local::{OwnedPacket, SourceFanout};
+use crate::{
+    media::ChannelId,
+    route::fabric::local::{OwnedPacket, SourceFanout},
+};
 
 const WINDOW: usize = 512;
 const WINDOW_MASK: u64 = 511;
@@ -378,6 +382,99 @@ impl Lease {
             Self::Input(input, _) => input.installation,
             Self::Output(output) => output.installation,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Leases {
+    channels: HashMap<ChannelId, Lease>,
+    inputs:
+        HashMap<crate::shard::router::FabricSourceHandle, pulsebeam_rtc::DataChannelInstallation>,
+    outputs:
+        HashMap<crate::shard::router::FabricLocalBranch, pulsebeam_rtc::DataChannelInstallation>,
+}
+
+impl Leases {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.channels.is_empty() && self.inputs.is_empty() && self.outputs.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        assert_eq!(self.channels.len(), self.inputs.len() + self.outputs.len());
+        self.channels.len()
+    }
+
+    pub(super) fn get(&self, channel: &ChannelId) -> Option<&Lease> {
+        self.channels.get(channel)
+    }
+
+    pub(super) fn contains_key(&self, channel: &ChannelId) -> bool {
+        self.channels.contains_key(channel)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Lease> {
+        self.channels.values()
+    }
+
+    pub(super) fn attach(&mut self, lease: Lease) -> bool {
+        use std::collections::hash_map::Entry;
+
+        let installation = lease.installation();
+        let Entry::Vacant(channel) = self.channels.entry(installation.channel()) else {
+            return false;
+        };
+        match &lease {
+            Lease::Input(input, _) => {
+                let Entry::Vacant(source) = self.inputs.entry(input.source) else {
+                    return false;
+                };
+                source.insert(installation);
+            }
+            Lease::Output(output) => {
+                let Entry::Vacant(branch) = self.outputs.entry(output.branch) else {
+                    return false;
+                };
+                branch.insert(installation);
+            }
+        }
+        channel.insert(lease);
+        true
+    }
+
+    pub(super) fn input_installation(
+        &self,
+        source: crate::shard::router::FabricSourceHandle,
+    ) -> Option<pulsebeam_rtc::DataChannelInstallation> {
+        self.inputs.get(&source).copied()
+    }
+
+    pub(super) fn output(
+        &self,
+        branch: crate::shard::router::FabricLocalBranch,
+    ) -> Option<&Output> {
+        let installation = *self.outputs.get(&branch)?;
+        let Lease::Output(output) = self.channels.get(&installation.channel())? else {
+            return None;
+        };
+        (output.installation == installation && output.branch == branch).then_some(output)
+    }
+
+    pub(super) fn remove(&mut self, channel: &ChannelId) -> Option<Lease> {
+        let lease = self.channels.remove(channel)?;
+        let indexed = match &lease {
+            Lease::Input(input, _) => self.inputs.remove(&input.source),
+            Lease::Output(output) => self.outputs.remove(&output.branch),
+        };
+        debug_assert_eq!(indexed, Some(lease.installation()));
+        Some(lease)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.channels.clear();
+        self.inputs.clear();
+        self.outputs.clear();
     }
 }
 
