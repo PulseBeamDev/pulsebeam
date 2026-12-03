@@ -2,8 +2,8 @@ use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
-    Emission, FabricBranchHandle, MAX_BRANCHES, Offers, OwnedPacket, PacketView, Rejection,
-    RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
+    Emission, FabricBranchHandle, MAX_BRANCHES, NetworkOffer, Offers, OwnedPacket, PacketView,
+    Rejection, RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
@@ -1014,7 +1014,19 @@ impl ShardRuntime {
         if !matches!(&bound.ingress, FabricIngress::Shard { members, .. } if !members.is_empty()) {
             return Err(Rejection::Binding);
         }
-        bound.fanout.offer_from_shard(now, offer)
+        let report = bound.fanout.publish(
+            now,
+            offer.arrival,
+            offer.sequence,
+            offer.packet,
+            offer.ready_at,
+        )?;
+        if let Some(ntp) = offer.sender_ntp {
+            bound
+                .fanout
+                .attach_sender_ntp(offer.sequence, offer.arrival, ntp);
+        }
+        Ok(report)
     }
 
     pub(super) fn install_live_network_child(
@@ -1680,13 +1692,19 @@ impl ShardRuntime {
             return Err(Rejection::Binding);
         }
         let hops = packet.remaining_hops();
-        let admission = bound.fanout.offer_bound_network(
+        let admission = bound.fanout.publish_network(
             now,
-            arrival,
-            position,
-            child.ingress,
-            packet,
-            omitted,
+            NetworkOffer {
+                arrival,
+                position,
+                ingress: child.ingress,
+                packet,
+                omitted,
+            },
+            #[cfg(feature = "sim")]
+            Some(crate::sim_metrics::wan_repair::dd_cursor_before_first_offer),
+            #[cfg(not(feature = "sim"))]
+            None,
         );
         let (sequence, mut report) = match admission {
             Ok(admitted) => admitted,
@@ -3228,6 +3246,10 @@ impl ShardRuntime {
                 }
                 cohort
             },
+            |_sequence| {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_expired_shard_data_reclaimed(_sequence);
+            },
         ) else {
             return false;
         };
@@ -4311,7 +4333,8 @@ mod tests {
                 || vec![ChildCohort {
                     port: child_port,
                     receivers: Box::new([current.receiver.obligation(), silent.obligation()]),
-                }]
+                }],
+                |_| {},
             ),
             Ok(ExpectationAdmission::First)
         );

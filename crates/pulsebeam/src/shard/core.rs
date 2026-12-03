@@ -6223,7 +6223,14 @@ impl ShardExecution {
         };
         #[cfg(feature = "sim")]
         let identity = pulsebeam_proto::data_record::wire_identity(image.packet.payload());
-        let outcome = fanout.enqueue_shard_repair(now, target, image);
+        let outcome = fanout.enqueue_repair_image(
+            now,
+            target,
+            repair.request,
+            image.sequence,
+            image.packet,
+            None,
+        );
         #[cfg(feature = "sim")]
         if outcome == RepairQueue::Queued
             && let Ok(identity) = identity

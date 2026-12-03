@@ -2108,9 +2108,8 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         crate::route::fabric::local::PropagationOutcome::Confirmed,
         now
     ));
-    use crate::route::fabric::{
-        ShardDataRepair, ShardDataRepairImage,
-        local::{RepairAdmission, RepairFragment, RepairQueue, RepairRequest},
+    use crate::route::fabric::local::{
+        RepairAdmission, RepairFragment, RepairQueue, RepairRequest,
     };
     let target = branch.repair_target(receiver_handle, receiver.branch);
     let request = RepairRequest {
@@ -2139,21 +2138,12 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         Box::<[u8]>::from(crate::participant::data_fabric::R4.as_slice()),
     )
     .unwrap();
-    let image = ShardDataRepairImage {
-        repair: ShardDataRepair {
-            binding,
-            receiver,
-            request,
-        },
-        sequence: 0,
-        packet,
-    };
     assert_eq!(
         execution
             .runtime
             .repair_fanout(source)
             .unwrap()
-            .enqueue_shard_repair(now, target, image),
+            .enqueue_repair_image(now, target, request, 0, packet, None),
         RepairQueue::Queued
     );
     assert!(

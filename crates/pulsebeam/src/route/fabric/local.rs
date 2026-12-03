@@ -28,13 +28,12 @@ use pulsebeam_fabric::media::{
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
-use pulsebeam_fabric::wan::{
-    live::{LiveWork, POSITIONS, Transit},
-    relay::OfferReport,
-};
-
-use super::{LiveAdmissions, LiveOffer, ShardOffer};
 use crate::keys::ParticipantHandle;
+use pulsebeam_fabric::wan::{
+    live::{LiveAdmissions, LiveOffer, LiveWork, POSITIONS, Transit},
+    relay::OfferReport,
+    repair::{Demand, MAX_REPAIR_LIFETIME},
+};
 
 mod reliable;
 use pulsebeam_fabric::media::reliable::{ChildCohort, PortNotice, ReceiverObligation};
@@ -365,10 +364,20 @@ fn covers_omission(run: Option<OmissionRun>, positions: std::ops::Range<u64>) ->
         .is_some_and(|proof| proof.start <= positions.start)
 }
 
-#[derive(Clone, Copy)]
-struct NetworkLive {
-    ingress: NonZeroU64,
-    omitted: Option<OmissionRun>,
+enum OfferOrigin {
+    Local(Option<std::time::Instant>),
+    Network {
+        ingress: NonZeroU64,
+        omitted: Option<OmissionRun>,
+    },
+}
+
+pub(crate) struct NetworkOffer {
+    pub(crate) arrival: Instant,
+    pub(crate) position: u64,
+    pub(crate) ingress: NonZeroU64,
+    pub(crate) omitted: Option<OmissionRun>,
+    pub(crate) packet: OwnedPacket,
 }
 
 struct Branch {
@@ -602,8 +611,8 @@ impl SourceFanout {
             ParticipantHandle,
             FabricBranchHandle,
         ) -> ViewerDemand<FabricBranchHandle>,
-    ) -> Option<super::target_demand::Projection> {
-        use super::target_demand::Projection;
+    ) -> Option<pulsebeam_fabric::media::target_demand::Projection> {
+        use pulsebeam_fabric::media::target_demand::Projection;
         let context = self
             .evidence
             .as_ref()
@@ -679,7 +688,14 @@ impl SourceFanout {
         expectation: DataExpectation,
         eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
     ) -> Result<ExpectationAdmission, ExpectationError> {
-        self.accept_data_cohort(now, source_deadline, expectation, eligible, Vec::new)
+        self.accept_data_cohort(
+            now,
+            source_deadline,
+            expectation,
+            eligible,
+            Vec::new,
+            |_| {},
+        )
     }
 
     pub(crate) fn accept_data_cohort(
@@ -689,6 +705,7 @@ impl SourceFanout {
         expectation: DataExpectation,
         mut eligible: impl FnMut(FabricBranchHandle, ParticipantHandle) -> Option<NonZeroU64>,
         shards: impl FnOnce() -> Vec<ChildCohort>,
+        observe_reclaimed: impl FnMut(u64),
     ) -> Result<ExpectationAdmission, ExpectationError> {
         if self.fenced || self.emission.profile() != Profile::Data {
             return Err(ExpectationError::Binding);
@@ -705,10 +722,7 @@ impl SourceFanout {
                 })
             },
             shards,
-            |_sequence| {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_expired_shard_data_reclaimed(_sequence);
-            },
+            observe_reclaimed,
         )
     }
 
@@ -847,7 +861,7 @@ impl SourceFanout {
         }
         let frozen = self.fates.get(&sequence)?;
         let arrival = frozen.live_arrival?;
-        let expires = arrival.checked_add(super::network_repair::MAX_REPAIR_LIFETIME)?;
+        let expires = arrival.checked_add(MAX_REPAIR_LIFETIME)?;
         (now >= arrival
             && now < expires
             && frozen.live_ingress == ingress
@@ -1139,7 +1153,7 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         target: RepairTarget,
-        demand: super::network_repair::Demand,
+        demand: Demand,
         packet: OwnedPacket,
         parent: NonZeroU64,
     ) -> RepairQueue {
@@ -1153,26 +1167,7 @@ impl SourceFanout {
         )
     }
 
-    pub(crate) fn enqueue_shard_repair(
-        &mut self,
-        now: Instant,
-        target: RepairTarget,
-        image: super::ShardDataRepairImage,
-    ) -> RepairQueue {
-        if image.repair.receiver.branch != target.incarnation {
-            return RepairQueue::Unavailable;
-        }
-        self.enqueue_repair_image(
-            now,
-            target,
-            image.repair.request,
-            image.sequence,
-            image.packet,
-            None,
-        )
-    }
-
-    fn enqueue_repair_image(
+    pub(crate) fn enqueue_repair_image(
         &mut self,
         now: Instant,
         target: RepairTarget,
@@ -1572,26 +1567,25 @@ impl SourceFanout {
         sequence: u64,
         packet: OwnedPacket,
     ) -> Result<Offers, Rejection> {
-        self.offer_from(now, arrival, sequence, Some(packet), None, None)
+        self.publish(now, arrival, sequence, packet, None)
     }
 
-    pub(crate) fn offer_from_shard(
+    pub(crate) fn publish(
         &mut self,
         now: Instant,
-        offer: ShardOffer,
+        arrival: Instant,
+        sequence: u64,
+        packet: OwnedPacket,
+        ready_at: Option<std::time::Instant>,
     ) -> Result<Offers, Rejection> {
-        let outcome = self.offer_from(
+        self.offer_from(
             now,
-            offer.arrival,
-            offer.sequence,
-            Some(offer.packet),
+            arrival,
+            sequence,
+            Some(packet),
+            OfferOrigin::Local(ready_at),
             None,
-            offer.ready_at,
-        )?;
-        if let Some(ntp) = offer.sender_ntp {
-            self.attach_sender_ntp(offer.sequence, offer.arrival, ntp);
-        }
-        Ok(outcome)
+        )
     }
 
     pub(crate) fn has_media_identity(&self) -> bool {
@@ -1655,7 +1649,14 @@ impl SourceFanout {
         let admitted_endpoint = original
             .as_ref()
             .map(|packet| (sequence, packet.payload().len()));
-        let mut report = self.offer_from(now, arrival, sequence, original, None, Some(ready_at))?;
+        let mut report = self.offer_from(
+            now,
+            arrival,
+            sequence,
+            original,
+            OfferOrigin::Local(Some(ready_at)),
+            None,
+        )?;
         report.admitted_endpoint = admitted_endpoint;
         let hops = self
             .fates
@@ -1728,7 +1729,7 @@ impl SourceFanout {
         sequence: u64,
     ) -> Result<Offers, Rejection> {
         self.endpoint_data(sequence).ok_or(Rejection::Stale)?;
-        self.offer_from(now, arrival, sequence, None, None, None)
+        self.offer_from(now, arrival, sequence, None, OfferOrigin::Local(None), None)
     }
 
     fn offer_from(
@@ -1737,11 +1738,13 @@ impl SourceFanout {
         arrival: Instant,
         sequence: u64,
         packet: Option<OwnedPacket>,
-        network: Option<NetworkLive>,
-        ready_at: Option<std::time::Instant>,
+        origin: OfferOrigin,
+        observe_first_vp9: Option<fn(u64, Option<u64>)>,
     ) -> Result<Offers, Rejection> {
-        let ingress = network.map(|live| live.ingress);
-        let omitted = network.and_then(|live| live.omitted);
+        let (ingress, omitted, ready_at) = match origin {
+            OfferOrigin::Local(ready_at) => (None, None, ready_at),
+            OfferOrigin::Network { ingress, omitted } => (Some(ingress), omitted, None),
+        };
         if self.fenced {
             return Err(Rejection::Fenced);
         }
@@ -1881,9 +1884,12 @@ impl SourceFanout {
             }
         }
         self.high = Some(high);
-        #[cfg(feature = "sim")]
-        if self.emission.profile() == Profile::Vp9 && new_live && ingress.is_some() {
-            crate::sim_metrics::wan_repair::dd_cursor_before_first_offer(
+        if let Some(observe) = observe_first_vp9
+            && self.emission.profile() == Profile::Vp9
+            && new_live
+            && ingress.is_some()
+        {
+            observe(
                 sequence,
                 self.evidence.as_ref().and_then(|dd| dd.ordered_through),
             );
@@ -2031,24 +2037,47 @@ impl SourceFanout {
         report
     }
 
+    pub(crate) fn publish_network(
+        &mut self,
+        now: Instant,
+        offer: NetworkOffer,
+        observe_first_vp9: Option<fn(u64, Option<u64>)>,
+    ) -> Result<(u64, Offers), Rejection> {
+        self.offer_from(
+            now,
+            offer.arrival,
+            offer.position,
+            Some(offer.packet),
+            OfferOrigin::Network {
+                ingress: offer.ingress,
+                omitted: offer.omitted,
+            },
+            observe_first_vp9,
+        )
+        .map(|offers| (offer.position, offers))
+    }
+
+    #[cfg(test)]
     pub(crate) fn offer_bound_network(
         &mut self,
         now: Instant,
         arrival: Instant,
-        sequence: u64,
+        position: u64,
         ingress: NonZeroU64,
         packet: OwnedPacket,
         omitted: Option<OmissionRun>,
     ) -> Result<(u64, Offers), Rejection> {
-        self.offer_from(
+        self.publish_network(
             now,
-            arrival,
-            sequence,
-            Some(packet),
-            Some(NetworkLive { ingress, omitted }),
+            NetworkOffer {
+                arrival,
+                position,
+                ingress,
+                omitted,
+                packet,
+            },
             None,
         )
-        .map(|offers| (sequence, offers))
     }
 
     pub(crate) fn attach_sender_ntp(&mut self, sequence: u64, arrival: Instant, ntp: u64) {
@@ -2312,7 +2341,7 @@ impl Branch {
         {
             return;
         }
-        let Some(expires) = now.checked_add(super::network_repair::MAX_REPAIR_LIFETIME) else {
+        let Some(expires) = now.checked_add(MAX_REPAIR_LIFETIME) else {
             return;
         };
         self.missing.retain(|gap| now < gap.expires);
