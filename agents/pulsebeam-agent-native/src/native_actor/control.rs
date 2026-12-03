@@ -710,30 +710,28 @@ impl Control {
         Ok(result)
     }
 
-    pub(super) fn send_owned_data(
+    pub(super) fn begin_owned_data_send(
         &self,
         owner: u64,
-        expected_join: u64,
+        bytes: usize,
+        options: Option<&agent_core::ffi::DataSendOptions>,
+    ) -> Result<agent_core::DataSendReceipt, agent_core::AgentError> {
+        self.with(|core| core.begin_owned_data_send(owner, bytes, options))
+    }
+
+    pub(super) fn send_owned_data(
+        &self,
+        receipt: agent_core::DataSendReceipt,
         data: Vec<u8>,
         options: Option<agent_core::ffi::DataSendOptions>,
         now: std::time::Duration,
     ) -> Result<OperationId, agent_core::AgentError> {
-        self.with(|core| {
-            let state = agent_core::ffi::AgentState::from(core.snapshot());
-            if state.desired_join_revision != expected_join {
-                return Err(agent_core::TrackResourceError::NotConnected.into());
-            }
-            let publication = core.data_publication_state(owner)?;
-            core.send_data_with_options_at(
-                agent_core::TrackSpec::Data {
-                    track_id: publication.track_id,
-                    delivery: publication.delivery.into(),
-                },
-                data,
-                options,
-                now,
-            )
-        })
+        let (result, changed) =
+            self.with(|core| core.send_owned_data_at(receipt, data, options, now));
+        if changed {
+            self.update(|_| ());
+        }
+        result
     }
 
     #[cfg(test)]

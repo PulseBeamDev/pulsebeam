@@ -26,6 +26,141 @@ fn finished(agent: &mut Agent) -> Vec<(OperationId, Option<DataSendFailure>)> {
         .collect()
 }
 
+fn claim(agent: &mut Agent, mode: TopicMode) -> u64 {
+    let ResourceResult::Owned { owner } = agent
+        .resource(ResourceCommand::DeclareDataPublication {
+            capture_clock: None,
+            spec: spec(mode),
+            record_dd: false,
+        })
+        .unwrap()
+    else {
+        panic!("data publication")
+    };
+    owner
+}
+
+#[test]
+fn only_current_owned_send_timeout_is_projected() {
+    let mut agent = Agent::new(config()).unwrap();
+    let owner = claim(&mut agent, TopicMode::Lossy);
+    agent.command(AgentCommand::Join("room".into())).unwrap();
+    assert!(matches!(
+        next_effect(&mut agent),
+        Effect::Rtc(RtcEffect::CreateOffer { .. })
+    ));
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let receipt = agent.begin_owned_data_send(owner, 1, None).unwrap();
+        let (result, changed) = agent.send_owned_data_at(receipt, vec![255], None, Duration::ZERO);
+        assert!(!changed);
+        pending.push((receipt, result.unwrap(), deadline(&mut agent)));
+    }
+    assert!(
+        agent
+            .begin_owned_data_send(owner, MAX_TOPIC_PAYLOAD_BYTES + 1, None)
+            .is_err()
+    );
+    let (_, first, timer) = pending[0];
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    assert_eq!(
+        finished(&mut agent),
+        [(first, Some(DataSendFailure::TimedOut))]
+    );
+    assert!(
+        agent
+            .data_publication_state(owner)
+            .unwrap()
+            .send_error
+            .is_none()
+    );
+
+    let (receipt, newest, timer) = pending[1];
+    agent
+        .handle(HostEvent::Timer(TimerEvent::Fired { timer }))
+        .unwrap();
+    assert_eq!(
+        finished(&mut agent),
+        [(newest, Some(DataSendFailure::TimedOut))]
+    );
+    let state = agent.data_publication_state(owner).unwrap();
+    assert_eq!(state.send_error, Some((&DataSendFailure::TimedOut).into()));
+    assert!(state.error.is_none() && state.execution_error.is_none());
+    agent
+        .command(AgentCommand::Join("different-room".into()))
+        .unwrap();
+    agent.owned_data_mailbox_full(receipt);
+    assert!(
+        agent
+            .data_publication_state(owner)
+            .unwrap()
+            .send_error
+            .is_none()
+    );
+    agent.resource(ResourceCommand::Release { owner }).unwrap();
+    let successor = claim(&mut agent, TopicMode::Lossy);
+    agent.owned_data_mailbox_full(receipt);
+    assert!(
+        agent
+            .data_publication_state(successor)
+            .unwrap()
+            .send_error
+            .is_none()
+    );
+}
+
+#[test]
+fn older_success_cannot_clear_a_newer_owned_queue_failure() {
+    let (mut agent, generation, _, _) = native_connection::connected_publisher(TopicMode::Latest);
+    let owner = claim(&mut agent, TopicMode::Latest);
+    let old = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    let newer = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    let full = agent.owned_data_mailbox_full(newer);
+    assert_eq!(
+        agent.data_publication_state(owner).unwrap().send_error,
+        Some(full.clone())
+    );
+    let (sent, changed) = agent.send_owned_data_at(old, vec![1], None, Duration::ZERO);
+    assert_eq!(finished(&mut agent), [(sent.unwrap(), None)]);
+    assert!(!changed);
+    let (operation, channel, _) = next_data_record(&mut agent);
+    acknowledge_send(&mut agent, generation, channel, operation);
+    let state = agent.data_publication_state(owner).unwrap();
+    assert_eq!(state.send_error, Some(full));
+    let observer = crate::observer::DataPublicationStateObserver::new(state);
+
+    let retry = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    assert!(
+        agent
+            .data_publication_state(owner)
+            .unwrap()
+            .send_error
+            .is_some()
+    );
+    let (sent, changed) = agent.send_owned_data_at(retry, vec![2], None, Duration::ZERO);
+    sent.unwrap();
+    assert!(changed);
+    let (operation, channel, _) = next_data_record(&mut agent);
+    acknowledge_send(&mut agent, generation, channel, operation);
+    observer
+        .prepare(agent.data_publication_state(owner).unwrap(), false)
+        .unwrap()
+        .notify();
+    let clean = observer.state();
+    assert_eq!(clean.send_error, None);
+    let another = agent.begin_owned_data_send(owner, 1, None).unwrap();
+    let (sent, changed) = agent.send_owned_data_at(another, vec![3], None, Duration::ZERO);
+    sent.unwrap();
+    assert!(!changed);
+    observer
+        .prepare(agent.data_publication_state(owner).unwrap(), false)
+        .unwrap()
+        .notify();
+    assert_eq!(observer.state(), clean);
+}
+
 #[test]
 fn data_v1_send_settles_local_admission_without_promising_host_acceptance() {
     let (mut agent, generation, _, publication) =

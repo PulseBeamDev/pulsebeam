@@ -747,6 +747,8 @@ struct OwnedDataPublication {
     delivery: TopicMode,
     capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
     record_dd: bool,
+    latest_send: u64,
+    send_error: Option<(u64, crate::ffi::ErrorInfo)>,
 }
 
 impl TrackResources {
@@ -787,6 +789,79 @@ impl TrackResources {
             .find_map(|(track_id, current)| {
                 (current.owner == owner).then_some((track_id.as_str(), current.delivery))
             })
+    }
+
+    pub(crate) fn begin_data_send(
+        &mut self,
+        owner: TrackOwner,
+        bytes: usize,
+        options: Option<&crate::ffi::DataSendOptions>,
+    ) -> Result<u64, crate::AgentError> {
+        use crate::ffi::{ErrorCode, ErrorInfo};
+        let publication = self
+            .data_publications
+            .values_mut()
+            .find(|entry| entry.owner == owner)
+            .ok_or(TrackResourceError::Released)?;
+        if bytes > crate::MAX_TOPIC_PAYLOAD_BYTES {
+            return Err(crate::TopicError::PayloadTooLarge {
+                actual: bytes,
+                maximum: crate::MAX_TOPIC_PAYLOAD_BYTES,
+            }
+            .into());
+        }
+        if let Some(options) = options {
+            let clock = publication.capture_clock.as_ref().map(|clock| {
+                pulsebeam_proto::data_record::Clock {
+                    id: &clock.id,
+                    epoch: clock.epoch,
+                }
+            });
+            crate::data_v1::validate_unit(bytes, options, clock, publication.record_dd).map_err(
+                |_| {
+                    crate::AgentError::OperationFailed(ErrorInfo::new(
+                        ErrorCode::InvalidArgument,
+                        "Invalid data send options",
+                    ))
+                },
+            )?;
+        }
+        publication.latest_send = publication.latest_send.checked_add(1).ok_or_else(|| {
+            crate::AgentError::OperationFailed(ErrorInfo::new(
+                ErrorCode::CapacityExceeded,
+                "Data send receipt space exhausted",
+            ))
+        })?;
+        Ok(publication.latest_send)
+    }
+
+    pub(crate) fn data_send_error(
+        &self,
+        track_id: &str,
+        join: u64,
+    ) -> Option<&crate::ffi::ErrorInfo> {
+        let (revision, error) = self.data_publications.get(track_id)?.send_error.as_ref()?;
+        (*revision == join).then_some(error)
+    }
+
+    pub(crate) fn settle_data_send(
+        &mut self,
+        receipt: crate::DataSendReceipt,
+        error: Option<crate::ffi::ErrorInfo>,
+    ) -> bool {
+        let Some(publication) = self
+            .data_publications
+            .values_mut()
+            .find(|entry| entry.owner == receipt.owner && entry.latest_send == receipt.ticket)
+        else {
+            return false;
+        };
+        let outcome = error.map(|error| (receipt.join_revision, error));
+        if publication.send_error == outcome {
+            return false;
+        }
+        publication.send_error = outcome;
+        true
     }
 
     pub(crate) fn data_capture_clock(
@@ -981,6 +1056,8 @@ impl TrackResources {
                 delivery: *delivery,
                 capture_clock,
                 record_dd,
+                latest_send: 0,
+                send_error: None,
             },
         );
         Ok(())

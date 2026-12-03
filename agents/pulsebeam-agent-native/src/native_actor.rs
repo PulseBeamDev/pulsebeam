@@ -358,8 +358,7 @@ enum Command {
         response: oneshot::Sender<Result<i64, Error>>,
     },
     SendOwnedData {
-        owner: u64,
-        expected_join: u64,
+        receipt: agent_core::DataSendReceipt,
         data: Vec<u8>,
         options: Option<agent_core::ffi::DataSendOptions>,
         response: oneshot::Sender<Result<(), Error>>,
@@ -1329,25 +1328,23 @@ where
                 let _ = response.send(result);
             }
             Command::SendOwnedData {
-                owner,
-                expected_join,
+                receipt,
                 data,
                 options,
                 response,
-            } => match self.core.send_owned_data(
-                owner,
-                expected_join,
-                data,
-                options,
-                self.clock_origin.elapsed(),
-            ) {
-                Ok(send) => {
-                    self.data_sends.insert(send, response);
+            } => {
+                match self
+                    .core
+                    .send_owned_data(receipt, data, options, self.clock_origin.elapsed())
+                {
+                    Ok(send) => {
+                        self.data_sends.insert(send, response);
+                    }
+                    Err(error) => {
+                        let _ = response.send(Err(error.into()));
+                    }
                 }
-                Err(error) => {
-                    let _ = response.send(Err(error.into()));
-                }
-            },
+            }
             #[cfg(test)]
             Command::SendData {
                 spec,
@@ -2952,7 +2949,7 @@ mod tests {
         )
         .unwrap();
         let initial = actor.core.snapshot().clone();
-        let _local = agent
+        let local = agent
             .data("control".into(), agent_core::TopicMode::Ordered)
             .unwrap();
         let room = agent.room("room".into()).unwrap();
@@ -3010,6 +3007,51 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert_eq!(actor.data_sends.len(), 1);
+        let publication = local.publish().unwrap();
+        let updates = publication.updates().unwrap();
+        assert!(updates.next().unwrap().await.unwrap().send_error.is_none());
+
+        let mut pending = Box::pin(publication.send(vec![7]));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let command = actor.commands.try_recv().unwrap();
+        assert!(matches!(command, Command::SendOwnedData { .. }));
+        actor.command(command);
+        let timers = std::iter::from_fn(|| actor.core.next_effect())
+            .filter_map(|effect| match effect {
+                Effect::Timer(TimerEffect::Schedule { timer, after })
+                    if after == std::time::Duration::from_secs(10) =>
+                {
+                    Some(timer)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [_, newest] = timers.as_slice() else {
+            panic!("expected both admission deadlines");
+        };
+        actor
+            .core
+            .handle_at(
+                HostEvent::Timer(TimerEvent::Fired { timer: *newest }),
+                std::time::Duration::from_secs(10),
+            )
+            .unwrap();
+        actor.publish().await;
+        let error = pending.await.unwrap_err().error_info();
+        assert_eq!(
+            error,
+            agent_core::ffi::ErrorInfo::from(&agent_core::DataSendFailure::TimedOut)
+        );
+        assert_eq!(
+            updates.next().unwrap().await.unwrap().send_error,
+            Some(error)
+        );
+        assert_eq!(actor.data_sends.len(), 1);
+
         actor.core.command(AgentCommand::Disconnect).unwrap();
         actor.publish().await;
         assert!(matches!(

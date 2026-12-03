@@ -244,6 +244,41 @@ fn driver_release_projects_final_state_and_retires_only_that_owner() {
 }
 
 #[test]
+fn owned_data_mailbox_pressure_projects_the_same_error_as_admission() {
+    use super::super::{Actor, channel::mpsc};
+
+    let mut actor = Actor::new(config(), TestHost).unwrap();
+    let (sender, _receiver) = mpsc::channel(2);
+    let handle = actor.handle(sender);
+    let ResourceResult::Owned { owner } = handle
+        .resource_now(ResourceCommand::DeclareDataPublication {
+            capture_clock: None,
+            record_dd: false,
+            spec: TrackSpec::Data {
+                track_id: "chat".into(),
+                delivery: TopicMode::Ordered,
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected data publication");
+    };
+    handle
+        .observe_resource(owner, ResourceKind::DataPublication)
+        .unwrap();
+    handle.join("room".into()).unwrap();
+    let _pending = handle.send_owned_data(owner, vec![0], None).unwrap();
+    let info = handle.send_owned_data(owner, vec![1], None).unwrap_err();
+    assert_eq!(info.code, agent_core::ffi::ErrorCode::CapacityExceeded);
+    let turn = actor.driver.finish_turn(None);
+    let [(_, ResourceState::DataPublication(state), false)] = turn.resources.as_slice() else {
+        panic!("expected the current owner projection");
+    };
+    assert_eq!(state.send_error.as_ref(), Some(&info));
+    assert!(state.error.is_none() && state.execution_error.is_none());
+}
+
+#[test]
 fn queued_owned_data_send_cannot_outlive_its_owner_or_join() {
     use super::super::{Actor, DataSendError, Input, channel::mpsc};
     use agent_core::ffi::{ErrorCode, ErrorInfo};

@@ -26,10 +26,19 @@ const SIGNAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_EARLY_SIGNALING_MESSAGES: usize = 64;
 const DATA_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
 
+/// Receipt issued before an owned SDK send enters its host mailbox.
+#[derive(Clone, Copy, Debug)]
+pub struct DataSendReceipt {
+    pub(crate) owner: crate::TrackOwner,
+    pub(crate) join_revision: u64,
+    pub(crate) ticket: u64,
+}
+
 struct PendingDataSend {
     value: TopicSend,
     options: crate::ffi::DataSendOptions,
     join_revision: u64,
+    receipt: Option<DataSendReceipt>,
     timer: TimerId,
 }
 pub(crate) const MAX_ORPHANED_CREATES: usize = 32;
@@ -534,6 +543,84 @@ impl Agent {
         options: Option<crate::ffi::DataSendOptions>,
         now: Duration,
     ) -> Result<OperationId, AgentError> {
+        self.send_data_inner(spec, payload, options, now, None)
+    }
+
+    pub fn begin_owned_data_send(
+        &mut self,
+        owner: u64,
+        bytes: usize,
+        options: Option<&crate::ffi::DataSendOptions>,
+    ) -> Result<DataSendReceipt, AgentError> {
+        let owner = crate::TrackOwner(owner);
+        let ticket = self.resources.begin_data_send(owner, bytes, options)?;
+        Ok(DataSendReceipt {
+            owner,
+            join_revision: self.snapshot.join_revision,
+            ticket,
+        })
+    }
+
+    pub fn owned_data_mailbox_full(&mut self, receipt: DataSendReceipt) -> crate::ffi::ErrorInfo {
+        let error = crate::ffi::ErrorInfo::new(
+            crate::ffi::ErrorCode::CapacityExceeded,
+            "Data operation mailbox is full",
+        );
+        self.settle_owned_data_send(receipt, Some(error.clone()));
+        error
+    }
+
+    /// Admit an owned send and indicate whether its diagnostic changed synchronously.
+    pub fn send_owned_data_at(
+        &mut self,
+        receipt: DataSendReceipt,
+        payload: Vec<u8>,
+        options: Option<crate::ffi::DataSendOptions>,
+        now: Duration,
+    ) -> (Result<OperationId, AgentError>, bool) {
+        if receipt.join_revision != self.snapshot.join_revision {
+            return (Err(crate::TrackResourceError::NotConnected.into()), false);
+        }
+        let Some((track_id, delivery)) = self.resources.data_publication(receipt.owner) else {
+            return (Err(crate::TrackResourceError::Released.into()), false);
+        };
+        let pending = self.active.is_none();
+        let spec = crate::TrackSpec::Data {
+            track_id: track_id.into(),
+            delivery,
+        };
+        let result = self.send_data_inner(spec, payload, options, now, Some(receipt));
+        let changed = match &result {
+            Ok(_) if !pending => self.settle_owned_data_send(receipt, None),
+            Err(
+                error @ AgentError::InvalidTopic(
+                    TopicError::SendQueueFull(_) | TopicError::SequenceExhausted(_),
+                ),
+            ) => self.settle_owned_data_send(receipt, Some(error.into())),
+            _ => false,
+        };
+        (result, changed)
+    }
+
+    fn settle_owned_data_send(
+        &mut self,
+        receipt: DataSendReceipt,
+        error: Option<crate::ffi::ErrorInfo>,
+    ) -> bool {
+        receipt.join_revision == self.snapshot.join_revision
+            && self.desired.connected
+            && self.snapshot.terminal_failure.is_none()
+            && self.resources.settle_data_send(receipt, error)
+    }
+
+    fn send_data_inner(
+        &mut self,
+        spec: crate::TrackSpec,
+        payload: Vec<u8>,
+        options: Option<crate::ffi::DataSendOptions>,
+        now: Duration,
+        receipt: Option<DataSendReceipt>,
+    ) -> Result<OperationId, AgentError> {
         self.data_now = self.data_now.max(now);
         let options = options.unwrap_or_default();
         if let Some(failure) = &self.snapshot.terminal_failure {
@@ -571,6 +658,7 @@ impl Agent {
                     value: TopicSend { publisher, payload },
                     options,
                     join_revision: self.snapshot.join_revision,
+                    receipt,
                     timer,
                 },
             );
@@ -1049,7 +1137,7 @@ impl Agent {
                 self.pending_data_sends.insert(send, entry);
                 continue;
             };
-            self.finish_pending_data_send(send, entry.timer, error);
+            self.finish_pending_data_send(send, entry.timer, entry.receipt, error);
         }
     }
 
@@ -1057,8 +1145,29 @@ impl Agent {
         &mut self,
         send: OperationId,
         timer: TimerId,
+        receipt: Option<DataSendReceipt>,
         error: Option<crate::DataSendFailure>,
     ) {
+        use crate::DataSendFailure::*;
+        if let Some(receipt) = receipt {
+            match error.as_ref() {
+                None => {
+                    self.settle_owned_data_send(receipt, None);
+                }
+                Some(error @ (QueueFull | SequenceExhausted)) => {
+                    self.settle_owned_data_send(receipt, Some(error.into()));
+                }
+                Some(error @ (TimedOut | ChannelFailed | HostRejected)) => {
+                    if self
+                        .data_publication_state(receipt.owner.id())
+                        .is_ok_and(|state| state.error.is_none() && state.execution_error.is_none())
+                    {
+                        self.settle_owned_data_send(receipt, Some(error.into()));
+                    }
+                }
+                Some(Disconnected | TransportReplaced | TerminalFailure { .. } | Superseded) => (),
+            }
+        }
         self.effects
             .push_back(Effect::Timer(TimerEffect::Cancel { timer }));
         self.notifications
@@ -2515,11 +2624,12 @@ impl Agent {
                     .pending_data_sends
                     .iter()
                     .find_map(|(send, entry)| (entry.timer == timer).then_some(*send))
+                    && let Some(entry) = self.pending_data_sends.remove(&send)
                 {
-                    self.pending_data_sends.remove(&send);
                     self.finish_pending_data_send(
                         send,
                         timer,
+                        entry.receipt,
                         Some(crate::DataSendFailure::TimedOut),
                     );
                 }

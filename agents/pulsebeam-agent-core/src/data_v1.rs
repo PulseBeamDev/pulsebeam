@@ -52,6 +52,44 @@ fn bound_clock(clock: Option<&CaptureClock>) -> Option<Clock<'_>> {
     })
 }
 
+pub(crate) fn validate_unit(
+    bytes: usize,
+    options: &DataSendOptions,
+    clock: Option<Clock<'_>>,
+    record_dd: bool,
+) -> Result<u16, Error> {
+    let count = data_record::fragment_count(bytes).map_err(Error::Record)?;
+    if options.captured_at.as_ref().is_some_and(|capture| {
+        !clock
+            .as_ref()
+            .is_some_and(|clock| capture.clock.id == clock.id && capture.clock.epoch == clock.epoch)
+    }) {
+        return Err(Error::Record(data_record::Error::Clock));
+    }
+    let descriptors = options.fragment_descriptors.as_deref().unwrap_or_default();
+    if !descriptors.is_empty() && !record_dd {
+        return Err(Error::Binding);
+    }
+    if descriptors.len() > usize::from(count)
+        || descriptors
+            .iter()
+            .any(|entry| entry.fragment_index >= count)
+        || descriptors.windows(2).any(|pair| match pair {
+            [left, right] => left.fragment_index >= right.fragment_index,
+            _ => false,
+        })
+    {
+        return Err(Error::Record(data_record::Error::FragmentIndex));
+    }
+    if descriptors
+        .iter()
+        .any(|entry| !(3..=data_record::MAX_DESCRIPTOR_BYTES).contains(&entry.bytes.len()))
+    {
+        return Err(Error::Record(data_record::Error::DescriptorLength));
+    }
+    Ok(count)
+}
+
 pub struct Publisher<A> {
     binding: Binding<A>,
     record_dd: bool,
@@ -104,35 +142,13 @@ impl<A: Copy + Eq> Publisher<A> {
             return Err(Error::Binding);
         }
         let seq = self.next.ok_or(Error::Exhausted)?;
-        let count = data_record::fragment_count(bytes.len()).map_err(Error::Record)?;
-        if options
-            .captured_at
-            .as_ref()
-            .is_some_and(|capture| Some(&capture.clock) != self.clock.as_ref())
-        {
-            return Err(Error::Record(data_record::Error::Clock));
-        }
+        let count = validate_unit(
+            bytes.len(),
+            &options,
+            bound_clock(self.clock.as_ref()),
+            self.record_dd,
+        )?;
         let descriptors = options.fragment_descriptors.unwrap_or_default();
-        if !descriptors.is_empty() && !self.record_dd {
-            return Err(Error::Binding);
-        }
-        if descriptors.len() > usize::from(count)
-            || descriptors
-                .iter()
-                .any(|entry| entry.fragment_index >= count)
-            || descriptors.windows(2).any(|pair| match pair {
-                [left, right] => left.fragment_index >= right.fragment_index,
-                _ => false,
-            })
-        {
-            return Err(Error::Record(data_record::Error::FragmentIndex));
-        }
-        if descriptors
-            .iter()
-            .any(|entry| !(3..=data_record::MAX_DESCRIPTOR_BYTES).contains(&entry.bytes.len()))
-        {
-            return Err(Error::Record(data_record::Error::DescriptorLength));
-        }
         self.next = seq.checked_add(1);
         Ok(OutgoingUnit {
             seq,

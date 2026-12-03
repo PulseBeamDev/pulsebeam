@@ -2779,7 +2779,9 @@ fn prepare_pipe_track(
         return Err(LocalOperationError::runtime("capture input has ended"));
     }
     if source.kind() != media_kind_name(binding.kind) {
-        return Err(LocalOperationError::validation("invalid capture track kind"));
+        return Err(LocalOperationError::validation(
+            "invalid capture track kind",
+        ));
     }
     let config =
         normalize_sender_config(binding.kind, config).map_err(LocalOperationError::validation)?;

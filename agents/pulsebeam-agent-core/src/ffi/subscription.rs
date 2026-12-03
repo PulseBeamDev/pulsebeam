@@ -89,4 +89,5 @@ pub struct DataPublicationState {
     pub error: Option<ErrorInfo>,
     pub execution: PublicationExecution,
     pub execution_error: Option<ErrorInfo>,
+    pub send_error: Option<ErrorInfo>,
 }

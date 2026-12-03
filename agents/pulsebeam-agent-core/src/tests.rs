@@ -727,21 +727,15 @@ fn assert_only_data_timers(agent: &mut Agent) {
 }
 
 fn next_data_record(agent: &mut Agent) -> (OperationId, ChannelId, Vec<u8>) {
-    loop {
-        match next_effect(agent) {
-            Effect::DataChannel(DataChannelEffect::Send {
-                operation,
-                channel,
-                binary: true,
-                payload,
-                ..
-            }) => {
-                return (operation, channel, payload);
-            }
-            Effect::Timer(TimerEffect::Schedule { after, .. })
-                if after == Duration::from_secs(2) => {}
-            effect => panic!("data record: {effect:?}"),
-        }
+    match next_without_data_timer(agent) {
+        Effect::DataChannel(DataChannelEffect::Send {
+            operation,
+            channel,
+            binary: true,
+            payload,
+            ..
+        }) => (operation, channel, payload),
+        effect => panic!("data record: {effect:?}"),
     }
 }
 

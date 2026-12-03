@@ -256,6 +256,10 @@ impl Agent {
             error,
             execution,
             execution_error,
+            send_error: self
+                .resources
+                .data_send_error(track_id, self.snapshot.join_revision)
+                .cloned(),
         })
     }
 }

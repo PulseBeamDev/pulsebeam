@@ -138,14 +138,17 @@ impl DataPublication {
         {
             return Err(Error::Closed);
         }
-        let expected_join = self.inner.address.core.state().desired_join_revision;
+        let receipt = self.inner.address.core.begin_owned_data_send(
+            self.inner.owner,
+            data.len(),
+            options.as_ref(),
+        )?;
         let (response, result) = oneshot::channel();
         self.inner
             .address
             .commands
             .send(Command::SendOwnedData {
-                owner: self.inner.owner,
-                expected_join,
+                receipt,
                 data,
                 options,
                 response,

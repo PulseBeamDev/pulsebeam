@@ -41,10 +41,7 @@ pub(crate) use resource_state::{ResourceKind, ResourceNotification, ResourceStat
 pub(crate) enum DataSendTarget {
     #[cfg(test)]
     Track(agent_core::TrackSpec),
-    Publication {
-        owner: u64,
-        expected_join: u64,
-    },
+    Publication(agent_core::DataSendReceipt),
 }
 
 type DataSendCompletion = oneshot::Sender<Result<(), DataSendError>>;
@@ -186,29 +183,18 @@ impl Driver {
         options: Option<agent_core::ffi::DataSendOptions>,
         now: Duration,
     ) -> (Result<agent_core::OperationId, AgentError>, Turn) {
-        let result = (|| {
+        let result = {
             let mut agent = self.control.agent.borrow_mut();
-            let spec = match target {
+            match target {
                 #[cfg(test)]
-                DataSendTarget::Track(spec) => spec,
-                DataSendTarget::Publication {
-                    owner,
-                    expected_join,
-                } => {
-                    if agent_core::ffi::AgentState::from(agent.snapshot()).desired_join_revision
-                        != expected_join
-                    {
-                        return Err(agent_core::TrackResourceError::NotConnected.into());
-                    }
-                    let publication = agent.data_publication_state(owner)?;
-                    agent_core::TrackSpec::Data {
-                        track_id: publication.track_id,
-                        delivery: publication.delivery.into(),
-                    }
+                DataSendTarget::Track(spec) => {
+                    agent.send_data_with_options_at(spec, payload, options, now)
                 }
-            };
-            agent.send_data_with_options_at(spec, payload, options, now)
-        })();
+                DataSendTarget::Publication(receipt) => {
+                    agent.send_owned_data_at(receipt, payload, options, now).0
+                }
+            }
+        };
         let turn = self.finish_turn(None);
         (result, turn)
     }
@@ -621,21 +607,21 @@ impl ActorHandle {
         payload: Vec<u8>,
         options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        let expected_join = {
-            let agent = self.control.agent.borrow();
-            agent
-                .data_publication_state(owner)
-                .map_err(|error| agent_core::ffi::ErrorInfo::from(&error))?;
-            agent_core::ffi::AgentState::from(agent.snapshot()).desired_join_revision
-        };
-        self.queue_data(
-            DataSendTarget::Publication {
-                owner,
-                expected_join,
-            },
-            payload,
-            options,
-        )
+        self.ensure_data_open()?;
+        let receipt = self
+            .control
+            .agent
+            .borrow_mut()
+            .begin_owned_data_send(owner, payload.len(), options.as_ref())
+            .map_err(|error| ErrorInfo::from(&error))?;
+        self.queue_data(DataSendTarget::Publication(receipt), payload, options)
+    }
+
+    fn ensure_data_open(&self) -> Result<(), ErrorInfo> {
+        if !self.control.accepting.get() || self.sender.is_closed() {
+            return Err(ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed"));
+        }
+        Ok(())
     }
 
     fn queue_data(
@@ -644,10 +630,7 @@ impl ActorHandle {
         payload: Vec<u8>,
         options: Option<agent_core::ffi::DataSendOptions>,
     ) -> Result<oneshot::Receiver<Result<(), DataSendError>>, agent_core::ffi::ErrorInfo> {
-        use agent_core::ffi::{ErrorCode, ErrorInfo};
-        if !self.control.accepting.get() || self.sender.is_closed() {
-            return Err(ErrorInfo::new(ErrorCode::Closed, "Data runtime is closed"));
-        }
+        self.ensure_data_open()?;
         let (completion, receiver) = oneshot::channel();
         self.sender
             .try_send(Message::DataSend {
@@ -657,6 +640,18 @@ impl ActorHandle {
                 completion,
             })
             .map_err(|error| match error {
+                MpscTrySendError::Full(Message::DataSend {
+                    target: DataSendTarget::Publication(receipt),
+                    ..
+                }) => {
+                    let info = self
+                        .control
+                        .agent
+                        .borrow_mut()
+                        .owned_data_mailbox_full(receipt);
+                    let _ = self.schedule_core_change();
+                    info
+                }
                 MpscTrySendError::Full(_) => ErrorInfo::new(
                     ErrorCode::CapacityExceeded,
                     "Data operation mailbox is full",
