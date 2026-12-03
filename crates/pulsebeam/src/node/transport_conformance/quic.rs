@@ -239,8 +239,10 @@ async fn witness(ip: IpAddr) -> Result<()> {
             forward(&relay, &upstream, server.local_addr())?;
             match server.try_receive() {
                 Ok(batch) => {
-                    for (target, datagram) in batch.classify(|payload| routes.resolve(payload, now))
-                    {
+                    for datagram in batch.datagrams() {
+                        let Some(target) = routes.resolve(datagram.payload, now) else {
+                            continue;
+                        };
                         match ingress.receive(target, datagram, now, association.is_none()) {
                             Some(Input::Live(handle, packet)) => {
                                 if let Some((current, peer, _, _)) = &mut association

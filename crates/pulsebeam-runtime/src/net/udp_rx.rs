@@ -32,6 +32,25 @@ pub struct RecvPacketBatch {
 }
 
 impl RecvPacketBatch {
+    pub fn single(datagram: ReceivedDatagram<'_>) -> Self {
+        Self::from_datagram(UdpMode::Scalar, datagram)
+    }
+
+    fn from_datagram(mode: UdpMode, datagram: ReceivedDatagram<'_>) -> Self {
+        let len = datagram.payload.len();
+        Self {
+            src: datagram.source,
+            dst: datagram.destination,
+            buf: datagram.payload.to_vec(),
+            stride: len.max(1),
+            len,
+            transport: Transport::Udp(mode),
+            received_at: datagram.received_at,
+            ecn: datagram.ecn,
+            offset: 0,
+        }
+    }
+
     /// Return the populated aggregate, independent of the packet cursor.
     #[inline]
     pub fn data(&self) -> &[u8] {
@@ -113,17 +132,7 @@ pub fn append_udp(out: &mut Vec<RecvPacketBatch>, mode: UdpMode, datagram: Recei
         previous.len = previous.len.saturating_add(len);
         return;
     }
-    out.push(RecvPacketBatch {
-        src: datagram.source,
-        dst: datagram.destination,
-        buf: datagram.payload.to_vec(),
-        stride: len.max(1),
-        len,
-        transport: Transport::Udp(mode),
-        received_at: datagram.received_at,
-        ecn: datagram.ecn,
-        offset: 0,
-    });
+    out.push(RecvPacketBatch::from_datagram(mode, datagram));
 }
 
 #[cfg(test)]

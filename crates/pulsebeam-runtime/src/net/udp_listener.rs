@@ -165,13 +165,8 @@ impl ListenerReceive<'_> {
         self.binding
     }
 
-    pub fn classify<T>(
-        &self,
-        mut classify: impl FnMut(&[u8]) -> Option<T>,
-    ) -> impl Iterator<Item = (T, ReceivedDatagram<'_>)> {
-        self.batch
-            .iter()
-            .filter_map(move |datagram| classify(datagram.payload).map(|class| (class, datagram)))
+    pub fn datagrams(&self) -> impl Iterator<Item = ReceivedDatagram<'_>> {
+        self.batch.iter()
     }
 }
 

@@ -1,8 +1,10 @@
 use arrayvec::ArrayVec;
+#[cfg(test)]
 use pulsebeam_runtime::net;
 
+#[cfg(test)]
+use crate::entity::ConnectionId;
 use crate::{
-    entity::ConnectionId,
     ice_aliases::{IceAliases, Target as IceTarget},
     route::{NodeTransportAddress, TransportRoute},
 };
@@ -318,27 +320,18 @@ impl Demuxer {
         self.resolve(batch).map(|(address, _)| address)
     }
 
+    #[cfg(test)]
     pub(super) fn resolve(
         &mut self,
         batch: &net::RecvPacketBatch,
     ) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
         let src = batch.src;
-        #[cfg(test)]
-        {
-            self.work.stun_sniffs = self.work.stun_sniffs.saturating_add(1);
-        }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("stun_sniffs", 1);
+        self.work.stun_sniffs = self.work.stun_sniffs.saturating_add(1);
         if !pulsebeam_steer::stun::is_stun(batch.data()) {
             return self.cached(src).map(|address| (address, None));
         }
 
-        #[cfg(test)]
-        {
-            self.work.stun_parses = self.work.stun_parses.saturating_add(1);
-        }
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::record_routing_work("stun_parses", 1);
+        self.work.stun_parses = self.work.stun_parses.saturating_add(1);
         if let Some(aliases) = &self.aliases {
             return match aliases.resolve(self.cluster_id, self.node_id, batch.data()) {
                 Ok(Some(target)) => Some((target.address, Some(target.connection))),
@@ -346,10 +339,7 @@ impl Demuxer {
                 Err(()) => None,
             };
         }
-        #[cfg(test)]
-        return self.legacy_bootstrap(batch).map(|address| (address, None));
-        #[cfg(not(test))]
-        None
+        self.legacy_bootstrap(batch).map(|address| (address, None))
     }
 
     #[cfg(test)]
@@ -387,7 +377,7 @@ impl Demuxer {
         }
     }
 
-    fn cached(&mut self, src: SocketAddr) -> Option<NodeTransportAddress> {
+    pub(super) fn cached(&mut self, src: SocketAddr) -> Option<NodeTransportAddress> {
         let address = self.addr_map.get(&src).map(|entry| entry.address)?;
         self.touch(src);
         Some(address)
@@ -581,10 +571,14 @@ mod tests {
 
     #[test]
     fn named_stale_alias_cannot_use_the_authenticated_tuple() {
+        use crate::shard::socket_ingress::{UdpDestination, classify_udp};
+
         let aliases = IceAliases::new();
         let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
         let mut demux = Demuxer::new();
-        demux.set_ice_aliases(aliases);
+        demux.set_ice_aliases(aliases.clone());
+        let classify =
+            |payload| classify_udp(payload, |payload| aliases.resolve(0, 0, payload), |_| None);
         let client = src(1234);
         let (_, address) = address(1);
         let target = IceTarget {
@@ -599,14 +593,15 @@ mod tests {
         let media = batch(client, vec![0x80, 0x60, 0, 1]);
 
         assert_eq!(
-            demux.resolve(&packet),
-            Some((address, Some(target.connection)))
+            classify(packet.data()),
+            Some(UdpDestination::Ice(Some(target)))
         );
         assert_eq!(demux.resolve(&media), None);
         demux.authenticate(client, address);
         assert_eq!(demux.resolve(&media), Some((address, None)));
         writer.retire(address, now);
-        assert_eq!(demux.resolve(&packet), None);
+        assert_eq!(classify(packet.data()), None);
+        assert_eq!(demux.cached(client), Some(address));
     }
 
     #[test]

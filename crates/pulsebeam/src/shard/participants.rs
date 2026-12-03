@@ -7,6 +7,7 @@ use pulsebeam_proto::data_control::{
     publisher_observation::Record as PublisherRecord,
     subscriber_observation::Record as SubscriberRecord,
 };
+#[cfg(test)]
 use pulsebeam_runtime::net::RecvPacketBatch;
 use slotmap::SlotMap;
 
@@ -594,11 +595,16 @@ impl ParticipantRegistry {
         self.demuxer.set_ice_aliases(aliases);
     }
 
+    #[cfg(test)]
     pub(super) fn demux(
         &mut self,
         batch: &RecvPacketBatch,
     ) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
         self.demuxer.resolve(batch)
+    }
+
+    pub(super) fn resolve_udp_tuple(&mut self, source: SocketAddr) -> Option<NodeTransportAddress> {
+        self.demuxer.cached(source)
     }
 
     pub(super) fn accepts_tcp_bootstrap(

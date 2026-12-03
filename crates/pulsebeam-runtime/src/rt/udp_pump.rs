@@ -103,7 +103,7 @@ mod tests {
 
     impl UdpIngress for Observe {
         fn receive(&mut self, batch: ListenerReceive<'_>) {
-            for (_, packet) in batch.classify(|_| Some(())) {
+            for packet in batch.datagrams() {
                 let _ = self.0.try_send(packet.payload.to_vec());
             }
         }

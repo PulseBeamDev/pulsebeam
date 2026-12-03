@@ -929,7 +929,10 @@ impl ShardWorker {
                 };
                 received = received.saturating_add(1);
                 match packet {
-                    SocketPacket::Rtc(batch) => self.core.on_udp_batch_routed(batch, &self.router),
+                    SocketPacket::Rtc(batch) => self.core.on_socket_udp(batch, None, &self.router),
+                    SocketPacket::Ice(target, batch) => {
+                        self.core.on_socket_udp(batch, Some(target), &self.router);
+                    }
                     SocketPacket::Native(target, datagram) => {
                         let shard = target.shard();
                         if shard != self.router.shard_id {
@@ -1080,7 +1083,9 @@ mod tests {
             ecn: Some(pulsebeam_udp::Ecn::Ect1),
         };
         let routes = QuicRoutes::new();
-        let classify = |payload: &[u8]| classify_udp(payload, |bytes| routes.resolve(bytes, now));
+        let classify = |payload: &[u8]| {
+            classify_udp(payload, |_| Ok(None), |bytes| routes.resolve(bytes, now))
+        };
         assert_eq!(classify(peer.payload), Some(UdpDestination::Rtc));
         for short in [
             &[][..],

@@ -1085,7 +1085,11 @@ impl NodeBuilder {
                 let (output, receiver) = mailbox::bounded(const {
                     core::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
                 });
-                let classifier = Classifier::new(quic.as_ref().map(|_| quic_routes.clone()), output);
+                let classifier = Classifier::new(
+                    quic.as_ref().map(|_| quic_routes.clone()),
+                    ice_aliases.clone(),
+                    output,
+                );
                 let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
                 let socket_id = shard_count.checked_add(shard_idx).context("socket service identity exhausted")?;
                 shard_executor.spawn_on(socket_id, worker, move |startup| {
