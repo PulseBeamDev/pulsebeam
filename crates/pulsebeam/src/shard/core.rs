@@ -573,6 +573,23 @@ impl ShardCore {
         self.execution.registry.resolve_transport(transport)
     }
 
+    pub(super) fn take_quic_fabric_changes(
+        &mut self,
+        receiver: ParticipantHandle,
+    ) -> super::participants::QuicFabricChanges {
+        self.execution.registry.take_quic_fabric_changes(receiver)
+    }
+
+    pub(super) fn quic_receiver_interest_changed(
+        &mut self,
+        receiver: ParticipantHandle,
+        publication: crate::entity::PublicationKey,
+    ) {
+        self.execution
+            .registry
+            .quic_fabric_changed(receiver, publication);
+    }
+
     pub(super) fn install_quic_data_source(
         &mut self,
         publisher: ParticipantHandle,
@@ -595,6 +612,8 @@ impl ShardCore {
         })();
         if result.is_none() {
             runtime.retire_track(publication);
+        } else {
+            self.execution.notify_quic_fabric_change(track, publication);
         }
         result
     }
@@ -660,6 +679,8 @@ impl ShardCore {
         })();
         if result.is_none() {
             runtime.retire_track(publication);
+        } else {
+            self.execution.notify_quic_fabric_change(track, publication);
         }
         result
     }
@@ -680,9 +701,19 @@ impl ShardCore {
         association: std::num::NonZeroU64,
         enabled: bool,
     ) -> bool {
-        self.execution
+        let execution = &mut self.execution;
+        if !execution
             .runtime
             .set_quic_media_binding(source, association, enabled)
+        {
+            return false;
+        }
+        if let Some(track) = execution.runtime.fabric_source_track(source)
+            && let Some(publication) = execution.runtime.publication_id(track)
+        {
+            execution.notify_quic_fabric_change(track, publication);
+        }
+        true
     }
 
     pub(super) fn ingest_quic_sender_report(
@@ -727,6 +758,7 @@ impl ShardCore {
     pub(super) fn retire_quic_publication(&mut self, publication: crate::entity::PublicationKey) {
         let execution = &mut self.execution;
         if let Some(track) = execution.runtime.track_handle(publication) {
+            execution.notify_quic_fabric_change(track, publication);
             execution.plans.remove(track);
             execution.runtime.retire_track(publication);
         }
@@ -966,7 +998,7 @@ impl ShardCore {
         Some(branch)
     }
 
-    pub(super) fn retire_quic_data_branch(
+    pub(super) fn retire_quic_receiver_branch(
         &mut self,
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
@@ -2352,25 +2384,32 @@ impl ShardExecution {
         Some(installed)
     }
 
+    fn notify_quic_fabric_change(
+        &mut self,
+        track: crate::keys::TrackHandle,
+        publication: crate::entity::PublicationKey,
+    ) {
+        if let Some(plan) = self.plans.get(track) {
+            for &member in &plan.local {
+                self.registry.quic_fabric_changed(member, publication);
+            }
+        }
+    }
+
     fn wake_installed_fabric_receivers(
         &mut self,
         track: crate::keys::TrackHandle,
         publication: crate::entity::PublicationKey,
     ) {
         if publication.kind() != crate::entity::TrackKind::Data {
-            if let Some(plan) = self.plans.get(track) {
-                for &member in &plan.local {
-                    self.registry.wake_quic(member);
-                }
-            }
             self.bind_installed_fabric_rtp_receivers(track, publication);
         } else if let Some(plan) = self.plans.get(track) {
-            for member in &plan.local {
-                if !self.registry.wake_quic(*member)
-                    && let Some(receiver) = self.registry.resolve_mut(*member)
+            for &member in &plan.local {
+                if !self.registry.quic_fabric_changed(member, publication)
+                    && let Some(receiver) = self.registry.resolve_mut(member)
                 {
                     receiver.wake_fabric_receiver(publication);
-                    self.dirty.mark(*member, receiver);
+                    self.dirty.mark(member, receiver);
                 }
             }
         }
@@ -3083,7 +3122,14 @@ impl ShardExecution {
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
-                self.runtime.retire_fabric_route(*address);
+                self.runtime
+                    .retire_fabric_route(*address, |track, publication| {
+                        if let Some(plan) = self.plans.get(track) {
+                            for &member in &plan.local {
+                                self.registry.quic_fabric_changed(member, publication);
+                            }
+                        }
+                    });
             }
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
                 self.registry.retire_transport(*address);
@@ -3327,7 +3373,13 @@ impl ShardExecution {
 
     fn retire_rtp_sources(&mut self, sources: &[FabricSourceHandle]) {
         for &source in sources {
-            self.runtime.retire_fabric_source(source);
+            let track = self.runtime.fabric_source_track(source);
+            if self.runtime.retire_fabric_source(source)
+                && let Some(track) = track
+                && let Some(publication) = self.runtime.publication_id(track)
+            {
+                self.notify_quic_fabric_change(track, publication);
+            }
         }
     }
 
@@ -3431,14 +3483,17 @@ impl ShardExecution {
             // queued before the controller observes that cutoff is stale.
             return 0;
         };
+        if let Some(plan) = &operation.plan {
+            debug_assert!(plan.is_valid());
+            if !plan.has_exact_compilation() {
+                tracing::warn!("ignored a plan whose compiled destinations do not match");
+                return 0;
+            }
+        }
         let previous = self.has_planned_subscribers(track_handle);
+        self.notify_quic_fabric_change(track_handle, operation.publication_id);
         let cost = match &operation.plan {
             Some(plan) => {
-                debug_assert!(plan.is_valid());
-                if !plan.has_exact_compilation() {
-                    tracing::warn!("ignored a plan whose compiled destinations do not match");
-                    return 0;
-                }
                 let local: Vec<_> = plan
                     .local
                     .iter()
@@ -3448,9 +3503,6 @@ impl ShardExecution {
                         handle
                     })
                     .collect();
-                for &member in &local {
-                    self.registry.wake_quic(member);
-                }
                 self.plans.insert(
                     track_handle,
                     crate::shard::router::InstalledTrackPlan {
@@ -3511,7 +3563,9 @@ impl ShardExecution {
             return;
         };
         for destination in plan.local.clone() {
-            if self.rebind_registered_whep(destination, track, publication) {
+            if self.registry.quic_fabric_changed(destination, publication)
+                || self.rebind_registered_whep(destination, track, publication)
+            {
                 continue;
             }
             let Some(receiver) = self.registry.resolve_mut(destination) else {
@@ -4136,6 +4190,7 @@ impl ShardExecution {
                 .publish_reserved_data_source(pending.track, publisher, attached)
         {
             track.set_reverse(None);
+            self.notify_quic_fabric_change(pending.track, track.id());
             self.pipeline
                 .push_shard_event(ShardEvent::TrackPublished(track));
         } else {

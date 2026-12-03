@@ -1,16 +1,10 @@
-# Shard-Owned Work-Stealing Dataplane
+# Dataplane ownership
 
-Read `docs/naming.md` before adding or renaming identities, lookup types,
-shard-local references, or routing destinations.
+Read [the ownership contract](docs/shard-owned-dataplane.md) before changing execution, routing, fanout, or packet movement. Follow [the identity conventions](docs/naming.md) when introducing a capability, wire token, local handle, or transport address.
 
-Read `docs/shard-owned-dataplane.md` before changing dataplane ownership, scheduling, routing, fanout, packet movement, metrics, or cross-shard coordination.
-
-* **The shard is the unit of mutable dataplane ownership.** A shard owns its ingress, participant and transport state, routing, fanout, packet state, and egress. Ownership does not belong to a worker thread or CPU core.
-* **Workers are execution resources.** A worker executes many shards, and runnable shards may be stolen or migrated. A shard must never execute concurrently on multiple workers.
-* **Placement is an optimization, not a correctness boundary.** The placement controller should best-effort colocate communicating work, but correctness must hold under any valid placement.
-* **Preserve locality rather than banning shared memory.** Atomics and shared immutable state are appropriate when their access pattern has bounded coherence cost. Reject packet-rate cross-core writes or RMWs, false sharing, shared refcount churn, global serialization, and other designs that make hot cache lines bounce between cores.
-* **Memory ordering and cache coherence are separate concerns.** `Relaxed` may reduce ordering constraints but does not make a contended cache line local.
-* **Several atomics are not a snapshot.** When fields must agree, publish or transfer one complete immutable value rather than reconstructing state from independently changing atomics.
-* **Cross-shard coordination must stay bounded and non-blocking.** Transfer owned work or values; do not make one shard synchronously wait for another.
-* **Anything crossing a node boundary is a materialized value, never a node-local memory handle.**
-* `clippy.toml` is a review boundary for dangerous primitives, not a claim that those primitives are universally forbidden. Any exception must preserve the ownership and coherence invariants above.
+* Runtime owns worker execution, runnable addresses, and physical network submission. Placement does not confer authority. Never run the same state owner on two workers.
+* Fabric owns retained media, branch cursors and handoff settlement. Use exact Fabric identities at this boundary, not participant handles or compiled routes. Protocol drivers own framing and delivery admission.
+* The controller owns identity, authorization, replacement and signaling. Existing shard code still applies topology and adapts legacy routes. Do not add another route planner, subscriber cache, or packet store there.
+* Install and withdraw bindings on resource and source lifecycle events. An output poll may service installed work; it must not install a missing subscription.
+* Cross-owner work transfers owned values through bounded, non-blocking paths. Node-local handles never appear on the wire.
+* Preserve locality. A relaxed atomic still contends if unrelated workers write the same cache line. Use coherent snapshots for state whose fields must agree; justify narrow lint exceptions with the access pattern.

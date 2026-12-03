@@ -223,7 +223,11 @@ py_test(
     data = [
         "//:Cargo.lock",
         "//crates/pulsebeam:Cargo.toml",
+        "//crates/pulsebeam:src/route/fabric.rs",
+        "//crates/pulsebeam:src/shard/quic/receivers.rs",
         "//crates/pulsebeam-fabric:Cargo.toml",
+        "//crates/pulsebeam-fabric:src/lib.rs",
+        "//crates/pulsebeam-fabric:src/remote.rs",
         "//crates/pulsebeam-runtime:Cargo.toml",
     ],
 )

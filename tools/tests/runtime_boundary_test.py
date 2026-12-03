@@ -40,6 +40,26 @@ class RuntimeBoundaryTests(unittest.TestCase):
             "dependencies": manifest("pulsebeam-fabric")["dependencies"],
         })))
 
+    def test_live_and_standalone_delivery_use_fabric_retention(self):
+        owner = CRATES / "pulsebeam-fabric" / "src"
+        local = (owner / "lib.rs").read_text()
+        remote = (owner / "remote.rs").read_text()
+        edge = (CRATES / "pulsebeam" / "src/route/fabric.rs").read_text()
+        self.assertIn("pulsebeam_fabric::media::fanout", edge)
+        self.assertNotIn("mod local;", edge)
+        self.assertIn("Retained<Image<P>>", local)
+        self.assertNotIn("LocalBuffer", local + remote)
+        self.assertNotIn("PreparedTx", local + remote)
+
+    def test_quic_reconciles_bindings_on_lifecycle_not_output(self):
+        path = CRATES / "pulsebeam" / "src/shard/quic/receivers.rs"
+        source = path.read_text()
+        owner, output = source.split("fn poll_data_output(", 1)
+        self.assertIn("fn apply_fabric_receiver_changes(", owner)
+        self.assertIn("subscriber.reconcile_branch(", owner)
+        self.assertNotIn(".install_quic_data_branch(", output)
+        self.assertNotIn(".install_quic_rtp_branch(", output)
+
     def test_workspace_does_not_resolve_retired_noq_backend(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         noq = [pkg["name"] for pkg in lock["package"]

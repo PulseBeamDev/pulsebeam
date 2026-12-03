@@ -40,7 +40,11 @@ use crate::{
     },
     route::fabric::local::{DataWrite, Emission, OutputEvidence, PacketView, RepairRequest},
     rtp::fabric_egress::timeline,
-    shard::{core::ShardCore, router::FabricLocalBranch},
+    shard::{
+        core::ShardCore,
+        participants::{ParticipantHandle, QuicFabricChanges},
+        router::FabricLocalBranch,
+    },
     track::Track,
 };
 
@@ -61,6 +65,67 @@ struct Subscriber {
     branch: Option<FabricLocalBranch>,
     execution: ReceiverExecution,
     sequence: u64,
+}
+
+impl Subscriber {
+    fn withdraw_branch(&mut self, receiver: Option<ParticipantHandle>, core: &mut ShardCore) {
+        match &mut self.payload {
+            SubscriberPayload::Data { wire, .. } => wire.discard(),
+            SubscriberPayload::Rtp(output) => {
+                output.wire.discard();
+                output.dd.lose_context();
+                output.pending_report = None;
+            }
+        }
+        if let Some((branch, receiver)) = self.branch.take().zip(receiver) {
+            core.retire_quic_receiver_branch(branch, receiver);
+        }
+        self.execution.ready = false;
+    }
+
+    fn reconcile_branch(
+        &mut self,
+        reference: u64,
+        receiver: ParticipantHandle,
+        core: &mut ShardCore,
+    ) {
+        if let Some(branch) = self.branch {
+            if self.execution.enabled && core.quic_rtp_branch_live(branch, receiver) {
+                return;
+            }
+            self.withdraw_branch(Some(receiver), core);
+        }
+        if !self.execution.enabled {
+            return;
+        }
+        self.branch = match (&self.payload, self.binding) {
+            (SubscriberPayload::Data { endpoint, .. }, PayloadBinding::Data(binding)) => core
+                .install_quic_data_branch(
+                    receiver,
+                    self.execution.source,
+                    *endpoint,
+                    (binding.format.delivery() == Delivery::Reliable)
+                        .then_some((reference, self.owned)),
+                    self.emission,
+                ),
+            (SubscriberPayload::Rtp(_), PayloadBinding::Rtp { .. }) => core
+                .install_quic_rtp_branch(
+                    receiver,
+                    self.execution.source,
+                    self.emission,
+                    self.target,
+                ),
+            _ => None,
+        };
+        if let Some(branch) = self.branch {
+            if matches!(&self.payload, SubscriberPayload::Rtp(output)
+                if output.profile == Profile::H264 || self.target.is_some() || output.await_whole_entry)
+            {
+                core.request_quic_receiver_refresh(receiver, branch);
+            }
+            self.execution.ready = true;
+        }
+    }
 }
 
 enum SubscriberPayload {
@@ -582,22 +647,15 @@ impl Installed {
                 subscriber.sequence = sequence;
                 subscriber.execution.enabled = policy.enabled;
                 if !policy.enabled || target_changed {
-                    match &mut subscriber.payload {
-                        SubscriberPayload::Data { wire, .. } => wire.discard(),
-                        SubscriberPayload::Rtp(output) => {
-                            output.wire.discard();
-                            output.dd.lose_context();
-                            output.await_whole_entry |= leaving_filtered;
-                        }
+                    if let SubscriberPayload::Rtp(output) = &mut subscriber.payload {
+                        output.await_whole_entry |= leaving_filtered;
                     }
-                    if let Some((branch, receiver)) = subscriber
-                        .branch
-                        .take()
-                        .zip(core.quic_owner_handle(self.transport))
-                    {
-                        core.retire_quic_data_branch(branch, receiver);
+                    let receiver = core.quic_owner_handle(self.transport);
+                    let had_branch = subscriber.branch.is_some();
+                    subscriber.withdraw_branch(receiver, core);
+                    if had_branch && let Some(receiver) = receiver {
+                        core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
                     }
-                    subscriber.execution.ready = false;
                 }
             }
             ReceiverPreparation::Waiting(_) => return Err(ExecutionFailureKind::Unsupported.into()),
@@ -605,8 +663,11 @@ impl Installed {
         let subscriber = self
             .subscribers
             .owned
-            .get(&reference)
+            .get_mut(&reference)
             .ok_or(ExecutionFailureKind::Internal)?;
+        if let Some(receiver) = core.quic_owner_handle(self.transport) {
+            subscriber.reconcile_branch(reference, receiver, core);
+        }
         events.push_back(ShardEvent::OwnedSubscriptionSet {
             connection_id: self.connection,
             request: crate::control::topology::OwnedSubscription {
@@ -637,7 +698,8 @@ impl Installed {
             .branch
             .zip(core.quic_owner_handle(self.transport))
         {
-            core.retire_quic_data_branch(branch, receiver);
+            core.retire_quic_receiver_branch(branch, receiver);
+            core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
         }
         fence(self, core);
         events.push_back(ShardEvent::OwnedSubscriptionRemoved {
@@ -662,7 +724,7 @@ impl Installed {
                 .values()
                 .filter_map(|subscriber| subscriber.branch)
             {
-                core.retire_quic_data_branch(branch, receiver);
+                core.retire_quic_receiver_branch(branch, receiver);
             }
         }
     }
@@ -711,6 +773,42 @@ impl Installed {
             })
     }
 
+    pub(super) fn apply_fabric_receiver_changes(
+        &mut self,
+        association: NonZeroU64,
+        core: &mut ShardCore,
+    ) -> bool {
+        let Some(receiver) = core.quic_owner_handle(self.transport) else {
+            return false;
+        };
+        let changes = core.take_quic_fabric_changes(receiver);
+        if matches!(changes, QuicFabricChanges::Idle) {
+            return true;
+        }
+        if self.output_revision(association, core).is_none() {
+            return false;
+        }
+        for (&reference, subscriber) in &mut self.subscribers.owned {
+            if !changes.includes(subscriber.execution.source) {
+                continue;
+            }
+            let ready = subscriber.execution.ready;
+            subscriber.reconcile_branch(reference, receiver, core);
+            if ready != subscriber.execution.ready
+                && !self
+                    .handoff
+                    .fact(Fact::Resource(ResourceObservation::Receiver {
+                        binding: reference,
+                        execution: subscriber.execution,
+                    }))
+            {
+                self.failed = true;
+                return false;
+            }
+        }
+        true
+    }
+
     /// Commit the Fabric handoff only after quiche admits every frame.
     pub(super) fn poll_data_output(
         &mut self,
@@ -730,65 +828,6 @@ impl Installed {
         for (&reference, subscriber) in &mut subscribers.owned {
             if !subscriber.execution.enabled {
                 continue;
-            }
-            if let SubscriberPayload::Rtp(output) = &mut subscriber.payload
-                && let Some(branch) = subscriber.branch
-                && !core.quic_rtp_branch_live(branch, receiver)
-            {
-                subscriber.branch = None;
-                subscriber.execution.ready = false;
-                output.wire.discard();
-                output.dd.lose_context();
-                output.pending_report = None;
-                if !self
-                    .handoff
-                    .fact(Fact::Resource(ResourceObservation::Receiver {
-                        binding: reference,
-                        execution: subscriber.execution,
-                    }))
-                {
-                    self.failed = true;
-                    return true;
-                }
-            }
-            if subscriber.branch.is_none() {
-                subscriber.branch = match (&subscriber.payload, subscriber.binding) {
-                    (SubscriberPayload::Data { endpoint, .. }, PayloadBinding::Data(binding)) => {
-                        core.install_quic_data_branch(
-                            receiver,
-                            subscriber.execution.source,
-                            *endpoint,
-                            (binding.format.delivery() == Delivery::Reliable)
-                                .then_some((reference, subscriber.owned)),
-                            subscriber.emission,
-                        )
-                    }
-                    (SubscriberPayload::Rtp(_), PayloadBinding::Rtp { .. }) => core
-                        .install_quic_rtp_branch(
-                            receiver,
-                            subscriber.execution.source,
-                            subscriber.emission,
-                            subscriber.target,
-                        ),
-                    _ => None,
-                };
-                if let Some(branch) = subscriber.branch {
-                    if matches!(&subscriber.payload, SubscriberPayload::Rtp(output) if output.profile == Profile::H264 || subscriber.target.is_some() || output.await_whole_entry)
-                    {
-                        core.request_quic_receiver_refresh(receiver, branch);
-                    }
-                    subscriber.execution.ready = true;
-                    if !self
-                        .handoff
-                        .fact(Fact::Resource(ResourceObservation::Receiver {
-                            binding: reference,
-                            execution: subscriber.execution,
-                        }))
-                    {
-                        self.failed = true;
-                        return true;
-                    }
-                }
             }
             let Some(branch) = subscriber.branch else {
                 continue;
@@ -907,5 +946,149 @@ impl Installed {
             }
         }
         retry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        clock::WallAnchor,
+        control::native::handoff,
+        entity::{ConnectionId, ParticipantId, TrackKind as PublicationKind},
+        id::ShardId,
+        participant::data_fabric::{QuicInstallation, SubscriberLease},
+        route::{NodeTransportAddress, TransportRoute},
+        shard::participants::QuicGrant,
+        shard_update::{TrackPlan, TrackPlanUpdate, new_shard_update},
+    };
+    use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
+    use pulsebeam_proto::data_endpoint::{DATA_V1, Format};
+    use pulsebeam_queue as mailbox;
+    use std::{num::NonZeroUsize, time::SystemTime};
+
+    #[test]
+    fn data_subscription_follows_plan_lifecycle_without_polling_output() {
+        let shard = ShardId::new(0);
+        let now = Instant::now();
+        let (_updates, reader) = new_shard_update(shard);
+        let mut core = ShardCore::new(
+            shard,
+            8,
+            1,
+            WallAnchor::new(SystemTime::UNIX_EPOCH, now),
+            reader,
+        );
+        let publisher = ConnectionId::from_bytes([1; 16]);
+        let receiver = ConnectionId::from_bytes([2; 16]);
+        let publisher_transport = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
+        let receiver_transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        let publisher_serial = NonZeroU64::MIN;
+        let receiver_serial = NonZeroU64::new(2).unwrap();
+        let grant = QuicGrant {
+            expiry: AuthorizationExpiry::from_unix_seconds(100),
+            revision: 1,
+        };
+        assert!(core.register_quic_owner(publisher, publisher_transport, publisher_serial, grant));
+        assert!(core.register_quic_owner(receiver, receiver_transport, receiver_serial, grant));
+        let publisher_handle = core.quic_owner_handle(publisher_transport).unwrap();
+        let receiver_handle = core.quic_owner_handle(receiver_transport).unwrap();
+        let publication = publisher.fixture_publication(PublicationKind::Data, "records");
+        let binding = DataBinding {
+            id: NonZeroU16::MIN,
+            incarnation: NonZeroU64::MIN,
+            format: Format::negotiate(Some(DATA_V1), Delivery::Reliable).unwrap(),
+            record_dd: false,
+        };
+        let (_, source) = core
+            .install_quic_data_source(
+                publisher_handle,
+                publication,
+                QuicInstallation {
+                    association: publisher_serial,
+                    binding,
+                },
+                None,
+                Emission::DATA,
+            )
+            .unwrap();
+        let (wire, emission) = FramedOutput::data(FabricOffer::CURRENT, binding).unwrap();
+        let endpoint = SubscriberBinding {
+            source,
+            branch: binding.incarnation,
+        };
+        let room = ProjectRoomKey::fixture(RoomId::new("stage").unwrap());
+        let (wakes, _woken) = mailbox::bounded(NonZeroUsize::MIN);
+        let (mut controller, endpoint_handoff) = handoff::pair(receiver, wakes);
+        let mut installed = Installed::new(
+            receiver,
+            ParticipantId::new("reader").unwrap(),
+            receiver_transport,
+            room.into(),
+            Box::new(endpoint_handoff),
+        );
+        let reference = 7;
+        let mut resource = Subscriber {
+            owned: reference,
+            binding: PayloadBinding::Data(binding),
+            source_room: room,
+            target: None,
+            payload: SubscriberPayload::Data {
+                endpoint,
+                capture_clock: None,
+                wire: Box::new(wire),
+            },
+            emission,
+            branch: None,
+            execution: ReceiverExecution {
+                source: publication,
+                enabled: true,
+                ready: false,
+                failed: false,
+            },
+            sequence: 1,
+        };
+        resource.reconcile_branch(reference, receiver_handle, &mut core);
+        assert!(resource.branch.is_none());
+        installed.subscribers.owned.insert(reference, resource);
+
+        let plan = TrackPlanUpdate {
+            publication_id: publication,
+            plan: Some(TrackPlan::new([receiver], [], None)),
+        };
+        assert_eq!(core.quic_execution().apply_plan(&plan), 1);
+        assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
+        let branch = installed.subscribers.owned[&reference].branch.unwrap();
+        let lease = SubscriberLease {
+            owned: reference,
+            branch,
+            endpoint,
+        };
+        assert!(core.quic_execution().quic_receiver_output_live(
+            receiver_handle,
+            branch,
+            Some(lease)
+        ));
+        assert!(
+            matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && execution.ready)
+        );
+
+        core.quic_execution().apply_plan(&plan);
+        assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
+        assert_eq!(installed.subscribers.owned[&reference].branch, Some(branch));
+        assert!(controller.fact().is_none());
+
+        core.quic_execution()
+            .apply_plan(&TrackPlanUpdate { plan: None, ..plan });
+        assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
+        assert!(installed.subscribers.owned[&reference].branch.is_none());
+        assert!(!core.quic_execution().quic_receiver_output_live(
+            receiver_handle,
+            branch,
+            Some(lease)
+        ));
+        assert!(
+            matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && !execution.ready)
+        );
     }
 }

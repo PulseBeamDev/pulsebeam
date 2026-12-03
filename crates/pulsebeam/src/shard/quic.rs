@@ -538,6 +538,13 @@ impl QuicShard {
             link.redeeming = false;
             session.response = Some(response);
         }
+        if !port.is_closing()
+            && session.admitted
+            && let Some(installed) = session.installed.as_mut()
+            && !installed.apply_fabric_receiver_changes(session.serial, core)
+        {
+            port.close();
+        }
         port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
         let transport_now = std::time::Instant::now();
         let (mut reply, mut again, mut app_deadline) = (None, false, None);

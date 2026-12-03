@@ -1,285 +1,80 @@
-# Dataplane Execution and Ownership
-
-PulseBeam uses a **shard-owned dataplane** with runtime-managed execution.
-
-It borrows the discipline of thread-per-core systems: partition hot state,
-preserve locality and avoid cross-core synchronization on the packet path.
-It is not a strict thread-per-core architecture.
-
-Each data worker runs a local runtime. The node pins the shard service to its
-initial worker. Independently registered connection drivers can move at a
-quiescent poll boundary without moving the shared socket service.
-
-The design goal is:
-
-> Scale across many cores without making packet processing depend on cache-line contention, global serialization, or another core making progress.
-
-## Ownership model
-
-A shard owns its ingress routes, shared socket submission, and the applied
-routing and fanout state assigned to it. A registered RTC connection owns its
-protocol engine and timers; a registered native QUIC association owns its
-connection engine and session together. Regional forwarding has its own owner.
-The shard dispatches to the installed owner by exact identity; it does not take
-back the protocol engine when that owner runs on another worker.
-
-Workers are **execution resources**, not ownership domains. At most one worker
-executes each registered service at a time. A runnable keeps its logical identity
-when it moves. Correctness must not depend on whether communicating owners run on
-the same worker.
-
-## Runtime execution and movement
-
-`pulsebeam-runtime` owns worker runtimes, task lifecycle, readiness and timers.
-The SFU supplies budgeted logic, identities, queues and deadlines. Simulation
-drives the same worker loop in separate local task scopes on the virtual runtime.
-
-Nodes admit against the application registry. Placement changes are explicit
-runtime requests, not a side effect of observing load. Socket services stay
-pinned; a movable runnable carries application state, not a socket or
-worker-local registry. Work remains budgeted so a hot service does not starve
-other services on that worker.
-
-Before transfer, the runtime reserves destination capacity and retains the
-source slot for rollback. Handoff drops reactor-bound runtime waits and
-re-arms them at the destination against the original deadlines. Failed
-installation permits one rollback; failed restoration stops the node.
-Shutdown fences new moves and joins resident and queued work.
-
-## Shared memory is not the enemy
-
-The architecture does **not** prohibit atomics or shared memory.
-
-The relevant question is:
-
-> What cache-coherence traffic does this access pattern create when PulseBeam runs across many busy cores?
-
-On a coherent multiprocessor, many cores can cheaply hold a stable cache line for reading. Problems arise when cores repeatedly write or perform read-modify-write operations against the same line and ownership of that line must continually move between cores.
-
-The cost comes from the access pattern, not from the Rust type name.
-
-`Relaxed` atomic ordering does not change that fact. It relaxes memory-order constraints; it does not disable cache coherence or make a contended RMW local.
-
-### Usually good shapes
-
-Examples include:
-
-* shard-local mutable state;
-* worker-local mutable state;
-* independent counters with a single hot writer;
-* immutable data shared by readers;
-* one-writer, read-mostly state published at control rate;
-* complete immutable snapshots replaced infrequently;
-* scheduler atomics whose contention is bounded and off the packet hot path; and
-* statistics aggregated outside packet-rate processing.
-
-### Suspicious shapes
-
-Review carefully when a design introduces:
-
-* several cores repeatedly writing the same cache line;
-* packet-rate atomic RMWs against shared counters;
-* global registries touched for every packet;
-* locks shared by otherwise independent shards;
-* shared reference counts whose increments or decrements occur on different busy cores;
-* false sharing between independently owned hot fields;
-* queues whose producer and consumer continuously contend on the same control line; or
-* a central synchronization point whose cost increases with core count.
-
-These are not forbidden because they contain an atomic or lock. They are dangerous because they can convert independent packet processing into coherence traffic and tail-latency stalls.
-
-## Atomics
-
-Atomics are appropriate when the state genuinely has atomic semantics and the coherence pattern is acceptable.
-
-Good examples include an independent:
-
-* flag;
-* counter;
-* monotonic value;
-* generation;
-* scheduler state word; or
-* complete state machine encoded in one atomic value.
-
-Several atomics loaded independently do not form a coherent snapshot.
-
-For example:
-
-```text
-codec_state.load()
-bitrate.load()
-decode_targets.load()
-```
-
-may observe values from three different logical moments.
-
-If a consumer requires those fields to agree, the state should instead cross the boundary as one coherent value:
-
-```text
-StreamSnapshot {
-    codec_state,
-    bitrate,
-    decode_targets,
-}
-```
-
-The publication mechanism may itself use an atomic or shared pointer. The important property is that readers observe one complete version.
-
-## Cross-shard communication
-
-Mutable packet runtime stays shard-owned.
-
-When one shard needs another shard to do work, communicate through an owned message or another explicit bounded handoff.
-
-A shard must not synchronously wait for another shard to make progress.
-
-Cross-shard lanes must therefore have defined behavior when capacity is exhausted. Packet-path code must not turn queue pressure into an unbounded wait.
-
-The exact policy may vary by lane—drop, replace, coalesce, retry from control state, or another bounded mechanism—but blocking a worker on peer-shard progress is not an acceptable default.
-
-## Packet ownership
-
-Cross-shard packet movement must not accidentally introduce a packet-rate coherence channel.
-
-In particular, shared reference counting deserves scrutiny when allocation happens on one worker and the last reference may be released repeatedly from another. The payload bytes may be immutable while the reference-count cache line is still mutable.
-
-Prefer ownership transfer or destination-owned storage when that avoids hot cross-core lifetime bookkeeping.
-
-This is a performance rule, not a dogma that every byte must always be copied. An alternative is acceptable when its lifetime and access pattern demonstrably keep coherence traffic bounded.
-
-The invariant is:
-
-> Moving packets between shards must not make unrelated workers continuously fight over shared mutable metadata.
-
-## Metrics and observations
-
-Observability must not create a hidden shared packet path.
-
-Packet-rate measurements should normally accumulate in shard-local or otherwise non-contended state.
-
-Aggregation, publication, rendering, and global observation should happen at a lower rate using snapshots, messages, or other bounded publication mechanisms.
-
-A metrics implementation that causes every shard to mutate the same registry or cache lines can violate the dataplane architecture even though metrics are not logically part of forwarding.
-
-Approximate independent measurements are fine when no consumer requires them to describe one coherent instant.
-
-When coherence matters, publish one snapshot.
-
-## Controller boundary
-
-The controller owns placement, canonical topology, native signaling sessions,
-logical source resolution and authorization, and per-stream policy. It compiles
-static transport descriptions; the shard validates and installs them against
-its live transport registry. Replacement names the exact predecessor connection
-and transport epoch. Releasing that transport's slot requires positive removal
-acknowledgement, not just withdrawal from the logical registry.
-
-The shard retains applied policy and binding revisions, eligible source
-descriptors, route handles, local allocation, and active/staging/draining state.
-It does not retain native declarations, signaling rows, or a room-wide visibility
-catalog. Policy updates do not move bandwidth filtering or per-layer decisions to
-control. Mandatory disable, revocation, and expiry gates remain effective locally
-without waiting for controller confirmation or transport retirement.
-
-Native signaling crosses a finite per-connection handoff. Opaque payload input
-has separate capacity from required lifecycle and actual-admission progress
-facts. The transport owner reports timestamped send admission before the
-controller commits the native projection. Handoff is not admission; admission
-is not peer delivery. Application media and topic payloads do not cross this
-boundary.
-
-The controller must not become part of the per-packet critical path.
-
-Controller-to-shard state arrives as values or explicit operations that the destination shard incorporates into its own state.
-
-A shard forwards packets from the state it currently owns. It does not synchronously consult controller-owned mutable state to process a packet.
-
-Placement decisions may improve locality, but packet processing must continue to obey the same ownership model before, during, and after placement changes.
-
-## Node boundary
-
-Shared-memory mechanisms are always node-local implementation details.
-
-Anything that may cross a node boundary needs a materialized representation.
-
-Do not let a node-local handle, pointer, shared-memory reference, or snapshot implementation leak into the distributed protocol.
-
-The distributed design should remain valid if communicating participants are eventually hosted in different address spaces.
-
-## Blocking
-
-Shard execution must not block a worker waiting for:
-
-* another shard;
-* the controller;
-* a blocking lock;
-* blocking network or filesystem I/O; or
-* queue capacity controlled by another execution context.
-
-A worker may execute many participants through many shards. Parking that worker therefore creates latency for unrelated traffic.
-
-Potentially blocking work belongs outside the shard packet path behind an explicit asynchronous or message boundary.
-
-## Performance standard
-
-The architecture should be evaluated for **many-core behavior**, not merely correctness or single-core throughput.
-
-A change to shared state or scheduling deserves additional scrutiny when its cost can increase with:
-
-* worker count;
-* shard count;
-* packet rate;
-* fanout;
-* the number of cores touching one cache line; or
-* migration frequency.
-
-The desired scaling shape is that adding cores primarily adds independent packet-processing capacity rather than increasing synchronization cost.
-
-Tail behavior matters as much as average throughput. A design that benchmarks well on average but periodically introduces cross-core stalls into forwarding is a regression.
-
-## What this architecture is not
-
-It is not strict thread-per-core.
-
-A shard is not permanently pinned to one thread or CPU.
-
-It is not shared-everything work stealing.
-
-Scheduling and migration change where an ownership domain executes; they do not dissolve that ownership domain.
-
-It is not "no atomics."
-
-Atomics are useful building blocks. Packet-rate cache-line contention is the thing to avoid.
-
-It is not correctness-by-colocation.
-
-Communication across workers remains a first-class supported path.
-
-## Review rule
-
-When introducing shared state into the dataplane, answer these questions:
-
-1. Who writes it?
-2. Who reads it?
-3. At what frequency?
-4. Which cores can touch the same cache line?
-5. Does any operation require RMW ownership of that line?
-6. Can independently owned hot fields falsely share a line?
-7. Does the cost increase with packet rate or core count?
-8. Does correctness require several independently changing values to agree?
-9. Can the same information instead move at control rate as one value?
-10. What happens when communicating shards execute on different workers?
-
-The primitive itself does not decide whether the design is valid. The answers do.
-
-## Enforcement
-
-Architectural lints should act as **review gates**, not blanket declarations that a primitive is forbidden.
-
-Types such as `Arc`, atomics, locks, or shared buffers may therefore be linted because their introduction deserves explicit review.
-
-A narrow exception is appropriate when its access pattern preserves this document's ownership, locality, and coherence constraints.
-
-Do not add broad module- or crate-level exceptions merely to silence the gate.
-
-When a hot shared primitive is genuinely necessary, validate its many-core behavior rather than reasoning only from its uncontended cost.
+# Dataplane execution and ownership
+
+When changing a dataplane path, identify who may mutate the state, what exact
+identity addresses it, and which event makes an operation final. Sharing a
+worker can make a handoff cheaper. It does not change these answers.
+
+| Owner | Responsibility |
+| --- | --- |
+| `pulsebeam-runtime` | Local worker loops, runnable registration, readiness, timers, and physical network submission. |
+| `pulsebeam-fabric` | Canonical media retention, exact branch positions, per-branch delivery policy, and handoff receipts. |
+| Connection drivers | RTC or QUIC protocol state, framing, output acceptance, and transport feedback. |
+| Controller | Identity, authorization, publication and receiver lifecycle, replacement, and native signaling. |
+
+The node still pins the shard service to its initial worker. That service
+applies compiled topology, adapts existing shard and peer routes, and drives
+some delivery turns. It calls the Fabric store directly rather than keeping
+another payload queue. Registered connection drivers can move at a quiescent
+poll boundary independently of the shared socket service. The remaining shard
+adapters are not the ownership model for new work.
+
+## Media and delivery
+
+The publishing adapter validates and normalizes protocol input before offering
+canonical media. Fabric retains the immutable packet and the delivery evidence
+qualified at admission. Each installed branch advances a cursor over that
+retained data. A blocked receiver keeps its exact position while other receivers
+can progress. Replacing the branch does not transfer the predecessor's pending
+work or authorize its old receipt.
+
+Receiver readiness comes from binding installation, not from attempting the
+first write. RTC and native QUIC install and withdraw bindings on resource or
+source lifecycle changes. Native QUIC output polling visits installed branches
+and does not create them. Existing shard routing still supplies the local
+membership used to notify receivers when a source or authorization changes.
+
+Keep these outcomes distinct:
+
+1. Fabric retains a packet.
+2. The local protocol driver accepts a specific delivery.
+3. The physical writer reports the kernel-accepted datagram or prefix.
+4. The peer or receiving application reports its own receipt, when required.
+
+Synchronous borrowed views stay inside the local handoff. A driver that must
+stage owned output does so with a bounded transport buffer. A deferred or
+rejected handoff does not move the Fabric cursor. Registered RTC replacement
+fences the predecessor's permits and waits for outstanding physical tickets to
+settle before acknowledging removal.
+
+## Execution boundaries
+
+Each worker runs a local runtime. A registered service has at most one executor
+at a time, including during movement. Runtime movement reserves capacity at the
+destination before cutting over, re-arms runtime waits using their original
+deadlines, and retains the original slot for rollback until installation settles.
+Simulation drives the same worker loop with virtual time.
+
+Use bounded, non-blocking messages or owned transfers across execution domains.
+Define what happens when capacity is exhausted. Never park a worker on a peer's
+progress, which would stall unrelated connections on that worker. Between nodes,
+materialize values: a wire route, token, or packet is not an in-process handle.
+
+The controller supplies authorization and lifecycle inputs without participating
+in packet-rate decisions. Mandatory disable, expiry, and revocation gates remain
+effective locally. Signaling uses a bounded handoff with distinct inputs, resource
+facts, and actual send-admission progress.
+
+## Review checklist
+
+* Name the sole writer of every hot field. Explain the lifetime and placement of
+  readers, especially across movement and retirement.
+* Avoid packet-rate cross-core writes, shared refcount churn, false sharing, and
+  lock or atomic contention between otherwise independent owners.
+* Publish one coherent snapshot when fields must agree. Multiple relaxed loads
+  are not a snapshot, and relaxed ordering does not remove coherence costs.
+* Keep observations local at packet rate and aggregate at a lower rate.
+* For a narrow lint exception, explain why the access pattern is safe and local.
+  Check many-core tail behavior, not just uncontended throughput.
+
+See [identity conventions](naming.md) for names at the boundaries and
+[cluster behavior](cluster.md) for the remaining distributed routing adapters.

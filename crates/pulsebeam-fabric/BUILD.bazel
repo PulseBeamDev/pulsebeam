@@ -5,6 +5,7 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_test", "rust_library", "rust_tes
 
 package(default_visibility = ["//visibility:public"])
 exports_files(["Cargo.toml", "src/media/fanout.rs", "src/mesh/lifecycle.rs", "src/mesh/search.rs", "src/source_selection.rs", "src/wan/protection.rs"])
+exports_files(["src/lib.rs", "src/remote.rs"], visibility = ["//tools:__pkg__"])
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"]))
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 

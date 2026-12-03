@@ -33,9 +33,7 @@ pub(crate) trait IngressTransport {
     fn send_frame(&self, dst: ShardId, frame: ShardFrame);
 }
 
-slotmap::new_key_type! {
-    pub(crate) struct FabricSourceHandle;
-}
+pub(crate) use pulsebeam_fabric::distribution::SourceHandle as FabricSourceHandle;
 
 // Preserve the provisioned ingress and DATA reservation independently of
 // local/shard-only RTP, which is limited by the installed publication set.
@@ -1236,8 +1234,12 @@ impl ShardRuntime {
         Some(handle)
     }
 
+    pub(super) fn fabric_source_track(&self, source: FabricSourceHandle) -> Option<TrackHandle> {
+        Some(self.fabric_sources.get(source)?.track)
+    }
+
     pub(super) fn fabric_branch_track(&self, branch: FabricLocalBranch) -> Option<TrackHandle> {
-        Some(self.fabric_sources.get(branch.source)?.track)
+        self.fabric_source_track(branch.source)
     }
 
     pub(super) fn network_fabric_branch(
@@ -1788,12 +1790,17 @@ impl ShardRuntime {
         Ok(report)
     }
 
-    pub(super) fn retire_fabric_route(&mut self, address: NodeRouteAddress) {
+    pub(super) fn retire_fabric_route(
+        &mut self,
+        address: NodeRouteAddress,
+        mut changed: impl FnMut(TrackHandle, crate::entity::PublicationKey),
+    ) {
         self.fabric_sources.retain(|source, bound| {
             match &mut bound.ingress {
                 FabricIngress::Shard { binding, .. } if binding.destination == address => {
                     if let Some(track) = self.tracks.get_mut(bound.track) {
                         track.media.remove_fabric(source);
+                        changed(bound.track, track.id);
                     }
                     return false;
                 }
@@ -1804,10 +1811,16 @@ impl ShardRuntime {
                     relays,
                     ..
                 } => {
+                    let before = children.len();
                     children.retain(|child| child.spec.destination != address);
                     repairs.retain(|repair| repair.child.destination != address);
                     media_repairs.retain(|repair| repair.child.parent.destination != address);
                     relays.retire_input(address);
+                    if before != children.len()
+                        && let Some(track) = self.tracks.get(bound.track)
+                    {
+                        changed(bound.track, track.id);
+                    }
                 }
                 _ => {}
             }
@@ -4810,7 +4823,7 @@ mod tests {
         let sources = [install(&mut runtime, 1), install(&mut runtime, 2)];
         assert!(runtime.fabric_source_for_track(track).is_none());
         assert!(runtime.routes.retire(route));
-        runtime.retire_fabric_route(route);
+        runtime.retire_fabric_route(route, |_, _| {});
         for (binding, source) in sources {
             assert!(runtime.shard_fabric_source(binding).is_none());
             assert!(runtime.fabric_incarnation(source).is_none());

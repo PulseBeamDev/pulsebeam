@@ -125,11 +125,32 @@ pub(crate) struct QuicGrant {
     pub(crate) expiry: pulsebeam_core::auth::AuthorizationExpiry,
 }
 
+/// Coalesced lifecycle changes, separate from media wakes. Multiple source
+/// changes reconcile the bounded resource table once.
+#[derive(Clone, Copy, Default)]
+pub(super) enum QuicFabricChanges {
+    #[default]
+    Idle,
+    Publication(crate::entity::PublicationKey),
+    All,
+}
+
+impl QuicFabricChanges {
+    pub(super) fn includes(self, publication: crate::entity::PublicationKey) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Publication(changed) => changed == publication,
+            Self::All => true,
+        }
+    }
+}
+
 struct QuicOwner {
     connection: ConnectionId,
     ingress: NodeTransportAddress,
     association: NonZeroU64,
     grant: QuicGrant,
+    fabric_changes: QuicFabricChanges,
     data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
     data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
@@ -229,6 +250,7 @@ impl ParticipantRegistry {
                 ingress,
                 association,
                 grant,
+                fabric_changes: QuicFabricChanges::Idle,
                 data_receivers: BTreeMap::new(),
                 data_control: VecDeque::new(),
                 publisher_control: VecDeque::new(),
@@ -263,6 +285,38 @@ impl ParticipantRegistry {
 
     pub(super) fn pop_ready_quic(&mut self) -> Option<NonZeroU64> {
         self.ready_quic.pop_first()
+    }
+
+    pub(super) fn quic_fabric_changed(
+        &mut self,
+        handle: ParticipantHandle,
+        publication: crate::entity::PublicationKey,
+    ) -> bool {
+        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
+        else {
+            return false;
+        };
+        match owner.fabric_changes {
+            QuicFabricChanges::Idle => {
+                owner.fabric_changes = QuicFabricChanges::Publication(publication)
+            }
+            QuicFabricChanges::Publication(changed) if changed != publication => {
+                owner.fabric_changes = QuicFabricChanges::All;
+            }
+            _ => {}
+        }
+        self.ready_quic.insert(owner.association);
+        true
+    }
+
+    pub(super) fn take_quic_fabric_changes(
+        &mut self,
+        handle: ParticipantHandle,
+    ) -> QuicFabricChanges {
+        match self.participants.get_mut(handle).map(Box::as_mut) {
+            Some(ShardOwner::Quic(owner)) => std::mem::take(&mut owner.fabric_changes),
+            _ => QuicFabricChanges::Idle,
+        }
     }
 
     pub(super) fn bind_quic_data_receiver(

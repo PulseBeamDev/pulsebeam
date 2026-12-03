@@ -30,6 +30,11 @@ impl Id {
     }
 }
 
+slotmap::new_key_type! {
+    /// The installed source slot, local to one Fabric owner.
+    pub struct SourceHandle;
+}
+
 /// Reader identity scoped to one allocation namespace and one generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Subscriber {
