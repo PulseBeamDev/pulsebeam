@@ -680,7 +680,7 @@ impl SourceFanout {
                 );
             }
             (next.queue.front().is_some_and(|packet| packet.entry)
-                && report.enqueued + report.omitted == old.queue.len())
+                && report.enqueued.checked_add(report.omitted) == Some(old.queue.len()))
             .then_some(())
         })()
         .is_some();
