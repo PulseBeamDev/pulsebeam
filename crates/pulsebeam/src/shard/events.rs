@@ -75,6 +75,10 @@ pub enum ShardInternalEvent {
         publisher: ParticipantHandle,
         stage: Box<crate::participant::data_fabric::PublisherStage>,
     },
+    SettleFabricPublisher {
+        publisher: ParticipantHandle,
+        settlement: Box<crate::participant::data_fabric::PublisherSettlement>,
+    },
     FenceFabricSource {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
@@ -148,6 +152,20 @@ impl EventPipeline {
         while let Some(packet) = output.pop_publication() {
             self.push_packet(packet);
         }
+    }
+
+    pub(super) fn settle_fabric_publisher(
+        &mut self,
+        publisher: ParticipantHandle,
+        settlement: crate::participant::data_fabric::PublisherSettlement,
+    ) {
+        self.participant_events
+            .push_back(ParticipantEvent::Internal(
+                ShardInternalEvent::SettleFabricPublisher {
+                    publisher,
+                    settlement: Box::new(settlement),
+                },
+            ));
     }
 
     pub(super) fn registered_rtc_closed(&mut self, who: ParticipantBinding) {

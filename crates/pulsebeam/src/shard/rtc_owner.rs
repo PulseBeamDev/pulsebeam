@@ -34,7 +34,7 @@ use crate::{
     route::fabric::local::{Emission, OwnedRtpOffer},
 };
 
-const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+pub(super) const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const INPUT_BUDGET: usize = 8;
 const PUBLICATIONS_PER_TURN: usize = 128;
 
@@ -42,6 +42,7 @@ pub(super) enum RtcControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
     AttachRtp(Box<RtpPublicationInstall>),
+    AttachDataPublisher(Box<DataPublisherInstall>),
     DetachRtp(RtpSourceHandles),
     Fence(FabricSourceHandle),
     Refresh {
@@ -62,6 +63,11 @@ pub(super) enum RtcControl {
 pub(super) enum RtcMessage {
     Batch(Box<RtcOutput>),
     Joined(ParticipantBinding),
+}
+
+pub(super) struct DataPublisherInstall {
+    pub(super) preparation: crate::participant::data_fabric::PublisherPreparation,
+    pub(super) binding: Option<crate::participant::data_fabric::DataPublisherBinding>,
 }
 
 pub(super) struct WhepOffer {
@@ -323,6 +329,25 @@ impl RunnableService for RtcOwner {
                 RtcControl::AttachRtp(install) => {
                     let installed = install.attach(&mut self.connection);
                     batch.rtp.push(RtpOwnerEvent::Attached(Box::new(installed)));
+                }
+                RtcControl::AttachDataPublisher(install) => {
+                    let DataPublisherInstall {
+                        preparation,
+                        binding,
+                    } = *install;
+                    let mut sink = batch.events.participant_sink(batch.who);
+                    let committed = self.connection.complete_native_fabric_publisher(
+                        preparation,
+                        binding,
+                        &mut sink,
+                    );
+                    batch.events.settle_fabric_publisher(
+                        batch.who.handle,
+                        crate::participant::data_fabric::PublisherSettlement {
+                            preparation,
+                            committed,
+                        },
+                    );
                 }
                 RtcControl::DetachRtp(sources) => {
                     for source in sources {

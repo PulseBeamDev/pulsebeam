@@ -236,6 +236,18 @@ pub(crate) struct AttachedPublisher {
     pub(crate) authority: super::media_authority::MediaAuthority,
 }
 
+pub(crate) type DataPublisherBinding = (crate::shard::router::FabricSourceHandle, InstalledBinding);
+
+pub(crate) struct PublisherCommit {
+    pub(crate) attached: AttachedPublisher,
+    pub(crate) track: crate::track::Track,
+}
+
+pub(crate) struct PublisherSettlement {
+    pub(crate) preparation: PublisherPreparation,
+    pub(crate) committed: Option<PublisherCommit>,
+}
+
 pub(crate) type PreparedSctp = PreparedBinding<pulsebeam_rtc::DataChannelInstallation>;
 
 #[derive(Debug)]

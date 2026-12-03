@@ -469,8 +469,8 @@ impl Connection {
                     .candidate
                     .get_or_insert_with(|| PublicationKey::Data(entity::PublicationId::mint()));
                 self.offer_native_fabric_publisher(work, publication, events);
-            } else {
-                self.commit_native_data(work, enabled, events);
+            } else if let Some(track) = self.commit_native_data(work, enabled) {
+                events.publish_track(track);
             }
             return;
         }
@@ -593,7 +593,9 @@ impl Connection {
             self.drop_unpublished_native_data(work);
             return;
         }
-        self.commit_native_data(work, enabled, events);
+        if let Some(track) = self.commit_native_data(work, enabled) {
+            events.publish_track(track);
+        }
         if self.native_callback_fenced(reference) {
             self.drop_unpublished_native_data(work);
         }
@@ -640,9 +642,9 @@ impl Connection {
     pub(crate) fn complete_native_fabric_publisher(
         &mut self,
         preparation: data_fabric::PublisherPreparation,
-        attachment: Option<(FabricSourceHandle, data_fabric::InstalledBinding)>,
+        attachment: Option<data_fabric::DataPublisherBinding>,
         events: &mut impl ParticipantSink,
-    ) -> Option<data_fabric::AttachedPublisher> {
+    ) -> Option<data_fabric::PublisherCommit> {
         let data_fabric::PublisherPreparation {
             work,
             publication: id,
@@ -650,7 +652,8 @@ impl Connection {
         } = preparation;
         let publication = self.native_data.publications.get(&work.reference)?;
         let fabric = publication.fabric.as_ref()?;
-        if publication.preparation != Some(work)
+        if publication.admitted().is_some()
+            || publication.preparation != Some(work)
             || publication.installation != installation
             || fabric.candidate != Some(id)
             || fabric.source.is_some()
@@ -684,39 +687,22 @@ impl Connection {
         publication.fabric.as_mut()?.source = Some(endpoint.source);
         let enabled = publication.enabled;
         let channel = publication.channel;
-        if !self.commit_native_data(work, enabled, events) {
+        let Some(track) = self.commit_native_data(work, enabled) else {
             self.retire_fabric_data(channel, events);
             self.drop_unpublished_native_data(work);
             return None;
-        }
-        Some(attached)
+        };
+        Some(data_fabric::PublisherCommit { attached, track })
     }
 
-    fn commit_native_data(
-        &mut self,
-        work: Preparation,
-        enabled: bool,
-        events: &mut impl ParticipantSink,
-    ) -> bool {
-        let Some(work) = self.current_native_preparation(work) else {
-            return false;
-        };
-        let Some(reference) = NonZeroU64::new(work.reference) else {
-            return false;
-        };
-        if !self.native_data.publications.contains_key(&reference.get()) {
-            return false;
-        }
-        let Some(now) = self.finish_native_preparation(work) else {
-            return false;
-        };
-        let Some((publication, first_admission)) = self.admit_native_data(reference) else {
-            return false;
-        };
+    fn commit_native_data(&mut self, work: Preparation, enabled: bool) -> Option<Track> {
+        let work = self.current_native_preparation(work)?;
+        let reference = NonZeroU64::new(work.reference)?;
+        self.native_data.publications.get(&reference.get())?;
+        let now = self.finish_native_preparation(work)?;
+        let (publication, first_admission) = self.admit_native_data(reference)?;
         publication.enabled = enabled;
-        let Some(admitted) = publication.admitted() else {
-            return false;
-        };
+        let admitted = publication.admitted()?;
         let data_v1_source = publication.fabric.as_ref().and_then(|fabric| fabric.source);
         let capture_clock = publication
             .fabric
@@ -729,9 +715,7 @@ impl Connection {
             capture_clock,
             false,
         );
-        if first_admission {
-            events.publish_track(track.clone());
-        }
+        let published = first_admission.then(|| track.clone());
         self.record_native_publication(
             work,
             crate::participant::policy::PublicationExecution {
@@ -745,7 +729,7 @@ impl Connection {
         if let Some(publication) = self.native_data.publications.get_mut(&work.reference) {
             publication.preparation = None;
         }
-        true
+        published
     }
 
     fn admit_native_data(&mut self, reference: NonZeroU64) -> Option<(&mut DataPublication, bool)> {

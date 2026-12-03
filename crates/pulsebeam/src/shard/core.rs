@@ -23,6 +23,7 @@ use crate::{
     participant::{
         ConnectionConfig, ParticipantInput,
         batcher::{GsoSendBatch, Handoff},
+        data_fabric::{self, PublisherCommit, PublisherPreparation, PublisherSettlement},
         transport::{RtcIngress, RtcWriteResult},
     },
     shard::{
@@ -36,7 +37,10 @@ use crate::{
 };
 
 pub(crate) use super::router::IngressTransport;
-use super::rtc_owner::{RtcControl, RtcLink, RtcMessage, RtcOutput, WhepAdmission, WhepOffer};
+use super::rtc_owner::{
+    DataPublisherInstall, INPUT_CAPACITY as RTC_INPUT_CAPACITY, RtcControl, RtcLink, RtcMessage,
+    RtcOutput, WhepAdmission, WhepOffer,
+};
 use super::rtc_sources::{
     RtpOwnerEvent, RtpPublicationInstall, RtpPublicationInstalled, RtpSourceHandles,
     RtpSourceInstall,
@@ -146,6 +150,14 @@ struct RegisteredRtc {
     tcp_ticket: Option<(crate::ice_tcp::FlowRoute, Handoff)>,
     authority: crate::participant::media_authority::MediaAuthority,
     whep: Option<WhepRoute>,
+    pending_data_publishers: Vec<PendingRtcPublisher>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingRtcPublisher {
+    preparation: PublisherPreparation,
+    track: crate::keys::TrackHandle,
+    source: FabricSourceHandle,
 }
 
 impl RegisteredRtc {
@@ -1613,6 +1625,7 @@ impl ShardExecution {
                 tcp_ticket: None,
                 authority,
                 whep,
+                pending_data_publishers: Vec::new(),
             },
         );
         path.udp
@@ -2872,8 +2885,12 @@ impl ShardExecution {
         }
         owner.retiring = true;
         owner.link.stop();
+        let pending_data_publishers = std::mem::take(&mut owner.pending_data_publishers);
         path.retiring.push_back(handle);
         path.cancel_udp(handle);
+        for pending in pending_data_publishers {
+            self.retire_data_publisher_reservation(pending);
+        }
         self.registry.retire_transport(address);
         let writers = self.fence_tcp_writes();
         if let Some(owner) = self
@@ -3372,13 +3389,16 @@ impl ShardExecution {
         publisher: ParticipantHandle,
         prepared: crate::participant::data_fabric::PreparedSctp,
         clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
-    ) -> Option<(
-        FabricSourceHandle,
-        crate::participant::data_fabric::InstalledBinding,
-    )> {
+    ) -> Option<data_fabric::DataPublisherBinding> {
         use pulsebeam_proto::{data_control::PublisherBinding, data_endpoint::Endpoint};
 
-        if !self.fabric_io_authorized(publisher) {
+        let authorized = self
+            .registered_rtc_path
+            .as_ref()
+            .and_then(|path| path.owners.get(publisher))
+            .map(RegisteredRtc::authorizes_io)
+            .unwrap_or_else(|| self.fabric_io_authorized(publisher));
+        if !authorized {
             return None;
         }
         let source = self.runtime.reserve_fabric_data_source(track, publisher)?;
@@ -3670,28 +3690,63 @@ impl ShardExecution {
     fn complete_fabric_publisher_stage(
         &mut self,
         publisher: ParticipantHandle,
-        stage: crate::participant::data_fabric::PublisherStage,
+        stage: data_fabric::PublisherStage,
     ) {
-        let crate::participant::data_fabric::PublisherStage {
-            preparation,
-            prepared,
-            capture_clock,
-        } = stage;
-        let publication = preparation.publication;
-        let track = self.runtime.track_handle(publication).is_none().then(|| {
-            self.runtime
-                .install_track(publication, None, Some(publisher), None)
-        });
-        let attachment = track.and_then(|track| {
-            let clock = capture_clock
-                .as_ref()
-                .map(|clock| pulsebeam_proto::data_record::Clock {
-                    id: &clock.id,
-                    epoch: clock.epoch,
-                });
-            self.reserve_fabric_data_publisher(track, publisher, prepared, clock)
-        });
-        let completed = self.registry.resolve_mut(publisher).and_then(|owner| {
+        let preparation = stage.preparation;
+        let owner = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.owners.get_mut(publisher));
+        let (routed, has_space) = if let Some(owner) = owner {
+            if !owner.is_live() {
+                return;
+            }
+            let previous = owner
+                .pending_data_publishers
+                .iter()
+                .enumerate()
+                .find(|(_, pending)| pending.preparation.publication == preparation.publication);
+            let previous = if let Some((index, pending)) = previous {
+                if pending.preparation.work.scope().sequence >= preparation.work.scope().sequence {
+                    return;
+                }
+                Some(owner.pending_data_publishers.swap_remove(index))
+            } else {
+                None
+            };
+            let has_space = owner.pending_data_publishers.len() < RTC_INPUT_CAPACITY.get();
+            if let Some(previous) = previous {
+                self.retire_data_publisher_reservation(previous);
+            }
+            (true, has_space)
+        } else {
+            (false, true)
+        };
+        let reserved = has_space
+            .then(|| self.reserve_data_publisher_stage(publisher, stage))
+            .flatten();
+        let binding = reserved.map(|(_, binding)| binding);
+        let pending = reserved.map(|(pending, _)| pending);
+        if routed {
+            let owner = self
+                .registered_rtc_path
+                .as_mut()
+                .and_then(|path| path.live_owner(publisher));
+            if let Some(owner) = owner
+                && owner.link.send(RtcControl::AttachDataPublisher(Box::new(
+                    DataPublisherInstall {
+                        preparation,
+                        binding,
+                    },
+                )))
+            {
+                owner.pending_data_publishers.extend(pending);
+            } else if let Some(pending) = pending {
+                self.retire_data_publisher_reservation(pending);
+            }
+            return;
+        }
+        let committed = self.registry.resolve_mut(publisher).and_then(|owner| {
             let mut sink =
                 self.pipeline
                     .participant_sink(crate::shard::events::ParticipantBinding {
@@ -3699,17 +3754,102 @@ impl ShardExecution {
                         connection_id: owner.connection_id,
                         handle: publisher,
                     });
-            let completed =
-                owner.complete_native_fabric_publisher(preparation, attachment, &mut sink);
+            let committed = owner.complete_native_fabric_publisher(preparation, binding, &mut sink);
             self.dirty.mark(publisher, owner);
-            completed
+            committed
         });
-        if let Some(track) = track
-            && !completed.is_some_and(|attached| {
-                self.runtime
-                    .publish_reserved_data_source(track, publisher, attached)
-            })
+        if let Some(pending) = pending {
+            self.finish_data_publisher(publisher, pending, committed);
+        }
+    }
+
+    fn reserve_data_publisher_stage(
+        &mut self,
+        publisher: ParticipantHandle,
+        stage: data_fabric::PublisherStage,
+    ) -> Option<(PendingRtcPublisher, data_fabric::DataPublisherBinding)> {
+        let publication = stage.preparation.publication;
+        if self.runtime.track_handle(publication).is_some() {
+            return None;
+        }
+        let track = self
+            .runtime
+            .install_track(publication, None, Some(publisher), None);
+        let clock = stage
+            .capture_clock
+            .as_ref()
+            .map(|clock| pulsebeam_proto::data_record::Clock {
+                id: &clock.id,
+                epoch: clock.epoch,
+            });
+        let Some(binding) =
+            self.reserve_fabric_data_publisher(track, publisher, stage.prepared, clock)
+        else {
+            self.runtime.retire_track(publication);
+            return None;
+        };
+        let pending = PendingRtcPublisher {
+            preparation: stage.preparation,
+            track,
+            source: binding.0,
+        };
+        Some((pending, binding))
+    }
+
+    fn settle_registered_data_publisher(
+        &mut self,
+        publisher: ParticipantHandle,
+        settlement: PublisherSettlement,
+    ) {
+        let Some(owner) = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.owners.get_mut(publisher))
+        else {
+            return;
+        };
+        let Some(index) = owner
+            .pending_data_publishers
+            .iter()
+            .position(|pending| pending.preparation == settlement.preparation)
+        else {
+            return;
+        };
+        let pending = owner.pending_data_publishers.swap_remove(index);
+        let committed = settlement.committed.filter(|_| owner.authorizes_io());
+        self.finish_data_publisher(publisher, pending, committed);
+    }
+
+    fn finish_data_publisher(
+        &mut self,
+        publisher: ParticipantHandle,
+        pending: PendingRtcPublisher,
+        committed: Option<PublisherCommit>,
+    ) {
+        if let Some(PublisherCommit {
+            attached,
+            mut track,
+        }) = committed
+            && track.id() == pending.preparation.publication
+            && self.registry.connection_id(publisher) == Some(track.meta().connection_id)
+            && attached.source == pending.source
+            && attached.installation == pending.preparation.installation
+            && attached.authority.authorizes_now()
+            && self
+                .runtime
+                .publish_reserved_data_source(pending.track, publisher, attached)
         {
+            track.set_reverse(None);
+            self.pipeline
+                .push_shard_event(ShardEvent::TrackPublished(track));
+        } else {
+            self.retire_data_publisher_reservation(pending);
+        }
+    }
+
+    fn retire_data_publisher_reservation(&mut self, pending: PendingRtcPublisher) {
+        let publication = pending.preparation.publication;
+        if self.runtime.track_handle(publication) == Some(pending.track) {
             self.runtime.retire_track(publication);
         }
     }
@@ -5338,6 +5478,12 @@ impl ShardExecution {
                         stage,
                     } => {
                         self.complete_fabric_publisher_stage(publisher, *stage);
+                    }
+                    crate::shard::events::ShardInternalEvent::SettleFabricPublisher {
+                        publisher,
+                        settlement,
+                    } => {
+                        self.settle_registered_data_publisher(publisher, *settlement);
                     }
                     crate::shard::events::ShardInternalEvent::FenceFabricSource {
                         publisher,
