@@ -15,14 +15,17 @@ use pulsebeam_agent_quic::data_bindings::rtp_profile;
 use pulsebeam_core::fabric::{
     BorrowedPacket, Extension, ExtensionKind, ExtensionWidth, Profile,
     media_source::{
-        Admission, Anchors, Input, Limits, MediaCopy, MediaIdentity, MediaSource, Position,
-        Rejected,
+        Admission, Anchors, IdentityAdmission, Input, Limits, MediaCopy, MediaIdentity,
+        MediaSource, Position, Rejected,
     },
 };
 use pulsebeam_proto::state::validation::QuicRtpBinding;
 use pulsebeam_rtc::{
     AuthenticatedRtp, CodecProfile, RtpHeader, RtpReceiveCodec, RtpReceiveExtension,
 };
+use pulsebeam_runtime::time::Instant as FabricInstant;
+
+use crate::route::fabric::local::{Offers, Rejection, SourceFanout};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtensionForm {
@@ -561,6 +564,48 @@ impl QuicRtpIngress {
 }
 
 impl MediaIngress {
+    pub(crate) fn publish(
+        &self,
+        source: &mut SourceFanout,
+        now: FabricInstant,
+        peer_repair: bool,
+        assign_timestamp: impl FnOnce(FabricInstant, u32) -> u32,
+    ) -> Result<Option<(u64, u8, Offers)>, Rejection> {
+        let admitted = self.with_input(|media| {
+            source.admit_media_copy(now, self.arrival, self.position, media, peer_repair)
+        });
+        let admitted = match admitted {
+            Err(Rejection::Oversize) => {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
+                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
+                    .increment(1);
+                return Err(Rejection::Binding);
+            }
+            other => other?,
+        };
+        let IdentityAdmission::Media {
+            sequence,
+            arrival,
+            original,
+        } = admitted
+        else {
+            return Ok(None);
+        };
+        let arrival = FabricInstant::from_std(arrival);
+        let original = original.map(|packet| {
+            let timestamp = assign_timestamp(arrival, packet.header().timestamp);
+            let packet = packet.with_admitted_media_timestamp(timestamp);
+            match self.protected_bytes {
+                Some(bytes) => packet.with_source_protected_bytes(bytes),
+                None => packet,
+            }
+        });
+        let (hops, report) =
+            source.publish_endpoint_media(now, arrival, self.ready_at, sequence, original)?;
+        Ok(Some((sequence, hops, report)))
+    }
+
     fn from_normalized(
         arrival: Instant,
         ready_at: Instant,

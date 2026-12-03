@@ -2649,20 +2649,18 @@ impl ShardRuntime {
         let clock = &mut bound.publisher_clock;
         let mut assigned = None;
         let Some((sequence, hops, mut report)) =
-            bound
-                .fanout
-                .offer_endpoint_media(now, input, peer_repair, |arrival, timestamp| {
-                    if let Some(clock) = clock {
-                        clock.sync_host_reference(now, reference);
-                        let sample = clock.assign_sample(0, timestamp, arrival, now);
-                        assigned = Some(sample);
-                        sample.timestamp
-                    } else {
-                        // Standalone shard fixtures may omit the node clock.
-                        // Never export an endpoint RTP coordinate as canonical.
-                        0
-                    }
-                })?
+            input.publish(&mut bound.fanout, now, peer_repair, |arrival, timestamp| {
+                if let Some(clock) = clock {
+                    clock.sync_host_reference(now, reference);
+                    let sample = clock.assign_sample(0, timestamp, arrival, now);
+                    assigned = Some(sample);
+                    sample.timestamp
+                } else {
+                    // Standalone shard fixtures may omit the node clock.
+                    // Never export an endpoint RTP coordinate as canonical.
+                    0
+                }
+            })?
         else {
             return Ok(Offers::default());
         };

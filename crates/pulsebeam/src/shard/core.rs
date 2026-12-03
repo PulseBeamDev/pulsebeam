@@ -5688,7 +5688,7 @@ impl ShardExecution {
                             reference.as_ref(),
                         ) {
                             Ok(report) => {
-                                use crate::route::fabric::local::DecodeTargetSample;
+                                use pulsebeam_fabric::media::dependency::DecodeTargetSample;
                                 if (report.dd_structure.is_some()
                                     || report.dd_sample != DecodeTargetSample::None)
                                     && let Some((_, encoding)) =

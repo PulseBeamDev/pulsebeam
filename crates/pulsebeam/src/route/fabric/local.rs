@@ -1,28 +1,28 @@
 //! Shard-owned Fabric fanout for endpoint, shard and authenticated relay input.
 //! Local branch queues carry positions into one immutable packet store.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 
 #[cfg(test)]
 use pulsebeam_core::fabric::FabricPacket;
 use pulsebeam_core::{
-    dd::evidence::{
-        Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, ProjectionEvidence, Qualified,
-    },
+    dd::evidence::{Decision, DecodeTarget, Enqueue, FilteredBranch, FrameStatus, Qualified},
     fabric::{
         ExtensionKind, Profile, WireError,
-        media_source::{IdentityAdmission, MediaIdentity, Rejected},
+        media_source::{IdentityAdmission, Input, MediaIdentity, Position, Rejected},
         wan::OmissionRun,
     },
 };
+use pulsebeam_fabric::distribution::{Cursor, CursorPosition, Retained};
 pub(crate) use pulsebeam_fabric::media::dependency::BasePacket;
 pub use pulsebeam_fabric::media::emission::Emission;
 use pulsebeam_fabric::media::{
     dependency::{
-        DependencyEvidence, StreamFacts, dd_structure, measurement_evidence, qualify_h264_base,
+        DecodeTargetSample, DependencyEvidence, StreamFacts, dd_structure, qualify_h264_base,
         vp9_projection,
     },
+    fate::MediaFate,
     repair::Repairs,
 };
 use pulsebeam_runtime::time::{Duration, Instant};
@@ -180,7 +180,7 @@ impl RtpOffer<'_> {
 /// Only an admitted RTC write consumes the front item. Dropping the
 /// reservation leaves both the shared image and the branch position intact.
 pub(crate) struct RtpAdmission<'a> {
-    queue: &'a mut VecDeque<Queued>,
+    queue: &'a mut Cursor<Queued>,
     receipt: RtpReceipt,
 }
 
@@ -198,24 +198,19 @@ impl RtpAdmission<'_> {
     }
 }
 
-/// Acknowledges one live sequence on this fanout's exact branch incarnation.
-/// The live admission ledger never enqueues that sequence twice on the branch.
+/// Acknowledges one retained position on this fanout's exact branch incarnation.
 pub(crate) struct RtpReceipt {
     branch: FabricBranchHandle,
     destination: ParticipantHandle,
-    sequence: u64,
+    position: CursorPosition,
     capture_arrival: Option<Instant>,
     ready_at: Option<std::time::Instant>,
     at: Instant,
 }
 
 impl RtpReceipt {
-    fn take(&self, queue: &mut VecDeque<Queued>) -> Option<Queued> {
-        queue.pop_front_if(|front| front.sequence == self.sequence && front.repair_only.is_none())
-    }
-
-    fn accept(self, queue: &mut VecDeque<Queued>) -> bool {
-        let Some(queued) = self.take(queue) else {
+    fn accept(self, queue: &mut Cursor<Queued>) -> bool {
+        let Some(queued) = queue.settle(self.position) else {
             return false;
         };
         if let Some(arrival) = self.capture_arrival {
@@ -260,6 +255,7 @@ const DD_REORDER_POSITIONS: u64 = 16;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rejection {
     Binding,
+    Oversize,
     InvalidDescriptor,
     Stale,
     Conflict,
@@ -277,89 +273,6 @@ pub struct Offers {
     pub(crate) dd_structure: Option<StreamFacts>,
     pub(crate) dd_sample: DecodeTargetSample,
     pub(crate) admitted_endpoint: Option<(u64, usize)>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DecodeTargetRateContext {
-    pub(crate) structure_origin: u64,
-    pub(crate) active_targets: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DecodeTargetSample {
-    #[default]
-    None,
-    Unknown {
-        through: u64,
-    },
-    Measured {
-        context: DecodeTargetRateContext,
-        through: u64,
-        bytes: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-        pictures: [u64; crate::rtp::monitor::MAX_LADDER_TARGETS],
-    },
-}
-
-impl DecodeTargetSample {
-    fn record(
-        &mut self,
-        position: u64,
-        qualified: Option<&(Qualified, FrameStatus)>,
-        source: Option<&SourceEvidence>,
-        emission: Emission,
-        payload_bytes: usize,
-    ) {
-        if let Self::Unknown { through } = self {
-            *through = (*through).max(position);
-            return;
-        }
-        let Some(qualified) = qualified.and_then(measurement_evidence) else {
-            let through = match *self {
-                Self::Measured { through, .. } => through.max(position),
-                _ => position,
-            };
-            *self = Self::Unknown { through };
-            return;
-        };
-        let marker_source = source
-            .filter(|_| emission.profile() == Profile::Vp9 && qualified.descriptor.end_of_frame);
-        let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
-        let context = DecodeTargetRateContext {
-            structure_origin: qualified.structure_origin,
-            active_targets: qualified.active_targets,
-        };
-        use crate::rtp::monitor::MAX_LADDER_TARGETS;
-        let (mut bytes, mut pictures) = match *self {
-            Self::Measured {
-                context: previous,
-                bytes,
-                pictures,
-                ..
-            } if previous == context => (bytes, pictures),
-            _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
-        };
-        for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
-            if (qualified.active_targets & (1 << target)) != 0
-                && qualified.descriptor.is_in_decode_target(target)
-            {
-                *total = total.saturating_add(payload_bytes);
-                if let Ok(target) = u8::try_from(target)
-                    && marker_source.is_some_and(|source| {
-                        source.dd.spatial_filtered_marker(qualified, target) == Some(true)
-                    })
-                {
-                    *pictures = pictures.saturating_add(1);
-                }
-            }
-        }
-        *self = Self::Measured {
-            context,
-            through: position,
-            bytes,
-            pictures,
-        };
-    }
 }
 
 impl Offers {
@@ -389,8 +302,7 @@ impl OfferReport for Offers {
 pub struct SourceFanout {
     emission: Emission,
     high: Option<u64>,
-    fates: BTreeMap<u64, Frozen>,
-    retired_before: u64,
+    fates: Retained<MediaFate>,
     branches: SlotMap<FabricBranchHandle, Branch>,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
@@ -458,32 +370,11 @@ struct NetworkLive {
     omitted: Option<OmissionRun>,
 }
 
-struct Frozen {
-    packet: OwnedPacket,
-    capture: Option<pulsebeam_clock::deadline::Timing>,
-    sender_ntp: Option<u64>,
-    live_arrival: Option<Instant>,
-    ready_at: Option<std::time::Instant>,
-    live_ingress: Option<NonZeroU64>,
-    omitted: Option<OmissionRun>,
-    projection: Option<ProjectionEvidence>,
-    h264_base: BasePacket,
-    endpoint_original: bool,
-}
-
-impl Frozen {
-    fn live(&self, now: Instant) -> bool {
-        self.live_arrival.is_some_and(|arrival| {
-            now >= arrival && now.saturating_duration_since(arrival) < MAX_AGE
-        })
-    }
-}
-
 struct Branch {
     destination: ParticipantHandle,
     admissions: LiveAdmissions,
     repairs: Option<Box<Repairs>>,
-    queue: VecDeque<Queued>,
+    queue: Cursor<Queued>,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
     dd_reset: Option<u64>,
@@ -521,7 +412,7 @@ impl Branch {
             destination,
             admissions: LiveAdmissions::default(),
             repairs: None,
-            queue: VecDeque::with_capacity(QUEUE_PACKETS),
+            queue: Cursor::new(QUEUE_PACKETS),
             qualified_whole,
             filter,
             dd_reset: None,
@@ -542,8 +433,7 @@ impl SourceFanout {
         Self {
             emission,
             high: None,
-            fates: BTreeMap::new(),
-            retired_before: 0,
+            fates: Retained::default(),
             media_identity: None,
             branches: SlotMap::with_key(),
             fenced: false,
@@ -649,7 +539,7 @@ impl SourceFanout {
                 return None;
             }
             let mut report = Offers::default();
-            for (offset, queued) in (0u64..).zip(&old.queue) {
+            for (offset, queued) in (0u64..).zip(old.queue.iter()) {
                 let frozen = self.fates.get(&queued.sequence)?;
                 if queued.sequence != first.sequence.checked_add(offset)?
                     || queued.repair_only.is_some()
@@ -978,7 +868,7 @@ impl SourceFanout {
         if self.fenced || self.emission.profile() != Profile::Data {
             return None;
         }
-        let mut matches = self.fates.iter().filter_map(|(&sequence, frozen)| {
+        let mut matches = self.fates.range(..).filter_map(|(&sequence, frozen)| {
             let arrival = frozen.live_arrival?;
             if now < arrival || now.saturating_duration_since(arrival) >= reliable::LIFETIME {
                 return None;
@@ -1340,7 +1230,7 @@ impl SourceFanout {
             self.retire_before(oldest);
             self.fates.insert(
                 sequence,
-                Frozen {
+                MediaFate {
                     packet,
                     capture: None,
                     sender_ntp: None,
@@ -1395,21 +1285,20 @@ impl SourceFanout {
             }
         } else {
             let mut enqueue = || {
-                if branch.queue.len() >= QUEUE_PACKETS {
-                    return false;
-                }
-                branch.queue.push_back(Queued {
-                    sequence,
-                    output_position: sequence,
-                    queued_at: now,
-                    repair_only: Some(request),
-                    hops,
-                    ingress,
-                    selection: pulsebeam_core::dd::output::Mode::Whole,
-                    entry: false,
-                    frame: None,
-                });
-                true
+                branch
+                    .queue
+                    .try_push(Queued {
+                        sequence,
+                        output_position: sequence,
+                        queued_at: now,
+                        repair_only: Some(request),
+                        hops,
+                        ingress,
+                        selection: pulsebeam_core::dd::output::Mode::Whole,
+                        entry: false,
+                        frame: None,
+                    })
+                    .is_ok()
             };
             match branch.admissions.offer(high, sequence, &mut enqueue) {
                 LiveOffer::Enqueued => {}
@@ -1723,26 +1612,21 @@ impl SourceFanout {
         true
     }
 
-    pub(crate) fn offer_endpoint_media(
+    pub(crate) fn admit_media_copy(
         &mut self,
         now: Instant,
-        input: &crate::rtp::fabric_ingress::MediaIngress,
+        arrival: std::time::Instant,
+        position: Position,
+        media: Input<'_>,
         peer_repair: bool,
-        assign_timestamp: impl FnOnce(Instant, u32) -> u32,
-    ) -> Result<Option<(u64, u8, Offers)>, Rejection> {
+    ) -> Result<IdentityAdmission, Rejection> {
         if self.fenced {
             return Err(Rejection::Fenced);
         }
         let identity = self.media_identity.as_mut().ok_or(Rejection::Binding)?;
         let originals = &self.fates;
-        let admitted = input.with_input(|media| {
-            identity.admit(
-                now.into(),
-                input.arrival,
-                input.position,
-                media,
-                |sequence| originals.get(&sequence).map(|frozen| &frozen.packet),
-            )
+        let admitted = identity.admit(now.into(), arrival, position, media, |sequence| {
+            originals.get(&sequence).map(|frozen| &frozen.packet)
         });
         let admitted = match admitted {
             Ok(admitted) => admitted,
@@ -1750,13 +1634,7 @@ impl SourceFanout {
                 self.fence();
                 return Err(Rejection::Conflict);
             }
-            Err(Rejected::Wire(WireError::Oversize)) => {
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("fabric_rtp_ingress_oversize");
-                metrics::counter!("participant_fabric_ingress_reject", "reason" => "oversize")
-                    .increment(1);
-                return Err(Rejection::Binding);
-            }
+            Err(Rejected::Wire(WireError::Oversize)) => return Err(Rejection::Oversize),
             Err(_) => return Err(Rejection::Stale),
         };
         // RTP copy recognition and peer repair have independent windows.
@@ -1765,33 +1643,21 @@ impl SourceFanout {
         if !peer_repair {
             self.retire_before(identity_floor);
         }
-        let IdentityAdmission::Media {
-            sequence,
-            arrival,
-            original,
-        } = admitted
-        else {
-            return Ok(None);
-        };
+        Ok(admitted)
+    }
+
+    pub(crate) fn publish_endpoint_media(
+        &mut self,
+        now: Instant,
+        arrival: Instant,
+        ready_at: std::time::Instant,
+        sequence: u64,
+        original: Option<OwnedPacket>,
+    ) -> Result<(u8, Offers), Rejection> {
         let admitted_endpoint = original
             .as_ref()
             .map(|packet| (sequence, packet.payload().len()));
-        let original = original.map(|packet| {
-            let timestamp = assign_timestamp(Instant::from_std(arrival), packet.header().timestamp);
-            let packet = packet.with_admitted_media_timestamp(timestamp);
-            match input.protected_bytes {
-                Some(bytes) => packet.with_source_protected_bytes(bytes),
-                None => packet,
-            }
-        });
-        let mut report = self.offer_from(
-            now,
-            Instant::from_std(arrival),
-            sequence,
-            original,
-            None,
-            Some(input.ready_at),
-        )?;
+        let mut report = self.offer_from(now, arrival, sequence, original, None, Some(ready_at))?;
         report.admitted_endpoint = admitted_endpoint;
         let hops = self
             .fates
@@ -1799,7 +1665,7 @@ impl SourceFanout {
             .ok_or(Rejection::Stale)?
             .packet
             .remaining_hops();
-        Ok(Some((sequence, hops, report)))
+        Ok((hops, report))
     }
 
     fn fence(&mut self) {
@@ -1810,10 +1676,10 @@ impl SourceFanout {
 
     pub(crate) fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
         debug_assert!(self.emission.accepts(&packet));
-        debug_assert!(!self.fates.contains_key(&sequence));
+        debug_assert!(self.fates.get(&sequence).is_none());
         self.fates.insert(
             sequence,
-            Frozen {
+            MediaFate {
                 packet,
                 capture: None,
                 sender_ntp: None,
@@ -1838,8 +1704,8 @@ impl SourceFanout {
     #[cfg(test)]
     pub(crate) fn endpoint_data_count(&self) -> usize {
         self.fates
-            .values()
-            .filter(|entry| entry.endpoint_original)
+            .range(..)
+            .filter(|(_, entry)| entry.endpoint_original)
             .count()
     }
 
@@ -1853,17 +1719,8 @@ impl SourceFanout {
     }
 
     fn retire_before(&mut self, oldest: u64) {
-        while self.retired_before < oldest {
-            let Some((&sequence, frozen)) = self.fates.range(self.retired_before..oldest).next()
-            else {
-                break;
-            };
-            self.retired_before = sequence.saturating_add(1);
-            if !frozen.endpoint_original {
-                self.fates.remove(&sequence);
-            }
-        }
-        self.retired_before = self.retired_before.max(oldest);
+        self.fates
+            .retire_before(oldest, |fate| fate.endpoint_original);
     }
 
     pub(crate) fn offer_retained_data(
@@ -1965,7 +1822,7 @@ impl SourceFanout {
             dd_sample.record(
                 sequence,
                 qualified.as_ref(),
-                self.evidence.as_deref(),
+                self.evidence.as_ref().map(|evidence| &evidence.dd),
                 self.emission,
                 image.payload().len(),
             );
@@ -1993,7 +1850,7 @@ impl SourceFanout {
             } else {
                 self.fates.insert(
                     sequence,
-                    Frozen {
+                    MediaFate {
                         packet: packet.ok_or(Rejection::Stale)?,
                         capture: None,
                         sender_ntp: None,
@@ -2131,7 +1988,7 @@ impl SourceFanout {
                 report.dd_sample.record(
                     position,
                     qualified.as_ref(),
-                    Some(evidence),
+                    Some(&evidence.dd),
                     self.emission,
                     frozen.packet.payload().len(),
                 );
@@ -2317,10 +2174,10 @@ impl SourceFanout {
             return None;
         }
         branch.discard_stale(now, &self.fates, &permits);
-        let queued = branch
+        let (position, queued) = branch
             .queue
-            .front()
-            .filter(|queued| queued.repair_only.is_none())?;
+            .peek()
+            .filter(|(_, queued)| queued.repair_only.is_none())?;
         let frozen = self.fates.get(&queued.sequence)?;
         let packet = frozen.packet.arrival_view(queued.hops)?;
         let qualify = |queued: &Queued, packet: &OwnedPacket| {
@@ -2411,7 +2268,7 @@ impl SourceFanout {
                 receipt: RtpReceipt {
                     branch: handle,
                     destination,
-                    sequence: queued.sequence,
+                    position,
                     at: now,
                     capture_arrival: capture.and(frozen.live_arrival),
                     ready_at: frozen.ready_at,
@@ -2432,7 +2289,7 @@ impl SourceFanout {
         self.branches
             .get_mut(receipt.branch)
             .filter(|branch| branch.destination == receipt.destination && !branch.requires_dd())
-            .is_some_and(|branch| receipt.take(&mut branch.queue).is_some())
+            .is_some_and(|branch| branch.queue.settle(receipt.position).is_some())
     }
 
     #[cfg(test)]
@@ -2553,23 +2410,28 @@ impl Branch {
         });
         let outcome = work.enqueue(now, &mut self.admissions, || {
             let mut enqueue = |kind| {
-                if queue.len() >= QUEUE_PACKETS {
+                if queue.is_full() {
                     return false;
                 }
                 if kind == Enqueue::Enter {
                     queue.clear();
                 }
-                queue.push_back(Queued {
-                    sequence,
-                    output_position,
-                    queued_at: Instant::now(),
-                    repair_only: None,
-                    hops,
-                    ingress,
-                    selection: pulsebeam_core::dd::output::Mode::Whole,
-                    entry: kind == Enqueue::Enter,
-                    frame,
-                });
+                if queue
+                    .try_push(Queued {
+                        sequence,
+                        output_position,
+                        queued_at: Instant::now(),
+                        repair_only: None,
+                        hops,
+                        ingress,
+                        selection: pulsebeam_core::dd::output::Mode::Whole,
+                        entry: kind == Enqueue::Enter,
+                        frame,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
                 metrics::histogram!("fabric_branch_depth_packets")
                     .record(f64::from(u32::try_from(queue.len()).unwrap_or(u32::MAX)));
                 true
@@ -2695,7 +2557,7 @@ impl Branch {
     fn discard_stale(
         &mut self,
         now: Instant,
-        fates: &BTreeMap<u64, Frozen>,
+        fates: &Retained<MediaFate>,
         permits: impl Fn(Option<NonZeroU64>) -> bool,
     ) {
         while self.queue.front().is_some_and(|queued| {

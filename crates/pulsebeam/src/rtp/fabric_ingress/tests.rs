@@ -571,16 +571,11 @@ fn prove_endpoint_identity(peer_repair: bool) {
                 extension_width: None,
             }),
         };
-    let (position, hops, report) = fanout
-        .offer_endpoint_media(
-            now,
-            &input(now, u16::MAX, Some(b"original"), 100),
-            peer_repair,
-            |arrival, _| {
-                assert_eq!(arrival, now);
-                0x7123_4567
-            },
-        )
+    let (position, hops, report) = input(now, u16::MAX, Some(b"original"), 100)
+        .publish(&mut fanout, now, peer_repair, |arrival, _| {
+            assert_eq!(arrival, now);
+            0x7123_4567
+        })
         .unwrap()
         .unwrap();
     assert_eq!(position, u64::from(u16::MAX));
@@ -592,13 +587,10 @@ fn prove_endpoint_identity(peer_repair: bool) {
         .payload()
         .as_ptr();
     let retry = now.checked_add(Duration::from_millis(1)).unwrap();
-    let (_, _, report) = fanout
-        .offer_endpoint_media(
-            retry,
-            &input(retry, u16::MAX, Some(b"original"), 110),
-            peer_repair,
-            |_, _| panic!("duplicate must not advance publisher clock"),
-        )
+    let (_, _, report) = input(retry, u16::MAX, Some(b"original"), 110)
+        .publish(&mut fanout, retry, peer_repair, |_, _| {
+            panic!("duplicate must not advance publisher clock")
+        })
         .unwrap()
         .unwrap();
     assert_eq!(report.duplicates, 1);
@@ -612,13 +604,10 @@ fn prove_endpoint_identity(peer_repair: bool) {
     );
 
     assert!(
-        fanout
-            .offer_endpoint_media(
-                retry,
-                &input(retry, 3, None, 0),
-                peer_repair,
-                |_, _| panic!("padding is not a clock sample")
-            )
+        input(retry, 3, None, 0)
+            .publish(&mut fanout, retry, peer_repair, |_, _| panic!(
+                "padding is not a clock sample"
+            ))
             .unwrap()
             .is_none()
     );
@@ -633,31 +622,26 @@ fn prove_endpoint_identity(peer_repair: bool) {
         assert!(fanout.take(retry, branch, destination).is_none());
     }
     assert_eq!(
-        fanout.offer_endpoint_media(
+        input(retry, u16::MAX, Some(b"original"), 100).publish(
+            &mut fanout,
             retry,
-            &input(retry, u16::MAX, Some(b"original"), 100),
             peer_repair,
             |_, _| panic!("stale packet must not advance publisher clock"),
         ),
         Err(Rejection::Stale)
     );
-    let (position, _, _) = fanout
-        .offer_endpoint_media(
-            retry,
-            &input(retry, 4, Some(b"new"), 120),
-            peer_repair,
-            |arrival, _| {
-                assert_eq!(arrival, retry);
-                0x7123_4568
-            },
-        )
+    let (position, _, _) = input(retry, 4, Some(b"new"), 120)
+        .publish(&mut fanout, retry, peer_repair, |arrival, _| {
+            assert_eq!(arrival, retry);
+            0x7123_4568
+        })
         .unwrap()
         .unwrap();
     assert_eq!(position, 65_540);
     assert_eq!(
-        fanout.offer_endpoint_media(
+        input(retry, 4, Some(b"changed"), 120).publish(
+            &mut fanout,
             retry,
-            &input(retry, 4, Some(b"changed"), 120),
             peer_repair,
             |_, _| panic!("conflicting packet must not advance publisher clock")
         ),

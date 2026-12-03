@@ -3,6 +3,7 @@
 //! Logical publication, delivery and feedback without edge policy.
 
 pub mod declarations;
+pub mod distribution;
 pub mod interest;
 pub mod media;
 pub mod mesh;

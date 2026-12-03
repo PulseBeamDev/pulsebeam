@@ -11,6 +11,7 @@ pub mod branch_lease;
 pub mod dependency;
 pub mod emission;
 pub mod expectation;
+pub mod fate;
 pub mod reliable;
 pub mod repair;
 pub mod target_demand;

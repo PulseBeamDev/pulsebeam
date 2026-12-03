@@ -4,6 +4,9 @@ use pulsebeam_core::{
 };
 
 use super::*;
+use pulsebeam_core::dd::evidence::ProjectionEvidence;
+use pulsebeam_fabric::media::dependency::DecodeTargetRateContext;
+use std::collections::BTreeMap;
 
 fn emission() -> Emission {
     Emission::new(Profile::H264, &[]).unwrap()
@@ -682,7 +685,7 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
                     fanout.enqueue_network_repair(now, target, demand, wrong_unit, NonZeroU64::MIN),
                     RepairQueue::Unavailable
                 );
-                assert!(!fanout.fates.contains_key(&0));
+                assert!(fanout.fates.get(&0).is_none());
             }
             fanout.enqueue_network_repair(now, target, demand, original.clone(), NonZeroU64::MIN)
         } else {

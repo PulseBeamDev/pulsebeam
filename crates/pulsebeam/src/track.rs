@@ -590,7 +590,7 @@ impl TrackMonitor {
         rid: Option<Rid>,
         now: Instant,
         facts: Option<StreamFacts>,
-        sample: crate::route::fabric::local::DecodeTargetSample,
+        sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
     ) {
         if let Some(encoding) = self
             .encodings
@@ -1065,7 +1065,8 @@ impl FabricVideoMonitor {
 #[cfg(test)]
 mod fabric_video_monitor_tests {
     use super::*;
-    use crate::route::fabric::local::{DecodeTargetRateContext, DecodeTargetSample, Offers};
+    use crate::route::fabric::local::Offers;
+    use pulsebeam_fabric::media::dependency::{DecodeTargetRateContext, DecodeTargetSample};
 
     #[test]
     fn wan_ladder_refresh_is_shared_and_lease_bounded() {

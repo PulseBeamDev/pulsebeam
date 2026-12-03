@@ -89,10 +89,11 @@ fn fabric_bridge_keeps_an_affordable_upgrade_source_but_never_a_downgraded_rung(
 
 #[test]
 fn spatial_allocation_uses_fresh_publisher_costs_and_ranks_by_geometry() {
-    use crate::route::fabric::local::{DecodeTargetRateContext, Emission};
+    use crate::route::fabric::local::Emission;
     use crate::rtp::monitor::MeasuredTargetLadder;
     use crate::shard_update::PublisherAnchor;
     use pulsebeam_core::fabric::{ExtensionKind, Profile};
+    use pulsebeam_fabric::media::dependency::DecodeTargetRateContext;
 
     let (mut track, _) = scalable_camera();
     let video = track.as_video_mut().unwrap();

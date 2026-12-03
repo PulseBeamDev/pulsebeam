@@ -16,6 +16,88 @@ use super::emission::Emission;
 
 pub const MAX_LADDER_TARGETS: usize = 3;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeTargetRateContext {
+    pub structure_origin: u64,
+    pub active_targets: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DecodeTargetSample {
+    #[default]
+    None,
+    Unknown {
+        through: u64,
+    },
+    Measured {
+        context: DecodeTargetRateContext,
+        through: u64,
+        bytes: [u64; MAX_LADDER_TARGETS],
+        pictures: [u64; MAX_LADDER_TARGETS],
+    },
+}
+
+impl DecodeTargetSample {
+    pub fn record(
+        &mut self,
+        position: u64,
+        qualified: Option<&(Qualified, FrameStatus)>,
+        source: Option<&DependencyEvidence>,
+        emission: Emission,
+        payload_bytes: usize,
+    ) {
+        if let Self::Unknown { through } = self {
+            *through = (*through).max(position);
+            return;
+        }
+        let Some(qualified) = qualified.and_then(measurement_evidence) else {
+            let through = match *self {
+                Self::Measured { through, .. } => through.max(position),
+                _ => position,
+            };
+            *self = Self::Unknown { through };
+            return;
+        };
+        let marker_source = source
+            .filter(|_| emission.profile() == Profile::Vp9 && qualified.descriptor.end_of_frame);
+        let payload_bytes = u64::try_from(payload_bytes).unwrap_or(u64::MAX);
+        let context = DecodeTargetRateContext {
+            structure_origin: qualified.structure_origin,
+            active_targets: qualified.active_targets,
+        };
+        let (mut bytes, mut pictures) = match *self {
+            Self::Measured {
+                context: previous,
+                bytes,
+                pictures,
+                ..
+            } if previous == context => (bytes, pictures),
+            _ => ([0; MAX_LADDER_TARGETS], [0; MAX_LADDER_TARGETS]),
+        };
+        for (target, (total, pictures)) in bytes.iter_mut().zip(&mut pictures).enumerate() {
+            if (qualified.active_targets & (1 << target)) != 0
+                && qualified.descriptor.is_in_decode_target(target)
+            {
+                *total = total.saturating_add(payload_bytes);
+                if let Ok(target) = u8::try_from(target)
+                    && marker_source.is_some_and(|source| {
+                        source.spatial_filtered_marker(qualified, target) == Some(true)
+                    })
+                {
+                    *pictures = pictures.saturating_add(1);
+                }
+            }
+        }
+        *self = Self::Measured {
+            context,
+            through: position,
+            bytes,
+            pictures,
+        };
+    }
+}
+
 /// What normalizing a packet taught us about its stream.
 ///
 /// These are the sender's *declarations*, not our measurements: they are

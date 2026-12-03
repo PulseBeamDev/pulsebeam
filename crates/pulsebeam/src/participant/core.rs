@@ -2117,7 +2117,7 @@ impl Connection {
         encoding: crate::route::fabric::RtpSourceEncoding,
         now: Instant,
         facts: Option<crate::rtp::normalize::StreamFacts>,
-        sample: crate::route::fabric::local::DecodeTargetSample,
+        sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
     ) {
         let primary = *encoding.primary;
         if self
