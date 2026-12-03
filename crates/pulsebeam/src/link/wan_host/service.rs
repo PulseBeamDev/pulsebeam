@@ -97,6 +97,10 @@ impl Service {
                 Ok(()) => {}
                 Err(Error::Io(error)) => return Err(error),
                 Err(error) => {
+                    #[cfg(feature = "sim")]
+                    if matches!(&error, Error::Link(error) if error.is_feedback_timeout()) {
+                        crate::sim_metrics::record_routing_counter("wan_feedback_timeouts");
+                    }
                     tracing::debug!(epoch = id.epoch(), %endpoint, ?error, "Fabric WAN association closed");
                 }
             }

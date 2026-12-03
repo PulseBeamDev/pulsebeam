@@ -430,12 +430,25 @@ pub(in crate::tests) async fn receive(
                 "viewer decoded during the inter-node cut"
             );
             turmoil::repair_oneway(edge.0.ip(), edge.1.ip());
-            // A new association can withdraw and re-present the same publication.
-            // Keep the application intent and PeerConnection, but install the new
-            // physical binding only after the new source revision is offered.
+            // The short forward cut need not retire a healthy association. Withhold
+            // feedback while forward traffic can flow to exercise the real timeout.
             let (binding, replacement_sink) =
                 outputs.next().context("missing replacement VP9 slot")?;
             tokio::time::timeout(Duration::from_secs(21), async {
+                let feedback_timeouts =
+                    || pulsebeam::sim_metrics::routing_counter("wan_feedback_timeouts");
+                let before = feedback_timeouts();
+                turmoil::partition_oneway(edge.1.ip(), edge.0.ip());
+                let expired = tokio::time::timeout(Duration::from_secs(5), async {
+                    while feedback_timeouts() == before {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                turmoil::repair_oneway(edge.1.ip(), edge.0.ip());
+                expired.context("WAN feedback loss did not retire the association")?;
+                // Retain the application intent and PeerConnection, but bind the
+                // replacement slot only after the new source revision is offered.
                 bind_logical_video(
                     &mut viewer,
                     publication,

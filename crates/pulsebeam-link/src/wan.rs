@@ -44,6 +44,15 @@ pub enum Error {
     Scope,
 }
 
+impl Error {
+    pub fn is_feedback_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(pulsebeam_transport::dtls_srtp::wan::session::Error::FeedbackTimeout)
+        )
+    }
+}
+
 impl From<pulsebeam_transport::dtls_srtp::wan::session::Error> for Error {
     fn from(error: pulsebeam_transport::dtls_srtp::wan::session::Error) -> Self {
         Self::Transport(error)
