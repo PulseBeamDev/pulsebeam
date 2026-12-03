@@ -5,6 +5,7 @@ import { releaseResource } from "./resource.js";
 
 export { usePublish, useSubscribe, useWatch } from "./hooks.js";
 export {
+  AgentError,
   AgentStatus,
   WatchStatus,
   CatalogDelivery,
@@ -19,7 +20,6 @@ export type {
   AgentConfig,
   AgentState,
   AgentUpdates,
-  AgentError,
   ErrorInfo,
   EffectiveMediaFormat,
   MediaFormatParameter,
@@ -76,7 +76,7 @@ export { Data } from "./ownership.js";
 export type { DataProps, PublicationSource } from "./ownership.js";
 export { Video, Audio } from "./playback.js";
 export type { VideoProps, AudioProps, PlaybackError } from "./playback.js";
-export { useDevices, useCapture, MediaCaptureError } from "./capture.js";
+export { useDevices, useCapture } from "./capture.js";
 export type {
   AudioCaptureSettings,
   CameraDevice,
@@ -86,7 +86,6 @@ export type {
   DeviceCapture,
   DevicesResult,
   DisplayCapture,
-  MediaCaptureErrorCode,
   MicrophoneDevice,
   VideoCaptureSettings,
 } from "./capture.js";

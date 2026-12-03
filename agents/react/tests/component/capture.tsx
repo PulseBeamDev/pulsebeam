@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { StrictMode, useState } from "react";
+import { startTransition, StrictMode, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { AudioSource, VideoSource } from "@pulsebeam/web";
 import {
-  useUserMedia,
-  useDisplayMedia,
-  useMediaDevices,
-  type UserMediaOptions,
-  type DisplayMediaOptions,
-} from "../../src/capture.js";
+  AgentError,
+  ErrorCode,
+  useCapture,
+  useDevices,
+  type CaptureResult,
+  type DeviceCapture,
+  type DisplayCapture,
+} from "../../src/index.js";
 import {
   captures,
   captureOptions,
@@ -20,288 +23,413 @@ import {
   Track,
 } from "./platform.js";
 
+function info(error: unknown) {
+  assert.ok(AgentError.Operation.instanceOf(error));
+  return error.inner.info;
+}
+
 export async function captureLifecycle() {
-  let capture!: ReturnType<typeof useUserMedia>;
-  let display!: ReturnType<typeof useDisplayMedia>;
-  let inventory!: ReturnType<typeof useMediaDevices>;
-  let change!: (options: UserMediaOptions) => void;
-  let changeDisplay!: (options: DisplayMediaOptions) => void;
+  let capture!: CaptureResult;
+  let display!: CaptureResult;
+  let inventory!: ReturnType<typeof useDevices>;
+  let change!: (options: DeviceCapture) => void;
+  let changeDisplay!: (options: DisplayCapture) => void;
+  let clickResult!: Promise<void>;
+  let clickFailure: unknown;
+  let cancelCommit = false;
   const enumerations: ReturnType<typeof deferred<MediaDeviceInfo[]>>[] = [];
-  const originalEnumeration = (devices as any).enumerateDevices;
-  Object.assign(devices, {
-    enumerateDevices: () => {
-      const result = deferred<MediaDeviceInfo[]>();
-      enumerations.push(result);
-      return result.promise;
-    },
-  });
+  const media = devices as unknown as MediaDevices;
+  const originalEnumeration = media.enumerateDevices;
+  media.enumerateDevices = () => {
+    const result = deferred<MediaDeviceInfo[]>();
+    enumerations.push(result);
+    return result.promise;
+  };
   const host = document.createElement("div");
   const root = createRoot(host);
+  function CommitProbe({ result }: { result: CaptureResult }) {
+    useLayoutEffect(() => {
+      if (cancelCommit && result.video) result.stop();
+    }, [result]);
+    return null;
+  }
   function Capture() {
-    const [options, setOptions] = useState<UserMediaOptions>({
+    const [options, setOptions] = useState<DeviceCapture>({
       video: true,
       audio: false,
     });
-    const [displayOptions, setDisplayOptions] = useState<DisplayMediaOptions>({
+    const [screenOptions, setScreenOptions] = useState<DisplayCapture>({
       video: true,
       audio: true,
     });
     change = setOptions;
-    changeDisplay = setDisplayOptions;
-    capture = useUserMedia(options);
-    display = useDisplayMedia(displayOptions);
-    inventory = useMediaDevices();
-    return <output>{capture.state}</output>;
+    changeDisplay = setScreenOptions;
+    capture = useCapture("device", options);
+    display = useCapture("display", screenOptions);
+    inventory = useDevices();
+    return (
+      <>
+        <CommitProbe result={capture} />
+        <output>{capture.status}</output>
+        <button
+          onClick={() => {
+            clickResult = (async () => {
+              try {
+                await capture.request();
+              } catch (error) {
+                clickFailure = error;
+                assert.equal(
+                  info(error),
+                  capture.error,
+                  "the diagnostic commits before rejection",
+                );
+              }
+            })();
+          }}
+        >
+          Capture
+        </button>
+      </>
+    );
+  }
+  function start(result: CaptureResult) {
+    return result.request().then(
+      () => null,
+      (error: unknown) => error,
+    );
   }
   const permission = new EventTarget();
-  const previousPermissions = navigator.permissions;
+  const previousPermissions = Object.getOwnPropertyDescriptor(
+    navigator,
+    "permissions",
+  );
   Object.defineProperty(navigator, "permissions", {
     configurable: true,
     value: { query: async () => permission },
   });
-  const before = captures.length;
-  await flush(() =>
-    root.render(
-      <StrictMode>
-        <Capture />
-      </StrictMode>,
-    ),
-  );
-  assert.equal(captures.length, before, "render and commit do not acquire");
-  const firstEnumeration = enumerations.at(-1)!;
-  const beforePermission = enumerations.length;
-  await flush(() => permission.dispatchEvent(new Event("change")));
-  assert.equal(
-    enumerations.length,
-    beforePermission + 1,
-    "supported permission changes refresh inventory",
-  );
-  await flush(() => devices.dispatchEvent(new Event("devicechange")));
-  await flush(() =>
-    enumerations
-      .at(-1)!
-      .resolve([
-        { kind: "videoinput", deviceId: "cam", label: "Camera" },
-      ] as MediaDeviceInfo[]),
-  );
-  await flush(() => firstEnumeration.resolve([]));
-  assert.deepEqual(
-    inventory.cameras,
-    [{ kind: "camera", id: "cam", label: "Camera" }],
-    "stale enumeration cannot erase current inventory",
-  );
-  let pending!: Promise<void>;
-  await flush(() =>
-    change({
-      video: { device: { kind: "camera", id: "", label: "" } },
-      audio: false,
-    }),
-  );
-  let invalid!: Promise<unknown>;
-  await flush(() => {
-    invalid = capture.request().catch((error) => error);
-  });
-  assert.equal((await invalid).code, "device-not-found");
-  assert.equal(
-    captures.length,
-    before,
-    "invalid selection fails before acquisition",
-  );
-  await flush(() => change({ video: true, audio: false }));
-  assert.equal(
-    captures.length,
-    before,
-    "failed first acquisition needs a new explicit request",
-  );
-  await flush(() => {
-    pending = capture.request();
-  });
-  assert.deepEqual(
-    captureOptions.at(-1),
-    { video: true, audio: false },
-    "default capture needs no inventory device",
-  );
-  const initial = new Track("video");
-  initial.settings = { deviceId: "cam", width: 640, frameRate: 24 };
-  initial.label = "Camera";
-  await flush(() => captures.at(-1)!.resolve(new Stream([initial])));
-  await pending;
-  assert.equal(
-    host.textContent,
-    "active",
-    "request resolves after committed result",
-  );
-  assert.deepEqual(capture.video, {
-    kind: "video",
-    device: { kind: "camera", id: "cam", label: "Camera" },
-    settings: { width: 640, frameRate: 24 },
-  });
-  const source = capture.video;
-  const equalCount = captures.length;
-  await flush(() => change({ video: { preferences: {} }, audio: false }));
-  assert.equal(
-    captures.length,
-    equalCount,
-    "true and default empty options are semantically equal",
-  );
-  const replacement: UserMediaOptions = {
-    video: {
-      device: { kind: "camera", id: "next", label: "Next" },
-      preferences: { width: 1280, height: 720 },
-    },
-    audio: false,
-  };
-  await flush(() => change(replacement));
-  assert.deepEqual(captureOptions.at(-1), {
-    video: {
-      deviceId: { exact: "next" },
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-    },
-    audio: false,
-  });
-  assert.equal(initial.readyState, "live", "keep previous during replacement");
-  const wrong = new Track("video");
-  wrong.settings = { deviceId: "wrong" };
-  await flush(() => captures.at(-1)!.resolve(new Stream([wrong])));
-  assert.equal(capture.error?.code, "device-not-found");
-  assert.equal(capture.error?.kind, "video");
-  assert.equal(wrong.readyState, "ended");
-  assert.equal(capture.video, source);
-  assert.equal(initial.readyState, "live");
-  const failedCount = captures.length;
-  await flush(() =>
-    change({ ...replacement, video: { ...(replacement.video as object) } }),
-  );
-  assert.equal(
-    captures.length,
-    failedCount,
-    "unchanged failed options do not retry",
-  );
-  const stopInitial = initial.stop.bind(initial);
-  initial.stop = () => {
-    assert.notEqual(
-      capture.video,
-      source,
-      "superseded originals are released after the replacement source commits",
+  const unhandled: unknown[] = [];
+  const unhandledNode = (error: unknown) => unhandled.push(error);
+  const unhandledWindow = (event: PromiseRejectionEvent) =>
+    unhandled.push(event.reason);
+  process.on("unhandledRejection", unhandledNode);
+  window.addEventListener("unhandledrejection", unhandledWindow);
+  let pending!: Promise<unknown>;
+  try {
+    const before = captures.length;
+    await flush(() =>
+      root.render(
+        <StrictMode>
+          <Capture />
+        </StrictMode>,
+      ),
     );
-    stopInitial();
-  };
-  await flush(() => {
-    pending = capture.request();
-  });
-  const accepted = new Track("video");
-  accepted.settings = { width: 960 };
-  await flush(() => captures.at(-1)!.resolve(new Stream([accepted])));
-  await pending;
-  assert.deepEqual(
-    capture.video,
-    { kind: "video", device: null, settings: { width: 960 } },
-    "unknown identity and settings are not fabricated",
-  );
-  assert.equal(initial.readyState, "ended");
-  const priorCount = captures.length;
-  await flush(() =>
-    change({
+    assert.equal(
+      captures.length,
+      before,
+      "render and Strict Mode do not acquire",
+    );
+    const firstEnumeration = enumerations.at(-1)!;
+    const beforePermission = enumerations.length;
+    await flush(() => permission.dispatchEvent(new Event("change")));
+    assert.equal(enumerations.length, beforePermission + 1);
+    await flush(() =>
+      enumerations
+        .at(-1)!
+        .reject(new DOMException("private", "NotAllowedError")),
+    );
+    assert.equal(inventory.error?.code, ErrorCode.PermissionDenied);
+    await flush(() => devices.dispatchEvent(new Event("devicechange")));
+    await flush(() =>
+      enumerations
+        .at(-1)!
+        .resolve([
+          { kind: "videoinput", deviceId: "cam", label: "Camera" },
+        ] as MediaDeviceInfo[]),
+    );
+    await flush(() => firstEnumeration.resolve([]));
+    assert.equal(inventory.error, null);
+    assert.deepEqual(inventory.cameras, [
+      { kind: "camera", id: "cam", label: "Camera" },
+    ]);
+
+    await flush(() =>
+      change({
+        video: { device: { kind: "camera", id: "", label: "" } },
+        audio: false,
+      }),
+    );
+    await assert.rejects(capture.request(), TypeError);
+    assert.equal(captures.length, before);
+    assert.equal(capture.error, null);
+    await flush(() => change({ video: true, audio: false }));
+    await flush(() => {
+      host.querySelector("button")!.click();
+      assert.equal(
+        captures.length,
+        before + 1,
+        "browser acquisition begins in the event",
+      );
+    });
+    assert.deepEqual(captureOptions.at(-1), { video: true, audio: false });
+    await flush(() =>
+      captures.at(-1)!.reject(new DOMException("private", "NotAllowedError")),
+    );
+    await clickResult;
+    assert.equal(info(clickFailure).code, ErrorCode.PermissionDenied);
+    assert.doesNotMatch(capture.error!.message, /private/);
+    assert.equal(capture.status, "idle");
+    const initialFailure = capture.error;
+    await flush(() => {
+      pending = start(capture);
+    });
+    assert.equal(capture.status, "requesting");
+    assert.equal(capture.error, initialFailure);
+    const initial = new Track("video");
+    initial.settings = { deviceId: "cam", width: 640, frameRate: 24 };
+    initial.label = "Camera";
+    await flush(() => captures.at(-1)!.resolve(new Stream([initial])));
+    assert.equal(await pending, null);
+    assert.equal(host.querySelector("output")!.textContent, "active");
+    assert.equal(capture.error, null);
+    assert.deepEqual(capture.video, {
+      kind: "video",
+      device: { kind: "camera", id: "cam", label: "Camera" },
+      settings: { width: 640, frameRate: 24 },
+    });
+    const original = capture.video;
+    const count = captures.length;
+    const replacement = {
       video: {
-        device: { kind: "camera", id: "next", label: "Next" },
-        preferences: { width: 1280, height: 720, frameRate: Number.NaN },
+        device: { kind: "camera", id: "next", label: "Next" } as const,
+        width: 1280,
+        height: 720,
       },
       audio: false,
-    }),
-  );
-  assert.equal(capture.error?.code, "constraint-unsatisfied");
-  assert.equal(
-    captures.length,
-    priorCount,
-    "invalid preferences fail before acquisition",
-  );
-  await flush(() => accepted.end());
-  assert.equal(capture.state, "idle");
-  await flush(() => change({ video: true, audio: false }));
-  assert.equal(captures.length, priorCount, "ending cannot restart capture");
-  await flush(() => {
-    pending = display.request();
-  });
-  assert.deepEqual(displayOptions.at(-1), { video: true, audio: true });
-  const shared = new Track("video");
-  shared.settings = { deviceId: "screen-not-camera", height: 1080 };
-  await flush(() => displays.at(-1)!.resolve(new Stream([shared])));
-  await pending;
-  assert.equal(display.audio, null, "display audio is optional");
-  assert.deepEqual(display.video, {
-    kind: "video",
-    device: null,
-    settings: { height: 1080 },
-  });
-  const displayCount = displays.length;
-  await flush(() =>
-    changeDisplay({ video: { preferences: { height: 720 } }, audio: false }),
-  );
-  assert.equal(
-    displays.length,
-    displayCount,
-    "option changes never reopen chooser",
-  );
-  let failed!: Promise<unknown>;
-  await flush(() => {
-    failed = display.request().catch((e) => e);
-  });
-  await flush(() =>
-    displays
-      .at(-1)!
-      .reject(new DOMException("cancel diagnostic", "NotAllowedError")),
-  );
-  assert.equal(
-    (await failed).code,
-    "permission-denied",
-    "diagnostic text cannot determine error category",
-  );
-  assert.equal(shared.readyState, "live");
-  await flush(() => shared.end());
-  assert.equal(display.state, "idle");
-  let stale!: Promise<unknown>;
-  await flush(() => {
-    stale = capture.request().catch((e) => e);
-  });
-  const older = captures.at(-1)!;
-  await flush(() =>
-    change({
-      video: false,
-      audio: {
-        preferences: {
+    };
+    await flush(() => change(replacement));
+    assert.equal(captures.length, count, "new options do not reacquire");
+    assert.equal(capture.video, original);
+    await flush(() => {
+      pending = start(capture);
+    });
+    assert.deepEqual(captureOptions.at(-1), {
+      video: {
+        deviceId: { exact: "next" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+    const wrong = new Track("video");
+    wrong.settings = { deviceId: "wrong" };
+    await flush(() => captures.at(-1)!.resolve(new Stream([wrong])));
+    assert.equal(info(await pending), capture.error);
+    assert.equal(capture.error?.code, ErrorCode.DeviceNotFound);
+    assert.equal(capture.status, "active");
+    assert.equal(wrong.readyState, "ended");
+    assert.equal(capture.video, original);
+    assert.equal(initial.readyState, "live");
+
+    await flush(() =>
+      change({
+        ...replacement,
+        video: { ...replacement.video, frameRate: Number.NaN },
+      }),
+    );
+    await assert.rejects(capture.request(), RangeError);
+    assert.equal(captures.length, count + 1);
+    assert.equal(capture.video, original);
+    let superseded!: Promise<unknown>;
+    await flush(() => change(replacement));
+    await flush(() => {
+      superseded = start(capture);
+    });
+    const older = captures.at(-1)!;
+    const stopInitial = initial.stop.bind(initial);
+    initial.stop = () => {
+      assert.notEqual(
+        capture.video,
+        original,
+        "replacement commits before retirement",
+      );
+      stopInitial();
+    };
+    await flush(() =>
+      change({
+        video: true,
+        audio: {
           echoCancellation: false,
           noiseSuppression: true,
           autoGainControl: false,
         },
-      },
-    }),
-  );
-  assert.deepEqual(captureOptions.at(-1), {
-    video: false,
-    audio: {
+      }),
+    );
+    await flush(() => {
+      pending = start(capture);
+    });
+    assert.equal(
+      info(await superseded).code,
+      ErrorCode.Superseded,
+      "old request rejects before permission completes",
+    );
+    assert.deepEqual(captureOptions.at(-1)!.audio, {
       echoCancellation: { ideal: false },
       noiseSuppression: { ideal: true },
       autoGainControl: { ideal: false },
-    },
-  });
-  const microphone = new Track("audio");
-  microphone.settings = { echoCancellation: true, noiseSuppression: false };
-  await flush(() => captures.at(-1)!.resolve(new Stream([microphone])));
-  const late = new Track("video");
-  await flush(() => older.resolve(new Stream([late])));
-  assert.equal((await stale).code, "request-cancelled");
-  assert.equal(late.readyState, "ended");
-  assert.deepEqual(capture.audio?.settings, {
-    echoCancellation: true,
-    noiseSuppression: false,
-  });
-  await flush(() => change({ video: false, audio: false }));
-  assert.equal(capture.state, "idle");
-  assert.equal(microphone.readyState, "ended");
-  const retained = capture.request;
-  await flush(() => root.unmount());
-  await assert.rejects(retained(), { code: "request-cancelled" });
+    });
+    const late = new Track("video");
+    await flush(() => older.resolve(new Stream([late])));
+    assert.equal(late.readyState, "ended");
+    const camera = new Track("video");
+    camera.settings = { width: 960 };
+    const microphone = new Track("audio");
+    microphone.settings = { echoCancellation: true, noiseSuppression: false };
+    await flush(() =>
+      captures.at(-1)!.resolve(new Stream([camera, microphone])),
+    );
+    assert.equal(await pending, null);
+    assert.equal(initial.readyState, "ended");
+    assert.equal(capture.error, null);
+    assert.deepEqual(capture.video, {
+      kind: "video",
+      device: null,
+      settings: { width: 960 },
+    });
+    assert.deepEqual(capture.audio?.settings, {
+      echoCancellation: true,
+      noiseSuppression: false,
+    });
+    await flush(() => camera.end());
+    assert.equal(capture.status, "active");
+    assert.equal(capture.video, null);
+    assert.ok(capture.audio);
+    assert.equal(capture.error?.code, ErrorCode.DeviceLost);
+
+    const createAudio = AudioSource.fromTrack;
+    const closeVideo = VideoSource.prototype.close;
+    const defect = new TypeError("wrapper contract defect");
+    let wrapperClosed = 0;
+    AudioSource.fromTrack = () => {
+      throw defect;
+    };
+    VideoSource.prototype.close = function () {
+      wrapperClosed++;
+      return closeVideo.call(this);
+    };
+    try {
+      await flush(() => {
+        pending = start(capture);
+      });
+      const provisional = new Stream([new Track("video"), new Track("audio")]);
+      await flush(() => captures.at(-1)!.resolve(provisional));
+      assert.equal(await pending, defect);
+      assert.equal(wrapperClosed, 1);
+      assert.ok(
+        provisional.tracks.every((track) => track.readyState === "ended"),
+      );
+      assert.equal(
+        capture.error?.code,
+        ErrorCode.DeviceLost,
+        "contract errors do not replace diagnostics",
+      );
+      assert.equal(microphone.readyState, "live");
+    } finally {
+      AudioSource.fromTrack = createAudio;
+      VideoSource.prototype.close = closeVideo;
+    }
+    await flush(() => {
+      pending = start(capture);
+    });
+    const outstanding = captures.at(-1)!;
+    const priorCount = captures.length;
+    await flush(() => change({ video: false, audio: false }));
+    assert.equal(microphone.readyState, "live");
+    let disabledAtCompletion!: Promise<string | null>;
+    await flush(() =>
+      startTransition(() => {
+        disabledAtCompletion = capture
+          .request()
+          .then(() => host.querySelector("output")!.textContent);
+      }),
+    );
+    const lateReplacement = new Track("video");
+    await flush(() => outstanding.resolve(new Stream([lateReplacement])));
+    assert.equal(lateReplacement.readyState, "ended");
+    assert.equal(capture.status, "idle");
+    assert.equal(capture.error, null);
+    assert.equal(microphone.readyState, "ended");
+    assert.equal(captures.length, priorCount);
+    assert.deepEqual(
+      {
+        retiredRequest: info(await pending).code,
+        committedStatus: await disabledAtCompletion,
+      },
+      { retiredRequest: ErrorCode.Superseded, committedStatus: "idle" },
+      "an all-off request supersedes prior work and awaits the idle commit",
+    );
+
+    await flush(() => change({ video: true, audio: false }));
+    await flush(() => {
+      pending = start(capture);
+    });
+    cancelCommit = true;
+    const tooLate = new Track("video");
+    await flush(() => captures.at(-1)!.resolve(new Stream([tooLate])));
+    cancelCommit = false;
+    assert.equal(info(await pending).code, ErrorCode.Cancelled);
+    assert.equal(capture.status, "idle");
+    assert.equal(tooLate.readyState, "ended");
+
+    await flush(() => {
+      pending = start(display);
+      assert.deepEqual(displayOptions.at(-1), { video: true, audio: true });
+    });
+    const shared = new Track("video");
+    shared.settings = { deviceId: "screen-not-camera", height: 1080 };
+    await flush(() => displays.at(-1)!.resolve(new Stream([shared])));
+    assert.equal(await pending, null);
+    assert.equal(display.audio, null, "display audio is optional");
+    assert.deepEqual(display.video, {
+      kind: "video",
+      device: null,
+      settings: { height: 1080 },
+    });
+    const displayCount = displays.length;
+    await flush(() => changeDisplay({ video: { height: 720 }, audio: false }));
+    assert.equal(displays.length, displayCount);
+    await flush(() => shared.end());
+    assert.equal(display.status, "idle");
+    assert.equal(display.error, null, "ending a screen share is normal");
+    await flush(() => {
+      pending = start(display);
+    });
+    const staleFailure = displays.at(-1)!;
+    await flush(() => display.stop());
+    assert.equal(info(await pending).code, ErrorCode.Cancelled);
+    await flush(() =>
+      staleFailure.reject(new DOMException("stale", "NotReadableError")),
+    );
+    assert.equal(display.error, null);
+    await flush(() => {
+      pending = start(display);
+    });
+    await flush(() =>
+      displays.at(-1)!.reject(new DOMException("busy", "NotReadableError")),
+    );
+    assert.equal(info(await pending).code, ErrorCode.DeviceBusy);
+  } finally {
+    await flush(() => root.unmount());
+    process.off("unhandledRejection", unhandledNode);
+    window.removeEventListener("unhandledrejection", unhandledWindow);
+    if (previousPermissions)
+      Object.defineProperty(navigator, "permissions", previousPermissions);
+    else Reflect.deleteProperty(navigator, "permissions");
+    media.enumerateDevices = originalEnumeration;
+  }
+  await assert.rejects(
+    capture.request(),
+    (error) => info(error).code === ErrorCode.Cancelled,
+  );
   const afterUnmount = enumerations.length;
   await flush(() => {
     permission.dispatchEvent(new Event("change"));
@@ -312,9 +440,5 @@ export async function captureLifecycle() {
     afterUnmount,
     "inventory listeners are released",
   );
-  Object.defineProperty(navigator, "permissions", {
-    configurable: true,
-    value: previousPermissions,
-  });
-  Object.assign(devices, { enumerateDevices: originalEnumeration });
+  assert.deepEqual(unhandled, []);
 }

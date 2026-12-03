@@ -14,6 +14,8 @@ import {
   displays,
   flush,
   stream,
+  Stream,
+  Track,
 } from "../../../agents/react/tests/component/platform";
 import { scriptSdk } from "./sdk";
 
@@ -586,7 +588,7 @@ await click("Share screen");
 await flush(() => displays.at(-1)!.reject(new Error("display denied")));
 assert.match(document.body.textContent!, /Screen share: display denied/);
 await click("Share screen");
-const shared = stream();
+const shared = new Stream([new Track("video")]);
 await flush(() => displays.at(-1)!.resolve(shared));
 await click("Stop sharing");
 assert.ok(
@@ -618,7 +620,7 @@ await input(
 await click("Join room");
 await click("Share screen");
 assert.notEqual(displays.at(-1), retiredDisplay);
-const sharedOnLeave = stream();
+const sharedOnLeave = new Stream([new Track("video")]);
 await flush(() => displays.at(-1)!.resolve(sharedOnLeave));
 assert.ok(button("Stop sharing"));
 const obsoleteShare = stream();

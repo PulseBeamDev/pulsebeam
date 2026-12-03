@@ -4,6 +4,7 @@ import {
   type AudioSource as WebAudioSource,
   type VideoSource as WebVideoSource,
 } from "@pulsebeam/web";
+import { releaseResource } from "./resource.js";
 
 const sourceBrand = Symbol("PulseBeam source");
 const publishableBrand = Symbol("PulseBeam publishable source");
@@ -69,11 +70,6 @@ export function playbackTrack(
 export function releasePublicationSource(
   value: PublishableVideoSource | PublishableAudioSource | null,
 ): void {
-  if (value)
-    void tracks
-      .get(value)
-      ?.close()
-      .catch((error: unknown) => {
-        console.error("PulseBeam capture source cleanup failed", error);
-      });
+  const track = value && tracks.get(value);
+  if (track) void releaseResource(track);
 }

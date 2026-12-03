@@ -166,7 +166,7 @@ export async function concurrentRender() {
     });
     await request!;
     assert.equal(
-      current!.state,
+      current!.status,
       "active",
       "abandoned options do not cancel committed capture",
     );
