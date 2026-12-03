@@ -3,7 +3,7 @@ use std::{collections::VecDeque, net::SocketAddr};
 use arrayvec::ArrayVec;
 use pulsebeam_udp::{SendDatagram, SendReport, SendStop};
 
-use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBinding, UdpListener};
+use super::{BATCH_SIZE, MAX_UDP_GSO_PAYLOAD_SIZE, MAX_UDP_PAYLOAD_SIZE, UdpBinding, UdpWriter};
 use crate::time::Instant;
 
 /// Bounded participant staging for protected datagrams.
@@ -256,12 +256,12 @@ impl<H: Copy> UdpTxBatch<H> {
     /// exclusively owns both cutoff state and the batch for this whole step.
     pub fn flush_checked(
         &mut self,
-        listener: &mut UdpListener,
+        writer: &mut UdpWriter<'_>,
         now: Instant,
         authorized: impl FnMut(H) -> bool,
     ) -> UdpSubmission<H> {
-        self.submit_bound(listener.binding(), now, authorized, |packets| {
-            let report = listener.socket().try_send_batch(packets);
+        self.submit_bound(writer.binding(), now, authorized, |packets| {
+            let report = writer.submit_batch(packets);
             if let Some(SendStop::Error(error)) = report.stop.as_ref() {
                 tracing::debug!(accepted = report.accepted, offered = packets.len(), %error, "UDP submission failed");
             }

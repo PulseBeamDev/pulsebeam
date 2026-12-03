@@ -112,7 +112,6 @@ impl ScopedTestUdp {
     fn receive(&mut self, mut receive: impl FnMut(&[u8])) -> usize {
         let cap = usize::from(
             self.local
-                .socket()
                 .nonfragmenting_max_datagram_bytes()
                 .unwrap()
                 .get(),

@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 use super::RunnableIo;
 
-use crate::net::UdpListener;
+use crate::net::{ListenerReceive, UdpListener, UdpWriter};
 
 /// Budgeted application logic. A poll may complete a tick but must not block.
 /// Runtime-affine waits live in `ManagedIo`, not in suspended application state.
@@ -34,12 +34,19 @@ impl ManagedIo {
         }
     }
 
-    pub fn udp(&mut self) -> Option<&mut UdpListener> {
-        self.primary.as_mut()
+    pub fn receive_udp(&mut self) -> io::Result<Option<ListenerReceive<'_>>> {
+        let Some(primary) = self.primary.as_mut() else {
+            return Ok(None);
+        };
+        match primary.try_receive() {
+            Ok(batch) => Ok(Some(batch)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn socket(&mut self) -> Option<&mut pulsebeam_udp::UdpSocket> {
-        self.udp().map(UdpListener::socket)
+    pub fn udp_writer(&mut self) -> Option<UdpWriter<'_>> {
+        self.primary.as_mut().map(UdpListener::writer)
     }
 
     pub fn yield_after_tick(&mut self, cx: &mut Context<'_>) {
@@ -58,11 +65,10 @@ impl ManagedIo {
             let Some(primary) = self.primary.as_mut() else {
                 return self.runnable.poll_deadline(cx, deadline).map(Ok);
             };
-            let socket = primary.socket();
-            if let Poll::Ready(result) = socket.poll_readable(cx) {
+            if let Poll::Ready(result) = primary.poll_readable(cx) {
                 return Poll::Ready(result);
             }
-            if wait_for_write && let Poll::Ready(result) = socket.poll_writable(cx) {
+            if wait_for_write && let Poll::Ready(result) = primary.writer().poll_writable(cx) {
                 return Poll::Ready(result);
             }
             self.runnable.poll_deadline(cx, deadline).map(Ok)
@@ -124,7 +130,7 @@ mod tests {
     use super::*;
     use std::{sync::Arc, time::Duration};
 
-    #[allow(clippy::unwrap_used, clippy::panic)]
+    #[allow(clippy::unwrap_used)]
     #[tokio::test]
     async fn udp_wakes_a_parked_service_after_wait_future_drop() {
         struct Signal(tokio::sync::Notify);
@@ -145,10 +151,7 @@ mod tests {
         let waker = std::task::Waker::from(signal.clone());
         let mut cx = Context::from_waker(&waker);
         for _ in 0..2 {
-            match io.socket().unwrap().try_recv_batch() {
-                Err(error) => assert_eq!(error.kind(), io::ErrorKind::WouldBlock),
-                Ok(_) => panic!("unexpected queued datagram"),
-            }
+            assert!(io.receive_udp().unwrap().is_none());
             {
                 let wait = io.udp_ready(None, false);
                 tokio::pin!(wait);
@@ -159,11 +162,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                io.socket()
+                io.receive_udp()
                     .unwrap()
-                    .try_recv_batch()
                     .unwrap()
-                    .iter()
+                    .classify(|_| Some(()))
                     .count(),
                 1
             );

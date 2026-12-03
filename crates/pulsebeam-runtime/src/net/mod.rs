@@ -6,7 +6,7 @@ mod udp_rx;
 mod udp_tx;
 
 pub use tx_staging::TxStaging;
-pub use udp_listener::{ListenerReceive, UdpBinding, UdpListener};
+pub use udp_listener::{DatagramSubmission, ListenerReceive, UdpBinding, UdpListener, UdpWriter};
 pub use udp_rx::{OwnedUdpDatagram, RecvPacketBatch, Transport, UdpMode, append_udp};
 pub use udp_tx::{UdpCompletion, UdpOutcome, UdpPacketQueue, UdpSubmission, UdpTxBatch, UdpWindow};
 

@@ -15,6 +15,7 @@ use pulsebeam_agent_quic::{
     },
 };
 use pulsebeam_runtime::{
+    net::{DatagramSubmission, UdpWriter},
     rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement},
     sync::oneshot,
     time::Instant,
@@ -457,7 +458,7 @@ impl QuicShard {
     pub fn poll(
         &mut self,
         shard: ShardId,
-        socket: &mut pulsebeam_udp::UdpSocket,
+        writer: &mut UdpWriter<'_>,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
@@ -466,7 +467,7 @@ impl QuicShard {
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
         }
-        self.ingress.flush_reply(socket, now)?;
+        self.ingress.flush_reply(writer, now)?;
         for _ in 0..POLL_BUDGET {
             let Some((handle, retirement)) = self.joins.try_recv() else {
                 break;
@@ -480,7 +481,7 @@ impl QuicShard {
             }
         }
         if !self.blocked.is_empty()
-            && let Poll::Ready(result) = socket.poll_writable(cx)
+            && let Poll::Ready(result) = writer.poll_writable(cx)
         {
             result?;
             for _ in 0..POLL_BUDGET {
@@ -494,7 +495,7 @@ impl QuicShard {
             let Ok(turn) = self.turns.try_recv() else {
                 break;
             };
-            self.service(shard, socket, now, events, core, turn)?;
+            self.service(shard, writer, now, events, core, turn)?;
         }
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -505,7 +506,7 @@ impl QuicShard {
     fn service(
         &mut self,
         shard: ShardId,
-        socket: &mut pulsebeam_udp::UdpSocket,
+        writer: &mut UdpWriter<'_>,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
@@ -593,14 +594,14 @@ impl QuicShard {
             if port.prepare_output().is_err() {
                 port.close();
             }
-            match ingress::flush(&mut port, socket, |tag| {
+            match ingress::flush(&mut port, writer, |tag| {
                 session.authorizes(tag, now, core.quic_execution())
             })? {
-                ingress::Write::Blocked => {
+                Some(DatagramSubmission::Blocked) => {
                     self.blocked.insert(handle);
                 }
-                ingress::Write::Sent => again = true,
-                ingress::Write::Idle | ingress::Write::PathMtu => {}
+                Some(DatagramSubmission::Submitted) => again = true,
+                None | Some(DatagramSubmission::PathMtu) => {}
             }
         }
         if port.is_closing() {

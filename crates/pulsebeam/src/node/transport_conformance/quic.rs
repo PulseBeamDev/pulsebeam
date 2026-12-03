@@ -23,7 +23,10 @@ use pulsebeam_agent_quic::{
         socket::{self, Flush},
     },
 };
-use pulsebeam_runtime::time::Instant;
+use pulsebeam_runtime::{
+    net::{DatagramSubmission, UdpListener},
+    time::Instant,
+};
 
 use crate::{
     id::ShardId,
@@ -150,7 +153,7 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let identity = rcgen::generate_simple_self_signed(vec![AUTHORITY.into()])?;
     let roots = ClientTls::from_der([identity.cert.der()])?;
     let tls = ServerTls::from_der([identity.cert.der()], &identity.signing_key.serialize_der())?;
-    let mut server = socket::bind(SocketAddr::new(ip, 0)).await?.activate()?;
+    let mut server = UdpListener::new(socket::bind(SocketAddr::new(ip, 0)).await?.activate()?);
     let mut socket = socket::bind(SocketAddr::new(ip, 0)).await?.activate()?;
     let relay = relay_socket(ip)?;
     let mut upstream = relay_socket(ip)?;
@@ -233,37 +236,40 @@ async fn witness(ip: IpAddr) -> Result<()> {
             }
             ensure!(client.flush(&mut socket)? != Flush::PathMtu);
             forward(&relay, &upstream, server.local_addr())?;
-            match server.try_recv_batch() {
+            match server.try_receive() {
                 Ok(batch) => {
-                    for datagram in batch.iter() {
-                        if let Some(target) = routes.resolve(datagram.payload, now) {
-                            match ingress.receive(target, datagram, now, association.is_none()) {
-                                Some(Input::Live(handle, packet)) => {
-                                    if let Some((current, peer, _)) = &mut association
-                                        && handle == *current
-                                    {
-                                        packet.receive(peer, std::time::Instant::now());
-                                    }
+                    for (target, datagram) in batch.classify(|payload| routes.resolve(payload, now))
+                    {
+                        match ingress.receive(target, datagram, now, association.is_none()) {
+                            Some(Input::Live(handle, packet)) => {
+                                if let Some((current, peer, _)) = &mut association
+                                    && handle == *current
+                                {
+                                    packet.receive(peer, std::time::Instant::now());
                                 }
-                                Some(Input::Started(handle, cid, peer)) => {
-                                    association = Some((handle, *peer, vec![cid]));
-                                }
-                                None => {}
                             }
+                            Some(Input::Started(handle, cid, peer)) => {
+                                association = Some((handle, *peer, vec![cid]));
+                            }
+                            None => {}
                         }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                 Err(error) => return Err(error.into()),
             }
-            ingress.flush_reply(&mut server, now)?;
+            let mut writer = server.writer();
+            ingress.flush_reply(&mut writer, now)?;
             if let Some((handle, peer, aliases)) = &mut association {
                 peer.tick(now.into_std());
                 echo.service(*handle, peer, now, &payload, &mut received)?;
                 selected = peer.published_route().peer == forwarded;
                 ingress.maintain_cids(*handle, peer, aliases, now);
                 peer.prepare_output()?;
-                ensure!(ingress::flush(peer, &mut server, |()| true)? != ingress::Write::PathMtu);
+                ensure!(
+                    ingress::flush(peer, &mut writer, |()| true)?
+                        != Some(DatagramSubmission::PathMtu)
+                );
             }
             forward(&upstream, &relay, local)?;
             match socket.try_recv_batch() {

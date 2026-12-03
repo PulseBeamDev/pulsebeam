@@ -1360,7 +1360,7 @@ impl ShardCore {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
-        udp: &mut net::UdpListener,
+        udp: &mut net::UdpWriter<'_>,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
@@ -1649,7 +1649,7 @@ impl ShardExecution {
         crate::sim_metrics::record_routing_counter(counter);
     }
 
-    fn flush_registered_rtc(&mut self, socket: &mut net::UdpListener) {
+    fn flush_registered_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
         let unix_now = self.fabric_unix_time();
         let Some(path) = &mut self.registered_rtc_path else {
             return;
@@ -1685,7 +1685,7 @@ impl ShardExecution {
             let Some(udp) = path.udp.as_deref_mut() else {
                 break;
             };
-            let submission = udp.flush_checked(socket, Instant::now(), |ticket| {
+            let submission = udp.flush_checked(writer, Instant::now(), |ticket| {
                 Self::authorize_media_handoff(
                     &self.runtime,
                     &mut self.registry,
@@ -1797,7 +1797,7 @@ impl ShardExecution {
     fn drain_participant_network(
         &mut self,
         key: ParticipantHandle,
-        udp: &mut net::UdpListener,
+        udp: &mut net::UdpWriter<'_>,
         can_submit: &mut bool,
     ) -> bool {
         loop {
@@ -1887,7 +1887,7 @@ impl ShardExecution {
             .collect()
     }
 
-    fn flush_udp(&mut self, udp: &mut net::UdpListener) -> bool {
+    fn flush_udp(&mut self, udp: &mut net::UdpWriter<'_>) -> bool {
         let unix_now = self.fabric_unix_time();
         let runtime = &self.runtime;
         let registry = &mut self.registry;
@@ -6494,7 +6494,7 @@ impl ShardExecution {
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
-        udp: &mut net::UdpListener,
+        udp: &mut net::UdpWriter<'_>,
         budget: usize,
         router: &impl IngressTransport,
     ) -> usize {
@@ -7283,7 +7283,7 @@ mod wrong_owner_tests {
             let mut udp = net::UdpListener::new(udp);
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-            assert_eq!(core.poll_and_flush_dirty(&mut udp, 256, &router), 2);
+            assert_eq!(core.poll_and_flush_dirty(&mut udp.writer(), 256, &router), 2);
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));

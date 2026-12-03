@@ -1,6 +1,11 @@
-use std::{io, net::SocketAddr, sync::atomic::Ordering};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::atomic::Ordering,
+    task::{Context, Poll},
+};
 
-use pulsebeam_udp::{ReceivedDatagram, RecvBatch, UdpSocket};
+use pulsebeam_udp::{ReceivedDatagram, RecvBatch, SendDatagram, SendReport, SendStop, UdpSocket};
 
 use super::UdpMode;
 
@@ -58,19 +63,88 @@ impl UdpListener {
         self.local
     }
 
+    pub fn nonfragmenting_max_datagram_bytes(&self) -> Option<std::num::NonZeroU16> {
+        self.socket.nonfragmenting_max_datagram_bytes()
+    }
+
     pub fn try_receive(&mut self) -> io::Result<ListenerReceive<'_>> {
         let mode = self.mode;
         let binding = self.binding;
-        self.socket().try_recv_batch().map(|batch| ListenerReceive {
+        self.socket.try_recv_batch().map(|batch| ListenerReceive {
             mode,
             binding,
             batch,
         })
     }
 
-    /// Access for pinned service code that does not yet use the packet path.
-    pub fn socket(&mut self) -> &mut UdpSocket {
-        &mut self.socket
+    pub(crate) fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.socket.poll_readable(cx)
+    }
+
+    pub fn writer(&mut self) -> UdpWriter<'_> {
+        UdpWriter {
+            binding: self.binding,
+            socket: &mut self.socket,
+        }
+    }
+}
+
+/// Borrowed physical writer, without access to the receive arena or socket.
+pub struct UdpWriter<'a> {
+    binding: UdpBinding,
+    socket: &'a mut UdpSocket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramSubmission {
+    Submitted,
+    Blocked,
+    PathMtu,
+}
+
+impl UdpWriter<'_> {
+    pub(super) fn binding(&self) -> UdpBinding {
+        self.binding
+    }
+
+    pub fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.socket.poll_writable(cx)
+    }
+
+    pub(super) fn submit_batch(&mut self, datagrams: &[SendDatagram<'_>]) -> SendReport {
+        self.socket.try_send_batch(datagrams)
+    }
+
+    /// Submit one protected datagram with its original local address. The
+    /// protocol still owns its output until this returns `Submitted`.
+    pub fn submit_from(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) -> io::Result<DatagramSubmission> {
+        let bound = self.socket.local_addr();
+        if source.port() != bound.port()
+            || (!bound.ip().is_unspecified()
+                && source.ip().to_canonical() != bound.ip().to_canonical())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protected UDP source does not match the bound socket",
+            ));
+        }
+        let report = self
+            .socket
+            .try_send_one(destination, payload, Some(source.ip()), false);
+        match (report.accepted, report.stop) {
+            (1, _) => Ok(DatagramSubmission::Submitted),
+            (0, Some(SendStop::Blocked)) => Ok(DatagramSubmission::Blocked),
+            (0, Some(ref stop)) if stop.is_path_mtu_error() => Ok(DatagramSubmission::PathMtu),
+            (0, Some(SendStop::Error(error))) => Err(error),
+            _ => Err(io::Error::other(
+                "UDP backend did not account for protected output",
+            )),
+        }
     }
 }
 
@@ -96,5 +170,59 @@ impl ListenerReceive<'_> {
         self.batch
             .iter()
             .filter_map(move |datagram| classify(datagram.payload).map(|class| (class, datagram)))
+    }
+}
+
+#[cfg(all(test, not(feature = "sim")))]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn writer_refuses_wrong_source_before_submitting_protected_bytes() {
+        let options = pulsebeam_udp::BindOptions::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let socket = pulsebeam_udp::bind(options)
+            .await
+            .unwrap()
+            .activate()
+            .unwrap();
+        let mut listener = UdpListener::new(socket);
+        let source = listener.local_addr();
+        let receiver = tokio::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let mut writer = listener.writer();
+        for incompatible in [
+            SocketAddr::new(source.ip(), 0),
+            SocketAddr::from(([127, 0, 0, 2], source.port())),
+        ] {
+            assert_eq!(
+                writer
+                    .submit_from(incompatible, destination, b"invalid")
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        std::future::poll_fn(|cx| writer.poll_writable(cx))
+            .await
+            .unwrap();
+        assert_eq!(
+            writer
+                .submit_from(source, destination, b"qualified")
+                .unwrap(),
+            DatagramSubmission::Submitted
+        );
+        let mut packet = [0; 32];
+        let (size, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            receiver.recv_from(&mut packet),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(from, source);
+        assert_eq!(packet.get(..size), Some(b"qualified".as_slice()));
     }
 }

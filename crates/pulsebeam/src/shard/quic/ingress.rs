@@ -1,15 +1,18 @@
 //! The shard owns stateless edge admission and the UDP descriptor. Live CIDs
 //! route to an exact logical owner, not to its current executor worker.
 
-use std::{io, net::SocketAddr, num::NonZeroU64, time::Duration};
+use std::{io, num::NonZeroU64, time::Duration};
 
 use pulsebeam_agent_quic::{
     quiche_driver::{ServerConfig, Submission},
     quiche_edge::{Decision, Route, ServerCid, ServerEdge},
     transport::{UDP_PAYLOAD_BYTES, server::ServerAssociation, server_tls::ServerTls},
 };
-use pulsebeam_runtime::time::Instant;
-use pulsebeam_udp::{ReceivedDatagram, SendStop, UdpSocket};
+use pulsebeam_runtime::{
+    net::{DatagramSubmission, UdpWriter},
+    time::Instant,
+};
+use pulsebeam_udp::ReceivedDatagram;
 
 use crate::{
     id::ShardId,
@@ -215,11 +218,16 @@ impl Ingress {
         }
     }
 
-    pub(crate) fn flush_reply(&mut self, socket: &mut UdpSocket, now: Instant) -> io::Result<()> {
+    pub(crate) fn flush_reply(
+        &mut self,
+        writer: &mut UdpWriter<'_>,
+        now: Instant,
+    ) -> io::Result<()> {
         if let Some(reply) = self.reply.take()
             && reply.expires > now
             && let Some(payload) = self.reply_bytes.get(..reply.len)
-            && submit(socket, reply.route.local, reply.route.peer, payload)? == Write::Blocked
+            && writer.submit_from(reply.route.local, reply.route.peer, payload)?
+                == DatagramSubmission::Blocked
         {
             self.reply = Some(reply);
         }
@@ -229,55 +237,20 @@ impl Ingress {
 
 pub(crate) fn flush<A: Copy + Eq>(
     port: &mut ServerAssociation<A>,
-    socket: &mut UdpSocket,
+    writer: &mut UdpWriter<'_>,
     live: impl FnMut(A) -> bool,
-) -> io::Result<Write> {
+) -> io::Result<Option<DatagramSubmission>> {
     let outcome = port.submit_output(live, |packet| {
-        let outcome = submit(socket, packet.from, packet.to, packet.payload);
+        let outcome = writer.submit_from(packet.from, packet.to, packet.payload);
         let receipt = match &outcome {
-            Ok(Write::Sent) => Submission::Submitted,
-            Ok(Write::Blocked) => Submission::Blocked,
+            Ok(DatagramSubmission::Submitted) => Submission::Submitted,
+            Ok(DatagramSubmission::Blocked) => Submission::Blocked,
             _ => Submission::Failed,
         };
         (receipt, outcome)
     });
-    if matches!(outcome, Some(Err(_) | Ok(Write::PathMtu))) {
+    if matches!(outcome, Some(Err(_) | Ok(DatagramSubmission::PathMtu))) {
         port.close();
     }
-    outcome.unwrap_or(Ok(Write::Idle))
-}
-
-#[derive(PartialEq, Eq)]
-pub(crate) enum Write {
-    Idle,
-    Sent,
-    Blocked,
-    PathMtu,
-}
-
-fn submit(
-    socket: &mut UdpSocket,
-    from: SocketAddr,
-    to: SocketAddr,
-    payload: &[u8],
-) -> io::Result<Write> {
-    let bound = socket.local_addr();
-    if from.port() != bound.port()
-        || (!bound.ip().is_unspecified() && from.ip().to_canonical() != bound.ip().to_canonical())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "QUIC protected output source does not match the bound socket",
-        ));
-    }
-    let report = socket.try_send_one(to, payload, Some(from.ip()), false);
-    match (report.accepted, report.stop) {
-        (1, _) => Ok(Write::Sent),
-        (0, Some(SendStop::Blocked)) => Ok(Write::Blocked),
-        (0, Some(ref stop)) if stop.is_path_mtu_error() => Ok(Write::PathMtu),
-        (0, Some(SendStop::Error(error))) => Err(error),
-        _ => Err(io::Error::other(
-            "UDP backend did not account for QUIC protected output",
-        )),
-    }
+    outcome.transpose()
 }

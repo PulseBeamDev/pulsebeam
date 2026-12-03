@@ -556,11 +556,11 @@ impl Service for ShardWorker {
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
-            self.tick(at, io.udp())?;
-            if let (Some(quic), Some(socket)) = (&mut self.quic, io.socket()) {
+            self.tick(at, io)?;
+            if let (Some(quic), Some(mut writer)) = (&mut self.quic, io.udp_writer()) {
                 quic.poll(
                     self.router.shard_id,
-                    socket,
+                    &mut writer,
                     Instant::now(),
                     &mut self.shard_event_backlog,
                     &mut self.core,
@@ -760,7 +760,7 @@ impl ShardWorker {
     fn tick(
         &mut self,
         at: pulsebeam_runtime::net::ReceiveTime,
-        mut udp: Option<&mut net::UdpListener>,
+        io: &mut ManagedIo,
     ) -> std::io::Result<()> {
         let now = self.core.observe_execution_time(at).monotonic;
         if let Ok(snapshot) = self.clock_rx.try_recv() {
@@ -905,40 +905,30 @@ impl ShardWorker {
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
         }
-        if self.recv_batch.is_empty()
-            && let Some(udp) = udp.as_deref_mut()
-            && let Ok(batch) = udp.try_receive()
-        {
-            let mode = batch.mode();
-            use super::demux::{UdpDestination, classify_udp};
-            let mut native_budget = SHARD_UDP_BATCH_BUDGET;
-            let routes = self.quic_routes.as_ref();
-            for (destination, datagram) in batch
-                .classify(|payload| classify_udp(payload, |payload| routes?.resolve(payload, now)))
-            {
-                match destination {
-                    UdpDestination::Rtc => {
-                        net::append_udp(&mut self.recv_batch, mode, datagram);
+        if self.recv_batch.is_empty() {
+            let router = &self.router;
+            let quic = &mut self.quic;
+            if super::socket_ingress::receive(
+                io,
+                self.quic_routes.as_ref(),
+                now,
+                &mut self.recv_batch,
+                SHARD_UDP_BATCH_BUDGET,
+                |target, datagram| {
+                    let shard = target.shard();
+                    if shard != router.shard_id {
+                        router.send_frame(
+                            shard,
+                            ShardFrame::QuicIngress {
+                                target,
+                                datagram: OwnedUdpDatagram::new(datagram),
+                            },
+                        );
+                    } else if let Some(quic) = quic {
+                        quic.receive(target, datagram, now);
                     }
-                    UdpDestination::Quic(target) if native_budget != 0 => {
-                        native_budget = native_budget.saturating_sub(1);
-                        let shard = target.shard();
-                        if shard != self.router.shard_id {
-                            self.router.send_frame(
-                                shard,
-                                ShardFrame::QuicIngress {
-                                    target,
-                                    datagram: OwnedUdpDatagram::new(datagram),
-                                },
-                            );
-                        } else if let Some(quic) = &mut self.quic {
-                            quic.receive(target, datagram, now);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if native_budget == 0 {
+                },
+            ) {
                 self.tick_budget_hit("quic_udp");
             }
         }
@@ -953,8 +943,8 @@ impl ShardWorker {
             self.tick_budget_hit("udp");
         }
 
-        if let Some(udp) = udp.as_deref_mut() {
-            self.poll_rtc(udp);
+        if let Some(mut writer) = io.udp_writer() {
+            self.poll_rtc(&mut writer);
         }
         if self
             .core
@@ -963,8 +953,8 @@ impl ShardWorker {
         {
             self.tick_budget_hit("pipeline");
         }
-        if let Some(udp) = udp {
-            self.poll_rtc(udp);
+        if let Some(mut writer) = io.udp_writer() {
+            self.poll_rtc(&mut writer);
         }
         if self
             .core
@@ -993,10 +983,10 @@ impl ShardWorker {
         self.core.rtc_owner_health()
     }
 
-    fn poll_rtc(&mut self, udp: &mut net::UdpListener) {
+    fn poll_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
         if self
             .core
-            .poll_and_flush_dirty(udp, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(writer, SHARD_PARTICIPANT_BUDGET, &self.router)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");
@@ -1048,7 +1038,7 @@ mod tests {
 
     #[test]
     fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
-        use super::super::demux::{UdpDestination, classify_udp};
+        use super::super::socket_ingress::{UdpDestination, classify_udp};
         use crate::quic_routes::{AssociationTarget, QuicRoutes, Target};
         use pulsebeam_agent_quic::quiche_edge::ServerCid;
         use pulsebeam_link::{Destination, LinkControl, LinkTime};
