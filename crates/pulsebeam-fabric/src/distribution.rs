@@ -119,7 +119,11 @@ impl<T> Retained<T> {
     }
 
     pub fn remove(&mut self, position: &u64) {
-        self.records.remove(position);
+        self.take(position);
+    }
+
+    pub(crate) fn take(&mut self, position: &u64) -> Option<T> {
+        self.records.remove(position)
     }
 
     pub fn range(&self, range: impl RangeBounds<u64>) -> impl Iterator<Item = (&u64, &T)> {
@@ -151,6 +155,10 @@ impl<T> Cursor<T> {
             head: 0,
             limit,
         }
+    }
+
+    pub(crate) fn into_pending(self) -> VecDeque<T> {
+        self.pending
     }
 
     pub fn len(&self) -> usize {

@@ -26,7 +26,6 @@ use pulsebeam_fabric::{
     SubscribeError, Subscriber, Subscription, Transfer, TrySendError,
 };
 use pulsebeam_runtime::{
-    collections::LocalBuffer,
     net::TxStaging,
     rt::{
         self,
@@ -55,7 +54,7 @@ struct Output {
     payload: Payload,
 }
 
-type Fabric = LocalFabric<Payload, Feedback, Output>;
+type Fabric = LocalFabric<Payload, Feedback>;
 
 struct Consumer {
     subscriber: Subscriber,
@@ -86,7 +85,7 @@ type DeliveryStep = oneshot::Sender<Option<Output>>;
 struct ConsumerRunnable {
     fabric: Fabric,
     reader: Consumer,
-    publications: MeshInbox<Transfer<Payload, Feedback, Output>>,
+    publications: MeshInbox<Transfer<Payload, Feedback>>,
     steps: MeshInbox<DeliveryStep>,
     tx: TxStaging<Output>,
 }
@@ -628,9 +627,12 @@ fn one_reader_rotates_ready_interests_and_fences_retired_feedback() {
         .feedback(&mut fabric, Feedback::Checkpoint(5))
         .expect("pending feedback");
     let mut retired = sub_a.close(&mut fabric).expect("live interest");
-    assert_eq!(retired.delivery.pop(), Some(packet(4)));
+    assert_eq!(retired.delivery.pop_front(), Some(packet(4)));
     assert_eq!(
-        retired.feedback.as_mut().and_then(LocalBuffer::pop),
+        retired
+            .feedback
+            .as_mut()
+            .and_then(std::collections::VecDeque::pop_front),
         Some(Feedback::Checkpoint(5))
     );
     let replacement_source = fabric.provision_source();
@@ -690,8 +692,10 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             Err(SubscribeError::DestinationLimit)
         );
 
+        let first = packet(1);
+        let allocation = first.0.as_ptr();
         let outcome = source
-            .publish(&mut fabric, packet(1))
+            .publish(&mut fabric, first)
             .expect("both paths writable");
         assert_eq!(
             outcome,
@@ -701,7 +705,17 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
             }
         );
         assert_eq!(
-            fast.try_recv(&mut fabric),
+            slow.try_recv_if(&mut fabric, |first| {
+                assert_eq!(first.0.as_ptr(), allocation);
+                false
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            fast.try_recv_if(&mut fabric, |first| {
+                assert_eq!(first.0.as_ptr(), allocation);
+                true
+            }),
             Ok(Some(Delivery {
                 subscription: fast_binding,
                 payload: packet(1)
@@ -730,13 +744,13 @@ fn prepared_group_dispatch_visits_only_installed_destinations() {
                 payload: packet(2)
             }))
         );
-        assert_eq!(
-            slow.try_recv(&mut fabric),
-            Ok(Some(Delivery {
-                subscription: slow_binding,
-                payload: packet(1)
-            }))
-        );
+        let retained = slow
+            .try_recv(&mut fabric)
+            .expect("live reader")
+            .expect("retry retained head");
+        assert_eq!(retained.subscription, slow_binding);
+        assert_eq!(retained.payload.0.as_ptr(), allocation);
+        assert_eq!(retained.payload, packet(1));
         assert_eq!(slow.try_recv(&mut fabric), Ok(None));
         fast_binding
             .feedback(&mut fabric, Feedback::Checkpoint(7))
@@ -1092,8 +1106,8 @@ fn identical_delivery_and_driver_work_across_placements() {
 #[test]
 fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
     async fn frame(
-        lane: &mut MeshInbox<Transfer<Payload, Feedback, Output>>,
-    ) -> Transfer<Payload, Feedback, Output> {
+        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
+    ) -> Transfer<Payload, Feedback> {
         let mut readiness = Readiness::<()>::default();
         assert_eq!(readiness.wait(Some(lane)).await, Wake::Readable);
         let publication = lane.try_recv().expect("readiness did not dequeue");
@@ -1103,7 +1117,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
 
     async fn dispatch_frame(
         owner: &mut Fabric,
-        lane: &mut MeshInbox<Transfer<Payload, Feedback, Output>>,
+        lane: &mut MeshInbox<Transfer<Payload, Feedback>>,
     ) -> usize {
         let Accepted::Publication(result) = owner
             .accept_transfer(frame(lane).await)
@@ -1149,10 +1163,6 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         let ingress = origin
             .prepare_ingress(source, reverse.clone())
             .expect("classified source owner");
-        let tx_target = b.provision_tx(cap);
-        let tx_route = b
-            .prepare_tx(tx_target, mesh.prepare(1).expect("egress lane"))
-            .expect("logical TX route");
         let local = origin.provision_subscriber();
         subscribe(&mut origin, local, source, cap);
         origin
@@ -1296,7 +1306,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
             panic!("one exact feedback owner retired");
         };
         assert_eq!(retired.subscription, replaced);
-        assert_eq!(retired.updates.pop(), Some(Feedback::Checkpoint(8)));
+        assert_eq!(retired.updates.pop_front(), Some(Feedback::Checkpoint(8)));
         assert!(matches!(
             origin.accept_transfer(stale_feedback),
             Err(TrySendError::Closed(_))
@@ -1334,57 +1344,7 @@ fn mixed_dispatch_transfers_once_per_worker_and_keeps_the_consumer() {
         expect_tx(&mut a, a1, 11, 4);
         assert_eq!(dispatch_frame(&mut b, &mut lane_b).await, 1);
         expect_tx(&mut b, b1, 21, 4);
-        let mut consumer = Consumer {
-            subscriber: replacement,
-            endpoint: 13,
-        };
-        let mut staging = TxStaging::new(cap);
-        consumer.step(&mut a, &mut staging);
-        let output = staging
-            .take_staged()
-            .expect("same consumer staged local output");
-        tx_route.try_stage(output).expect("TX transfer");
-        assert_eq!(replacement.is_readable(&a), Ok(false));
-        assert_eq!(
-            b.tx_staging(tx_target)
-                .expect("logical staging")
-                .take_staged(),
-            None
-        );
-        assert_eq!(
-            b.accept_transfer(frame(&mut lane_b).await)
-                .expect("stage on egress owner"),
-            Accepted::Staged(tx_target)
-        );
-        // The destination still owns the first datagram. A later one remains
-        // with the caller rather than bypassing staging or overwriting it.
-        let second = Output {
-            endpoint: 13,
-            payload: packet(5),
-        };
-        tx_route.try_stage(second).expect("egress lane");
-        let Err(TrySendError::Full(pending)) = b.accept_transfer(frame(&mut lane_b).await) else {
-            panic!("staging full");
-        };
-        let mut retired = b.retire_tx(tx_target).expect("retire logical staging");
-        assert_eq!(
-            retired.take_staged(),
-            Some(Output {
-                endpoint: 13,
-                payload: packet(4)
-            })
-        );
-        let new_target = b.provision_tx(cap);
-        assert!(matches!(
-            b.accept_transfer(pending),
-            Err(TrySendError::Closed(_))
-        ));
-        assert_eq!(
-            b.tx_staging(new_target)
-                .expect("replacement staging")
-                .take_staged(),
-            None
-        );
+        expect_tx(&mut a, replacement, 13, 4);
     })
     .expect("local runtime");
 }

@@ -19,13 +19,10 @@ use std::{
     num::NonZeroUsize,
 };
 
-use distribution::Id;
+use distribution::{Cursor, Id, Retained};
 
 pub use pulsebeam_runtime::collections::TrySendError;
-use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging};
-pub use remote::{
-    Accepted, MoveSubscriberError, PreparedIngress, PreparedTx, RetiredFeedback, Transfer, TxTarget,
-};
+pub use remote::{Accepted, MoveSubscriberError, PreparedIngress, RetiredFeedback, Transfer};
 
 /// The right to publish and accept feedback for a provisioned source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,20 +102,66 @@ struct Destination {
     subscription: Subscription,
 }
 
-struct PreparedSource<P, F, T> {
+struct PreparedSource<P, F> {
     destinations: Vec<Destination>,
-    peers: Vec<remote::Peer<P, F, T>>,
-    incoming: Option<remote::Incoming<P, F, T>>,
+    peers: Vec<remote::Peer<P, F>>,
+    incoming: Option<remote::Incoming<P, F>>,
     replica: bool,
     limit: usize,
-    copy: Option<fn(&P) -> P>,
+    images: Images<P>,
     feedback: Inbox,
 }
 
-struct Binding<P> {
+struct Image<P> {
+    payload: P,
+    readers: usize,
+}
+
+struct Images<P> {
+    records: Retained<Image<P>>,
+    next: u64,
+    copy: Option<fn(&P) -> P>,
+}
+
+impl<P> Images<P> {
+    fn new(copy: Option<fn(&P) -> P>) -> Self {
+        Self {
+            records: Retained::default(),
+            next: 0,
+            copy,
+        }
+    }
+
+    fn next_position(&self) -> Option<u64> {
+        (self.next != u64::MAX).then_some(self.next)
+    }
+
+    fn retain(&mut self, position: u64, payload: P, readers: usize) {
+        debug_assert_eq!(position, self.next);
+        debug_assert!(readers > 0);
+        self.next = position + 1;
+        self.records.insert(position, Image { payload, readers });
+    }
+
+    fn get(&self, position: u64) -> Option<&P> {
+        Some(&self.records.get(&position)?.payload)
+    }
+
+    fn release(&mut self, position: u64) -> Option<P> {
+        let image = self.records.get_mut(&position)?;
+        if image.readers == 1 {
+            return self.records.take(&position).map(|image| image.payload);
+        }
+        let payload = (self.copy?)(&image.payload);
+        image.readers -= 1;
+        Some(payload)
+    }
+}
+
+struct Binding {
     source: Source,
     subscriber: Subscriber,
-    delivery: LocalBuffer<P>,
+    delivery: Cursor<u64>,
     feedback_capacity: NonZeroUsize,
     peer_group: Option<Id>,
 }
@@ -126,34 +169,32 @@ struct Binding<P> {
 struct FeedbackSlot<F> {
     source: Source,
     peer_group: Option<Id>,
-    updates: LocalBuffer<F>,
+    updates: Cursor<F>,
 }
 
 /// Values that had been admitted when an exact binding was closed. Its owner
 /// chooses how to resolve them; none can migrate to a replacement binding.
 #[must_use]
 pub struct Retired<P, F> {
-    pub delivery: LocalBuffer<P>,
+    pub delivery: VecDeque<P>,
     /// Remote feedback already admitted at the source is resolved there when
     /// the peer group is replaced.
-    pub feedback: Option<LocalBuffer<F>>,
+    pub feedback: Option<VecDeque<F>>,
 }
 
 /// Exclusive local distribution state. A handle is an identity, not an
 /// address to shared state. Send and receive operate only on this resolver.
-pub struct LocalFabric<P, F, T = ()> {
-    sources: HashMap<Source, PreparedSource<P, F, T>>,
-    tx: HashMap<TxTarget, TxStaging<T>>,
+pub struct LocalFabric<P, F> {
+    sources: HashMap<Source, PreparedSource<P, F>>,
     subscribers: HashMap<Subscriber, Inbox>,
-    bindings: HashMap<Subscription, Binding<P>>,
+    bindings: HashMap<Subscription, Binding>,
     feedback: HashMap<Subscription, FeedbackSlot<F>>,
 }
 
-impl<P, F, T> Default for LocalFabric<P, F, T> {
+impl<P, F> Default for LocalFabric<P, F> {
     fn default() -> Self {
         Self {
             sources: HashMap::new(),
-            tx: HashMap::new(),
             subscribers: HashMap::new(),
             bindings: HashMap::new(),
             feedback: HashMap::new(),
@@ -161,7 +202,7 @@ impl<P, F, T> Default for LocalFabric<P, F, T> {
     }
 }
 
-impl<P, F, T> LocalFabric<P, F, T> {
+impl<P, F> LocalFabric<P, F> {
     /// A single destination; no payload replication is required.
     pub fn provision_source(&mut self) -> Source {
         self.provision(NonZeroUsize::MIN, None)
@@ -188,7 +229,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
                 incoming: None,
                 replica: false,
                 limit: limit.get(),
-                copy,
+                images: Images::new(copy),
                 feedback: Inbox::default(),
             },
         );
@@ -224,9 +265,9 @@ impl<P, F, T> LocalFabric<P, F, T> {
 impl Subscriber {
     /// Install authorized interest on this reader. The returned handle is for
     /// exact-binding feedback and lifecycle only.
-    pub fn subscribe<P, F, T>(
+    pub fn subscribe<P, F>(
         &self,
-        local: &mut LocalFabric<P, F, T>,
+        local: &mut LocalFabric<P, F>,
         interest: AuthorizedInterest,
     ) -> Result<Subscription, SubscribeError> {
         if interest.subscriber != *self {
@@ -257,7 +298,7 @@ impl Subscriber {
             Binding {
                 source: interest.source,
                 subscriber: *self,
-                delivery: LocalBuffer::new(interest.delivery_capacity),
+                delivery: Cursor::new(interest.delivery_capacity.get()),
                 feedback_capacity: interest.feedback_capacity,
                 peer_group: None,
             },
@@ -273,7 +314,7 @@ impl Subscriber {
                 FeedbackSlot {
                     source: interest.source,
                     peer_group: None,
-                    updates: LocalBuffer::new(interest.feedback_capacity),
+                    updates: Cursor::new(interest.feedback_capacity.get()),
                 },
             );
         }
@@ -282,22 +323,40 @@ impl Subscriber {
 
     /// Report whether the reader can take a delivery without consuming it or
     /// changing the position of any ready binding.
-    pub fn is_readable<P, F, T>(&self, local: &LocalFabric<P, F, T>) -> Result<bool, Closed> {
+    pub fn is_readable<P, F>(&self, local: &LocalFabric<P, F>) -> Result<bool, Closed> {
         Ok(!local.subscribers.get(self).ok_or(Closed)?.ready.is_empty())
     }
 
     /// Take one owned delivery when the consumer has room to retain it. Visit
     /// just the next ready binding; a still-ready binding goes to the tail.
-    pub fn try_recv<P, F, T>(
+    pub fn try_recv<P, F>(
         &self,
-        local: &mut LocalFabric<P, F, T>,
+        local: &mut LocalFabric<P, F>,
+    ) -> Result<Option<Delivery<P>>, Closed> {
+        self.try_recv_if(local, |_| true)
+    }
+
+    /// Keep the exact head when the consumer cannot accept it.
+    pub fn try_recv_if<P, F>(
+        &self,
+        local: &mut LocalFabric<P, F>,
+        accept: impl FnOnce(&P) -> bool,
     ) -> Result<Option<Delivery<P>>, Closed> {
         let inbox = local.subscribers.get_mut(self).ok_or(Closed)?;
-        let Some(subscription) = inbox.ready.pop_front() else {
+        let Some(&subscription) = inbox.ready.front() else {
             return Ok(None);
         };
         let binding = local.bindings.get_mut(&subscription).ok_or(Closed)?;
-        let payload = binding.delivery.pop().ok_or(Closed)?;
+        let (receipt, &position) = binding.delivery.peek().ok_or(Closed)?;
+        let images = &mut local.sources.get_mut(&binding.source).ok_or(Closed)?.images;
+        let accepted = accept(images.get(position).ok_or(Closed)?);
+        inbox.ready.pop_front();
+        if !accepted {
+            inbox.ready.push_back(subscription);
+            return Ok(None);
+        }
+        let payload = images.release(position).ok_or(Closed)?;
+        binding.delivery.settle(receipt).ok_or(Closed)?;
         if !binding.delivery.is_empty() {
             inbox.ready.push_back(subscription);
         }
@@ -311,12 +370,12 @@ impl Subscriber {
 impl Source {
     /// Admit a packet to its prepared local destinations and peer groups.
     /// Mesh admission means one worker transfer, never remote delivery or TX.
-    pub fn publish<P, F, T>(
+    pub fn publish<P, F>(
         &self,
-        local: &mut LocalFabric<P, F, T>,
+        local: &mut LocalFabric<P, F>,
         packet: P,
     ) -> Result<Published, TrySendError<P>> {
-        let Some(source) = local.sources.get(self).filter(|source| !source.replica) else {
+        let Some(source) = local.sources.get_mut(self).filter(|source| !source.replica) else {
             return Err(TrySendError::Closed(packet));
         };
         remote::dispatch(
@@ -324,21 +383,21 @@ impl Source {
             &mut local.subscribers,
             &source.destinations,
             &source.peers,
-            source.copy,
+            &mut source.images,
             packet,
         )
     }
 
-    pub fn try_feedback<P, F, T>(
+    pub fn try_feedback<P, F>(
         &self,
-        local: &mut LocalFabric<P, F, T>,
+        local: &mut LocalFabric<P, F>,
     ) -> Result<Option<Feedback<F>>, Closed> {
         let inbox = &mut local.sources.get_mut(self).ok_or(Closed)?.feedback;
         let Some(subscription) = inbox.ready.pop_front() else {
             return Ok(None);
         };
         let slot = local.feedback.get_mut(&subscription).ok_or(Closed)?;
-        let update = slot.updates.pop().ok_or(Closed)?;
+        let update = slot.updates.pop_front().ok_or(Closed)?;
         if !slot.updates.is_empty() {
             inbox.ready.push_back(subscription);
         }
@@ -353,19 +412,16 @@ impl Source {
     clippy::expect_used,
     reason = "the prepared destination and buffer were just checked under exclusive ownership"
 )]
-fn enqueue<P>(
-    bindings: &mut HashMap<Subscription, Binding<P>>,
+fn enqueue(
+    binding: &mut Binding,
     subscribers: &mut HashMap<Subscriber, Inbox>,
     dest: &Destination,
-    packet: P,
+    position: u64,
 ) {
-    let delivery = &mut bindings
-        .get_mut(&dest.subscription)
-        .expect("installed destination")
-        .delivery;
+    let delivery = &mut binding.delivery;
     let was_empty = delivery.is_empty();
     assert!(
-        delivery.try_push(packet).is_ok(),
+        delivery.try_push(position).is_ok(),
         "reserved delivery capacity"
     );
     if was_empty {
@@ -379,9 +435,9 @@ fn enqueue<P>(
 
 impl Subscription {
     /// Submit a typed update to the exact binding, even before delivery.
-    pub fn feedback<P, F, T>(
+    pub fn feedback<P, F>(
         &self,
-        local: &mut LocalFabric<P, F, T>,
+        local: &mut LocalFabric<P, F>,
         update: F,
     ) -> Result<(), TrySendError<F>> {
         let Some(binding) = local.bindings.get(self) else {
@@ -393,9 +449,17 @@ impl Subscription {
         local.admit_feedback(binding.source, None, *self, update)
     }
 
-    pub fn close<P, F, T>(&self, local: &mut LocalFabric<P, F, T>) -> Option<Retired<P, F>> {
+    pub fn close<P, F>(&self, local: &mut LocalFabric<P, F>) -> Option<Retired<P, F>> {
         let binding = local.bindings.remove(self)?;
+        let mut delivery = VecDeque::new();
         if let Some(source) = local.sources.get_mut(&binding.source) {
+            delivery.extend(
+                binding
+                    .delivery
+                    .into_pending()
+                    .into_iter()
+                    .filter_map(|position| source.images.release(position)),
+            );
             source
                 .destinations
                 .retain(|dest| dest.subscription != *self);
@@ -410,8 +474,11 @@ impl Subscription {
             inbox.remove(*self);
         }
         Some(Retired {
-            delivery: binding.delivery,
-            feedback: local.feedback.remove(self).map(|slot| slot.updates),
+            delivery,
+            feedback: local
+                .feedback
+                .remove(self)
+                .map(|slot| slot.updates.into_pending()),
         })
     }
 }

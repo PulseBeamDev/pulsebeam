@@ -1,31 +1,25 @@
 //! Prepared peer routes. Setup resolves worker placement; lane messages name
 //! installed group and binding incarnations, not physical workers.
 
-use std::{
-    collections::{HashMap, HashSet},
-    num::NonZeroUsize,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use pulsebeam_runtime::{collections::LocalBuffer, net::TxStaging, rt::mesh::MeshRoute};
+use pulsebeam_runtime::rt::mesh::MeshRoute;
 
 use super::{
-    Binding, Closed, Destination, FeedbackSlot, Id, Inbox, LocalFabric, PreparedSource, Published,
-    Source, SubscribeError, Subscriber, Subscription, TrySendError, enqueue,
+    Binding, Closed, Cursor, Destination, FeedbackSlot, Id, Images, Inbox, LocalFabric,
+    PreparedSource, Published, Source, SubscribeError, Subscriber, Subscription, TrySendError,
+    enqueue,
 };
 
 /// Owned work in a worker's inbound lane. No variant names a physical worker.
 #[derive(Debug)]
-pub struct Transfer<P, F, T>(Message<P, F, T>);
+pub struct Transfer<P, F>(Message<P, F>);
 
 #[derive(Debug)]
-enum Message<P, F, T> {
+enum Message<P, F> {
     Ingress {
         source: Source,
         packet: P,
-    },
-    Tx {
-        target: TxTarget,
-        output: T,
     },
     Publication {
         source: Source,
@@ -52,20 +46,15 @@ pub enum Accepted {
     Ingress(Published),
     Publication(Published),
     Feedback,
-    Staged(TxTarget),
 }
-
-/// Logical TX staging incarnation. Admission is not physical submission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TxTarget(Id);
 
 /// Prepared path from protocol classification to the source owner.
-pub struct PreparedIngress<P, F, T> {
+pub struct PreparedIngress<P, F> {
     source: Source,
-    route: MeshRoute<Transfer<P, F, T>>,
+    route: MeshRoute<Transfer<P, F>>,
 }
 
-impl<P, F, T> PreparedIngress<P, F, T> {
+impl<P, F> PreparedIngress<P, F> {
     pub fn try_send(&self, packet: P) -> Result<(), TrySendError<P>> {
         self.route
             .try_send(Transfer(Message::Ingress {
@@ -76,52 +65,35 @@ impl<P, F, T> PreparedIngress<P, F, T> {
     }
 }
 
-/// Prepared path to a remote logical staging buffer.
-pub struct PreparedTx<P, F, T> {
-    target: TxTarget,
-    route: MeshRoute<Transfer<P, F, T>>,
-}
-
-impl<P, F, T> PreparedTx<P, F, T> {
-    pub fn try_stage(&self, output: T) -> Result<(), TrySendError<T>> {
-        self.route
-            .try_send(Transfer(Message::Tx {
-                target: self.target,
-                output,
-            }))
-            .map_err(|error| map_error(error, tx_value))
-    }
-}
-
 /// Feedback already admitted by the source's previous binding. It does not
 /// follow a replacement and must be resolved by its owner.
 #[must_use]
 pub struct RetiredFeedback<F> {
     pub subscription: Subscription,
-    pub updates: LocalBuffer<F>,
+    pub updates: VecDeque<F>,
 }
 
-pub(super) struct Peer<P, F, T> {
+pub(super) struct Peer<P, F> {
     source: Source,
     group: Id,
-    route: MeshRoute<Transfer<P, F, T>>,
+    route: MeshRoute<Transfer<P, F>>,
     subscriptions: HashSet<Subscription>,
 }
 
-pub(super) struct Incoming<P, F, T> {
+pub(super) struct Incoming<P, F> {
     group: Id,
     destinations: Vec<Destination>,
-    reverse: MeshRoute<Transfer<P, F, T>>,
+    reverse: MeshRoute<Transfer<P, F>>,
 }
 
-impl<P, F, T> Incoming<P, F, T> {
+impl<P, F> Incoming<P, F> {
     pub(super) fn remove(&mut self, subscription: Subscription) {
         self.destinations
             .retain(|dest| dest.subscription != subscription);
     }
 }
 
-impl<P, F, T> LocalFabric<P, F, T> {
+impl<P, F> LocalFabric<P, F> {
     /// Move one directly attached reader to a peer with no prepared replica
     /// of its sources. Setup must exclusively own both resolvers. Existing
     /// worker lanes and unrelated peer groups do not move or get rebound.
@@ -134,8 +106,8 @@ impl<P, F, T> LocalFabric<P, F, T> {
         &mut self,
         subscriber: Subscriber,
         destination: &mut Self,
-        route: MeshRoute<Transfer<P, F, T>>,
-        reverse: MeshRoute<Transfer<P, F, T>>,
+        route: MeshRoute<Transfer<P, F>>,
+        reverse: MeshRoute<Transfer<P, F>>,
     ) -> Result<(), MoveSubscriberError> {
         if !self.subscribers.contains_key(&subscriber) {
             return Err(MoveSubscriberError::Closed);
@@ -167,26 +139,30 @@ impl<P, F, T> LocalFabric<P, F, T> {
             .expect("checked subscriber");
         destination.subscribers.insert(subscriber, inbox);
         for (source, subscription) in interests {
-            let binding = self
+            let mut binding = self
                 .bindings
                 .remove(&subscription)
                 .expect("checked binding");
+            self.provision_replica(source, destination)
+                .expect("fresh receiver");
             let owner = self.sources.get_mut(&source).expect("local source");
             owner
                 .destinations
                 .retain(|entry| entry.subscription != subscription);
-            self.provision_replica(source, destination)
-                .expect("fresh receiver");
+            let replica = destination.sources.get_mut(&source).expect("new replica");
+            for position in binding.delivery.iter_mut() {
+                let payload = owner.images.release(*position).expect("retained origin");
+                *position = replica
+                    .images
+                    .next_position()
+                    .expect("fresh replica positions");
+                replica.images.retain(*position, payload, 1);
+            }
+            replica.destinations.push(Destination {
+                subscriber,
+                subscription,
+            });
             destination.bindings.insert(subscription, binding);
-            destination
-                .sources
-                .get_mut(&source)
-                .expect("new replica")
-                .destinations
-                .push(Destination {
-                    subscriber,
-                    subscription,
-                });
             let retired = self
                 .prepare_peer(source, destination, route.clone(), reverse.clone())
                 .expect("one remote group replaces one direct destination");
@@ -217,7 +193,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
             replica: true,
             incoming: None,
             limit: origin.limit,
-            copy: origin.copy,
+            images: Images::new(origin.images.copy),
             feedback: Inbox::default(),
         });
         Ok(())
@@ -230,8 +206,8 @@ impl<P, F, T> LocalFabric<P, F, T> {
         &mut self,
         source: Source,
         receiver: &mut Self,
-        route: MeshRoute<Transfer<P, F, T>>,
-        reverse: MeshRoute<Transfer<P, F, T>>,
+        route: MeshRoute<Transfer<P, F>>,
+        reverse: MeshRoute<Transfer<P, F>>,
     ) -> Result<Vec<RetiredFeedback<F>>, SubscribeError> {
         let origin = self
             .sources
@@ -268,7 +244,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
                     origin.feedback.remove(subscription);
                     retired.push(RetiredFeedback {
                         subscription,
-                        updates: slot.updates,
+                        updates: slot.updates.into_pending(),
                     });
                 }
             }
@@ -293,7 +269,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
                 FeedbackSlot {
                     source,
                     peer_group: None,
-                    updates: LocalBuffer::new(binding.feedback_capacity),
+                    updates: Cursor::new(binding.feedback_capacity.get()),
                 }
             });
             slot.peer_group = Some(group);
@@ -316,8 +292,8 @@ impl<P, F, T> LocalFabric<P, F, T> {
     pub fn prepare_ingress(
         &self,
         source: Source,
-        route: MeshRoute<Transfer<P, F, T>>,
-    ) -> Result<PreparedIngress<P, F, T>, Closed> {
+        route: MeshRoute<Transfer<P, F>>,
+    ) -> Result<PreparedIngress<P, F>, Closed> {
         self.sources
             .get(&source)
             .filter(|state| !state.replica)
@@ -325,44 +301,13 @@ impl<P, F, T> LocalFabric<P, F, T> {
         Ok(PreparedIngress { source, route })
     }
 
-    pub fn provision_tx(&mut self, capacity: NonZeroUsize) -> TxTarget {
-        let target = TxTarget(Id::allocate());
-        self.tx.insert(target, TxStaging::new(capacity));
-        target
-    }
-
-    pub fn prepare_tx(
-        &self,
-        target: TxTarget,
-        route: MeshRoute<Transfer<P, F, T>>,
-    ) -> Result<PreparedTx<P, F, T>, Closed> {
-        self.tx.get(&target).ok_or(Closed)?;
-        Ok(PreparedTx { target, route })
-    }
-
-    pub fn tx_staging(&mut self, target: TxTarget) -> Option<&mut TxStaging<T>> {
-        self.tx.get_mut(&target)
-    }
-
-    /// Return pending staged output to the exclusive owner for resolution.
-    pub fn retire_tx(&mut self, target: TxTarget) -> Option<TxStaging<T>> {
-        self.tx.remove(&target)
-    }
-
-    fn stage_output(&mut self, target: TxTarget, output: T) -> Result<(), TrySendError<T>> {
-        let Some(staging) = self.tx.get_mut(&target) else {
-            return Err(TrySendError::Closed(output));
-        };
-        staging.try_stage(output)
-    }
-
     /// Admit a worker transfer. Classified ingress publishes once at its
     /// source; all other variants terminate at worker-local storage.
     /// A wholly blocked target returns the envelope for retry or resolution.
     pub fn accept_transfer(
         &mut self,
-        input: Transfer<P, F, T>,
-    ) -> Result<Accepted, TrySendError<Transfer<P, F, T>>> {
+        input: Transfer<P, F>,
+    ) -> Result<Accepted, TrySendError<Transfer<P, F>>> {
         match input.0 {
             Message::Ingress { source, packet } => source
                 .publish(self, packet)
@@ -371,12 +316,6 @@ impl<P, F, T> LocalFabric<P, F, T> {
                     map_error(error, |packet| {
                         Transfer(Message::Ingress { source, packet })
                     })
-                }),
-            Message::Tx { target, output } => self
-                .stage_output(target, output)
-                .map(|()| Accepted::Staged(target))
-                .map_err(|error| {
-                    map_error(error, |output| Transfer(Message::Tx { target, output }))
                 }),
             Message::Publication {
                 source,
@@ -421,7 +360,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
         group: Id,
         packet: P,
     ) -> Result<Published, TrySendError<P>> {
-        let Some(replica) = self.sources.get(&source) else {
+        let Some(replica) = self.sources.get_mut(&source) else {
             return Err(TrySendError::Closed(packet));
         };
         let Some(incoming) = replica
@@ -431,12 +370,12 @@ impl<P, F, T> LocalFabric<P, F, T> {
         else {
             return Err(TrySendError::Closed(packet));
         };
-        dispatch::<P, F, T>(
+        dispatch::<P, F>(
             &mut self.bindings,
             &mut self.subscribers,
             &incoming.destinations,
             &[],
-            replica.copy,
+            &mut replica.images,
             packet,
         )
     }
@@ -459,7 +398,7 @@ impl<P, F, T> LocalFabric<P, F, T> {
             return Err(TrySendError::Closed(update));
         };
         let was_empty = slot.updates.is_empty();
-        slot.updates.try_push(update)?;
+        slot.updates.try_push(update).map_err(TrySendError::Full)?;
         if was_empty {
             source.feedback.ready.push_back(subscription);
         }
@@ -493,48 +432,56 @@ impl<P, F, T> LocalFabric<P, F, T> {
     }
 }
 
-pub(super) fn dispatch<P, F, T>(
-    bindings: &mut HashMap<Subscription, Binding<P>>,
+#[allow(
+    clippy::expect_used,
+    reason = "more than one target is installed only with a materializer"
+)]
+pub(super) fn dispatch<P, F>(
+    bindings: &mut HashMap<Subscription, Binding>,
     subscribers: &mut HashMap<Subscriber, Inbox>,
     destinations: &[Destination],
-    peers: &[Peer<P, F, T>],
-    copy: Option<fn(&P) -> P>,
+    peers: &[Peer<P, F>],
+    images: &mut Images<P>,
     packet: P,
 ) -> Result<Published, TrySendError<P>> {
     let mut outcome = Published::default();
-    let mut last = None;
-    for target in destinations
-        .iter()
-        .map(Target::Local)
-        .chain(peers.iter().map(Target::Peer))
-    {
-        if let Target::Local(dest) = &target {
-            let Some(binding) = bindings.get(&dest.subscription) else {
-                outcome.closed = outcome.closed.saturating_add(1);
-                continue;
-            };
-            if binding.delivery.is_full() {
-                outcome.saturated = outcome.saturated.saturating_add(1);
-                continue;
+    let position = images.next_position();
+    let mut local = 0;
+    for dest in destinations {
+        let Some(binding) = bindings.get_mut(&dest.subscription) else {
+            outcome.closed += 1;
+            continue;
+        };
+        match position {
+            Some(position) if !binding.delivery.is_full() => {
+                enqueue(binding, subscribers, dest, position);
+                local += 1;
             }
-        }
-        if let Some(previous) = last.replace(target) {
-            #[allow(
-                clippy::expect_used,
-                reason = "only a replication-enabled source can install two targets"
-            )]
-            let replica = copy.expect("fanout replication provisioned")(&packet);
-            outcome.record(&send(bindings, subscribers, previous, replica));
+            _ => outcome.saturated += 1,
         }
     }
-    let Some(last) = last else {
+    if let Some(position) = position.filter(|_| local != 0) {
+        for peer in peers {
+            let payload = images.copy.expect("materialize peer transfer")(&packet);
+            outcome.record(&send_peer(peer, payload));
+        }
+        images.retain(position, packet, local);
+        outcome.admitted += local;
+        return Ok(outcome);
+    }
+
+    let Some((last, prior)) = peers.split_last() else {
         return if outcome.saturated == 0 {
             Err(TrySendError::Closed(packet))
         } else {
             Err(TrySendError::Full(packet))
         };
     };
-    let result = send(bindings, subscribers, last, packet);
+    for peer in prior {
+        let payload = images.copy.expect("materialize peer transfer")(&packet);
+        outcome.record(&send_peer(peer, payload));
+    }
+    let result = send_peer(last, packet);
     outcome.record(&result);
     if outcome.admitted != 0 {
         return Ok(outcome);
@@ -545,31 +492,14 @@ pub(super) fn dispatch<P, F, T>(
     })
 }
 
-enum Target<'a, P, F, T> {
-    Local(&'a Destination),
-    Peer(&'a Peer<P, F, T>),
-}
-
-fn send<P, F, T>(
-    bindings: &mut HashMap<Subscription, Binding<P>>,
-    subscribers: &mut HashMap<Subscriber, Inbox>,
-    target: Target<'_, P, F, T>,
-    packet: P,
-) -> Result<(), TrySendError<P>> {
-    match target {
-        Target::Local(dest) => {
-            enqueue(bindings, subscribers, dest, packet);
-            Ok(())
-        }
-        Target::Peer(peer) => peer
-            .route
-            .try_send(Transfer(Message::Publication {
-                source: peer.source,
-                group: peer.group,
-                packet,
-            }))
-            .map_err(|error| map_error(error, publication_value)),
-    }
+fn send_peer<P, F>(peer: &Peer<P, F>, packet: P) -> Result<(), TrySendError<P>> {
+    peer.route
+        .try_send(Transfer(Message::Publication {
+            source: peer.source,
+            group: peer.group,
+            packet,
+        }))
+        .map_err(|error| map_error(error, publication_value))
 }
 
 impl Published {
@@ -588,7 +518,7 @@ impl Published {
     clippy::unreachable,
     reason = "the transfer was constructed as Publication"
 )]
-fn publication_value<P, F, T>(transfer: Transfer<P, F, T>) -> P {
+fn publication_value<P, F>(transfer: Transfer<P, F>) -> P {
     let Message::Publication { packet, .. } = transfer.0 else {
         unreachable!()
     };
@@ -599,7 +529,7 @@ fn publication_value<P, F, T>(transfer: Transfer<P, F, T>) -> P {
     clippy::unreachable,
     reason = "the transfer was constructed as Feedback"
 )]
-fn feedback_value<P, F, T>(transfer: Transfer<P, F, T>) -> F {
+fn feedback_value<P, F>(transfer: Transfer<P, F>) -> F {
     let Message::Feedback { update, .. } = transfer.0 else {
         unreachable!()
     };
@@ -610,19 +540,11 @@ fn feedback_value<P, F, T>(transfer: Transfer<P, F, T>) -> F {
     clippy::unreachable,
     reason = "the transfer was constructed as Ingress"
 )]
-fn ingress_value<P, F, T>(transfer: Transfer<P, F, T>) -> P {
+fn ingress_value<P, F>(transfer: Transfer<P, F>) -> P {
     let Message::Ingress { packet, .. } = transfer.0 else {
         unreachable!()
     };
     packet
-}
-
-#[allow(clippy::unreachable, reason = "the transfer was constructed as Tx")]
-fn tx_value<P, F, T>(transfer: Transfer<P, F, T>) -> T {
-    let Message::Tx { output, .. } = transfer.0 else {
-        unreachable!()
-    };
-    output
 }
 
 fn map_error<T, U>(error: TrySendError<T>, map: impl FnOnce(T) -> U) -> TrySendError<U> {
