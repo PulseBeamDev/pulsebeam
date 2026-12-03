@@ -1151,7 +1151,7 @@ mod tests {
         assert_eq!(forwarded.destination, rebound.destination);
         assert_eq!(forwarded.ecn, rebound.ecn);
         assert_eq!(forwarded.received_at, rebound.received_at);
-        assert!(routes.retire(cid, association));
+        assert!(routes.retire(cid, association, now));
         assert_eq!(classify(forwarded.payload), None);
     }
 

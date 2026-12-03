@@ -66,7 +66,24 @@ impl Key {
     }
 }
 
-type Stripe = ArcSwap<HashMap<Key, Target>>;
+#[derive(Clone, Copy)]
+enum Entry {
+    Active(Target),
+    Retired { expires: Instant },
+}
+
+impl Entry {
+    fn retains_slot(self, now: Instant) -> bool {
+        match self {
+            Self::Active(Target::Live { .. }) => true,
+            Self::Active(Target::Placement { expires, .. }) | Self::Retired { expires } => {
+                now < expires
+            }
+        }
+    }
+}
+
+type Stripe = ArcSwap<HashMap<Key, Entry>>;
 
 #[derive(Clone)]
 #[allow(
@@ -89,27 +106,37 @@ impl QuicRoutes {
     }
 
     pub(crate) fn resolve(&self, payload: &[u8], now: Instant) -> Option<Target> {
-        let dest = dispatch::destination(payload)?;
-        if dest.live
-            && let Some(cid) = ServerCid::parse(dest.cid)
-            && let Some(live) = self.get(Key::Live(cid), now)
-        {
-            return Some(live);
+        self.resolve_destination(dispatch::destination(payload)?, now, || {
+            dispatch::retry_hint(payload)
+        })
+    }
+
+    fn resolve_destination(
+        &self,
+        dest: dispatch::Destination<'_>,
+        now: Instant,
+        retry_hint: impl FnOnce() -> Option<PlacementCid>,
+    ) -> Option<Target> {
+        // A known CID is never an unvalidated Initial, even when no longer live.
+        if let Some(cid) = ServerCid::parse(dest.cid) {
+            match self.get(Key::Live(cid)) {
+                Some(Entry::Active(target)) if dest.live => return Some(target),
+                Some(_) => return None,
+                None => {}
+            }
         }
         if !dest.placement {
             return None;
         }
-        let cid = if let Ok(cid) = dest.cid.try_into() {
-            cid
-        } else {
-            dispatch::retry_hint(payload)?
-        };
-        self.get(Key::Placement(cid), now)
+        let cid = dest.cid.try_into().ok().or_else(retry_hint)?;
+        match self.get(Key::Placement(cid)) {
+            Some(entry @ Entry::Active(target)) if entry.retains_slot(now) => Some(target),
+            _ => None,
+        }
     }
 
-    fn get(&self, key: Key, now: Instant) -> Option<Target> {
-        let target = *self.0.get(key.stripe())?.load().get(&key)?;
-        is_current(target, now).then_some(target)
+    fn get(&self, key: Key) -> Option<Entry> {
+        self.0.get(key.stripe())?.load().get(&key).copied()
     }
 
     pub(crate) fn insert_placement(
@@ -148,44 +175,111 @@ impl QuicRoutes {
             inserted = false;
             if current
                 .get(&key)
-                .is_some_and(|entry| is_current(*entry, now))
+                .is_some_and(|entry| entry.retains_slot(now))
             {
                 return current.clone();
             }
             let mut next = (**current).clone();
-            next.retain(|_, entry| is_current(*entry, now));
+            next.retain(|_, entry| entry.retains_slot(now));
             if next.len() >= ENTRIES_PER_STRIPE {
                 return current.clone();
             }
-            next.insert(key, target);
+            next.insert(key, Entry::Active(target));
             inserted = true;
             std::sync::Arc::new(next)
         });
         inserted
     }
 
-    pub(crate) fn retire(&self, cid: ServerCid, owner: AssociationTarget) -> bool {
+    pub(crate) fn retire(&self, cid: ServerCid, owner: AssociationTarget, now: Instant) -> bool {
+        let Some(expires) = now.checked_add(dispatch::RETRY_TOKEN_LIFETIME) else {
+            return false;
+        };
         let key = Key::Live(cid);
         let Some(stripe) = self.0.get(key.stripe()) else {
             return false;
         };
         let mut removed = false;
         stripe.rcu(|current| {
-            removed = current.get(&key) == Some(&Target::Live { cid, owner });
+            removed = matches!(current.get(&key), Some(Entry::Active(Target::Live { owner: live, .. })) if *live == owner);
+
             if !removed {
                 return current.clone();
             }
             let mut next = (**current).clone();
-            next.remove(&key);
+            next.insert(key, Entry::Retired { expires });
             std::sync::Arc::new(next)
         });
         removed
     }
 }
 
-fn is_current(target: Target, now: Instant) -> bool {
-    match target {
-        Target::Placement { expires, .. } => now < expires,
-        Target::Live { .. } => true,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_retirement_blocks_placement_fallback_during_the_retry_lifetime() {
+        let routes = QuicRoutes::new();
+        let now = Instant::now();
+        let shard = ShardId::new(0);
+        let owner = AssociationTarget {
+            shard,
+            incarnation: NonZeroU64::MIN,
+        };
+        let unrelated = AssociationTarget {
+            incarnation: NonZeroU64::new(2).unwrap(),
+            ..owner
+        };
+        let binding = ServerCid::parse(&[1; 16]).unwrap();
+        let other_binding = ServerCid::parse(&[2; 16]).unwrap();
+        let placement = [3; dispatch::PLACEMENT_CID_LEN];
+        assert!(routes.insert_placement(
+            placement,
+            shard,
+            now + dispatch::RETRY_TOKEN_LIFETIME,
+            now
+        ));
+        let resolve = |cid: ServerCid, live| {
+            routes.resolve_destination(
+                dispatch::Destination {
+                    cid: cid.as_quiche().as_ref(),
+                    live,
+                    placement: true,
+                },
+                now,
+                || Some(placement),
+            )
+        };
+
+        assert!(matches!(
+            resolve(binding, true),
+            Some(Target::Placement { .. })
+        ));
+        assert!(routes.insert_live(binding, owner, now));
+        assert!(routes.insert_live(other_binding, owner, now));
+        assert!(!routes.retire(binding, unrelated, now));
+        assert_eq!(
+            resolve(binding, true),
+            Some(Target::Live {
+                cid: binding,
+                owner
+            })
+        );
+        assert_eq!(resolve(binding, false), None);
+
+        assert!(routes.retire(binding, owner, now));
+        assert_eq!(resolve(binding, true), None);
+        assert!(!routes.insert_live(binding, unrelated, now));
+        assert_eq!(
+            resolve(other_binding, true),
+            Some(Target::Live {
+                cid: other_binding,
+                owner
+            })
+        );
+        let expires = now + dispatch::RETRY_TOKEN_LIFETIME;
+        assert!(routes.insert_live(binding, unrelated, expires));
+        assert!(!routes.retire(binding, owner, expires));
     }
 }

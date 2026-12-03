@@ -176,7 +176,7 @@ impl Ingress {
     }
 
     pub(crate) fn retire_alias(&mut self, handle: ConnectionHandle, cid: ServerCid) {
-        self.routes.retire(cid, self.target(handle));
+        self.routes.retire(cid, self.target(handle), Instant::now());
         self.edge
             .retire(std::time::Instant::now(), &cid.as_quiche(), handle);
     }

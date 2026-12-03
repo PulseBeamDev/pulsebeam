@@ -2,6 +2,8 @@
 
 use super::{CID_LEN, Header, MIN_INITIAL, MTU, Type, invariant_cid, rand_bytes};
 
+pub const RETRY_TOKEN_LIFETIME: std::time::Duration =
+    std::time::Duration::from_millis(super::TOKEN_TTL_MS);
 pub const PLACEMENT_CID_LEN: usize = 20;
 pub type PlacementCid = [u8; PLACEMENT_CID_LEN];
 
