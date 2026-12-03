@@ -12,8 +12,8 @@ TRANSFORMS = {
                       "for destination in destinations {\n                if ordered.is_some_and(|unit| {",
                       "for destination in destinations.iter_mut().take(1) {\n                if ordered.is_some_and(|unit| {"),
     "materialization": ("src/control/controller.rs",
-                        "let observation = match rtc_install {\n            Some(mut receipt) => InstallObservation::Rtc {",
-                        "let observation = match rtc_install {\n"
+                        "let observation = match owned_receipt {\n            Some(mut receipt) => InstallObservation::Rtc {",
+                        "let observation = match owned_receipt {\n"
                         "            Some(_) if !prepared && pending.command.is_none() => InstallObservation::Command(true),\n"
                         "            Some(mut receipt) => InstallObservation::Rtc {"),
 }
