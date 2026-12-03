@@ -217,6 +217,7 @@ pub(crate) enum ShardFrame {
     Ingress {
         batch: RecvPacketBatch,
         address: crate::route::NodeTransportAddress,
+        connection: Option<crate::entity::ConnectionId>,
         source_shard: ShardId,
     },
     QuicIngress {
@@ -644,6 +645,10 @@ impl ShardWorker {
                 .unwrap_or_else(Instant::now),
             last_busy: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
+        self.core.set_ice_aliases(aliases);
     }
 
     pub(crate) fn enable_registered_rtc(

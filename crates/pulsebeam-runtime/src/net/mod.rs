@@ -19,8 +19,8 @@ pub mod shaper;
 mod udp_sim;
 #[cfg(feature = "sim")]
 pub use bound_udp::{
-    bind_udp_socket, install_steering_flow, set_wrong_owner_injection,
-    set_wrong_owner_injection_with,
+    bind_udp_socket, install_ice_bootstrap_resolver, install_steering_flow,
+    set_wrong_owner_injection, set_wrong_owner_injection_with,
 };
 
 #[cfg(feature = "sim")]

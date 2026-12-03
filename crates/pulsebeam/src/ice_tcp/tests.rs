@@ -8,7 +8,9 @@ fn address(epoch: u16) -> NodeTransportAddress {
 }
 
 fn stun(address: NodeTransportAddress) -> Vec<u8> {
-    let server = IceUfrag::for_legacy_transport(0, 0, address.route, address.epoch).encode();
+    let server =
+        crate::control::ufrag::IceUfrag::for_legacy_transport(0, 0, address.route, address.epoch)
+            .encode();
     let value = format!("{server}:client");
     let padded = (value.len() + 3) & !3;
     let mut packet = Vec::new();
@@ -36,6 +38,7 @@ async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
             cluster_id: 0,
             node_id: 0,
             shard_count: 1,
+            aliases: None,
         },
         limits,
         vec![sender],
@@ -535,13 +538,14 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
             cluster_id: 0,
             node_id: 0,
             shard_count: 1,
+            aliases: None,
         };
         let valid = stun(address(1));
         assert_eq!(routing.hint(&valid), Some(address(1)));
         assert!(
             Routing {
                 cluster_id: 1,
-                ..routing
+                ..routing.clone()
             }
             .hint(&valid)
             .is_none()
@@ -549,7 +553,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
         assert!(
             Routing {
                 node_id: 1,
-                ..routing
+                ..routing.clone()
             }
             .hint(&valid)
             .is_none()

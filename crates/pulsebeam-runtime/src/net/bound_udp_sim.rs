@@ -21,10 +21,11 @@ use turmoil::net::UdpSocket;
 type ReuseportKey = (IpAddr, SocketAddr);
 
 type RouteOwner = fn(&[u8], u16) -> Option<u16>;
+type BootstrapOwner = dyn Fn(&[u8], u16) -> Option<u16>;
 
 struct WrongOwnerInjection {
     source: IpAddr,
-    route_owner: RouteOwner,
+    route_owner: Option<RouteOwner>,
     applied: tokio::sync::oneshot::Sender<()>,
 }
 
@@ -53,6 +54,7 @@ fn take_wrong_owner_injection(
     source: IpAddr,
     payload: &[u8],
     shard_count: u16,
+    bootstrap_owner: impl FnOnce() -> Option<u16>,
 ) -> Option<(u16, tokio::sync::oneshot::Sender<()>)> {
     if !WRONG_OWNER_ARMED.load(Ordering::Acquire) {
         return None;
@@ -64,7 +66,11 @@ fn take_wrong_owner_injection(
     let request = pending
         .as_ref()
         .filter(|request| request.source == source)?;
-    let owner = (request.route_owner)(payload, shard_count).filter(|owner| *owner < shard_count)?;
+    let owner = match request.route_owner {
+        Some(route_owner) => route_owner(payload, shard_count),
+        None => bootstrap_owner(),
+    }
+    .filter(|owner| *owner < shard_count)?;
     let request = pending.take()?;
     WRONG_OWNER_ARMED.store(false, Ordering::Release);
     Some((owner, request.applied))
@@ -128,6 +134,7 @@ struct SimSteering {
     /// shard's socket has bound.
     inboxes: RefCell<Vec<Option<Inbox>>>,
     flow_table: RefCell<FlowTable>,
+    bootstrap_owner: RefCell<Option<Box<BootstrapOwner>>>,
     /// Test-only: when set, delivery lands on a different member than the
     /// classifier selected, so the userspace defensive drop (the
     /// shard-ownership check downstream of this adapter) has something to
@@ -140,6 +147,7 @@ impl SimSteering {
         Self {
             inboxes: RefCell::new(Vec::new()),
             flow_table: RefCell::new(FlowTable::default()),
+            bootstrap_owner: RefCell::new(None),
             wrong_owner_injection: Cell::new(false),
         }
     }
@@ -213,12 +221,17 @@ impl SimSteering {
         let owner = if members <= 1 {
             None
         } else if let Some((owner, receipt)) =
-            take_wrong_owner_injection(src.ip(), &payload, shard_count)
+            take_wrong_owner_injection(src.ip(), &payload, shard_count, || {
+                self.bootstrap_owner.borrow().as_ref()?(&payload, shard_count)
+            })
         {
             applied = Some(receipt);
             Some(owner)
         } else if self.wrong_owner_injection.get() {
-            route_owner(&payload, shard_count)
+            self.bootstrap_owner
+                .borrow()
+                .as_ref()
+                .and_then(|resolve| resolve(&payload, shard_count))
         } else {
             None
         };
@@ -294,20 +307,34 @@ pub fn install_steering_flow(source: SocketAddr, destination: SocketAddr, shard:
     })
 }
 
-fn route_owner(payload: &[u8], shard_count: u16) -> Option<u16> {
-    let token = pulsebeam_steer::stun::server_ufrag(payload)?;
-    let ufrag = pulsebeam_steer::IceUfrag::decode_ascii(token)?;
-    let shard = pulsebeam_steer::TransportRoute::from_raw(ufrag.token().get()).shard();
-    (shard < shard_count).then_some(shard)
+/// Register the application bootstrap resolver for fault injection only.
+/// Normal simulated receive still uses tuple affinity and falls back to a hash.
+pub fn install_ice_bootstrap_resolver(
+    local: SocketAddr,
+    owner: impl Fn(&[u8], u16) -> Option<u16> + 'static,
+) {
+    REUSEPORT_GROUPS.with(|groups| {
+        let key = (turmoil::current_ip(), local);
+        if let Some(group) = groups.borrow().get(&key).and_then(Weak::upgrade) {
+            *group.steering.bootstrap_owner.borrow_mut() = Some(Box::new(owner));
+        }
+    });
 }
 
 pub fn set_wrong_owner_injection(source: IpAddr) -> tokio::sync::oneshot::Receiver<()> {
-    set_wrong_owner_injection_with(source, route_owner)
+    arm_wrong_owner_injection(source, None)
 }
 
 pub fn set_wrong_owner_injection_with(
     source: IpAddr,
     route_owner: RouteOwner,
+) -> tokio::sync::oneshot::Receiver<()> {
+    arm_wrong_owner_injection(source, Some(route_owner))
+}
+
+fn arm_wrong_owner_injection(
+    source: IpAddr,
+    route_owner: Option<RouteOwner>,
 ) -> tokio::sync::oneshot::Receiver<()> {
     let (applied, receipt) = tokio::sync::oneshot::channel();
     let mut pending = match wrong_owner_injection_state().lock() {
@@ -581,11 +608,8 @@ mod tests {
         "192.168.1.99:3478".parse().unwrap()
     }
 
-    /// A STUN binding request whose USERNAME names `shard`'s route, which is
-    /// the only kind of datagram a shard can classify without prior state.
-    fn bootstrap_for(shard: u16, slot: u32) -> Vec<u8> {
-        let route = pulsebeam_steer::TransportRoute::try_new(shard, slot).unwrap();
-        let token = pulsebeam_steer::WireIceToken::from_raw(route.get());
+    fn bootstrap_for(raw_token: u32) -> Vec<u8> {
+        let token = pulsebeam_steer::WireIceToken::from_raw(raw_token);
         let ufrag = pulsebeam_steer::IceUfrag::new(0, 0, token, 0);
         let mut username = ufrag.encode_ascii().to_vec();
         username.extend_from_slice(b":client");
@@ -620,25 +644,10 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_bytes_agree_with_userspace_but_do_not_install_affinity() {
+    fn bootstrap_does_not_install_socket_affinity() {
         let steering = new_steering(4);
-        let payload = bootstrap_for(3, 12345);
-        assert_eq!(route_owner(&payload, 4), Some(3));
-        assert_eq!(
-            pulsebeam_steer::classify_bootstrap(
-                &payload,
-                pulsebeam_steer::NodeScope {
-                    cluster_id: 0,
-                    node_id: 0,
-                    shard_count: 4,
-                }
-            ),
-            pulsebeam_steer::Bootstrap::Route {
-                shard: 3,
-                slot: 12345,
-                epoch: 0
-            },
-        );
+        *steering.bootstrap_owner.borrow_mut() = Some(Box::new(|_, _| Some(3)));
+        let payload = bootstrap_for(u32::MAX);
         let tuple = flow_key(addr(1024), dst_addr());
         assert_eq!(
             steering.classify(tuple, &payload, 4),
@@ -715,11 +724,16 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         let owner = 2u16;
+        let payload = bootstrap_for(7);
+        let expected = payload.clone();
+        *steering.bootstrap_owner.borrow_mut() = Some(Box::new(move |payload, _| {
+            (payload == expected).then_some(owner)
+        }));
         let received_at = ReceiveTime {
             monotonic: tokio::time::Instant::now() - std::time::Duration::from_secs(1),
             wall: std::time::UNIX_EPOCH,
         };
-        steering.deliver(source, dst_addr(), bootstrap_for(owner, 7), received_at);
+        steering.deliver(source, dst_addr(), payload, received_at);
         assert_eq!(receipt.try_recv(), Ok(()));
 
         let inboxes = steering.inboxes.borrow();

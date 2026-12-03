@@ -1,0 +1,285 @@
+use std::collections::{HashMap, VecDeque};
+
+use arc_swap::ArcSwapOption;
+use pulsebeam_runtime::time::Instant;
+use pulsebeam_steer::{IceUfrag, WireIceToken, stun};
+
+use crate::{
+    entity::ConnectionId,
+    route::{NodeTransportAddress, ROUTE_QUARANTINE},
+};
+
+const PAGE_SIZE: usize = 256;
+const PAGES: usize = 4096;
+
+type Page = [Option<Entry>; PAGE_SIZE];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub address: NodeTransportAddress,
+    pub connection: ConnectionId,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    epoch: u16,
+    target: Target,
+}
+
+#[derive(Clone)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "classifiers share immutable token pages published by one node controller"
+)]
+pub(crate) struct IceAliases(std::sync::Arc<[ArcSwapOption<Page>]>);
+
+impl IceAliases {
+    pub(crate) fn new() -> Self {
+        Self((0..PAGES).map(|_| ArcSwapOption::empty()).collect())
+    }
+
+    fn page(&self, token: WireIceToken) -> Option<(&ArcSwapOption<Page>, usize)> {
+        let index = usize::try_from(token.get()).ok()?;
+        Some((self.0.get(index / PAGE_SIZE)?, index % PAGE_SIZE))
+    }
+
+    /// `Ok(None)` is a STUN message without a server token, such as a response.
+    /// A token that does not name a live alias must never use tuple fallback.
+    pub(crate) fn resolve(
+        &self,
+        cluster_id: u16,
+        node_id: u16,
+        payload: &[u8],
+    ) -> Result<Option<Target>, ()> {
+        let Some(bytes) = stun::server_ufrag(payload) else {
+            // STUN success and error responses set the high bit of the class.
+            return if payload.first().is_some_and(|byte| byte & 1 != 0) {
+                Ok(None)
+            } else {
+                Err(())
+            };
+        };
+        let ufrag = IceUfrag::decode_ascii(bytes).ok_or(())?;
+        if ufrag.cluster_id() != cluster_id || ufrag.node_id() != node_id {
+            return Err(());
+        }
+        self.lookup(ufrag.token(), ufrag.epoch())
+            .map(Some)
+            .ok_or(())
+    }
+
+    pub(crate) fn lookup(&self, token: WireIceToken, epoch: u16) -> Option<Target> {
+        let (page, offset) = self.page(token)?;
+        let view = page.load();
+        let entry = view.as_ref()?.get(offset)?.as_ref()?;
+        (entry.epoch == epoch).then_some(entry.target)
+    }
+
+    #[allow(
+        clippy::disallowed_types,
+        reason = "only the controller publishes replacement immutable pages"
+    )]
+    fn publish(&self, token: WireIceToken, entry: Option<Entry>) {
+        let Some((page, offset)) = self.page(token) else {
+            pulsebeam_runtime::fatal!("ICE alias slot must be within the node's namespace");
+        };
+        let mut contents = page.load().as_deref().copied().unwrap_or([None; PAGE_SIZE]);
+        let Some(slot) = contents.get_mut(offset) else {
+            pulsebeam_runtime::fatal!("ICE alias slot must be within its page");
+        };
+        *slot = entry;
+        page.store(
+            contents
+                .iter()
+                .any(Option::is_some)
+                .then(|| std::sync::Arc::new(contents)),
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseState {
+    Reserved,
+    Live,
+    Withdrawn,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lease {
+    token: WireIceToken,
+    epoch: u16,
+    target: Target,
+    state: LeaseState,
+}
+
+pub(crate) struct IceAliasWriter {
+    aliases: IceAliases,
+    by_address: HashMap<NodeTransportAddress, Lease>,
+    next: u32,
+    retired: VecDeque<(Instant, WireIceToken, u16)>,
+}
+
+impl IceAliasWriter {
+    pub(crate) fn new(aliases: IceAliases) -> Self {
+        Self {
+            aliases,
+            by_address: HashMap::new(),
+            next: 0,
+            retired: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, target: Target, now: Instant) -> Option<(WireIceToken, u16)> {
+        if self.by_address.contains_key(&target.address) {
+            return None;
+        }
+        let (token, epoch) = if let Some(&(retired_at, token, epoch)) = self.retired.front()
+            && now.saturating_duration_since(retired_at) >= ROUTE_QUARANTINE
+        {
+            self.retired.pop_front();
+            (token, epoch)
+        } else {
+            let token = WireIceToken::from_raw(self.next);
+            self.aliases.page(token)?;
+            self.next = self.next.checked_add(1)?;
+            (token, 0)
+        };
+        self.by_address.insert(
+            target.address,
+            Lease {
+                token,
+                epoch,
+                target,
+                state: LeaseState::Reserved,
+            },
+        );
+        Some((token, epoch))
+    }
+
+    /// The node publishes one immutable page to every classifier before
+    /// exposing the answer. The target's transport owner is already installed.
+    pub(crate) fn activate(&mut self, target: Target) -> bool {
+        let Some(lease) = self
+            .by_address
+            .get_mut(&target.address)
+            .filter(|lease| lease.target == target)
+        else {
+            return false;
+        };
+        match lease.state {
+            LeaseState::Withdrawn => false,
+            LeaseState::Live => true,
+            LeaseState::Reserved => {
+                self.aliases.publish(
+                    lease.token,
+                    Some(Entry {
+                        epoch: lease.epoch,
+                        target,
+                    }),
+                );
+                lease.state = LeaseState::Live;
+                true
+            }
+        }
+    }
+
+    pub(crate) fn withdraw(&mut self, target: Target) {
+        if let Some(lease) = self
+            .by_address
+            .get_mut(&target.address)
+            .filter(|lease| lease.target == target)
+        {
+            if lease.state == LeaseState::Live {
+                self.aliases.publish(lease.token, None);
+            }
+            lease.state = LeaseState::Withdrawn;
+        }
+    }
+
+    pub(crate) fn retire(&mut self, address: NodeTransportAddress, now: Instant) {
+        let Some(lease) = self.by_address.remove(&address) else {
+            return;
+        };
+        if lease.state == LeaseState::Live {
+            self.aliases.publish(lease.token, None);
+        }
+        // An exhausted slot is never issued again, even after quarantine.
+        if let Some(epoch) = lease.epoch.checked_add(1) {
+            self.retired.push_back((now, lease.token, epoch));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{id::ShardId, route::TransportRoute};
+
+    fn target(shard: usize, slot: u32) -> Target {
+        Target {
+            address: NodeTransportAddress::new(TransportRoute::new(ShardId::new(shard), slot), 23),
+            connection: ConnectionId::new(),
+        }
+    }
+
+    fn stun((token, epoch): (WireIceToken, u16)) -> Vec<u8> {
+        let ufrag = IceUfrag::new(17, 19, token, epoch).encode_ascii();
+        let mut packet = vec![0, 1, 0, 24, 0x21, 0x12, 0xA4, 0x42];
+        packet.resize(20, 0);
+        packet.extend_from_slice(&[0, 6, 0, 18]);
+        packet.extend_from_slice(&ufrag);
+        packet.extend_from_slice(b":a\0\0");
+        packet
+    }
+
+    #[test]
+    fn token_is_independent_of_placement_and_only_active_generation_resolves() {
+        let aliases = IceAliases::new();
+        let observer = aliases.clone();
+        let mut writer = IceAliasWriter::new(aliases);
+        let (first, second, reused) = (target(7, 41), target(3, 12), target(0, 21));
+        let now = Instant::now();
+        let token = writer.reserve(first, now).unwrap();
+        let first_stun = stun(token);
+        assert_eq!(token.0.get(), 0);
+        assert_eq!(observer.resolve(17, 19, &first_stun), Err(()));
+        writer.activate(first);
+        assert_eq!(observer.resolve(17, 19, &first_stun), Ok(Some(first)));
+        assert_eq!(observer.resolve(18, 19, &first_stun), Err(()));
+        assert_eq!(observer.resolve(17, 20, &first_stun), Err(()));
+        writer.withdraw(first);
+        assert_eq!(observer.resolve(17, 19, &first_stun), Err(()));
+        assert!(!writer.activate(first));
+        writer.retire(first.address, now);
+        let other = writer.reserve(second, now).unwrap();
+        assert_ne!(other.0, token.0);
+        writer.activate(second);
+        let after = now.checked_add(ROUTE_QUARANTINE).unwrap();
+        let live = writer.reserve(reused, after).unwrap();
+        assert_eq!(live, (token.0, 1));
+        writer.activate(reused);
+        writer.retire(first.address, after);
+        assert_eq!(observer.resolve(17, 19, &first_stun), Err(()));
+        assert_eq!(observer.resolve(17, 19, &stun(live)), Ok(Some(reused)));
+        assert_eq!(observer.resolve(17, 19, &stun(other)), Ok(Some(second)));
+    }
+
+    #[test]
+    fn exhausted_generation_can_never_wrap() {
+        let aliases = IceAliases::new();
+        let mut writer = IceAliasWriter::new(aliases.clone());
+        let now = Instant::now();
+        let retired = now.checked_sub(ROUTE_QUARANTINE).unwrap();
+        let token = WireIceToken::from_raw(0);
+        writer.next = u32::try_from(PAGE_SIZE * PAGES).unwrap();
+        writer.retired.push_back((retired, token, u16::MAX));
+        let last = target(1, 1);
+        assert_eq!(writer.reserve(last, now), Some((token, u16::MAX)));
+        writer.activate(last);
+        writer.retire(last.address, now);
+        assert_eq!(aliases.resolve(17, 19, &stun((token, u16::MAX))), Err(()));
+        let after = now.checked_add(ROUTE_QUARANTINE).unwrap();
+        assert_eq!(writer.reserve(target(1, 2), after), None);
+        assert_eq!(aliases.resolve(17, 19, &stun((token, 0))), Err(()));
+    }
+}

@@ -2,6 +2,7 @@ use super::*;
 use crate::control::lifecycle::{TrackLifecycleOperation, TrackLifecycleOutcome};
 use crate::control::permissions::ResourcePermissions;
 use crate::control::topology::TrackAncestry;
+use crate::control::ufrag::IceUfrag;
 use crate::entity::{ParticipantId, TrackKind};
 use crate::participant::ParticipantEffect;
 use crate::track::{Track, TrackMeta};

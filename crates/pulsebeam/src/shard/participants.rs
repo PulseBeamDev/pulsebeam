@@ -590,8 +590,29 @@ impl ParticipantRegistry {
         self.index.retire_transport(address);
     }
 
-    pub fn demux(&mut self, batch: &RecvPacketBatch) -> Option<NodeTransportAddress> {
-        self.demuxer.demux(batch)
+    pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
+        self.demuxer.set_ice_aliases(aliases);
+    }
+
+    pub(super) fn demux(
+        &mut self,
+        batch: &RecvPacketBatch,
+    ) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
+        self.demuxer.resolve(batch)
+    }
+
+    pub(super) fn accepts_tcp_bootstrap(
+        &self,
+        address: NodeTransportAddress,
+        packet: &[u8],
+    ) -> bool {
+        match self.demuxer.resolve_tcp(packet) {
+            Ok(Some(target)) => {
+                target.address == address && self.resolve_rtc(target.connection, address).is_some()
+            }
+            Ok(None) => cfg!(test),
+            Err(()) => false,
+        }
     }
 
     /// Cache an address a sibling shard resolved on this shard's behalf.

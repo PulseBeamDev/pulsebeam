@@ -903,6 +903,19 @@ impl NodeBuilder {
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         let mut admission_placement = self.admission_placement;
         let result: Result<()> = async {
+        let ice_aliases = crate::ice_aliases::IceAliases::new();
+        #[cfg(feature = "sim")]
+        if let Some(socket) = udp_sockets.first() {
+            let aliases = ice_aliases.clone();
+            pulsebeam_runtime::net::install_ice_bootstrap_resolver(
+                socket.local_addr(),
+                move |packet, shard_count| {
+                    let target = aliases.resolve(0, 0, packet).ok()??;
+                    let owner = u16::try_from(target.address.shard().index()).ok()?;
+                    (owner < shard_count).then_some(owner)
+                },
+            );
+        }
         let mut tcp_rxs = Vec::with_capacity(shard_count);
         let mut tcp_txs = Vec::new();
         let tcp_config = self.ice_tcp.unwrap_or_else(|| {
@@ -939,6 +952,7 @@ impl NodeBuilder {
                         cluster_id: 0,
                         node_id: 0,
                         shard_count,
+                        aliases: Some(ice_aliases.clone()),
                     },
                     limits,
                     tcp_txs,
@@ -1054,6 +1068,7 @@ impl NodeBuilder {
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
+            let shard_ice_aliases = ice_aliases.clone();
             let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
                 crate::shard::quic::ingress::Ingress::new(tls, shard_id, quic_routes.clone())
                     .context("configuring shard QUIC endpoint")
@@ -1090,6 +1105,7 @@ impl NodeBuilder {
                         initial_global_clock,
                         clock_rx,
                     );
+                    shard.set_ice_aliases(shard_ice_aliases);
                     if let Some(ingress) = quic {
                         shard.enable_quic(ingress, controller, rtc_registrar.clone(), worker);
                     }
@@ -1146,6 +1162,7 @@ impl NodeBuilder {
             );
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             controller.set_admission_placement(admission_placement);
+            controller.set_ice_aliases(ice_aliases);
             controller.set_max_connections(self.max_connections);
             controller.set_ownership_mode(ownership_mode);
             controller.set_quic_authority(quic_authority, quic_routes);

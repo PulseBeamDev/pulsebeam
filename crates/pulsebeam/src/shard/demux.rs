@@ -2,7 +2,8 @@ use arrayvec::ArrayVec;
 use pulsebeam_runtime::net;
 
 use crate::{
-    id::ShardId,
+    entity::ConnectionId,
+    ice_aliases::{IceAliases, Target as IceTarget},
     route::{NodeTransportAddress, TransportRoute},
 };
 
@@ -44,6 +45,8 @@ pub struct Demuxer {
     authenticated: LruList,
     cluster_id: u16,
     node_id: u16,
+    aliases: Option<IceAliases>,
+    #[cfg(test)]
     shard_count: u16,
     #[cfg(test)]
     work: DemuxWork,
@@ -73,6 +76,8 @@ impl Demuxer {
             authenticated: LruList::default(),
             cluster_id,
             node_id,
+            aliases: None,
+            #[cfg(test)]
             shard_count,
             #[cfg(test)]
             work: DemuxWork::default(),
@@ -294,7 +299,29 @@ impl Demuxer {
         freed.into_iter().collect()
     }
 
-    pub fn demux(&mut self, batch: &net::RecvPacketBatch) -> Option<NodeTransportAddress> {
+    pub(super) fn set_ice_aliases(&mut self, aliases: IceAliases) {
+        self.aliases = Some(aliases);
+    }
+
+    pub(super) fn resolve_tcp(&self, payload: &[u8]) -> Result<Option<IceTarget>, ()> {
+        let Some(aliases) = &self.aliases else {
+            return Ok(None);
+        };
+        aliases
+            .resolve(self.cluster_id, self.node_id, payload)?
+            .map(Some)
+            .ok_or(())
+    }
+
+    #[cfg(test)]
+    fn demux(&mut self, batch: &net::RecvPacketBatch) -> Option<NodeTransportAddress> {
+        self.resolve(batch).map(|(address, _)| address)
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        batch: &net::RecvPacketBatch,
+    ) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
         let src = batch.src;
         #[cfg(test)]
         {
@@ -303,7 +330,7 @@ impl Demuxer {
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_work("stun_sniffs", 1);
         if !pulsebeam_steer::stun::is_stun(batch.data()) {
-            return self.cached(src);
+            return self.cached(src).map(|address| (address, None));
         }
 
         #[cfg(test)]
@@ -312,6 +339,23 @@ impl Demuxer {
         }
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_work("stun_parses", 1);
+        if let Some(aliases) = &self.aliases {
+            return match aliases.resolve(self.cluster_id, self.node_id, batch.data()) {
+                Ok(Some(target)) => Some((target.address, Some(target.connection))),
+                Ok(None) => self.cached(src).map(|address| (address, None)),
+                Err(()) => None,
+            };
+        }
+        #[cfg(test)]
+        return self.legacy_bootstrap(batch).map(|address| (address, None));
+        #[cfg(not(test))]
+        None
+    }
+
+    #[cfg(test)]
+    fn legacy_bootstrap(&mut self, batch: &net::RecvPacketBatch) -> Option<NodeTransportAddress> {
+        let src = batch.src;
+        use crate::id::ShardId;
         match pulsebeam_steer::classify_bootstrap(
             batch.data(),
             pulsebeam_steer::NodeScope {
@@ -350,6 +394,9 @@ impl Demuxer {
     }
 
     pub fn learn(&mut self, src: SocketAddr, address: NodeTransportAddress) {
+        if self.aliases.is_some() {
+            return;
+        }
         match self.addr_map.get(&src).copied() {
             Some(entry) if entry.address.route == address.route => {
                 let authenticated = entry.authenticated && entry.address.epoch == address.epoch;
@@ -384,6 +431,10 @@ impl Demuxer {
                 } else {
                     self.touch(src);
                 }
+            }
+            _ if self.aliases.is_some() => {
+                self.forget(src);
+                self.admit(src, address, true);
             }
             Some(_) | None => {
                 #[cfg(feature = "sim")]
@@ -442,16 +493,10 @@ impl Default for Demuxer {
     }
 }
 
-pub(crate) fn extract_stun_server_ufrag(data: &[u8]) -> Option<String> {
-    pulsebeam_steer::stun::server_ufrag(data)
-        .and_then(|raw| std::str::from_utf8(raw).ok())
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::ufrag::IceUfrag;
+    use crate::{control::ufrag::IceUfrag, id::ShardId};
     use pulsebeam_runtime::net::{RecvPacketBatch, Transport};
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -532,6 +577,36 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn named_stale_alias_cannot_use_the_authenticated_tuple() {
+        let aliases = IceAliases::new();
+        let mut writer = crate::ice_aliases::IceAliasWriter::new(aliases.clone());
+        let mut demux = Demuxer::new();
+        demux.set_ice_aliases(aliases);
+        let client = src(1234);
+        let (_, address) = address(1);
+        let target = IceTarget {
+            address,
+            connection: ConnectionId::new(),
+        };
+        let now = pulsebeam_runtime::time::Instant::now();
+        let (token, epoch) = writer.reserve(target, now).unwrap();
+        writer.activate(target);
+        let ufrag = IceUfrag::new(0, 0, token, epoch).encode();
+        let packet = batch(client, stun_with_ufrag(&ufrag));
+        let media = batch(client, vec![0x80, 0x60, 0, 1]);
+
+        assert_eq!(
+            demux.resolve(&packet),
+            Some((address, Some(target.connection)))
+        );
+        assert_eq!(demux.resolve(&media), None);
+        demux.authenticate(client, address);
+        assert_eq!(demux.resolve(&media), Some((address, None)));
+        writer.retire(address, now);
+        assert_eq!(demux.resolve(&packet), None);
     }
 
     #[test]

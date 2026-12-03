@@ -14,7 +14,7 @@ pub(super) struct Submission {
 }
 
 struct LocalCutoff {
-    endpoint: EndpointKey,
+    endpoint: Option<EndpointKey>,
     target: RtcPredecessor,
     applied: oneshot::Receiver<()>,
 }
@@ -85,7 +85,7 @@ impl RetiringTransports {
 
     pub(super) fn expect_local_cutoff(
         &mut self,
-        endpoint: EndpointKey,
+        endpoint: Option<EndpointKey>,
         target: RtcPredecessor,
         applied: oneshot::Receiver<()>,
     ) {
@@ -102,7 +102,7 @@ impl RetiringTransports {
     pub(super) fn next_local_cutoff(
         &mut self,
         mut cx: Option<&mut Context<'_>>,
-    ) -> Option<(EndpointKey, RtcPredecessor, bool)> {
+    ) -> Option<(Option<EndpointKey>, RtcPredecessor, bool)> {
         // Lifecycle cutoffs on each writer complete in generation order.
         for queue in &mut self.local_cutoffs {
             let Some(next) = queue.front_mut() else {

@@ -3,10 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    control::ufrag::IceUfrag, participant::batcher::Handoff, route::NodeTransportAddress,
-    shard::demux::extract_stun_server_ufrag,
-};
+use crate::{ice_aliases::IceAliases, participant::batcher::Handoff, route::NodeTransportAddress};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{
@@ -433,25 +430,38 @@ pub(crate) fn inbox(capacity: usize, max_frame_bytes: usize) -> io::Result<(Inbo
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Routing {
     pub cluster_id: u16,
     pub node_id: u16,
     pub shard_count: usize,
+    pub aliases: Option<IceAliases>,
 }
 
 impl Routing {
     fn hint(&self, packet: &[u8]) -> Option<NodeTransportAddress> {
-        let raw = extract_stun_server_ufrag(packet)?;
-        let hint = IceUfrag::decode(&raw)?;
-        let address = NodeTransportAddress::new(
-            crate::route::TransportRoute::from_raw(hint.token().get()),
-            hint.epoch(),
-        );
-        (hint.cluster_id() == self.cluster_id
-            && hint.node_id() == self.node_id
-            && address.shard().index() < self.shard_count)
-            .then_some(address)
+        let address = if let Some(aliases) = &self.aliases {
+            aliases
+                .resolve(self.cluster_id, self.node_id, packet)
+                .ok()??
+                .address
+        } else {
+            #[cfg(test)]
+            {
+                let bytes = pulsebeam_steer::stun::server_ufrag(packet)?;
+                let ufrag = pulsebeam_steer::IceUfrag::decode_ascii(bytes)?;
+                if ufrag.cluster_id() != self.cluster_id || ufrag.node_id() != self.node_id {
+                    return None;
+                }
+                NodeTransportAddress::new(
+                    crate::route::TransportRoute::from_raw(ufrag.token().get()),
+                    ufrag.epoch(),
+                )
+            }
+            #[cfg(not(test))]
+            return None;
+        };
+        (address.shard().index() < self.shard_count).then_some(address)
     }
 }
 
@@ -562,6 +572,7 @@ async fn accept_loop(
                 let limits = limits.clone();
                 let inboxes = inboxes.clone();
                 let advertised = advertised.clone();
+                let routing = routing.clone();
                 let stop = shutdown.clone();
                 connections.spawn(async move {
                     let mut terminal = None;

@@ -34,7 +34,6 @@ use crate::{
         core::{ControllerCore, RoomPartitionPlacement},
         lifecycle::{TrackLifecycle, TrackLifecycleOperation, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
-        ufrag::IceUfrag,
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
     id::ShardId,
@@ -723,23 +722,53 @@ enum RequiredAction {
 }
 
 enum RtcSettlement {
-    Install(oneshot::Receiver<crate::shard_update::RtcInstallReceipt>),
+    Install(Box<RtcInstallSettlement>),
     Cleanup(oneshot::Receiver<()>),
+}
+
+struct RtcInstallSettlement {
+    receipt: oneshot::Receiver<crate::shard_update::RtcInstallReceipt>,
+    applied: Option<Option<crate::shard_update::RtcInstallReceipt>>,
+    incarnation: ownership::Incarnation,
+    reply: MaterializationReply,
+    success: MaterializationSuccess,
+}
+
+impl RtcInstallSettlement {
+    fn is_ready(&mut self) -> bool {
+        use oneshot::error::TryRecvError;
+        if self.applied.is_none() {
+            self.applied = match self.receipt.try_recv() {
+                Ok(receipt) => Some(Some(receipt)),
+                Err(TryRecvError::Closed) => Some(None),
+                Err(TryRecvError::Empty) => None,
+            };
+        }
+        self.applied.is_some()
+    }
 }
 
 impl RtcSettlement {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self {
-            Self::Install(receipt) => Pin::new(receipt).poll(cx).map(|_| ()),
+            Self::Install(install) => {
+                if install.applied.is_some() {
+                    return Poll::Ready(());
+                }
+                Pin::new(&mut install.receipt).poll(cx).map(|result| {
+                    install.applied = Some(result.ok());
+                })
+            }
             Self::Cleanup(receipt) => Pin::new(receipt).poll(cx).map(|_| ()),
         }
     }
 
-    fn pending(&mut self) -> bool {
-        use oneshot::error::TryRecvError::Empty;
+    fn is_ready(&mut self) -> bool {
         match self {
-            Self::Install(receipt) => matches!(receipt.try_recv(), Err(Empty)),
-            Self::Cleanup(receipt) => matches!(receipt.try_recv(), Err(Empty)),
+            Self::Install(install) => install.is_ready(),
+            Self::Cleanup(receipt) => {
+                !matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            }
         }
     }
 }
@@ -1033,6 +1062,10 @@ impl ControllerActor {
         self.receipt_trust = Some(ownership::receipt::Authority::Local(peer.trust()));
     }
 
+    pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
+        self.core.set_ice_aliases(aliases);
+    }
+
     pub(crate) fn set_max_connections(&mut self, limit: Option<std::num::NonZeroUsize>) {
         self.max_connections = limit;
     }
@@ -1157,7 +1190,7 @@ impl ControllerActor {
                         self.retiring_transports.next_local_cutoff(Some(cx)).map_or(Poll::Pending, Poll::Ready)
                     }) => {
                         if applied {
-                            self.complete_transport_retirement(endpoint, target);
+                            self.complete_local_transport_cutoff(endpoint, target);
                         }
                         false
                     },
@@ -2400,10 +2433,20 @@ impl ControllerActor {
                 break;
             };
             if applied {
-                self.complete_transport_retirement(endpoint, target);
+                self.complete_local_transport_cutoff(endpoint, target);
             }
         }
-        self.rtc_settlements.retain(|_, receipt| receipt.pending());
+        let settled: Vec<_> = self
+            .rtc_settlements
+            .iter_mut()
+            .filter_map(|(endpoint, receipt)| receipt.is_ready().then_some(*endpoint))
+            .take(API_COMMAND_BUDGET)
+            .collect();
+        for endpoint in settled {
+            if let Some(RtcSettlement::Install(install)) = self.rtc_settlements.remove(&endpoint) {
+                self.finish_rtc_install(*install);
+            }
+        }
         for _ in 0..self.materializations.len().min(API_COMMAND_BUDGET) {
             let Some(mut work) = self.materializations.pop_front() else {
                 break;
@@ -2577,12 +2620,6 @@ impl ControllerActor {
             }
         };
         let committed = result.is_ok();
-        if committed && let (Some(endpoint), Some(receipt)) = (settle_rtc, rtc_install) {
-            let mut settlement = RtcSettlement::Install(receipt);
-            if settlement.pending() {
-                self.rtc_settlements.insert(endpoint, settlement);
-            }
-        }
         let result = result.and_then(|(published, answer)| {
             let installed = published.into_target();
             let (success, sequence) = if let Some(OwnedMaterialization { ticket, image, .. }) =
@@ -2639,7 +2676,70 @@ impl ControllerActor {
                     .release_transport(transport, pulsebeam_runtime::time::Instant::now());
             }
         }
-        Self::reply_materialization(reply, result);
+        match result {
+            Ok(success) => {
+                if let (Some(endpoint), Some(receipt)) = (settle_rtc, rtc_install) {
+                    let mut install = RtcInstallSettlement {
+                        receipt,
+                        applied: None,
+                        incarnation,
+                        reply,
+                        success,
+                    };
+                    if install.is_ready() {
+                        self.finish_rtc_install(install);
+                    } else {
+                        self.rtc_settlements
+                            .insert(endpoint, RtcSettlement::Install(Box::new(install)));
+                    }
+                } else {
+                    self.reply_installed(incarnation, reply, success);
+                }
+            }
+            Err(error) => Self::reply_materialization(reply, Err(error)),
+        }
+    }
+
+    fn finish_rtc_install(&mut self, install: RtcInstallSettlement) {
+        let RtcInstallSettlement {
+            applied,
+            incarnation,
+            reply,
+            success,
+            ..
+        } = install;
+        let current = self
+            .core
+            .registry
+            .get_incarnation(incarnation.participant, incarnation.connection)
+            .is_some_and(|meta| meta.transport == Some(incarnation.transport));
+        if !current {
+            Self::reply_materialization(reply, Err(ControllerError::Superseded));
+        } else if applied == Some(Some((incarnation.connection, incarnation.transport))) {
+            self.reply_installed(incarnation, reply, success);
+        } else {
+            self.remove_incarnation(incarnation.participant, incarnation.connection);
+            Self::reply_materialization(reply, Err(ControllerError::ServiceUnavailable));
+        }
+    }
+
+    fn reply_installed(
+        &mut self,
+        incarnation: ownership::Incarnation,
+        reply: MaterializationReply,
+        success: MaterializationSuccess,
+    ) {
+        if !matches!(reply, MaterializationReply::Quic(..))
+            && !self.core.activate_ice_alias(crate::ice_aliases::Target {
+                address: incarnation.transport,
+                connection: incarnation.connection,
+            })
+        {
+            self.remove_incarnation(incarnation.participant, incarnation.connection);
+            Self::reply_materialization(reply, Err(ControllerError::ServiceUnavailable));
+        } else {
+            Self::reply_materialization(reply, Ok(success));
+        }
     }
 
     fn cleanup_materialization(
@@ -2668,20 +2768,28 @@ impl ControllerActor {
         );
         self.mark_update_touched(shard);
         self.publish_staged();
-        self.core
-            .release_transport(transport, pulsebeam_runtime::time::Instant::now());
-        self.ownership.queue_retirement(incarnation);
-        if cutoffs.is_empty() && settle_rtc.is_none() {
-            return;
-        }
-        // The command is finished. Fence its final cleanup, not an earlier empty shard.
+        // Fence the completed removal before recycling the transport and its alias.
         let generation = self.lifecycle.next_generation();
         let Some(update) = self.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
         };
-        let ack = update.stage_cutoff(generation);
+        let removed = update.stage_cutoff(generation);
+        let ack =
+            (!cutoffs.is_empty() || settle_rtc.is_some()).then(|| update.stage_cutoff(generation));
+        self.retiring_transports.expect_local_cutoff(
+            None,
+            RtcPredecessor {
+                connection,
+                transport,
+            },
+            removed,
+        );
         self.mark_update_touched(shard);
         self.publish_staged();
+        self.ownership.queue_retirement(incarnation);
+        let Some(ack) = ack else {
+            return;
+        };
         if cutoffs.is_empty() {
             if let Some(endpoint) = settle_rtc {
                 self.rtc_settlements
@@ -4524,13 +4632,19 @@ impl ControllerActor {
             .transpose()
             .map_err(|_| NegotiatorError::InvalidResources)?;
         let address = self.core.reserve_transport(shard, now);
-        let creds = IceUfrag::for_legacy_transport(
+        let Some(ufrag) = self.core.reserve_ice_ufrag(
             self.cluster_id,
             self.node_id,
-            address.route,
-            address.epoch,
-        )
-        .into_ice_creds();
+            crate::ice_aliases::Target {
+                address,
+                connection: state.connection_id,
+            },
+            now,
+        ) else {
+            self.core.release_transport(address, now);
+            return Err(ControllerError::ServiceUnavailable);
+        };
+        let creds = ufrag.into_ice_creds();
         let (mut rtc, answer, mut resources) =
             match self
                 .negotiator
@@ -5051,6 +5165,10 @@ impl ControllerActor {
         end: ConnectionEnd,
     ) {
         if let Some(transport) = meta.transport {
+            self.core.withdraw_ice_alias(crate::ice_aliases::Target {
+                address: transport,
+                connection: meta.connection_id,
+            });
             if let Some(endpoint) = meta.endpoint() {
                 self.retiring_transports.withdraw(
                     endpoint,
@@ -5179,21 +5297,29 @@ impl ControllerActor {
                     address,
                 },
             );
-            if let Some(endpoint) = retained
-                && !owned
-            {
+            if !owned || retained.is_none() {
                 // This receipt belongs to the same generation as the exact removal.
                 let applied = update.stage_cutoff(generation);
                 self.retiring_transports
-                    .expect_local_cutoff(endpoint, target, applied);
+                    .expect_local_cutoff(retained, target, applied);
             }
             self.mark_update_touched(meta.shard_id);
             self.publish_staged();
         }
-        if retained.is_none() {
-            self.core.release_transport(address, Instant::now());
-        }
         self.ownership.queue_retirement(incarnation);
+    }
+
+    fn complete_local_transport_cutoff(
+        &mut self,
+        endpoint: Option<EndpointKey>,
+        target: RtcPredecessor,
+    ) {
+        if let Some(endpoint) = endpoint {
+            self.complete_transport_retirement(endpoint, target);
+        } else {
+            self.core
+                .release_transport(target.transport, Instant::now());
+        }
     }
 
     fn complete_transport_retirement(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
@@ -6780,15 +6906,26 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn unowned_replacements_follow_the_applied_incumbent_and_reject_stale_work() {
-        exercise_unowned_replacements(false).await;
+        exercise_unowned_replacements(UnownedReplacement::Sequential).await;
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn rejoin_after_delete_waits_for_predecessor_removal() {
-        exercise_unowned_replacements(true).await;
+        exercise_unowned_replacements(UnownedReplacement::DeleteBeforeRejoin).await;
     }
 
-    async fn exercise_unowned_replacements(delete_before_rejoin: bool) {
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn unowned_replacement_with_a_mismatched_receipt_is_not_advertised() {
+        exercise_unowned_replacements(UnownedReplacement::MismatchedReceipt).await;
+    }
+
+    enum UnownedReplacement {
+        Sequential,
+        DeleteBeforeRejoin,
+        MismatchedReceipt,
+    }
+
+    async fn exercise_unowned_replacements(mode: UnownedReplacement) {
         struct NoFrames;
         impl crate::shard::core::IngressTransport for NoFrames {
             fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
@@ -6810,8 +6947,24 @@ mod replacement_tests {
         );
         let room = ProjectRoomKey::fixture(RoomId::new("sequential-replacements").unwrap());
         let participant = crate::entity::fixture_participant_id();
+        let aliases = crate::ice_aliases::IceAliases::new();
+        actor.set_ice_aliases(aliases.clone());
+        let lookup =
+            |ufrag: crate::control::ufrag::IceUfrag| aliases.lookup(ufrag.token(), ufrag.epoch());
         let start = |actor: &mut ControllerActor, connection| {
             let transport = actor.core.reserve_transport(shard, now);
+            let ufrag = actor
+                .core
+                .reserve_ice_ufrag(
+                    0,
+                    0,
+                    crate::ice_aliases::Target {
+                        address: transport,
+                        connection,
+                    },
+                    now,
+                )
+                .unwrap();
             actor
                 .core
                 .registry
@@ -6852,7 +7005,7 @@ mod replacement_tests {
                 },
                 reply: MaterializationReply::Create(reply),
             });
-            (transport, response)
+            (transport, ufrag, response)
         };
         let take_command = |actor: &mut ControllerActor| {
             let (destination, command) = actor.command_backlog.pop_front().unwrap();
@@ -6861,16 +7014,44 @@ mod replacement_tests {
         };
 
         let first = connection_id(1);
-        let (first_address, response) = start(&mut actor, first);
+        let (first_address, first_alias, response) = start(&mut actor, first);
         execution.on_command(take_command(&mut actor), &NoFrames);
         actor.advance_materializations();
         assert!(response.await.unwrap().is_ok());
+        assert_eq!(
+            lookup(first_alias).map(|target| target.connection),
+            Some(first)
+        );
         assert!(actor.current_incarnation(participant, first));
 
-        if delete_before_rejoin {
+        if matches!(mode, UnownedReplacement::MismatchedReceipt) {
+            let second = connection_id(3);
+            let (_, alias, mut response) = start(&mut actor, second);
+            let mut command = take_command(&mut actor);
+            let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
+                panic!("expected replacement preparation");
+            };
+            installed
+                .take()
+                .unwrap()
+                .send((first, first_address))
+                .unwrap();
+            execution.on_command(command, &NoFrames);
+            actor.advance_materializations();
+            assert!(matches!(
+                response.try_recv().unwrap(),
+                Err(ControllerError::ServiceUnavailable)
+            ));
+            assert_eq!(lookup(alias), None);
+            assert!(!actor.current_incarnation(participant, second));
+            return;
+        }
+
+        if matches!(mode, UnownedReplacement::DeleteBeforeRejoin) {
             actor.remove_incarnation(participant, first);
             assert!(!actor.current_incarnation(participant, first));
-            let (_, response) = start(&mut actor, connection_id(3));
+            let second = connection_id(3);
+            let (_, alias, mut response) = start(&mut actor, second);
             // Command delivery wins the mailbox race against the old removal.
             let command = take_command(&mut actor);
             let retired = RtcPredecessor {
@@ -6882,7 +7063,12 @@ mod replacement_tests {
             );
             execution.on_command(command, &NoFrames);
             actor.advance_materializations();
-            assert!(response.await.unwrap().is_ok());
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(lookup(alias), None);
+            assert_eq!(lookup(first_alias), None);
             assert_eq!(
                 execution.participant_count(),
                 1,
@@ -6893,22 +7079,29 @@ mod replacement_tests {
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
             assert!(!actor.retiring_transports.contains(endpoint, retired));
+            assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
+            assert!(response.await.unwrap().is_ok());
             assert_eq!(execution.participant_count(), 1);
             return;
         }
 
         let second = connection_id(3);
-        let (second_address, response) = start(&mut actor, second);
-        let (_, stale) = start(&mut actor, connection_id(2));
+        let (second_address, second_alias, mut response) = start(&mut actor, second);
+        let (_, _, stale) = start(&mut actor, connection_id(2));
         let third = connection_id(4);
-        let (_, mut third_response) = start(&mut actor, third);
+        let (_, third_alias, mut third_response) = start(&mut actor, third);
         let replacing = take_command(&mut actor);
         assert!(matches!(&replacing, ShardCommand::MaterializeParticipant {
             predecessor: Some(RtcPredecessor { connection, transport }), ..
         } if *connection == first && *transport == first_address));
         execution.on_command(replacing, &NoFrames);
         actor.advance_materializations();
-        assert!(response.await.unwrap().is_ok());
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(lookup(second_alias), None);
+        assert_eq!(lookup(first_alias), None);
         assert!(actor.current_incarnation(participant, second));
         assert!(matches!(
             stale.await.unwrap(),
@@ -6922,18 +7115,32 @@ mod replacement_tests {
         assert_eq!(execution.participant_count(), 1);
 
         // The third command cannot be prepared against an uninstalled incumbent.
-        // Let the update mailbox release the second transport first.
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
+        assert_eq!(
+            lookup(second_alias).map(|target| target.connection),
+            Some(second)
+        );
+        assert!(response.await.unwrap().is_ok());
         let replacing = take_command(&mut actor);
         assert!(matches!(&replacing, ShardCommand::MaterializeParticipant {
             predecessor: Some(RtcPredecessor { connection, transport }), ..
         } if *connection == second && *transport == second_address));
         execution.on_command(replacing, &NoFrames);
         actor.advance_materializations();
-        assert!(third_response.await.unwrap().is_ok());
+        assert!(matches!(
+            third_response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(lookup(third_alias), None);
         assert!(actor.current_incarnation(participant, third));
         assert!(execution.apply_updates(usize::MAX) > 0);
+        actor.advance_materializations();
+        assert_eq!(
+            lookup(third_alias).map(|target| target.connection),
+            Some(third)
+        );
+        assert!(third_response.await.unwrap().is_ok());
         assert_eq!(execution.participant_count(), 1);
     }
 

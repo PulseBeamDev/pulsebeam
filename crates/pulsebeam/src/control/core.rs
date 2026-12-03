@@ -5,6 +5,7 @@ use crate::{
         controller::ParticipantState, negotiator::NegotiatedResources, registry::RoomRegistry,
     },
     entity::{ParticipantId, ProjectRoomKey},
+    ice_aliases::{IceAliasWriter, IceAliases, Target as IceTarget},
     id::ShardId,
     participant::ConnectionConfig,
     route::{NodeTransportAddress, PackedRoute, SlotAllocator, TransportRoute},
@@ -55,7 +56,7 @@ impl TransportAddressAllocator {
             debug_assert!(false, "transport retirement targeted an unknown shard");
             return;
         };
-        allocator.retire(address.route.slot(), now);
+        allocator.retire_placement(address.route.slot(), address.epoch, now);
     }
 }
 
@@ -64,6 +65,7 @@ pub struct ControllerCore {
     room_partition_size: usize,
     placement: RoomPartitionPlacement,
     transport: TransportAddressAllocator,
+    ice_aliases: Option<IceAliasWriter>,
 }
 
 impl ControllerCore {
@@ -74,6 +76,7 @@ impl ControllerCore {
             room_partition_size,
             placement,
             transport: TransportAddressAllocator::new(0),
+            ice_aliases: None,
         }
     }
 
@@ -83,6 +86,7 @@ impl ControllerCore {
             room_partition_size: DEFAULT_ROOM_PARTITION_SIZE,
             placement: RoomPartitionPlacement::Balanced,
             transport: TransportAddressAllocator::new(0),
+            ice_aliases: None,
         }
     }
 
@@ -115,7 +119,50 @@ impl ControllerCore {
     }
 
     pub fn release_transport(&mut self, address: NodeTransportAddress, now: Instant) {
+        if let Some(aliases) = &mut self.ice_aliases {
+            aliases.retire(address, now);
+        }
         self.transport.retire(address, now);
+    }
+
+    pub(super) fn set_ice_aliases(&mut self, aliases: IceAliases) {
+        self.ice_aliases = Some(IceAliasWriter::new(aliases));
+    }
+
+    pub(super) fn reserve_ice_ufrag(
+        &mut self,
+        cluster_id: u16,
+        node_id: u16,
+        target: IceTarget,
+        now: Instant,
+    ) -> Option<super::ufrag::IceUfrag> {
+        let Some(aliases) = &mut self.ice_aliases else {
+            #[cfg(test)]
+            return Some(super::ufrag::IceUfrag::for_legacy_transport(
+                cluster_id,
+                node_id,
+                target.address.route,
+                target.address.epoch,
+            ));
+            #[cfg(not(test))]
+            return None;
+        };
+        let (token, epoch) = aliases.reserve(target, now)?;
+        Some(super::ufrag::IceUfrag::new(
+            cluster_id, node_id, token, epoch,
+        ))
+    }
+
+    pub(super) fn activate_ice_alias(&mut self, target: IceTarget) -> bool {
+        self.ice_aliases
+            .as_mut()
+            .map_or(cfg!(test), |aliases| aliases.activate(target))
+    }
+
+    pub(super) fn withdraw_ice_alias(&mut self, target: IceTarget) {
+        if let Some(aliases) = &mut self.ice_aliases {
+            aliases.withdraw(target);
+        }
     }
 
     pub fn prepare_participant(

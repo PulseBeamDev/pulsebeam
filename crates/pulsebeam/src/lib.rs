@@ -35,6 +35,7 @@ pub mod clock;
 pub mod cluster;
 pub mod control;
 pub mod entity;
+mod ice_aliases;
 mod ice_tcp;
 pub mod id;
 pub(crate) mod keys;

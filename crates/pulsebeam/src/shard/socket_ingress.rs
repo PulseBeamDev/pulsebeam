@@ -25,6 +25,9 @@ pub(super) fn receive(
     {
         match destination {
             UdpDestination::Rtc => net::append_udp(rtc, mode, datagram),
+            // A STUN request may name a different owner than another packet
+            // on the same tuple, even when their wire lengths match.
+            UdpDestination::Ice => net::append_udp(rtc, net::UdpMode::Scalar, datagram),
             UdpDestination::Quic(target) if remaining != 0 => {
                 remaining = remaining.saturating_sub(1);
                 native(target, datagram);
@@ -38,6 +41,7 @@ pub(super) fn receive(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UdpDestination {
     Rtc,
+    Ice,
     Quic(Target),
 }
 
@@ -49,7 +53,7 @@ pub(super) fn classify_udp(
     // This server is an ICE endpoint, not a TURN client. A relay forwards
     // the unwrapped peer datagram here, not a ChannelData response.
     match classify(packet, false) {
-        PacketKind::Stun if pulsebeam_steer::stun::is_stun(packet) => Some(UdpDestination::Rtc),
+        PacketKind::Stun if pulsebeam_steer::stun::is_stun(packet) => Some(UdpDestination::Ice),
         PacketKind::Dtls if packet.len() >= 13 => Some(UdpDestination::Rtc),
         PacketKind::RtpRtcp
             if pulsebeam_transport::dtls_srtp::Transport::classify(packet).is_some() =>

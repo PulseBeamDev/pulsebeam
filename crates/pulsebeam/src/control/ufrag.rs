@@ -1,5 +1,6 @@
 pub use pulsebeam_steer::WireIceToken;
 
+#[cfg(test)]
 use crate::route::TransportRoute;
 
 pub struct IceCredentials {
@@ -32,6 +33,7 @@ impl IceUfrag {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) const fn for_legacy_transport(
         cluster_id: u16,
         node_id: u16,

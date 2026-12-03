@@ -410,6 +410,10 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
+        self.execution.registry.set_ice_aliases(aliases);
+    }
+
     pub(super) fn enable_registered_rtc(
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
@@ -1260,6 +1264,16 @@ impl ShardCore {
             return;
         }
         match event {
+            TcpIngress::Adopt { ref first_stun, .. }
+                if !self
+                    .execution
+                    .registry
+                    .accepts_tcp_bootstrap(route.address, &first_stun.packet) =>
+            {
+                if let TcpIngress::Adopt { reply, .. } = event {
+                    let _ = reply.send(false);
+                }
+            }
             TcpIngress::WriteCompleted { completion, .. } => {
                 if self.execution.finish_tcp_write(route, completion.ticket) {
                     self.execution
@@ -5322,7 +5336,7 @@ impl ShardExecution {
 
     #[cfg(test)]
     pub(crate) fn on_udp_batch(&mut self, batch: net::RecvPacketBatch) {
-        let Some(address) = self.registry.demux(&batch) else {
+        let Some((address, connection)) = self.registry.demux(&batch) else {
             return;
         };
         // Not an error: SO_REUSEPORT picks the receiving socket by hashing the
@@ -5335,7 +5349,7 @@ impl ShardExecution {
             crate::sim_metrics::record_routing_counter("shard_wrong_owner_drop");
             return;
         }
-        self.on_owned_udp_batch(batch, address, self.shard_id);
+        self.on_owned_udp_batch(batch, address, connection, self.shard_id);
     }
 
     pub(crate) fn on_udp_batch_routed(
@@ -5343,7 +5357,7 @@ impl ShardExecution {
         batch: net::RecvPacketBatch,
         router: &impl IngressTransport,
     ) {
-        let Some(address) = self.registry.demux(&batch) else {
+        let Some((address, connection)) = self.registry.demux(&batch) else {
             return;
         };
         if address.shard() != self.shard_id {
@@ -5352,6 +5366,7 @@ impl ShardExecution {
                 ShardFrame::Ingress {
                     batch,
                     address,
+                    connection,
                     source_shard: self.shard_id,
                 },
             );
@@ -5360,15 +5375,21 @@ impl ShardExecution {
             crate::sim_metrics::record_routing_counter("shard_wrong_owner_forward");
             return;
         }
-        self.on_owned_udp_batch(batch, address, self.shard_id);
+        self.on_owned_udp_batch(batch, address, connection, self.shard_id);
     }
 
     fn on_owned_udp_batch(
         &mut self,
         batch: net::RecvPacketBatch,
         address: NodeTransportAddress,
+        connection: Option<crate::entity::ConnectionId>,
         source_shard: crate::id::ShardId,
     ) {
+        if connection
+            .is_some_and(|connection| self.registry.resolve_rtc(connection, address).is_none())
+        {
+            return;
+        }
         self.dispatch_rtc_ingress(RtcIngress::Udp {
             destination: address,
             batch,
@@ -5814,6 +5835,7 @@ impl ShardExecution {
             ShardFrame::Ingress {
                 batch,
                 address,
+                connection,
                 source_shard,
             } => {
                 // A datagram that reached the node on another shard's socket.
@@ -5831,7 +5853,7 @@ impl ShardExecution {
                 if self.registry.resolve_transport(address).is_some() {
                     self.registry.learn_addr(batch.src, address);
                 }
-                self.on_owned_udp_batch(batch, address, source_shard);
+                self.on_owned_udp_batch(batch, address, connection, source_shard);
             }
             ShardFrame::Fabric(offer) => {
                 let binding = offer.binding;
@@ -6893,7 +6915,11 @@ mod wrong_owner_tests {
         });
     }
 
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    #[pulsebeam_runtime::test(
+        flavor = "local",
+        start_paused = true,
+        crate = "pulsebeam_runtime::__harness"
+    )]
     async fn registered_rtc_replacement_and_cutoff_wait_for_the_join() {
         use crate::shard_update::ShardUpdateOp;
         use pulsebeam_runtime::{
