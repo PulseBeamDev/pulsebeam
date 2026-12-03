@@ -1354,6 +1354,160 @@ fn register_quic_rtp_owner(
     )
 }
 
+#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
+    const ACTIVE: usize = 4;
+    const PER_SOURCE: usize = 64;
+    const DORMANT_PER_READER: usize = 60;
+    const SOURCES_PER_PUBLISHER: usize = 16;
+
+    for installed in [64usize, 16_384] {
+        let now = Instant::now();
+        let shard = ShardId::new(0);
+        let (_writer, updates) = crate::shard_update::new_shard_update(shard);
+        let mut core = ShardCore::new(
+            shard,
+            8,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+            updates,
+        );
+        let dormant_sources = (installed - ACTIVE).div_ceil(PER_SOURCE);
+        let reader_groups = dormant_sources.div_ceil(DORMANT_PER_READER);
+        let publishers = (0..(dormant_sources + ACTIVE).div_ceil(SOURCES_PER_PUBLISHER))
+            .map(|index| {
+                let (connection, _, handle) = participant(
+                    &mut core.execution,
+                    u32::try_from(index + 1).unwrap(),
+                    &format!("source-{index}"),
+                );
+                (connection, handle)
+            })
+            .collect::<Vec<_>>();
+        let readers = (0..reader_groups * PER_SOURCE)
+            .map(|index| {
+                register_quic_rtp_owner(&mut core.execution, u32::try_from(index + 512).unwrap())
+            })
+            .collect::<Vec<_>>();
+        let (_, active_reader, active_association) = readers[0];
+        let emission = Emission::new(Profile::Opus, &[]).unwrap();
+        let mut active = Vec::with_capacity(ACTIVE);
+        let mut installed_count = 0;
+        for ordinal in 0..dormant_sources + ACTIVE {
+            let (connection, publisher) = publishers[ordinal / SOURCES_PER_PUBLISHER];
+            let publication =
+                connection.fixture_publication(TrackKind::Audio, &format!("opus-{ordinal}"));
+            let track =
+                core.execution
+                    .runtime
+                    .install_track(publication, None, Some(publisher), None);
+            let destinations = if ordinal < ACTIVE {
+                &readers[..1]
+            } else {
+                let idle = ordinal - ACTIVE;
+                let offset = idle / DORMANT_PER_READER * PER_SOURCE;
+                let fanout = (installed - ACTIVE - idle * PER_SOURCE).min(PER_SOURCE);
+                &readers[offset..offset + fanout]
+            };
+            core.execution.apply_plan(&TrackPlanUpdate {
+                publication_id: publication,
+                plan: Some(TrackPlan::new(
+                    destinations.iter().map(|&(id, _, _)| id),
+                    [],
+                    None,
+                )),
+            });
+            let source = core
+                .execution
+                .install_fabric_source(track, publisher, emission, None)
+                .unwrap();
+            for &(_, receiver, _) in destinations {
+                let branch = core
+                    .install_quic_rtp_branch(receiver, publication, emission, None)
+                    .unwrap();
+                core.register_quic_fabric_reader(receiver, branch);
+                installed_count += 1;
+                if ordinal < ACTIVE {
+                    active.push((source, publisher, branch));
+                }
+            }
+        }
+        assert_eq!(installed_count, installed);
+        while core.pop_ready_quic().is_some() {} // Settle installation wakes before measuring media.
+        assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
+
+        for &(source, publisher, _) in &active {
+            let report = core
+                .execution
+                .runtime
+                .offer_fabric(source, publisher, now, now, 1, packet(1))
+                .unwrap();
+            assert_eq!(report.enqueued, 1);
+            core.execution.dispatch_fabric_rtp_ready(source, now);
+        }
+        assert_eq!(core.pop_ready_quic(), Some(active_association));
+        assert_eq!(core.pop_ready_quic(), None);
+        let mut deferred = None;
+        for (index, &(_, _, branch)) in active.iter().enumerate() {
+            assert_eq!(
+                core.pop_quic_fabric_reader(active_reader, now),
+                Some(branch)
+            );
+            let (offer, receipt) = core
+                .execution
+                .runtime
+                .prepare_fabric_rtp(branch, active_reader, now)
+                .unwrap();
+            assert_eq!(offer.sequence, 1);
+            if index == 0 {
+                deferred = Some((receipt, offer.packet.payload().as_ptr()));
+            } else {
+                assert!(core.execution.runtime.accept_fabric_rtp(receipt));
+            }
+        }
+        assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
+
+        let (source, publisher, branch) = active[0];
+        let report = core
+            .execution
+            .runtime
+            .offer_fabric(source, publisher, now, now, 2, packet(2))
+            .unwrap();
+        assert_eq!(report.enqueued, 1);
+        core.execution.dispatch_fabric_rtp_ready(source, now);
+        assert_eq!(core.pop_ready_quic(), None);
+        assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
+        core.rearm_quic_fabric_reader(active_reader, branch, false);
+        assert_eq!(
+            core.pop_quic_fabric_reader(active_reader, now),
+            Some(branch)
+        );
+        let (offer, receipt) = core
+            .execution
+            .runtime
+            .prepare_fabric_rtp(branch, active_reader, now)
+            .unwrap();
+        assert_eq!(offer.sequence, 1, "deferred position must not advance");
+        let (superseded, retained_image) = deferred.unwrap();
+        assert_eq!(offer.packet.payload().as_ptr(), retained_image);
+        assert!(core.execution.runtime.accept_fabric_rtp(receipt));
+        assert!(!core.execution.runtime.accept_fabric_rtp(superseded));
+        core.rearm_quic_fabric_reader(active_reader, branch, false);
+        assert_eq!(
+            core.pop_quic_fabric_reader(active_reader, now),
+            Some(branch)
+        );
+        let (offer, receipt) = core
+            .execution
+            .runtime
+            .prepare_fabric_rtp(branch, active_reader, now)
+            .unwrap();
+        assert_eq!(offer.sequence, 2);
+        assert!(core.execution.runtime.accept_fabric_rtp(receipt));
+        assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
+    }
+}
+
 #[test]
 fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
     use crate::{route::fabric::RtpSourceEncoding, rtp::fabric_ingress::QuicRtpIngress};
