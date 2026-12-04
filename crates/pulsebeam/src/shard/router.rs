@@ -542,6 +542,7 @@ struct TrackRuntime {
     origin: Option<ParticipantHandle>,
     local_feedback: Option<crate::shard_update::CompiledRoute>,
     network_feedback: Option<crate::shard_update::CompiledRoute>,
+    wan_transit: bool,
 }
 
 impl TrackRuntime {
@@ -562,7 +563,6 @@ impl TrackRuntime {
 pub(crate) struct InstalledTrackPlan {
     pub local: Vec<ParticipantHandle>,
     pub remote_interest: bool,
-    pub wan_transit: bool,
 }
 
 fn admits_fabric_encoding<'a>(
@@ -1258,9 +1258,10 @@ impl ShardRuntime {
         let RouteAction::Forward { target } = self.routes.resolve(child.destination)? else {
             return None;
         };
+        let track = self.tracks.get_mut(target)?;
         if !lifetime.is_live()
             || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
-            || self.publication_id(target) != Some(child.publication)
+            || track.id != child.publication
             || !child.window.map_or_else(
                 || child.emission.fits_registry(child.major, child.revision),
                 |window| {
@@ -1269,7 +1270,7 @@ impl ShardRuntime {
                         && window.ssrc().get().to_be_bytes() == child.ingress.key.to_bytes()
                 },
             )
-            || (plan.local.is_empty() && !(plan.wan_transit && child.window.is_some()))
+            || (plan.local.is_empty() && !(track.wan_transit && child.window.is_some()))
             || plan.local.len() > MAX_BRANCHES
         {
             return None;
@@ -1280,7 +1281,6 @@ impl ShardRuntime {
         }) {
             return None;
         }
-        let track = self.tracks.get_mut(target)?;
         if track.origin.is_some() || !fabric_profile_fits(track.id.kind(), child.emission) {
             return None;
         }
@@ -1362,7 +1362,7 @@ impl ShardRuntime {
                     media_refresh: RefreshGate::default(),
                     last_ingress: NonZeroU64::MIN,
                     members: plan.local.clone(),
-                    wan_transit: plan.wan_transit,
+                    wan_transit: track.wan_transit,
                     relays: LiveRelays::default(),
                     expected_parents: None,
                 },
@@ -2117,12 +2117,7 @@ impl ShardRuntime {
                     .is_none_or(still_authorized)
             });
             if let FabricIngress::Network {
-                wan_transit,
-                members,
-                children,
-                emission,
-                repairs,
-                ..
+                members, emission, ..
             } = &mut source.ingress
             {
                 if let Some(plan) = plan {
@@ -2138,18 +2133,47 @@ impl ShardRuntime {
                         }
                     }
                 }
-                let permitted = plan.is_some_and(|plan| plan.wan_transit);
-                if *wan_transit && !permitted && members.is_empty() {
-                    for child in children {
-                        child.lifetime.fence();
-                    }
-                    repairs.clear();
-                }
-                *wan_transit = permitted;
                 source
                     .fanout
                     .write()
                     .bind_ready_port(subscribers.0, &self.ready_sources, key);
+            }
+        }
+    }
+
+    pub(super) fn set_wan_transit(
+        &mut self,
+        publication: crate::entity::PublicationKey,
+        enabled: bool,
+    ) {
+        let Some(track) = self
+            .track_handle(publication)
+            .and_then(|handle| self.tracks.get_mut(handle))
+        else {
+            return;
+        };
+        if track.origin.is_some() || track.wan_transit == enabled {
+            return;
+        }
+        track.wan_transit = enabled;
+        if let Some(source) = track
+            .media
+            .fabric()
+            .and_then(|key| self.fabric_sources.get_mut(key))
+            && let FabricIngress::Network {
+                wan_transit,
+                members,
+                children,
+                repairs,
+                ..
+            } = &mut source.ingress
+        {
+            *wan_transit = enabled;
+            if !enabled && members.is_empty() {
+                for child in children {
+                    child.lifetime.fence();
+                }
+                repairs.clear();
             }
         }
     }
@@ -4589,6 +4613,7 @@ impl ShardRuntime {
             origin,
             local_feedback: None,
             network_feedback: None,
+            wan_transit: false,
         });
         self.track_handles.insert(publication_id, handle);
         handle

@@ -3316,6 +3316,12 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
                 self.runtime.update_network_feedback(update);
             }
+            crate::shard_update::ShardUpdateOp::SetWanTransit {
+                publication,
+                enabled,
+            } => {
+                self.runtime.set_wan_transit(*publication, *enabled);
+            }
             crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
             }
@@ -3752,7 +3758,6 @@ impl ShardExecution {
                     }
                 }
                 installed.remote_interest = plan.remote_interest;
-                installed.wan_transit = plan.wan_transit;
                 self.plans.insert(track_handle, installed);
                 plan.receiver_changes
                     .len()

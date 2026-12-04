@@ -86,6 +86,7 @@ struct TrackDestination {
     resident: bool,
     link_endpoint: Option<Endpoint>,
     worker_interest: Option<ShardId>,
+    wan_transit: bool,
 }
 
 pub(super) enum TrackLifecycleOperation {
@@ -226,7 +227,6 @@ struct RuntimePlan {
     publication_id: PublicationKey,
     receiver_changes: Vec<ReceiverChange>,
     remote_interest: bool,
-    wan_transit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1655,10 +1655,9 @@ impl TrackLifecycle {
                 publication_id: identity.publication_id,
                 receiver_changes,
                 remote_interest,
-                wan_transit: false,
             },
         );
-        self.set_resident(identity, origin.shard, true);
+        self.mark_resident(identity, origin.shard, false, stager);
 
         if !origin_was_resident {
             if let Some(target) = feedback {
@@ -1734,10 +1733,9 @@ impl TrackLifecycle {
                     publication_id: identity.publication_id,
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_interest: false,
-                    wan_transit: desired.transit == Some(shard),
                 },
             );
-            self.set_resident(identity, shard, true);
+            self.mark_resident(identity, shard, desired.transit == Some(shard), stager);
             if !destination.resident
                 && let Some(target) = feedback
             {
@@ -1823,8 +1821,6 @@ impl TrackLifecycle {
         let plan = TrackPlan {
             receiver_changes: runtime.receiver_changes,
             remote_interest: runtime.remote_interest,
-            wan_transit: runtime.wan_transit,
-            ..TrackPlan::default()
         };
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
@@ -1838,6 +1834,15 @@ impl TrackLifecycle {
     ) {
         debug_assert!(destination.resident);
         stager.plan(shard, identity.publication_id, None);
+        if destination.wan_transit {
+            stager.update(
+                shard,
+                ShardUpdateOp::SetWanTransit {
+                    publication: identity.publication_id,
+                    enabled: false,
+                },
+            );
+        }
         if let Some(origin) = destination.worker_interest {
             stager
                 .operations
@@ -2060,12 +2065,28 @@ impl TrackLifecycle {
         clippy::expect_used,
         reason = "residency is changed only for a placement reserved by this lifecycle"
     )]
-    fn set_resident(&mut self, identity: TrackAncestry, shard: ShardId, resident: bool) {
+    fn mark_resident(
+        &mut self,
+        identity: TrackAncestry,
+        shard: ShardId,
+        transit: bool,
+        stager: &mut TrackLifecycleStager,
+    ) {
         let destination = self
             .placements
             .get_mut(&(identity, shard))
             .expect("track destination disappeared during reconciliation");
-        destination.resident = resident;
+        destination.resident = true;
+        if destination.wan_transit != transit {
+            destination.wan_transit = transit;
+            stager.update(
+                shard,
+                ShardUpdateOp::SetWanTransit {
+                    publication: identity.publication_id,
+                    enabled: transit,
+                },
+            );
+        }
     }
 
     #[allow(
@@ -2678,8 +2699,17 @@ mod tests {
                 role: EndpointRole::Ingress(upstream),
             })
         );
-        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plan { update, .. }
-            if update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.receiver_changes.is_empty() && plan.wan_transit))));
+        assert!(installed.operations.iter().any(|operation| matches!(operation,
+            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: true } }
+            if *destination == shard && *held == publication)));
+        assert!(
+            !installed
+                .operations
+                .iter()
+                .any(|operation| matches!(operation,
+            TrackLifecycleOperation::Plan { update, .. }
+            if update.plan.as_ref().is_some_and(|plan| !plan.receiver_changes.is_empty())))
+        );
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }
@@ -2687,6 +2717,9 @@ mod tests {
         let retired = lifecycle
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
             .unwrap();
+        assert!(retired.operations.iter().any(|operation| matches!(operation,
+            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: false } }
+            if *destination == shard && *held == publication)));
         assert!(op_kinds(&retired).contains(&OpKind::RetireRoute));
         assert!(op_kinds(&retired).contains(&OpKind::RemoveRuntime));
     }
@@ -3563,7 +3596,7 @@ mod tests {
         );
         assert!(lifecycle.ingress_sources(endpoint).next().is_none());
         assert!(lifecycle.wan_transit_demands().next().is_none());
-        lifecycle
+        let viewer_removed = lifecycle
             .reconcile_routed_ingress(
                 track.clone(),
                 peer,
@@ -3579,6 +3612,14 @@ mod tests {
                 .is_none()
         );
         assert!(lifecycle.source_exact(room, publication).is_some());
+        assert!(lifecycle.ingress_sources(endpoint).next().is_none());
+        assert!(!viewer_removed.operations.iter().any(|operation| matches!(
+            operation,
+            TrackLifecycleOperation::Update {
+                op: ShardUpdateOp::SetWanTransit { .. },
+                ..
+            } | TrackLifecycleOperation::LinkEndpoint(EndpointChange::Withdraw(_))
+        )));
         lifecycle
             .withdraw_routed_ingress(endpoint, publication, &registry, now)
             .unwrap();

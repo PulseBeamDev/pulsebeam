@@ -57,7 +57,6 @@ impl ReceiverChange {
 pub(crate) struct TrackPlan {
     pub receiver_changes: Vec<ReceiverChange>,
     pub remote_interest: bool,
-    pub wan_transit: bool,
 }
 
 impl TrackPlan {
@@ -112,6 +111,10 @@ pub(crate) enum ShardUpdateOp {
         route: CompiledRoute,
     },
     UpdateNetworkReverse(NetworkReverseUpdate),
+    SetWanTransit {
+        publication: PublicationKey,
+        enabled: bool,
+    },
     SetOrderedWorkerReceiver {
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
@@ -786,7 +789,8 @@ impl ShardUpdateOp {
             Self::InsertTrackRuntime { .. }
             | Self::RemoveTrackRuntime { .. }
             | Self::InstallLocalFeedback { .. }
-            | Self::UpdateNetworkReverse(_) => true,
+            | Self::UpdateNetworkReverse(_)
+            | Self::SetWanTransit { .. } => true,
         }
     }
 }
