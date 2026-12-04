@@ -173,6 +173,20 @@ impl PreparedOrderedPort {
         self.id
     }
 
+    pub fn source(&self) -> NonZeroU64 {
+        match self.residence {
+            Residence::Local(source) => source,
+            Residence::Remote(replica) => replica.source(),
+        }
+    }
+
+    pub fn replica(&self) -> Option<Replica> {
+        match self.residence {
+            Residence::Local(_) => None,
+            Residence::Remote(replica) => Some(replica),
+        }
+    }
+
     pub fn project(
         &self,
         local: &WorkerMedia,

@@ -160,11 +160,13 @@ pub(crate) enum ShardUpdateOp {
         address: NodeRouteAddress,
         action: TrackRouteAction,
     },
+    #[cfg(test)]
     InstallShardFabricSource {
         binding: crate::route::fabric::ShardBinding,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
     },
+    #[cfg(test)]
     BindShardFabricDestination {
         binding: crate::route::fabric::ShardBinding,
     },
@@ -177,12 +179,12 @@ pub(crate) enum ShardUpdateOp {
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
         replica: Option<pulsebeam_fabric::media::worker::Replica>,
-        feedback: Option<pulsebeam_fabric::media::worker::PreparedFeedback>,
+        control: pulsebeam_fabric::media::worker::PreparedMediaControl,
     },
     InstallWorkerMediaSender {
         binding: crate::route::fabric::ShardBinding,
         group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
-        feedback: Option<pulsebeam_fabric::media::worker::PreparedFeedback>,
+        control: pulsebeam_fabric::media::worker::PreparedMediaControl,
     },
     RetireRoute {
         address: NodeRouteAddress,
@@ -827,12 +829,14 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            Self::InstallShardFabricSource { binding, .. }
-            | Self::InstallWorkerMediaReceiver { binding, .. } => {
+            #[cfg(test)]
+            Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
+            #[cfg(test)]
+            Self::BindShardFabricDestination { binding } => binding.origin == shard,
+            Self::InstallWorkerMediaReceiver { binding, .. } => {
                 binding.destination.shard() == shard
             }
-            Self::BindShardFabricDestination { binding }
-            | Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
+            Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
             Self::SetShardDataReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard

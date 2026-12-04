@@ -3782,12 +3782,14 @@ impl ControllerActor {
                     binding,
                     encoding,
                     emission,
+                    policy,
                 } => {
                     self.stage_worker_media_relation(
                         outcome.generation,
                         binding,
                         encoding,
                         emission,
+                        policy,
                     );
                 }
                 TrackLifecycleOperation::Update {
@@ -3816,12 +3818,13 @@ impl ControllerActor {
         binding: crate::route::fabric::ShardBinding,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
+        policy: super::fabric_workers::MediaPolicy,
     ) {
         use crate::shard_update::ShardUpdateOp;
-        let Some((group, feedback)) = self
+        let Some((group, control)) = self
             .fabric_workers
             .as_mut()
-            .and_then(|workers| workers.prepare(binding, encoding.is_some()))
+            .and_then(|workers| workers.prepare(binding, policy))
         else {
             debug_assert!(
                 cfg!(test),
@@ -3837,7 +3840,7 @@ impl ControllerActor {
                 encoding,
                 emission,
                 replica: group.as_ref().map(|route| route.replica()),
-                feedback: feedback.clone(),
+                control: control.clone(),
             },
             None,
         );
@@ -3847,7 +3850,7 @@ impl ControllerActor {
             ShardUpdateOp::InstallWorkerMediaSender {
                 binding,
                 group,
-                feedback,
+                control,
             },
             None,
         );

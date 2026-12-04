@@ -3,11 +3,18 @@ use std::{
     num::NonZeroU64,
 };
 
-use pulsebeam_fabric::media::worker::{MediaMesh, PreparedFeedback, PreparedMediaGroup};
+use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedMediaGroup};
 
 use crate::route::{NodeRouteAddress, fabric::ShardBinding};
 
 type GroupKey = (NonZeroU64, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaPolicy {
+    Unsequenced,
+    Rtp,
+    Ordered,
+}
 
 struct Group {
     route: PreparedMediaGroup,
@@ -16,7 +23,8 @@ struct Group {
 
 struct Binding {
     group: Option<GroupKey>,
-    feedback: Option<PreparedFeedback>,
+    policy: MediaPolicy,
+    control: PreparedMediaControl,
 }
 
 pub(super) struct FabricWorkers {
@@ -39,8 +47,8 @@ impl FabricWorkers {
     pub(super) fn prepare(
         &mut self,
         binding: ShardBinding,
-        needs_feedback: bool,
-    ) -> Option<(Option<PreparedMediaGroup>, Option<PreparedFeedback>)> {
+        policy: MediaPolicy,
+    ) -> Option<(Option<PreparedMediaGroup>, PreparedMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.shard().index())?;
         let installed = match self
@@ -51,11 +59,6 @@ impl FabricWorkers {
         {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let feedback = if needs_feedback {
-                    Some(self.mesh.prepare_feedback(origin, binding.incarnation)?)
-                } else {
-                    None
-                };
                 let group = if worker == origin {
                     None
                 } else {
@@ -70,15 +73,31 @@ impl FabricWorkers {
                     group.bindings += 1;
                     Some(key)
                 };
-                entry.insert(Binding { group, feedback })
+                let route = group
+                    .and_then(|key| self.groups.get(&key))
+                    .map(|group| &group.route);
+                let control = match policy {
+                    MediaPolicy::Unsequenced => PreparedMediaControl::Unsequenced,
+                    MediaPolicy::Rtp => PreparedMediaControl::Rtp(
+                        self.mesh.prepare_feedback(origin, binding.incarnation)?,
+                    ),
+                    MediaPolicy::Ordered => PreparedMediaControl::Ordered(
+                        self.mesh
+                            .prepare_ordered(worker, binding.incarnation, route)?,
+                    ),
+                };
+                entry.insert(Binding {
+                    group,
+                    policy,
+                    control,
+                })
             }
         };
         let route = installed
             .group
             .and_then(|key| self.groups.get(&key))
             .map(|group| group.route.clone());
-        (installed.feedback.is_some() == needs_feedback)
-            .then(|| (route, installed.feedback.clone()))
+        (installed.policy == policy).then(|| (route, installed.control.clone()))
     }
 
     pub(super) fn retire(&mut self, address: NodeRouteAddress) {

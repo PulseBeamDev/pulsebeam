@@ -3299,6 +3299,7 @@ impl ShardExecution {
                 };
                 self.runtime.routes.install_action(*address, action);
             }
+            #[cfg(test)]
             crate::shard_update::ShardUpdateOp::InstallShardFabricSource {
                 binding,
                 encoding,
@@ -3316,6 +3317,7 @@ impl ShardExecution {
                     self.wake_installed_fabric_receivers(track, binding.publication);
                 }
             }
+            #[cfg(test)]
             crate::shard_update::ShardUpdateOp::BindShardFabricDestination { binding } => {
                 if let Some(track) = self.runtime.track_handle(binding.publication)
                     && let Some(plan) = self.plans.get(track)
@@ -3331,19 +3333,14 @@ impl ShardExecution {
                 encoding,
                 emission,
                 replica,
-                feedback,
+                control,
             } => {
                 if let Some(track) = self.runtime.track_handle(binding.publication)
                     && let Some(plan) = self.plans.get(track)
                     && self
                         .runtime
                         .install_worker_media_receiver(
-                            *binding,
-                            *encoding,
-                            *emission,
-                            *replica,
-                            feedback.as_ref(),
-                            plan,
+                            *binding, *encoding, *emission, *replica, control, plan,
                         )
                         .is_some()
                     && (emission.profile() == Profile::Data
@@ -3355,7 +3352,7 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::InstallWorkerMediaSender {
                 binding,
                 group,
-                feedback,
+                control,
             } => {
                 if let Some(track) = self.runtime.track_handle(binding.publication)
                     && let Some(plan) = self.plans.get(track)
@@ -3363,7 +3360,7 @@ impl ShardExecution {
                     let _ = self.runtime.bind_worker_media_sender(
                         *binding,
                         group.as_ref(),
-                        feedback.as_ref(),
+                        control,
                         plan,
                     );
                 }
@@ -4271,17 +4268,23 @@ impl ShardExecution {
                     .reliable_receiver(receiver, branch, self.fabric_unix_time())
             && lease.endpoint.source == binding.incarnation
         {
-            self.pipeline
-                .push_shard_event(ShardEvent::ShardDataReceiverReady(
-                    crate::route::fabric::ShardDataReady {
-                        binding,
-                        reference,
-                        receiver: crate::route::fabric::ShardDataReceiver {
-                            connection,
-                            branch: lease.endpoint.branch,
+            let member = crate::route::fabric::ShardDataReceiver {
+                connection,
+                branch: lease.endpoint.branch,
+            };
+            if self
+                .runtime
+                .register_ordered_receiver(branch, receiver, member)
+            {
+                self.pipeline
+                    .push_shard_event(ShardEvent::ShardDataReceiverReady(
+                        crate::route::fabric::ShardDataReady {
+                            binding,
+                            reference,
+                            receiver: member,
                         },
-                    },
-                ));
+                    ));
+            }
         }
     }
 

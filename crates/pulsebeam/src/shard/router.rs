@@ -17,8 +17,9 @@ use pulsebeam_fabric::{
         expectation::{ExpectedUnits, HopExpectations, Path},
         reliable::{ChildCohort, PortNotice},
         worker::{
-            FeedbackRegistration, PreparedFeedback, PreparedMediaGroup, ReadyPort, Replica,
-            ResidentSource, WorkerMedia,
+            FeedbackRegistration, OrderedPortId, PreparedFeedback, PreparedMediaControl,
+            PreparedMediaGroup, PreparedOrderedPort, ReadyPort, Replica, ResidentSource,
+            WorkerMedia,
         },
     },
 };
@@ -330,6 +331,7 @@ enum FabricIngress {
         /// Only an exact binding installation can widen this entitlement.
         members: Vec<ParticipantHandle>,
         feedback: Option<(PreparedFeedback, RefreshGate)>,
+        ordered: Option<OrderedPortId>,
     },
     Network {
         incarnation: NonZeroU64,
@@ -419,8 +421,14 @@ impl Drop for PublisherHop {
 }
 
 struct WorkerMediaGroup {
-    bindings: BTreeMap<NodeRouteAddress, Option<FeedbackRegistration>>,
+    bindings: BTreeMap<NodeRouteAddress, WorkerMediaBinding>,
     remote: Option<Box<WorkerMediaSend>>,
+}
+
+enum WorkerMediaBinding {
+    Unsequenced,
+    Rtp(FeedbackRegistration),
+    Ordered(ChildPort),
 }
 
 struct WorkerMediaSend {
@@ -430,6 +438,7 @@ struct WorkerMediaSend {
 
 #[derive(Clone, Copy)]
 enum IntraNodeRetention {
+    #[cfg(test)]
     Isolated,
     SharedLocal,
     WorkerReplica(Replica),
@@ -439,6 +448,7 @@ struct ShardFabricDestination {
     binding: ShardBinding,
     route: crate::shard_update::CompiledRoute,
     admissions: LiveAdmissions,
+    ordered: Option<PreparedOrderedPort>,
     ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
 }
 
@@ -854,11 +864,22 @@ impl ShardRuntime {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn bind_shard_fabric_destination(
         &mut self,
         binding: ShardBinding,
         plan: &InstalledTrackPlan,
     ) -> Option<()> {
+        self.bind_ordered_destination(binding, plan, None)
+            .map(|_| ())
+    }
+
+    fn bind_ordered_destination(
+        &mut self,
+        binding: ShardBinding,
+        plan: &InstalledTrackPlan,
+        ordered: Option<&PreparedOrderedPort>,
+    ) -> Option<ChildPort> {
         if binding.origin != self.shard_id || binding.destination.shard() == self.shard_id {
             return None;
         }
@@ -873,32 +894,38 @@ impl ShardRuntime {
         else {
             return None;
         };
-        if let Some(existing) = destinations
-            .values()
-            .find(|branch| branch.binding.destination.shard() == route.address.shard())
+        if let Some((&port, existing)) = destinations
+            .iter()
+            .find(|(_, branch)| branch.binding.destination.shard() == route.address.shard())
         {
-            return (existing.binding == binding && existing.route == *route).then_some(());
+            return (existing.binding == binding
+                && existing.route == *route
+                && existing.ordered.as_ref().map(PreparedOrderedPort::id)
+                    == ordered.map(PreparedOrderedPort::id))
+            .then_some(port);
         }
         if destinations.len() >= MAX_BRANCHES {
             return None;
         }
+        let port = ChildPort::allocate();
         destinations.insert(
-            ChildPort::allocate(),
+            port,
             ShardFabricDestination {
                 binding,
                 route: route.clone(),
                 admissions: LiveAdmissions::default(),
+                ordered: ordered.cloned(),
                 ordered_receivers: Vec::new(),
             },
         );
-        Some(())
+        Some(port)
     }
 
     pub(super) fn bind_worker_media_sender(
         &mut self,
         binding: ShardBinding,
         prepared: Option<&PreparedMediaGroup>,
-        feedback: Option<&PreparedFeedback>,
+        control: &PreparedMediaControl,
         plan: &InstalledTrackPlan,
     ) -> Option<()> {
         if binding.origin != self.shard_id
@@ -907,23 +934,41 @@ impl ShardRuntime {
                 .iter()
                 .any(|route| route.address == binding.destination)
             || prepared.is_some_and(|route| route.replica().source() != binding.incarnation)
-            || feedback.is_some_and(|route| route.source() != binding.incarnation)
         {
             return None;
         }
         let source =
             self.fabric_source_for_incarnation(binding.publication, binding.incarnation)?;
-        let bound = self.fabric_sources.get_mut(source)?;
-        if feedback.is_none()
-            != (bound.fanout.read().emission().profile() == pulsebeam_core::fabric::Profile::Data)
-        {
+        let replica = prepared.map(PreparedMediaGroup::replica);
+        let is_data = self
+            .fabric_sources
+            .get(source)?
+            .fanout
+            .read()
+            .emission()
+            .profile()
+            == pulsebeam_core::fabric::Profile::Data;
+        if is_data == matches!(control, PreparedMediaControl::Rtp(_)) {
             return None;
         }
+        let ordered = match control {
+            PreparedMediaControl::Ordered(port) => {
+                if port.source() != binding.incarnation || port.replica() != replica {
+                    return None;
+                }
+                Some(self.bind_ordered_destination(binding, plan, Some(port))?)
+            }
+            PreparedMediaControl::Rtp(feedback) if feedback.source() != binding.incarnation => {
+                return None;
+            }
+            _ => None,
+        };
+        let bound = self.fabric_sources.get_mut(source)?;
         let FabricIngress::Publisher { worker_groups, .. } = &mut bound.ingress else {
             return None;
         };
         let group = worker_groups
-            .entry(prepared.map(PreparedMediaGroup::replica))
+            .entry(replica)
             .or_insert_with(|| WorkerMediaGroup {
                 bindings: BTreeMap::new(),
                 remote: prepared.map(|route| {
@@ -934,20 +979,54 @@ impl ShardRuntime {
                 }),
             });
         if let Some(installed) = group.bindings.get(&binding.destination) {
-            return (installed.as_ref().map(FeedbackRegistration::id)
-                == feedback.map(PreparedFeedback::id))
-            .then_some(());
+            return match (installed, control) {
+                (WorkerMediaBinding::Unsequenced, PreparedMediaControl::Unsequenced) => Some(()),
+                (WorkerMediaBinding::Rtp(registration), PreparedMediaControl::Rtp(feedback))
+                    if registration.id() == feedback.id() =>
+                {
+                    Some(())
+                }
+                (WorkerMediaBinding::Ordered(port), PreparedMediaControl::Ordered(_))
+                    if Some(*port) == ordered =>
+                {
+                    Some(())
+                }
+                _ => None,
+            };
         }
-        let registration = match feedback {
-            Some(feedback) => Some(bound.fanout.register_feedback(
-                feedback,
-                &self.ready_feedback,
-                source,
-            )?),
-            None => None,
+        let registration = match control {
+            PreparedMediaControl::Rtp(feedback) => WorkerMediaBinding::Rtp(
+                bound
+                    .fanout
+                    .register_feedback(feedback, &self.ready_feedback, source)?,
+            ),
+            PreparedMediaControl::Ordered(_) => WorkerMediaBinding::Ordered(ordered?),
+            PreparedMediaControl::Unsequenced => WorkerMediaBinding::Unsequenced,
         };
         group.bindings.insert(binding.destination, registration);
         Some(())
+    }
+
+    pub(super) fn register_ordered_receiver(
+        &self,
+        branch: FabricLocalBranch,
+        destination: ParticipantHandle,
+        member: crate::route::fabric::ShardDataReceiver,
+    ) -> bool {
+        let Some(source) = self.fabric_sources.get(branch.source) else {
+            return false;
+        };
+        match &source.ingress {
+            FabricIngress::Shard {
+                ordered: Some(_), ..
+            } => source.fanout.write().register_ordered_receiver(
+                branch.branch,
+                self.subscribers.subscriber(destination),
+                member.obligation(),
+            ),
+            FabricIngress::Shard { ordered: None, .. } => true,
+            _ => false,
+        }
     }
 
     pub(super) fn set_shard_data_ready(
@@ -993,6 +1072,7 @@ impl ShardRuntime {
         Some(())
     }
 
+    #[cfg(test)]
     pub(super) fn install_shard_fabric_source(
         &mut self,
         binding: ShardBinding,
@@ -1016,12 +1096,20 @@ impl ShardRuntime {
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: Emission,
         replica: Option<Replica>,
-        feedback: Option<&PreparedFeedback>,
+        control: &PreparedMediaControl,
         plan: &InstalledTrackPlan,
     ) -> Option<FabricSourceHandle> {
+        let is_data = emission.profile() == pulsebeam_core::fabric::Profile::Data;
         if replica.is_some_and(|replica| replica.source() != binding.incarnation)
-            || feedback.is_some_and(|route| route.source() != binding.incarnation)
-            || feedback.is_none() != (emission.profile() == pulsebeam_core::fabric::Profile::Data)
+            || match control {
+                PreparedMediaControl::Unsequenced => !is_data,
+                PreparedMediaControl::Rtp(route) => {
+                    is_data || route.source() != binding.incarnation
+                }
+                PreparedMediaControl::Ordered(port) => {
+                    !is_data || port.source() != binding.incarnation || port.replica() != replica
+                }
+            }
         {
             return None;
         }
@@ -1034,7 +1122,7 @@ impl ShardRuntime {
                 IntraNodeRetention::SharedLocal,
                 IntraNodeRetention::WorkerReplica,
             ),
-            feedback,
+            Some(control),
         )
     }
 
@@ -1045,8 +1133,13 @@ impl ShardRuntime {
         emission: Emission,
         plan: &InstalledTrackPlan,
         retention: IntraNodeRetention,
-        feedback: Option<&PreparedFeedback>,
+        control: Option<&PreparedMediaControl>,
     ) -> Option<FabricSourceHandle> {
+        let (feedback, ordered) = match control {
+            Some(PreparedMediaControl::Rtp(feedback)) => (Some(feedback), None),
+            Some(PreparedMediaControl::Ordered(port)) => (None, Some(port)),
+            _ => (None, None),
+        };
         if plan.local.is_empty() || plan.local.len() > MAX_BRANCHES {
             return None;
         }
@@ -1065,6 +1158,7 @@ impl ShardRuntime {
                 binding: installed,
                 members,
                 feedback: installed_feedback,
+                ordered: installed_ordered,
             } = &mut existing.ingress
             else {
                 return None;
@@ -1076,6 +1170,7 @@ impl ShardRuntime {
                     .as_ref()
                     .map(|(feedback, _)| feedback.id())
                     != feedback.map(PreparedFeedback::id)
+                || *installed_ordered != ordered.map(PreparedOrderedPort::id)
             {
                 return None;
             }
@@ -1096,6 +1191,7 @@ impl ShardRuntime {
             return None;
         }
         let fanout = match retention {
+            #[cfg(test)]
             IntraNodeRetention::Isolated => self.media.insert(SourceFanout::new(emission)),
             IntraNodeRetention::SharedLocal => {
                 self.media
@@ -1106,6 +1202,11 @@ impl ShardRuntime {
                     .bind_remote(replica, emission, self.subscribers.0)?
             }
         };
+        if let Some(port) = ordered
+            && !fanout.register_ordered(port)
+        {
+            return None;
+        }
         let source = self.fabric_sources.insert(FabricSource {
             track,
             encoding,
@@ -1113,6 +1214,7 @@ impl ShardRuntime {
                 binding,
                 members: plan.local.clone(),
                 feedback: feedback.map(|route| (route.clone(), RefreshGate::default())),
+                ordered: ordered.map(PreparedOrderedPort::id),
             },
             fanout,
             reliable_installation: None,
@@ -3042,9 +3144,11 @@ impl ShardRuntime {
         if (!destinations.is_empty() || !worker_groups.is_empty() || !publisher_sends.is_empty())
             && let Some(frozen) = bound.fanout.read().transit(sequence, hops)
         {
-            for (&port, destination) in destinations {
-                if ordered
-                    .is_some_and(|unit| !bound.fanout.read().permits_child_data(now, unit, port))
+            for (&port, destination) in destinations.iter_mut() {
+                if destination.ordered.is_some()
+                    || ordered.is_some_and(|unit| {
+                        !bound.fanout.read().permits_child_data(now, unit, port)
+                    })
                 {
                     continue;
                 }
@@ -3069,9 +3173,28 @@ impl ShardRuntime {
                 report.record(outcome);
             }
             for group in worker_groups.values_mut() {
-                if let Some(remote) = &mut group.remote {
-                    report.record(remote.route.offer(now, &mut remote.admissions, &frozen));
+                let Some(remote) = &mut group.remote else {
+                    continue;
+                };
+                if !group.bindings.values().any(|binding| match binding {
+                    WorkerMediaBinding::Ordered(port) => ordered.is_some_and(|unit| {
+                        destinations
+                            .get(port)
+                            .is_some_and(|destination| destination.route.tx.is_live())
+                            && bound.fanout.read().permits_child_data(now, unit, *port)
+                    }),
+                    _ => ordered.is_none(),
+                }) {
+                    continue;
                 }
+                #[cfg(feature = "sim")]
+                if ordered.is_some()
+                    && crate::sim_metrics::drop_shard_data_offer(frozen.packet.payload())
+                {
+                    report.record(frozen.work.enqueue(now, &mut remote.admissions, || true));
+                    continue;
+                }
+                report.record(remote.route.offer(now, &mut remote.admissions, &frozen));
             }
             for hop in publisher_sends {
                 if hop.route.tx.is_protected_base() {
@@ -3568,19 +3691,18 @@ impl ShardRuntime {
             bound
                 .fanout
                 .send_initial_child_notices(now, unit, |notice| {
-                    Self::send_shard_data_notice(destinations, notice, |_wire_notice| {
-                        #[cfg(feature = "sim")]
-                        crate::sim_metrics::record_shard_data_notice(_wire_notice);
-                    })
+                    Self::send_shard_data_notice(&bound.fanout, destinations, now, notice, true)
                 });
         }
         true
     }
 
     fn send_shard_data_notice(
+        fanout: &ResidentSource,
         destinations: &BTreeMap<ChildPort, ShardFabricDestination>,
+        now: Instant,
         notice: PortNotice,
-        observe: impl FnOnce(&crate::route::fabric::ShardDataExpectation),
+        _initial: bool,
     ) -> crate::route::fabric::local::ExpectationWrite {
         use crate::route::fabric::{
             ShardDataExpectation, ShardDataReceiver, local::ExpectationWrite,
@@ -3592,6 +3714,30 @@ impl ShardRuntime {
         else {
             return ExpectationWrite::Revoked;
         };
+        if let Some(port) = &destination.ordered {
+            #[cfg(feature = "sim")]
+            {
+                let fault = crate::sim_metrics::stage_worker_data_projection(
+                    destination.binding,
+                    port,
+                    &notice,
+                    now,
+                    _initial,
+                );
+                if let Some((old_port, old_notice, repair)) = fault.replay {
+                    let _ = fanout.project_ordered(&old_port, now, old_notice);
+                    let _ = crate::shard::worker::send_link_frame(
+                        &destination.route.tx,
+                        destination.route.clock_origin,
+                        ShardFrame::FabricDataRepairImage(repair),
+                    );
+                }
+                if fault.held {
+                    return ExpectationWrite::Queued;
+                }
+            }
+            return fanout.project_ordered(port, now, notice);
+        }
         let notice = ShardDataExpectation {
             binding: destination.binding,
             unit: notice.unit,
@@ -3603,7 +3749,10 @@ impl ShardRuntime {
                 .map(ShardDataReceiver::from_obligation)
                 .collect(),
         };
-        observe(&notice);
+        #[cfg(feature = "sim")]
+        if _initial {
+            crate::sim_metrics::record_shard_data_notice(&notice);
+        }
         if crate::shard::worker::send_link_frame(
             &destination.route.tx,
             destination.route.clock_origin,
@@ -3647,7 +3796,7 @@ impl ShardRuntime {
                 return;
             };
             bound.fanout.tick_child_notice(now, |notice| {
-                Self::send_shard_data_notice(destinations, notice, |_| {})
+                Self::send_shard_data_notice(&bound.fanout, destinations, now, notice, false)
             });
         }
     }

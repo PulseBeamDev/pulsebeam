@@ -116,6 +116,7 @@ pub(super) enum TrackLifecycleOperation {
         binding: crate::route::fabric::ShardBinding,
         encoding: Option<RtpSourceEncoding>,
         emission: Emission,
+        policy: super::fabric_workers::MediaPolicy,
     },
     Update {
         shard: ShardId,
@@ -1842,29 +1843,22 @@ impl TrackLifecycle {
                     origin: origin.shard,
                     incarnation,
                 };
-                if !matches!(&desired.track, Track::Data(data) if data.lane == crate::track::DataLane::Ordered)
-                {
-                    stager
-                        .operations
-                        .push(TrackLifecycleOperation::MediaRelation {
-                            binding,
-                            encoding,
-                            emission,
-                        });
-                    continue;
-                }
-                stager.update(
-                    shard,
-                    ShardUpdateOp::InstallShardFabricSource {
+                use super::fabric_workers::MediaPolicy;
+                let policy = match &desired.track {
+                    Track::Data(data) if data.lane == crate::track::DataLane::Ordered => {
+                        MediaPolicy::Ordered
+                    }
+                    Track::Data(_) => MediaPolicy::Unsequenced,
+                    _ => MediaPolicy::Rtp,
+                };
+                stager
+                    .operations
+                    .push(TrackLifecycleOperation::MediaRelation {
                         binding,
                         encoding,
                         emission,
-                    },
-                );
-                stager.update(
-                    origin.shard,
-                    ShardUpdateOp::BindShardFabricDestination { binding },
-                );
+                        policy,
+                    });
             }
         }
     }

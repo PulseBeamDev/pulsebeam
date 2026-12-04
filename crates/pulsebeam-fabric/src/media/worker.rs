@@ -31,6 +31,13 @@ pub use ingress::{
 
 const MEDIA: WorkerSlot<WorkerMedia> = WorkerSlot::FABRIC;
 
+#[derive(Clone, Debug)]
+pub enum PreparedMediaControl {
+    Unsequenced,
+    Rtp(PreparedFeedback),
+    Ordered(PreparedOrderedPort),
+}
+
 type SourceState = Rc<RefCell<SourceFanout>>;
 
 struct InstalledSource {
@@ -314,6 +321,18 @@ impl ResidentSource {
         let id = state.pending.pop_first()?;
         state.wake.update(!state.pending.is_empty());
         Some(id)
+    }
+
+    pub fn project_ordered(
+        &self,
+        port: &PreparedOrderedPort,
+        now: Instant,
+        notice: PortNotice,
+    ) -> ExpectationWrite {
+        if self.space.is_some() || self.incarnation() != port.source() {
+            return ExpectationWrite::Revoked;
+        }
+        port.project(&self.owner, now, notice)
     }
 
     pub fn send_initial_child_notices(

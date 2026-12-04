@@ -325,6 +325,10 @@ pub enum ShardDataFault {
 struct HeldShardData {
     initial_notice_seen: bool,
     notice: Option<crate::route::fabric::ShardDataExpectation>,
+    worker_port: Option<(
+        pulsebeam_fabric::media::worker::PreparedOrderedPort,
+        pulsebeam_fabric::distribution::ChildPort,
+    )>,
     repair: Option<crate::route::fabric::ShardDataRepairImage>,
     release: bool,
     original_receivers: Box<[crate::route::fabric::ShardDataReceiver]>,
@@ -552,7 +556,8 @@ pub(crate) fn delay_shard_data_frame(frame: &crate::shard::worker::ShardFrame) -
             }
             ShardFrame::FabricDataRepairImage(image)
                 if image.repair.binding == binding
-                    && image.repair.request.fragment.unit_seq == unit =>
+                    && image.repair.request.fragment.unit_seq == unit
+                    && !trace.replayed_before_cutoff_deadline =>
             {
                 trace.held.repair.get_or_insert_with(|| image.clone());
                 true
@@ -570,6 +575,106 @@ pub(crate) fn take_released_shard_data(
     let ShardFrame::FabricDataExpectation(fresh) = frame else {
         return None;
     };
+    let (notice, repair, _) = release_shard_data(fresh, now)?;
+    Some([
+        ShardFrame::FabricDataExpectation(notice),
+        ShardFrame::FabricDataRepairImage(repair),
+    ])
+}
+
+type HeldWorkerPort = (
+    pulsebeam_fabric::media::worker::PreparedOrderedPort,
+    pulsebeam_fabric::distribution::ChildPort,
+);
+
+pub(crate) struct WorkerProjectionFault {
+    pub(crate) held: bool,
+    pub(crate) replay: Option<(
+        pulsebeam_fabric::media::worker::PreparedOrderedPort,
+        pulsebeam_fabric::media::reliable::PortNotice,
+        crate::route::fabric::ShardDataRepairImage,
+    )>,
+}
+
+pub(crate) fn stage_worker_data_projection(
+    binding: crate::route::fabric::ShardBinding,
+    port: &pulsebeam_fabric::media::worker::PreparedOrderedPort,
+    notice: &pulsebeam_fabric::media::reliable::PortNotice,
+    now: Instant,
+    initial: bool,
+) -> WorkerProjectionFault {
+    use crate::route::fabric::{ShardDataExpectation, ShardDataReceiver};
+    use pulsebeam_fabric::media::reliable::PortNotice;
+    let mut replay = None;
+    let mut held = false;
+    if SAMPLES.with_borrow(|s| s.shard_data.is_some()) {
+        let observation = ShardDataExpectation {
+            binding,
+            unit: notice.unit,
+            expires: notice.expires,
+            receivers: notice
+                .receivers
+                .iter()
+                .copied()
+                .map(ShardDataReceiver::from_obligation)
+                .collect(),
+        };
+        if initial {
+            record_shard_data_notice(&observation);
+        }
+        if initial
+            && let Some((old, repair, Some((port, child)))) = release_shard_data(&observation, now)
+        {
+            replay = Some((
+                port,
+                PortNotice {
+                    port: child,
+                    unit: old.unit,
+                    expires: old.expires,
+                    receivers: old
+                        .receivers
+                        .iter()
+                        .map(|receiver| receiver.obligation())
+                        .collect(),
+                },
+                repair,
+            ));
+        }
+        held = SAMPLES.with_borrow_mut(|s| {
+            let Some(trace) = s.shard_data.as_mut().filter(|trace| {
+                matches!(
+                    trace.fault,
+                    ShardDataFault::BindingCutoff | ShardDataFault::LateJoin
+                )
+            }) else {
+                return false;
+            };
+            if !trace
+                .notice
+                .is_some_and(|(bound, unit, _)| bound == binding && unit == notice.unit.unit_seq)
+                || !std::mem::replace(&mut trace.held.initial_notice_seen, true)
+            {
+                return false;
+            }
+            trace
+                .held
+                .worker_port
+                .get_or_insert_with(|| (port.clone(), notice.port));
+            trace.held.notice.get_or_insert(observation);
+            true
+        });
+    }
+    WorkerProjectionFault { held, replay }
+}
+
+fn release_shard_data(
+    fresh: &crate::route::fabric::ShardDataExpectation,
+    now: Instant,
+) -> Option<(
+    crate::route::fabric::ShardDataExpectation,
+    crate::route::fabric::ShardDataRepairImage,
+    Option<HeldWorkerPort>,
+)> {
     SAMPLES.with_borrow_mut(|s| {
         let trace = s.shard_data.as_mut()?;
         let (binding, unit, deadline) = trace.notice?;
@@ -602,10 +707,7 @@ pub(crate) fn take_released_shard_data(
         };
         trace.replayed_before_cutoff_deadline = now < deadline && correct_cohort;
         held.release = false;
-        Some([
-            ShardFrame::FabricDataExpectation(notice),
-            ShardFrame::FabricDataRepairImage(repair),
-        ])
+        Some((notice, repair, held.worker_port.take()))
     })
 }
 
