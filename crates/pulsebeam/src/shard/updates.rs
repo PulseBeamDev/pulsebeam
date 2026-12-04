@@ -385,7 +385,8 @@ enum LifecyclePhase {
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
-        ShardUpdateOp::InstallLocalFeedback { .. }
+        ShardUpdateOp::ExpectLocalFeedback { .. }
+        | ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)
         | ShardUpdateOp::SetWanTransit { .. }
         | ShardUpdateOp::InstallOrderedWorkerReceiver(_)

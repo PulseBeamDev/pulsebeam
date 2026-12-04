@@ -104,6 +104,12 @@ impl ReceiverUpdate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LinkRouteAttempt {
+    pub shard: ShardId,
+    pub serial: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkRouteSpec {
     pub address: NodeRouteAddress,
@@ -123,8 +129,13 @@ pub(crate) struct InstallLinkRoute {
 )]
 #[derive(Debug, Clone)]
 pub(crate) enum ShardUpdateOp {
+    ExpectLocalFeedback {
+        publication: PublicationKey,
+        origin: LinkRouteAttempt,
+    },
     InstallLocalFeedback {
         publication: PublicationKey,
+        origin: LinkRouteAttempt,
         route: CompiledRoute,
     },
     UpdateNetworkReverse(NetworkReverseUpdate),
@@ -994,6 +1005,7 @@ impl ShardUpdateOp {
             }
             Self::InsertTrackRuntime { .. }
             | Self::RemoveTrackRuntime { .. }
+            | Self::ExpectLocalFeedback { .. }
             | Self::InstallLocalFeedback { .. }
             | Self::UpdateNetworkReverse(_)
             | Self::SetWanTransit { .. } => true,

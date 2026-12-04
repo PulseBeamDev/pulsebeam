@@ -13,8 +13,8 @@ use crate::route::fabric::local::Emission;
 use crate::route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
-    CompiledRoute, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp,
-    ShardUpdateWriter,
+    CompiledRoute, LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate,
+    ShardUpdateOp, ShardUpdateWriter,
 };
 pub(super) mod wan;
 
@@ -76,6 +76,18 @@ impl EndpointChange {
             Self::Install(endpoint) | Self::Withdraw(endpoint) => endpoint.shard,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct Registration {
+    attempt: LinkRouteAttempt,
+    address: NodeRouteAddress,
+}
+
+struct PendingFeedback {
+    publication: PublicationKey,
+    origin: LinkRouteAttempt,
+    consumers: BTreeSet<ShardId>,
 }
 
 #[derive(Clone, Copy)]
@@ -188,7 +200,9 @@ pub(super) struct Links {
     ports: Vec<PortId>,
     clock_origin: Instant,
     slots: Vec<SlotAllocator>,
-    endpoints: HashMap<Endpoint, NodeRouteAddress>,
+    endpoints: HashMap<Endpoint, Registration>,
+    last_attempt: u64,
+    feedback_pending: HashMap<NodeRouteAddress, PendingFeedback>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     ingress_routes: IngressRoutes,
@@ -224,6 +238,8 @@ impl Links {
             ports,
             clock_origin,
             endpoints: HashMap::new(),
+            last_attempt: 0,
+            feedback_pending: HashMap::new(),
             routes: HashMap::new(),
             feedback_routes: HashMap::new(),
             ingress_routes: IngressRoutes::new(),
@@ -543,7 +559,16 @@ impl Links {
             kind,
             publication: endpoint.publication,
         };
-        self.endpoints.insert(endpoint, address);
+        self.last_attempt = self
+            .last_attempt
+            .checked_add(1)
+            .unwrap_or_else(|| pulsebeam_runtime::fatal!("Link route attempt exhausted"));
+        let attempt = LinkRouteAttempt {
+            shard: endpoint.shard,
+            serial: self.last_attempt,
+        };
+        self.endpoints
+            .insert(endpoint, Registration { address, attempt });
         self.install_after(
             target,
             Some(RouteScope {
@@ -557,20 +582,77 @@ impl Links {
     pub(super) fn stage_local_feedback(
         &mut self,
         endpoint: Endpoint,
+        consumer: ShardId,
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) {
-        if endpoint.role == EndpointRole::Feedback
-            && let Some(&address) = self.endpoints.get(&endpoint)
-        {
+        let Some(Registration { address, attempt }) = self.endpoints.get(&endpoint).copied() else {
+            return;
+        };
+        if endpoint.role != EndpointRole::Feedback {
+            return;
+        }
+        let publication = endpoint.publication;
+        writer.stage(
+            generation,
+            ShardUpdateOp::ExpectLocalFeedback {
+                publication,
+                origin: attempt,
+            },
+        );
+        if self.installed.contains(&address) {
             writer.stage(
                 generation,
                 ShardUpdateOp::InstallLocalFeedback {
-                    publication: endpoint.publication,
+                    publication,
+                    origin: attempt,
                     route: self.compile(address),
                 },
             );
+        } else if self.installations.contains_key(&address) {
+            self.feedback_pending
+                .entry(address)
+                .or_insert_with(|| PendingFeedback {
+                    publication,
+                    origin: attempt,
+                    consumers: BTreeSet::new(),
+                })
+                .consumers
+                .insert(consumer);
         }
+    }
+
+    pub(super) fn take_ready_feedback(&mut self) -> Vec<(ShardId, ShardUpdateOp)> {
+        let mut ready = Vec::new();
+        self.feedback_pending.retain(|address, pending| {
+            if self.installed.contains(address) {
+                ready.push((
+                    *address,
+                    pending.publication,
+                    pending.origin,
+                    std::mem::take(&mut pending.consumers),
+                ));
+                false
+            } else {
+                self.installations.contains_key(address)
+            }
+        });
+        ready.sort_unstable_by_key(|(address, _, _, _)| (address.route.get(), address.epoch));
+        let mut updates = Vec::new();
+        for (address, publication, origin, consumers) in ready {
+            let route = self.compile(address);
+            updates.extend(consumers.into_iter().map(|shard| {
+                (
+                    shard,
+                    ShardUpdateOp::InstallLocalFeedback {
+                        publication,
+                        origin,
+                        route: route.clone(),
+                    },
+                )
+            }));
+        }
+        updates
     }
 
     fn withdraw_endpoint(
@@ -582,7 +664,7 @@ impl Links {
             Option<NetworkReverseUpdate>,
         ) -> oneshot::Receiver<NodeRouteAddress>,
     ) {
-        let Some(address) = self.endpoints.remove(&endpoint) else {
+        let Some(Registration { address, .. }) = self.endpoints.remove(&endpoint) else {
             return;
         };
         self.retire_registration(
@@ -772,6 +854,7 @@ impl Links {
         ) -> RetirementReceipt,
     ) {
         self.installed.remove(&address);
+        self.feedback_pending.remove(&address);
         if let Some(action) = self.route_actions.remove(&address) {
             let source = (address.shard(), action.route.publication);
             if self.feedback_routes.get(&source) == Some(&address) {
@@ -846,7 +929,10 @@ impl Links {
     }
 
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut ready = false;
+        let mut ready = self
+            .feedback_pending
+            .keys()
+            .any(|address| self.installed.contains(address));
         for (address, (ack, outcome)) in &mut self.installations {
             if outcome.is_none()
                 && let Poll::Ready(result) = Pin::new(ack).poll(cx)
@@ -1196,7 +1282,14 @@ mod tests {
         };
         let register = |links: &mut Links, endpoint: Endpoint| {
             let mut staged = stage(links, EndpointChange::Install(endpoint));
-            let address = links.endpoints[&endpoint];
+            let Registration { address, attempt } = links.endpoints[&endpoint];
+            let consumer = ShardId::new(1);
+            let (mut writer, mut updates) = crate::shard_update::new_shard_update(consumer);
+            links.stage_local_feedback(endpoint, consumer, 1, &mut writer);
+            assert_eq!(writer.publish(), Some(1));
+            assert!(matches!(updates.try_recv().unwrap().lifecycle.as_slice(),
+                [ShardUpdateOp::ExpectLocalFeedback { publication, origin }] if *publication == endpoint.publication && *origin == attempt));
+            assert!(links.take_ready_feedback().is_empty());
             let install = staged.link_route_installs.pop().unwrap();
             assert_eq!(
                 install.target,
@@ -1209,6 +1302,9 @@ mod tests {
             assert!(staged.cutoff_acks.is_empty());
             install.applied.send(install.target).unwrap();
             links.reap();
+            assert!(matches!(links.take_ready_feedback().as_slice(),
+                [(shard, ShardUpdateOp::InstallLocalFeedback { publication, origin, route })] if *shard == consumer && *publication == endpoint.publication && *origin == attempt && route.address == address));
+            assert!(links.take_ready_feedback().is_empty());
             address
         };
         let original = endpoint("camera");

@@ -3312,8 +3312,19 @@ impl ShardExecution {
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::InstallLocalFeedback { publication, route } => {
-                self.runtime.install_local_feedback(*publication, route);
+            crate::shard_update::ShardUpdateOp::ExpectLocalFeedback {
+                publication,
+                origin,
+            } => {
+                self.runtime.expect_local_feedback(*publication, *origin);
+            }
+            crate::shard_update::ShardUpdateOp::InstallLocalFeedback {
+                publication,
+                origin,
+                route,
+            } => {
+                self.runtime
+                    .install_local_feedback(*publication, *origin, route, Instant::now());
             }
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
                 self.runtime.update_network_feedback(update);
@@ -6369,7 +6380,7 @@ impl ShardExecution {
                         stream,
                         packet,
                     } => {
-                        self.runtime.route_reverse(stream, packet);
+                        self.runtime.route_reverse(stream, packet, now());
                     }
                 },
             }
@@ -8076,9 +8087,18 @@ mod wrong_owner_tests {
             tx,
             clock_origin: origin,
         };
-        use crate::shard_update::{NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp};
+        use crate::shard_update::{
+            LinkRouteAttempt, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp,
+        };
+        let attempt = LinkRouteAttempt { shard, serial: 1 };
+        core.execution
+            .apply_lifecycle_op(&ShardUpdateOp::ExpectLocalFeedback {
+                publication: publication_id,
+                origin: attempt,
+            });
         let install_local = |route| ShardUpdateOp::InstallLocalFeedback {
             publication: publication_id,
+            origin: attempt,
             route,
         };
         let mut wrong = local.clone();

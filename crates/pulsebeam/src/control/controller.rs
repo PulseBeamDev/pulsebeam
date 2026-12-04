@@ -1282,6 +1282,14 @@ impl ControllerActor {
         }
         if let Some(links) = &mut self.links {
             links.reap();
+            let feedback = links.take_ready_feedback();
+            if !feedback.is_empty() {
+                let generation = self.lifecycle.next_generation();
+                for (shard, update) in feedback {
+                    self.stage_update_at(shard, generation, update);
+                }
+                self.publish_staged();
+            }
         }
         let mut shard_events: usize = 0;
         for _ in 0..SHARD_EVENT_BUDGET {
@@ -3862,7 +3870,7 @@ impl ControllerActor {
                     if let (Some(links), Some(writer)) =
                         (self.links.as_mut(), self.updates.get_mut(shard.index()))
                     {
-                        links.stage_local_feedback(target, outcome.generation, writer);
+                        links.stage_local_feedback(target, shard, outcome.generation, writer);
                         self.mark_update_touched(shard);
                     }
                 }
