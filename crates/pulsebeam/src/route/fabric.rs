@@ -44,6 +44,17 @@ impl WorkerMediaCutoff {
     pub(crate) fn fence(&self) {
         self.0.store(false, Ordering::Release);
     }
+
+    pub(crate) fn same_lifetime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerMediaRetirement {
+    pub(crate) binding: WorkerMediaRelation,
+    pub(crate) replica: Option<pulsebeam_fabric::media::worker::Replica>,
+    pub(crate) cutoff: WorkerMediaCutoff,
 }
 
 #[derive(Clone, Debug)]

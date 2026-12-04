@@ -7,8 +7,8 @@ use crate::route::fabric::local::{
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation, network_repair::Interest,
-    relay::LiveRelays,
+    WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation, WorkerMediaRetirement,
+    network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use pulsebeam_fabric::{
@@ -542,7 +542,7 @@ impl TrackRuntime {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InstalledTrackPlan {
     pub local: Vec<ParticipantHandle>,
-    pub remote: Vec<NodeRouteAddress>,
+    pub remote_interest: bool,
     pub wan_transit: bool,
     pub reverse_route: Option<crate::shard_update::CompiledRoute>,
 }
@@ -857,46 +857,11 @@ impl ShardRuntime {
         })
     }
 
-    fn bind_ordered_destination(
-        &mut self,
-        source: FabricSourceHandle,
-        binding: WorkerMediaRelation,
-        cutoff: &WorkerMediaCutoff,
-        port: &PreparedOrderedPort,
-    ) -> Option<ChildPort> {
-        let FabricIngress::Publisher { destinations, .. } =
-            &mut self.fabric_sources.get_mut(source)?.ingress
-        else {
-            return None;
-        };
-        let id = port.id();
-        if let Some((&installed, _)) = destinations
-            .iter()
-            .find(|(_, branch)| branch.binding.destination == binding.destination)
-        {
-            return (installed == id).then_some(id);
-        }
-        if destinations.len() >= MAX_BRANCHES {
-            return None;
-        }
-        destinations.insert(
-            id,
-            OrderedWorkerDestination {
-                binding,
-                cutoff: cutoff.clone(),
-                port: port.clone(),
-                ordered_receivers: Vec::new(),
-            },
-        );
-        Some(id)
-    }
-
     pub(super) fn bind_worker_media_sender(
         &mut self,
         binding: WorkerMediaRelation,
         prepared: Option<&PreparedMediaGroup>,
         control: &WorkerMediaControl,
-        plan: &InstalledTrackPlan,
     ) -> Option<()> {
         let WorkerMediaControl {
             cutoff,
@@ -904,7 +869,6 @@ impl ShardRuntime {
         } = control;
         if binding.origin != self.shard_id
             || !cutoff.is_live()
-            || !plan.remote.contains(&binding.destination)
             || prepared.is_some_and(|route| route.replica().source() != binding.incarnation)
         {
             return None;
@@ -912,32 +876,72 @@ impl ShardRuntime {
         let source =
             self.fabric_source_for_incarnation(binding.publication, binding.incarnation)?;
         let replica = prepared.map(PreparedMediaGroup::replica);
-        let is_data = self
-            .fabric_sources
-            .get(source)?
-            .fanout
-            .read()
-            .emission()
-            .profile()
-            == pulsebeam_core::fabric::Profile::Data;
+        let bound = self.fabric_sources.get_mut(source)?;
+        let is_data =
+            bound.fanout.read().emission().profile() == pulsebeam_core::fabric::Profile::Data;
         if is_data == matches!(control, PreparedMediaControl::Rtp(_)) {
             return None;
         }
-        let ordered = match control {
-            PreparedMediaControl::Ordered(port) => {
-                if port.source() != binding.incarnation || port.replica() != replica {
-                    return None;
-                }
-                Some(self.bind_ordered_destination(source, binding, cutoff, port)?)
-            }
-            PreparedMediaControl::Rtp(feedback) if feedback.source() != binding.incarnation => {
+        let FabricIngress::Publisher {
+            worker_groups,
+            destinations,
+            ..
+        } = &mut bound.ingress
+        else {
+            return None;
+        };
+        if let Some((lifetime, installed)) = worker_groups
+            .get(&replica)
+            .and_then(|group| group.bindings.get(&binding.destination))
+        {
+            if !cutoff.same_lifetime(lifetime) {
                 return None;
             }
-            _ => None,
-        };
-        let bound = self.fabric_sources.get_mut(source)?;
-        let FabricIngress::Publisher { worker_groups, .. } = &mut bound.ingress else {
-            return None;
+            return match (installed, control) {
+                (WorkerMediaBinding::Unsequenced, PreparedMediaControl::Unsequenced) => Some(()),
+                (WorkerMediaBinding::Rtp(registration), PreparedMediaControl::Rtp(feedback))
+                    if registration.id() == feedback.id() =>
+                {
+                    Some(())
+                }
+                (
+                    WorkerMediaBinding::Ordered(registration),
+                    PreparedMediaControl::Ordered(port),
+                ) if registration.port() == port.id() => Some(()),
+                _ => None,
+            };
+        }
+        let registration = match control {
+            PreparedMediaControl::Rtp(feedback) if feedback.source() == binding.incarnation => {
+                WorkerMediaBinding::Rtp(bound.fanout.register_feedback(
+                    feedback,
+                    &self.ready_feedback,
+                    source,
+                )?)
+            }
+            PreparedMediaControl::Ordered(port)
+                if port.source() == binding.incarnation
+                    && port.replica() == replica
+                    && destinations.len() < MAX_BRANCHES
+                    && !destinations.contains_key(&port.id()) =>
+            {
+                let registration =
+                    bound
+                        .fanout
+                        .register_ordered_source(port, &self.ready_feedback, source)?;
+                destinations.insert(
+                    port.id(),
+                    OrderedWorkerDestination {
+                        binding,
+                        cutoff: cutoff.clone(),
+                        port: port.clone(),
+                        ordered_receivers: Vec::new(),
+                    },
+                );
+                WorkerMediaBinding::Ordered(registration)
+            }
+            PreparedMediaControl::Unsequenced => WorkerMediaBinding::Unsequenced,
+            _ => return None,
         };
         let group = worker_groups
             .entry(replica)
@@ -950,39 +954,49 @@ impl ShardRuntime {
                     })
                 }),
             });
-        if let Some((_, installed)) = group.bindings.get(&binding.destination) {
-            return match (installed, control) {
-                (WorkerMediaBinding::Unsequenced, PreparedMediaControl::Unsequenced) => Some(()),
-                (WorkerMediaBinding::Rtp(registration), PreparedMediaControl::Rtp(feedback))
-                    if registration.id() == feedback.id() =>
-                {
-                    Some(())
-                }
-                (WorkerMediaBinding::Ordered(registration), PreparedMediaControl::Ordered(_))
-                    if Some(registration.port()) == ordered =>
-                {
-                    Some(())
-                }
-                _ => None,
-            };
-        }
-        let registration = match control {
-            PreparedMediaControl::Rtp(feedback) => WorkerMediaBinding::Rtp(
-                bound
-                    .fanout
-                    .register_feedback(feedback, &self.ready_feedback, source)?,
-            ),
-            PreparedMediaControl::Ordered(port) => WorkerMediaBinding::Ordered(
-                bound
-                    .fanout
-                    .register_ordered_source(port, &self.ready_feedback, source)?,
-            ),
-            PreparedMediaControl::Unsequenced => WorkerMediaBinding::Unsequenced,
-        };
         group
             .bindings
             .insert(binding.destination, (cutoff.clone(), registration));
         Some(())
+    }
+
+    pub(super) fn retire_worker_media_sender(&mut self, retirement: &WorkerMediaRetirement) {
+        let binding = retirement.binding;
+        if binding.origin != self.shard_id || retirement.cutoff.is_live() {
+            return;
+        }
+        let Some(source) =
+            self.fabric_source_for_incarnation(binding.publication, binding.incarnation)
+        else {
+            return;
+        };
+        let Some(FabricIngress::Publisher {
+            worker_groups,
+            destinations,
+            ..
+        }) = self
+            .fabric_sources
+            .get_mut(source)
+            .map(|source| &mut source.ingress)
+        else {
+            return;
+        };
+        let Some(group) = worker_groups.get_mut(&retirement.replica) else {
+            return;
+        };
+        let Some((cutoff, registration)) = group.bindings.get(&binding.destination) else {
+            return;
+        };
+        if !cutoff.same_lifetime(&retirement.cutoff) {
+            return;
+        }
+        if let WorkerMediaBinding::Ordered(ordered) = registration {
+            destinations.remove(&ordered.port());
+        }
+        group.bindings.remove(&binding.destination);
+        if group.bindings.is_empty() {
+            worker_groups.remove(&retirement.replica);
+        }
     }
 
     pub(super) fn register_ordered_receiver(
@@ -2110,23 +2124,6 @@ impl ShardRuntime {
                     .fanout
                     .write()
                     .bind_ready_port(subscribers.0, &self.ready_sources, key);
-            }
-            if let FabricIngress::Publisher {
-                destinations,
-                worker_groups,
-                ..
-            } = &mut source.ingress
-            {
-                destinations.retain(|_, destination| {
-                    plan.is_some_and(|plan| plan.remote.contains(&destination.binding.destination))
-                        && destination.cutoff.is_live()
-                });
-                worker_groups.retain(|_, group| {
-                    group.bindings.retain(|address, (cutoff, _)| {
-                        cutoff.is_live() && plan.is_some_and(|plan| plan.remote.contains(address))
-                    });
-                    !group.bindings.is_empty()
-                });
             }
         }
     }
@@ -4652,12 +4649,8 @@ mod tests {
             cutoff: cutoff.clone(),
             prepared: PreparedMediaControl::Ordered(port),
         };
-        let plan = InstalledTrackPlan {
-            remote: vec![address],
-            ..Default::default()
-        };
         assert_eq!(
-            runtime.bind_worker_media_sender(binding, Some(&group), &control, &plan),
+            runtime.bind_worker_media_sender(binding, Some(&group), &control),
             Some(())
         );
         let wrong_source = ShardDataReady {
@@ -4814,8 +4807,31 @@ mod tests {
         assert_eq!(runtime.set_shard_data_ready(successor, false), None);
         cutoff.fence();
         assert_eq!(runtime.set_shard_data_ready(successor, true), None);
-        runtime.reconcile_fabric_plan(track, None);
+        let retirement = WorkerMediaRetirement {
+            binding,
+            replica: Some(group.replica()),
+            cutoff,
+        };
+        runtime.retire_worker_media_sender(&retirement);
         assert_eq!(runtime.set_shard_data_ready(successor, true), None);
+
+        let replacement = mesh
+            .prepare_ordered(0, 1, binding.incarnation, Some(&group))
+            .unwrap();
+        let replacement = WorkerMediaControl {
+            cutoff: WorkerMediaCutoff::new(),
+            prepared: PreparedMediaControl::Ordered(replacement),
+        };
+        assert_eq!(
+            runtime.bind_worker_media_sender(binding, Some(&group), &replacement),
+            Some(())
+        );
+        runtime.retire_worker_media_sender(&retirement);
+        assert_eq!(runtime.set_shard_data_ready(successor, true), Some(()));
+        assert_eq!(
+            runtime.record_shard_data_receipt(source, child_port, retry, receipt),
+            None
+        );
     }
 
     #[test]

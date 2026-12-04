@@ -30,7 +30,7 @@ impl CompiledRoute {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TrackPlan {
     pub local: Vec<ConnectionId>,
-    pub remote: Vec<NodeRouteAddress>,
+    pub remote_interest: bool,
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
     pub compiled_reverse: Option<CompiledRoute>,
@@ -40,12 +40,11 @@ pub(crate) struct TrackPlan {
 impl TrackPlan {
     pub(crate) fn new(
         local: impl IntoIterator<Item = ConnectionId>,
-        remote: impl IntoIterator<Item = NodeRouteAddress>,
         reverse_route: Option<NodeRouteAddress>,
     ) -> Self {
         Self {
             local: unique(local, "local"),
-            remote: unique(remote, "remote"),
+            remote_interest: false,
             wan_transit: false,
             reverse_route,
             compiled_reverse: None,
@@ -73,12 +72,7 @@ impl TrackPlan {
             values.iter().copied().all(|value| seen.insert(value))
         }
 
-        let mut remote_shards = HashSet::with_capacity(self.remote.len());
         distinct(&self.local)
-            && self
-                .remote
-                .iter()
-                .all(|address| remote_shards.insert(address.shard()))
     }
 }
 
@@ -156,6 +150,7 @@ pub(crate) enum ShardUpdateOp {
         group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
         control: crate::route::fabric::WorkerMediaControl,
     },
+    RetireWorkerMediaSender(crate::route::fabric::WorkerMediaRetirement),
     RetireRoute {
         address: NodeRouteAddress,
     },
@@ -803,6 +798,7 @@ impl ShardUpdateOp {
                 binding.destination.shard() == shard
             }
             Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
+            Self::RetireWorkerMediaSender(retirement) => retirement.binding.origin == shard,
             Self::SetOrderedWorkerReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard
@@ -832,16 +828,14 @@ mod tests {
     }
 
     #[test]
-    fn one_track_has_at_most_one_remote_route_per_destination_shard() {
-        let route = |shard, slot| {
-            NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(shard), slot), 1)
-        };
+    fn one_track_has_at_most_one_entry_per_local_connection() {
+        let receiver = crate::entity::ConnectionId::new();
         let mut plan = TrackPlan {
-            remote: vec![route(1, 0), route(1, 1)],
+            local: vec![receiver, receiver],
             ..Default::default()
         };
         assert!(!plan.is_valid());
-        plan.remote[1] = route(2, 0);
+        plan.local.pop();
         assert!(plan.is_valid());
     }
 

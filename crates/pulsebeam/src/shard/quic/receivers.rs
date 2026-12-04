@@ -1113,7 +1113,7 @@ mod tests {
 
         let plan = TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver], [], None)),
+            plan: Some(TrackPlan::new([receiver], None)),
         };
         assert_eq!(core.quic_execution().apply_plan(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));

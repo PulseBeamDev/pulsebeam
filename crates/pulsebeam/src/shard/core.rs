@@ -2675,7 +2675,7 @@ impl ShardExecution {
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
         self.plans
             .get(track)
-            .is_some_and(|plan| !plan.local.is_empty() || !plan.remote.is_empty())
+            .is_some_and(|plan| !plan.local.is_empty() || plan.remote_interest)
     }
 
     fn has_publisher_interest(&self, track: crate::keys::TrackHandle, now: Instant) -> bool {
@@ -3326,16 +3326,12 @@ impl ShardExecution {
                 group,
                 control,
             } => {
-                if let Some(track) = self.runtime.track_handle(binding.publication)
-                    && let Some(plan) = self.plans.get(track)
-                {
-                    let _ = self.runtime.bind_worker_media_sender(
-                        *binding,
-                        group.as_ref(),
-                        control,
-                        plan,
-                    );
-                }
+                let _ = self
+                    .runtime
+                    .bind_worker_media_sender(*binding, group.as_ref(), control);
+            }
+            crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
+                self.runtime.retire_worker_media_sender(retirement);
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
@@ -3724,7 +3720,7 @@ impl ShardExecution {
                     track_handle,
                     crate::shard::router::InstalledTrackPlan {
                         local,
-                        remote: plan.remote.clone(),
+                        remote_interest: plan.remote_interest,
                         wan_transit: plan.wan_transit,
                         reverse_route: plan
                             .compiled_network_reverse
@@ -3735,7 +3731,7 @@ impl ShardExecution {
                 );
                 plan.local
                     .len()
-                    .saturating_add(plan.remote.len())
+                    .saturating_add(usize::from(plan.remote_interest))
                     .saturating_add(usize::from(
                         plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
                     ))
@@ -3747,8 +3743,7 @@ impl ShardExecution {
         };
         let installed = self.plans.get(track_handle);
         self.runtime.reconcile_fabric_plan(track_handle, installed);
-        let active =
-            installed.is_some_and(|plan| !plan.local.is_empty() || !plan.remote.is_empty());
+        let active = self.has_planned_subscribers(track_handle);
         if previous != active
             && let Some(publisher) = self.runtime.source_origin(track_handle)
             && let Some(meta) = self.registry.resolve_mut(publisher)
@@ -7802,7 +7797,7 @@ mod wrong_owner_tests {
                 1,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([old_id], [], None)),
+                    plan: Some(TrackPlan::new([old_id], None)),
                 }],
             );
             writer.publish();
@@ -7982,7 +7977,7 @@ mod wrong_owner_tests {
                 5,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([replacement_id], [], None)),
+                    plan: Some(TrackPlan::new([replacement_id], None)),
                 }],
             );
             writer.publish();
@@ -8053,7 +8048,7 @@ mod wrong_owner_tests {
             clock_origin: origin,
         };
         let plan = crate::shard_update::TrackPlan {
-            remote: vec![local.address],
+            remote_interest: true,
             reverse_route: Some(local.address),
             compiled_reverse: Some(local.clone()),
             compiled_network_reverse: Some(reverse.clone()),
@@ -8084,7 +8079,7 @@ mod wrong_owner_tests {
             0
         );
         let installed = core.execution.plans.get(handle).unwrap();
-        assert_eq!(installed.remote, vec![local.address]);
+        assert!(installed.remote_interest);
         assert_eq!(installed.reverse_route, Some(reverse));
     }
 

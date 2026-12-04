@@ -265,7 +265,7 @@ struct RuntimePlan {
     origin: ConnectionId,
     publication_id: PublicationKey,
     local: Vec<ConnectionId>,
-    remote: Vec<NodeRouteAddress>,
+    remote_interest: bool,
     wan_transit: bool,
     reverse: Option<NodeRouteAddress>,
 }
@@ -1699,6 +1699,7 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         desired: &DesiredTrackState,
         origin: BoundParticipantLocation,
+        remote_interest: bool,
         stager: &mut TrackLifecycleStager,
     ) {
         let placement = self
@@ -1732,18 +1733,6 @@ impl TrackLifecycle {
             );
         }
 
-        let remote = desired
-            .active_remote_shards()
-            .into_iter()
-            .map(|shard| {
-                self.placements
-                    .get(&(identity, shard))
-                    .expect("active remote shard must have a reserved placement")
-                    .placement
-                    .route
-            })
-            .collect();
-
         self.stage_runtime_and_plan(
             stager,
             RuntimePlan {
@@ -1751,7 +1740,7 @@ impl TrackLifecycle {
                 origin: origin.connection,
                 publication_id: placement.placement.publication_id,
                 local: desired.local_bindings(origin.shard),
-                remote,
+                remote_interest,
                 wan_transit: false,
                 reverse: desired.track.reverse(),
             },
@@ -1778,10 +1767,10 @@ impl TrackLifecycle {
         desired: &DesiredTrackState,
         stager: &mut TrackLifecycleStager,
     ) {
-        if let Some(origin) = desired.origin {
-            self.stage_origin_view(identity, desired, origin, stager);
-        }
         let active = desired.active_remote_shards();
+        if let Some(origin) = desired.origin {
+            self.stage_origin_view(identity, desired, origin, !active.is_empty(), stager);
+        }
         let data = match &desired.track {
             Track::Data(data) => data
                 .fabric_source
@@ -1811,7 +1800,7 @@ impl TrackLifecycle {
                     origin: desired.track.meta().connection_id,
                     publication_id: destination.placement.publication_id,
                     local: desired.local_bindings(shard),
-                    remote: Vec::new(),
+                    remote_interest: false,
                     wan_transit: desired.transit == Some(shard),
                     reverse: desired.track.reverse(),
                 },
@@ -1864,7 +1853,8 @@ impl TrackLifecycle {
         // Keep the generation/update-stream marker between preparing the runtime
         // and publishing the forwarding plan for that shard.
         stager.update(runtime.shard, ShardUpdateOp::Placeholder);
-        let mut plan = TrackPlan::new(runtime.local, runtime.remote, runtime.reverse);
+        let mut plan = TrackPlan::new(runtime.local, runtime.reverse);
+        plan.remote_interest = runtime.remote_interest;
         plan.wan_transit = runtime.wan_transit;
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }

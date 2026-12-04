@@ -3897,11 +3897,6 @@ impl ControllerActor {
             _ => None,
         };
         update.stage(generation, op);
-        if let Some(address) = retired
-            && let Some(workers) = self.fabric_workers.as_mut()
-        {
-            workers.retire(address);
-        }
         if let (Some((address, action)), Some(links)) = (installed, self.links.as_mut())
             && links.network_enabled()
         {
@@ -3920,6 +3915,18 @@ impl ControllerActor {
             });
         }
         self.mark_update_touched(shard);
+        if let Some(address) = retired
+            && let Some(workers) = self.fabric_workers.as_mut()
+        {
+            for retirement in workers.retire(address) {
+                self.stage_update_at(
+                    retirement.binding.origin,
+                    generation,
+                    crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement),
+                    None,
+                );
+            }
+        }
     }
 
     fn stage_plans_at(

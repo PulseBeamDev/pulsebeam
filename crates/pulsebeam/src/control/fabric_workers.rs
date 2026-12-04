@@ -7,7 +7,7 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 
 use crate::route::{
     NodeRouteAddress,
-    fabric::{WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation},
+    fabric::{WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation, WorkerMediaRetirement},
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
@@ -25,6 +25,7 @@ struct Group {
 }
 
 struct Binding {
+    relation: WorkerMediaRelation,
     group: Option<GroupKey>,
     policy: MediaPolicy,
     control: WorkerMediaControl,
@@ -54,73 +55,90 @@ impl FabricWorkers {
     ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.shard().index())?;
-        let installed = match self
+        if let Some(installed) = self
             .bindings
+            .get(&binding.destination)
+            .and_then(|by_source| by_source.get(&binding.incarnation))
+        {
+            let route = installed
+                .group
+                .and_then(|key| self.groups.get(&key))
+                .map(|group| group.route.clone());
+            return (installed.relation == binding && installed.policy == policy)
+                .then(|| (route, installed.control.clone()));
+        }
+
+        let group = (worker != origin).then_some((binding.incarnation, worker, policy));
+        let route = match group {
+            Some(key) => Some(match self.groups.get(&key) {
+                Some(group) => group.route.clone(),
+                None => self.mesh.prepare(worker, binding.incarnation)?,
+            }),
+            None => None,
+        };
+        let prepared = match policy {
+            MediaPolicy::Unsequenced => PreparedMediaControl::Unsequenced,
+            MediaPolicy::Rtp => {
+                PreparedMediaControl::Rtp(self.mesh.prepare_feedback(origin, binding.incarnation)?)
+            }
+            MediaPolicy::Ordered => PreparedMediaControl::Ordered(self.mesh.prepare_ordered(
+                origin,
+                worker,
+                binding.incarnation,
+                route.as_ref(),
+            )?),
+        };
+        if let (Some(key), Some(route)) = (group, &route) {
+            let group = self.groups.entry(key).or_insert_with(|| Group {
+                route: route.clone(),
+                bindings: 0,
+            });
+            group.bindings = group.bindings.checked_add(1)?;
+        }
+        let control = WorkerMediaControl {
+            cutoff: WorkerMediaCutoff::new(),
+            prepared,
+        };
+        self.bindings
             .entry(binding.destination)
             .or_default()
-            .entry(binding.incarnation)
-        {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let group = if worker == origin {
-                    None
-                } else {
-                    let key = (binding.incarnation, worker, policy);
-                    let group = match self.groups.entry(key) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(Group {
-                            route: self.mesh.prepare(worker, binding.incarnation)?,
-                            bindings: 0,
-                        }),
-                    };
-                    group.bindings += 1;
-                    Some(key)
-                };
-                let route = group
-                    .and_then(|key| self.groups.get(&key))
-                    .map(|group| &group.route);
-                let prepared = match policy {
-                    MediaPolicy::Unsequenced => PreparedMediaControl::Unsequenced,
-                    MediaPolicy::Rtp => PreparedMediaControl::Rtp(
-                        self.mesh.prepare_feedback(origin, binding.incarnation)?,
-                    ),
-                    MediaPolicy::Ordered => PreparedMediaControl::Ordered(
-                        self.mesh
-                            .prepare_ordered(origin, worker, binding.incarnation, route)?,
-                    ),
-                };
-                entry.insert(Binding {
+            .insert(
+                binding.incarnation,
+                Binding {
+                    relation: binding,
                     group,
                     policy,
-                    control: WorkerMediaControl {
-                        cutoff: WorkerMediaCutoff::new(),
-                        prepared,
-                    },
-                })
-            }
-        };
-        let route = installed
-            .group
-            .and_then(|key| self.groups.get(&key))
-            .map(|group| group.route.clone());
-        (installed.policy == policy).then(|| (route, installed.control.clone()))
+                    control: control.clone(),
+                },
+            );
+        Some((route, control))
     }
 
-    pub(super) fn retire(&mut self, address: NodeRouteAddress) {
+    pub(super) fn retire(&mut self, address: NodeRouteAddress) -> Vec<WorkerMediaRetirement> {
         let Some(bindings) = self.bindings.remove(&address) else {
-            return;
+            return Vec::new();
         };
-        for binding in bindings.into_values() {
-            binding.control.cutoff.fence();
-            if let Some(key) = binding.group
-                && let Entry::Occupied(mut entry) = self.groups.entry(key)
-            {
-                let group = entry.get_mut();
-                group.bindings -= 1;
-                if group.bindings == 0 {
-                    entry.remove();
+        bindings
+            .into_values()
+            .map(|binding| {
+                binding.control.cutoff.fence();
+                let mut replica = None;
+                if let Some(key) = binding.group
+                    && let Entry::Occupied(mut entry) = self.groups.entry(key)
+                {
+                    let group = entry.get_mut();
+                    replica = Some(group.route.replica());
+                    group.bindings = group.bindings.saturating_sub(1);
+                    if group.bindings == 0 {
+                        entry.remove();
+                    }
                 }
-            }
-        }
+                WorkerMediaRetirement {
+                    binding: binding.relation,
+                    replica,
+                    cutoff: binding.control.cutoff,
+                }
+            })
+            .collect()
     }
 }
