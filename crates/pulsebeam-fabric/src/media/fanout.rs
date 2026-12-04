@@ -909,7 +909,7 @@ impl SourceFanout {
     pub fn permits_child_data(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
         self.expectations
             .as_ref()
-            .is_some_and(|expectations| expectations.has_child_port(now, unit, port))
+            .is_some_and(|expectations| expectations.permits_child_data(now, unit, port))
     }
 
     pub fn record_child_receipt(
@@ -946,7 +946,7 @@ impl SourceFanout {
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        send: impl FnMut(PortNotice<'_>) -> bool,
+        send: impl FnMut(PortNotice<'_>) -> ExpectationWrite,
     ) {
         if let Some(expectations) = &mut self.expectations {
             expectations.send_initial_notices(now, unit, send);
@@ -957,7 +957,11 @@ impl SourceFanout {
         self.expectations.as_ref()?.notice_deadline()
     }
 
-    pub fn tick_child_notice(&mut self, now: Instant, send: impl FnOnce(PortNotice<'_>) -> bool) {
+    pub fn tick_child_notice(
+        &mut self,
+        now: Instant,
+        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
+    ) {
         if let Some(expectations) = &mut self.expectations {
             expectations.tick_notice(now, send);
         }
@@ -2150,7 +2154,27 @@ impl SourceFanout {
             dd_sample,
             ..Offers::default()
         };
+        let data = (!self.ordered_projections.is_empty())
+            .then(|| self.fates.get(&sequence))
+            .flatten()
+            .and_then(|frozen| {
+                pulsebeam_proto::data_record::wire_identity(frozen.packet.payload()).ok()
+            });
         for (handle, branch) in &mut self.branches {
+            if let Some(projection) = self.ordered_projections.get(&branch.destination.space())
+                && !data.is_some_and(|identity| {
+                    projection
+                        .for_child(now, identity.unit_seq, (handle, branch.destination))
+                        .is_some_and(|(unit, generation)| {
+                            unit.fragment_count == identity.count
+                                && branch
+                                    .ordered_receiver
+                                    .is_some_and(|token| token.generation == generation)
+                        })
+                })
+            {
+                continue;
+            }
             branch.discard_stale(now, &self.fates, |_| true);
             let empty = branch.queue.is_empty();
             let needs_refresh = (report.awaiting_entry, report.suspended);

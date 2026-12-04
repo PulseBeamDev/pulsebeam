@@ -134,6 +134,7 @@ pub struct PortNotice<'a> {
 struct ShardState {
     cohort: ChildCohort,
     deliveries: Box<[Delivery]>,
+    projected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -283,7 +284,11 @@ impl Expectations {
                 }
                 let deliveries =
                     vec![Delivery::Awaiting; cohort.receivers.len()].into_boxed_slice();
-                ShardState { cohort, deliveries }
+                ShardState {
+                    cohort,
+                    deliveries,
+                    projected: false,
+                }
             })
             .collect();
         self.entries.insert(
@@ -299,14 +304,17 @@ impl Expectations {
         Ok(ExpectationAdmission::First)
     }
 
-    pub fn has_child_port(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
+    pub fn permits_child_data(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
         self.entries
             .get(&unit.unit_seq)
             .and_then(Option::as_ref)
             .is_some_and(|open| {
                 now < open.expires
                     && open.fragment_count == unit.fragment_count
-                    && open.shards.iter().any(|shard| shard.cohort.port == port)
+                    && open
+                        .shards
+                        .iter()
+                        .any(|shard| shard.cohort.port == port && shard.projected)
             })
     }
 
@@ -321,7 +329,10 @@ impl Expectations {
         if now >= open.expires || fragment.index >= open.fragment_count {
             return None;
         }
-        let shard = open.shards.iter().find(|shard| shard.cohort.port == port)?;
+        let shard = open
+            .shards
+            .iter()
+            .find(|shard| shard.cohort.port == port && shard.projected)?;
         let index = shard
             .cohort
             .receivers
@@ -338,7 +349,7 @@ impl Expectations {
     pub fn tick_notice(
         &mut self,
         now: Instant,
-        send: impl FnOnce(PortNotice<'_>) -> bool,
+        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
     ) -> Option<()> {
         let &(at, seq, index) = self.notices.first()?;
         if now < at {
@@ -351,7 +362,7 @@ impl Expectations {
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        mut send: impl FnMut(PortNotice<'_>) -> bool,
+        mut send: impl FnMut(PortNotice<'_>) -> ExpectationWrite,
     ) {
         let Some(open) = self.entries.get(&unit.unit_seq).and_then(Option::as_ref) else {
             return;
@@ -365,31 +376,35 @@ impl Expectations {
         &mut self,
         now: Instant,
         key: (Instant, u64, usize),
-        send: impl FnOnce(PortNotice<'_>) -> bool,
+        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
     ) -> Option<()> {
         if !self.notices.remove(&key) {
             return None;
         }
         let (_, seq, index) = key;
         let open = self.entries.get_mut(&seq)?.as_mut()?;
-        let shard = &open.shards.get(index)?.cohort;
-        if now < open.expires
-            && send(PortNotice {
-                port: shard.port,
+        let shard = open.shards.get_mut(index)?;
+        let result = if now < open.expires {
+            send(PortNotice {
+                port: shard.cohort.port,
                 unit: DataExpectation {
                     unit_seq: seq,
                     fragment_count: open.fragment_count,
                 },
                 expires: open.expires,
-                receivers: &shard.receivers,
+                receivers: &shard.cohort.receivers,
             })
-        {
+        } else {
+            ExpectationWrite::Revoked
+        };
+        if result == ExpectationWrite::Revoked {
+            open.pending_shards = open.pending_shards.saturating_sub(1);
+        } else {
+            shard.projected |= result == ExpectationWrite::Queued;
             let retry_at = now
                 .checked_add(RETRY)
                 .map_or(open.expires, |retry| retry.min(open.expires));
             self.notices.insert((retry_at, seq, index));
-        } else {
-            open.pending_shards = open.pending_shards.saturating_sub(1);
         }
         Some(())
     }
@@ -587,7 +602,7 @@ impl Expectations {
             .shards
             .iter_mut()
             .enumerate()
-            .find(|(_, shard)| shard.cohort.port == port)?;
+            .find(|(_, shard)| shard.cohort.port == port && shard.projected)?;
         let member = shard
             .cohort
             .receivers

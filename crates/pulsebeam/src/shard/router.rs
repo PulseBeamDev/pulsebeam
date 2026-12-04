@@ -3570,14 +3570,16 @@ impl ShardRuntime {
         destinations: &BTreeMap<ChildPort, ShardFabricDestination>,
         notice: PortNotice<'_>,
         observe: impl FnOnce(&crate::route::fabric::ShardDataExpectation),
-    ) -> bool {
-        use crate::route::fabric::{ShardDataExpectation, ShardDataReceiver};
+    ) -> crate::route::fabric::local::ExpectationWrite {
+        use crate::route::fabric::{
+            ShardDataExpectation, ShardDataReceiver, local::ExpectationWrite,
+        };
 
         let Some(destination) = destinations
             .get(&notice.port)
             .filter(|dest| dest.route.tx.is_live())
         else {
-            return false;
+            return ExpectationWrite::Revoked;
         };
         let notice = ShardDataExpectation {
             binding: destination.binding,
@@ -3591,12 +3593,15 @@ impl ShardRuntime {
                 .collect(),
         };
         observe(&notice);
-        crate::shard::worker::send_link_frame(
+        if crate::shard::worker::send_link_frame(
             &destination.route.tx,
             destination.route.clock_origin,
             ShardFrame::FabricDataExpectation(notice),
-        );
-        true
+        ) {
+            ExpectationWrite::Queued
+        } else {
+            ExpectationWrite::Backpressured
+        }
     }
 
     pub(super) fn next_shard_data_notice(
@@ -4675,7 +4680,7 @@ mod tests {
             ),
             Ok(ExpectationAdmission::First)
         );
-        assert!(fanout.permits_child_data(now, unit, child_port));
+        assert!(!fanout.permits_child_data(now, unit, child_port));
         let wrong_port = ChildPort::allocate();
         assert!(!fanout.permits_child_data(now, unit, wrong_port));
         assert_eq!(

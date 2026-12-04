@@ -838,6 +838,61 @@ fn local_expectation_keeps_the_source_admission_deadline() {
 }
 
 #[test]
+fn a_full_projection_lane_does_not_open_its_gate_or_delay_another_port() {
+    let mut source = SourceFanout::new(Emission::DATA);
+    let now = Instant::now();
+    let retry = now + reliable::RETRY;
+    let expires = retry + Duration::from_millis(1);
+    let unit = DataExpectation {
+        unit_seq: 3,
+        fragment_count: 2,
+    };
+    let full = ChildPort::allocate();
+    let available = ChildPort::allocate();
+    let receiver = ReceiverObligation {
+        receiver: crate::media::reliable::WireReceiverToken([7; 16]),
+        generation: NonZeroU64::MIN,
+    };
+    source
+        .accept_data_cohort(
+            now,
+            Some(expires),
+            unit,
+            |_, _| None,
+            || {
+                [full, available]
+                    .into_iter()
+                    .map(|port| ChildCohort {
+                        port,
+                        receivers: Box::new([receiver]),
+                    })
+                    .collect()
+            },
+            |_| {},
+        )
+        .unwrap();
+    source.send_initial_child_notices(now, unit, |notice| {
+        if notice.port == full {
+            ExpectationWrite::Backpressured
+        } else {
+            ExpectationWrite::Queued
+        }
+    });
+    assert!(!source.permits_child_data(now, unit, full));
+    assert!(source.permits_child_data(now, unit, available));
+    assert_eq!(source.record_child_receipt(now, full, unit, receiver), None);
+    assert_eq!(source.child_notice_deadline(), Some(retry));
+    source.tick_child_notice(retry, |notice| {
+        assert_eq!(notice.port, full);
+        assert_eq!(notice.expires, expires);
+        assert_eq!(notice.receivers, &[receiver]);
+        ExpectationWrite::Queued
+    });
+    assert!(source.permits_child_data(retry, unit, full));
+    assert!(!source.permits_child_data(expires, unit, full));
+}
+
+#[test]
 fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut source = SourceFanout::new(data);
@@ -894,7 +949,11 @@ fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
         Box::<[u8]>::from(R4.as_slice()),
     )
     .unwrap();
-    source.publish(now, now, 0, packet, None).unwrap();
+    assert_eq!(
+        source.publish(now, now, 0, packet, None).unwrap().enqueued,
+        3
+    );
+    assert!(!source.branch_has_pending(late_branch, late));
     for (branch, receiver) in [
         (first_branch, first),
         (second_branch, second),
