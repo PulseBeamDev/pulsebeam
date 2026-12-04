@@ -3856,9 +3856,9 @@ impl ControllerActor {
                 TrackLifecycleOperation::WithdrawWorkerMedia {
                     shard,
                     origin,
-                    publication,
+                    source,
                 } => {
-                    self.withdraw_worker_media(outcome.generation, shard, origin, publication);
+                    self.withdraw_worker_media(outcome.generation, shard, origin, source);
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => {
                     self.stage_link_endpoint(outcome.generation, change);
@@ -3999,12 +3999,12 @@ impl ControllerActor {
         generation: u64,
         shard: ShardId,
         origin: ShardId,
-        publication: PublicationKey,
+        source: crate::shard_update::PublicationSource,
     ) {
         let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
-        for retirement in workers.retire(shard, origin, publication) {
+        for retirement in workers.retire(shard, origin, source) {
             self.stage_worker_media_retirement(generation, retirement);
         }
     }
@@ -7810,7 +7810,17 @@ mod replacement_tests {
                     Emission::data(false),
                 )
                 .unwrap();
-            let retired = workers.retire(destination, origin, previous).pop().unwrap();
+            let retired = workers
+                .retire(
+                    destination,
+                    origin,
+                    crate::shard_update::PublicationSource {
+                        publication: previous,
+                        publisher: publisher_connection,
+                    },
+                )
+                .pop()
+                .unwrap();
             actor.fabric_workers = Some(workers);
             let stub = permissions::source(
                 room,

@@ -349,13 +349,21 @@ impl FabricWorkers {
         &mut self,
         shard: ShardId,
         origin: ShardId,
-        publication: PublicationKey,
+        source: PublicationSource,
     ) -> Vec<WorkerMediaRetirement> {
-        let Some(bindings) = self.bindings.remove(&(shard, publication, origin)) else {
+        let key = (shard, source.publication, origin);
+        let Some(bindings) = self.bindings.get_mut(&key) else {
             return Vec::new();
         };
-        bindings
-            .into_values()
+        let withdrawn: Vec<_> = bindings
+            .extract_if(.., |_, binding| binding.publisher == source.publisher)
+            .map(|(_, binding)| binding)
+            .collect();
+        if bindings.is_empty() {
+            self.bindings.remove(&key);
+        }
+        withdrawn
+            .into_iter()
             .map(|binding| self.fence(binding))
             .collect()
     }
@@ -441,11 +449,25 @@ mod tests {
         };
         assert_eq!(shard, relation.origin);
         assert_eq!(binding, relation);
-        let retired = workers
-            .retire(relation.destination, relation.origin, relation.publication)
-            .pop()
+        let (_group, other) = workers
+            .prepare(
+                ConnectionId::new(),
+                WorkerMediaRelation {
+                    incarnation: NonZeroU64::new(2).unwrap(),
+                    ..relation
+                },
+                MediaPolicy::Unsequenced,
+                None,
+                Emission::data(false),
+            )
             .unwrap();
-        assert!(!first.cutoff.sender_installed());
+        let mut retired = workers.retire(relation.destination, relation.origin, source);
+        assert_eq!(retired.len(), 1);
+        let retired = retired.pop().unwrap();
+        assert_eq!(retired.publisher, publisher);
+        assert!(retired.cutoff.same_lifetime(&first.cutoff));
+        assert!(!first.cutoff.is_live());
+        assert!(other.cutoff.is_live());
         assert_eq!(workers.holders(publisher).unwrap().len(), 1);
 
         let (_group, next) = workers

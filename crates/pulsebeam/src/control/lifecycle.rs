@@ -81,11 +81,17 @@ impl BoundParticipantLocation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkerDemandOrigin {
+    shard: ShardId,
+    source: PublicationSource,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackDestination {
     local_publisher: Option<ConnectionId>,
     link_endpoint: Option<Endpoint>,
-    worker_interest: Option<ShardId>,
+    worker_interest: Option<WorkerDemandOrigin>,
     wan_transit: bool,
     remote_receiver_demand: bool,
 }
@@ -169,7 +175,7 @@ pub(super) enum TrackLifecycleOperation {
     WithdrawWorkerMedia {
         shard: ShardId,
         origin: ShardId,
-        publication: PublicationKey,
+        source: PublicationSource,
     },
     LinkEndpoint(EndpointChange),
     EndLocalPublication {
@@ -1533,7 +1539,12 @@ impl TrackLifecycle {
             );
             debug_assert_eq!(
                 destination.worker_interest,
-                origin.filter(|&origin| shard != origin && active_shards.contains(&shard))
+                origin
+                    .filter(|&origin| shard != origin && active_shards.contains(&shard))
+                    .map(|shard| WorkerDemandOrigin {
+                        shard,
+                        source: PublicationSource::from(track)
+                    })
             );
         }
     }
@@ -1714,20 +1725,29 @@ impl TrackLifecycle {
                 self.placements.remove(&(identity, shard));
                 continue;
             }
-            if let Some(origin) = desired.origin {
+            if desired.origin.is_some() {
                 self.reconcile_link_endpoint(identity, shard, None, stager);
-                if let Some(previous) = destination.worker_interest
-                    && (!active || previous != origin.shard)
-                {
+            }
+            let interest = desired
+                .origin
+                .filter(|_| active)
+                .map(|origin| WorkerDemandOrigin {
+                    shard: origin.shard,
+                    source: PublicationSource::from(&desired.track),
+                });
+            if destination.worker_interest != interest {
+                if let Some(previous) = destination.worker_interest {
                     stager
                         .operations
                         .push(TrackLifecycleOperation::WithdrawWorkerMedia {
                             shard,
-                            origin: previous,
-                            publication: identity.publication_id,
+                            origin: previous.shard,
+                            source: previous.source,
                         });
                 }
-                self.set_worker_interest(identity, shard, active.then_some(origin.shard));
+                self.set_worker_interest(identity, shard, interest);
+            }
+            if desired.origin.is_some() {
                 continue;
             }
             let ingress = self.ingress.get(&identity).copied();
@@ -1951,8 +1971,8 @@ impl TrackLifecycle {
                 .operations
                 .push(TrackLifecycleOperation::WithdrawWorkerMedia {
                     shard,
-                    origin,
-                    publication: identity.publication_id,
+                    origin: origin.shard,
+                    source: origin.source,
                 });
         }
         if let Some(endpoint) = destination.link_endpoint {
@@ -2172,7 +2192,7 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         shard: ShardId,
-        interested: Option<ShardId>,
+        interested: Option<WorkerDemandOrigin>,
     ) {
         self.placements
             .get_mut(&(identity, shard))
@@ -2556,7 +2576,13 @@ mod tests {
                 assert!(destination.link_endpoint.is_none());
                 assert_eq!(
                     destination.worker_interest,
-                    has_binding.then_some(origin.shard)
+                    has_binding.then_some(WorkerDemandOrigin {
+                        shard: origin.shard,
+                        source: PublicationSource {
+                            publication: identity.publication_id,
+                            publisher: origin.connection
+                        },
+                    })
                 );
             }
         }
@@ -2862,7 +2888,10 @@ mod tests {
         );
 
         let remote = destination(&lifecycle, identity, 1);
-        assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
+        assert_eq!(
+            remote.worker_interest.map(|origin| origin.shard),
+            Some(ShardId::new(0))
+        );
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(operations_on(&outcome, 1), vec![OpKind::ReceiverChanges]);
@@ -4491,7 +4520,9 @@ mod tests {
         );
         assert!(forward_install_on(&first_activate, 1).is_none());
         assert_eq!(
-            destination(&lifecycle, identity, 1).worker_interest,
+            destination(&lifecycle, identity, 1)
+                .worker_interest
+                .map(|origin| origin.shard),
             Some(ShardId::new(0))
         );
 
@@ -4662,7 +4693,7 @@ mod tests {
                 let destination = destination(&lifecycle, identity, shard);
                 assert!(destination.link_endpoint.is_none());
                 assert_eq!(
-                    destination.worker_interest,
+                    destination.worker_interest.map(|origin| origin.shard),
                     shard_active.then_some(ShardId::new(0))
                 );
             }
@@ -4739,7 +4770,10 @@ mod tests {
                 .unwrap();
             let shard = usize::from(subscriber - 1);
             let remote = destination(&lifecycle, identity, shard);
-            assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
+            assert_eq!(
+                remote.worker_interest.map(|origin| origin.shard),
+                Some(ShardId::new(0))
+            );
             assert!(remote.link_endpoint.is_none());
             assert!(forward_install_on(&outcome, shard).is_none());
             assert_internal_invariants(&lifecycle, &registry);
