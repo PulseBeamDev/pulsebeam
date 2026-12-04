@@ -3002,8 +3002,12 @@ impl ControllerActor {
                 self.apply_worker_media_install(shard, receipt);
             }
             ShardEvent::WorkerMediaDrained(receipt) => {
-                if let Some(workers) = self.fabric_workers.as_mut() {
-                    workers.observe_drained(shard, &receipt);
+                if self
+                    .fabric_workers
+                    .as_mut()
+                    .is_some_and(|workers| workers.observe_drained(shard, &receipt))
+                {
+                    self.retry_worker_media(receipt.publisher);
                 }
             }
             ShardEvent::ShardDataReceiverReady(ready) => {
@@ -3843,6 +3847,26 @@ impl ControllerActor {
                     ..
                 } => self.stage_participant_at(shard, outcome.generation, connection, effect),
             }
+        }
+    }
+
+    fn retry_worker_media(&mut self, publisher: ConnectionId) {
+        let Some((participant, owner)) = self.core.registry.get_connection(publisher) else {
+            return;
+        };
+        let Some(endpoint) = owner.endpoint() else {
+            return;
+        };
+        let sources = self
+            .lifecycle
+            .publisher_sources(endpoint.room, participant, publisher)
+            .filter(|track| self.owns_local_publication(owner.shard_id, track.meta()))
+            .map(super::topology::TrackAncestry::from_track)
+            .collect::<Vec<_>>();
+        let now = pulsebeam_runtime::time::Instant::now();
+        for source in sources {
+            let outcome = self.lifecycle.reconcile(source, &self.core.registry, now);
+            self.publish_track_lifecycle(outcome);
         }
     }
 
@@ -7522,6 +7546,145 @@ mod replacement_tests {
                 .is_none()
         );
         assert_eq!(acks.len(), 2);
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn worker_drain_retries_only_live_desired_relations_after_credit_exhaustion() {
+        use crate::{
+            control::{
+                fabric_workers::{FabricWorkers, MediaPolicy},
+                topology::{OwnedSubscription, Subscriber},
+            },
+            entity::TrackKind,
+            route::fabric::{WorkerMediaOwner, WorkerMediaRelation, local::Emission},
+            shard_update::ShardUpdateOp,
+            track::{DataLane, Track},
+        };
+        use pulsebeam_fabric::media::worker::MediaMesh;
+        use std::num::{NonZeroU64, NonZeroUsize};
+
+        for desired in [true, false] {
+            let mut actor = actor_with_shards(2);
+            let origin = ShardId::new(0);
+            let destination = ShardId::new(1);
+            let (sender, mut sender_updates) = new_shard_update(origin);
+            let (receiver, _receiver_updates) = new_shard_update(destination);
+            actor.updates = vec![sender, receiver];
+            let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+            let mut workers =
+                FabricWorkers::new(mesh, vec![0, 0]).with_holder_limit(NonZeroUsize::MIN);
+            let publisher = ParticipantId::new("publisher").unwrap();
+            let viewer = ParticipantId::new("viewer").unwrap();
+            let publisher_connection = connection_id(1);
+            let viewer_connection = connection_id(2);
+            let room = RoomId::new("worker-credit").unwrap();
+            let scope = ProjectRoomKey::fixture(room);
+            let now = pulsebeam_runtime::time::Instant::now();
+            for (participant, connection, shard) in [
+                (publisher, publisher_connection, origin),
+                (viewer, viewer_connection, destination),
+            ] {
+                let transport = actor.core.reserve_transport(shard, now);
+                actor
+                    .commit_reserved_candidate(
+                        participant,
+                        room,
+                        shard,
+                        shard.index(),
+                        transport,
+                        connection,
+                        None,
+                        SignalingProtocol::State,
+                        UNIX_EPOCH,
+                    )
+                    .unwrap();
+            }
+            let previous = publisher_connection.fixture_publication(TrackKind::Data, "old");
+            let binding = WorkerMediaRelation {
+                destination,
+                publication: previous,
+                origin,
+                incarnation: NonZeroU64::MIN,
+            };
+            workers
+                .prepare(
+                    publisher_connection,
+                    binding,
+                    MediaPolicy::Unsequenced,
+                    None,
+                    Emission::data(false),
+                )
+                .unwrap();
+            let retired = workers.retire(destination, origin, previous).pop().unwrap();
+            actor.fabric_workers = Some(workers);
+            let stub = permissions::source(
+                room,
+                publisher,
+                publisher_connection,
+                TrackKind::Data,
+                "desired",
+            );
+            let publication = stub.id();
+            let track = Track::native_data_publication(
+                stub.meta().clone(),
+                DataLane::Lossy,
+                Some(NonZeroU64::MAX),
+                None,
+                false,
+            );
+            let outcome = actor
+                .lifecycle
+                .publish(track, &actor.core.registry, now)
+                .unwrap();
+            actor.publish_track_lifecycle(outcome);
+            let changes = actor.lifecycle.set_owned_subscription(
+                viewer_connection,
+                OwnedSubscription {
+                    source_room: scope,
+                    subscriber: viewer,
+                    reference: 1,
+                    track: publication,
+                    enabled: true,
+                },
+                &actor.core.registry,
+                now,
+            );
+            assert!(!changes.is_empty());
+            for outcome in changes {
+                actor.publish_track_lifecycle(outcome);
+            }
+            if !desired {
+                for outcome in actor.lifecycle.unsubscribe_owned(
+                    scope,
+                    Subscriber::Connection(viewer_connection),
+                    1,
+                    &actor.core.registry,
+                    now,
+                ) {
+                    actor.publish_track_lifecycle(outcome);
+                }
+            }
+            let mut saw_install = || {
+                let mut installed = false;
+                while let Ok(update) = sender_updates.try_recv() {
+                    installed |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::InstallWorkerMediaSender { binding, .. } if binding.publication == publication));
+                }
+                installed
+            };
+            assert!(!saw_install());
+            assert!(
+                !retired
+                    .cutoff
+                    .confirm_owner_drained(WorkerMediaOwner::Sender)
+            );
+            assert!(
+                retired
+                    .cutoff
+                    .confirm_owner_drained(WorkerMediaOwner::Receiver)
+            );
+            actor.handle_shard_event((destination, ShardEvent::WorkerMediaDrained(retired)));
+            assert_eq!(saw_install(), desired);
+        }
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

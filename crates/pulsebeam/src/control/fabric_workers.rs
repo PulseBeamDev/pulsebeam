@@ -44,12 +44,19 @@ struct Binding {
     emission: Emission,
 }
 
+#[derive(Default)]
+struct PublisherHolders {
+    lifetimes: HashMap<WorkerMediaBindingId, WorkerMediaCutoff>,
+    retry_desired: bool,
+}
+
 pub(super) struct FabricWorkers {
     mesh: MediaMesh,
     workers: Vec<usize>,
     groups: BTreeMap<GroupKey, Group>,
     bindings: HashMap<WorkerInterestKey, BTreeMap<NonZeroU64, Binding>>,
-    holders: HashMap<ConnectionId, HashMap<WorkerMediaBindingId, WorkerMediaCutoff>>,
+    holders: HashMap<ConnectionId, PublisherHolders>,
+    holder_limit: usize,
 }
 
 fn receiver_key(binding: WorkerMediaRelation) -> WorkerInterestKey {
@@ -64,6 +71,7 @@ impl FabricWorkers {
             groups: BTreeMap::new(),
             bindings: HashMap::new(),
             holders: HashMap::new(),
+            holder_limit: MAX_LIFETIMES_PER_PUBLISHER,
         }
     }
 
@@ -93,6 +101,13 @@ impl FabricWorkers {
                 && installed.emission == emission
                 && installed.control.cutoff.is_live())
             .then(|| (route, installed.control.clone()));
+        }
+
+        if let Some(holders) = self.holders.get_mut(&publisher)
+            && holders.lifetimes.len() >= self.holder_limit
+        {
+            holders.retry_desired = true;
+            return None;
         }
 
         let group = (worker != origin).then_some((binding.incarnation, worker, policy));
@@ -147,18 +162,21 @@ impl FabricWorkers {
         Some((route, control))
     }
 
+    #[cfg(test)]
+    pub(super) fn with_holder_limit(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.holder_limit = limit.get();
+        self
+    }
+
     fn reserve_holder(&mut self, publisher: ConnectionId, cutoff: WorkerMediaCutoff) -> Option<()> {
         if let Some(holders) = self.holders.get_mut(&publisher) {
-            if holders.len() >= MAX_LIFETIMES_PER_PUBLISHER {
-                return None;
-            }
-            holders.try_reserve(1).ok()?;
-            holders.insert(cutoff.id(), cutoff);
+            holders.lifetimes.try_reserve(1).ok()?;
+            holders.lifetimes.insert(cutoff.id(), cutoff);
         } else {
             self.holders.try_reserve(1).ok()?;
-            let mut holders = HashMap::new();
-            holders.try_reserve(1).ok()?;
-            holders.insert(cutoff.id(), cutoff);
+            let mut holders = PublisherHolders::default();
+            holders.lifetimes.try_reserve(1).ok()?;
+            holders.lifetimes.insert(cutoff.id(), cutoff);
             self.holders.insert(publisher, holders);
         }
         Some(())
@@ -168,24 +186,35 @@ impl FabricWorkers {
         &self,
         publisher: ConnectionId,
     ) -> Option<&HashMap<WorkerMediaBindingId, WorkerMediaCutoff>> {
-        self.holders.get(&publisher)
+        self.holders
+            .get(&publisher)
+            .map(|holders| &holders.lifetimes)
     }
 
-    pub(super) fn observe_drained(&mut self, shard: ShardId, retired: &WorkerMediaRetirement) {
+    pub(super) fn observe_drained(
+        &mut self,
+        shard: ShardId,
+        retired: &WorkerMediaRetirement,
+    ) -> bool {
         if (shard != retired.binding.origin && shard != retired.binding.destination)
             || !retired.cutoff.is_drained()
         {
-            return;
+            return false;
         }
         let std::collections::hash_map::Entry::Occupied(mut entry) =
             self.holders.entry(retired.publisher)
         else {
-            return;
+            return false;
         };
-        entry.get_mut().remove(&retired.cutoff.id());
-        if entry.get().is_empty() {
+        let holders = entry.get_mut();
+        if holders.lifetimes.remove(&retired.cutoff.id()).is_none() {
+            return false;
+        }
+        let retry = std::mem::take(&mut holders.retry_desired);
+        if holders.lifetimes.is_empty() {
             entry.remove();
         }
+        retry
     }
 
     pub(super) fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
