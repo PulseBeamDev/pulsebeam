@@ -15,6 +15,7 @@ pub(crate) mod operator;
 mod ordered_retirement;
 pub(crate) mod ownership;
 pub mod peer_ownership;
+mod publication_retirement;
 mod publisher_handoffs;
 mod quic_placement;
 pub(crate) mod quic_redeem;
@@ -925,6 +926,7 @@ pub struct ControllerActor {
     rtc_settlements: std::collections::HashMap<EndpointKey, RtcSettlement>,
     retiring_transports: transport_retirement::RetiringTransports,
     ordered_holders: ordered_retirement::OrderedReceiverHolds,
+    publication_holders: publication_retirement::PublicationHolders,
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
     // Removed from the live registry but still retaining a terminal transport.
     retiring_native: std::collections::HashMap<ConnectionId, native_service::RetiringNative>,
@@ -1050,6 +1052,7 @@ impl ControllerActor {
             rtc_settlements: std::collections::HashMap::new(),
             retiring_transports: transport_retirement::RetiringTransports::new(shard_count),
             ordered_holders: ordered_retirement::OrderedReceiverHolds::default(),
+            publication_holders: publication_retirement::PublicationHolders::default(),
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
             source_watches: Default::default(),
@@ -3021,6 +3024,9 @@ impl ControllerActor {
                     self.retry_worker_media(receipt.publisher);
                 }
             }
+            ShardEvent::PublicationResidenceDrained(drained) => {
+                self.publication_holders.observe(shard, drained);
+            }
             ShardEvent::OrderedReceiverDrained(drained) => {
                 let connection = drained.target().receiver.connection;
                 if self.ordered_holders.observe(shard, drained) {
@@ -3834,8 +3840,12 @@ impl ControllerActor {
                 TrackLifecycleOperation::LinkEndpoint(change) => {
                     self.stage_link_endpoint(outcome.generation, change);
                 }
-                TrackLifecycleOperation::Update { shard, op } => {
-                    self.stage_update_at(shard, outcome.generation, op);
+                TrackLifecycleOperation::Update {
+                    shard,
+                    op,
+                    publisher,
+                } => {
+                    self.stage_publication_lifecycle(shard, outcome.generation, op, publisher);
                 }
                 TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
                     self.stage_receiver_update_at(shard, outcome.generation, update);
@@ -4057,6 +4067,55 @@ impl ControllerActor {
             writer.stage_ordered_receiver_cutoff(generation, ready, proof, require_receipt);
         self.mark_update_touched(shard);
         receipt
+    }
+
+    fn stage_publication_lifecycle(
+        &mut self,
+        shard: ShardId,
+        generation: u64,
+        op: crate::shard_update::ShardUpdateOp,
+        publisher: Option<ConnectionId>,
+    ) {
+        use crate::shard_update::{PublicationHolder, ShardUpdateOp};
+
+        if let Some(publisher) = publisher {
+            match op {
+                ShardUpdateOp::InsertTrackRuntime {
+                    publication_id: publication,
+                    ..
+                } => {
+                    self.publication_holders.issue(
+                        PublicationHolder {
+                            shard,
+                            publication,
+                            publisher,
+                        },
+                        generation,
+                    );
+                }
+                ShardUpdateOp::RemoveTrackRuntime {
+                    publication_id: publication,
+                } => {
+                    let holder = PublicationHolder {
+                        shard,
+                        publication,
+                        publisher,
+                    };
+                    if let Some(residence) = self.publication_holders.withdrawal(holder) {
+                        let Some(writer) = self.updates.get_mut(shard.index()) else {
+                            pulsebeam_runtime::fatal!(
+                                "publication withdrawal must target its issued shard"
+                            );
+                        };
+                        writer.stage_publication_cutoff(generation, residence);
+                        self.mark_update_touched(shard);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.stage_update_at(shard, generation, op);
     }
 
     fn stage_update_at(

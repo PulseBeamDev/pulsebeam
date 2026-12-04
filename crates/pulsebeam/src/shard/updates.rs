@@ -9,7 +9,8 @@ use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
-    LinkRouteCutoff, OrderedReceiverCutoff, ShardUpdate, ShardUpdateOp, TransportCutoff,
+    LinkRouteCutoff, OrderedReceiverCutoff, PublicationResidence, ShardUpdate, ShardUpdateOp,
+    TransportCutoff,
 };
 
 use super::core::ShardExecution;
@@ -37,6 +38,7 @@ struct CutoffAcknowledgements {
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
     link_routes: Vec<LinkRouteCutoff>,
+    publications: Vec<PublicationResidence>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
     media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
     quic: Option<oneshot::Receiver<()>>,
@@ -247,6 +249,7 @@ impl ShardUpdateApplication {
             if !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
                 || !delta.link_route_cutoffs.is_empty()
+                || !delta.publication_cutoffs.is_empty()
                 || !delta.ordered_receiver_cutoffs.is_empty()
                 || !media.is_empty()
             {
@@ -258,6 +261,7 @@ impl ShardUpdateApplication {
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
                     link_routes: std::mem::take(&mut delta.link_route_cutoffs),
+                    publications: std::mem::take(&mut delta.publication_cutoffs),
                     ordered_receivers: std::mem::take(&mut delta.ordered_receiver_cutoffs),
                     media,
                     quic,
@@ -308,6 +312,9 @@ impl ShardUpdateApplication {
                 if let Some(applied) = applied {
                     let _ = applied.send(target);
                 }
+            }
+            for residence in cutoff.publications {
+                execution.confirm_publication_drain(residence, self.generation);
             }
             for LinkRouteCutoff { target, applied } in cutoff.link_routes {
                 if execution.runtime.routes.resolve(target).is_none() {
@@ -464,6 +471,7 @@ mod tests {
                         target: route,
                         applied: route_applied,
                     }],
+                    publications: Vec::new(),
                     ordered_receivers: Vec::new(),
                     media: Vec::new(),
                     quic: None,

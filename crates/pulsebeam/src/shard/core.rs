@@ -3476,6 +3476,22 @@ impl ShardExecution {
         }
     }
 
+    pub(super) fn confirm_publication_drain(
+        &mut self,
+        residence: crate::shard_update::PublicationResidence,
+        generation: u64,
+    ) {
+        if self
+            .runtime
+            .track_handle(residence.holder.publication)
+            .is_none()
+        {
+            residence.confirm_drained(generation);
+            self.pipeline
+                .push_shard_event(ShardEvent::PublicationResidenceDrained(residence));
+        }
+    }
+
     pub(super) fn confirm_ordered_receiver_drain(
         &mut self,
         permit: crate::route::fabric::OrderedReceiverPermit,
@@ -8310,7 +8326,16 @@ mod wrong_owner_tests {
             3,
             crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
         );
-        for publication_id in &track_ids {
+        let residence = crate::shard_update::PublicationResidence::new(
+            crate::shard_update::PublicationHolder {
+                shard,
+                publication: track_ids[0],
+                publisher: connection,
+            },
+            1,
+        );
+        writer.stage_publication_cutoff(3, residence.clone());
+        for publication_id in track_ids.iter().skip(1) {
             writer.stage(
                 3,
                 crate::shard_update::ShardUpdateOp::RemoveTrackRuntime {
@@ -8327,6 +8352,7 @@ mod wrong_owner_tests {
             .filter(|&track| !runtime.receivers(track).is_empty())
             .count();
         assert_eq!(held_receivers, 1);
+        assert!(!residence.is_drained());
         assert!(core.execution.runtime.routes.resolve(route).is_some());
         assert!(
             track_ids
@@ -8335,6 +8361,7 @@ mod wrong_owner_tests {
         );
 
         assert_eq!(core.apply_updates(1), 1);
+        assert!(residence.is_drained());
         assert!(core.execution.runtime.routes.resolve(route).is_none());
         assert!(
             track_ids

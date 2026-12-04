@@ -111,6 +111,7 @@ pub(super) enum TrackLifecycleOperation {
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
+        publisher: Option<ConnectionId>,
     },
     ReceiverUpdate {
         shard: ShardId,
@@ -144,8 +145,11 @@ impl TrackLifecycleStager {
     }
 
     fn update(&mut self, shard: ShardId, op: ShardUpdateOp) {
-        self.operations
-            .push(TrackLifecycleOperation::Update { shard, op });
+        self.operations.push(TrackLifecycleOperation::Update {
+            shard,
+            op,
+            publisher: None,
+        });
     }
 
     fn endpoint(&mut self, change: EndpointChange) {
@@ -158,14 +162,16 @@ impl TrackLifecycleStager {
         shard: ShardId,
         publication_id: PublicationKey,
         origin: Option<ConnectionId>,
+        publisher: Option<ConnectionId>,
     ) {
-        self.update(
+        self.operations.push(TrackLifecycleOperation::Update {
             shard,
-            ShardUpdateOp::InsertTrackRuntime {
+            op: ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
                 origin,
             },
-        );
+            publisher,
+        });
     }
 
     fn receivers(&mut self, shard: ShardId, update: ReceiverUpdate) {
@@ -1688,6 +1694,7 @@ impl TrackLifecycle {
                 origin.shard,
                 identity.publication_id,
                 Some(origin.connection),
+                None,
             );
         }
         stager.receivers(
@@ -1769,7 +1776,13 @@ impl TrackLifecycle {
             );
 
             if !destination.resident {
-                stager.install_publication(shard, identity.publication_id, None);
+                stager.install_publication(
+                    shard,
+                    identity.publication_id,
+                    None,
+                    (!self.ingress.contains_key(&identity))
+                        .then_some(desired.track.meta().connection_id),
+                );
             }
             stager.receivers(
                 shard,
@@ -1900,12 +1913,17 @@ impl TrackLifecycle {
         if let Some(endpoint) = destination.link_endpoint {
             stager.endpoint(EndpointChange::Withdraw(endpoint));
         }
-        stager.update(
+        let publisher = (!self.ingress.contains_key(&identity))
+            .then(|| self.topology.track(identity))
+            .flatten()
+            .map(|track| track.meta().connection_id);
+        stager.operations.push(TrackLifecycleOperation::Update {
             shard,
-            ShardUpdateOp::RemoveTrackRuntime {
+            op: ShardUpdateOp::RemoveTrackRuntime {
                 publication_id: identity.publication_id,
             },
-        );
+            publisher,
+        });
     }
 
     fn stage_track_effect(
@@ -2758,7 +2776,7 @@ mod tests {
             })
         );
         assert!(installed.operations.iter().any(|operation| matches!(operation,
-            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: true } }
+            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: true }, .. }
             if *destination == shard && *held == publication)));
         assert!(
             !installed
@@ -2776,7 +2794,7 @@ mod tests {
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
             .unwrap();
         assert!(retired.operations.iter().any(|operation| matches!(operation,
-            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: false } }
+            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: false }, .. }
             if *destination == shard && *held == publication)));
         assert!(op_kinds(&retired).contains(&OpKind::RetireRoute));
         assert!(op_kinds(&retired).contains(&OpKind::RemoveRuntime));

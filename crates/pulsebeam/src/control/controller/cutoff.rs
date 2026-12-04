@@ -9,7 +9,7 @@ use crate::{
     log,
     route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff},
     shard::worker::RtcPredecessor,
-    shard_update::{ShardUpdate, ShardUpdateWriter},
+    shard_update::{PublicationResidence, ShardUpdate, ShardUpdateWriter},
 };
 use ack::AckSlot;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
@@ -114,6 +114,7 @@ async fn finish_batch(
     mut issued: Vec<IssuedCutoff>,
     media: Vec<WorkerMediaCutoff>,
     ordered: Vec<OrderedReceiverPermit>,
+    publications: Vec<PublicationResidence>,
 ) -> Completion {
     let mut success = true;
     while let Some(IssuedCutoff {
@@ -132,6 +133,7 @@ async fn finish_batch(
     }
     success &= media.iter().all(WorkerMediaCutoff::is_drained);
     success &= ordered.iter().all(OrderedReceiverPermit::is_drained);
+    success &= publications.iter().all(PublicationResidence::is_drained);
     let Stamp {
         ticket,
         incarnation,
@@ -170,6 +172,8 @@ impl ControllerActor {
                 .as_ref()
                 .and_then(|workers| workers.holders(incarnation.connection));
             let ordered_holders = self.ordered_holders.holders(incarnation.connection);
+            let publication_holders = self.publication_holders.holders(incarnation.connection);
+            let publication_count = publication_holders.map_or(0, std::collections::HashMap::len);
             let media_count = holders.map_or(0, std::collections::HashMap::len);
             let ordered_count = ordered_holders.map_or(0, std::collections::HashMap::len);
             let bytes = self
@@ -190,10 +194,14 @@ impl ControllerActor {
                 )
                 .saturating_add(
                     ordered_count.saturating_mul(std::mem::size_of::<OrderedReceiverPermit>()),
+                )
+                .saturating_add(
+                    publication_count.saturating_mul(std::mem::size_of::<PublicationResidence>()),
                 );
             let mut issued = Vec::new();
             let mut media = Vec::new();
             let mut ordered = Vec::new();
+            let mut publications = Vec::new();
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
                 || self
                     .updates
@@ -203,6 +211,7 @@ impl ControllerActor {
                 || issued.try_reserve_exact(self.updates.len()).is_err()
                 || media.try_reserve_exact(media_count).is_err()
                 || ordered.try_reserve_exact(ordered_count).is_err()
+                || publications.try_reserve_exact(publication_count).is_err()
             {
                 break;
             }
@@ -219,6 +228,14 @@ impl ControllerActor {
                     holders
                         .values()
                         .filter(|permit| !permit.is_drained())
+                        .cloned(),
+                );
+            }
+            if let Some(holders) = publication_holders {
+                publications.extend(
+                    holders
+                        .values()
+                        .filter(|residence| !residence.is_drained())
                         .cloned(),
                 );
             }
@@ -253,7 +270,7 @@ impl ControllerActor {
             self.publish_staged();
             let completed = self.deletion_tx.clone();
             pulsebeam_runtime::task::spawn(async move {
-                let completion = finish_batch(stamp, issued, media, ordered).await;
+                let completion = finish_batch(stamp, issued, media, ordered, publications).await;
                 let _ = completed
                     .send(NativeDeletionCompletion {
                         bytes,

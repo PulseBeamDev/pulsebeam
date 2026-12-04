@@ -266,6 +266,46 @@ pub(crate) struct TransportCutoff {
     pub applied: oneshot::Sender<RtcPredecessor>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PublicationHolder {
+    pub shard: ShardId,
+    pub publication: PublicationKey,
+    pub publisher: ConnectionId,
+}
+
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "share one monotonic physical drain counter across generations of an issued publication holder"
+)]
+pub(crate) struct PublicationResidence {
+    pub holder: PublicationHolder,
+    pub issued_at: u64,
+    drained_through: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PublicationResidence {
+    pub(crate) fn new(holder: PublicationHolder, issued_at: u64) -> Self {
+        Self {
+            holder,
+            issued_at,
+            drained_through: Default::default(),
+        }
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
+        self.drained_through
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= self.issued_at
+    }
+
+    pub(super) fn confirm_drained(&self, generation: u64) {
+        debug_assert!(generation >= self.issued_at);
+        self.drained_through
+            .fetch_max(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LinkRouteCutoff {
     pub target: NodeRouteAddress,
@@ -304,6 +344,7 @@ pub(crate) struct ShardUpdate {
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
+    pub publication_cutoffs: Vec<PublicationResidence>,
     pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
 
@@ -332,6 +373,7 @@ impl ShardUpdate {
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
             link_route_cutoffs: Vec::new(),
+            publication_cutoffs: Vec::new(),
             ordered_receiver_cutoffs: Vec::new(),
         }
     }
@@ -357,6 +399,7 @@ impl ShardUpdate {
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
             && self.link_route_cutoffs.is_empty()
+            && self.publication_cutoffs.is_empty()
             && self.ordered_receiver_cutoffs.is_empty()
     }
 
@@ -372,6 +415,9 @@ impl ShardUpdate {
                 .link_route_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.shard() == shard)
+            && self.publication_cutoffs.iter().all(|residence| {
+                residence.holder.shard == shard && residence.issued_at <= self.generation
+            })
             && self
                 .ordered_receiver_cutoffs
                 .iter()
@@ -732,6 +778,23 @@ impl ShardUpdateWriter {
             });
         }
         receipt
+    }
+
+    pub(crate) fn stage_publication_cutoff(
+        &mut self,
+        generation: u64,
+        residence: PublicationResidence,
+    ) {
+        self.stage(
+            generation,
+            ShardUpdateOp::RemoveTrackRuntime {
+                publication_id: residence.holder.publication,
+            },
+        );
+        let Some(commit) = self.staged.as_mut() else {
+            pulsebeam_runtime::fatal!("publication cutoff must include its withdrawal");
+        };
+        commit.publication_cutoffs.push(residence);
     }
 
     pub(crate) fn stage_link_route_cutoff(
