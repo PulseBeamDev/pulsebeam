@@ -723,7 +723,7 @@ enum RequiredAction {
 
 enum RtcSettlement {
     Install(Box<RtcInstallSettlement>),
-    Cleanup(oneshot::Receiver<()>),
+    Cleanup(oneshot::Receiver<RtcPredecessor>),
 }
 
 struct RtcInstallSettlement {
@@ -2784,8 +2784,8 @@ impl ControllerActor {
             transport,
         };
         let removed = update.stage_transport_cutoff(generation, target);
-        let ack =
-            (!cutoffs.is_empty() || settle_rtc.is_some()).then(|| update.stage_cutoff(generation));
+        let ack = (!cutoffs.is_empty() || settle_rtc.is_some())
+            .then(|| update.stage_transport_cutoff(generation, target));
         self.retiring_transports
             .expect_local_cutoff(None, target, removed);
         self.mark_update_touched(shard);
@@ -2808,9 +2808,9 @@ impl ControllerActor {
             applied
         });
         pulsebeam_runtime::task::spawn(async move {
-            if ack.await.is_ok() {
+            if ack.await.is_ok_and(|applied| applied == target) {
                 if let Some(settled) = settled {
-                    let _ = settled.send(());
+                    let _ = settled.send(target);
                 }
                 for cutoff in cutoffs {
                     let _ = cutoff.send(());
@@ -7508,6 +7508,52 @@ mod replacement_tests {
                 .is_none()
         );
         assert_eq!(acks.len(), 2);
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn materialization_cleanup_cannot_acknowledge_another_transport_generation() {
+        use crate::route::{NodeTransportAddress, TransportRoute};
+
+        let mut actor = actor();
+        let shard = ShardId::new(0);
+        let (writer, mut updates) = new_shard_update(shard);
+        actor.updates[0] = writer;
+        let incarnation = ownership::Incarnation {
+            participant: crate::entity::fixture_participant_id(),
+            connection: connection_id(1),
+            transport: NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
+        };
+        let (done, result) = oneshot::channel();
+        let mut cutoffs = MaterializationCutoffs::new();
+        cutoffs.push(done);
+        actor.cleanup_materialization(incarnation, shard, cutoffs, None);
+        let removal = updates.try_recv().unwrap();
+        let mut cutoff = updates.try_recv().unwrap();
+        assert!(cutoff.generation > removal.generation);
+        assert!(cutoff.cutoff_acks.is_empty());
+        let receipts = std::mem::take(&mut cutoff.transport_cutoffs);
+        assert_eq!(receipts.len(), 2);
+        for receipt in receipts {
+            receipt
+                .applied
+                .send(RtcPredecessor {
+                    connection: incarnation.connection,
+                    transport: NodeTransportAddress::new(incarnation.transport.route, 2),
+                })
+                .unwrap();
+        }
+        assert!(result.await.is_err());
+        assert_eq!(
+            actor.retiring_transports.next_local_cutoff(None),
+            Some((
+                None,
+                RtcPredecessor {
+                    connection: incarnation.connection,
+                    transport: incarnation.transport,
+                },
+                false
+            ))
+        );
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
