@@ -870,19 +870,15 @@ impl FabricRtpFixture {
                 unit,
                 outcome: PropagationOutcome::Confirmed,
             });
-        let (mut writer, reader) = crate::shard_update::new_shard_update(self.execution.shard_id);
-        let reply = writer.stage_relay_repair_lookup(
-            1,
+        let (result, reply) = pulsebeam_runtime::sync::oneshot::channel();
+        self.execution.begin_peer_repair_lookup(
             PeerRepairLookup::Publisher(PublisherRepairLookup {
                 route,
                 request,
                 branch: std::num::NonZeroU64::MIN,
             }),
+            result,
         );
-        writer.publish().unwrap();
-        let mut updates =
-            crate::shard::updates::ShardUpdateApplication::new(self.execution.shard_id, reader);
-        assert_eq!(updates.apply(&mut self.execution, 1), 1);
         reply
     }
 

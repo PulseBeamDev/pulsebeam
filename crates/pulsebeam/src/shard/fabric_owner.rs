@@ -8,6 +8,7 @@ use crate::{
     route::fabric::{
         LiveNetworkChild,
         network_repair::{MediaRepairChild, RepairChild},
+        relay::{LocatedRepair, MediaRepairLookup, PeerRepairLookup},
         target_demand::Observation,
     },
     shard_update::{PublisherAnchor, PublisherPosition},
@@ -57,6 +58,11 @@ enum Operation {
     Live(Box<Prepare<LiveNetworkChild>>),
     Repair(Box<Prepare<RepairChild>>),
     MediaRepair(Box<Prepare<MediaRepairChild>>),
+    LocateRepair {
+        lookup: Box<PeerRepairLookup>,
+        result: oneshot::Sender<Option<LocatedRepair>>,
+    },
+    Refresh(Box<MediaRepairLookup>),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
@@ -77,11 +83,32 @@ impl FabricOwnerSender {
         operation: impl FnOnce(oneshot::Sender<T>) -> Operation,
     ) -> oneshot::Receiver<T> {
         let (result, receipt) = oneshot::channel();
-        let _ = self.0.try_send(Request {
-            after,
-            operation: operation(result),
-        });
+        self.enqueue(after, operation(result));
         receipt
+    }
+
+    fn enqueue(&self, after: u64, operation: Operation) -> bool {
+        self.0.try_send(Request { after, operation }).is_ok()
+    }
+
+    pub(crate) fn locate_repair(
+        &self,
+        after: u64,
+        lookup: PeerRepairLookup,
+    ) -> Option<oneshot::Receiver<Option<LocatedRepair>>> {
+        let (result, receipt) = oneshot::channel();
+        self.enqueue(
+            after,
+            Operation::LocateRepair {
+                lookup: Box::new(lookup),
+                result,
+            },
+        )
+        .then_some(receipt)
+    }
+
+    pub(crate) fn refresh_media(&self, after: u64, lookup: MediaRepairLookup) {
+        self.enqueue(after, Operation::Refresh(Box::new(lookup)));
     }
 
     pub(crate) fn publisher_anchor(
@@ -143,14 +170,14 @@ impl FabricOwnerSender {
         result: oneshot::Sender<Option<T>>,
         wrap: impl FnOnce(Box<Prepare<T>>) -> Operation,
     ) {
-        let _ = self.0.try_send(Request {
+        self.enqueue(
             after,
-            operation: wrap(Box::new(Prepare {
+            wrap(Box::new(Prepare {
                 child,
                 lifetime,
                 result,
             })),
-        });
+        );
     }
 }
 
@@ -194,6 +221,10 @@ impl FabricOwnerReceiver {
                 Operation::MediaRepair(prepare) => {
                     prepare.apply(|child, lifetime| core.prepare_media_repair(child, lifetime));
                 }
+                Operation::LocateRepair { lookup, result } => {
+                    core.locate_peer_repair(*lookup, result);
+                }
+                Operation::Refresh(lookup) => core.refresh_peer_media(*lookup),
             }
         }
         true

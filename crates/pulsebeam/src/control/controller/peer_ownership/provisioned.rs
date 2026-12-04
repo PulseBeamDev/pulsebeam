@@ -1208,8 +1208,9 @@ impl Association {
             }
             RepairAction::Lookup => {
                 if let Some(lookup) = self.wan_publishers.repair_lookup(self.network, frame, now) {
-                    self.repair_lookups
-                        .lookup(frame, now, || actor.stage_repair_lookups(vec![lookup]));
+                    self.repair_lookups.lookup(frame, now, || {
+                        actor.locate_peer_repair(lookup).into_iter().collect()
+                    });
                 }
             }
             RepairAction::Located { sequence } => {
@@ -1300,19 +1301,16 @@ impl Association {
             return;
         };
         if refresh {
-            if let Some(refresh) = grant.into_refresh(demand) {
-                let _ = actor.stage_repair_lookups(vec![refresh]);
-            }
+            actor.refresh_peer_media(grant.into_refresh(demand));
             return;
         }
         self.media_repairs
             .demand(demand, grant, now, |source| match source {
                 media_repair::Source::Shard(parent) => actor
-                    .stage_repair_lookups(vec![PeerRepairLookup::Media(MediaRepairLookup {
+                    .locate_peer_repair(PeerRepairLookup::Media(MediaRepairLookup {
                         parent: *parent,
                         position: demand.position,
-                    })])
-                    .pop()
+                    }))
                     .map(media_repair::Receipt::Shard),
                 media_repair::Source::Warm(fence) => actor
                     .links

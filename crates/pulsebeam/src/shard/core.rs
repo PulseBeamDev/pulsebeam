@@ -1381,6 +1381,28 @@ impl ShardCore {
         self.execution.install_media_repair_child(child, lifetime)
     }
 
+    pub(super) fn locate_peer_repair(
+        &mut self,
+        lookup: crate::route::fabric::relay::PeerRepairLookup,
+        result: pulsebeam_runtime::sync::oneshot::Sender<
+            Option<crate::route::fabric::relay::LocatedRepair>,
+        >,
+    ) {
+        if lookup.shard() == self.execution.shard_id {
+            self.execution.begin_peer_repair_lookup(lookup, result);
+        }
+    }
+
+    pub(super) fn refresh_peer_media(
+        &mut self,
+        lookup: crate::route::fabric::relay::MediaRepairLookup,
+    ) {
+        if lookup.parent.shard() == self.execution.shard_id {
+            self.execution
+                .forward_peer_media_refresh(lookup, Instant::now());
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         self.updates.apply(&mut self.execution, budget)
@@ -2993,30 +3015,32 @@ impl ShardExecution {
             .then_some((publisher, source))
     }
 
-    pub(super) fn begin_peer_repair_lookup(
+    fn begin_peer_repair_lookup(
         &mut self,
-        request: crate::shard_update::LocateRelayRepair,
+        lookup: crate::route::fabric::relay::PeerRepairLookup,
+        result: pulsebeam_runtime::sync::oneshot::Sender<
+            Option<crate::route::fabric::relay::LocatedRepair>,
+        >,
     ) {
         use crate::route::fabric::relay::PeerRepairLookup;
-        if request.result.is_closed() && !matches!(&request.lookup, PeerRepairLookup::Refresh(_)) {
+        if result.is_closed() {
             return;
         }
         let now = Instant::now();
-        match request.lookup {
-            PeerRepairLookup::Refresh(lookup) => self.forward_peer_media_refresh(lookup, now),
+        match lookup {
             PeerRepairLookup::Media(lookup) => {
                 let located = self.locate_peer_media_repair(lookup, now);
-                let _ = request.result.send(located);
+                let _ = result.send(located);
             }
             PeerRepairLookup::Publisher(lookup) => {
                 if self.pending_publisher_lookups.len() >= PUBLISHER_LOOKUP_LIMIT {
-                    let _ = request.result.send(None);
+                    let _ = result.send(None);
                     return;
                 }
                 self.advance_publisher_lookup(
                     PendingPublisherLookup {
                         lookup,
-                        result: request.result,
+                        result,
                         due: now,
                     },
                     now,
@@ -3218,7 +3242,6 @@ impl ShardExecution {
         use crate::route::fabric::relay::PeerRepairLookup;
         let now = Instant::now();
         let (publisher_source, original) = match handoff.located.lookup.as_ref() {
-            PeerRepairLookup::Refresh(_) => return,
             PeerRepairLookup::Media(lookup) => {
                 use crate::route::fabric::relay::MediaRepairParent;
                 match &lookup.parent {

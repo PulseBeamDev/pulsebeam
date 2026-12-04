@@ -4264,7 +4264,6 @@ impl ShardRuntime {
         use crate::route::fabric::relay::PeerRepairLookup;
         let located = &handoff.located;
         let (source, window, count, fragment) = match located.lookup.as_ref() {
-            PeerRepairLookup::Refresh(_) => return,
             PeerRepairLookup::Media(lookup) => {
                 if lookup.position == located.sequence {
                     self.with_media_repair_cache(

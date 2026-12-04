@@ -24,7 +24,6 @@ pub(crate) type PublisherRepairLookup = RepairLookup<super::CompiledPublisherSen
 pub(crate) enum PeerRepairLookup {
     Publisher(PublisherRepairLookup),
     Media(MediaRepairLookup),
-    Refresh(MediaRepairLookup),
 }
 
 #[derive(Clone, Debug)]
@@ -52,7 +51,7 @@ impl PeerRepairLookup {
     pub(crate) fn shard(&self) -> crate::id::ShardId {
         match self {
             Self::Publisher(lookup) => lookup.route.shard,
-            Self::Media(lookup) | Self::Refresh(lookup) => lookup.parent.shard(),
+            Self::Media(lookup) => lookup.parent.shard(),
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::{
     link::wan_host::{ParentSend, WarmFence, WarmRepairPacket},
     route::fabric::{
         network_repair::MAX_REPAIR_LIFETIME,
-        relay::{LocatedRepair, MediaRepairLookup, MediaRepairParent, PeerRepairLookup},
+        relay::{LocatedRepair, MediaRepairLookup, MediaRepairParent},
     },
 };
 
@@ -119,15 +119,15 @@ impl Grant {
     pub(in crate::control::controller) fn into_refresh(
         self,
         demand: Demand,
-    ) -> Option<PeerRepairLookup> {
+    ) -> Option<MediaRepairLookup> {
         let Source::Shard(parent) = self.path else {
             return None;
         };
         crate::route::fabric::network_repair::supports_media_refresh(self.parent.window.profile())
-            .then_some(PeerRepairLookup::Refresh(MediaRepairLookup {
+            .then_some(MediaRepairLookup {
                 parent: *parent,
                 position: demand.position,
-            }))
+            })
     }
 }
 

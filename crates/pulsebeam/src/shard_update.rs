@@ -216,12 +216,6 @@ pub(crate) struct PublisherInterest {
 }
 
 #[derive(Debug)]
-pub(crate) struct LocateRelayRepair {
-    pub lookup: crate::route::fabric::relay::PeerRepairLookup,
-    pub result: oneshot::Sender<Option<crate::route::fabric::relay::LocatedRepair>>,
-}
-
-#[derive(Debug)]
 pub(crate) struct UpdatePublisherSend {
     pub change: crate::route::fabric::PublisherSendChange,
     pub result: oneshot::Sender<bool>,
@@ -333,7 +327,6 @@ pub(crate) struct ShardUpdate {
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
-    pub repair_lookups: Vec<LocateRelayRepair>,
     pub repair_handoffs: Vec<crate::route::fabric::relay::PeerRepairHandoff>,
     pub repair_unavailable: Vec<crate::route::fabric::network_repair::Interest>,
     pub fabric_relays: Vec<UpdateLiveRelay>,
@@ -361,7 +354,6 @@ impl ShardUpdate {
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
-            repair_lookups: Vec::new(),
             repair_handoffs: Vec::new(),
             repair_unavailable: Vec::new(),
             fabric_relays: Vec::new(),
@@ -386,7 +378,6 @@ impl ShardUpdate {
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
-            && self.repair_lookups.is_empty()
             && self.repair_handoffs.is_empty()
             && self.repair_unavailable.is_empty()
             && self.fabric_relays.is_empty()
@@ -433,10 +424,6 @@ impl ShardUpdate {
                 .publisher_observations
                 .iter()
                 .all(|observation| observation.route.shard == shard)
-            && self
-                .repair_lookups
-                .iter()
-                .all(|record| record.lookup.shard() == shard)
             && self
                 .repair_handoffs
                 .iter()
@@ -553,24 +540,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a relay repair handoff must target its shard generation");
         }
         commit.repair_handoffs.push(handoff);
-    }
-
-    pub(crate) fn stage_relay_repair_lookup(
-        &mut self,
-        generation: u64,
-        lookup: crate::route::fabric::relay::PeerRepairLookup,
-    ) -> oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || lookup.shard() != self.shard {
-            pulsebeam_runtime::fatal!("a relay repair lookup must target its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .repair_lookups
-            .push(LocateRelayRepair { lookup, result });
-        receipt
     }
 
     pub(crate) fn stage_publisher_data_observation(

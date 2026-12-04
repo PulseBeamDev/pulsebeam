@@ -4489,28 +4489,41 @@ impl ControllerActor {
         true
     }
 
-    fn stage_repair_lookups(
+    fn locate_peer_repair(
         &mut self,
-        lookups: Vec<crate::route::fabric::relay::PeerRepairLookup>,
-    ) -> Vec<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
-        if lookups.is_empty() {
-            return Vec::new();
-        }
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::with_capacity(lookups.len());
-        for lookup in lookups {
-            let shard = lookup.shard();
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                receipts.push(writer.stage_relay_repair_lookup(generation, lookup));
-                self.mark_update_touched(shard);
-            }
+        lookup: crate::route::fabric::relay::PeerRepairLookup,
+    ) -> Option<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
+        self.publish_staged();
+        let (owner, after) = self.fabric_owner_at(lookup.shard())?;
+        owner.locate_repair(after, lookup)
+    }
+
+    fn refresh_peer_media(
+        &mut self,
+        lookups: impl IntoIterator<Item = crate::route::fabric::relay::MediaRepairLookup>,
+    ) {
+        let mut lookups = lookups.into_iter().peekable();
+        if lookups.peek().is_none() {
+            return;
         }
         self.publish_staged();
-        receipts
+        for lookup in lookups {
+            if let Some((owner, after)) = self.fabric_owner_at(lookup.parent.shard()) {
+                owner.refresh_media(after, lookup);
+            }
+        }
+    }
+
+    fn fabric_owner_at(
+        &self,
+        shard: ShardId,
+    ) -> Option<(&crate::shard::fabric_owner::FabricOwnerSender, u64)> {
+        let index = shard.index();
+        let writer = self
+            .updates
+            .get(index)
+            .filter(|writer| !writer.is_closed())?;
+        Some((self.fabric_owners.get(index)?, writer.published_through()))
     }
 
     fn stage_peer_data_expectation(

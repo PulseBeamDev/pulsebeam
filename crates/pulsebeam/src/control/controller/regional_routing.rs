@@ -498,8 +498,8 @@ impl Routing {
                 };
                 grant.into_refresh(demand)
             })
-            .collect();
-        let _ = actor.stage_repair_lookups(refreshes);
+            .collect::<Vec<_>>();
+        actor.refresh_peer_media(refreshes);
         if actor
             .receipt_trust
             .as_ref()
