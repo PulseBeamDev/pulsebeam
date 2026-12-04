@@ -3028,12 +3028,13 @@ impl ControllerActor {
                 self.apply_worker_media_install(shard, receipt);
             }
             ShardEvent::WorkerMediaDrained(receipt) => {
-                if self
+                let deferred = self
                     .fabric_workers
                     .as_mut()
-                    .is_some_and(|workers| workers.observe_drained(shard, &receipt))
-                {
-                    self.retry_worker_media(receipt.publisher);
+                    .map(|workers| workers.observe_drained(shard, &receipt))
+                    .unwrap_or_default();
+                if !deferred.is_empty() {
+                    self.retry_worker_media(receipt.publisher, deferred);
                 }
                 self.complete_transport_holder_cutoff(receipt.publisher);
             }
@@ -3917,23 +3918,44 @@ impl ControllerActor {
         }
     }
 
-    fn retry_worker_media(&mut self, publisher: ConnectionId) {
-        let Some((participant, owner)) = self.core.registry.get_connection(publisher) else {
+    fn retry_worker_media(&mut self, publisher: ConnectionId, deferred: Vec<PublicationKey>) {
+        let Some((_, owner)) = self.core.registry.get_connection(publisher) else {
             return;
         };
-        let Some(endpoint) = owner.endpoint() else {
+        let Some(room) = owner.scope.joined_room() else {
             return;
         };
-        let sources = self
-            .lifecycle
-            .publisher_sources(endpoint.room, participant, publisher)
-            .filter(|track| self.owns_local_publication(owner.shard_id, track.meta()))
-            .map(super::topology::TrackAncestry::from_track)
-            .collect::<Vec<_>>();
-        let now = pulsebeam_runtime::time::Instant::now();
-        for source in sources {
-            let outcome = self.lifecycle.reconcile(source, &self.core.registry, now);
-            self.publish_track_lifecycle(outcome);
+        let origin = owner.shard_id;
+        let mut generation = None;
+        for publication in deferred {
+            let source = crate::shard_update::PublicationSource {
+                publication,
+                publisher,
+            };
+            if !self
+                .lifecycle
+                .source_exact(room, publication)
+                .is_some_and(|track| {
+                    track.meta().connection_id == publisher
+                        && self.owns_local_publication(origin, track.meta())
+                })
+            {
+                continue;
+            }
+            let Some(workers) = self.fabric_workers.as_mut() else {
+                return;
+            };
+            let offers = self
+                .lifecycle
+                .worker_media_offers(room, source, &self.core.registry);
+            for (shard, operation) in workers.reconcile_demand(source, offers, std::iter::empty()) {
+                let generation =
+                    *generation.get_or_insert_with(|| self.lifecycle.next_generation());
+                self.stage_update_at(shard, generation, operation);
+            }
+        }
+        if generation.is_some() {
+            self.publish_staged();
         }
     }
 

@@ -64,7 +64,7 @@ pub(super) struct MediaHolder {
 #[derive(Default)]
 struct PublisherHolders {
     lifetimes: HashMap<WorkerMediaBindingId, MediaHolder>,
-    retry_desired: bool,
+    deferred: HashSet<PublicationKey>,
 }
 
 struct WorkerDemand {
@@ -108,6 +108,7 @@ impl FabricWorkers {
         let mut operations = Vec::new();
         let previous = self.demand.remove(&source);
         let Some((origin, offers)) = installed else {
+            self.cancel_deferred(source);
             if let Some(previous) = previous {
                 for shard in previous
                     .receivers
@@ -132,8 +133,7 @@ impl FabricWorkers {
             previous.receivers
         });
         for (shard, update) in updates {
-            debug_assert_eq!(update.source, source);
-            if update.receiver_changes.is_empty() {
+            if update.source != source || update.receiver_changes.is_empty() {
                 continue;
             }
             let connections = receivers.entry(shard).or_default();
@@ -155,6 +155,7 @@ impl FabricWorkers {
                 }
             }
         }
+        self.cancel_deferred(source);
         for &shard in receivers.keys().filter(|&&shard| shard != origin) {
             operations.extend(self.prepare_demand(source, origin, shard, offers.clone()));
         }
@@ -163,6 +164,12 @@ impl FabricWorkers {
                 .insert(source, WorkerDemand { origin, receivers });
         }
         operations
+    }
+
+    fn cancel_deferred(&mut self, source: PublicationSource) {
+        if let Some(holders) = self.holders.get_mut(&source.publisher) {
+            holders.deferred.remove(&source.publication);
+        }
     }
 
     fn retire_demand(
@@ -248,7 +255,7 @@ impl FabricWorkers {
         if let Some(holders) = self.holders.get_mut(&publisher)
             && holders.lifetimes.len() >= self.holder_limit
         {
-            holders.retry_desired = true;
+            holders.deferred.insert(binding.publication);
             return None;
         }
 
@@ -344,16 +351,16 @@ impl FabricWorkers {
         &mut self,
         shard: ShardId,
         retired: &WorkerMediaRetirement,
-    ) -> bool {
+    ) -> Vec<PublicationKey> {
         if (shard != retired.binding.origin && shard != retired.binding.destination)
             || !retired.cutoff.is_drained()
         {
-            return false;
+            return Vec::new();
         }
         let std::collections::hash_map::Entry::Occupied(mut entry) =
             self.holders.entry(retired.publisher)
         else {
-            return false;
+            return Vec::new();
         };
         let holders = entry.get_mut();
         if holders
@@ -363,13 +370,14 @@ impl FabricWorkers {
                 holder.relation != retired.binding || !holder.cutoff.same_lifetime(&retired.cutoff)
             })
         {
-            return false;
+            return Vec::new();
         }
         holders.lifetimes.remove(&retired.cutoff.id());
-        let retry = std::mem::take(&mut holders.retry_desired);
+        let mut retry: Vec<_> = std::mem::take(&mut holders.deferred).into_iter().collect();
         if holders.lifetimes.is_empty() {
             entry.remove();
         }
+        retry.sort_unstable_by_key(|key| (*key.as_bytes(), key.kind()));
         retry
     }
 
