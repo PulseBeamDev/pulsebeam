@@ -81,17 +81,10 @@ impl BoundParticipantLocation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WorkerDemandOrigin {
-    shard: ShardId,
-    source: PublicationSource,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackDestination {
     local_publisher: Option<ConnectionId>,
     link_endpoint: Option<Endpoint>,
-    worker_interest: Option<WorkerDemandOrigin>,
     wan_transit: bool,
     remote_receiver_demand: bool,
 }
@@ -167,16 +160,6 @@ impl SourceDeliveries {
 }
 
 pub(super) enum TrackLifecycleOperation {
-    WorkerReceiveDemand {
-        shard: ShardId,
-        room: ProjectRoomKey,
-        source: PublicationSource,
-    },
-    WithdrawWorkerMedia {
-        shard: ShardId,
-        origin: ShardId,
-        source: PublicationSource,
-    },
     LinkEndpoint(EndpointChange),
     EndLocalPublication {
         shard: ShardId,
@@ -208,11 +191,15 @@ pub(super) enum TrackLifecycleOperation {
 
 pub(crate) struct TrackLifecycleOutcome {
     pub(crate) generation: u64,
+    pub(super) local_source: Option<(ProjectRoomKey, PublicationSource)>,
+    pub(super) ended_sources: Vec<PublicationSource>,
     pub(super) operations: Vec<TrackLifecycleOperation>,
 }
 
 struct TrackLifecycleStager {
     generation: u64,
+    local_source: Option<(ProjectRoomKey, PublicationSource)>,
+    ended_sources: Vec<PublicationSource>,
     operations: Vec<TrackLifecycleOperation>,
 }
 
@@ -220,6 +207,8 @@ impl TrackLifecycleStager {
     fn new(generation: u64) -> Self {
         Self {
             generation,
+            local_source: None,
+            ended_sources: Vec::new(),
             operations: Vec::new(),
         }
     }
@@ -264,6 +253,8 @@ impl TrackLifecycleStager {
     fn finish(self) -> TrackLifecycleOutcome {
         TrackLifecycleOutcome {
             generation: self.generation,
+            local_source: self.local_source,
+            ended_sources: self.ended_sources,
             operations: self.operations,
         }
     }
@@ -1453,9 +1444,14 @@ impl TrackLifecycle {
         _now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
-        if !self.ingress.contains_key(&identity) && self.local_origin(identity, registry).is_none()
-        {
-            return stager.finish();
+        if !self.ingress.contains_key(&identity) {
+            stager.local_source = self
+                .topology
+                .track(identity)
+                .map(|track| (identity.room_id, PublicationSource::from(track)));
+            if self.local_origin(identity, registry).is_none() {
+                return stager.finish();
+            }
         }
         let desired = self.desired_state(identity, registry);
 
@@ -1536,15 +1532,6 @@ impl TrackLifecycle {
                     origin.is_none() && active_shards.contains(&shard)
                 },
                 "link routes exist for the local reverse leg or active WAN ingress"
-            );
-            debug_assert_eq!(
-                destination.worker_interest,
-                origin
-                    .filter(|&origin| shard != origin && active_shards.contains(&shard))
-                    .map(|shard| WorkerDemandOrigin {
-                        shard,
-                        source: PublicationSource::from(track)
-                    })
             );
         }
     }
@@ -1727,27 +1714,6 @@ impl TrackLifecycle {
             }
             if desired.origin.is_some() {
                 self.reconcile_link_endpoint(identity, shard, None, stager);
-            }
-            let interest = desired
-                .origin
-                .filter(|_| active)
-                .map(|origin| WorkerDemandOrigin {
-                    shard: origin.shard,
-                    source: PublicationSource::from(&desired.track),
-                });
-            if destination.worker_interest != interest {
-                if let Some(previous) = destination.worker_interest {
-                    stager
-                        .operations
-                        .push(TrackLifecycleOperation::WithdrawWorkerMedia {
-                            shard,
-                            origin: previous.shard,
-                            source: previous.source,
-                        });
-                }
-                self.set_worker_interest(identity, shard, interest);
-            }
-            if desired.origin.is_some() {
                 continue;
             }
             let ingress = self.ingress.get(&identity).copied();
@@ -1851,20 +1817,10 @@ impl TrackLifecycle {
         });
         let source = PublicationSource::from(&desired.track);
         for shard in desired.candidate_remote_shards() {
-            let destination = self
-                .placements
-                .get(&(identity, shard))
-                .copied()
-                .expect("candidate remote shard must have a reserved placement");
-            debug_assert_eq!(
-                destination.link_endpoint.is_some() || destination.worker_interest.is_some(),
-                active.contains(&shard)
-            );
-
             stager.receivers(
                 shard,
                 ReceiverUpdate {
-                    source: PublicationSource::from(&desired.track),
+                    source,
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_demand_change: None,
                 },
@@ -1882,15 +1838,6 @@ impl TrackLifecycle {
                 stager
                     .operations
                     .push(TrackLifecycleOperation::InstallFeedback { shard, target });
-            }
-            if desired.origin.is_some() && active.contains(&shard) {
-                stager
-                    .operations
-                    .push(TrackLifecycleOperation::WorkerReceiveDemand {
-                        shard,
-                        room: identity.room_id,
-                        source,
-                    });
             }
         }
     }
@@ -1966,15 +1913,6 @@ impl TrackLifecycle {
         if destination.wan_transit {
             stager.transit(shard, source, false);
         }
-        if let Some(origin) = destination.worker_interest {
-            stager
-                .operations
-                .push(TrackLifecycleOperation::WithdrawWorkerMedia {
-                    shard,
-                    origin: origin.shard,
-                    source: origin.source,
-                });
-        }
         if let Some(endpoint) = destination.link_endpoint {
             stager.endpoint(EndpointChange::Withdraw(endpoint));
         }
@@ -2049,6 +1987,11 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         stager: &mut TrackLifecycleStager,
     ) {
+        if !self.ingress.contains_key(&identity)
+            && let Some(track) = self.topology.track(identity)
+        {
+            stager.ended_sources.push(PublicationSource::from(track));
+        }
         let held_receivers = self.held_receivers(identity);
         let locations = self.locations.remove(&identity).unwrap_or_default();
         self.bindings.remove(&identity);
@@ -2183,22 +2126,6 @@ impl TrackLifecycle {
         }
         destination
     }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "worker interest changes only for a reserved destination"
-    )]
-    fn set_worker_interest(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        interested: Option<WorkerDemandOrigin>,
-    ) {
-        self.placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation")
-            .worker_interest = interested;
-    }
 }
 
 #[cfg(test)]
@@ -2226,7 +2153,6 @@ mod tests {
         InstallForward,
         InstallReverse,
         RetireRoute,
-        WithdrawWorkerMedia,
         RemoveRuntime,
         ReceiverChanges,
         WithdrawReceivers,
@@ -2340,11 +2266,7 @@ mod tests {
                 | TrackLifecycleOperation::EndMirror(_) => {
                     kinds.push(OpKind::RemoveRuntime);
                 }
-                TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
-                    kinds.push(OpKind::WithdrawWorkerMedia);
-                }
                 TrackLifecycleOperation::WanTransit { .. }
-                | TrackLifecycleOperation::WorkerReceiveDemand { .. }
                 | TrackLifecycleOperation::InstallFeedback { .. } => {}
             }
         }
@@ -2372,11 +2294,6 @@ mod tests {
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) if change.shard() == shard => {
                     kinds.push(endpoint_kind(*change));
-                }
-                TrackLifecycleOperation::WithdrawWorkerMedia { shard: held, .. }
-                    if *held == shard =>
-                {
-                    kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::EndLocalPublication { shard: held, .. }
                 | TrackLifecycleOperation::EndMirror(PublicationHolder { shard: held, .. })
@@ -2568,22 +2485,8 @@ mod tests {
                     BoundParticipantLocation::for_subscriber(registry, *participant)
                         .is_some_and(|location| location.shard == *shard)
                 });
-                let has_binding = lifecycle.bindings[identity].iter().any(|participant| {
-                    BoundParticipantLocation::for_subscriber(registry, *participant)
-                        .is_some_and(|location| location.shard == *shard)
-                });
                 assert!(has_candidate, "every remote delivery must have a candidate");
                 assert!(destination.link_endpoint.is_none());
-                assert_eq!(
-                    destination.worker_interest,
-                    has_binding.then_some(WorkerDemandOrigin {
-                        shard: origin.shard,
-                        source: PublicationSource {
-                            publication: identity.publication_id,
-                            publisher: origin.connection
-                        },
-                    })
-                );
             }
         }
 
@@ -2866,7 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_activation_records_worker_interest_without_a_forward_route() {
+    fn remote_activation_emits_receiver_authorization_without_a_forward_route() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -2888,10 +2791,6 @@ mod tests {
         );
 
         let remote = destination(&lifecycle, identity, 1);
-        assert_eq!(
-            remote.worker_interest.map(|origin| origin.shard),
-            Some(ShardId::new(0))
-        );
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(operations_on(&outcome, 1), vec![OpKind::ReceiverChanges]);
@@ -2961,21 +2860,11 @@ mod tests {
             &registry,
             now,
         );
-        let demanded = |outcome: &TrackLifecycleOutcome| {
-            outcome
-                .operations
-                .iter()
-                .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::WorkerReceiveDemand {
-                        shard,
-                        room,
-                        source,
-                    } => Some((*shard, *room, *source)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(demanded(&unqualified), [(ShardId::new(1), room(1), source)]);
+        assert_eq!(unqualified.local_source, Some((room(1), source)));
+        assert_eq!(
+            receiver_updates_on(&unqualified, 1),
+            [identity.publication_id]
+        );
         assert!(
             lifecycle
                 .worker_media_offers(room(1), source, &registry)
@@ -3025,7 +2914,8 @@ mod tests {
                 }
             ))
         );
-        assert_eq!(demanded(&qualified), demanded(&unqualified));
+        assert_eq!(qualified.local_source, unqualified.local_source);
+        assert!(receiver_updates_on(&qualified, 1).is_empty());
         let (origin, offers) = lifecycle
             .worker_media_offers(room(1), source, &registry)
             .unwrap();
@@ -3095,13 +2985,9 @@ mod tests {
 
         let remote = destination(&lifecycle, identity, 1);
         assert!(remote.link_endpoint.is_none());
-        assert!(remote.worker_interest.is_none());
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
-        assert_eq!(
-            operations_on(&outcome, 1),
-            [OpKind::WithdrawWorkerMedia, OpKind::WithdrawReceivers]
-        );
+        assert_eq!(operations_on(&outcome, 1), [OpKind::WithdrawReceivers]);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -3415,7 +3301,6 @@ mod tests {
             [
                 OpKind::CandidateRemoved,
                 OpKind::WithdrawReceivers,
-                OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
         );
@@ -3470,7 +3355,8 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert!(!operations_on(&first_remove, 1).contains(&OpKind::WithdrawWorkerMedia));
+        assert!(operations_on(&first_remove, 1).contains(&OpKind::WithdrawReceivers));
+        assert!(!operations_on(&first_remove, 1).contains(&OpKind::RemoveRuntime));
         assert!(
             lifecycle
                 .placements
@@ -3487,7 +3373,8 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert!(operations_on(&second_remove, 1).contains(&OpKind::WithdrawWorkerMedia));
+        assert!(operations_on(&second_remove, 1).contains(&OpKind::WithdrawReceivers));
+        assert!(operations_on(&second_remove, 1).contains(&OpKind::RemoveRuntime));
         assert!(
             !lifecycle
                 .placements
@@ -3539,8 +3426,8 @@ mod tests {
             .pop()
             .unwrap();
 
-        assert!(operations_on(&outcome, 1).contains(&OpKind::WithdrawWorkerMedia));
-        assert!(!operations_on(&outcome, 2).contains(&OpKind::WithdrawWorkerMedia));
+        assert!(operations_on(&outcome, 1).contains(&OpKind::WithdrawReceivers));
+        assert!(!operations_on(&outcome, 2).contains(&OpKind::WithdrawReceivers));
         assert!(
             !lifecycle
                 .placements
@@ -4330,7 +4217,6 @@ mod tests {
             [
                 OpKind::CandidateRemoved,
                 OpKind::WithdrawReceivers,
-                OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
         );
@@ -4409,6 +4295,18 @@ mod tests {
             outcomes.len(),
             1,
             "all retiring tracks share one removal generation"
+        );
+        let publisher = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
+        assert_eq!(
+            outcomes[0]
+                .ended_sources
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>(),
+            HashSet::from([audio, video_identity].map(|identity| PublicationSource {
+                publication: identity.publication_id,
+                publisher,
+            }))
         );
         assert!(!lifecycle.topology.contains(audio));
         assert!(!lifecycle.topology.contains(video_identity));
@@ -4519,12 +4417,6 @@ mod tests {
             [identity.publication_id]
         );
         assert!(forward_install_on(&first_activate, 1).is_none());
-        assert_eq!(
-            destination(&lifecycle, identity, 1)
-                .worker_interest
-                .map(|origin| origin.shard),
-            Some(ShardId::new(0))
-        );
 
         let second_activate = lifecycle.activate(
             room(1),
@@ -4548,7 +4440,7 @@ mod tests {
         assert!(effect_kinds(&first_deactivate).is_empty());
         assert_eq!(
             operations_on(&first_deactivate, 1),
-            [OpKind::WithdrawWorkerMedia, OpKind::WithdrawReceivers]
+            [OpKind::WithdrawReceivers]
         );
 
         let second_deactivate = lifecycle.deactivate(
@@ -4560,7 +4452,7 @@ mod tests {
             Instant::now(),
         );
         assert!(effect_kinds(&second_deactivate).is_empty());
-        assert!(!operations_on(&second_deactivate, 1).contains(&OpKind::WithdrawWorkerMedia));
+        assert!(operations_on(&second_deactivate, 1).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4686,16 +4578,8 @@ mod tests {
             );
 
             for shard in [1_usize, 2] {
-                let shard_active = (2_u8..=5).any(|candidate| {
-                    let candidate_shard = if candidate <= 3 { 1 } else { 2 };
-                    candidate_shard == shard && active.contains(&participant(candidate))
-                });
                 let destination = destination(&lifecycle, identity, shard);
                 assert!(destination.link_endpoint.is_none());
-                assert_eq!(
-                    destination.worker_interest.map(|origin| origin.shard),
-                    shard_active.then_some(ShardId::new(0))
-                );
             }
             assert_internal_invariants(&lifecycle, &registry);
         }
@@ -4770,10 +4654,6 @@ mod tests {
                 .unwrap();
             let shard = usize::from(subscriber - 1);
             let remote = destination(&lifecycle, identity, shard);
-            assert_eq!(
-                remote.worker_interest.map(|origin| origin.shard),
-                Some(ShardId::new(0))
-            );
             assert!(remote.link_endpoint.is_none());
             assert!(forward_install_on(&outcome, shard).is_none());
             assert_internal_invariants(&lifecycle, &registry);
@@ -4781,7 +4661,7 @@ mod tests {
     }
 
     #[test]
-    fn teardown_clears_the_view_before_retiring_worker_media() {
+    fn teardown_withdraws_receivers_before_ending_the_mirror() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (_identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -4808,15 +4688,11 @@ mod tests {
             .iter()
             .position(|kind| *kind == OpKind::WithdrawReceivers)
             .unwrap();
-        let retire = ops
-            .iter()
-            .position(|kind| *kind == OpKind::WithdrawWorkerMedia)
-            .unwrap();
         let remove = ops
             .iter()
             .position(|kind| *kind == OpKind::RemoveRuntime)
             .unwrap();
-        assert!(clear < retire && retire < remove);
+        assert!(clear < remove);
     }
 
     #[test]

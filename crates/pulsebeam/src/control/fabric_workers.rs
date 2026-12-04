@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, btree_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     num::NonZeroU64,
 };
 
@@ -13,7 +13,7 @@ use crate::{
         WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
         local::Emission,
     },
-    shard_update::{PublicationSource, ShardUpdateOp},
+    shard_update::{PublicationSource, ReceiverChange, ReceiverUpdate, ShardUpdateOp},
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
@@ -67,7 +67,13 @@ struct PublisherHolders {
     retry_desired: bool,
 }
 
+struct WorkerDemand {
+    origin: ShardId,
+    receivers: BTreeMap<ShardId, HashSet<ConnectionId>>,
+}
+
 pub(super) struct FabricWorkers {
+    demand: HashMap<PublicationSource, WorkerDemand>,
     mesh: MediaMesh,
     workers: Vec<usize>,
     groups: BTreeMap<GroupKey, Group>,
@@ -87,12 +93,95 @@ impl FabricWorkers {
             workers,
             groups: BTreeMap::new(),
             bindings: HashMap::new(),
+            demand: HashMap::new(),
             holders: HashMap::new(),
             holder_limit: MAX_LIFETIMES_PER_PUBLISHER,
         }
     }
 
-    pub(super) fn prepare_demand(
+    pub(super) fn reconcile_demand<'a>(
+        &mut self,
+        source: PublicationSource,
+        installed: Option<(ShardId, MediaOffers)>,
+        updates: impl Iterator<Item = (ShardId, &'a ReceiverUpdate)>,
+    ) -> Vec<(ShardId, ShardUpdateOp)> {
+        let mut operations = Vec::new();
+        let previous = self.demand.remove(&source);
+        let Some((origin, offers)) = installed else {
+            if let Some(previous) = previous {
+                for shard in previous
+                    .receivers
+                    .into_keys()
+                    .filter(|&shard| shard != previous.origin)
+                {
+                    self.retire_demand(source, previous.origin, shard, &mut operations);
+                }
+            }
+            return operations;
+        };
+        let mut receivers = previous.map_or_else(BTreeMap::new, |previous| {
+            if origin != previous.origin {
+                for &shard in previous
+                    .receivers
+                    .keys()
+                    .filter(|&&shard| shard != previous.origin)
+                {
+                    self.retire_demand(source, previous.origin, shard, &mut operations);
+                }
+            }
+            previous.receivers
+        });
+        for (shard, update) in updates {
+            debug_assert_eq!(update.source, source);
+            if update.receiver_changes.is_empty() {
+                continue;
+            }
+            let connections = receivers.entry(shard).or_default();
+            let was_active = !connections.is_empty();
+            for change in &update.receiver_changes {
+                match *change {
+                    ReceiverChange::Install(connection) => {
+                        connections.insert(connection);
+                    }
+                    ReceiverChange::Withdraw(connection) => {
+                        connections.remove(&connection);
+                    }
+                }
+            }
+            if connections.is_empty() {
+                receivers.remove(&shard);
+                if was_active && shard != origin {
+                    self.retire_demand(source, origin, shard, &mut operations);
+                }
+            }
+        }
+        for &shard in receivers.keys().filter(|&&shard| shard != origin) {
+            operations.extend(self.prepare_demand(source, origin, shard, offers.clone()));
+        }
+        if !receivers.is_empty() {
+            self.demand
+                .insert(source, WorkerDemand { origin, receivers });
+        }
+        operations
+    }
+
+    fn retire_demand(
+        &mut self,
+        source: PublicationSource,
+        origin: ShardId,
+        shard: ShardId,
+        operations: &mut Vec<(ShardId, ShardUpdateOp)>,
+    ) {
+        for retirement in self.retire(shard, origin, source) {
+            operations.push((
+                origin,
+                ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
+            ));
+            operations.push((shard, ShardUpdateOp::RetireWorkerMediaReceiver(retirement)));
+        }
+    }
+
+    fn prepare_demand(
         &mut self,
         source: PublicationSource,
         origin: ShardId,
@@ -395,6 +484,90 @@ mod tests {
     use super::*;
     use crate::{entity::TrackKind, route::fabric::WorkerMediaOwner};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn installed_source_joins_retained_receivers_until_the_last_reason_is_withdrawn() {
+        let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let mut workers = FabricWorkers::new(mesh, vec![0, 0]);
+        let publisher = ConnectionId::new();
+        let source = PublicationSource {
+            publication: publisher.fixture_publication(TrackKind::Data, "demand"),
+            publisher,
+        };
+        let origin = ShardId::new(0);
+        let destination = ShardId::new(1);
+        let first = ConnectionId::new();
+        let second = ConnectionId::new();
+        let update = |receiver_changes| ReceiverUpdate {
+            source,
+            receiver_changes,
+            remote_demand_change: None,
+        };
+        let admit = update(vec![
+            ReceiverChange::Install(first),
+            ReceiverChange::Install(second),
+        ]);
+        assert!(
+            workers
+                .reconcile_demand(
+                    source,
+                    Some((origin, MediaOffers::new())),
+                    [(destination, &admit)].into_iter()
+                )
+                .is_empty()
+        );
+
+        let mut offers = MediaOffers::new();
+        offers.push(MediaOffer {
+            incarnation: NonZeroU64::MIN,
+            encoding: None,
+            emission: Emission::data(false),
+            policy: MediaPolicy::Unsequenced,
+        });
+        let installed = Some((origin, offers));
+        let staged = workers.reconcile_demand(source, installed.clone(), std::iter::empty());
+        let [(shard, ShardUpdateOp::InstallWorkerMediaSender { control, .. })] = staged.as_slice()
+        else {
+            panic!("retained receiver reasons should share one sender install");
+        };
+        assert_eq!(*shard, origin);
+        let remove = update(vec![ReceiverChange::Withdraw(first)]);
+        let remaining = workers.reconcile_demand(
+            source,
+            installed.clone(),
+            [(destination, &remove)].into_iter(),
+        );
+        let [(_, ShardUpdateOp::InstallWorkerMediaSender { control: same, .. })] =
+            remaining.as_slice()
+        else {
+            panic!("withdrawing one receiver must leave the other receiver's binding live");
+        };
+        assert!(same.cutoff.same_lifetime(&control.cutoff));
+        assert!(same.cutoff.is_live());
+
+        let remove = update(vec![ReceiverChange::Withdraw(second)]);
+        let retired = workers.reconcile_demand(
+            source,
+            installed.clone(),
+            [(destination, &remove)].into_iter(),
+        );
+        let [
+            (sender, ShardUpdateOp::RetireWorkerMediaSender(send)),
+            (receiver, ShardUpdateOp::RetireWorkerMediaReceiver(recv)),
+        ] = retired.as_slice()
+        else {
+            panic!("last receiver withdrawal must retire both owners");
+        };
+        assert_eq!((*sender, *receiver), (origin, destination));
+        assert!(send.cutoff.same_lifetime(&control.cutoff));
+        assert!(recv.cutoff.same_lifetime(&control.cutoff));
+        assert!(!control.cutoff.is_live());
+        assert!(
+            workers
+                .reconcile_demand(source, installed, [(destination, &remove)].into_iter())
+                .is_empty()
+        );
+    }
 
     #[test]
     fn withdrawn_worker_lifetime_retains_its_credit_until_both_owners_drain() {

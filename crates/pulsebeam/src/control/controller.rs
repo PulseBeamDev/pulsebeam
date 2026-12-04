@@ -3386,39 +3386,17 @@ impl ControllerActor {
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
                         TrackLifecycleOperation::EndMirror(holder) => holder.shard,
-                        TrackLifecycleOperation::WorkerReceiveDemand {
-                            shard,
-                            room,
-                            source,
-                        } => {
-                            let Some((origin, offers)) = self.lifecycle.worker_media_offers(
-                                *room,
-                                *source,
-                                &self.core.registry,
-                            ) else {
-                                continue;
-                            };
-                            if offers.is_empty() || origin == *shard {
-                                continue;
-                            }
-                            if let Some(touched) = affected.get_mut(origin.index()) {
-                                *touched = true;
-                            }
-                            *shard
-                        }
-                        TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } => {
-                            if let Some(touched) = affected.get_mut(origin.index()) {
-                                *touched = true;
-                            }
-                            *shard
-                        }
                     };
                     if let Some(touched) = affected.get_mut(target.index()) {
                         *touched = true;
                     }
                 }
             }
-            self.apply_track_lifecycle(outcome);
+            if admitted {
+                self.apply_track_lifecycle_recording(outcome, &mut affected);
+            } else {
+                self.apply_track_lifecycle(outcome);
+            }
         }
         if !admitted {
             if let Some(ready) = ordered {
@@ -3844,22 +3822,42 @@ impl ControllerActor {
     }
 
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
+        self.apply_track_lifecycle_recording(outcome, &mut []);
+    }
+
+    fn apply_track_lifecycle_recording(
+        &mut self,
+        outcome: TrackLifecycleOutcome,
+        affected: &mut [bool],
+    ) {
+        let mut worker_operations = match (self.fabric_workers.as_mut(), outcome.local_source) {
+            (Some(workers), Some((room, source))) => workers.reconcile_demand(
+                source,
+                self.lifecycle
+                    .worker_media_offers(room, source, &self.core.registry),
+                outcome
+                    .operations
+                    .iter()
+                    .filter_map(|operation| match operation {
+                        TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
+                            Some((*shard, update))
+                        }
+                        _ => None,
+                    }),
+            ),
+            _ => Vec::new(),
+        };
+        if let Some(workers) = self.fabric_workers.as_mut() {
+            for source in outcome.ended_sources {
+                worker_operations.extend(workers.reconcile_demand(
+                    source,
+                    None,
+                    std::iter::empty(),
+                ));
+            }
+        }
         for operation in outcome.operations {
             match operation {
-                TrackLifecycleOperation::WorkerReceiveDemand {
-                    shard,
-                    room,
-                    source,
-                } => {
-                    self.stage_worker_receive_demand(outcome.generation, shard, room, source);
-                }
-                TrackLifecycleOperation::WithdrawWorkerMedia {
-                    shard,
-                    origin,
-                    source,
-                } => {
-                    self.withdraw_worker_media(outcome.generation, shard, origin, source);
-                }
                 TrackLifecycleOperation::LinkEndpoint(change) => {
                     self.stage_link_endpoint(outcome.generation, change);
                 }
@@ -3911,6 +3909,12 @@ impl ControllerActor {
                 }
             }
         }
+        for (shard, operation) in worker_operations {
+            self.stage_update_at(shard, outcome.generation, operation);
+            if let Some(touched) = affected.get_mut(shard.index()) {
+                *touched = true;
+            }
+        }
     }
 
     fn retry_worker_media(&mut self, publisher: ConnectionId) {
@@ -3930,33 +3934,6 @@ impl ControllerActor {
         for source in sources {
             let outcome = self.lifecycle.reconcile(source, &self.core.registry, now);
             self.publish_track_lifecycle(outcome);
-        }
-    }
-
-    fn stage_worker_receive_demand(
-        &mut self,
-        generation: u64,
-        destination: ShardId,
-        room: ProjectRoomKey,
-        source: crate::shard_update::PublicationSource,
-    ) {
-        let Some(workers) = self.fabric_workers.as_mut() else {
-            return;
-        };
-        let Some((origin, offers)) =
-            self.lifecycle
-                .worker_media_offers(room, source, &self.core.registry)
-        else {
-            return;
-        };
-        if origin == destination {
-            return;
-        }
-        let operations: arrayvec::ArrayVec<_, { crate::track::MAX_SIMULCAST_LAYERS }> = workers
-            .prepare_demand(source, origin, destination, offers)
-            .collect();
-        for (shard, operation) in operations {
-            self.stage_update_at(shard, generation, operation);
         }
     }
 
@@ -3992,21 +3969,6 @@ impl ControllerActor {
             self.stage_worker_media_retirement(generation, retirement);
         }
         self.publish_staged();
-    }
-
-    fn withdraw_worker_media(
-        &mut self,
-        generation: u64,
-        shard: ShardId,
-        origin: ShardId,
-        source: crate::shard_update::PublicationSource,
-    ) {
-        let Some(workers) = self.fabric_workers.as_mut() else {
-            return;
-        };
-        for retirement in workers.retire(shard, origin, source) {
-            self.stage_worker_media_retirement(generation, retirement);
-        }
     }
 
     fn stage_worker_media_retirement(

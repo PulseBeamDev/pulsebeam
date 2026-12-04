@@ -309,7 +309,7 @@ impl PublicationResidence {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PublicationSource {
     pub publication: PublicationKey,
     pub publisher: ConnectionId,
