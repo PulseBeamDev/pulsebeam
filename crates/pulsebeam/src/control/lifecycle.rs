@@ -161,12 +161,10 @@ impl SourceDeliveries {
 }
 
 pub(super) enum TrackLifecycleOperation {
-    MediaRelation {
-        publisher: ConnectionId,
-        binding: crate::route::fabric::WorkerMediaRelation,
-        encoding: Option<RtpSourceEncoding>,
-        emission: Emission,
-        policy: super::fabric_workers::MediaPolicy,
+    WorkerReceiveDemand {
+        shard: ShardId,
+        room: ProjectRoomKey,
+        source: PublicationSource,
     },
     WithdrawWorkerMedia {
         shard: ShardId,
@@ -897,6 +895,52 @@ impl TrackLifecycle {
             return None;
         }
         Some(Self::bound_publisher(source.meta(), registry)?.shard_id)
+    }
+
+    pub(super) fn worker_media_offers(
+        &self,
+        room: ProjectRoomKey,
+        source: PublicationSource,
+        registry: &RoomRegistry,
+    ) -> Option<(ShardId, super::fabric_workers::MediaOffers)> {
+        use super::fabric_workers::{MediaOffer, MediaOffers, MediaPolicy};
+        let track = self.source_exact(room, source.publication)?;
+        let identity = TrackAncestry::from_track(track);
+        if PublicationSource::from(track) != source || self.ingress.contains_key(&identity) {
+            return None;
+        }
+        let shard = Self::bound_publisher(track.meta(), registry)?.shard_id;
+        let mut offers = MediaOffers::new();
+        match track {
+            Track::Data(data) => {
+                if let Some(incarnation) = data.fabric_source {
+                    offers.push(MediaOffer {
+                        incarnation,
+                        encoding: None,
+                        emission: Emission::data(data.record_dd),
+                        policy: match data.lane {
+                            crate::track::DataLane::Ordered => MediaPolicy::Ordered,
+                            _ => MediaPolicy::Unsequenced,
+                        },
+                    });
+                }
+            }
+            Track::Audio(_) | Track::Video(_) => {
+                offers.extend(
+                    self.local_rtp_sources
+                        .get(&identity)
+                        .into_iter()
+                        .flatten()
+                        .map(|rtp| MediaOffer {
+                            incarnation: rtp.incarnation,
+                            encoding: Some(rtp.encoding),
+                            emission: rtp.emission,
+                            policy: MediaPolicy::Rtp,
+                        }),
+                );
+            }
+        }
+        Some((shard, offers))
     }
 
     pub(super) fn network_publisher_anchor(
@@ -1785,20 +1829,7 @@ impl TrackLifecycle {
                 stager,
             )
         });
-        let data = match &desired.track {
-            Track::Data(data) => data
-                .fabric_source
-                .map(|incarnation| (incarnation, None, Emission::data(data.record_dd))),
-            _ => None,
-        };
-        let sources = self
-            .local_rtp_sources
-            .get(&identity)
-            .cloned()
-            .unwrap_or_default();
-        let rtp = sources
-            .iter()
-            .map(|source| (source.incarnation, Some(source.encoding), source.emission));
+        let source = PublicationSource::from(&desired.track);
         for shard in desired.candidate_remote_shards() {
             let destination = self
                 .placements
@@ -1832,32 +1863,13 @@ impl TrackLifecycle {
                     .operations
                     .push(TrackLifecycleOperation::InstallFeedback { shard, target });
             }
-            let Some(origin) = desired.origin.filter(|_| active.contains(&shard)) else {
-                continue;
-            };
-            for (incarnation, encoding, emission) in data.into_iter().chain(rtp.clone()) {
-                let binding = crate::route::fabric::WorkerMediaRelation {
-                    destination: shard,
-                    publication: identity.publication_id,
-                    origin: origin.shard,
-                    incarnation,
-                };
-                use super::fabric_workers::MediaPolicy;
-                let policy = match &desired.track {
-                    Track::Data(data) if data.lane == crate::track::DataLane::Ordered => {
-                        MediaPolicy::Ordered
-                    }
-                    Track::Data(_) => MediaPolicy::Unsequenced,
-                    _ => MediaPolicy::Rtp,
-                };
+            if desired.origin.is_some() && active.contains(&shard) {
                 stager
                     .operations
-                    .push(TrackLifecycleOperation::MediaRelation {
-                        publisher: origin.connection,
-                        binding,
-                        encoding,
-                        emission,
-                        policy,
+                    .push(TrackLifecycleOperation::WorkerReceiveDemand {
+                        shard,
+                        room: identity.room_id,
+                        source,
                     });
             }
         }
@@ -2312,7 +2324,7 @@ mod tests {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::WanTransit { .. }
-                | TrackLifecycleOperation::MediaRelation { .. }
+                | TrackLifecycleOperation::WorkerReceiveDemand { .. }
                 | TrackLifecycleOperation::InstallFeedback { .. } => {}
             }
         }
@@ -2889,7 +2901,7 @@ mod tests {
     }
 
     #[test]
-    fn rtp_shard_bindings_follow_committed_source_and_destination_plan() {
+    fn receiver_demand_and_installed_rtp_source_are_separate_facts() {
         use pulsebeam_core::fabric::Profile;
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
@@ -2897,6 +2909,7 @@ mod tests {
         meta.connection_id = connection;
         let track = Track::audio(meta);
         let identity = TrackAncestry::from_track(&track);
+        let source = PublicationSource::from(&track);
         let now = Instant::now();
         lifecycle.publish(track, &registry, now).unwrap();
         let anchor = |lifecycle: &TrackLifecycle| {
@@ -2919,23 +2932,28 @@ mod tests {
             &registry,
             now,
         );
-        let fabric_ops = |outcome: &TrackLifecycleOutcome| {
+        let demanded = |outcome: &TrackLifecycleOutcome| {
             outcome
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::MediaRelation {
-                        binding, emission, ..
-                    } => {
-                        assert_eq!(emission.profile(), Profile::Opus);
-                        Some([(binding.destination, *binding), (binding.origin, *binding)])
-                    }
+                    TrackLifecycleOperation::WorkerReceiveDemand {
+                        shard,
+                        room,
+                        source,
+                    } => Some((*shard, *room, *source)),
                     _ => None,
                 })
-                .flatten()
                 .collect::<Vec<_>>()
         };
-        assert!(fabric_ops(&unqualified).is_empty());
+        assert_eq!(demanded(&unqualified), [(ShardId::new(1), room(1), source)]);
+        assert!(
+            lifecycle
+                .worker_media_offers(room(1), source, &registry)
+                .unwrap()
+                .1
+                .is_empty()
+        );
         let meta = lifecycle.topology.track(identity).unwrap().meta().clone();
         let incarnation = std::num::NonZeroU64::new(27).unwrap();
         let encoding = RtpSourceEncoding {
@@ -2978,15 +2996,25 @@ mod tests {
                 }
             ))
         );
-        let binding = crate::route::fabric::WorkerMediaRelation {
-            destination: ShardId::new(1),
-            publication: identity.publication_id,
-            origin: ShardId::new(0),
-            incarnation,
+        assert_eq!(demanded(&qualified), demanded(&unqualified));
+        let (origin, offers) = lifecycle
+            .worker_media_offers(room(1), source, &registry)
+            .unwrap();
+        assert_eq!(origin, ShardId::new(0));
+        let [offer] = offers.as_slice() else {
+            panic!("expected only the committed source");
         };
-        assert_eq!(
-            fabric_ops(&qualified),
-            [(ShardId::new(1), binding), (ShardId::new(0), binding)]
+        assert_eq!(offer.incarnation, incarnation);
+        assert_eq!(offer.encoding, Some(encoding));
+        assert_eq!(offer.emission, emission(Profile::Opus));
+        let another_publisher = PublicationSource {
+            publisher: ConnectionId::new(),
+            ..source
+        };
+        assert!(
+            lifecycle
+                .worker_media_offers(room(1), another_publisher, &registry)
+                .is_none()
         );
         assert!(
             lifecycle

@@ -13,6 +13,7 @@ use crate::{
         WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
         local::Emission,
     },
+    shard_update::{PublicationSource, ShardUpdateOp},
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
@@ -28,6 +29,17 @@ pub(super) enum MediaPolicy {
     Rtp,
     Ordered,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct MediaOffer {
+    pub(super) incarnation: NonZeroU64,
+    pub(super) encoding: Option<RtpSourceEncoding>,
+    pub(super) emission: Emission,
+    pub(super) policy: MediaPolicy,
+}
+
+pub(super) type MediaOffers =
+    arrayvec::ArrayVec<MediaOffer, { crate::track::MAX_SIMULCAST_LAYERS }>;
 
 struct Group {
     route: PreparedMediaGroup,
@@ -78,6 +90,42 @@ impl FabricWorkers {
             holders: HashMap::new(),
             holder_limit: MAX_LIFETIMES_PER_PUBLISHER,
         }
+    }
+
+    pub(super) fn prepare_demand(
+        &mut self,
+        source: PublicationSource,
+        origin: ShardId,
+        destination: ShardId,
+        offers: MediaOffers,
+    ) -> impl Iterator<Item = (ShardId, ShardUpdateOp)> + '_ {
+        offers.into_iter().filter_map(move |offer| {
+            let binding = WorkerMediaRelation {
+                publication: source.publication,
+                origin,
+                destination,
+                incarnation: offer.incarnation,
+            };
+            let (group, control) = self.prepare(
+                source.publisher,
+                binding,
+                offer.policy,
+                offer.encoding,
+                offer.emission,
+            )?;
+            Some(if let Some(receiver) = self.receiver_install(binding) {
+                (destination, receiver)
+            } else {
+                (
+                    origin,
+                    ShardUpdateOp::InstallWorkerMediaSender {
+                        binding,
+                        group,
+                        control,
+                    },
+                )
+            })
+        })
     }
 
     pub(super) fn prepare(
@@ -351,15 +399,48 @@ mod tests {
             origin: ShardId::new(0),
             incarnation: NonZeroU64::MIN,
         };
-        let (_group, first) = workers
-            .prepare(
-                publisher,
-                relation,
-                MediaPolicy::Unsequenced,
-                None,
-                Emission::data(false),
-            )
-            .unwrap();
+        let source = PublicationSource {
+            publication: relation.publication,
+            publisher,
+        };
+        assert!(
+            workers
+                .prepare_demand(
+                    source,
+                    relation.origin,
+                    relation.destination,
+                    MediaOffers::new()
+                )
+                .next()
+                .is_none()
+        );
+        let mut offers = MediaOffers::new();
+        offers.push(MediaOffer {
+            incarnation: relation.incarnation,
+            encoding: None,
+            emission: Emission::data(false),
+            policy: MediaPolicy::Unsequenced,
+        });
+        let first_install = {
+            let mut installs =
+                workers.prepare_demand(source, relation.origin, relation.destination, offers);
+            let first = installs.next();
+            assert!(installs.next().is_none());
+            first
+        };
+        let Some((
+            shard,
+            ShardUpdateOp::InstallWorkerMediaSender {
+                binding,
+                control: first,
+                ..
+            },
+        )) = first_install
+        else {
+            panic!("expected one sender install from a matching demand and source offer");
+        };
+        assert_eq!(shard, relation.origin);
+        assert_eq!(binding, relation);
         let retired = workers
             .retire(relation.destination, relation.origin, relation.publication)
             .pop()

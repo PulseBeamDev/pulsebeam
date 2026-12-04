@@ -581,12 +581,11 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 | TrackLifecycleOperation::EndLocalPublication { shard, .. }
                 | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                 | TrackLifecycleOperation::InstallFeedback { shard, .. }
-                | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
+                | TrackLifecycleOperation::ParticipantEffect { shard, .. }
+                | TrackLifecycleOperation::WorkerReceiveDemand { shard, .. } =>
                     *shard != ShardId::new(1),
                 TrackLifecycleOperation::LinkEndpoint(change) => change.shard() != ShardId::new(1),
                 TrackLifecycleOperation::EndMirror(holder) => holder.shard != ShardId::new(1),
-                TrackLifecycleOperation::MediaRelation { binding, .. } =>
-                    binding.destination != ShardId::new(1) && binding.origin != ShardId::new(1),
                 TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } =>
                     *shard != ShardId::new(1) && *origin != ShardId::new(1),
             }));

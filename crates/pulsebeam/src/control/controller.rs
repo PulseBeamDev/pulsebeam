@@ -3386,11 +3386,25 @@ impl ControllerActor {
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
                         TrackLifecycleOperation::EndMirror(holder) => holder.shard,
-                        TrackLifecycleOperation::MediaRelation { binding, .. } => {
-                            if let Some(touched) = affected.get_mut(binding.destination.index()) {
+                        TrackLifecycleOperation::WorkerReceiveDemand {
+                            shard,
+                            room,
+                            source,
+                        } => {
+                            let Some((origin, offers)) = self.lifecycle.worker_media_offers(
+                                *room,
+                                *source,
+                                &self.core.registry,
+                            ) else {
+                                continue;
+                            };
+                            if offers.is_empty() || origin == *shard {
+                                continue;
+                            }
+                            if let Some(touched) = affected.get_mut(origin.index()) {
                                 *touched = true;
                             }
-                            binding.origin
+                            *shard
                         }
                         TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } => {
                             if let Some(touched) = affected.get_mut(origin.index()) {
@@ -3832,21 +3846,12 @@ impl ControllerActor {
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         for operation in outcome.operations {
             match operation {
-                TrackLifecycleOperation::MediaRelation {
-                    publisher,
-                    binding,
-                    encoding,
-                    emission,
-                    policy,
+                TrackLifecycleOperation::WorkerReceiveDemand {
+                    shard,
+                    room,
+                    source,
                 } => {
-                    self.stage_worker_media_relation(
-                        outcome.generation,
-                        publisher,
-                        binding,
-                        encoding,
-                        emission,
-                        policy,
-                    );
+                    self.stage_worker_receive_demand(outcome.generation, shard, room, source);
                 }
                 TrackLifecycleOperation::WithdrawWorkerMedia {
                     shard,
@@ -3928,37 +3933,31 @@ impl ControllerActor {
         }
     }
 
-    fn stage_worker_media_relation(
+    fn stage_worker_receive_demand(
         &mut self,
         generation: u64,
-        publisher: ConnectionId,
-        binding: crate::route::fabric::WorkerMediaRelation,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        emission: crate::route::fabric::local::Emission,
-        policy: super::fabric_workers::MediaPolicy,
+        destination: ShardId,
+        room: ProjectRoomKey,
+        source: crate::shard_update::PublicationSource,
     ) {
-        use crate::shard_update::ShardUpdateOp;
         let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
-        let Some((group, control)) =
-            workers.prepare(publisher, binding, policy, encoding, emission)
+        let Some((origin, offers)) =
+            self.lifecycle
+                .worker_media_offers(room, source, &self.core.registry)
         else {
             return;
         };
-        if let Some(receiver) = workers.receiver_install(binding) {
-            self.stage_update_at(binding.destination, generation, receiver);
+        if origin == destination {
             return;
         }
-        self.stage_update_at(
-            binding.origin,
-            generation,
-            ShardUpdateOp::InstallWorkerMediaSender {
-                binding,
-                group,
-                control,
-            },
-        );
+        let operations: arrayvec::ArrayVec<_, { crate::track::MAX_SIMULCAST_LAYERS }> = workers
+            .prepare_demand(source, origin, destination, offers)
+            .collect();
+        for (shard, operation) in operations {
+            self.stage_update_at(shard, generation, operation);
+        }
     }
 
     fn apply_worker_media_install(
