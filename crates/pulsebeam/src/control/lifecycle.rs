@@ -112,9 +112,9 @@ impl TrackDestination {
 }
 
 pub(super) enum TrackLifecycleOperation {
-    RtpRelation {
+    MediaRelation {
         binding: crate::route::fabric::ShardBinding,
-        encoding: RtpSourceEncoding,
+        encoding: Option<RtpSourceEncoding>,
         emission: Emission,
     },
     Update {
@@ -1842,10 +1842,11 @@ impl TrackLifecycle {
                     origin: origin.shard,
                     incarnation,
                 };
-                if let Some(encoding) = encoding {
+                if !matches!(&desired.track, Track::Data(data) if data.lane == crate::track::DataLane::Ordered)
+                {
                     stager
                         .operations
-                        .push(TrackLifecycleOperation::RtpRelation {
+                        .push(TrackLifecycleOperation::MediaRelation {
                             binding,
                             encoding,
                             emission,
@@ -2299,7 +2300,7 @@ mod tests {
                     ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
                     _ => {}
                 },
-                TrackLifecycleOperation::RtpRelation { .. } => {}
+                TrackLifecycleOperation::MediaRelation { .. } => {}
             }
         }
         kinds
@@ -2855,7 +2856,7 @@ mod tests {
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::RtpRelation {
+                    TrackLifecycleOperation::MediaRelation {
                         binding, emission, ..
                     } => {
                         assert_eq!(emission.profile(), Profile::Opus);

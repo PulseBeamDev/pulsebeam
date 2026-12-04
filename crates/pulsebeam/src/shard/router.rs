@@ -321,7 +321,7 @@ enum FabricIngress {
         data: Option<Box<DataPublisher>>,
         refresh: Option<FabricRefresh>,
         destinations: BTreeMap<ChildPort, ShardFabricDestination>,
-        rtp_groups: BTreeMap<Option<Replica>, WorkerRtpGroup>,
+        worker_groups: BTreeMap<Option<Replica>, WorkerMediaGroup>,
         publisher_sends: Vec<PublisherHop>,
         data_expectations: Option<Box<HopExpectations<(), CompiledPublisherSend>>>,
     },
@@ -418,12 +418,12 @@ impl Drop for PublisherHop {
     }
 }
 
-struct WorkerRtpGroup {
-    bindings: BTreeMap<NodeRouteAddress, FeedbackRegistration>,
-    remote: Option<Box<WorkerRtpSend>>,
+struct WorkerMediaGroup {
+    bindings: BTreeMap<NodeRouteAddress, Option<FeedbackRegistration>>,
+    remote: Option<Box<WorkerMediaSend>>,
 }
 
-struct WorkerRtpSend {
+struct WorkerMediaSend {
     route: PreparedMediaGroup,
     admissions: LiveAdmissions,
 }
@@ -751,7 +751,7 @@ impl ShardRuntime {
                 incarnation,
                 data: None,
                 destinations: BTreeMap::new(),
-                rtp_groups: BTreeMap::new(),
+                worker_groups: BTreeMap::new(),
                 publisher_sends: Vec::new(),
                 data_expectations: None,
                 refresh: refresh_ssrc.map(|primary_ssrc| FabricRefresh {
@@ -894,11 +894,11 @@ impl ShardRuntime {
         Some(())
     }
 
-    pub(super) fn bind_worker_rtp_sender(
+    pub(super) fn bind_worker_media_sender(
         &mut self,
         binding: ShardBinding,
         prepared: Option<&PreparedMediaGroup>,
-        feedback: &PreparedFeedback,
+        feedback: Option<&PreparedFeedback>,
         plan: &InstalledTrackPlan,
     ) -> Option<()> {
         if binding.origin != self.shard_id
@@ -907,34 +907,45 @@ impl ShardRuntime {
                 .iter()
                 .any(|route| route.address == binding.destination)
             || prepared.is_some_and(|route| route.replica().source() != binding.incarnation)
-            || feedback.source() != binding.incarnation
+            || feedback.is_some_and(|route| route.source() != binding.incarnation)
         {
             return None;
         }
         let source =
             self.fabric_source_for_incarnation(binding.publication, binding.incarnation)?;
         let bound = self.fabric_sources.get_mut(source)?;
-        let FabricIngress::Publisher { rtp_groups, .. } = &mut bound.ingress else {
+        if feedback.is_none()
+            != (bound.fanout.read().emission().profile() == pulsebeam_core::fabric::Profile::Data)
+        {
+            return None;
+        }
+        let FabricIngress::Publisher { worker_groups, .. } = &mut bound.ingress else {
             return None;
         };
-        let group = rtp_groups
+        let group = worker_groups
             .entry(prepared.map(PreparedMediaGroup::replica))
-            .or_insert_with(|| WorkerRtpGroup {
+            .or_insert_with(|| WorkerMediaGroup {
                 bindings: BTreeMap::new(),
                 remote: prepared.map(|route| {
-                    Box::new(WorkerRtpSend {
+                    Box::new(WorkerMediaSend {
                         route: route.clone(),
                         admissions: LiveAdmissions::default(),
                     })
                 }),
             });
         if let Some(installed) = group.bindings.get(&binding.destination) {
-            return (installed.id() == feedback.id()).then_some(());
+            return (installed.as_ref().map(FeedbackRegistration::id)
+                == feedback.map(PreparedFeedback::id))
+            .then_some(());
         }
-        let registration =
-            bound
-                .fanout
-                .register_feedback(feedback, &self.ready_feedback, source)?;
+        let registration = match feedback {
+            Some(feedback) => Some(bound.fanout.register_feedback(
+                feedback,
+                &self.ready_feedback,
+                source,
+            )?),
+            None => None,
+        };
         group.bindings.insert(binding.destination, registration);
         Some(())
     }
@@ -999,30 +1010,31 @@ impl ShardRuntime {
         )
     }
 
-    pub(super) fn install_worker_rtp_receiver(
+    pub(super) fn install_worker_media_receiver(
         &mut self,
         binding: ShardBinding,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: Emission,
         replica: Option<Replica>,
-        feedback: &PreparedFeedback,
+        feedback: Option<&PreparedFeedback>,
         plan: &InstalledTrackPlan,
     ) -> Option<FabricSourceHandle> {
         if replica.is_some_and(|replica| replica.source() != binding.incarnation)
-            || feedback.source() != binding.incarnation
+            || feedback.is_some_and(|route| route.source() != binding.incarnation)
+            || feedback.is_none() != (emission.profile() == pulsebeam_core::fabric::Profile::Data)
         {
             return None;
         }
         self.install_intra_node_source(
             binding,
-            Some(encoding),
+            encoding,
             emission,
             plan,
             replica.map_or(
                 IntraNodeRetention::SharedLocal,
                 IntraNodeRetention::WorkerReplica,
             ),
-            Some(feedback),
+            feedback,
         )
     }
 
@@ -2087,14 +2099,14 @@ impl ShardRuntime {
             }
             if let FabricIngress::Publisher {
                 destinations,
-                rtp_groups,
+                worker_groups,
                 ..
             } = &mut source.ingress
             {
                 destinations.retain(|_, destination| {
                     plan.is_some_and(|plan| plan.remote.contains(&destination.route))
                 });
-                rtp_groups.retain(|_, group| {
+                worker_groups.retain(|_, group| {
                     group.bindings.retain(|address, _| {
                         plan.is_some_and(|plan| {
                             plan.remote.iter().any(|route| route.address == *address)
@@ -3020,14 +3032,14 @@ impl ShardRuntime {
     ) {
         let FabricIngress::Publisher {
             destinations,
-            rtp_groups,
+            worker_groups,
             publisher_sends,
             ..
         } = &mut bound.ingress
         else {
             return;
         };
-        if (!destinations.is_empty() || !rtp_groups.is_empty() || !publisher_sends.is_empty())
+        if (!destinations.is_empty() || !worker_groups.is_empty() || !publisher_sends.is_empty())
             && let Some(frozen) = bound.fanout.read().transit(sequence, hops)
         {
             for (&port, destination) in destinations {
@@ -3056,7 +3068,7 @@ impl ShardRuntime {
                 });
                 report.record(outcome);
             }
-            for group in rtp_groups.values_mut() {
+            for group in worker_groups.values_mut() {
                 if let Some(remote) = &mut group.remote {
                     report.record(remote.route.offer(now, &mut remote.admissions, &frozen));
                 }

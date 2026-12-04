@@ -317,8 +317,8 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         ShardUpdateOp::InstallShardFabricSource { .. }
         | ShardUpdateOp::BindShardFabricDestination { .. }
         | ShardUpdateOp::SetShardDataReceiver { .. }
-        | ShardUpdateOp::InstallWorkerRtpReceiver { .. }
-        | ShardUpdateOp::InstallWorkerRtpSender { .. } => LifecyclePhase::Binding,
+        | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
+        | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::RetireRoute { .. }
         | ShardUpdateOp::RetireTransport { .. }
         | ShardUpdateOp::RemoveParticipant { .. }

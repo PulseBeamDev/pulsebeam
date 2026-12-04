@@ -16,7 +16,7 @@ struct Group {
 
 struct Binding {
     group: Option<GroupKey>,
-    feedback: PreparedFeedback,
+    feedback: Option<PreparedFeedback>,
 }
 
 pub(super) struct FabricWorkers {
@@ -39,7 +39,8 @@ impl FabricWorkers {
     pub(super) fn prepare(
         &mut self,
         binding: ShardBinding,
-    ) -> Option<(Option<PreparedMediaGroup>, PreparedFeedback)> {
+        needs_feedback: bool,
+    ) -> Option<(Option<PreparedMediaGroup>, Option<PreparedFeedback>)> {
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.shard().index())?;
         let installed = match self
@@ -50,7 +51,11 @@ impl FabricWorkers {
         {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let feedback = self.mesh.prepare_feedback(origin, binding.incarnation)?;
+                let feedback = if needs_feedback {
+                    Some(self.mesh.prepare_feedback(origin, binding.incarnation)?)
+                } else {
+                    None
+                };
                 let group = if worker == origin {
                     None
                 } else {
@@ -72,7 +77,8 @@ impl FabricWorkers {
             .group
             .and_then(|key| self.groups.get(&key))
             .map(|group| group.route.clone());
-        Some((route, installed.feedback.clone()))
+        (installed.feedback.is_some() == needs_feedback)
+            .then(|| (route, installed.feedback.clone()))
     }
 
     pub(super) fn retire(&mut self, address: NodeRouteAddress) {

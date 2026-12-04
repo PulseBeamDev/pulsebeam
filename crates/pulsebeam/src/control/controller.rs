@@ -3341,7 +3341,7 @@ impl ControllerActor {
                         TrackLifecycleOperation::Update { shard, .. }
                         | TrackLifecycleOperation::Plans { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
-                        TrackLifecycleOperation::RtpRelation { binding, .. } => {
+                        TrackLifecycleOperation::MediaRelation { binding, .. } => {
                             if let Some(touched) =
                                 affected.get_mut(binding.destination.shard().index())
                             {
@@ -3778,12 +3778,17 @@ impl ControllerActor {
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         for operation in outcome.operations {
             match operation {
-                TrackLifecycleOperation::RtpRelation {
+                TrackLifecycleOperation::MediaRelation {
                     binding,
                     encoding,
                     emission,
                 } => {
-                    self.stage_worker_rtp_relation(outcome.generation, binding, encoding, emission);
+                    self.stage_worker_media_relation(
+                        outcome.generation,
+                        binding,
+                        encoding,
+                        emission,
+                    );
                 }
                 TrackLifecycleOperation::Update {
                     shard,
@@ -3805,26 +3810,29 @@ impl ControllerActor {
         }
     }
 
-    fn stage_worker_rtp_relation(
+    fn stage_worker_media_relation(
         &mut self,
         generation: u64,
         binding: crate::route::fabric::ShardBinding,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
     ) {
         use crate::shard_update::ShardUpdateOp;
         let Some((group, feedback)) = self
             .fabric_workers
             .as_mut()
-            .and_then(|workers| workers.prepare(binding))
+            .and_then(|workers| workers.prepare(binding, encoding.is_some()))
         else {
-            debug_assert!(cfg!(test), "RTP relationship must target attached workers");
+            debug_assert!(
+                cfg!(test),
+                "media relationship must target attached workers"
+            );
             return;
         };
         self.stage_update_at(
             binding.destination.shard(),
             generation,
-            ShardUpdateOp::InstallWorkerRtpReceiver {
+            ShardUpdateOp::InstallWorkerMediaReceiver {
                 binding,
                 encoding,
                 emission,
@@ -3836,7 +3844,7 @@ impl ControllerActor {
         self.stage_update_at(
             binding.origin,
             generation,
-            ShardUpdateOp::InstallWorkerRtpSender {
+            ShardUpdateOp::InstallWorkerMediaSender {
                 binding,
                 group,
                 feedback,

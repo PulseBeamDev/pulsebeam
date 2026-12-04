@@ -184,10 +184,6 @@ impl WorkerMedia {
         if installed.emission != emission || !installed.subscribers.insert(space) {
             return None;
         }
-        installed
-            .state
-            .borrow_mut()
-            .attach_ordered_projection(space);
         Some(ResidentSource {
             owner: self.clone(),
             residence,
@@ -199,12 +195,9 @@ impl WorkerMedia {
     fn install(
         &self,
         residence: Residence,
-        mut fanout: SourceFanout,
+        fanout: SourceFanout,
         space: Option<SubscriberSpace>,
     ) -> ResidentSource {
-        if let Some(space) = space {
-            fanout.attach_ordered_projection(space);
-        }
         let emission = fanout.emission();
         let state = Rc::new(RefCell::new(fanout));
         let replaced = self.0.borrow_mut().insert(
@@ -274,6 +267,10 @@ impl ResidentSource {
             return false;
         }
         installed.ordered_ports.insert(port.id(), space);
+        installed
+            .state
+            .borrow_mut()
+            .attach_ordered_projection(space);
         true
     }
 

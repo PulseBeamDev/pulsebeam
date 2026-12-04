@@ -3326,7 +3326,7 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
             }
-            crate::shard_update::ShardUpdateOp::InstallWorkerRtpReceiver {
+            crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
                 binding,
                 encoding,
                 emission,
@@ -3337,16 +3337,22 @@ impl ShardExecution {
                     && let Some(plan) = self.plans.get(track)
                     && self
                         .runtime
-                        .install_worker_rtp_receiver(
-                            *binding, *encoding, *emission, *replica, feedback, plan,
+                        .install_worker_media_receiver(
+                            *binding,
+                            *encoding,
+                            *emission,
+                            *replica,
+                            feedback.as_ref(),
+                            plan,
                         )
                         .is_some()
-                    && Self::local_rtp_profile_enabled(emission.profile())
+                    && (emission.profile() == Profile::Data
+                        || Self::local_rtp_profile_enabled(emission.profile()))
                 {
                     self.wake_installed_fabric_receivers(track, binding.publication);
                 }
             }
-            crate::shard_update::ShardUpdateOp::InstallWorkerRtpSender {
+            crate::shard_update::ShardUpdateOp::InstallWorkerMediaSender {
                 binding,
                 group,
                 feedback,
@@ -3354,10 +3360,10 @@ impl ShardExecution {
                 if let Some(track) = self.runtime.track_handle(binding.publication)
                     && let Some(plan) = self.plans.get(track)
                 {
-                    let _ = self.runtime.bind_worker_rtp_sender(
+                    let _ = self.runtime.bind_worker_media_sender(
                         *binding,
                         group.as_ref(),
-                        feedback,
+                        feedback.as_ref(),
                         plan,
                     );
                 }
