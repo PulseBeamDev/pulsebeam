@@ -72,22 +72,26 @@ struct RoomTrackTopology {
     catalog_version: u64,
     tracks: HashMap<PublicationKey, Track>,
     by_incarnation: HashMap<(ParticipantId, ConnectionId), HashSet<PublicationKey>>,
-    membership: Membership<PublicationKey, Subscriber, ParticipantId, TrackKind>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TrackTopology {
     catalog_version: u64,
-    publication_ids: HashSet<PublicationKey>,
     named: NamedTracks,
     rooms: HashMap<ProjectRoomKey, RoomTrackTopology>,
+    membership: Membership<ProjectRoomKey, PublicationKey, Subscriber, ParticipantId, TrackKind>,
 }
 
 impl TrackTopology {
     pub(crate) fn publish(&mut self, track: Track) -> Option<TrackAncestry> {
         let identity = TrackAncestry::from_track(&track);
-        // Link plans and shard runtimes use the publication key without room scope.
-        if !self.publication_ids.insert(identity.publication_id) {
+        if !self.membership.publish(
+            identity.room_id,
+            identity.publication_id,
+            identity.publisher,
+            identity.kind(),
+            track.publication_label(),
+        ) {
             return None;
         }
         if let Some(name) = named_track(&track) {
@@ -102,13 +106,6 @@ impl TrackTopology {
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
         room.catalog_version = self.catalog_version;
-        let inserted = room.membership.publish(
-            identity.publication_id,
-            identity.publisher,
-            identity.kind(),
-            track.publication_label(),
-        );
-        debug_assert!(inserted);
         let indexed = room
             .by_incarnation
             .entry((identity.publisher, track.meta().connection_id))
@@ -125,7 +122,6 @@ impl TrackTopology {
             return None;
         }
         let track = room.tracks.remove(&identity.publication_id)?;
-        self.publication_ids.remove(&identity.publication_id);
         if let Some(name) = named_track(&track) {
             let removed =
                 self.named
@@ -143,7 +139,7 @@ impl TrackTopology {
             identity.publication_id,
         );
         debug_assert!(removed);
-        room.membership.unpublish(identity.publication_id);
+        self.membership.unpublish(identity.publication_id);
         Some(track)
     }
 
@@ -202,9 +198,7 @@ impl TrackTopology {
     }
 
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
-        self.rooms
-            .get(&room)
-            .is_some_and(|room| room.membership.has_declarations())
+        self.membership.has_declarations(room)
     }
 
     pub(crate) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
@@ -215,14 +209,9 @@ impl TrackTopology {
         &self,
         endpoint: EndpointKey,
     ) -> impl Iterator<Item = &Track> {
-        self.rooms
-            .get(&endpoint.room)
-            .into_iter()
-            .flat_map(move |room| {
-                room.membership
-                    .published_by(endpoint.participant)
-                    .filter_map(|id| room.tracks.get(&id))
-            })
+        self.membership
+            .published_by(endpoint.room, endpoint.participant)
+            .filter_map(move |source| self.source(endpoint.room, source))
     }
 
     pub(crate) fn publisher_sources(
@@ -259,7 +248,8 @@ impl TrackTopology {
         selector: TrackSelector,
         selection: SelectionPolicy,
     ) -> pulsebeam_fabric::interest::InterestId {
-        self.rooms.entry(room_id).or_default().membership.declare(
+        self.membership.declare(
+            room_id,
             Subscriber::Joined(EndpointKey {
                 room: room_id,
                 participant: subscriber,
@@ -298,20 +288,17 @@ impl TrackTopology {
         track: PublicationKey,
         enabled: bool,
     ) -> bool {
-        self.rooms
-            .entry(source_room)
-            .or_default()
-            .membership
-            .set_exact(
-                subscriber,
-                reference,
-                track,
-                if enabled {
-                    SelectionPolicy::All
-                } else {
-                    SelectionPolicy::Allocated
-                },
-            )
+        self.membership.set_exact(
+            source_room,
+            subscriber,
+            reference,
+            track,
+            if enabled {
+                SelectionPolicy::All
+            } else {
+                SelectionPolicy::Allocated
+            },
+        )
     }
 
     pub(crate) fn remove_owned(
@@ -320,8 +307,8 @@ impl TrackTopology {
         subscriber: impl Into<Subscriber>,
         reference: u64,
     ) -> Option<Subscription> {
-        let room = self.rooms.get_mut(&room_id)?;
-        room.membership.withdraw_exact(subscriber.into(), reference)
+        self.membership
+            .withdraw_exact(room_id, subscriber.into(), reference)
     }
 
     #[cfg(test)]
@@ -331,12 +318,12 @@ impl TrackTopology {
         subscriber: ParticipantId,
         selector: TrackSelector,
     ) -> Option<Subscription> {
-        let room = self.rooms.get_mut(&room_id)?;
         let subscriber = Subscriber::Joined(EndpointKey {
             room: room_id,
             participant: subscriber,
         });
-        room.membership.withdraw_matching(subscriber, &selector.0)
+        self.membership
+            .withdraw_matching(room_id, subscriber, &selector.0)
     }
 
     #[cfg(test)]
@@ -344,27 +331,18 @@ impl TrackTopology {
         &self,
         identity: TrackAncestry,
     ) -> impl Iterator<Item = Subscription> + '_ {
-        self.rooms
-            .get(&identity.room_id)
+        self.track(identity)
             .into_iter()
-            .flat_map(move |room| room.membership.matching(identity.publication_id).cloned())
-    }
-
-    pub(crate) fn has_candidate(&self, identity: TrackAncestry, subscriber: Subscriber) -> bool {
-        self.rooms.get(&identity.room_id).is_some_and(|room| {
-            room.membership
-                .contains(identity.publication_id, subscriber)
-        })
+            .flat_map(move |_| self.membership.matching(identity.publication_id).cloned())
     }
 
     pub(crate) fn candidate_subscribers(
         &self,
         identity: TrackAncestry,
     ) -> impl Iterator<Item = Subscriber> + '_ {
-        self.rooms
-            .get(&identity.room_id)
+        self.track(identity)
             .into_iter()
-            .flat_map(move |room| room.membership.candidates(identity.publication_id))
+            .flat_map(move |_| self.membership.candidates(identity.publication_id))
     }
 
     pub(super) fn enabled_exact_subscribers(
@@ -372,29 +350,26 @@ impl TrackTopology {
         room: ProjectRoomKey,
         publication: PublicationKey,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
-        self.rooms.get(&room).into_iter().flat_map(move |room| {
-            room.membership
-                .exact_declarations(publication)
-                .filter_map(|subscription| match subscription.subscriber {
-                    Subscriber::Connection(connection)
-                        if subscription.owned_ref.is_some()
-                            && subscription.selection == SelectionPolicy::All =>
-                    {
-                        Some(connection)
-                    }
-                    _ => None,
-                })
-        })
+        self.membership
+            .exact_declarations(room, publication)
+            .filter_map(|subscription| match subscription.subscriber {
+                Subscriber::Connection(connection)
+                    if subscription.owned_ref.is_some()
+                        && subscription.selection == SelectionPolicy::All =>
+                {
+                    Some(connection)
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn active_subscribers(
         &self,
         identity: TrackAncestry,
     ) -> impl Iterator<Item = Subscriber> + '_ {
-        self.rooms
-            .get(&identity.room_id)
+        self.track(identity)
             .into_iter()
-            .flat_map(move |room| room.membership.active(identity.publication_id))
+            .flat_map(move |_| self.membership.active(identity.publication_id))
     }
 
     pub(crate) fn activate(
@@ -406,12 +381,10 @@ impl TrackTopology {
         if matches!(subscriber, Subscriber::Joined(endpoint) if endpoint.room != identity.room_id) {
             return false;
         }
-        let Some(room) = self.rooms.get_mut(&identity.room_id) else {
-            debug_assert!(false, "activation must target a live room catalog");
-            return false;
-        };
-        room.membership
-            .activate(identity.publication_id, subscriber)
+        self.track(identity).is_some()
+            && self
+                .membership
+                .activate(identity.publication_id, subscriber)
     }
 
     pub(crate) fn deactivate(
@@ -419,10 +392,10 @@ impl TrackTopology {
         identity: TrackAncestry,
         subscriber: impl Into<Subscriber>,
     ) -> bool {
-        self.rooms.get_mut(&identity.room_id).is_some_and(|room| {
-            room.membership
+        self.track(identity).is_some()
+            && self
+                .membership
                 .deactivate(identity.publication_id, subscriber.into())
-        })
     }
 
     pub(crate) fn contains(&self, identity: TrackAncestry) -> bool {
@@ -434,32 +407,37 @@ impl TrackTopology {
         room_id: ProjectRoomKey,
         selector: &TrackFilter,
     ) -> Vec<TrackAncestry> {
-        self.rooms.get(&room_id).map_or_else(Vec::new, |room| {
-            room.membership
-                .matching_sources(selector)
-                .into_iter()
-                .filter_map(|track| room.identity(room_id, track))
-                .collect()
-        })
+        self.membership
+            .matching_sources(room_id, selector)
+            .into_iter()
+            .filter_map(|source| self.source(room_id, source).map(TrackAncestry::from_track))
+            .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn identities(&self) -> impl Iterator<Item = TrackAncestry> + '_ {
-        self.rooms.iter().flat_map(|(room_id, room)| {
-            room.tracks
-                .keys()
-                .filter_map(move |track| room.identity(*room_id, *track))
-        })
+        self.rooms
+            .values()
+            .flat_map(|room| room.tracks.values().map(TrackAncestry::from_track))
     }
 
-    pub(crate) fn remove_subscriber(&mut self, subscriber: Subscriber) {
-        for room in self.rooms.values_mut() {
-            room.membership.withdraw_subscriber(subscriber);
-        }
+    pub(crate) fn remove_subscriber(
+        &mut self,
+        subscriber: Subscriber,
+        mut affected: impl FnMut(TrackAncestry),
+    ) {
+        let rooms = &self.rooms;
+        self.membership
+            .withdraw_subscriber(subscriber, |scope, source| {
+                if let Some(track) = rooms.get(&scope).and_then(|room| room.tracks.get(&source)) {
+                    affected(TrackAncestry::from_track(track));
+                }
+            });
     }
 
     #[cfg(test)]
     fn remove_participant(&mut self, endpoint: EndpointKey) {
-        self.remove_subscriber(endpoint.into());
+        self.remove_subscriber(endpoint.into(), |_| {});
         let published: Vec<_> = self
             .sources_by_publisher(endpoint)
             .map(TrackAncestry::from_track)
@@ -478,17 +456,6 @@ fn named_track(track: &Track) -> Option<NamedTrack> {
         kind: track.id().kind(),
         track: meta.track_id?,
     })
-}
-
-impl RoomTrackTopology {
-    fn identity(&self, room_id: ProjectRoomKey, track: PublicationKey) -> Option<TrackAncestry> {
-        let publication = self.tracks.get(&track)?;
-        Some(TrackAncestry {
-            room_id,
-            publisher: publication.meta().origin,
-            publication_id: track,
-        })
-    }
 }
 
 fn remove_indexed<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash + Copy>(
@@ -1078,6 +1045,56 @@ mod tests {
         let current = allocator.allocate(shard, track, after_quarantine(now));
         assert_eq!(replacement.route.route, current.route.route);
         assert_ne!(replacement.route.epoch, current.route.epoch);
+    }
+
+    #[test]
+    fn withdrawal_reports_only_the_connection_membership_across_scopes() {
+        let mut topology = TrackTopology::default();
+        let receiver = Subscriber::Connection(ConnectionId::new());
+        let successor = Subscriber::Connection(ConnectionId::new());
+        let first = topology
+            .publish(track(TrackKind::Audio, 1, 1, "first"))
+            .unwrap();
+        let second = topology
+            .publish(track(TrackKind::Audio, 1, 2, "second"))
+            .unwrap();
+        let unrelated = topology
+            .publish(track(TrackKind::Audio, 1, 3, "unrelated"))
+            .unwrap();
+        for source in [first, second] {
+            assert!(topology.set_owned_scoped(
+                source.room_id,
+                receiver,
+                1,
+                source.publication_id,
+                true
+            ));
+        }
+        assert!(topology.set_owned_scoped(first.room_id, receiver, 2, first.publication_id, true));
+        assert!(topology.set_owned_scoped(first.room_id, successor, 1, first.publication_id, true));
+        assert!(topology.set_owned_scoped(
+            unrelated.room_id,
+            successor,
+            1,
+            unrelated.publication_id,
+            true
+        ));
+
+        let mut affected = Vec::new();
+        topology.remove_subscriber(receiver, |source| affected.push(source));
+        assert_eq!(affected.len(), 2);
+        assert!(affected.contains(&first));
+        assert!(affected.contains(&second));
+        assert_eq!(
+            topology.active_subscribers(first).collect::<Vec<_>>(),
+            [successor]
+        );
+        assert_eq!(topology.active_subscribers(second).count(), 0);
+        assert_eq!(
+            topology.active_subscribers(unrelated).collect::<Vec<_>>(),
+            [successor]
+        );
+        topology.remove_subscriber(receiver, |_| panic!("withdrawal was already applied"));
     }
 
     #[test]

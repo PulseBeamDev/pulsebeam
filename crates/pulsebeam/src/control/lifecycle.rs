@@ -1252,31 +1252,12 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let retires = |identity: TrackAncestry| {
-            !self.ingress.contains_key(&identity)
-                && endpoint.is_some_and(|endpoint| {
-                    identity.publisher == endpoint.participant && identity.room_id == endpoint.room
-                })
-        };
-        let subscribers = endpoint
-            .map(Subscriber::Joined)
+        let topology = &self.topology;
+        let retiring = endpoint
             .into_iter()
-            .chain(connection.map(Subscriber::Connection));
-        let mut affected = self
-            .topology
-            .identities()
-            .filter(|identity| {
-                retires(*identity)
-                    || subscribers
-                        .clone()
-                        .any(|subscriber| self.topology.has_candidate(*identity, subscriber))
-            })
-            .collect::<Vec<_>>();
-
-        let retiring = affected
-            .iter()
-            .copied()
-            .filter(|identity| retires(*identity))
+            .flat_map(|endpoint| topology.sources_by_publisher(endpoint))
+            .map(TrackAncestry::from_track)
+            .filter(|identity| !self.ingress.contains_key(identity))
             .collect::<Vec<_>>();
 
         let mut outcomes = Vec::new();
@@ -1288,12 +1269,15 @@ impl TrackLifecycle {
             outcomes.push(stager.finish());
         }
 
-        if let Some(connection) = connection {
-            self.topology
-                .remove_subscriber(Subscriber::Connection(connection));
-        }
-        if let Some(endpoint) = endpoint {
-            self.topology.remove_subscriber(endpoint.into());
+        let mut affected = HashSet::new();
+        for subscriber in endpoint
+            .map(Subscriber::Joined)
+            .into_iter()
+            .chain(connection.map(Subscriber::Connection))
+        {
+            self.topology.remove_subscriber(subscriber, |source| {
+                affected.insert(source);
+            });
         }
 
         for identity in retiring {

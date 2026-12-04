@@ -14,6 +14,7 @@ WITNESSES = {
         "control::permissions::tests::wildcard_selector_does_not_widen_room_grants_or_project_authority",
         "control::topology::tests::named_source_scan_is_bounded_deduplicated_and_project_local",
         "control::topology::tests::exact_logical_source_lookup_uses_metadata_labels_for_every_kind",
+        "control::topology::tests::withdrawal_reports_only_the_connection_membership_across_scopes",
         "control::lifecycle::tests::selector_scan_resolves_quiet_sources_in_granted_rooms_but_never_self",
         "control::native::session::tests::selector_scan_publishes_only_finished_sets_and_retains_bounded_membership_on_overflow",
         "control::native::session::tests::selector_declarations_are_bounded_and_retire_without_media_work",
