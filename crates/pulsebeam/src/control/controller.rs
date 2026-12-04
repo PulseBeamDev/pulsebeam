@@ -1414,31 +1414,33 @@ impl ControllerActor {
                 None
             }
             ControllerCommand::BindLinkReverse(command) => {
-                let allowed = self.lifecycle.allows_network_reverse(
+                use super::link::{Endpoint, EndpointRole};
+                let role = if self.lifecycle.allows_network_reverse(
                     command.room,
                     command.track,
                     command.shard,
                     &self.core.registry,
-                ) || self.lifecycle.allows_ingress_reverse(
-                    command.room,
-                    command.track,
-                    command.shard,
-                    command.peer,
-                );
-                let result = allowed
-                    .then_some(())
+                ) {
+                    Some(EndpointRole::Feedback)
+                } else {
+                    self.lifecycle
+                        .authorizes_ingress_reverse(command.room, command.track, command.peer)
+                        .then_some(EndpointRole::Ingress(command.peer))
+                };
+                let result = role
                     .ok_or(pulsebeam_link::BindError::Closed)
-                    .and_then(|()| {
+                    .and_then(|role| {
+                        let endpoint = Endpoint {
+                            shard: command.shard,
+                            room: command.room,
+                            publication: command.track,
+                            role,
+                        };
                         let (binding, reverse) = self
                             .links
                             .as_mut()
                             .ok_or(pulsebeam_link::BindError::Closed)?
-                            .bind_reverse(
-                                command.shard,
-                                command.track,
-                                command.peer,
-                                command.address,
-                            )?;
+                            .bind_reverse(endpoint, command.peer, command.address)?;
                         let generation = self.lifecycle.next_generation();
                         self.stage_network_feedback(generation, reverse);
                         self.publish_staged();

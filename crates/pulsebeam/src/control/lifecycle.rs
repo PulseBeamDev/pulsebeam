@@ -993,31 +993,18 @@ impl TrackLifecycle {
                 .is_some_and(crate::track::Track::requires_reverse_route)
     }
 
-    pub(super) fn allows_ingress_reverse(
+    pub(super) fn authorizes_ingress_reverse(
         &self,
         room: ProjectRoomKey,
         publication: PublicationKey,
-        shard: ShardId,
         peer: pulsebeam_link::NetworkId,
     ) -> bool {
-        let Some(track) = self.topology.source(room, publication) else {
-            return false;
-        };
-        let identity = TrackAncestry::from_track(track);
-        self.ingress.get(&identity) == Some(&peer)
-            && track.requires_reverse_route()
-            && self
-                .placements
-                .get(&(identity, shard))
-                .is_some_and(|destination| {
-                    destination.link_endpoint
-                        == Some(Endpoint {
-                            shard,
-                            room,
-                            publication: track.id(),
-                            role: EndpointRole::Ingress(peer),
-                        })
-                })
+        self.topology
+            .source(room, publication)
+            .is_some_and(|track| {
+                self.ingress.get(&TrackAncestry::from_track(track)) == Some(&peer)
+                    && track.requires_reverse_route()
+            })
     }
 
     pub(crate) fn source_by_address<'a>(

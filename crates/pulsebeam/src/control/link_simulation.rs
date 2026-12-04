@@ -97,7 +97,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 let shutdown = CancellationToken::new();
                 let _cleanup = shutdown.clone().drop_guard();
                 let origin = Instant::now();
-                let (mut a, _arx, a_task) = side(origin, 0, shutdown.child_token()).await;
+                let (mut a, _arx, a_task) = side(origin, 1, shutdown.child_token()).await;
                 let (mut b, mut receivers, b_task) = side(origin, 3, shutdown.child_token()).await;
                 let aa = health(&a).await.local_addr;
                 let ba = health(&b).await.local_addr;
@@ -193,27 +193,20 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     updates,
                 );
                 source_core.fixture_remote_residence(track);
-                let target = LinkRouteSpec {
-                    attempt: LinkRouteAttempt {
-                        shard: source,
-                        serial: 1,
-                    },
+                let endpoint = Endpoint {
+                    shard: source,
+                    room: ProjectRoomKey::fixture(crate::entity::RoomId::new("fanout").unwrap()),
                     publication: track,
-                    kind: ReceiveKind::Reverse,
+                    role: EndpointRole::Feedback,
                 };
-                a.install_after(
-                    target,
-                    None,
-                    source_writer.stage_link_route_install(1, target),
-                );
+                a.stage_endpoint_change(EndpointChange::Install(endpoint), 1, &mut source_writer);
                 assert!(matches!(
-                    a.bind_reverse(source, track, aid, receive.address),
+                    a.bind_reverse(endpoint, aid, receive.address),
                     Err(pulsebeam_link::BindError::Closed)
                 ));
                 assert_eq!(source_writer.publish(), Some(1));
                 assert_eq!(source_core.apply_updates(64), 1);
-                let (binding, reverse) =
-                    a.bind_reverse(source, track, aid, receive.address).unwrap();
+                let (binding, reverse) = a.bind_reverse(endpoint, aid, receive.address).unwrap();
                 let crate::shard_update::NetworkReverseChange::Install(route) = &reverse.change
                 else {
                     panic!("expected reverse installation")

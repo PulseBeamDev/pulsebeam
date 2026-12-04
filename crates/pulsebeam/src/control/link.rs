@@ -212,7 +212,6 @@ pub(super) struct Links {
     last_attempt: u64,
     feedback_pending: HashMap<LinkRouteAttempt, BTreeMap<ShardId, PublicationSource>>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
-    feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     ingress_routes: IngressRoutes,
     sends: Vec<SendBranch>,
     addresses: HashMap<LinkRouteAttempt, NodeRouteAddress>,
@@ -241,7 +240,6 @@ impl Links {
             last_attempt: 0,
             feedback_pending: HashMap::new(),
             routes: HashMap::new(),
-            feedback_routes: HashMap::new(),
             ingress_routes: IngressRoutes::new(),
             sends: Vec::new(),
             addresses: HashMap::new(),
@@ -385,19 +383,20 @@ impl Links {
 
     pub(super) fn bind_reverse(
         &mut self,
-        shard: ShardId,
-        track: PublicationKey,
-        peer: pulsebeam_link::NetworkId,
+        endpoint: Endpoint,
+        peer: NetworkId,
         address: pulsebeam_link::NodeRouteKey,
     ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
         self.reap();
-        if !self.peers.contains_key(&peer) {
+        if !self.peers.contains_key(&peer)
+            || matches!(endpoint.role, EndpointRole::Ingress(ingress) if ingress != peer)
+        {
             return Err(pulsebeam_link::BindError::Closed);
         }
         let &owner = self
-            .feedback_routes
-            .get(&(shard, track))
-            .filter(|address| self.route_actions.contains_key(address))
+            .endpoints
+            .get(&endpoint)
+            .and_then(|attempt| self.addresses.get(attempt))
             .ok_or(pulsebeam_link::BindError::Closed)?;
         if self.sends.iter().any(|branch| branch.owner == owner) {
             return Err(pulsebeam_link::BindError::Capacity);
@@ -839,10 +838,6 @@ impl Links {
             let attempt = action.route.attempt;
             self.addresses.remove(&attempt);
             self.feedback_pending.remove(&attempt);
-            let source = (address.shard(), action.route.publication);
-            if self.feedback_routes.get(&source) == Some(&address) {
-                self.feedback_routes.remove(&source);
-            }
             if let (
                 ReceiveKind::Forward,
                 Some(RouteScope {
@@ -952,8 +947,6 @@ impl Links {
                 let action = pending.action;
                 entry.insert(action);
                 self.addresses.insert(*attempt, address);
-                self.feedback_routes
-                    .insert((address.shard(), action.route.publication), address);
                 if let (
                     ReceiveKind::Forward,
                     Some(RouteScope {
@@ -1065,8 +1058,17 @@ mod tests {
             publication: track,
             kind: ReceiveKind::Reverse,
         };
+        let endpoint = Endpoint {
+            shard: address.shard(),
+            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("network-source").unwrap()),
+            publication: track,
+            role: EndpointRole::Feedback,
+        };
         let (installed, wait) = oneshot::channel();
-        links.install_after(target, None, wait);
+        links.register_endpoint(endpoint, |issued| {
+            assert_eq!(issued, target);
+            wait
+        });
         assert!(links.destinations(track, None).is_empty());
         assert_eq!(
             links.bind_receive(replacement, vec![address]),
@@ -1117,13 +1119,19 @@ mod tests {
                 kind: crate::link::ReceiveKind::Reverse,
             }]
         );
-        let shard = ShardId::new(0);
-
+        let other_scope = Endpoint {
+            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("other-room").unwrap()),
+            ..endpoint
+        };
+        assert!(matches!(
+            links.bind_reverse(other_scope, replacement, receive.address),
+            Err(pulsebeam_link::BindError::Closed)
+        ));
         let (reverse_binding, reverse) = links
-            .bind_reverse(shard, track, replacement, receive.address)
+            .bind_reverse(endpoint, replacement, receive.address)
             .unwrap();
         assert!(matches!(
-            links.bind_reverse(shard, track, replacement, receive.address),
+            links.bind_reverse(endpoint, replacement, receive.address),
             Err(pulsebeam_link::BindError::Capacity)
         ));
         assert_eq!(reverse.owner, address);
@@ -1153,7 +1161,7 @@ mod tests {
             SendErrorKind::Stale
         );
         let (next_binding, next) = links
-            .bind_reverse(shard, track, replacement, receive.address)
+            .bind_reverse(endpoint, replacement, receive.address)
             .unwrap();
         let NetworkReverseChange::Install(route) = next.change else {
             panic!("expected reverse installation")
@@ -1179,7 +1187,7 @@ mod tests {
                     .any(|action| action.binding() == Some(receive.binding))
         }));
         assert!(matches!(
-            links.bind_reverse(shard, track, replacement, receive.address),
+            links.bind_reverse(endpoint, replacement, receive.address),
             Err(pulsebeam_link::BindError::Closed)
         ));
         assert_eq!(
@@ -1209,7 +1217,7 @@ mod tests {
             SendErrorKind::Stale
         );
         assert!(matches!(
-            links.bind_reverse(shard, track, replacement, receive.address),
+            links.bind_reverse(endpoint, replacement, receive.address),
             Err(pulsebeam_link::BindError::Closed)
         ));
 
