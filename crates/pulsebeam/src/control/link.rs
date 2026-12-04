@@ -11,7 +11,11 @@ use pulsebeam_runtime::time::Instant;
 use crate::route::NodeRouteAddress;
 use crate::route::fabric::local::Emission;
 use crate::shard::worker::ShardFrame;
-use crate::shard_update::{CompiledRoute, TrackPlan, TrackPlanUpdate, TrackRouteAction};
+#[cfg(test)]
+use crate::shard_update::TrackPlan;
+use crate::shard_update::{
+    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, TrackPlanUpdate, TrackRouteAction,
+};
 pub(super) mod wan;
 
 use crate::{
@@ -25,6 +29,18 @@ struct SendBranch {
     peer: pulsebeam_link::NetworkId,
     source: (ShardId, PublicationKey),
     route: CompiledRoute,
+}
+
+impl SendBranch {
+    fn withdrawal(&self) -> (ShardId, NetworkReverseUpdate) {
+        (
+            self.source.0,
+            NetworkReverseUpdate {
+                publication: self.source.1,
+                change: NetworkReverseChange::Withdraw(self.route.clone()),
+            },
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,7 +103,7 @@ pub(super) struct Links {
     ports: Vec<PortId>,
     clock_origin: Instant,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
-    plans: HashMap<(ShardId, PublicationKey), TrackPlan>,
+    reverse_sources: HashSet<(ShardId, PublicationKey)>,
     sends: Vec<SendBranch>,
     installed: HashSet<NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
@@ -112,7 +128,7 @@ impl Links {
             ports,
             clock_origin,
             routes: HashMap::new(),
-            plans: HashMap::new(),
+            reverse_sources: HashSet::new(),
             sends: Vec::new(),
             installed: HashSet::new(),
             route_actions: HashMap::new(),
@@ -228,7 +244,7 @@ impl Links {
     pub(super) fn close_peer(
         &mut self,
         peer: pulsebeam_link::NetworkId,
-    ) -> Vec<(ShardId, TrackPlanUpdate)> {
+    ) -> Vec<(ShardId, NetworkReverseUpdate)> {
         self.control.close_network(peer);
         if let Some(wan) = self.wan.remove(&peer) {
             wan.retire(&mut self.control);
@@ -243,22 +259,11 @@ impl Links {
             false
         });
         let mut updates = Vec::new();
-        let mut touched = HashSet::new();
         self.sends.retain(|branch| {
             if branch.peer != peer {
                 return true;
             }
-            if let Some(plan) = self.plans.get(&branch.source)
-                && touched.insert(branch.source)
-            {
-                updates.push((
-                    branch.source.0,
-                    TrackPlanUpdate {
-                        publication_id: branch.source.1,
-                        plan: Some(plan.clone()),
-                    },
-                ));
-            }
+            updates.push(branch.withdrawal());
             false
         });
         updates
@@ -270,60 +275,51 @@ impl Links {
         track: PublicationKey,
         peer: pulsebeam_link::NetworkId,
         address: pulsebeam_link::NodeRouteKey,
-    ) -> Result<(BindingId, TrackPlanUpdate), pulsebeam_link::BindError> {
+    ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
         if !self.peers.contains_key(&peer) {
             return Err(pulsebeam_link::BindError::Closed);
         }
         let source = (shard, track);
-        let plan = self
-            .plans
-            .get(&source)
-            .ok_or(pulsebeam_link::BindError::Closed)?
-            .clone();
+        if !self.reverse_sources.contains(&source) {
+            return Err(pulsebeam_link::BindError::Closed);
+        }
         if self.sends.iter().any(|branch| branch.source == source) {
             return Err(pulsebeam_link::BindError::Capacity);
         }
         let (binding, tx) = self
             .control
             .bind_send(Destination::Network { peer, address })?;
+        let route = CompiledRoute {
+            // The remote Link receiver supplies its own destination DeliveryTag.
+            address: NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
+            tx,
+            clock_origin: self.clock_origin,
+        };
         self.sends.push(SendBranch {
             binding,
             peer,
             source,
-            route: CompiledRoute {
-                // The network codec omits this local-only field. The receiver's
-                // authenticated binding supplies its own destination DeliveryTag.
-                address: NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
-                tx,
-                clock_origin: self.clock_origin,
-            },
+            route: route.clone(),
         });
         Ok((
             binding,
-            TrackPlanUpdate {
-                publication_id: track,
-                plan: Some(plan),
+            NetworkReverseUpdate {
+                publication: track,
+                change: NetworkReverseChange::Install(route),
             },
         ))
     }
 
-    pub(super) fn remove_send(&mut self, binding: BindingId) -> Option<(ShardId, TrackPlanUpdate)> {
+    pub(super) fn remove_send(
+        &mut self,
+        binding: BindingId,
+    ) -> Option<(ShardId, NetworkReverseUpdate)> {
         let index = self
             .sends
             .iter()
             .position(|branch| branch.binding == binding)?;
         let branch = self.sends.remove(index);
-        let Some(plan) = self.plans.get(&branch.source).cloned() else {
-            self.control.unbind(binding);
-            return None;
-        };
-        Some((
-            branch.source.0,
-            TrackPlanUpdate {
-                publication_id: branch.source.1,
-                plan: Some(plan),
-            },
-        ))
+        Some(branch.withdrawal())
     }
 
     pub(super) fn prepare_plan(
@@ -335,26 +331,13 @@ impl Links {
         match &mut update.plan {
             Some(plan) => {
                 if self.network_enabled() {
-                    self.plans.insert(
-                        source,
-                        TrackPlan {
-                            remote_interest: plan.remote_interest,
-                            wan_transit: plan.wan_transit,
-                            reverse_route: plan.reverse_route,
-                            ..TrackPlan::default()
-                        },
-                    );
+                    self.reverse_sources.insert(source);
                 }
                 plan.compiled_reverse = plan.reverse_route.map(|address| self.compile(address));
-                plan.compiled_network_reverse = self
-                    .sends
-                    .iter()
-                    .find(|branch| branch.source == source)
-                    .map(|branch| branch.route.clone());
                 Vec::new()
             }
             None => {
-                self.plans.remove(&source);
+                self.reverse_sources.remove(&source);
                 let mut bindings = Vec::new();
                 self.sends.retain(|branch| {
                     if branch.source == source {
@@ -828,36 +811,22 @@ mod tests {
         };
         assert!(links.prepare_plan(shard, &mut source).is_empty());
         assert_eq!(source.plan.as_ref().unwrap().receiver_changes.len(), 1);
-        let (reverse_binding, mut reverse_plan) = links
+        let (reverse_binding, reverse) = links
             .bind_reverse(shard, track, replacement, receive.address)
             .unwrap();
         assert!(matches!(
             links.bind_reverse(shard, track, replacement, receive.address),
             Err(pulsebeam_link::BindError::Capacity)
         ));
-        assert!(links.prepare_plan(shard, &mut reverse_plan).is_empty());
-        assert!(
-            reverse_plan
-                .plan
-                .as_ref()
-                .unwrap()
-                .receiver_changes
-                .is_empty()
-        );
-        let reverse_tx = reverse_plan
-            .plan
-            .as_ref()
-            .unwrap()
-            .compiled_network_reverse
-            .as_ref()
-            .unwrap()
-            .tx
-            .clone();
-        let (_, mut restored) = links.remove_send(reverse_binding).unwrap();
-        assert!(links.prepare_plan(shard, &mut restored).is_empty());
-        let restored = restored.plan.unwrap();
-        assert!(restored.compiled_network_reverse.is_none());
-        assert!(restored.compiled_reverse.is_some());
+        assert_eq!(reverse.publication, track);
+        let NetworkReverseChange::Install(route) = reverse.change else {
+            panic!("expected reverse installation")
+        };
+        let reverse_tx = route.tx.clone();
+        let (owner, withdrawn) = links.remove_send(reverse_binding).unwrap();
+        assert_eq!(owner, shard);
+        assert_eq!(withdrawn.publication, track);
+        assert!(matches!(withdrawn.change, NetworkReverseChange::Withdraw(held) if held == route));
         let (reverse_cutoff, wait) = oneshot::channel();
         links.retire_bindings_after(vec![reverse_binding], wait);
         reverse_cutoff.send(()).unwrap();
@@ -876,11 +845,13 @@ mod tests {
                 .kind,
             SendErrorKind::Stale
         );
-        let (next_binding, mut next_plan) = links
+        let (next_binding, next) = links
             .bind_reverse(shard, track, replacement, receive.address)
             .unwrap();
-        assert!(links.prepare_plan(shard, &mut next_plan).is_empty());
-        let tx = next_plan.plan.unwrap().compiled_network_reverse.unwrap().tx;
+        let NetworkReverseChange::Install(route) = next.change else {
+            panic!("expected reverse installation")
+        };
+        let tx = route.tx;
         let mut withdrawal = TrackPlanUpdate {
             publication_id: track,
             plan: None,

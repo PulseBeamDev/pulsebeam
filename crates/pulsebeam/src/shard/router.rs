@@ -561,7 +561,16 @@ pub(crate) struct InstalledTrackPlan {
     pub local: Vec<ParticipantHandle>,
     pub remote_interest: bool,
     pub wan_transit: bool,
-    pub reverse_route: Option<crate::shard_update::CompiledRoute>,
+    pub local_reverse: Option<crate::shard_update::CompiledRoute>,
+    pub network_reverse: Option<crate::shard_update::CompiledRoute>,
+}
+
+impl InstalledTrackPlan {
+    pub(super) fn reverse_route(&self) -> Option<&crate::shard_update::CompiledRoute> {
+        self.network_reverse
+            .as_ref()
+            .or(self.local_reverse.as_ref())
+    }
 }
 
 fn admits_fabric_encoding<'a>(
@@ -4581,7 +4590,7 @@ impl ShardRuntime {
     }
 
     pub fn route_reverse(&self, packet: ReversePacket, plan: &InstalledTrackPlan) {
-        let Some(target) = &plan.reverse_route else {
+        let Some(target) = plan.reverse_route() else {
             // Feedback can arrive before the peer provisions its reverse leg.
             return;
         };
@@ -5153,7 +5162,7 @@ mod tests {
         let target =
             crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(2), 9), 1);
         let plan = InstalledTrackPlan {
-            reverse_route: Some(crate::shard_update::CompiledRoute {
+            local_reverse: Some(crate::shard_update::CompiledRoute {
                 address: target,
                 tx,
                 clock_origin: pulsebeam_runtime::time::Instant::now(),

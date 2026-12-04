@@ -459,7 +459,7 @@ impl ControllerActor {
     }
 
     pub(super) fn close_link_peer(&mut self, network: NetworkId) {
-        let plans = self
+        let withdrawals = self
             .links
             .as_mut()
             .map(|links| links.close_peer(network))
@@ -475,10 +475,15 @@ impl ControllerActor {
             .collect();
         affected.extend(self.peer_ownership.detach_media(network));
         self.reconcile_peer_source_changes(affected, now);
-        if !plans.is_empty() {
+        if !withdrawals.is_empty() {
             let generation = self.lifecycle.next_generation();
-            for (shard, plan) in plans {
-                self.stage_plans_at(shard, generation, vec![plan]);
+            for (shard, reverse) in withdrawals {
+                self.stage_update_at(
+                    shard,
+                    generation,
+                    crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
+                    None,
+                );
             }
             self.publish_staged();
         }

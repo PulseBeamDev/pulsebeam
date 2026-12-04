@@ -1402,7 +1402,7 @@ impl ControllerActor {
                     .then_some(())
                     .ok_or(pulsebeam_link::BindError::Closed)
                     .and_then(|()| {
-                        let (binding, plan) = self
+                        let (binding, reverse) = self
                             .links
                             .as_mut()
                             .ok_or(pulsebeam_link::BindError::Closed)?
@@ -1413,7 +1413,12 @@ impl ControllerActor {
                                 command.address,
                             )?;
                         let generation = self.lifecycle.next_generation();
-                        self.stage_plans_at(command.shard, generation, vec![plan]);
+                        self.stage_update_at(
+                            command.shard,
+                            generation,
+                            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
+                            None,
+                        );
                         self.publish_staged();
                         Ok(binding)
                     });
@@ -3985,7 +3990,7 @@ impl ControllerActor {
     }
 
     fn retire_network_send(&mut self, binding: pulsebeam_link::BindingId) {
-        let Some((shard, plan)) = self
+        let Some((shard, reverse)) = self
             .links
             .as_mut()
             .and_then(|links| links.remove_send(binding))
@@ -3993,7 +3998,12 @@ impl ControllerActor {
             return;
         };
         let generation = self.lifecycle.next_generation();
-        self.stage_plans_at(shard, generation, vec![plan]);
+        self.stage_update_at(
+            shard,
+            generation,
+            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
+            None,
+        );
         if let (Some(update), Some(links)) =
             (self.updates.get_mut(shard.index()), self.links.as_mut())
         {

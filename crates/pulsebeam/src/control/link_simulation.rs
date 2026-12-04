@@ -207,18 +207,13 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     plan: Some(TrackPlan::default()),
                 };
                 assert!(a.prepare_plan(source, &mut plan).is_empty());
-                let (binding, mut plan) =
+                let (binding, reverse) =
                     a.bind_reverse(source, track, aid, receive.address).unwrap();
-                assert!(a.prepare_plan(source, &mut plan).is_empty());
-                let tx = plan
-                    .plan
-                    .as_ref()
-                    .unwrap()
-                    .compiled_network_reverse
-                    .as_ref()
-                    .unwrap()
-                    .tx
-                    .clone();
+                let crate::shard_update::NetworkReverseChange::Install(route) = &reverse.change
+                else {
+                    panic!("expected reverse installation")
+                };
+                let tx = route.tx.clone();
                 let (mut source_writer, updates) = crate::shard_update::new_shard_update(source);
                 let mut source_core = ShardCore::new(
                     source,
@@ -235,6 +230,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     },
                 );
                 source_writer.stage_plans(1, vec![plan]);
+                source_writer.stage(1, ShardUpdateOp::UpdateNetworkReverse(reverse));
                 assert_eq!(source_writer.publish(), Some(1));
                 assert_eq!(source_core.apply_updates(64), 1);
                 let frame = |ssrc: u32| ShardFrame::Reverse {
@@ -345,9 +341,8 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     "local saturation or retirement withheld transport feedback"
                 );
 
-                let (_, mut clear) = a.remove_send(binding).unwrap();
-                assert!(a.prepare_plan(source, &mut clear).is_empty());
-                source_writer.stage_plans(2, vec![clear]);
+                let (_, clear) = a.remove_send(binding).unwrap();
+                source_writer.stage(2, ShardUpdateOp::UpdateNetworkReverse(clear));
                 a.retire_bindings_after(vec![binding], source_writer.stage_cutoff(2));
                 tx.try_send(frame(6), LinkTime::from_nanos(u64::MAX))
                     .unwrap();

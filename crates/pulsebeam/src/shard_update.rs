@@ -27,6 +27,18 @@ impl CompiledRoute {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum NetworkReverseChange {
+    Install(CompiledRoute),
+    Withdraw(CompiledRoute),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NetworkReverseUpdate {
+    pub publication: PublicationKey,
+    pub change: NetworkReverseChange,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiverChange {
     Install(ConnectionId),
@@ -48,7 +60,6 @@ pub(crate) struct TrackPlan {
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
     pub compiled_reverse: Option<CompiledRoute>,
-    pub compiled_network_reverse: Option<CompiledRoute>,
 }
 
 impl TrackPlan {
@@ -68,14 +79,11 @@ impl TrackPlan {
         let matches = |address, route: &CompiledRoute| {
             address == route.address && route.targets_local_route()
         };
-        (match (self.reverse_route, &self.compiled_reverse) {
+        match (self.reverse_route, &self.compiled_reverse) {
             (None, None) => true,
             (Some(address), Some(route)) => matches(address, route),
             _ => false,
-        }) && self
-            .compiled_network_reverse
-            .as_ref()
-            .is_none_or(|route| route.tx.local_delivery_tag().is_none())
+        }
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -116,6 +124,7 @@ pub(crate) enum ShardUpdateOp {
         address: NodeRouteAddress,
         action: TrackRouteAction,
     },
+    UpdateNetworkReverse(NetworkReverseUpdate),
     SetOrderedWorkerReceiver {
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
@@ -787,7 +796,9 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::InsertTrackRuntime { .. } | Self::RemoveTrackRuntime { .. } => true,
+            Self::InsertTrackRuntime { .. }
+            | Self::RemoveTrackRuntime { .. }
+            | Self::UpdateNetworkReverse(_) => true,
         }
     }
 }

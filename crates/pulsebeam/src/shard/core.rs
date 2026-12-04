@@ -3297,6 +3297,29 @@ impl ShardExecution {
                 };
                 self.runtime.routes.install_action(*address, action);
             }
+            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
+                use crate::shard_update::NetworkReverseChange;
+                let Some(plan) = self
+                    .runtime
+                    .track_handle(update.publication)
+                    .and_then(|track| self.plans.get_mut(track))
+                else {
+                    return;
+                };
+                match &update.change {
+                    NetworkReverseChange::Install(route)
+                        if route.tx.local_delivery_tag().is_none() =>
+                    {
+                        plan.network_reverse = Some(route.clone());
+                    }
+                    NetworkReverseChange::Withdraw(route)
+                        if plan.network_reverse.as_ref() == Some(route) =>
+                    {
+                        plan.network_reverse = None;
+                    }
+                    _ => {}
+                }
+            }
             crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
             }
@@ -3705,7 +3728,7 @@ impl ShardExecution {
         let cost = match &operation.plan {
             Some(plan) => {
                 use crate::shard_update::ReceiverChange;
-                let mut local = self.plans.remove(track_handle).unwrap_or_default().local;
+                let mut installed = self.plans.remove(track_handle).unwrap_or_default();
                 let withdrawn: std::collections::HashSet<_> = plan
                     .receiver_changes
                     .iter()
@@ -3714,7 +3737,7 @@ impl ShardExecution {
                         ReceiverChange::Install(_) => None,
                     })
                     .collect();
-                local.retain(|&handle| {
+                installed.local.retain(|&handle| {
                     self.registry
                         .connection_id(handle)
                         .is_some_and(|connection| !withdrawn.contains(&connection))
@@ -3724,30 +3747,19 @@ impl ShardExecution {
                     if let ReceiverChange::Install(connection) = *change
                         && let Some(receiver) = self.registry.resolve_connection(connection)
                         && Some(receiver) != origin
-                        && !local.contains(&receiver)
+                        && !installed.local.contains(&receiver)
                     {
-                        local.push(receiver);
+                        installed.local.push(receiver);
                     }
                 }
-                self.plans.insert(
-                    track_handle,
-                    crate::shard::router::InstalledTrackPlan {
-                        local,
-                        remote_interest: plan.remote_interest,
-                        wan_transit: plan.wan_transit,
-                        reverse_route: plan
-                            .compiled_network_reverse
-                            .as_ref()
-                            .or(plan.compiled_reverse.as_ref())
-                            .cloned(),
-                    },
-                );
+                installed.remote_interest = plan.remote_interest;
+                installed.wan_transit = plan.wan_transit;
+                installed.local_reverse = plan.compiled_reverse.clone();
+                self.plans.insert(track_handle, installed);
                 plan.receiver_changes
                     .len()
                     .saturating_add(usize::from(plan.remote_interest))
-                    .saturating_add(usize::from(
-                        plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
-                    ))
+                    .saturating_add(usize::from(plan.compiled_reverse.is_some()))
             }
             None => {
                 debug_assert!(self.plans.contains_key(track_handle));
@@ -8065,7 +8077,6 @@ mod wrong_owner_tests {
             remote_interest: true,
             reverse_route: Some(local.address),
             compiled_reverse: Some(local.clone()),
-            compiled_network_reverse: Some(reverse.clone()),
             ..Default::default()
         };
         assert_eq!(
@@ -8076,6 +8087,17 @@ mod wrong_owner_tests {
                 }),
             2
         );
+        use crate::shard_update::{NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp};
+        let set_reverse = |change| {
+            ShardUpdateOp::UpdateNetworkReverse(NetworkReverseUpdate {
+                publication: publication_id,
+                change,
+            })
+        };
+        core.execution
+            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Install(reverse.clone())));
+        core.execution
+            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(local.clone())));
 
         // The candidate has a different epoch, but kept the previous Link
         // binding. Matching cardinality must not let it replace the live plan.
@@ -8083,7 +8105,6 @@ mod wrong_owner_tests {
         let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
         wrong.reverse_route = Some(wrong_address);
         wrong.compiled_reverse.as_mut().unwrap().address = wrong_address;
-        wrong.compiled_network_reverse = None;
         assert_eq!(
             core.execution
                 .apply_plan(&crate::shard_update::TrackPlanUpdate {
@@ -8094,7 +8115,13 @@ mod wrong_owner_tests {
         );
         let installed = core.execution.plans.get(handle).unwrap();
         assert!(installed.remote_interest);
-        assert_eq!(installed.reverse_route, Some(reverse));
+        assert_eq!(installed.reverse_route(), Some(&reverse));
+        core.execution
+            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(reverse)));
+        assert_eq!(
+            core.execution.plans.get(handle).unwrap().reverse_route(),
+            Some(&local)
+        );
     }
 
     #[cfg(debug_assertions)]
