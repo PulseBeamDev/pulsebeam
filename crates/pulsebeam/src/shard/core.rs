@@ -3606,9 +3606,11 @@ impl ShardExecution {
         };
         let publication = effect.publication_id();
         let track = match (self.runtime.track_handle(publication), &effect) {
-            (Some(track), ParticipantEffect::TrackPublished { .. })
-                if self.runtime.source_origin(track) != Some(handle) =>
-            {
+            (
+                Some(track),
+                ParticipantEffect::TrackPublished { .. }
+                | ParticipantEffect::TrackUnpublished { .. },
+            ) if self.runtime.source_origin(track) != Some(handle) => {
                 return false;
             }
             (Some(_), ParticipantEffect::TrackPublished { .. })

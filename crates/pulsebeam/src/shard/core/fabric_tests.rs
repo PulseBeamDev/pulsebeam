@@ -53,6 +53,12 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     let track = execution.runtime.track_handle(publication).unwrap();
     let address = route.try_recv().unwrap().address;
     assert!(!execution.apply_participant_effect(replacement, effect));
+    assert!(!execution.apply_participant_effect(
+        replacement,
+        ParticipantEffect::TrackUnpublished {
+            publication_id: publication
+        },
+    ));
     assert_eq!(execution.runtime.source_origin(track), Some(owner));
     assert_eq!(
         execution.runtime.routes.resolve(address),
@@ -75,6 +81,8 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
     );
     let viewer = ConnectionId::new();
+    let sibling = ConnectionId::new();
+    let delayed = ConnectionId::new();
     let publisher = ConnectionId::new();
     let publication = publisher.fixture_publication(TrackKind::Audio, "candidate");
     let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
@@ -97,19 +105,42 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
     let residence = PublicationResidence::new(holder, 1);
 
     writer.stage_participant_effect(1, viewer, effect.clone());
+    writer.stage_participant_effect(1, sibling, effect.clone());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert!(execution.runtime.track_handle(publication).is_none());
 
-    writer.stage_publication_cutoff(2, residence.clone());
+    writer.stage_participant_effect(
+        2,
+        viewer,
+        ParticipantEffect::TrackCandidateRemoved {
+            publication_id: publication,
+            reason: crate::participant::effect::TrackRemoval::Withdrawn,
+        },
+    );
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert!(residence.is_drained());
     participant_for_connection(&mut execution, 1, "viewer", viewer);
     updates.apply_pending_participant_effects(&mut execution);
     assert!(execution.runtime.track_handle(publication).is_none());
 
-    writer.stage_participant_effect(3, viewer, effect);
+    participant_for_connection(&mut execution, 2, "sibling", sibling);
+    updates.apply_pending_participant_effects(&mut execution);
+    assert!(execution.runtime.track_handle(publication).is_some());
+
+    writer.stage_participant_effect(3, delayed, effect.clone());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+
+    writer.stage_publication_cutoff(4, residence.clone());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(residence.is_drained());
+    participant_for_connection(&mut execution, 3, "delayed", delayed);
+    updates.apply_pending_participant_effects(&mut execution);
+    assert!(execution.runtime.track_handle(publication).is_none());
+
+    writer.stage_participant_effect(5, delayed, effect);
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     let track = execution.runtime.track_handle(publication).unwrap();
