@@ -363,6 +363,18 @@ where
         id
     }
 
+    pub fn exact_declaration(
+        &self,
+        namespace: N,
+        subscriber: D,
+        reference: u64,
+    ) -> Option<&Declaration<S, D, P, K>> {
+        let id = *self.by_ref.get(&(namespace, subscriber, reference))?;
+        self.declarations
+            .get(id)
+            .map(|(_, declaration)| declaration)
+    }
+
     pub fn withdraw_exact(
         &mut self,
         namespace: N,

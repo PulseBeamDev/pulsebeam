@@ -325,8 +325,17 @@ impl TrackLifecycle {
 
     pub(super) fn record_ordered_receiver(
         &mut self,
+        source_room: ProjectRoomKey,
         ready: ShardDataReady,
     ) -> Option<AcceptedOrderedReadiness> {
+        if !self.topology.owned_reference_enabled(
+            source_room,
+            Subscriber::Connection(ready.receiver.connection),
+            ready.reference,
+            ready.binding.publication,
+        ) {
+            return None;
+        }
         let receivers = self
             .ordered_receivers
             .entry(ready.receiver.connection)

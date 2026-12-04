@@ -3015,10 +3015,6 @@ impl ControllerActor {
                     || ready.binding.destination != shard
                     || ready.binding.origin == shard
                     || !self
-                        .fabric_workers
-                        .as_ref()
-                        .is_some_and(|workers| workers.accepts_ordered_readiness(ready))
-                    || !self
                         .core
                         .registry
                         .get_connection(ready.receiver.connection)
@@ -3029,7 +3025,23 @@ impl ControllerActor {
                 {
                     return;
                 }
-                let Some(accepted) = self.lifecycle.record_ordered_receiver(ready) else {
+                let Some(publisher) = self
+                    .fabric_workers
+                    .as_ref()
+                    .and_then(|workers| workers.ordered_publisher(ready))
+                else {
+                    return;
+                };
+                let Some(source_room) = self
+                    .core
+                    .registry
+                    .get_connection(publisher)
+                    .and_then(|(_, owner)| owner.scope.joined_room())
+                else {
+                    return;
+                };
+                let Some(accepted) = self.lifecycle.record_ordered_receiver(source_room, ready)
+                else {
                     return;
                 };
                 let generation = self.lifecycle.next_generation();

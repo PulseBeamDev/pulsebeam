@@ -287,6 +287,21 @@ impl TrackTopology {
         )
     }
 
+    pub(super) fn owned_reference_enabled(
+        &self,
+        room: ProjectRoomKey,
+        subscriber: Subscriber,
+        reference: u64,
+        source: PublicationKey,
+    ) -> bool {
+        self.membership
+            .exact_declaration(room, subscriber, reference)
+            .is_some_and(|declaration| {
+                declaration.selection == SelectionPolicy::All
+                    && declaration.selector == TrackFilter::exact(source)
+            })
+    }
+
     pub(crate) fn remove_owned(
         &mut self,
         room_id: ProjectRoomKey,
@@ -511,10 +526,34 @@ mod tests {
         encoder.origin = participant(2);
         let subscriber = participant(3);
         let first = topology.publish(presentation).unwrap();
+        let endpoint = Subscriber::Joined(EndpointKey {
+            room: first.room_id,
+            participant: subscriber,
+        });
+        assert!(topology.set_owned(first.room_id, subscriber, 1, first.publication_id, false));
+        assert!(!topology.owned_reference_enabled(
+            first.room_id,
+            endpoint,
+            1,
+            first.publication_id
+        ));
         assert!(topology.set_owned(first.room_id, subscriber, 1, first.publication_id, true));
+        assert!(topology.owned_reference_enabled(first.room_id, endpoint, 1, first.publication_id));
+        assert!(!topology.owned_reference_enabled(
+            first.room_id,
+            endpoint,
+            2,
+            first.publication_id
+        ));
         assert_eq!(topology.active_subscribers(first).count(), 1);
 
         topology.unpublish(first).unwrap();
+        assert!(!topology.owned_reference_enabled(
+            first.room_id,
+            endpoint,
+            1,
+            first.publication_id
+        ));
         let second = topology.publish(Track::video(encoder, Vec::new())).unwrap();
         assert_eq!(first.publication_id, second.publication_id);
         assert_eq!(topology.candidate_subscribers(second).count(), 0);

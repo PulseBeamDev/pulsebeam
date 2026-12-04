@@ -267,12 +267,15 @@ impl FabricWorkers {
         Some(self.fence(binding))
     }
 
-    pub(super) fn accepts_ordered_readiness(&self, ready: ShardDataReady) -> bool {
-        self.bindings.get(&receiver_key(ready.binding)).and_then(|by_source| by_source.get(&ready.binding.incarnation)).is_some_and(|installed| {
-            installed.relation == ready.binding
-                && installed.control.cutoff.is_active()
-                && matches!(&installed.control.prepared, PreparedMediaControl::Ordered(port) if port.id() == ready.port)
-        })
+    pub(super) fn ordered_publisher(&self, ready: ShardDataReady) -> Option<ConnectionId> {
+        let installed = self
+            .bindings
+            .get(&receiver_key(ready.binding))?
+            .get(&ready.binding.incarnation)?;
+        (installed.relation == ready.binding
+            && installed.control.cutoff.is_active()
+            && matches!(&installed.control.prepared, PreparedMediaControl::Ordered(port) if port.id() == ready.port))
+        .then_some(installed.publisher)
     }
 
     pub(super) fn retire(
