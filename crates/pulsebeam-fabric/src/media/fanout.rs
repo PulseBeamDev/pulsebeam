@@ -474,6 +474,7 @@ struct Branch {
     ordered_receiver: Option<ReceiverObligation>,
     queue: Cursor<Queued>,
     live_ready_pending: bool,
+    entry_waiting_tail: Option<u64>,
     filter: Option<Box<FilteredBranch>>,
     qualified_whole: bool,
     dd_reset: Option<u64>,
@@ -514,6 +515,7 @@ impl Branch {
             ordered_receiver: None,
             queue: Cursor::new(QUEUE_PACKETS),
             live_ready_pending: false,
+            entry_waiting_tail: None,
             qualified_whole,
             filter,
             dd_reset: None,
@@ -1845,8 +1847,8 @@ impl SourceFanout {
         pending
     }
 
-    /// Consume an exact live-input edge, not the queued packet. A blocked
-    /// reader must re-arm from its own writability, not from a duplicate offer.
+    /// Consume an exact live-input edge, not the queued packet. Entry waits
+    /// re-arm on new queued input; transport waits re-arm on writability.
     pub fn pop_live_readiness(
         &mut self,
         space: SubscriberSpace,
@@ -2538,6 +2540,7 @@ impl SourceFanout {
         if branch.destination != destination {
             return None;
         }
+        branch.entry_waiting_tail = None;
         branch.discard_stale(now, &self.fates, &permits);
         let (position, queued) = branch
             .queue
@@ -2604,6 +2607,7 @@ impl SourceFanout {
                     }
                 }
                 if !complete {
+                    branch.entry_waiting_tail = branch.queue.back().map(|tail| tail.sequence);
                     return None;
                 }
             }
@@ -2678,7 +2682,16 @@ impl Branch {
         was_empty: bool,
         ready: &mut ReadyReaders,
     ) {
-        if was_empty && !self.queue.is_empty() && !self.live_ready_pending {
+        if self.live_ready_pending {
+            return;
+        }
+        let entry_progress = self.entry_waiting_tail.is_some_and(|previous| {
+            self.queue
+                .back()
+                .is_some_and(|tail| tail.sequence != previous)
+        });
+        if (was_empty && !self.queue.is_empty()) || entry_progress {
+            self.entry_waiting_tail = None;
             self.live_ready_pending = true;
             ready.signal(self.destination, handle);
         }
@@ -2919,6 +2932,7 @@ impl Branch {
 
     fn reset_dd_output(&mut self, fence: Option<u64>) -> bool {
         self.dd_reset = self.dd_reset.max(fence);
+        self.entry_waiting_tail = None;
         if !self.requires_dd() {
             return false;
         }

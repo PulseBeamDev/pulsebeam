@@ -2141,11 +2141,12 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
     let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let mut fanout = SourceFanout::new(emission);
     let destination = Subscriber::allocate();
+    let high_destination = Subscriber::allocate();
     let low = fanout
         .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
         .unwrap();
     let high = fanout
-        .install_filtered_branch(destination, emission, DecodeTarget::new(1).unwrap())
+        .install_filtered_branch(high_destination, emission, DecodeTarget::new(1).unwrap())
         .unwrap();
     let base = FrameDependencyTemplate {
         dtis: [Switch, Switch].into_iter().collect(),
@@ -2182,10 +2183,18 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
             },
         );
         fanout
-            .offer_bound_network(now, now, u64::from(position), NonZeroU64::MIN, packet, None)
+            .offer_bound_network(
+                now,
+                now,
+                u64::from(position),
+                NonZeroU64::MIN,
+                packet.clone(),
+                None,
+            )
             .unwrap();
+        packet
     };
-    let take = |fanout: &mut SourceFanout, branch| {
+    let take = |fanout: &mut SourceFanout, branch, destination| {
         fanout
             .admit_with_evidence(
                 now,
@@ -2198,13 +2207,36 @@ fn wan_vp9_entry_waits_for_the_selected_picture_end() {
             )
             .unwrap()
     };
-    offer(&mut fanout, 0, base);
-    assert_eq!(take(&mut fanout, low), Some((100, true)));
-    assert_eq!(take(&mut fanout, high), None);
+    let base = offer(&mut fanout, 0, base);
+    assert_eq!(
+        fanout.pop_live_readiness(destination.space()),
+        Some((low, destination))
+    );
+    assert_eq!(
+        fanout.pop_live_readiness(high_destination.space()),
+        Some((high, high_destination))
+    );
+    assert_eq!(take(&mut fanout, low, destination), Some((100, true)));
+    assert_eq!(take(&mut fanout, high, high_destination), None);
+    assert_eq!(fanout.pop_live_readiness(high_destination.space()), None);
+    fanout
+        .offer_bound_network(now, now, 100, NonZeroU64::MIN, base, None)
+        .unwrap();
+    assert_eq!(fanout.pop_live_readiness(high_destination.space()), None);
+
     offer(&mut fanout, 1, upper);
-    assert_eq!(take(&mut fanout, high), Some((100, false)));
-    assert_eq!(take(&mut fanout, high), Some((101, true)));
-    assert_eq!(take(&mut fanout, low), None);
+    assert_eq!(fanout.pop_live_readiness(destination.space()), None);
+    assert_eq!(
+        fanout.pop_live_readiness(high_destination.space()),
+        Some((high, high_destination))
+    );
+    assert_eq!(fanout.pop_live_readiness(high_destination.space()), None);
+    assert_eq!(
+        take(&mut fanout, high, high_destination),
+        Some((100, false))
+    );
+    assert_eq!(take(&mut fanout, high, high_destination), Some((101, true)));
+    assert_eq!(take(&mut fanout, low, destination), None);
 }
 
 #[test]
