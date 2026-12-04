@@ -7,6 +7,7 @@ use super::{
 use crate::{
     id::ShardId,
     log,
+    route::fabric::WorkerMediaCutoff,
     shard::worker::RtcPredecessor,
     shard_update::{ShardUpdate, ShardUpdateWriter},
 };
@@ -108,7 +109,11 @@ struct IssuedCutoff {
     receipt: AppliedReceipt,
 }
 
-async fn finish_batch(stamp: BatchStamp, mut issued: Vec<IssuedCutoff>) -> Completion {
+async fn finish_batch(
+    stamp: BatchStamp,
+    mut issued: Vec<IssuedCutoff>,
+    media: Vec<WorkerMediaCutoff>,
+) -> Completion {
     let mut success = true;
     while let Some(IssuedCutoff {
         mut outstanding,
@@ -124,6 +129,7 @@ async fn finish_batch(stamp: BatchStamp, mut issued: Vec<IssuedCutoff>) -> Compl
             shard = key.shard.index(), generation = key.stamp.generation, accepted);
         success &= accepted;
     }
+    success &= media.iter().all(WorkerMediaCutoff::is_drained);
     let Stamp {
         ticket,
         incarnation,
@@ -157,6 +163,11 @@ impl ControllerActor {
             let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
                 break;
             };
+            let holders = self
+                .fabric_workers
+                .as_ref()
+                .and_then(|workers| workers.holders(incarnation.connection));
+            let media_count = holders.map_or(0, std::collections::HashMap::len);
             let bytes = self
                 .updates
                 .len()
@@ -169,8 +180,12 @@ impl ControllerActor {
                     std::mem::size_of::<Stamp>().saturating_sub(std::mem::size_of::<Ticket>()),
                 )
                 .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
-                .saturating_add(ticket.retained_bytes());
+                .saturating_add(ticket.retained_bytes())
+                .saturating_add(
+                    media_count.saturating_mul(std::mem::size_of::<WorkerMediaCutoff>()),
+                );
             let mut issued = Vec::new();
+            let mut media = Vec::new();
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
                 || self
                     .updates
@@ -178,8 +193,12 @@ impl ControllerActor {
                     .is_none()
                 || self.updates.iter().any(ShardUpdateWriter::is_closed)
                 || issued.try_reserve_exact(self.updates.len()).is_err()
+                || media.try_reserve_exact(media_count).is_err()
             {
                 break;
+            }
+            if let Some(holders) = holders {
+                media.extend(holders.values().filter(|cutoff| !cutoff.is_drained()).cloned());
             }
             self.ownership.start_retirement(&ticket);
             self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
@@ -212,7 +231,7 @@ impl ControllerActor {
             self.publish_staged();
             let completed = self.deletion_tx.clone();
             pulsebeam_runtime::task::spawn(async move {
-                let completion = finish_batch(stamp, issued).await;
+                let completion = finish_batch(stamp, issued, media).await;
                 let _ = completed
                     .send(NativeDeletionCompletion {
                         bytes,

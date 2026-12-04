@@ -3,6 +3,8 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+use crate::distribution::Id;
+
 const PREPARED: u8 = 0;
 const SENDER: u8 = 1;
 const ACTIVE: u8 = 2;
@@ -15,6 +17,13 @@ pub enum MediaOwner {
 }
 
 impl MediaOwner {
+    fn other(self) -> Self {
+        match self {
+            Self::Sender => Self::Receiver,
+            Self::Receiver => Self::Sender,
+        }
+    }
+
     fn drained_bit(self) -> u8 {
         match self {
             Self::Sender => 1 << 2,
@@ -23,6 +32,9 @@ impl MediaOwner {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MediaBindingId(Id);
+
 /// Installation state for one exact worker binding. The receiving owner may
 /// activate it only after the sending owner installs; a fence is irreversible.
 #[derive(Clone, Debug)]
@@ -30,15 +42,25 @@ impl MediaOwner {
     clippy::disallowed_types,
     reason = "one shared admission state per installed worker relationship"
 )]
-pub struct MediaAdmission(Arc<AtomicU8>);
+pub struct MediaAdmission {
+    id: MediaBindingId,
+    state: Arc<AtomicU8>,
+}
 
 impl Default for MediaAdmission {
     fn default() -> Self {
-        Self(Arc::new(AtomicU8::new(PREPARED)))
+        Self {
+            id: MediaBindingId(Id::allocate()),
+            state: Arc::new(AtomicU8::new(PREPARED)),
+        }
     }
 }
 
 impl MediaAdmission {
+    pub fn id(&self) -> MediaBindingId {
+        self.id
+    }
+
     pub fn sender_installed(&self) -> bool {
         self.advance(PREPARED, SENDER)
     }
@@ -49,7 +71,7 @@ impl MediaAdmission {
 
     fn advance(&self, from: u8, to: u8) -> bool {
         match self
-            .0
+            .state
             .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => true,
@@ -58,23 +80,23 @@ impl MediaAdmission {
     }
 
     pub fn has_sender(&self) -> bool {
-        matches!(self.0.load(Ordering::Acquire), SENDER | ACTIVE)
+        matches!(self.state.load(Ordering::Acquire), SENDER | ACTIVE)
     }
 
     pub fn is_active(&self) -> bool {
-        self.0.load(Ordering::Acquire) == ACTIVE
+        self.state.load(Ordering::Acquire) == ACTIVE
     }
 
     pub fn is_live(&self) -> bool {
-        self.0.load(Ordering::Acquire) < FENCED
+        self.state.load(Ordering::Acquire) < FENCED
     }
 
     pub fn fence(&self) {
-        self.0.fetch_or(FENCED, Ordering::AcqRel);
+        self.state.fetch_or(FENCED, Ordering::AcqRel);
     }
 
     pub fn fence_pending(&self) -> bool {
-        self.0
+        self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current != ACTIVE).then_some(current | FENCED)
             })
@@ -82,20 +104,26 @@ impl MediaAdmission {
     }
 
     pub fn owner_drained(&self, owner: MediaOwner) -> bool {
-        self.0.load(Ordering::Acquire) & owner.drained_bit() != 0
+        self.state.load(Ordering::Acquire) & owner.drained_bit() != 0
     }
 
-    /// Called by the exact owner after its withdrawal and physical output fence.
-    pub fn confirm_owner_drained(&self, owner: MediaOwner) {
-        let _ = self
-            .0
+    pub fn is_drained(&self) -> bool {
+        let needed = MediaOwner::Sender.drained_bit() | MediaOwner::Receiver.drained_bit();
+        self.state.load(Ordering::Acquire) & needed == needed
+    }
+
+    /// Returns true only to the last owner to confirm physical drain.
+    pub fn confirm_owner_drained(&self, owner: MediaOwner) -> bool {
+        let bit = owner.drained_bit();
+        self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current >= FENCED).then_some(current | owner.drained_bit())
-            });
+                (current >= FENCED && current & bit == 0).then_some(current | bit)
+            })
+            .is_ok_and(|previous| previous & owner.other().drained_bit() != 0)
     }
 
     pub fn same_lifetime(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.id == other.id
     }
 }
 
@@ -118,15 +146,18 @@ mod tests {
         assert!(!sender.sender_installed());
         assert!(!binding.receiver_installed());
         assert!(!sender.is_active());
-        binding.confirm_owner_drained(MediaOwner::Sender);
+        assert!(!binding.confirm_owner_drained(MediaOwner::Sender));
         assert!(sender.owner_drained(MediaOwner::Sender));
-        assert!(!sender.owner_drained(MediaOwner::Receiver));
+        assert!(!binding.is_drained());
+        assert!(binding.confirm_owner_drained(MediaOwner::Receiver));
+        assert!(sender.is_drained());
+        assert!(!sender.confirm_owner_drained(MediaOwner::Receiver));
         sender.fence();
-        assert!(binding.owner_drained(MediaOwner::Sender));
+        assert!(binding.is_drained());
         assert!(!binding.is_live());
         let replacement = MediaAdmission::default();
         assert!(!binding.same_lifetime(&replacement));
-        replacement.confirm_owner_drained(MediaOwner::Receiver);
+        assert!(!replacement.confirm_owner_drained(MediaOwner::Receiver));
         assert!(!replacement.owner_drained(MediaOwner::Receiver));
         assert!(!replacement.owner_drained(MediaOwner::Sender));
         assert!(replacement.sender_installed());

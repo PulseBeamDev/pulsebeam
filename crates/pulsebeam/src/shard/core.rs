@@ -1786,7 +1786,7 @@ impl ShardExecution {
     }
 
     #[cfg(test)]
-    fn new(
+    pub(super) fn new(
         shard_id: crate::id::ShardId,
         max_gso_segments: usize,
         shard_count: usize,
@@ -3470,6 +3470,17 @@ impl ShardExecution {
             if let Some(owner) = path.owners.remove(handle) {
                 self.retire_rtc_binding(owner.who.connection_id, owner.address);
             }
+        }
+    }
+
+    pub(super) fn confirm_worker_media_drain(
+        &mut self,
+        retirement: crate::route::fabric::WorkerMediaRetirement,
+        owner: crate::route::fabric::WorkerMediaOwner,
+    ) {
+        if retirement.cutoff.confirm_owner_drained(owner) {
+            self.pipeline
+                .push_shard_event(ShardEvent::WorkerMediaDrained(retirement));
         }
     }
 
@@ -8125,6 +8136,7 @@ mod wrong_owner_tests {
         writer.stage(
             1,
             ShardUpdateOp::RetireWorkerMediaReceiver(WorkerMediaRetirement {
+                publisher: crate::entity::ConnectionId::new(),
                 binding: WorkerMediaRelation {
                     destination,
                     publication,

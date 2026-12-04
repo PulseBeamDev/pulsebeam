@@ -7,11 +7,11 @@ use pulsebeam_queue as mailbox;
 use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
-use crate::route::fabric::{WorkerMediaCutoff, WorkerMediaOwner};
+use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{ShardUpdate, ShardUpdateOp, TransportCutoff};
 
 use super::core::ShardExecution;
-use super::worker::{RtcPredecessor, SHARD_RECEIVER_UPDATE_BUDGET};
+use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
@@ -34,7 +34,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
-    media: Vec<(WorkerMediaCutoff, WorkerMediaOwner)>,
+    media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
     quic: Option<oneshot::Receiver<()>>,
 }
 
@@ -77,7 +77,7 @@ impl ShardUpdateApplication {
         while applied < budget
             && execution.finish_registered_udp_cutoff()
             && execution.finish_registered_rtc_retirement()
-            && self.finish_cutoff(|target| execution.transport_cutoff_applied(target))
+            && self.finish_cutoff(execution)
         {
             if self.pending_update.is_none() {
                 let Ok(delta) = self.update_rx.try_recv() else {
@@ -237,7 +237,7 @@ impl ShardUpdateApplication {
                         _ => return None,
                     };
                     (!retirement.cutoff.is_live() && !retirement.cutoff.owner_drained(owner))
-                        .then(|| (retirement.cutoff.clone(), owner))
+                        .then(|| (retirement.clone(), owner))
                 })
                 .collect::<Vec<_>>();
             if !delta.cutoff_acks.is_empty()
@@ -257,7 +257,7 @@ impl ShardUpdateApplication {
                 if execution.finish_registered_udp_cutoff()
                     && execution.finish_registered_rtc_retirement()
                 {
-                    self.finish_cutoff(|target| execution.transport_cutoff_applied(target));
+                    self.finish_cutoff(execution);
                 }
             }
             self.reset_pending();
@@ -266,7 +266,7 @@ impl ShardUpdateApplication {
         applied
     }
 
-    fn finish_cutoff(&mut self, mut transport_applied: impl FnMut(RtcPredecessor) -> bool) -> bool {
+    fn finish_cutoff(&mut self, execution: &mut ShardExecution) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
             if cutoff.active_writer().is_some() {
                 return false;
@@ -279,14 +279,14 @@ impl ShardUpdateApplication {
             }
         }
         if let Some(cutoff) = self.pending_cutoff.take() {
-            for (lifetime, owner) in cutoff.media {
-                lifetime.confirm_owner_drained(owner);
+            for (retirement, owner) in cutoff.media {
+                execution.confirm_worker_media_drain(retirement, owner);
             }
             for reply in cutoff.replies {
                 let _ = reply.send(());
             }
             for TransportCutoff { target, applied } in cutoff.transports {
-                if transport_applied(target) {
+                if execution.transport_cutoff_applied(target) {
                     let _ = applied.send(target);
                 }
             }
@@ -396,20 +396,28 @@ mod tests {
             pulsebeam_runtime::testing::test_host_ip("192.168.250.195"),
             async {
                 let (_tx, rx) = mailbox::bounded(NonZeroUsize::MIN);
-                let mut updates = ShardUpdateApplication::new(crate::id::ShardId::new(0), rx);
+                let shard = crate::id::ShardId::new(0);
+                let mut updates = ShardUpdateApplication::new(shard, rx);
+                let mut execution = ShardExecution::new(
+                    shard,
+                    1,
+                    1,
+                    crate::clock::WallAnchor::new(
+                        std::time::SystemTime::UNIX_EPOCH,
+                        pulsebeam_runtime::time::Instant::now(),
+                    ),
+                );
                 let (first, stopped_first) = WriterRetirement::fixture();
                 let (second, stopped_second) = WriterRetirement::fixture();
                 let (reply, mut result) = oneshot::channel();
                 let (applied, mut retired) = oneshot::channel();
-                let target = RtcPredecessor {
+                let target = super::super::worker::RtcPredecessor {
                     connection: ConnectionId::new(),
                     transport: crate::route::NodeTransportAddress::new(
                         crate::route::TransportRoute::new(crate::id::ShardId::new(0), 1),
                         1,
                     ),
                 };
-                let media = WorkerMediaCutoff::default();
-                media.fence();
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
@@ -417,18 +425,17 @@ mod tests {
                     wake: Default::default(),
                     replies: vec![reply],
                     transports: vec![TransportCutoff { target, applied }],
-                    media: vec![(media.clone(), WorkerMediaOwner::Receiver)],
+                    media: Vec::new(),
                     quic: None,
                 });
 
-                assert!(!updates.finish_cutoff(|held| held == target));
+                assert!(!updates.finish_cutoff(&mut execution));
                 assert!(matches!(
                     result.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
                 stopped_first.cancel();
-                assert!(!updates.finish_cutoff(|held| held == target));
-                assert!(!media.owner_drained(WorkerMediaOwner::Receiver));
+                assert!(!updates.finish_cutoff(&mut execution));
                 assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 let signal = std::sync::Arc::new(Signal(AtomicBool::new(false)));
                 let waker = Waker::from(signal.clone());
@@ -443,11 +450,9 @@ mod tests {
                     signal.0.load(Ordering::Relaxed),
                     "writer retirement wakes a parked shard"
                 );
-                assert!(updates.finish_cutoff(|held| held == target));
+                assert!(updates.finish_cutoff(&mut execution));
                 assert_eq!(result.try_recv(), Ok(()));
                 assert_eq!(retired.try_recv(), Ok(target));
-                assert!(media.owner_drained(WorkerMediaOwner::Receiver));
-                assert!(!media.owner_drained(WorkerMediaOwner::Sender));
             },
         );
     }

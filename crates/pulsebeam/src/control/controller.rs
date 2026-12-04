@@ -3001,6 +3001,11 @@ impl ControllerActor {
             ShardEvent::WorkerMediaInstalled(receipt) => {
                 self.apply_worker_media_install(shard, receipt);
             }
+            ShardEvent::WorkerMediaDrained(receipt) => {
+                if let Some(workers) = self.fabric_workers.as_mut() {
+                    workers.observe_drained(shard, &receipt);
+                }
+            }
             ShardEvent::ShardDataReceiverReady(ready) => {
                 if ready.reference == 0
                     || ready.binding.destination != shard
@@ -3792,6 +3797,7 @@ impl ControllerActor {
         for operation in outcome.operations {
             match operation {
                 TrackLifecycleOperation::MediaRelation {
+                    publisher,
                     binding,
                     encoding,
                     emission,
@@ -3799,6 +3805,7 @@ impl ControllerActor {
                 } => {
                     self.stage_worker_media_relation(
                         outcome.generation,
+                        publisher,
                         binding,
                         encoding,
                         emission,
@@ -3842,6 +3849,7 @@ impl ControllerActor {
     fn stage_worker_media_relation(
         &mut self,
         generation: u64,
+        publisher: ConnectionId,
         binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
@@ -3851,7 +3859,9 @@ impl ControllerActor {
         let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
-        let Some((group, control)) = workers.prepare(binding, policy, encoding, emission) else {
+        let Some((group, control)) =
+            workers.prepare(publisher, binding, policy, encoding, emission)
+        else {
             return;
         };
         if let Some(receiver) = workers.receiver_install(binding) {

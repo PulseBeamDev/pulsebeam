@@ -6,16 +6,21 @@ use std::{
 use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedMediaGroup};
 
 use crate::{
-    entity::PublicationKey,
+    entity::{ConnectionId, PublicationKey},
     id::ShardId,
     route::fabric::{
-        RtpSourceEncoding, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
-        WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement, local::Emission,
+        RtpSourceEncoding, ShardDataReady, WorkerMediaBindingId, WorkerMediaControl,
+        WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
+        local::Emission,
     },
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
 type WorkerInterestKey = (ShardId, PublicationKey, ShardId);
+
+// Reserve the lifetime record before either install escapes. Draining bindings
+// keep their credit even when the placement has already disappeared.
+const MAX_LIFETIMES_PER_PUBLISHER: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MediaPolicy {
@@ -30,6 +35,7 @@ struct Group {
 }
 
 struct Binding {
+    publisher: ConnectionId,
     relation: WorkerMediaRelation,
     group: Option<GroupKey>,
     policy: MediaPolicy,
@@ -43,6 +49,7 @@ pub(super) struct FabricWorkers {
     workers: Vec<usize>,
     groups: BTreeMap<GroupKey, Group>,
     bindings: HashMap<WorkerInterestKey, BTreeMap<NonZeroU64, Binding>>,
+    holders: HashMap<ConnectionId, HashMap<WorkerMediaBindingId, WorkerMediaCutoff>>,
 }
 
 fn receiver_key(binding: WorkerMediaRelation) -> WorkerInterestKey {
@@ -56,11 +63,13 @@ impl FabricWorkers {
             workers,
             groups: BTreeMap::new(),
             bindings: HashMap::new(),
+            holders: HashMap::new(),
         }
     }
 
     pub(super) fn prepare(
         &mut self,
+        publisher: ConnectionId,
         binding: WorkerMediaRelation,
         policy: MediaPolicy,
         encoding: Option<RtpSourceEncoding>,
@@ -77,7 +86,8 @@ impl FabricWorkers {
                 .group
                 .and_then(|key| self.groups.get(&key))
                 .map(|group| group.route.clone());
-            return (installed.relation == binding
+            return (installed.publisher == publisher
+                && installed.relation == binding
                 && installed.policy == policy
                 && installed.encoding == encoding
                 && installed.emission == emission
@@ -105,23 +115,27 @@ impl FabricWorkers {
                 route.as_ref(),
             )?),
         };
+        let control = WorkerMediaControl {
+            cutoff: WorkerMediaCutoff::default(),
+            prepared,
+        };
+        self.reserve_holder(publisher, control.cutoff.clone())?;
         if let (Some(key), Some(route)) = (group, &route) {
             let group = self.groups.entry(key).or_insert_with(|| Group {
                 route: route.clone(),
                 bindings: 0,
             });
-            group.bindings = group.bindings.checked_add(1)?;
+            group.bindings = group.bindings.checked_add(1).unwrap_or_else(|| {
+                pulsebeam_runtime::fatal!("worker media group exceeds representable owner count")
+            });
         }
-        let control = WorkerMediaControl {
-            cutoff: WorkerMediaCutoff::default(),
-            prepared,
-        };
         self.bindings
             .entry(receiver_key(binding))
             .or_default()
             .insert(
                 binding.incarnation,
                 Binding {
+                    publisher,
                     relation: binding,
                     group,
                     policy,
@@ -131,6 +145,47 @@ impl FabricWorkers {
                 },
             );
         Some((route, control))
+    }
+
+    fn reserve_holder(&mut self, publisher: ConnectionId, cutoff: WorkerMediaCutoff) -> Option<()> {
+        if let Some(holders) = self.holders.get_mut(&publisher) {
+            if holders.len() >= MAX_LIFETIMES_PER_PUBLISHER {
+                return None;
+            }
+            holders.try_reserve(1).ok()?;
+            holders.insert(cutoff.id(), cutoff);
+        } else {
+            self.holders.try_reserve(1).ok()?;
+            let mut holders = HashMap::new();
+            holders.try_reserve(1).ok()?;
+            holders.insert(cutoff.id(), cutoff);
+            self.holders.insert(publisher, holders);
+        }
+        Some(())
+    }
+
+    pub(super) fn holders(
+        &self,
+        publisher: ConnectionId,
+    ) -> Option<&HashMap<WorkerMediaBindingId, WorkerMediaCutoff>> {
+        self.holders.get(&publisher)
+    }
+
+    pub(super) fn observe_drained(&mut self, shard: ShardId, retired: &WorkerMediaRetirement) {
+        if (shard != retired.binding.origin && shard != retired.binding.destination)
+            || !retired.cutoff.is_drained()
+        {
+            return;
+        }
+        let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.holders.entry(retired.publisher)
+        else {
+            return;
+        };
+        entry.get_mut().remove(&retired.cutoff.id());
+        if entry.get().is_empty() {
+            entry.remove();
+        }
     }
 
     pub(super) fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
@@ -220,9 +275,76 @@ impl FabricWorkers {
             }
         }
         WorkerMediaRetirement {
+            publisher: binding.publisher,
             binding: binding.relation,
             replica,
             cutoff: binding.control.cutoff,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{entity::TrackKind, route::fabric::WorkerMediaOwner};
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn withdrawn_worker_lifetime_retains_its_credit_until_both_owners_drain() {
+        let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let mut workers = FabricWorkers::new(mesh, vec![0, 0]);
+        let publisher = ConnectionId::new();
+        let relation = WorkerMediaRelation {
+            destination: ShardId::new(1),
+            publication: publisher.fixture_publication(TrackKind::Data, "holder"),
+            origin: ShardId::new(0),
+            incarnation: NonZeroU64::MIN,
+        };
+        let (_group, first) = workers
+            .prepare(
+                publisher,
+                relation,
+                MediaPolicy::Unsequenced,
+                None,
+                Emission::data(false),
+            )
+            .unwrap();
+        let retired = workers
+            .retire(relation.destination, relation.origin, relation.publication)
+            .pop()
+            .unwrap();
+        assert!(!first.cutoff.sender_installed());
+        assert_eq!(workers.holders(publisher).unwrap().len(), 1);
+
+        let (_group, next) = workers
+            .prepare(
+                publisher,
+                relation,
+                MediaPolicy::Unsequenced,
+                None,
+                Emission::data(false),
+            )
+            .unwrap();
+        assert_eq!(workers.holders(publisher).unwrap().len(), 2);
+        assert!(
+            !retired
+                .cutoff
+                .confirm_owner_drained(WorkerMediaOwner::Sender)
+        );
+        workers.observe_drained(relation.origin, &retired);
+        assert_eq!(workers.holders(publisher).unwrap().len(), 2);
+        assert!(
+            retired
+                .cutoff
+                .confirm_owner_drained(WorkerMediaOwner::Receiver)
+        );
+        workers.observe_drained(ShardId::new(2), &retired);
+        assert_eq!(workers.holders(publisher).unwrap().len(), 2);
+        workers.observe_drained(relation.destination, &retired);
+        let holders = workers.holders(publisher).unwrap();
+        assert_eq!(holders.len(), 1);
+        let next_holder = holders.get(&next.cutoff.id()).unwrap();
+        assert!(next_holder.same_lifetime(&next.cutoff));
+        assert!(!next_holder.is_drained());
     }
 }

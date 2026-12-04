@@ -2115,6 +2115,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     control.cutoff.fence();
     execution.apply_lifecycle_op(&ShardUpdateOp::RetireWorkerMediaReceiver(
         WorkerMediaRetirement {
+            publisher: publisher_id,
             binding,
             replica: None,
             cutoff: control.cutoff,

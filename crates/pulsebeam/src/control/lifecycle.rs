@@ -92,6 +92,7 @@ struct TrackDestination {
 
 pub(super) enum TrackLifecycleOperation {
     MediaRelation {
+        publisher: ConnectionId,
         binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<RtpSourceEncoding>,
         emission: Emission,
@@ -1780,6 +1781,7 @@ impl TrackLifecycle {
                 stager
                     .operations
                     .push(TrackLifecycleOperation::MediaRelation {
+                        publisher: origin.connection,
                         binding,
                         encoding,
                         emission,

@@ -1,7 +1,8 @@
 use std::num::NonZeroU64;
 
 pub(crate) use pulsebeam_fabric::media::worker::{
-    MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
+    MediaAdmission as WorkerMediaCutoff, MediaBindingId as WorkerMediaBindingId,
+    MediaOwner as WorkerMediaOwner,
 };
 
 use pulsebeam_fabric::media::{
@@ -46,6 +47,7 @@ impl WorkerMediaInstallReceipt {
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerMediaRetirement {
+    pub(crate) publisher: crate::entity::ConnectionId,
     pub(crate) binding: WorkerMediaRelation,
     pub(crate) replica: Option<pulsebeam_fabric::media::worker::Replica>,
     pub(crate) cutoff: WorkerMediaCutoff,

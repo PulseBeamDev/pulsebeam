@@ -4929,6 +4929,7 @@ mod tests {
         cutoff.fence();
         assert_eq!(runtime.set_shard_data_ready(successor, true), None);
         let retirement = WorkerMediaRetirement {
+            publisher: crate::entity::ConnectionId::new(),
             binding,
             replica: Some(group.replica()),
             cutoff,
@@ -5208,6 +5209,7 @@ mod tests {
             (
                 source,
                 WorkerMediaRetirement {
+                    publisher: crate::entity::ConnectionId::new(),
                     binding,
                     replica: Some(replica),
                     cutoff: control.cutoff,
