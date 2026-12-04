@@ -4205,43 +4205,20 @@ impl ControllerActor {
         now: pulsebeam_runtime::time::Instant,
         spec: super::link::wan::WanLiveReceiveSpec,
     ) -> Option<pulsebeam_core::fabric::wan::Window> {
-        self.stage_live_children(|links, stage| links.stage_wan_live_receive(now, spec, stage).ok())
-    }
-
-    fn stage_live_children<T>(
-        &mut self,
-        stage: impl FnOnce(
-            &mut super::link::Links,
-            &mut dyn FnMut(
-                crate::route::fabric::LiveNetworkChild,
-                pulsebeam_link::BindingCutoff,
-            )
-                -> oneshot::Receiver<Option<crate::route::fabric::LiveNetworkChild>>,
-        ) -> Option<T>,
-    ) -> Option<T> {
-        let links = self.links.as_mut()?;
-        let updates = &mut self.updates;
-        let generation = self.lifecycle.next_generation();
-        let mut staged = Vec::new();
-        let receive = stage(links, &mut |child, lifetime| {
-            let shard = child.destination.shard();
-            if let Some(writer) = updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                staged.push(shard);
-                writer.stage_live_network_child(generation, child, lifetime)
-            } else {
-                let (tx, receipt) = oneshot::channel();
-                let _ = tx.send(None);
-                receipt
-            }
-        });
-        for shard in staged {
-            self.mark_update_touched(shard);
-        }
         self.publish_staged();
-        receive
+        let updates = &self.updates;
+        let owners = &self.fabric_owners;
+        self.links
+            .as_mut()?
+            .stage_wan_live_receive(now, spec, |child, lifetime, result| {
+                let index = child.destination.shard().index();
+                if let Some(writer) = updates.get(index).filter(|writer| !writer.is_closed())
+                    && let Some(owner) = owners.get(index)
+                {
+                    owner.prepare_live_child(writer.published_through(), child, lifetime, result);
+                }
+            })
+            .ok()
     }
 
     fn receive_wan_video_budget(

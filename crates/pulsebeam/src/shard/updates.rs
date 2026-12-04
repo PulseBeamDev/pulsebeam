@@ -231,11 +231,6 @@ impl ShardUpdateApplication {
             for interest in delta.publisher_interests.drain(..) {
                 execution.renew_publisher_interest(interest, now);
             }
-            for install in delta.fabric_children.drain(..) {
-                let _ = install
-                    .result
-                    .send(execution.install_live_network_child(install.child, install.lifetime));
-            }
             for observation in delta.publisher_observations.drain(..) {
                 execution.observe_publisher_data_expectation(observation);
             }

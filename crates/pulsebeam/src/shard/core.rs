@@ -1348,6 +1348,17 @@ impl ShardCore {
         self.execution.sample_viewer_projection(child, expires)
     }
 
+    pub(super) fn prepare_live_child(
+        &mut self,
+        child: crate::route::fabric::LiveNetworkChild,
+        lifetime: pulsebeam_link::BindingCutoff,
+    ) -> Option<crate::route::fabric::LiveNetworkChild> {
+        if child.destination.shard() != self.execution.shard_id {
+            return None;
+        }
+        self.execution.install_live_network_child(child, lifetime)
+    }
+
     pub(super) fn prepare_data_repair(
         &mut self,
         child: crate::route::fabric::network_repair::RepairChild,
@@ -2618,7 +2629,7 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn install_live_network_child(
+    fn install_live_network_child(
         &mut self,
         child: crate::route::fabric::LiveNetworkChild,
         lifetime: pulsebeam_link::BindingCutoff,
@@ -3294,7 +3305,7 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn install_media_repair_child(
+    fn install_media_repair_child(
         &mut self,
         child: crate::route::fabric::network_repair::MediaRepairChild,
         lifetime: pulsebeam_link::BindingCutoff,
@@ -3304,7 +3315,7 @@ impl ShardExecution {
             .then_some(child)
     }
 
-    pub(super) fn install_repair_network_child(
+    fn install_repair_network_child(
         &mut self,
         child: crate::route::fabric::network_repair::RepairChild,
         lifetime: pulsebeam_link::BindingCutoff,

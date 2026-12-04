@@ -178,7 +178,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         timing: None,
     };
     assert!(matches!(
-        links.stage_wan_live_receive(now, spec(), |_, _| panic!("uncommitted route")),
+        links.stage_wan_live_receive(now, spec(), |_, _, _| panic!("uncommitted route")),
         Err(BindError::Closed)
     ));
     committed
@@ -187,7 +187,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut wrong_ingress = spec();
     wrong_ingress.canonical_ingress = sender_peer;
     assert!(matches!(
-        links.stage_wan_live_receive(now, wrong_ingress, |_, _| panic!("wrong ingress")),
+        links.stage_wan_live_receive(now, wrong_ingress, |_, _, _| panic!("wrong ingress")),
         Err(BindError::Closed)
     ));
     for wrong_room in [
@@ -203,16 +203,14 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         let mut wrong_scope = spec();
         wrong_scope.live.room = wrong_room;
         assert!(matches!(
-            links.stage_wan_live_receive(now, wrong_scope, |_, _| panic!("wrong room scope")),
+            links.stage_wan_live_receive(now, wrong_scope, |_, _, _| panic!("wrong room scope")),
             Err(BindError::Closed)
         ));
     }
     let mut gate = None;
     let live_window = links
-        .stage_wan_live_receive(now, spec(), |child, cutoff| {
-            let (installed, receipt) = oneshot::channel();
-            gate = Some((installed, child, cutoff));
-            receipt
+        .stage_wan_live_receive(now, spec(), |child, cutoff, result| {
+            gate = Some((result, child, cutoff));
         })
         .unwrap();
     pulsebeam_runtime::task::yield_now().await;
@@ -572,16 +570,16 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!live_cutoff.is_live());
     assert!(!relay_tx.is_live());
 
-    let mut routed = spec();
-    routed.routed = true;
     let now = Instant::now();
-    routed.expires = now + timeout;
+    let routed = || WanLiveReceiveSpec {
+        routed: true,
+        expires: now + timeout,
+        ..spec()
+    };
     let mut gate = None;
     let routed_window = links
-        .stage_wan_live_receive(now, routed, |child, cutoff| {
-            let (installed, receipt) = oneshot::channel();
-            gate = Some((installed, child, cutoff));
-            receipt
+        .stage_wan_live_receive(now, routed(), |child, cutoff, result| {
+            gate = Some((result, child, cutoff));
         })
         .unwrap();
     let (installed, routed_child, routed_cutoff) = gate.unwrap();
@@ -647,6 +645,26 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         assert!(links.routed_wan_ack(peer, routed_window, now).is_none());
     }
 
+    let mut gates = Vec::new();
+    let incomplete_window = links
+        .stage_wan_live_receive(now, routed(), |child, cutoff, result| {
+            gates.push((child, cutoff, result));
+        })
+        .unwrap();
+    let [(first, first_cutoff, accept), (_, second_cutoff, reject)] = gates.try_into().unwrap();
+    accept.send(Some(first)).unwrap();
+    assert!(links.routed_wan_ack(peer, incomplete_window, now).is_none());
+    drop(reject);
+    pulsebeam_runtime::time::timeout(timeout, async {
+        while first_cutoff.is_live() || second_cutoff.is_live() {
+            links.reap();
+            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(links.routed_wan_ack(peer, incomplete_window, now).is_none());
+
     let mut replacement = spec();
     replacement.live.publication = receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.live.incarnation = NonZeroU64::new(2).unwrap();
@@ -683,10 +701,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         })
         .unwrap();
     let replacement_window = links
-        .stage_wan_live_receive(now, replacement, |child, _| {
-            let (installed, receipt) = oneshot::channel();
-            installed.send(Some(child)).unwrap();
-            receipt
+        .stage_wan_live_receive(now, replacement, |child, _, result| {
+            result.send(Some(child)).unwrap();
         })
         .unwrap();
     assert_ne!(replacement_window.ssrc(), live_window.ssrc());

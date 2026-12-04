@@ -36,6 +36,14 @@ struct Prepare<T> {
     result: oneshot::Sender<Option<T>>,
 }
 
+impl<T> Prepare<T> {
+    fn apply(self, install: impl FnOnce(T, BindingCutoff) -> Option<T>) {
+        if !self.result.is_closed() {
+            let _ = self.result.send(install(self.child, self.lifetime));
+        }
+    }
+}
+
 enum Operation {
     Anchor {
         publisher: PublisherAnchor,
@@ -46,6 +54,7 @@ enum Operation {
         expires: Instant,
         result: oneshot::Sender<Observation>,
     },
+    Live(Box<Prepare<LiveNetworkChild>>),
     Repair(Box<Prepare<RepairChild>>),
     MediaRepair(Box<Prepare<MediaRepairChild>>),
 }
@@ -96,6 +105,16 @@ impl FabricOwnerSender {
         })
     }
 
+    pub(crate) fn prepare_live_child(
+        &self,
+        after: u64,
+        child: LiveNetworkChild,
+        lifetime: BindingCutoff,
+        result: oneshot::Sender<Option<LiveNetworkChild>>,
+    ) {
+        self.prepare(after, child, lifetime, result, Operation::Live);
+    }
+
     pub(crate) fn prepare_data_repair(
         &self,
         after: u64,
@@ -103,14 +122,7 @@ impl FabricOwnerSender {
         lifetime: BindingCutoff,
         result: oneshot::Sender<Option<RepairChild>>,
     ) {
-        let _ = self.0.try_send(Request {
-            after,
-            operation: Operation::Repair(Box::new(Prepare {
-                child,
-                lifetime,
-                result,
-            })),
-        });
+        self.prepare(after, child, lifetime, result, Operation::Repair);
     }
 
     pub(crate) fn prepare_media_repair(
@@ -120,9 +132,20 @@ impl FabricOwnerSender {
         lifetime: BindingCutoff,
         result: oneshot::Sender<Option<MediaRepairChild>>,
     ) {
+        self.prepare(after, child, lifetime, result, Operation::MediaRepair);
+    }
+
+    fn prepare<T>(
+        &self,
+        after: u64,
+        child: T,
+        lifetime: BindingCutoff,
+        result: oneshot::Sender<Option<T>>,
+        wrap: impl FnOnce(Box<Prepare<T>>) -> Operation,
+    ) {
         let _ = self.0.try_send(Request {
             after,
-            operation: Operation::MediaRepair(Box::new(Prepare {
+            operation: wrap(Box::new(Prepare {
                 child,
                 lifetime,
                 result,
@@ -162,21 +185,14 @@ impl FabricOwnerReceiver {
                         let _ = result.send(observation);
                     }
                 }
+                Operation::Live(prepare) => {
+                    prepare.apply(|child, lifetime| core.prepare_live_child(child, lifetime));
+                }
                 Operation::Repair(prepare) => {
-                    let Prepare {
-                        child,
-                        lifetime,
-                        result,
-                    } = *prepare;
-                    let _ = result.send(core.prepare_data_repair(child, lifetime));
+                    prepare.apply(|child, lifetime| core.prepare_data_repair(child, lifetime));
                 }
                 Operation::MediaRepair(prepare) => {
-                    let Prepare {
-                        child,
-                        lifetime,
-                        result,
-                    } = *prepare;
-                    let _ = result.send(core.prepare_media_repair(child, lifetime));
+                    prepare.apply(|child, lifetime| core.prepare_media_repair(child, lifetime));
                 }
             }
         }

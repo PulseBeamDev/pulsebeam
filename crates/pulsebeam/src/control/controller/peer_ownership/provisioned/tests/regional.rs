@@ -403,10 +403,8 @@ async fn send_data(
     let (window, ack) = time::timeout(Duration::from_secs(2), async {
         loop {
             let window = receiver
-                .stage_wan_live_receive(Instant::now(), spec(), |child, _| {
-                    let (install, receipt) = oneshot::channel();
-                    install.send(Some(child)).unwrap();
-                    receipt
+                .stage_wan_live_receive(Instant::now(), spec(), |child, _, result| {
+                    let _ = result.send(Some(child));
                 })
                 .unwrap();
             loop {

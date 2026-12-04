@@ -6,8 +6,7 @@ use std::collections::{HashSet, VecDeque};
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{
-    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, OrderedReceiverPermit,
-    ShardDataReady,
+    LiveRelayChange, NetworkDataExpectation, OrderedReceiverPermit, ShardDataReady,
 };
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::worker::RtcPredecessor;
@@ -164,13 +163,6 @@ pub(crate) enum ShardUpdateOp {
         connection: ConnectionId,
         address: NodeTransportAddress,
     },
-}
-
-#[derive(Debug)]
-pub(crate) struct InstallNetworkChild<T> {
-    pub child: T,
-    pub lifetime: pulsebeam_link::BindingCutoff,
-    pub result: oneshot::Sender<Option<T>>,
 }
 
 #[derive(Debug)]
@@ -338,7 +330,6 @@ pub(crate) struct ShardUpdate {
     pub lifecycle: Vec<ShardUpdateOp>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub wan_transit: Vec<WanTransitDemand>,
-    pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
@@ -367,7 +358,6 @@ impl ShardUpdate {
             lifecycle: Vec::new(),
             receiver_updates: Vec::new(),
             wan_transit: Vec::new(),
-            fabric_children: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
@@ -393,7 +383,6 @@ impl ShardUpdate {
             && self.lifecycle.is_empty()
             && self.receiver_updates.is_empty()
             && self.wan_transit.is_empty()
-            && self.fabric_children.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
@@ -436,10 +425,6 @@ impl ShardUpdate {
                 .ordered_receiver_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.binding.origin == shard)
-            && self
-                .fabric_children
-                .iter()
-                .all(|install| install.child.destination.shard() == shard)
             && self
                 .data_expectations
                 .iter()
@@ -501,27 +486,6 @@ impl ShardUpdateWriter {
         commit
             .fabric_relays
             .push(UpdateLiveRelay { change, result });
-        receipt
-    }
-
-    pub(crate) fn stage_live_network_child(
-        &mut self,
-        generation: u64,
-        child: LiveNetworkChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-    ) -> oneshot::Receiver<Option<LiveNetworkChild>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || child.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!("a Fabric child must be installed at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.fabric_children.push(InstallNetworkChild {
-            child,
-            lifetime,
-            result,
-        });
         receipt
     }
 

@@ -179,7 +179,6 @@ fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff(
 fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
-    use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::{LinkRouteSpec, new_shard_update};
     use pulsebeam_link::{
         DeliveryTag, FabricIngress, LinkControl, LinkTime, NetworkClass, NetworkPeer, NodeRouteKey,
@@ -189,17 +188,23 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
     let now = Instant::now();
-    let mut execution = ShardExecution::new(
+    let (mut writer, rx) = new_shard_update(shard);
+    let mut core = ShardCore::new(
         shard,
         8,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+        rx,
     );
-    let (receiver, _, member) = participant(&mut execution, 1, "receiver");
+    let (owner, mut owner_requests) = crate::shard::fabric_owner::channel();
+    let prepare = |after, child, lifetime| {
+        let (result, receipt) = pulsebeam_runtime::sync::oneshot::channel();
+        owner.prepare_live_child(after, child, lifetime, result);
+        receipt
+    };
+    let (receiver, _, member) = participant(&mut core.execution, 1, "receiver");
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
-    execution.runtime.install_track(publication, None);
-    let (mut writer, rx) = new_shard_update(shard);
-    let mut updates = ShardUpdateApplication::new(shard, rx);
+    core.execution.runtime.install_track(publication, None);
     let target = LinkRouteSpec {
         attempt: LinkRouteAttempt { shard, serial: 1 },
         publication,
@@ -207,7 +212,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     };
     let mut route = writer.stage_link_route_install(1, target);
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(core.apply_updates(1), 1);
     let installed = route.try_recv().unwrap();
     assert_eq!(installed.target, target);
     let destination = installed.address;
@@ -256,41 +261,44 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         emission: Emission::new(Profile::Opus, &[]).unwrap(),
         window: Some(window),
     };
-    let mut without_receiver = writer.stage_live_network_child(2, child, lifetime());
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    let mut without_receiver = prepare(writer.published_through(), child, lifetime());
+    owner_requests.drain(&mut core);
     assert_eq!(without_receiver.try_recv(), Ok(None));
 
     writer.stage_receiver_updates(
         3,
         vec![ReceiverUpdate::install(
-            execution.runtime.fixture_source(publication),
+            core.execution.runtime.fixture_source(publication),
             [receiver],
         )],
     );
-    let mut installed = writer.stage_live_network_child(3, child, lifetime());
+    assert_eq!(writer.publish(), Some(3));
+    let after = writer.published_through();
+    let mut installed = prepare(after, child, lifetime());
     let repair_ingress = FabricIngress {
         purpose: pulsebeam_link::FabricPurpose::RepairOnly,
         ..child.ingress
     };
-    let mut wrong_purpose = writer.stage_live_network_child(
-        3,
+    let mut wrong_purpose = prepare(
+        after,
         LiveNetworkChild {
             ingress: repair_ingress,
             ..child
         },
         lifetime(),
     );
-    let mut conflicting = writer.stage_live_network_child(
-        3,
+    let mut conflicting = prepare(
+        after,
         LiveNetworkChild {
             incarnation: std::num::NonZeroU64::new(2).unwrap(),
             ..child
         },
         lifetime(),
     );
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    owner_requests.drain(&mut core);
+    assert!(installed.try_recv().is_err());
+    assert_eq!(core.apply_updates(1), 1);
+    owner_requests.drain(&mut core);
     assert_eq!(installed.try_recv(), Ok(Some(child)));
     assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
@@ -307,11 +315,13 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         payload.into_boxed_slice(),
     )
     .unwrap();
-    let source = execution
+    let source = core
+        .execution
         .runtime
         .network_fabric_source(destination)
         .unwrap();
-    let branch = execution
+    let branch = core
+        .execution
         .runtime
         .remote_fabric_branch(source, member)
         .unwrap();
@@ -336,29 +346,30 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         ..image()
     };
     assert_eq!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(destination, child.ingress, now, now, wrong),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
     assert!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(destination, child.ingress, now, now, image())
             .is_ok()
     );
     assert_eq!(
-        execution.admit_fabric(branch, member, now, |_, sequence, view, _| {
-            assert_eq!(sequence, position);
-            assert_eq!(view.header(), packet.header());
-            assert!(view.same_content(&packet.arrival_view(7).unwrap()));
-            assert_eq!(view.remaining_hops(), packet.remaining_hops() - 1);
-            Ok::<_, ()>(())
-        }),
+        core.execution
+            .admit_fabric(branch, member, now, |_, sequence, view, _| {
+                assert_eq!(sequence, position);
+                assert_eq!(view.header(), packet.header());
+                assert!(view.same_content(&packet.arrival_view(7).unwrap()));
+                assert_eq!(view.remaining_hops(), packet.remaining_hops() - 1);
+                Ok::<_, ()>(())
+            }),
         Ok(Some(()))
     );
     assert_eq!(
-        execution.runtime.fabric_sequence_anchor(source, now),
+        core.execution.runtime.fabric_sequence_anchor(source, now),
         Some(crate::shard_update::PublisherPosition {
             sequence: position,
             timing: None,
@@ -366,7 +377,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         })
     );
     assert_eq!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(destination, repair_ingress, now, now, image()),
         Err(crate::route::fabric::local::Rejection::Binding)
@@ -399,10 +410,13 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         )
         .unwrap(),
     };
-    let mut receipt =
-        writer.stage_live_network_child(4, next, link.receive_port_cutoff(adjacent, port).unwrap());
+    let mut receipt = prepare(
+        writer.published_through(),
+        next,
+        link.receive_port_cutoff(adjacent, port).unwrap(),
+    );
     assert_eq!(
-        execution.runtime.offer_live_network(
+        core.execution.runtime.offer_live_network(
             destination,
             next.ingress,
             now,
@@ -411,11 +425,10 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         ),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    owner_requests.drain(&mut core);
     assert_eq!(receipt.try_recv(), Ok(Some(next)));
     assert!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(
                 destination,
@@ -427,7 +440,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
             .is_ok()
     );
     assert_eq!(
-        execution.runtime.fabric_sequence_anchor(source, now),
+        core.execution.runtime.fabric_sequence_anchor(source, now),
         Some(crate::shard_update::PublisherPosition {
             sequence: next_start,
             timing: None,
@@ -436,7 +449,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
     lifetime().fence();
     assert!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(
                 destination,
@@ -448,16 +461,23 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
             .is_ok()
     );
     assert_eq!(
-        execution
+        core.execution
             .runtime
             .offer_live_network(destination, child.ingress, now, now, image()),
         Err(crate::route::fabric::local::Rejection::Binding)
     );
 
     let mut retired = writer.stage_link_route_cutoff(5, target.attempt, Vec::new());
-    let mut delayed = writer.stage_live_network_child(5, child, lifetime());
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(writer.publish(), Some(5));
+    let mut delayed = prepare(
+        writer.published_through(),
+        next,
+        link.receive_port_cutoff(adjacent, port).unwrap(),
+    );
+    owner_requests.drain(&mut core);
+    assert!(delayed.try_recv().is_err());
+    assert_eq!(core.apply_updates(1), 1);
+    owner_requests.drain(&mut core);
     assert_eq!(delayed.try_recv(), Ok(None));
     assert_eq!(retired.try_recv(), Ok(target.attempt));
 
@@ -474,17 +494,21 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     writer.stage_wan_transit(6, source, true);
     let mut transit_route = writer.stage_link_route_install(6, transit);
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    let track = execution.runtime.track_handle(transit.publication).unwrap();
-    assert!(execution.runtime.source_origin(track).is_none());
+    assert_eq!(core.apply_updates(1), 1);
+    let track = core
+        .execution
+        .runtime
+        .track_handle(transit.publication)
+        .unwrap();
+    assert!(core.execution.runtime.source_origin(track).is_none());
     let destination = transit_route.try_recv().unwrap().address;
     assert!(
-        execution
+        core.execution
             .runtime
             .network_fabric_source(destination)
             .is_none()
     );
-    assert!(execution.runtime.receivers(track).is_empty());
+    assert!(core.execution.runtime.receivers(track).is_empty());
 
     let (transit_binding, _) = link
         .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
@@ -494,13 +518,12 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: transit.publication,
         ..child
     };
-    let mut installed = writer.stage_live_network_child(
-        7,
+    let mut installed = prepare(
+        writer.published_through(),
         child,
         link.receive_port_cutoff(transit_binding, port).unwrap(),
     );
-    writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    owner_requests.drain(&mut core);
     assert_eq!(installed.try_recv(), Ok(Some(child)));
 
     let stale = crate::shard_update::PublicationSource {
@@ -510,13 +533,13 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     writer.stage_wan_transit(8, stale, false);
     writer.stage_mirror_end(8, stale);
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(core.apply_updates(1), 1);
     assert_eq!(
-        execution.runtime.track_handle(source.publication),
+        core.execution.runtime.track_handle(source.publication),
         Some(track)
     );
     assert!(
-        execution
+        core.execution
             .runtime
             .network_fabric_source(destination)
             .is_some()
@@ -525,10 +548,15 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     writer.stage_wan_transit(9, source, false);
     writer.stage_mirror_end(9, source);
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert!(execution.runtime.track_handle(source.publication).is_none());
+    assert_eq!(core.apply_updates(1), 1);
     assert!(
-        execution
+        core.execution
+            .runtime
+            .track_handle(source.publication)
+            .is_none()
+    );
+    assert!(
+        core.execution
             .runtime
             .network_fabric_source(destination)
             .is_none()

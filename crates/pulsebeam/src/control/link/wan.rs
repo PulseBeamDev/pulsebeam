@@ -587,10 +587,11 @@ impl Links {
         &mut self,
         now: Instant,
         spec: WanLiveReceiveSpec,
-        mut stage_child: impl FnMut(
+        mut prepare_child: impl FnMut(
             LiveNetworkChild,
             BindingCutoff,
-        ) -> oneshot::Receiver<Option<LiveNetworkChild>>,
+            oneshot::Sender<Option<LiveNetworkChild>>,
+        ),
     ) -> Result<Window, BindError> {
         self.reap();
         let live = spec.live;
@@ -647,6 +648,7 @@ impl Links {
         )
         .map_err(|_| BindError::UnsupportedProfile)?;
         let bindings = self.bind_wan_locals(&addresses)?;
+        let mut prepares = Vec::with_capacity(bindings.len());
         let built = addresses
             .iter()
             .zip(&bindings)
@@ -667,10 +669,12 @@ impl Links {
                     window: Some(window),
                 };
                 let cutoff = tx.local_cutoff().ok_or(BindError::Closed)?;
+                let (result, receipt) = oneshot::channel();
+                prepares.push((child, cutoff, result));
                 Ok(ChildInstall {
                     child,
                     tx: tx.clone(),
-                    receipt: stage_child(child, cutoff),
+                    receipt,
                 })
             })
             .collect::<Result<Vec<_>, BindError>>();
@@ -744,6 +748,9 @@ impl Links {
                 repair: None,
             },
         );
+        for (child, cutoff, result) in prepares {
+            prepare_child(child, cutoff, result);
+        }
         Ok(window)
     }
 
