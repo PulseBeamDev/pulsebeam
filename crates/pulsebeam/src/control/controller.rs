@@ -8099,7 +8099,7 @@ mod replacement_tests {
         actor.advance_incarnation_cutoffs();
         assert!(actor.deletion_bytes > 0);
         assert!(actor.ownership.next_retirement().is_none());
-        assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(shards[1].apply_updates(1), 1);
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
             actor.deletion_rx.try_recv(),
@@ -8108,14 +8108,14 @@ mod replacement_tests {
         actor.advance_materializations();
         assert!(
             actor.command_backlog.is_empty(),
-            "partial applied proof cannot issue replacement"
+            "the dependent shard fence cannot replace the predecessor's transport receipt"
         );
         assert_eq!(shards[1].participant_count(), 1);
         assert!(matches!(
             next_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(shards[1].apply_updates(1), 1);
+        assert_eq!(shards[0].apply_updates(1), 1);
         let completed = actor.deletion_rx.recv().await.unwrap();
         let (ticket, predecessor, generation) = completed.ownership.as_ref().unwrap().binding();
         assert_eq!(ticket, &old_ticket);

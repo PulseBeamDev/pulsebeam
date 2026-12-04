@@ -7,6 +7,7 @@ use super::{
 use crate::{
     id::ShardId,
     log,
+    shard::worker::RtcPredecessor,
     shard_update::{ShardUpdate, ShardUpdateWriter},
 };
 use ack::AckSlot;
@@ -59,19 +60,46 @@ struct ShardCutoffKey {
     shard: ShardId,
 }
 
+enum OwnerReceipt {
+    Transport {
+        target: RtcPredecessor,
+        applied: oneshot::Receiver<RtcPredecessor>,
+    },
+    DependentShard(oneshot::Receiver<()>),
+}
+
 struct AppliedReceipt {
     key: ShardCutoffKey,
-    applied: oneshot::Receiver<()>,
+    owner: OwnerReceipt,
 }
 
 impl AppliedReceipt {
     fn stage(key: ShardCutoffKey, writer: &mut ShardUpdateWriter) -> Self {
-        let applied = writer.stage_cutoff(key.stamp.generation);
-        Self { key, applied }
+        let incarnation = key.stamp.incarnation;
+        let generation = key.stamp.generation;
+        let owner = if key.shard == incarnation.transport.shard() {
+            let target = RtcPredecessor {
+                connection: incarnation.connection,
+                transport: incarnation.transport,
+            };
+            OwnerReceipt::Transport {
+                target,
+                applied: writer.stage_transport_cutoff(generation, target),
+            }
+        } else {
+            OwnerReceipt::DependentShard(writer.stage_cutoff(generation))
+        };
+        Self { key, owner }
     }
 
     async fn receive(self) -> (ShardCutoffKey, bool) {
-        (self.key, self.applied.await.is_ok())
+        let applied = match self.owner {
+            OwnerReceipt::Transport { target, applied } => {
+                applied.await.is_ok_and(|retired| retired == target)
+            }
+            OwnerReceipt::DependentShard(applied) => applied.await.is_ok(),
+        };
+        (self.key, applied)
     }
 }
 
