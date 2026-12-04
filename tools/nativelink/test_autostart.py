@@ -4,6 +4,7 @@ import concurrent.futures
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import sys
 import threading
@@ -173,6 +174,36 @@ class CredentialStateTests(unittest.TestCase):
         self.home = Path(temporary.name)
         self.root = self.home / "tls"
         self.root.mkdir(mode=0o700)
+
+    def test_bootstrap_openssl_versions(self):
+        for version, accepted in (
+            ("OpenSSL 3.6.0 1 Oct 2025", True),
+            ("OpenSSL 4.0.3 1 Sep 2026 (Library: OpenSSL 4.0.3 1 Sep 2026)", True),
+            ("OpenSSL 4.1.0-dev", True),
+            ("OpenSSL 1.1.1w 11 Sep 2023", False),
+            ("OpenSSL 5.0.0", False),
+            ("OpenSSL 34.0.0", False),
+            ("OpenSSL 4.x", False),
+            ("OpenSSL 4.0.3junk", False),
+            ("LibreSSL 4.0.0", False),
+            ("wrapper: OpenSSL 4.0.3", False),
+            ("", False),
+            (None, False),
+        ):
+            with self.subTest(version=version), \
+                 mock.patch.object(tls.shutil, "which", return_value="/fake/openssl" if version is not None else None), \
+                 mock.patch.object(tls.subprocess, "run", return_value=subprocess.CompletedProcess(
+                     ["openssl", "version"], 0, stdout=version, stderr=""
+                 )) as run:
+                if accepted:
+                    tls.require_openssl()
+                else:
+                    with self.assertRaisesRegex(tls.TLSError, "OpenSSL 3 or 4"):
+                        tls.require_openssl()
+                if version is None:
+                    run.assert_not_called()
+                else:
+                    self.assertEqual(run.call_args.args[0], ["openssl", "version"])
 
     def fake_generation(self, name):
         path = self.root / name

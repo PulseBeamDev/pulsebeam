@@ -86,8 +86,9 @@ def openssl(*args, cwd=None, check=True):
 
 
 def require_openssl():
-    if shutil.which("openssl") is None or not openssl("version").stdout.startswith("OpenSSL 3."):
-        raise TLSError("OpenSSL 3 is required for managed NativeLink bootstrap")
+    version = openssl("version").stdout if shutil.which("openssl") is not None else ""
+    if not re.match(r"OpenSSL [34]\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+)?(?:\s|$)", version):
+        raise TLSError("OpenSSL 3 or 4 is required for managed NativeLink bootstrap")
 
 
 def client_context(directory, *, cert=True, ca=None):
