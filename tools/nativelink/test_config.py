@@ -12,7 +12,7 @@ from server import sandbox_script
 
 
 def modified(properties, modifications):
-    """Model v1.8.3 PropertyModifierScheduler's ordered map edits."""
+    """Model ordered map edits in the pinned server's PropertyModifierScheduler."""
     result = dict(properties)
     for item in modifications:
         if "remove" in item:

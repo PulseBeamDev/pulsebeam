@@ -126,8 +126,8 @@ http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "ht
 
 http_archive(
     name = "nativelink",
-    urls = ["https://github.com/TraceMachina/nativelink/releases/download/v1.8.3/nativelink-1.8.3-x86_64-unknown-linux-musl.tar.gz"],
-    sha256 = "1a6596c96f059d4e99f7352164321e1f1cdff435275667ad8489e83f7e2977c5",
+    urls = ["https://github.com/TraceMachina/nativelink/releases/download/v1.9.3/nativelink-1.9.3-x86_64-unknown-linux-musl.tar.gz"],
+    sha256 = "6eae087f7462f4d798cda01ffb8c543d3a45ff6618f170099fe97df77d1a8846",
     build_file_content = """
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 

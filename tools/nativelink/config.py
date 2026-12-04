@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a NativeLink v1.8.3 local execution config as JSON on stdout."""
+"""Render a local execution config for the pinned NativeLink server as JSON on stdout."""
 
 import argparse
 import json

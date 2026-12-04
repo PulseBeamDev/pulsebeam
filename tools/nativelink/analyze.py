@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize NativeLink 1.8.3 worker execution tracing records.
+"""Summarize worker execution traces from the pinned NativeLink server.
 
 This is a measurement helper, not a scheduler or backend. Fingerprints cover
 only the JSON argument vector, not the action key, environment, inputs, or
