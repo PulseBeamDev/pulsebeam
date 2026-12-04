@@ -76,10 +76,7 @@ pub(super) fn check_prebound(source: &Track) {
     let mut handles = slotmap::SlotMap::<TrackHandle, _>::with_key();
     let handle = handles.insert(id);
     participant.add_track_candidate(handle, source.clone());
-    participant.apply(
-        crate::participant::effect::ParticipantEffect::TrackSubscribed { publication_id: id },
-        Some(handle),
-    );
+    participant.set_receiver_membership(id, handle, true);
     assert!(!participant.native_receivers.contains_source(id));
     desire(
         &mut participant,

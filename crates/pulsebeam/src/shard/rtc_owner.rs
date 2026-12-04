@@ -30,6 +30,8 @@ use super::{
     rtc_sources::{RtpOwnerEvent, RtpPublicationInstall, RtpSourceHandles},
 };
 use crate::{
+    entity::PublicationKey,
+    keys::TrackHandle,
     media::Mid,
     route::fabric::local::{Emission, OwnedRtpOffer},
 };
@@ -41,6 +43,11 @@ const PUBLICATIONS_PER_TURN: usize = 128;
 pub(super) enum RtcControl {
     Input(ParticipantInput),
     Effect(ApplyEffect),
+    ReceiverMembership {
+        publication: PublicationKey,
+        track: TrackHandle,
+        admitted: bool,
+    },
     AttachRtp(Box<RtpPublicationInstall>),
     AttachDataPublisher(Box<DataPublisherInstall>),
     DetachRtp(RtpSourceHandles),
@@ -325,6 +332,14 @@ impl RunnableService for RtcOwner {
                     if let Some(offers) = self.connection.apply_routed_effect(effect) {
                         batch.rtp.push(RtpOwnerEvent::Offered(Box::new(offers)));
                     }
+                }
+                RtcControl::ReceiverMembership {
+                    publication,
+                    track,
+                    admitted,
+                } => {
+                    self.connection
+                        .set_receiver_membership(publication, track, admitted);
                 }
                 RtcControl::AttachRtp(install) => {
                     let installed = install.attach(&mut self.connection);

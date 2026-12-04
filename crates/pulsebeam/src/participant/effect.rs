@@ -21,12 +21,6 @@ pub enum ParticipantEffect {
         publication_id: crate::entity::PublicationKey,
         reason: TrackRemoval,
     },
-    TrackSubscribed {
-        publication_id: crate::entity::PublicationKey,
-    },
-    TrackUnsubscribed {
-        publication_id: crate::entity::PublicationKey,
-    },
     TrackPublished {
         publication_id: crate::entity::PublicationKey,
     },
@@ -40,8 +34,6 @@ impl ParticipantEffect {
         match self {
             Self::TrackCandidateAdded { track } => track.id(),
             Self::TrackCandidateRemoved { publication_id, .. }
-            | Self::TrackSubscribed { publication_id }
-            | Self::TrackUnsubscribed { publication_id }
             | Self::TrackPublished { publication_id }
             | Self::TrackUnpublished { publication_id } => *publication_id,
         }

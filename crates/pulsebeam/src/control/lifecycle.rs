@@ -2181,8 +2181,6 @@ mod tests {
     enum EffectKind {
         CandidateAdded,
         CandidateRemoved,
-        Subscribed,
-        Unsubscribed,
         Published,
         Unpublished,
     }
@@ -2191,8 +2189,6 @@ mod tests {
     enum OpKind {
         CandidateAdded,
         CandidateRemoved,
-        Subscribed,
-        Unsubscribed,
         Published,
         Unpublished,
         InstallForward,
@@ -2268,8 +2264,6 @@ mod tests {
         match effect {
             ParticipantEffect::TrackCandidateAdded { .. } => EffectKind::CandidateAdded,
             ParticipantEffect::TrackCandidateRemoved { .. } => EffectKind::CandidateRemoved,
-            ParticipantEffect::TrackSubscribed { .. } => EffectKind::Subscribed,
-            ParticipantEffect::TrackUnsubscribed { .. } => EffectKind::Unsubscribed,
             ParticipantEffect::TrackPublished { .. } => EffectKind::Published,
             ParticipantEffect::TrackUnpublished { .. } => EffectKind::Unpublished,
         }
@@ -2288,19 +2282,23 @@ mod tests {
             .collect()
     }
 
+    impl From<EffectKind> for OpKind {
+        fn from(effect: EffectKind) -> Self {
+            match effect {
+                EffectKind::CandidateAdded => Self::CandidateAdded,
+                EffectKind::CandidateRemoved => Self::CandidateRemoved,
+                EffectKind::Published => Self::Published,
+                EffectKind::Unpublished => Self::Unpublished,
+            }
+        }
+    }
+
     fn op_kinds(outcome: &TrackLifecycleOutcome) -> Vec<OpKind> {
         let mut kinds = Vec::new();
         for operation in &outcome.operations {
             match operation {
                 TrackLifecycleOperation::ParticipantEffect { effect, .. } => {
-                    kinds.push(match effect_kind(effect) {
-                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                        EffectKind::Subscribed => OpKind::Subscribed,
-                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                        EffectKind::Published => OpKind::Published,
-                        EffectKind::Unpublished => OpKind::Unpublished,
-                    });
+                    kinds.push(effect_kind(effect).into());
                 }
                 TrackLifecycleOperation::ReceiverUpdate { update, .. } => {
                     kinds.push(receiver_update_kind(update));
@@ -2331,14 +2329,7 @@ mod tests {
                     effect,
                     ..
                 } if *held == shard => {
-                    kinds.push(match effect_kind(effect) {
-                        EffectKind::CandidateAdded => OpKind::CandidateAdded,
-                        EffectKind::CandidateRemoved => OpKind::CandidateRemoved,
-                        EffectKind::Subscribed => OpKind::Subscribed,
-                        EffectKind::Unsubscribed => OpKind::Unsubscribed,
-                        EffectKind::Published => OpKind::Published,
-                        EffectKind::Unpublished => OpKind::Unpublished,
-                    });
+                    kinds.push(effect_kind(effect).into());
                 }
                 TrackLifecycleOperation::ReceiverUpdate {
                     shard: held,

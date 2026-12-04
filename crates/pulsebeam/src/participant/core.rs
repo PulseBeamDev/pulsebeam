@@ -466,28 +466,6 @@ impl Connection {
                 };
                 self.remove_track_candidate(key, publication_id);
             }
-            ParticipantEffect::TrackSubscribed { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
-                if self.native_receivers.contains_source(publication_id) {
-                    self.native_source_binding(publication_id, key, true);
-                } else {
-                    self.activate_track_binding(key, publication_id);
-                }
-            }
-            ParticipantEffect::TrackUnsubscribed { publication_id } => {
-                let Some(key) = track_handle else {
-                    debug_assert!(false, "a track effect must resolve to a local handle");
-                    return;
-                };
-                if self.native_receivers.contains_source(publication_id) {
-                    self.native_source_binding(publication_id, key, false);
-                } else {
-                    self.deactivate_track_binding(key, publication_id);
-                }
-            }
             ParticipantEffect::TrackPublished { publication_id } => {
                 let Some(key) = track_handle else {
                     debug_assert!(false, "a track effect must resolve to a local handle");
@@ -582,24 +560,24 @@ impl Connection {
         }
     }
 
-    fn activate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        if self
+    pub(crate) fn set_receiver_membership(
+        &mut self,
+        publication: PublicationKey,
+        track: TrackHandle,
+        admitted: bool,
+    ) {
+        if self.native_receivers.contains_source(publication) {
+            self.native_source_binding(publication, track, admitted);
+        } else if self
             .downstream
-            .track_candidate(key)
-            .is_some_and(|candidate| candidate.publication_id == publication_id)
+            .track_candidate(track)
+            .is_some_and(|candidate| candidate.publication_id == publication)
         {
-            self.downstream.activate_track_binding(key, publication_id);
-        }
-    }
-
-    fn deactivate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        if self
-            .downstream
-            .track_candidate(key)
-            .is_some_and(|candidate| candidate.publication_id == publication_id)
-        {
-            self.downstream
-                .deactivate_track_binding(key, publication_id);
+            if admitted {
+                self.downstream.activate_track_binding(track, publication);
+            } else {
+                self.downstream.deactivate_track_binding(track, publication);
+            }
         }
     }
 
