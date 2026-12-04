@@ -3686,6 +3686,7 @@ impl ShardExecution {
             effect,
             ParticipantEffect::TrackCandidateAdded { .. }
                 | ParticipantEffect::TrackSubscribed { .. }
+                | ParticipantEffect::TrackUnsubscribed { .. }
         ) && self.registry.is_quic_owner(handle)
         {
             return true;
@@ -3894,10 +3895,16 @@ impl ShardExecution {
                 ReceiverChange::Install(_) => None,
             })
             .collect();
+        let mut retired = Vec::new();
         receivers.retain(|&handle| {
-            self.registry
-                .connection_id(handle)
-                .is_some_and(|connection| !withdrawn.contains(&connection))
+            let Some(connection) = self.registry.connection_id(handle) else {
+                return false;
+            };
+            if withdrawn.contains(&connection) {
+                retired.push(connection);
+                return false;
+            }
+            true
         });
         let mut admitted = Vec::new();
         for change in &operation.receiver_changes {
@@ -3919,6 +3926,14 @@ impl ShardExecution {
             .len()
             .saturating_add(usize::from(operation.remote_demand_change.is_some()));
         self.runtime.reconcile_fabric_receivers(track_handle);
+        for connection in retired {
+            self.apply_participant_effect(
+                connection,
+                crate::participant::ParticipantEffect::TrackUnsubscribed {
+                    publication_id: source.publication,
+                },
+            );
+        }
         // Membership drives receiver negotiation. The media branch is installed separately.
         for connection in admitted {
             self.apply_participant_effect(

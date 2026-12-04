@@ -114,8 +114,11 @@ impl ShardUpdateApplication {
                 self.cancel_withdrawn_candidates(&delta.participant_effects);
                 self.apply_pending_participant_effects(execution);
                 for (connection, effect) in &delta.participant_effects {
-                    if !matches!(effect, ParticipantEffect::TrackPublished { .. })
-                        && !execution.apply_participant_effect(*connection, effect.clone())
+                    if !matches!(
+                        effect,
+                        ParticipantEffect::TrackPublished { .. }
+                            | ParticipantEffect::TrackCandidateRemoved { .. }
+                    ) && !execution.apply_participant_effect(*connection, effect.clone())
                     {
                         self.pending_participant_effects
                             .push_back((*connection, effect.clone()));
@@ -149,6 +152,15 @@ impl ShardUpdateApplication {
             if self.pending_receiver_index < delta.receiver_updates.len() {
                 self.pending_update = Some(delta);
                 break;
+            }
+            // Membership withdrawals revoke the old binding while its candidate still exists.
+            for (connection, effect) in &delta.participant_effects {
+                if matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. })
+                    && !execution.apply_participant_effect(*connection, effect.clone())
+                {
+                    self.pending_participant_effects
+                        .push_back((*connection, effect.clone()));
+                }
             }
             for op in delta
                 .lifecycle

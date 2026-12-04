@@ -593,13 +593,14 @@ impl Connection {
     }
 
     fn deactivate_track_binding(&mut self, key: TrackHandle, publication_id: PublicationKey) {
-        let Some(candidate) = self.downstream.track_candidate(key) else {
-            debug_assert!(false, "binding deactivation requires a candidate");
-            return;
-        };
-        debug_assert_eq!(candidate.publication_id, publication_id);
-        self.downstream
-            .deactivate_track_binding(key, publication_id);
+        if self
+            .downstream
+            .track_candidate(key)
+            .is_some_and(|candidate| candidate.publication_id == publication_id)
+        {
+            self.downstream
+                .deactivate_track_binding(key, publication_id);
+        }
     }
 
     fn remove_track_candidate(&mut self, key: TrackHandle, publication_id: PublicationKey) {

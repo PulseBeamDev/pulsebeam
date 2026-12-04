@@ -1611,28 +1611,7 @@ impl TrackLifecycle {
         stager: &mut TrackLifecycleStager,
     ) {
         let previous_candidates = self.candidates.get(&identity).cloned().unwrap_or_default();
-        let previous_bindings = self.bindings.get(&identity).cloned().unwrap_or_default();
-
-        // Remove active state before removing candidate state. Sort participant
-        // transitions so one semantic generation always compiles to one operation order.
         let previous = self.locations.get(&identity);
-        let mut removed_bindings = previous_bindings
-            .difference(&desired.bindings)
-            .copied()
-            .collect::<Vec<_>>();
-        removed_bindings.sort();
-        for participant in removed_bindings {
-            self.stage_track_effect(
-                identity,
-                previous.and_then(|locations| locations.get(&participant)),
-                registry,
-                stager,
-                ParticipantEffect::TrackUnsubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
-
         let mut removed_candidates = previous_candidates
             .difference(&desired.candidates)
             .copied()
@@ -2040,22 +2019,8 @@ impl TrackLifecycle {
     ) {
         let held_receivers = self.held_receivers(identity);
         let locations = self.locations.remove(&identity).unwrap_or_default();
-        let bindings = self.bindings.remove(&identity).unwrap_or_default();
+        self.bindings.remove(&identity);
         let candidates = self.candidates.remove(&identity).unwrap_or_default();
-
-        let mut bindings = bindings.into_iter().collect::<Vec<_>>();
-        bindings.sort();
-        for participant in bindings {
-            self.stage_track_effect(
-                identity,
-                locations.get(&participant),
-                registry,
-                stager,
-                ParticipantEffect::TrackUnsubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
 
         let mut candidates = candidates.into_iter().collect::<Vec<_>>();
         candidates.sort();
@@ -2762,7 +2727,8 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
+        assert!(effect_kinds(&deactivate).is_empty());
+        assert_eq!(operations_on(&deactivate, 0), [OpKind::WithdrawReceivers]);
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
@@ -3086,11 +3052,7 @@ mod tests {
         assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
-                OpKind::WithdrawWorkerMedia,
-                OpKind::WithdrawReceivers,
-            ]
+            [OpKind::WithdrawWorkerMedia, OpKind::WithdrawReceivers]
         );
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -3402,8 +3364,7 @@ mod tests {
 
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
+            [
                 OpKind::CandidateRemoved,
                 OpKind::WithdrawReceivers,
                 OpKind::WithdrawWorkerMedia,
@@ -3596,10 +3557,8 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert_eq!(
-            effect_kinds(&remove_last),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
+        assert_eq!(effect_kinds(&remove_last), [EffectKind::CandidateRemoved]);
+        assert!(operations_on(&remove_last, 0).contains(&OpKind::WithdrawReceivers));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4256,10 +4215,6 @@ mod tests {
             .unwrap();
 
         let origin_ops = operations_on(&outcome, 0);
-        let unsubscribed = origin_ops
-            .iter()
-            .position(|kind| *kind == OpKind::Unsubscribed)
-            .unwrap();
         let candidate_removed = origin_ops
             .iter()
             .position(|kind| *kind == OpKind::CandidateRemoved)
@@ -4277,8 +4232,7 @@ mod tests {
             .position(|kind| *kind == OpKind::RemoveRuntime)
             .unwrap();
 
-        assert!(unsubscribed < candidate_removed);
-        assert!(candidate_removed < unpublished);
+        assert!(candidate_removed < runtime_remove && unpublished < runtime_remove);
         assert!(unpublished < withdraw);
         assert!(withdraw < runtime_remove);
         if origin.link_endpoint.is_some() {
@@ -4321,16 +4275,11 @@ mod tests {
 
         assert_eq!(
             effect_kinds(&outcome),
-            vec![
-                EffectKind::Unsubscribed,
-                EffectKind::CandidateRemoved,
-                EffectKind::Unpublished,
-            ]
+            [EffectKind::CandidateRemoved, EffectKind::Unpublished]
         );
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![
-                OpKind::Unsubscribed,
+            [
                 OpKind::CandidateRemoved,
                 OpKind::WithdrawReceivers,
                 OpKind::WithdrawWorkerMedia,
@@ -4363,10 +4312,8 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(outcomes.len(), 1);
-        assert_eq!(
-            effect_kinds(&outcomes[0]),
-            vec![EffectKind::Unsubscribed, EffectKind::CandidateRemoved]
-        );
+        assert_eq!(effect_kinds(&outcomes[0]), [EffectKind::CandidateRemoved]);
+        assert!(operations_on(&outcomes[0], 1).contains(&OpKind::WithdrawReceivers));
         assert!(
             !lifecycle
                 .placements
@@ -4548,11 +4495,11 @@ mod tests {
             &registry,
             Instant::now(),
         );
+        assert!(effect_kinds(&first_deactivate).is_empty());
         assert_eq!(
-            effect_kinds(&first_deactivate),
-            vec![EffectKind::Unsubscribed]
+            operations_on(&first_deactivate, 1),
+            [OpKind::WithdrawWorkerMedia, OpKind::WithdrawReceivers]
         );
-        assert!(operations_on(&first_deactivate, 1).contains(&OpKind::WithdrawWorkerMedia));
 
         let second_deactivate = lifecycle.deactivate(
             room(1),
@@ -4743,7 +4690,8 @@ mod tests {
                 &registry,
                 Instant::now(),
             );
-            assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
+            assert!(effect_kinds(&deactivate).is_empty());
+            assert!(operations_on(&deactivate, 1).contains(&OpKind::WithdrawReceivers));
             assert!(
                 lifecycle
                     .placements

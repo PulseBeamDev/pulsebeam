@@ -619,15 +619,15 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         now,
     );
     let effects = subscriber_effects(&removed, subscriber);
-    let cutoff = effects
-        .iter()
-        .position(|effect| matches!(effect, ParticipantEffect::TrackUnsubscribed { .. }))
-        .unwrap();
-    let removal = effects
-        .iter()
-        .position(|effect| matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. }))
-        .unwrap();
-    assert!(cutoff < removal);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. }))
+    );
+    assert!(removed.operations.iter().any(|operation| matches!(operation,
+        TrackLifecycleOperation::ReceiverUpdate { shard, update }
+        if *shard == ShardId::new(1)
+            && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Withdraw(connection_id(3))))));
     let preserved = actor.lifecycle.reconcile(
         TrackAncestry::from_track(&sources[0]),
         &actor.core.registry,
