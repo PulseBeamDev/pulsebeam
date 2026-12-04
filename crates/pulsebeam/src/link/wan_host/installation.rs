@@ -273,8 +273,8 @@ impl Pending {
 }
 
 impl WanHost {
-    /// The controller sends actual shard-update receipt receivers here. No
-    /// transport route becomes usable until all exact child installs commit.
+    /// The transport route becomes usable only after all exact child install
+    /// receipts arrive from their shard owners.
     pub(crate) fn install(&mut self, now: Instant, command: ReceiveCommand) {
         self.fence_stale(now);
         let cutoffs = command.cutoffs(self);

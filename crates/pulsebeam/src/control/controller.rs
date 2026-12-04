@@ -4470,23 +4470,18 @@ impl ControllerActor {
         }
     }
 
-    fn stage_wan_repair_handoff(
+    fn try_handoff_peer_repair(
         &mut self,
-        handoff: crate::route::fabric::relay::PeerRepairHandoff,
-    ) -> bool {
-        let shard = handoff.located.lookup.shard();
-        let Some(writer) = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())
-        else {
-            return false;
-        };
-        let generation = self.lifecycle.next_generation();
-        writer.stage_relay_repair_handoff(generation, handoff);
-        self.mark_update_touched(shard);
+        handoff: Box<crate::route::fabric::relay::PeerRepairHandoff>,
+    ) -> Result<
+        (),
+        pulsebeam_queue::TrySendError<Box<crate::route::fabric::relay::PeerRepairHandoff>>,
+    > {
         self.publish_staged();
-        true
+        let Some((owner, after)) = self.fabric_owner_at(handoff.located.lookup.shard()) else {
+            return Err(pulsebeam_queue::TrySendError::Closed(handoff));
+        };
+        owner.try_handoff_repair(after, handoff)
     }
 
     fn locate_peer_repair(

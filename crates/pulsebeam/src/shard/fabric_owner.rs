@@ -8,7 +8,7 @@ use crate::{
     route::fabric::{
         LiveNetworkChild,
         network_repair::{MediaRepairChild, RepairChild},
-        relay::{LocatedRepair, MediaRepairLookup, PeerRepairLookup},
+        relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
     },
     shard_update::{PublisherAnchor, PublisherPosition},
@@ -63,6 +63,7 @@ enum Operation {
         result: oneshot::Sender<Option<LocatedRepair>>,
     },
     Refresh(Box<MediaRepairLookup>),
+    Handoff(Box<PeerRepairHandoff>),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
@@ -109,6 +110,29 @@ impl FabricOwnerSender {
 
     pub(crate) fn refresh_media(&self, after: u64, lookup: MediaRepairLookup) {
         self.enqueue(after, Operation::Refresh(Box::new(lookup)));
+    }
+
+    pub(crate) fn try_handoff_repair(
+        &self,
+        after: u64,
+        handoff: Box<PeerRepairHandoff>,
+    ) -> Result<(), mailbox::TrySendError<Box<PeerRepairHandoff>>> {
+        let request = Request {
+            after,
+            operation: Operation::Handoff(handoff),
+        };
+        match self.0.try_send(request) {
+            Ok(()) => Ok(()),
+            Err(mailbox::TrySendError::Full(Request {
+                operation: Operation::Handoff(handoff),
+                ..
+            })) => Err(mailbox::TrySendError::Full(handoff)),
+            Err(mailbox::TrySendError::Closed(Request {
+                operation: Operation::Handoff(handoff),
+                ..
+            })) => Err(mailbox::TrySendError::Closed(handoff)),
+            Err(_) => pulsebeam_runtime::fatal!("repair handoff returned the wrong owner request"),
+        }
     }
 
     pub(crate) fn publisher_anchor(
@@ -225,6 +249,7 @@ impl FabricOwnerReceiver {
                     core.locate_peer_repair(*lookup, result);
                 }
                 Operation::Refresh(lookup) => core.refresh_peer_media(*lookup),
+                Operation::Handoff(handoff) => core.handoff_peer_repair(*handoff),
             }
         }
         true

@@ -1403,6 +1403,15 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn handoff_peer_repair(
+        &mut self,
+        handoff: crate::route::fabric::relay::PeerRepairHandoff,
+    ) {
+        if handoff.located.lookup.shard() == self.execution.shard_id {
+            self.execution.send_peer_repair(handoff);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         self.updates.apply(&mut self.execution, budget)
@@ -3235,12 +3244,12 @@ impl ShardExecution {
         None
     }
 
-    pub(super) fn send_peer_repair(
-        &mut self,
-        handoff: crate::route::fabric::relay::PeerRepairHandoff,
-    ) {
+    fn send_peer_repair(&mut self, handoff: crate::route::fabric::relay::PeerRepairHandoff) {
         use crate::route::fabric::relay::PeerRepairLookup;
         let now = Instant::now();
+        if now >= handoff.located.expires || !handoff.tx.is_live() {
+            return;
+        }
         let (publisher_source, original) = match handoff.located.lookup.as_ref() {
             PeerRepairLookup::Media(lookup) => {
                 use crate::route::fabric::relay::MediaRepairParent;

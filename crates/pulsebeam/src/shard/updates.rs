@@ -239,9 +239,6 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.accept_network_data_expectation(expectation.notice));
             }
-            for handoff in delta.repair_handoffs.drain(..) {
-                execution.send_peer_repair(handoff);
-            }
             for interest in delta.repair_unavailable.drain(..) {
                 execution.settle_unavailable_network_repair(interest);
             }

@@ -1,6 +1,7 @@
 use std::task::Poll;
 
 use pulsebeam_link::{BindingCutoff, BindingId, NetworkId};
+use pulsebeam_queue::TrySendError;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
@@ -20,7 +21,12 @@ struct Flight {
     parent: BindingCutoff,
     cutoff: BindingCutoff,
     expires: Instant,
-    staged: Option<Box<StagedRepair>>,
+    work: Option<SendWork>,
+}
+
+enum SendWork {
+    Pending(Box<StagedRepair>),
+    Ready(Box<PeerRepairHandoff>),
 }
 
 struct StagedRepair {
@@ -59,7 +65,10 @@ impl RepairSends {
             parent: parent.cutoff,
             cutoff,
             expires,
-            staged: Some(Box::new(StagedRepair { pending, packet })),
+            work: Some(SendWork::Pending(Box::new(StagedRepair {
+                pending,
+                packet,
+            }))),
         });
         Some(binding)
     }
@@ -99,24 +108,31 @@ impl RepairSends {
 
 impl Flight {
     fn advance(&mut self, actor: &mut ControllerActor, now: Instant) -> bool {
-        let Some(mut staged) = self.staged.take() else {
-            return true;
+        let handoff = match self.work.take() {
+            None => return true,
+            Some(SendWork::Ready(handoff)) => handoff,
+            Some(SendWork::Pending(mut staged)) => match staged.pending.poll() {
+                Poll::Pending => {
+                    self.work = Some(SendWork::Pending(staged));
+                    return true;
+                }
+                Poll::Ready(None) => return false,
+                Poll::Ready(Some(tx)) => match staged.packet {
+                    Packet::Shard(located) => Box::new(PeerRepairHandoff { located, tx }),
+                    Packet::Warm(packet) => {
+                        return packet.is_live(now)
+                            && tx.try_send(now, packet.expires, packet.position, packet.packet);
+                    }
+                },
+            },
         };
-        match staged.pending.poll() {
-            Poll::Pending => {
-                self.staged = Some(staged);
+        match actor.try_handoff_peer_repair(handoff) {
+            Ok(()) => true,
+            Err(TrySendError::Full(handoff)) => {
+                self.work = Some(SendWork::Ready(handoff));
                 true
             }
-            Poll::Ready(Some(tx)) => match staged.packet {
-                Packet::Shard(located) => {
-                    actor.stage_wan_repair_handoff(PeerRepairHandoff { located, tx })
-                }
-                Packet::Warm(packet) => {
-                    packet.is_live(now)
-                        && tx.try_send(now, packet.expires, packet.position, packet.packet)
-                }
-            },
-            Poll::Ready(None) => false,
+            Err(TrySendError::Closed(_)) => false,
         }
     }
 
