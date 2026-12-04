@@ -839,7 +839,8 @@ fn local_expectation_keeps_the_source_admission_deadline() {
 
 #[test]
 fn a_full_projection_lane_does_not_open_its_gate_or_delay_another_port() {
-    let mut source = SourceFanout::new(Emission::DATA);
+    let source =
+        crate::media::worker::WorkerMedia::default().insert(SourceFanout::new(Emission::DATA));
     let now = Instant::now();
     let retry = now + reliable::RETRY;
     let expires = retry + Duration::from_millis(1);
@@ -854,6 +855,7 @@ fn a_full_projection_lane_does_not_open_its_gate_or_delay_another_port() {
         generation: NonZeroU64::MIN,
     };
     source
+        .write()
         .accept_data_cohort(
             now,
             Some(expires),
@@ -878,18 +880,23 @@ fn a_full_projection_lane_does_not_open_its_gate_or_delay_another_port() {
             ExpectationWrite::Queued
         }
     });
-    assert!(!source.permits_child_data(now, unit, full));
-    assert!(source.permits_child_data(now, unit, available));
-    assert_eq!(source.record_child_receipt(now, full, unit, receiver), None);
-    assert_eq!(source.child_notice_deadline(), Some(retry));
+    assert!(!source.read().permits_child_data(now, unit, full));
+    assert!(source.read().permits_child_data(now, unit, available));
+    assert_eq!(
+        source
+            .write()
+            .record_child_receipt(now, full, unit, receiver),
+        None
+    );
+    assert_eq!(source.read().child_notice_deadline(), Some(retry));
     source.tick_child_notice(retry, |notice| {
         assert_eq!(notice.port, full);
         assert_eq!(notice.expires, expires);
-        assert_eq!(notice.receivers, &[receiver]);
+        assert_eq!(&*notice.receivers, &[receiver]);
         ExpectationWrite::Queued
     });
-    assert!(source.permits_child_data(retry, unit, full));
-    assert!(!source.permits_child_data(expires, unit, full));
+    assert!(source.read().permits_child_data(retry, unit, full));
+    assert!(!source.read().permits_child_data(expires, unit, full));
 }
 
 #[test]

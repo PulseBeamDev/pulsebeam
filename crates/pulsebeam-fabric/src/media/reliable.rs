@@ -124,11 +124,16 @@ pub struct ShardNotice<B, M> {
     pub receivers: Box<[M]>,
 }
 
-pub struct PortNotice<'a> {
+pub struct PortNotice {
     pub port: ChildPort,
     pub unit: DataExpectation,
     pub expires: Instant,
-    pub receivers: &'a [ReceiverObligation],
+    pub receivers: Box<[ReceiverObligation]>,
+}
+
+pub(super) struct NoticeWork {
+    key: (Instant, u64, usize),
+    pub(super) notice: Option<PortNotice>,
 }
 
 struct ShardState {
@@ -346,56 +351,53 @@ impl Expectations {
         self.notices.first().map(|&(at, _, _)| at)
     }
 
-    pub fn tick_notice(
-        &mut self,
-        now: Instant,
-        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
-    ) -> Option<()> {
-        let &(at, seq, index) = self.notices.first()?;
-        if now < at {
-            return None;
-        }
-        self.send_notice(now, (at, seq, index), send)
+    pub(super) fn next_notice(&self, now: Instant) -> Option<NoticeWork> {
+        let &key = self.notices.first()?;
+        (now >= key.0)
+            .then(|| self.projection_work(now, key))
+            .flatten()
     }
 
-    pub fn send_initial_notices(
-        &mut self,
-        now: Instant,
-        unit: DataExpectation,
-        mut send: impl FnMut(PortNotice<'_>) -> ExpectationWrite,
-    ) {
-        let Some(open) = self.entries.get(&unit.unit_seq).and_then(Option::as_ref) else {
-            return;
-        };
-        for index in 0..open.shards.len() {
-            self.send_notice(now, (now, unit.unit_seq, index), &mut send);
-        }
+    pub(super) fn initial_notices(&self, now: Instant, unit: DataExpectation) -> Vec<NoticeWork> {
+        self.notices
+            .range((now, unit.unit_seq, 0)..=(now, unit.unit_seq, usize::MAX))
+            .filter_map(|&key| self.projection_work(now, key))
+            .collect()
     }
 
-    fn send_notice(
-        &mut self,
-        now: Instant,
-        key: (Instant, u64, usize),
-        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
-    ) -> Option<()> {
-        if !self.notices.remove(&key) {
-            return None;
-        }
+    fn projection_work(&self, now: Instant, key: (Instant, u64, usize)) -> Option<NoticeWork> {
         let (_, seq, index) = key;
-        let open = self.entries.get_mut(&seq)?.as_mut()?;
-        let shard = open.shards.get_mut(index)?;
-        let result = if now < open.expires {
-            send(PortNotice {
+        let open = self.entries.get(&seq)?.as_ref()?;
+        let shard = open.shards.get(index)?;
+        Some(NoticeWork {
+            key,
+            notice: (now < open.expires).then(|| PortNotice {
                 port: shard.cohort.port,
                 unit: DataExpectation {
                     unit_seq: seq,
                     fragment_count: open.fragment_count,
                 },
                 expires: open.expires,
-                receivers: &shard.cohort.receivers,
-            })
-        } else {
-            ExpectationWrite::Revoked
+                receivers: shard.cohort.receivers.clone(),
+            }),
+        })
+    }
+
+    pub(super) fn settle_notice(
+        &mut self,
+        now: Instant,
+        work: NoticeWork,
+        result: ExpectationWrite,
+    ) {
+        if !self.notices.remove(&work.key) {
+            return;
+        }
+        let (_, seq, index) = work.key;
+        let Some(open) = self.entries.get_mut(&seq).and_then(Option::as_mut) else {
+            return;
+        };
+        let Some(shard) = open.shards.get_mut(index) else {
+            return;
         };
         if result == ExpectationWrite::Revoked {
             open.pending_shards = open.pending_shards.saturating_sub(1);
@@ -406,7 +408,6 @@ impl Expectations {
                 .map_or(open.expires, |retry| retry.min(open.expires));
             self.notices.insert((retry_at, seq, index));
         }
-        Some(())
     }
 
     pub fn for_child(

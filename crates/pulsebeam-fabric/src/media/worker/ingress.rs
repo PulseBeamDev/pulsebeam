@@ -177,7 +177,7 @@ impl PreparedOrderedPort {
         &self,
         local: &WorkerMedia,
         now: Instant,
-        notice: PortNotice<'_>,
+        notice: PortNotice,
     ) -> ExpectationWrite {
         if now >= notice.expires
             || notice.receivers.is_empty()
@@ -191,7 +191,7 @@ impl PreparedOrderedPort {
                 port: self.id,
                 unit: notice.unit,
                 expires: notice.expires,
-                receivers: notice.receivers.into(),
+                receivers: notice.receivers,
             })) {
                 Ok(()) => ExpectationWrite::Queued,
                 Err(pulsebeam_runtime::collections::TrySendError::Full(_)) => {
@@ -208,7 +208,7 @@ impl PreparedOrderedPort {
                     now,
                     notice.expires,
                     notice.unit,
-                    notice.receivers,
+                    &notice.receivers,
                 ),
             None => ExpectationWrite::Revoked,
         }
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn ordered_projection_routes_to_the_exact_lease_or_stays_local() {
         use crate::distribution::ChildPort;
-        use crate::media::reliable::WireReceiverToken;
+        use crate::media::reliable::{ChildCohort, WireReceiverToken};
         use pulsebeam_runtime::time::Duration;
 
         let (mesh, mut inboxes) = MediaMesh::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN);
@@ -495,7 +495,7 @@ mod tests {
                 fragment_count: 1,
             },
             expires,
-            receivers: std::slice::from_ref(&member),
+            receivers: Box::new([member]),
         };
         assert_eq!(
             remote_port.project(&media, now, notice(1)),
@@ -505,10 +505,27 @@ mod tests {
             remote_port.project(&media, now, notice(2)),
             ExpectationWrite::Backpressured
         );
-        assert_eq!(
-            local_port.project(&media, now, notice(1)),
-            ExpectationWrite::Queued
-        );
+        let unit = notice(1).unit;
+        publisher
+            .write()
+            .accept_data_cohort(
+                now,
+                Some(expires),
+                unit,
+                |_, _| None,
+                || {
+                    vec![ChildCohort {
+                        port: child,
+                        receivers: Box::new([member]),
+                    }]
+                },
+                |_| {},
+            )
+            .unwrap();
+        publisher.send_initial_child_notices(now, unit, |notice| {
+            local_port.project(&media, now, notice)
+        });
+        assert!(publisher.read().permits_child_data(now, unit, child));
         assert_eq!(
             shared.read().data_propagation_deadline(local.space()),
             Some(now)

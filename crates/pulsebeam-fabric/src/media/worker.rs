@@ -20,7 +20,7 @@ use crate::distribution::{Id, SourceHandle, SubscriberSpace};
 use super::{
     expectation::DataExpectation,
     fanout::{Emission, SourceFanout},
-    reliable::{ExpectationError, ExpectationWrite, ReceiverObligation},
+    reliable::{ExpectationError, ExpectationWrite, NoticeWork, PortNotice, ReceiverObligation},
 };
 
 mod ingress;
@@ -314,6 +314,41 @@ impl ResidentSource {
         let id = state.pending.pop_first()?;
         state.wake.update(!state.pending.is_empty());
         Some(id)
+    }
+
+    pub fn send_initial_child_notices(
+        &self,
+        now: Instant,
+        unit: DataExpectation,
+        mut send: impl FnMut(PortNotice) -> ExpectationWrite,
+    ) {
+        let notices = self.read().initial_child_notices(now, unit);
+        for work in notices {
+            self.send_notice(now, work, &mut send);
+        }
+    }
+
+    pub fn tick_child_notice(
+        &self,
+        now: Instant,
+        send: impl FnOnce(PortNotice) -> ExpectationWrite,
+    ) {
+        let work = self.read().next_child_notice(now);
+        if let Some(work) = work {
+            self.send_notice(now, work, send);
+        }
+    }
+
+    fn send_notice(
+        &self,
+        now: Instant,
+        mut work: NoticeWork,
+        send: impl FnOnce(PortNotice) -> ExpectationWrite,
+    ) {
+        // A local projection can reenter this residence. Do not carry a fanout
+        // borrow across its handoff.
+        let result = work.notice.take().map_or(ExpectationWrite::Revoked, send);
+        self.write().settle_child_notice(now, work, result);
     }
 
     pub fn read(&self) -> Ref<'_, SourceFanout> {

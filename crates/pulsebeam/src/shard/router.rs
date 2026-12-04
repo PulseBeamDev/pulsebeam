@@ -3567,7 +3567,6 @@ impl ShardRuntime {
             // The first expectation must enter the same mailbox before live fragments.
             bound
                 .fanout
-                .write()
                 .send_initial_child_notices(now, unit, |notice| {
                     Self::send_shard_data_notice(destinations, notice, |_wire_notice| {
                         #[cfg(feature = "sim")]
@@ -3580,7 +3579,7 @@ impl ShardRuntime {
 
     fn send_shard_data_notice(
         destinations: &BTreeMap<ChildPort, ShardFabricDestination>,
-        notice: PortNotice<'_>,
+        notice: PortNotice,
         observe: impl FnOnce(&crate::route::fabric::ShardDataExpectation),
     ) -> crate::route::fabric::local::ExpectationWrite {
         use crate::route::fabric::{
@@ -3647,7 +3646,7 @@ impl ShardRuntime {
             let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
                 return;
             };
-            bound.fanout.write().tick_child_notice(now, |notice| {
+            bound.fanout.tick_child_notice(now, |notice| {
                 Self::send_shard_data_notice(destinations, notice, |_| {})
             });
         }

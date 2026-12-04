@@ -36,7 +36,7 @@ use crate::wan::{
     repair::{Demand, MAX_REPAIR_LIFETIME},
 };
 
-use crate::media::reliable::{self, ChildCohort, PortNotice, ReceiverObligation};
+use crate::media::reliable::{self, ChildCohort, NoticeWork, ReceiverObligation};
 pub use crate::media::{
     expectation::{DataExpectation, PropagationOutcome},
     reliable::{
@@ -942,28 +942,32 @@ impl SourceFanout {
             .child_port_repair_window(now, port, receiver, fragment)
     }
 
-    pub fn send_initial_child_notices(
-        &mut self,
+    pub(super) fn initial_child_notices(
+        &self,
         now: Instant,
         unit: DataExpectation,
-        send: impl FnMut(PortNotice<'_>) -> ExpectationWrite,
-    ) {
-        if let Some(expectations) = &mut self.expectations {
-            expectations.send_initial_notices(now, unit, send);
-        }
+    ) -> Vec<NoticeWork> {
+        self.expectations
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.initial_notices(now, unit))
     }
 
     pub fn child_notice_deadline(&self) -> Option<Instant> {
         self.expectations.as_ref()?.notice_deadline()
     }
 
-    pub fn tick_child_notice(
+    pub(super) fn next_child_notice(&self, now: Instant) -> Option<NoticeWork> {
+        self.expectations.as_ref()?.next_notice(now)
+    }
+
+    pub(super) fn settle_child_notice(
         &mut self,
         now: Instant,
-        send: impl FnOnce(PortNotice<'_>) -> ExpectationWrite,
+        work: NoticeWork,
+        result: ExpectationWrite,
     ) {
-        if let Some(expectations) = &mut self.expectations {
-            expectations.tick_notice(now, send);
+        if let Some(ledger) = &mut self.expectations {
+            ledger.settle_notice(now, work, result);
         }
     }
 
