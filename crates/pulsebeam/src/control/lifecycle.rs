@@ -23,9 +23,7 @@ use crate::{
         NodeRouteAddress,
         fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
     },
-    shard_update::{
-        ShardUpdateOp, TrackDescriptor, TrackPlan, TrackPlanUpdate, TrackRouteAction, TrackRuntime,
-    },
+    shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction},
     track::{Track, TrackSelector},
 };
 
@@ -1853,18 +1851,10 @@ impl TrackLifecycle {
             runtime.shard,
             ShardUpdateOp::InsertTrackRuntime {
                 publication_id: runtime.publication_id,
-                runtime: TrackRuntime {
-                    descriptor: Some(TrackDescriptor {
-                        origin: runtime.origin,
-                    }),
-                    ..Default::default()
-                },
+                origin: Some(runtime.origin),
             },
         );
 
-        // Keep the generation/update-stream marker between preparing the runtime
-        // and publishing the forwarding plan for that shard.
-        stager.update(runtime.shard, ShardUpdateOp::Placeholder);
         let mut plan = TrackPlan::new(runtime.local, runtime.reverse);
         plan.remote_interest = runtime.remote_interest;
         plan.wan_transit = runtime.wan_transit;
@@ -2157,7 +2147,6 @@ mod tests {
         RetireRoute,
         InsertRuntime,
         RemoveRuntime,
-        Placeholder,
         PlanSet,
         PlanClear,
     }
@@ -2277,7 +2266,6 @@ mod tests {
                     ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
                     _ => {}
                 },
                 TrackLifecycleOperation::MediaRelation { .. } => {}
@@ -2324,7 +2312,6 @@ mod tests {
                     ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
                     _ => {}
                 },
                 _ => {}
@@ -2789,7 +2776,6 @@ mod tests {
                 OpKind::Subscribed,
                 OpKind::InstallForward,
                 OpKind::InsertRuntime,
-                OpKind::Placeholder,
                 OpKind::PlanSet,
             ]
         );
@@ -2965,7 +2951,6 @@ mod tests {
                 OpKind::Unsubscribed,
                 OpKind::RetireRoute,
                 OpKind::InsertRuntime,
-                OpKind::Placeholder,
                 OpKind::PlanSet,
             ]
         );

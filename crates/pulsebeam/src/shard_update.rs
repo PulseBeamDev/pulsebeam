@@ -112,18 +112,6 @@ impl TrackRouteAction {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct TrackDescriptor {
-    pub origin: ConnectionId,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TrackRuntime {
-    pub descriptor: Option<TrackDescriptor>,
-    pub publisher: Option<ConnectionId>,
-    pub publisher_effect: Option<crate::participant::ParticipantEffect>,
-}
-
 #[allow(
     clippy::large_enum_variant,
     reason = "shard updates are control-plane messages and runtime state stays inline"
@@ -163,12 +151,11 @@ pub(crate) enum ShardUpdateOp {
     },
     InsertTrackRuntime {
         publication_id: PublicationKey,
-        runtime: TrackRuntime,
+        origin: Option<ConnectionId>,
     },
     RemoveTrackRuntime {
         publication_id: PublicationKey,
     },
-    Placeholder,
 }
 
 #[derive(Debug)]
@@ -806,9 +793,7 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::InsertTrackRuntime { .. }
-            | Self::RemoveTrackRuntime { .. }
-            | Self::Placeholder => true,
+            Self::InsertTrackRuntime { .. } | Self::RemoveTrackRuntime { .. } => true,
         }
     }
 }
@@ -843,8 +828,14 @@ mod tests {
     fn lifecycle_and_plan_are_one_ordered_generation_without_shared_interpretation() {
         let shard = ShardId::new(1);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (_, plans) = track_plan();
-        writer.stage(7, ShardUpdateOp::Placeholder);
+        let (publication_id, plans) = track_plan();
+        writer.stage(
+            7,
+            ShardUpdateOp::InsertTrackRuntime {
+                publication_id,
+                origin: None,
+            },
+        );
         writer.stage_plans(7, plans);
         assert_eq!(writer.publish(), Some(7));
 
@@ -859,8 +850,12 @@ mod tests {
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
+        let (publication_id, _) = track_plan();
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
-            writer.stage(generation, ShardUpdateOp::Placeholder);
+            writer.stage(
+                generation,
+                ShardUpdateOp::RemoveTrackRuntime { publication_id },
+            );
             assert_eq!(writer.publish(), Some(generation));
         }
         let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
@@ -895,9 +890,16 @@ mod tests {
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        writer.stage(1, ShardUpdateOp::Placeholder);
+        let (publication_id, _) = track_plan();
+        writer.stage(
+            1,
+            ShardUpdateOp::InsertTrackRuntime {
+                publication_id,
+                origin: None,
+            },
+        );
         assert_eq!(writer.enqueue(), Some(1));
-        writer.stage(2, ShardUpdateOp::Placeholder);
+        writer.stage(2, ShardUpdateOp::RemoveTrackRuntime { publication_id });
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());

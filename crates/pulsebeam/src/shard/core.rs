@@ -728,7 +728,7 @@ impl ShardCore {
         if runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let track = runtime.install_track(publication, Some(publisher));
         let result = (|| {
             let source = runtime.install_fabric_source(track, publisher, emission, None, None)?;
             let incarnation = runtime.fabric_incarnation(source)?;
@@ -775,7 +775,7 @@ impl ShardCore {
         if runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let track = runtime.install_track(publication, Some(publisher));
         let result = (|| {
             use pulsebeam_core::fabric::Profile;
             let refresh = (emission.profile() == Profile::H264
@@ -3372,7 +3372,6 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
                 self.registry.retire_transport(*address);
             }
-            crate::shard_update::ShardUpdateOp::Placeholder => {}
             crate::shard_update::ShardUpdateOp::RemoveParticipant {
                 connection,
                 address,
@@ -3391,39 +3390,11 @@ impl ShardExecution {
             }
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
-                runtime,
+                origin,
             } => {
-                let descriptor = runtime.descriptor.as_ref();
-                let origin = descriptor
-                    .and_then(|descriptor| self.registry.resolve_connection(descriptor.origin));
-                let publisher = runtime
-                    .publisher
-                    .and_then(|publisher| self.registry.resolve_connection(publisher));
-                let track_handle =
-                    self.runtime
-                        .install_track(*publication_id, descriptor, origin, publisher);
-                if let (Some(publisher), Some(effect)) =
-                    (runtime.publisher, runtime.publisher_effect.as_ref())
-                {
-                    let Some(handle) = self.registry.resolve_connection(publisher) else {
-                        debug_assert!(
-                            false,
-                            "a published topic must be live shard={} connection={publisher}",
-                            self.shard_id
-                        );
-                        return;
-                    };
-                    if let Some(owner) = self.registered_rtc(handle) {
-                        owner.send(RtcControl::Effect(
-                            crate::participant::effect::ApplyEffect {
-                                effect: effect.clone(),
-                                track: track_handle,
-                            },
-                        ));
-                    } else if let Some(meta) = self.registry.resolve_mut(handle) {
-                        meta.apply(effect.clone(), Some(track_handle));
-                    }
-                }
+                let origin =
+                    origin.and_then(|connection| self.registry.resolve_connection(connection));
+                self.runtime.install_track(*publication_id, origin);
             }
             crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
                 debug_assert!(
@@ -4366,9 +4337,7 @@ impl ShardExecution {
         if self.runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = self
-            .runtime
-            .install_track(publication, None, Some(publisher), None);
+        let track = self.runtime.install_track(publication, Some(publisher));
         let clock = stage
             .capture_clock
             .as_ref()
@@ -7290,7 +7259,7 @@ mod wrong_owner_tests {
             1,
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
-                runtime: crate::shard_update::TrackRuntime::default(),
+                origin: None,
             },
         );
         writer.stage(
@@ -7714,7 +7683,7 @@ mod wrong_owner_tests {
     #[test]
     fn replacement_waits_for_old_plans_to_release_the_participant_handle() {
         use crate::route::NodeTransportAddress;
-        use crate::shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRuntime};
+        use crate::shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate};
         use std::io::{Read, Seek};
         use std::time::Duration;
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -7816,7 +7785,7 @@ mod wrong_owner_tests {
                 1,
                 ShardUpdateOp::InsertTrackRuntime {
                     publication_id,
-                    runtime: TrackRuntime::default(),
+                    origin: None,
                 },
             );
             writer.stage_plans(
@@ -8029,10 +7998,7 @@ mod wrong_owner_tests {
         );
         let publication_id = crate::entity::ConnectionId::from_bytes([6; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "compiled");
-        let handle = core
-            .execution
-            .runtime
-            .install_track(publication_id, None, None, None);
+        let handle = core.execution.runtime.install_track(publication_id, None);
         let mut control =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         use pulsebeam_link::{Destination, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
@@ -8124,9 +8090,7 @@ mod wrong_owner_tests {
         );
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        core.execution
-            .runtime
-            .install_track(publication_id, None, None, None);
+        core.execution.runtime.install_track(publication_id, None);
         core.execution
             .apply_plan(&crate::shard_update::TrackPlanUpdate {
                 publication_id,
@@ -8160,7 +8124,7 @@ mod wrong_owner_tests {
                 1,
                 crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
                     publication_id: *publication_id,
-                    runtime: crate::shard_update::TrackRuntime::default(),
+                    origin: None,
                 },
             );
         }

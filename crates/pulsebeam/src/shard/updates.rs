@@ -313,7 +313,7 @@ enum LifecyclePhase {
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
-        ShardUpdateOp::InstallRoute { .. } | ShardUpdateOp::Placeholder => LifecyclePhase::Route,
+        ShardUpdateOp::InstallRoute { .. } => LifecyclePhase::Route,
         ShardUpdateOp::SetOrderedWorkerReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,

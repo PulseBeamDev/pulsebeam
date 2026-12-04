@@ -540,7 +540,6 @@ struct TrackRuntime {
     media: TrackSources,
     reserved_media: TrackSources,
     origin: Option<ParticipantHandle>,
-    publisher: Option<ParticipantHandle>,
 }
 
 impl TrackRuntime {
@@ -747,7 +746,7 @@ impl ShardRuntime {
             return None;
         }
         let bound = self.tracks.get_mut(track)?;
-        if bound.origin.or(bound.publisher) != Some(publisher)
+        if bound.origin != Some(publisher)
             || !admits_fabric_encoding(
                 bound
                     .fabric_slots()
@@ -815,7 +814,7 @@ impl ShardRuntime {
         let Some(track) = self.tracks.get_mut(track) else {
             return false;
         };
-        if track.origin.or(track.publisher) != Some(publisher)
+        if track.origin != Some(publisher)
             || sources.is_empty()
             || sources.iter().enumerate().any(|(i, source)| {
                 !track.reserved_media.sources().contains(source)
@@ -1119,10 +1118,7 @@ impl ShardRuntime {
         let track = self.shard_fabric_track(binding)?;
         let existing_source = self.shard_fabric_source(binding);
         let bound = self.tracks.get_mut(track)?;
-        if bound.origin.is_some()
-            || bound.publisher.is_some()
-            || !fabric_profile_fits(bound.id.kind(), emission)
-        {
+        if bound.origin.is_some() || !fabric_profile_fits(bound.id.kind(), emission) {
             return None;
         }
         if let Some(source) = existing_source {
@@ -1263,10 +1259,7 @@ impl ShardRuntime {
             return None;
         }
         let track = self.tracks.get_mut(target)?;
-        if track.origin.is_some()
-            || track.publisher.is_some()
-            || !fabric_profile_fits(track.id.kind(), child.emission)
-        {
+        if track.origin.is_some() || !fabric_profile_fits(track.id.kind(), child.emission) {
             return None;
         }
         if let Some(source) = track.media.fabric() {
@@ -4556,9 +4549,7 @@ impl ShardRuntime {
     pub(crate) fn install_track(
         &mut self,
         publication_id: crate::entity::PublicationKey,
-        _descriptor: Option<&crate::shard_update::TrackDescriptor>,
         origin: Option<ParticipantHandle>,
-        publisher: Option<ParticipantHandle>,
     ) -> TrackHandle {
         if let Some(handle) = self.track_handles.get(&publication_id).copied() {
             let Some(runtime) = self.tracks.get_mut(handle) else {
@@ -4569,7 +4560,7 @@ impl ShardRuntime {
                 runtime.origin, origin,
                 "a runtime handle cannot change its publisher binding"
             );
-            if runtime.origin.or(runtime.publisher) != origin.or(publisher) {
+            if runtime.origin != origin {
                 let active = std::mem::take(&mut runtime.media.0);
                 let reserved = std::mem::take(&mut runtime.reserved_media.0);
                 for source in active.into_iter().chain(reserved) {
@@ -4577,7 +4568,6 @@ impl ShardRuntime {
                 }
             }
             runtime.origin = origin;
-            runtime.publisher = publisher;
             return handle;
         }
         let handle = self.tracks.insert(TrackRuntime {
@@ -4585,7 +4575,6 @@ impl ShardRuntime {
             media: TrackSources::default(),
             reserved_media: TrackSources::default(),
             origin,
-            publisher,
         });
         self.track_handles.insert(publication_id, handle);
         handle
@@ -4612,7 +4601,7 @@ impl ShardRuntime {
             return None;
         };
         let runtime = self.tracks.get(target)?;
-        let origin = runtime.publisher.or(runtime.origin)?;
+        let origin = runtime.origin?;
         Some((origin, target))
     }
 }
@@ -4642,7 +4631,7 @@ mod tests {
         let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
         let publisher = participants.insert(());
         let publication = publication_id(crate::entity::TrackKind::Data, "ordered");
-        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let track = runtime.install_track(publication, Some(publisher));
         let source = runtime
             .install_fabric_source(track, publisher, Emission::DATA, None, None)
             .unwrap();
@@ -4877,16 +4866,10 @@ mod tests {
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let mut participant_keys = SlotMap::<ParticipantHandle, ()>::with_key();
         let origin_key = participant_keys.insert(());
-        let descriptor = crate::shard_update::TrackDescriptor {
-            origin: crate::entity::ConnectionId::new(),
-        };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
-        let key = runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None);
+        let key = runtime.install_track(publication_id, Some(origin_key));
         let origin_before = runtime.tracks.get(key).unwrap().origin;
-        assert_eq!(
-            runtime.install_track(publication_id, Some(&descriptor), Some(origin_key), None),
-            key
-        );
+        assert_eq!(runtime.install_track(publication_id, Some(origin_key)), key);
 
         assert_eq!(runtime.tracks.get(key).unwrap().origin, origin_before);
         assert!(runtime.tracks[key].media.sources().is_empty());
@@ -4912,7 +4895,7 @@ mod tests {
             (Profile::Av1, "av1"),
         ] {
             let publication = publication_id(TrackKind::Video, label);
-            let track = runtime.install_track(publication, None, Some(publisher), None);
+            let track = runtime.install_track(publication, Some(publisher));
             let emission = Emission::new(profile, &[]).unwrap();
             let source = runtime
                 .install_fabric_source(track, publisher, emission, None, Some(encoding))
@@ -4953,7 +4936,7 @@ mod tests {
         let publisher = participants.insert(());
         let successor = participants.insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "reserved");
-        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let track = runtime.install_track(publication, Some(publisher));
         let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let reserve = |runtime: &mut ShardRuntime, ssrc: u32| {
             runtime.reserve_fabric_rtp_source(
@@ -5020,7 +5003,7 @@ mod tests {
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "video");
-        let track = runtime.install_track(publication, None, Some(publisher), None);
+        let track = runtime.install_track(publication, Some(publisher));
         let dd = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
         let bare = Emission::new(Profile::H264, &[]).unwrap();
         let encoding = |ssrc: u32, rid| RtpSourceEncoding {
@@ -5079,7 +5062,7 @@ mod tests {
         let mut runtime = ShardRuntime::new(shard);
         let receiver = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "imported");
-        let track = runtime.install_track(publication, None, None, None);
+        let track = runtime.install_track(publication, None);
         let route = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
         runtime
             .routes
@@ -5143,21 +5126,15 @@ mod tests {
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let publisher = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
-        let descriptor = crate::shard_update::TrackDescriptor {
-            origin: crate::entity::ConnectionId::new(),
-        };
         let publication_id = publication_id(crate::entity::TrackKind::Video, "video");
-        let key = runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None);
+        let key = runtime.install_track(publication_id, Some(publisher));
         assert!(runtime.tracks[key].media.sources().is_empty());
         let emission = Emission::new(pulsebeam_core::fabric::Profile::H264, &[]).unwrap();
         let source = runtime
             .install_fabric_source(key, publisher, emission, None, None)
             .unwrap();
         assert!(runtime.retire_fabric_source(source));
-        assert_eq!(
-            runtime.install_track(publication_id, Some(&descriptor), Some(publisher), None),
-            key
-        );
+        assert_eq!(runtime.install_track(publication_id, Some(publisher)), key);
 
         assert!(runtime.tracks[key].media.sources().is_empty());
     }

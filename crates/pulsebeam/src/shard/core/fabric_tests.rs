@@ -32,9 +32,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     );
     let (receiver, _, member) = participant(&mut execution, 1, "receiver");
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
-    execution
-        .runtime
-        .install_track(publication, None, None, None);
+    execution.runtime.install_track(publication, None);
     let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
     let credential = SecretCredential::generate().unwrap();
@@ -360,7 +358,7 @@ impl FabricRtpFixture {
         let publication_id = publisher_id.fixture_publication(kind, "fixture");
         let track = execution
             .runtime
-            .install_track(publication_id, None, Some(publisher), None);
+            .install_track(publication_id, Some(publisher));
         execution.apply_plan(&TrackPlanUpdate {
             publication_id,
             plan: Some(TrackPlan::new([receiver_id], None)),
@@ -660,10 +658,10 @@ impl FabricRtpFixture {
             .apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime {
                 publication_id: old,
             });
-        let track =
-            self.execution
-                .runtime
-                .install_track(publication, None, Some(self.publisher), None);
+        let track = self
+            .execution
+            .runtime
+            .install_track(publication, Some(self.publisher));
         let publisher = self.publisher().connection_id;
         let receiver = self.receiver().connection_id;
         assert!(self.execution.apply_participant_effect(
@@ -1156,10 +1154,10 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             let (connection, publisher) = publishers[ordinal / SOURCES_PER_PUBLISHER];
             let publication =
                 connection.fixture_publication(TrackKind::Audio, &format!("opus-{ordinal}"));
-            let track =
-                core.execution
-                    .runtime
-                    .install_track(publication, None, Some(publisher), None);
+            let track = core
+                .execution
+                .runtime
+                .install_track(publication, Some(publisher));
             let destinations = if ordinal < ACTIVE {
                 &readers[..1]
             } else {
@@ -1493,7 +1491,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
     let publication = connection.fixture_publication(TrackKind::Data, "quic-data");
     let track = execution
         .runtime
-        .install_track(publication, None, Some(publisher), None);
+        .install_track(publication, Some(publisher));
     let source = execution
         .runtime
         .install_fabric_source(track, publisher, Emission::data(false), None, None)
@@ -1808,7 +1806,7 @@ fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
     let publication = connection.fixture_publication(TrackKind::Audio, "opus-anchor");
     let track = execution
         .runtime
-        .install_track(publication, None, Some(publisher), None);
+        .install_track(publication, Some(publisher));
     let emission = Emission::new(Profile::Opus, &[]).unwrap();
     let source = execution
         .install_fabric_source(track, publisher, emission, None)
@@ -1902,16 +1900,12 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let (receiver_id, _, receiver_handle) = participant(&mut execution, 1, "current");
     let (replacement_id, _, replacement) = participant(&mut execution, 2, "replaced");
     let publication = publisher_id.fixture_publication(TrackKind::Data, "remote-ordered");
-    let publisher_track = producer
-        .runtime
-        .install_track(publication, None, Some(publisher), None);
+    let publisher_track = producer.runtime.install_track(publication, Some(publisher));
     let emission = Emission::data(false);
     let publisher_source = producer
         .install_fabric_source(publisher_track, publisher, emission, None)
         .unwrap();
-    let track = execution
-        .runtime
-        .install_track(publication, None, None, None);
+    let track = execution.runtime.install_track(publication, None);
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
         plan: Some(TrackPlan::new([receiver_id, replacement_id], None)),
@@ -2173,7 +2167,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     let publication_id = publisher_id.fixture_publication(TrackKind::Video, "video");
     let track = execution
         .runtime
-        .install_track(publication_id, None, Some(publisher), None);
+        .install_track(publication_id, Some(publisher));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
         plan: Some(TrackPlan::new([left_id, right_id], None)),
@@ -2274,7 +2268,7 @@ async fn wan_vp9_publisher_refresh_shares_one_followup_on_the_live_route() {
     let publication = connection.fixture_publication(TrackKind::Video, "video");
     let track = execution
         .runtime
-        .install_track(publication, None, Some(publisher), None);
+        .install_track(publication, Some(publisher));
     let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let source = execution
         .install_fabric_source(track, publisher, emission, NonZeroU32::new(123))
@@ -2374,7 +2368,7 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
     let publication_id = publisher_id.fixture_publication(TrackKind::Audio, "audio");
     let track = execution
         .runtime
-        .install_track(publication_id, None, Some(publisher), None);
+        .install_track(publication_id, Some(publisher));
     let emission = Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap();
     let core_only = Emission::new(Profile::Opus, &[]).unwrap();
     assert!(

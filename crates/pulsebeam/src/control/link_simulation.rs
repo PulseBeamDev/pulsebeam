@@ -10,7 +10,7 @@ use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
 use crate::route::RouteId;
 use crate::shard::core::ShardCore;
-use crate::shard_update::{ShardUpdateOp, TrackRouteAction, TrackRuntime};
+use crate::shard_update::{ShardUpdateOp, TrackRouteAction};
 use pulsebeam_link::{
     LinkError, LinkRx, LinkTime, NetworkClass, NetworkId, NetworkPeer, PeerRole, SecretCredential,
     SendErrorKind,
@@ -162,7 +162,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         1,
                         ShardUpdateOp::InsertTrackRuntime {
                             publication_id: track,
-                            runtime: TrackRuntime::default(),
+                            origin: None,
                         },
                     );
                     writer.stage(
@@ -231,7 +231,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     1,
                     ShardUpdateOp::InsertTrackRuntime {
                         publication_id: track,
-                        runtime: TrackRuntime::default(),
+                        origin: None,
                     },
                 );
                 source_writer.stage_plans(1, vec![plan]);

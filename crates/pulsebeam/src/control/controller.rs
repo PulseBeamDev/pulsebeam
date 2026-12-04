@@ -3192,7 +3192,6 @@ impl ControllerActor {
                 if let Ok(socket) = u16::try_from(source_shard.index()) {
                     self.pin_socket_affinity(source, destination, socket);
                 }
-                self.emit_placeholder(shard);
             }
             ShardEvent::ParticipantClosed {
                 participant,
@@ -4481,17 +4480,6 @@ impl ControllerActor {
         if !std::mem::replace(queued, true) {
             self.pending_updates.push_back(shard);
         }
-    }
-
-    fn emit_placeholder(&mut self, shard: ShardId) {
-        let generation = self.lifecycle.next_generation();
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "shard update targeted an unknown shard");
-            return;
-        };
-        update.stage(generation, crate::shard_update::ShardUpdateOp::Placeholder);
-        self.mark_update_touched(shard);
-        self.publish_staged();
     }
 
     fn flush_command_backlog(&mut self) -> bool {
