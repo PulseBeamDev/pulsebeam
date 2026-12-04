@@ -862,13 +862,9 @@ impl FabricRtpFixture {
         &mut self,
         publisher: crate::route::fabric::DataPublisher,
     ) -> Option<u64> {
-        let shard = self.execution.shard_id;
-        let (mut writer, reader) = crate::shard_update::new_shard_update(shard);
-        let mut receipt = writer.stage_publisher_anchor(1, publisher.into());
-        writer.publish().unwrap();
-        let mut updates = crate::shard::updates::ShardUpdateApplication::new(shard, reader);
-        assert_eq!(updates.apply(&mut self.execution, 1), 1);
-        receipt.try_recv().unwrap().map(|sample| sample.sequence)
+        self.execution
+            .sample_publisher_anchor(publisher.into(), Instant::now())
+            .map(|sample| sample.sequence)
     }
 
     pub(crate) fn publisher(&mut self) -> &mut crate::participant::Connection {

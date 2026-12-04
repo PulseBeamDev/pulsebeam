@@ -1328,6 +1328,26 @@ impl ShardCore {
             .apply_with_retirement(&mut self.execution, budget, quic_update)
     }
 
+    pub(super) fn applied_update_generation(&self) -> u64 {
+        self.updates.generation()
+    }
+
+    pub(super) fn read_publisher_anchor(
+        &mut self,
+        publisher: crate::shard_update::PublisherAnchor,
+    ) -> Option<crate::shard_update::PublisherPosition> {
+        self.execution
+            .sample_publisher_anchor(publisher, Instant::now())
+    }
+
+    pub(super) fn read_viewer_projection(
+        &mut self,
+        child: crate::route::fabric::LiveNetworkChild,
+        expires: Instant,
+    ) -> Option<crate::route::fabric::target_demand::Observation> {
+        self.execution.sample_viewer_projection(child, expires)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         self.updates.apply(&mut self.execution, budget)
@@ -2520,17 +2540,17 @@ impl ShardExecution {
 
     pub(super) fn sample_viewer_projection(
         &mut self,
-        sample: crate::shard_update::SampleViewerProjection,
-    ) {
+        child: crate::route::fabric::LiveNetworkChild,
+        mut expires: Instant,
+    ) -> Option<crate::route::fabric::target_demand::Observation> {
         use crate::route::fabric::{local::ViewerDemand, target_demand::Observation};
 
         let now = Instant::now();
-        if now >= sample.expires {
-            return;
+        if now >= expires || child.destination.shard() != self.shard_id {
+            return None;
         }
-        let mut expires = sample.expires;
         let runtime = &self.runtime;
-        let projection = runtime.sample_viewer_projection(sample.child, |destination, branch| {
+        let projection = runtime.sample_viewer_projection(child, |destination, branch| {
             let Some(receiver) = self
                 .registry
                 .resolve_mut(destination)
@@ -2553,10 +2573,10 @@ impl ShardExecution {
                 allowed_targets,
             }
         });
-        let _ = sample.result.send(Observation {
+        Some(Observation {
             projection,
             expires,
-        });
+        })
     }
 
     pub(super) fn update_live_relay(

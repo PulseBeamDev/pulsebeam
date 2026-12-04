@@ -256,7 +256,7 @@ impl OwnerReads {
         }
         if !samples.is_empty() {
             self.pending
-                .extend(actor.stage_anchor_samples(samples).into_iter().map(
+                .extend(actor.read_publisher_anchors(samples).into_iter().map(
                     |((ticket, id, next, room, publisher, scope), sample)| Pending {
                         ticket,
                         id,

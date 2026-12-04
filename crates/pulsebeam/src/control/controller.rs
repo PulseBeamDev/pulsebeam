@@ -883,6 +883,7 @@ impl NativeReadyLane {
 pub struct ControllerActor {
     links: Option<super::link::Links>,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
+    fabric_readers: Vec<crate::shard::fabric_reads::FabricReadSender>,
     router: crate::control::router::ShardRouter,
     core: ControllerCore,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1009,6 +1010,7 @@ impl ControllerActor {
         Self {
             links: None,
             fabric_workers: None,
+            fabric_readers: Vec::new(),
             router: crate::control::router::ShardRouter::new(shard_contexts),
             core,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -3822,6 +3824,13 @@ impl ControllerActor {
         self.fabric_workers = Some(super::fabric_workers::FabricWorkers::new(mesh, workers));
     }
 
+    pub(crate) fn set_fabric_readers(
+        &mut self,
+        readers: Vec<crate::shard::fabric_reads::FabricReadSender>,
+    ) {
+        self.fabric_readers = readers;
+    }
+
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         self.apply_track_lifecycle_recording(outcome, &mut []);
     }
@@ -4278,9 +4287,8 @@ impl ControllerActor {
         if !lane.is_ready() {
             return;
         }
+        self.publish_staged();
         let Some(links) = &mut self.links else { return };
-        let generation = self.lifecycle.next_generation();
-        let mut touched = Vec::new();
         links.drive_wan_target_demands(
             network,
             now,
@@ -4288,17 +4296,12 @@ impl ControllerActor {
                 children
                     .iter()
                     .map(|&child| {
-                        let shard = child.destination.shard();
-                        if let Some(writer) = self
-                            .updates
-                            .get_mut(shard.index())
-                            .filter(|writer| !writer.is_closed())
-                        {
-                            touched.push(shard);
-                            writer.stage_viewer_projection(generation, child, expires)
-                        } else {
-                            let (_, receipt) = oneshot::channel();
-                            receipt
+                        let index = child.destination.shard().index();
+                        match (self.fabric_readers.get(index), self.updates.get(index)) {
+                            (Some(reader), Some(writer)) if !writer.is_closed() => {
+                                reader.viewer_projection(writer.published_through(), child, expires)
+                            }
+                            _ => oneshot::channel().1,
                         }
                     })
                     .collect()
@@ -4314,12 +4317,6 @@ impl ControllerActor {
                 .is_some()
             },
         );
-        if !touched.is_empty() {
-            for shard in touched {
-                self.mark_update_touched(shard);
-            }
-            self.publish_staged();
-        }
     }
 
     fn sample_wan_publisher_anchors(
@@ -4353,7 +4350,7 @@ impl ControllerActor {
                 ))
             })
             .collect::<Vec<_>>();
-        self.stage_anchor_samples(candidates)
+        self.read_publisher_anchors(candidates)
     }
 
     fn stage_publisher_interests(
@@ -4374,7 +4371,7 @@ impl ControllerActor {
         self.publish_staged();
     }
 
-    fn stage_anchor_samples<T>(
+    fn read_publisher_anchors<T>(
         &mut self,
         candidates: Vec<(
             ShardId,
@@ -4383,30 +4380,33 @@ impl ControllerActor {
             T,
         )>,
     ) -> Vec<PublisherAnchorSample<T>> {
-        let generation = self.lifecycle.next_generation();
-        let mut receipts = Vec::new();
-        for (shard, anchor, interest_expires, publisher) in candidates {
-            let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            else {
-                continue;
-            };
-            if let Some(expires) = interest_expires.filter(|_| anchor.emission.supports_wan_rtp()) {
-                writer.stage_publisher_interest(
-                    generation,
+        self.stage_publisher_interests(candidates.iter().filter_map(
+            |&(shard, anchor, expires, _)| {
+                let expires = expires.filter(|_| anchor.emission.supports_wan_rtp())?;
+                Some((
+                    shard,
                     crate::shard_update::PublisherInterest {
                         publisher: anchor,
                         expires,
                     },
-                );
-            }
-            receipts.push((publisher, writer.stage_publisher_anchor(generation, anchor)));
-            self.mark_update_touched(shard);
-        }
-        self.publish_staged();
-        receipts
+                ))
+            },
+        ));
+        candidates
+            .into_iter()
+            .filter_map(|(shard, anchor, _, publisher)| {
+                let index = shard.index();
+                let writer = self
+                    .updates
+                    .get(index)
+                    .filter(|writer| !writer.is_closed())?;
+                let reader = self.fabric_readers.get(index)?;
+                Some((
+                    publisher,
+                    reader.publisher_anchor(writer.published_through(), anchor),
+                ))
+            })
+            .collect()
     }
 
     fn stage_unavailable_network_repair(

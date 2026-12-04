@@ -217,19 +217,6 @@ pub(crate) struct PublisherPosition {
     pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
 }
 
-#[derive(Debug)]
-pub(crate) struct SamplePublisherAnchor {
-    pub publisher: PublisherAnchor,
-    pub result: oneshot::Sender<Option<PublisherPosition>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct SampleViewerProjection {
-    pub child: LiveNetworkChild,
-    pub expires: pulsebeam_runtime::time::Instant,
-    pub result: oneshot::Sender<crate::route::fabric::target_demand::Observation>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublisherInterest {
     pub publisher: PublisherAnchor,
@@ -357,8 +344,6 @@ pub(crate) struct ShardUpdate {
         Vec<InstallNetworkChild<crate::route::fabric::network_repair::MediaRepairChild>>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
-    pub source_anchors: Vec<SamplePublisherAnchor>,
-    pub viewer_projections: Vec<SampleViewerProjection>,
     pub publisher_interests: Vec<PublisherInterest>,
     pub repair_lookups: Vec<LocateRelayRepair>,
     pub repair_handoffs: Vec<crate::route::fabric::relay::PeerRepairHandoff>,
@@ -390,8 +375,6 @@ impl ShardUpdate {
             media_repair_children: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
-            source_anchors: Vec::new(),
-            viewer_projections: Vec::new(),
             publisher_interests: Vec::new(),
             repair_lookups: Vec::new(),
             repair_handoffs: Vec::new(),
@@ -420,8 +403,6 @@ impl ShardUpdate {
             && self.media_repair_children.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
-            && self.source_anchors.is_empty()
-            && self.viewer_projections.is_empty()
             && self.publisher_interests.is_empty()
             && self.repair_lookups.is_empty()
             && self.repair_handoffs.is_empty()
@@ -509,6 +490,7 @@ pub(crate) struct ShardUpdateWriter {
     shard: ShardId,
     tx: mailbox::Sender<Box<ShardUpdate>>,
     staged: Option<Box<ShardUpdate>>,
+    published_through: u64,
     backlog: VecDeque<Box<ShardUpdate>>,
     closed: bool,
 }
@@ -634,43 +616,8 @@ impl ShardUpdateWriter {
         commit.publisher_interests.push(interest);
     }
 
-    pub(crate) fn stage_viewer_projection(
-        &mut self,
-        generation: u64,
-        child: LiveNetworkChild,
-        expires: pulsebeam_runtime::time::Instant,
-    ) -> crate::route::fabric::target_demand::Receipt {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("viewer demand must be sampled at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.viewer_projections.push(SampleViewerProjection {
-            child,
-            expires,
-            result,
-        });
-        receipt
-    }
-
-    pub(crate) fn stage_publisher_anchor(
-        &mut self,
-        generation: u64,
-        publisher: PublisherAnchor,
-    ) -> oneshot::Receiver<Option<PublisherPosition>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a publisher anchor must be sampled at its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .source_anchors
-            .push(SamplePublisherAnchor { publisher, result });
-        receipt
+    pub(crate) fn published_through(&self) -> u64 {
+        self.published_through
     }
 
     pub(crate) fn stage_unavailable_network_repair(
@@ -965,6 +912,7 @@ impl ShardUpdateWriter {
             return None;
         }
         let generation = commit.generation;
+        self.published_through = generation;
         if self.closed || !self.flush_backlog() {
             self.backlog.push_back(commit);
             return None;
@@ -1052,6 +1000,7 @@ pub(crate) fn new_shard_update(
             shard,
             tx,
             staged: None,
+            published_through: 0,
             backlog: VecDeque::new(),
             closed: false,
         },

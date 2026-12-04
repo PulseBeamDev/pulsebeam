@@ -67,6 +67,10 @@ impl ShardUpdateApplication {
         }
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     #[cfg(test)]
     pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
         self.apply_with_retirement(execution, budget, |_| None)
@@ -227,12 +231,6 @@ impl ShardUpdateApplication {
             for interest in delta.publisher_interests.drain(..) {
                 execution.renew_publisher_interest(interest, now);
             }
-            for sample in delta.source_anchors.drain(..) {
-                let _ = sample.result.send(execution.sample_publisher_anchor(
-                    sample.publisher,
-                    pulsebeam_runtime::time::Instant::now(),
-                ));
-            }
             for install in delta.fabric_children.drain(..) {
                 let _ = install
                     .result
@@ -274,9 +272,6 @@ impl ShardUpdateApplication {
                 let _ = update
                     .result
                     .send(execution.update_live_relay(update.change));
-            }
-            for sample in delta.viewer_projections.drain(..) {
-                execution.sample_viewer_projection(sample);
             }
             for InstallLinkRoute { target, applied } in delta.link_route_installs.drain(..) {
                 if let Some(receipt) = execution.link_route_installed(target) {
