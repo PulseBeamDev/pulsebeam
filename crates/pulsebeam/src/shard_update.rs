@@ -6,8 +6,8 @@ use std::collections::{HashSet, VecDeque};
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{
-    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, ShardDataReady,
-    network_repair::RepairChild,
+    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, OrderedReceiverPermit,
+    ShardDataReady, network_repair::RepairChild,
 };
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::worker::RtcPredecessor;
@@ -137,10 +137,8 @@ pub(crate) enum ShardUpdateOp {
         publication: PublicationKey,
         enabled: bool,
     },
-    SetOrderedWorkerReceiver {
-        ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
-    },
+    InstallOrderedWorkerReceiver(OrderedReceiverPermit),
+    RemoveOrderedWorkerReceiver(ShardDataReady),
     InstallWorkerMediaReceiver {
         binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
@@ -271,7 +269,8 @@ pub(crate) struct TransportCutoff {
 #[derive(Debug)]
 pub(crate) struct OrderedReceiverCutoff {
     pub target: ShardDataReady,
-    pub applied: oneshot::Sender<ShardDataReady>,
+    pub tracked: Option<OrderedReceiverPermit>,
+    pub applied: Option<oneshot::Sender<ShardDataReady>>,
 }
 
 #[derive(Debug)]
@@ -690,21 +689,35 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
         target: ShardDataReady,
-    ) -> oneshot::Receiver<ShardDataReady> {
+        tracked: Option<OrderedReceiverPermit>,
+        require_receipt: bool,
+    ) -> Option<oneshot::Receiver<ShardDataReady>> {
+        if tracked
+            .as_ref()
+            .is_some_and(|proof| proof.target() != target)
+        {
+            pulsebeam_runtime::fatal!("ordered receiver cutoff must match its issued branch");
+        }
         self.stage(
             generation,
-            ShardUpdateOp::SetOrderedWorkerReceiver {
-                ready: target,
-                enabled: false,
-            },
+            ShardUpdateOp::RemoveOrderedWorkerReceiver(target),
         );
         let Some(commit) = self.staged.as_mut() else {
             pulsebeam_runtime::fatal!("ordered receiver cutoff must include its withdrawal");
         };
-        let (applied, receipt) = oneshot::channel();
-        commit
-            .ordered_receiver_cutoffs
-            .push(OrderedReceiverCutoff { target, applied });
+        let (applied, receipt) = if require_receipt {
+            let (applied, receipt) = oneshot::channel();
+            (Some(applied), Some(receipt))
+        } else {
+            (None, None)
+        };
+        if tracked.is_some() || applied.is_some() {
+            commit.ordered_receiver_cutoffs.push(OrderedReceiverCutoff {
+                target,
+                tracked,
+                applied,
+            });
+        }
         receipt
     }
 
@@ -869,7 +882,8 @@ impl ShardUpdateOp {
             Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
             Self::RetireWorkerMediaSender(retirement) => retirement.binding.origin == shard,
             Self::RetireWorkerMediaReceiver(retirement) => retirement.binding.destination == shard,
-            Self::SetOrderedWorkerReceiver { ready, .. } => ready.binding.origin == shard,
+            Self::InstallOrderedWorkerReceiver(permit) => permit.target().binding.origin == shard,
+            Self::RemoveOrderedWorkerReceiver(ready) => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard
             }

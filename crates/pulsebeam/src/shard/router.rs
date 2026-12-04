@@ -7,8 +7,8 @@ use crate::route::fabric::local::{
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation, WorkerMediaRetirement,
-    network_repair::Interest, relay::LiveRelays,
+    OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
+    WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use pulsebeam_fabric::{
@@ -460,7 +460,7 @@ struct OrderedWorkerDestination {
     binding: WorkerMediaRelation,
     cutoff: WorkerMediaCutoff,
     port: PreparedOrderedPort,
-    ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
+    ordered_receivers: Vec<OrderedReceiverPermit>,
 }
 
 const VP9_FOLLOWUP_WAIT: Duration = Duration::from_millis(200);
@@ -1110,15 +1110,17 @@ impl ShardRuntime {
         destinations.get(&ready.port).is_some_and(|entry| {
             entry.binding == ready.binding
                 && entry.cutoff.is_active()
-                && entry.ordered_receivers.contains(&ready.receiver)
+                && entry
+                    .ordered_receivers
+                    .iter()
+                    .any(|permit| permit.target() == ready)
         })
     }
 
-    pub(super) fn set_shard_data_ready(
+    fn ordered_destination_mut(
         &mut self,
-        ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
-    ) -> Option<()> {
+        ready: ShardDataReady,
+    ) -> Option<&mut OrderedWorkerDestination> {
         let source = self.ordered_publisher_source(ready)?;
         let bound = self.fabric_sources.get_mut(source)?;
         if bound.fanout.read().emission().profile() != pulsebeam_core::fabric::Profile::Data {
@@ -1127,33 +1129,56 @@ impl ShardRuntime {
         let FabricIngress::Publisher { destinations, .. } = &mut bound.ingress else {
             return None;
         };
-        let destination = destinations
+        destinations
             .get_mut(&ready.port)
-            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_active())?;
-        let receivers = &mut destination.ordered_receivers;
-        if !enabled {
-            let index = receivers
-                .iter()
-                .position(|receiver| *receiver == ready.receiver)?;
-            receivers.swap_remove(index);
-            return Some(());
+            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_active())
+    }
+
+    pub(super) fn remove_ordered_worker_receiver(&mut self, ready: ShardDataReady) -> Option<()> {
+        let receivers = &mut self.ordered_destination_mut(ready)?.ordered_receivers;
+        let index = receivers
+            .iter()
+            .position(|receiver| receiver.target() == ready)?;
+        receivers.swap_remove(index);
+        Some(())
+    }
+
+    pub(super) fn install_ordered_worker_receiver(
+        &mut self,
+        permit: OrderedReceiverPermit,
+    ) -> Option<()> {
+        if !permit.is_live() {
+            return None;
         }
+        let ready = permit.target();
+        let receivers = &mut self.ordered_destination_mut(ready)?.ordered_receivers;
         if let Some(current) = receivers
             .iter_mut()
-            .find(|current| current.connection == ready.receiver.connection)
+            .find(|current| current.target().receiver.connection == ready.receiver.connection)
         {
-            if current.branch > ready.receiver.branch {
+            if (current.target().receiver.branch, current.issued_at())
+                > (ready.receiver.branch, permit.issued_at())
+            {
                 return None;
             }
-            *current = ready.receiver;
+            *current = permit;
         } else if receivers.len() < MAX_BRANCHES {
-            receivers.push(ready.receiver);
+            receivers.push(permit);
         } else {
             return None;
         }
         #[cfg(feature = "sim")]
         crate::sim_metrics::record_routing_counter("fabric_shard_data_ready");
         Some(())
+    }
+
+    #[cfg(test)]
+    fn set_shard_data_ready(&mut self, ready: ShardDataReady, enabled: bool) -> Option<()> {
+        if enabled {
+            self.install_ordered_worker_receiver(OrderedReceiverPermit::new(ready, 0))
+        } else {
+            self.remove_ordered_worker_receiver(ready)
+        }
     }
 
     pub(super) fn install_worker_media_receiver(
@@ -3657,9 +3682,13 @@ impl ShardRuntime {
                     let receivers: Box<[_]> = destination
                         .ordered_receivers
                         .iter()
+                        .filter(|permit| permit.is_live())
                         .take(remaining)
-                        .map(|receiver| receiver.obligation())
+                        .map(|permit| permit.target().receiver.obligation())
                         .collect();
+                    if receivers.is_empty() {
+                        continue;
+                    }
                     count = count.saturating_add(receivers.len());
                     cohort.push(ChildCohort { port, receivers });
                     if count > MAX_BRANCHES {
@@ -3826,7 +3855,10 @@ impl ShardRuntime {
         let destination = destinations.get(&port).filter(|dest| {
             dest.binding == repair.binding
                 && dest.cutoff.is_active()
-                && dest.ordered_receivers.contains(&repair.receiver)
+                && dest
+                    .ordered_receivers
+                    .iter()
+                    .any(|permit| permit.is_live() && permit.target().receiver == repair.receiver)
         })?;
         let count = bound.fanout.read().child_repair_window(
             now,
@@ -3891,8 +3923,8 @@ impl ShardRuntime {
         let mut candidates = destination
             .ordered_receivers
             .iter()
-            .filter(|receiver| receiver.branch == receipt.branch);
-        let receiver = candidates.next()?.obligation();
+            .filter(|permit| permit.is_live() && permit.target().receiver.branch == receipt.branch);
+        let receiver = candidates.next()?.target().receiver.obligation();
         if candidates.next().is_some() {
             return None;
         }
@@ -4896,6 +4928,10 @@ mod tests {
             },
             ..current
         };
+        let pending = OrderedReceiverPermit::new(successor, 1);
+        pending.fence();
+        assert!(runtime.install_ordered_worker_receiver(pending).is_none());
+        assert!(runtime.holds_ordered_receiver(current));
         assert_eq!(runtime.set_shard_data_ready(successor, true), Some(()));
         assert_eq!(runtime.set_shard_data_ready(current, false), None);
         assert!(!runtime.holds_ordered_receiver(current));

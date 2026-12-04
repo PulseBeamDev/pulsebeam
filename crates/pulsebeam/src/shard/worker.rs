@@ -249,6 +249,7 @@ pub(crate) enum ShardEvent {
     WorkerMediaInstalled(crate::route::fabric::WorkerMediaInstallReceipt),
     WorkerMediaDrained(crate::route::fabric::WorkerMediaRetirement),
     ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
+    OrderedReceiverDrained(crate::route::fabric::OrderedReceiverPermit),
     PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
     NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),
     NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),

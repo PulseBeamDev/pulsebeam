@@ -288,8 +288,19 @@ impl ShardUpdateApplication {
             for reply in cutoff.replies {
                 let _ = reply.send(());
             }
-            for OrderedReceiverCutoff { target, applied } in cutoff.ordered_receivers {
-                if !execution.runtime.holds_ordered_receiver(target) {
+            for OrderedReceiverCutoff {
+                target,
+                tracked,
+                applied,
+            } in cutoff.ordered_receivers
+            {
+                if execution.runtime.holds_ordered_receiver(target) {
+                    continue;
+                }
+                if let Some(permit) = tracked {
+                    execution.confirm_ordered_receiver_drain(permit);
+                }
+                if let Some(applied) = applied {
                     let _ = applied.send(target);
                 }
             }
@@ -358,7 +369,8 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)
         | ShardUpdateOp::SetWanTransit { .. }
-        | ShardUpdateOp::SetOrderedWorkerReceiver { .. }
+        | ShardUpdateOp::InstallOrderedWorkerReceiver(_)
+        | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::RetireRoute { .. }

@@ -328,12 +328,7 @@ impl TrackLifecycle {
         source_room: ProjectRoomKey,
         ready: ShardDataReady,
     ) -> Option<AcceptedOrderedReadiness> {
-        if !self.topology.owned_reference_enabled(
-            source_room,
-            Subscriber::Connection(ready.receiver.connection),
-            ready.reference,
-            ready.binding.publication,
-        ) {
+        if !self.ordered_receiver_is_desired(source_room, ready) {
             return None;
         }
         let receivers = self
@@ -348,6 +343,29 @@ impl TrackLifecycle {
         Some(AcceptedOrderedReadiness {
             previous: receivers.insert(ready.reference, ready),
         })
+    }
+
+    pub(super) fn ordered_receiver_is_desired(
+        &self,
+        source_room: ProjectRoomKey,
+        ready: ShardDataReady,
+    ) -> bool {
+        self.topology.owned_reference_enabled(
+            source_room,
+            Subscriber::Connection(ready.receiver.connection),
+            ready.reference,
+            ready.binding.publication,
+        )
+    }
+
+    pub(super) fn ordered_receivers(
+        &self,
+        connection: ConnectionId,
+    ) -> impl Iterator<Item = ShardDataReady> + '_ {
+        self.ordered_receivers
+            .get(&connection)
+            .into_iter()
+            .flat_map(|by_ref| by_ref.values().copied())
     }
 
     pub(super) fn withdraw_ordered_receiver(

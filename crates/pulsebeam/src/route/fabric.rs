@@ -96,6 +96,64 @@ pub(crate) struct ShardDataReady {
     pub(crate) reference: u64,
 }
 
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "one admission and drain word per issued ordered receiver"
+)]
+pub(crate) struct OrderedReceiverPermit {
+    target: ShardDataReady,
+    issued_at: u64,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl OrderedReceiverPermit {
+    const LIVE: u8 = 0;
+    const FENCED: u8 = 1;
+    const DRAINED: u8 = 2;
+
+    pub(crate) fn new(target: ShardDataReady, issued_at: u64) -> Self {
+        Self {
+            target,
+            issued_at,
+            state: Default::default(),
+        }
+    }
+
+    pub(crate) fn target(&self) -> ShardDataReady {
+        self.target
+    }
+
+    pub(crate) fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == Self::LIVE
+    }
+
+    pub(crate) fn fence(&self) {
+        self.state
+            .fetch_max(Self::FENCED, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == Self::DRAINED
+    }
+
+    pub(crate) fn confirm_drained(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.state
+            .compare_exchange(
+                Self::FENCED,
+                Self::DRAINED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReceipt {
     pub(crate) binding: WorkerMediaRelation,

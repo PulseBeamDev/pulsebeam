@@ -3295,8 +3295,11 @@ impl ShardExecution {
             } => {
                 self.runtime.set_wan_transit(*publication, *enabled);
             }
-            crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
-                self.runtime.set_shard_data_ready(*ready, *enabled);
+            crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
+                self.runtime.install_ordered_worker_receiver(permit.clone());
+            }
+            crate::shard_update::ShardUpdateOp::RemoveOrderedWorkerReceiver(ready) => {
+                self.runtime.remove_ordered_worker_receiver(*ready);
             }
             crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
                 binding,
@@ -3470,6 +3473,16 @@ impl ShardExecution {
             if let Some(owner) = path.owners.remove(handle) {
                 self.retire_rtc_binding(owner.who.connection_id, owner.address);
             }
+        }
+    }
+
+    pub(super) fn confirm_ordered_receiver_drain(
+        &mut self,
+        permit: crate::route::fabric::OrderedReceiverPermit,
+    ) {
+        if permit.confirm_drained() {
+            self.pipeline
+                .push_shard_event(ShardEvent::OrderedReceiverDrained(permit));
         }
     }
 
@@ -8163,7 +8176,11 @@ mod wrong_owner_tests {
             },
             reference: 1,
         };
-        let mut ordered = writer.stage_ordered_receiver_cutoff(1, ready);
+        let permit = crate::route::fabric::OrderedReceiverPermit::new(ready, 1);
+        permit.fence();
+        let mut ordered = writer
+            .stage_ordered_receiver_cutoff(1, ready, Some(permit.clone()), true)
+            .unwrap();
         assert_eq!(writer.publish(), Some(1));
         let (drained, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
@@ -8175,6 +8192,7 @@ mod wrong_owner_tests {
             1
         );
         assert!(!cutoff.owner_drained(WorkerMediaOwner::Receiver));
+        assert!(!permit.is_drained());
         assert_eq!(
             ordered.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -8187,6 +8205,7 @@ mod wrong_owner_tests {
         drained.send(()).unwrap();
         assert_eq!(core.apply_updates(1), 0);
         assert_eq!(ordered.try_recv(), Ok(ready));
+        assert!(permit.is_drained());
         assert!(cutoff.owner_drained(WorkerMediaOwner::Receiver));
         assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
         assert!(!replacement.owner_drained(WorkerMediaOwner::Receiver));

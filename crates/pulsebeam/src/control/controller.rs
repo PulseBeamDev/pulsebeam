@@ -12,6 +12,7 @@ mod catalog;
 mod cutoff;
 mod native_service;
 pub(crate) mod operator;
+mod ordered_retirement;
 pub(crate) mod ownership;
 pub mod peer_ownership;
 mod publisher_handoffs;
@@ -923,6 +924,7 @@ pub struct ControllerActor {
     materializations: VecDeque<MaterializationWork>,
     rtc_settlements: std::collections::HashMap<EndpointKey, RtcSettlement>,
     retiring_transports: transport_retirement::RetiringTransports,
+    ordered_holders: ordered_retirement::OrderedReceiverHolds,
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
     // Removed from the live registry but still retaining a terminal transport.
     retiring_native: std::collections::HashMap<ConnectionId, native_service::RetiringNative>,
@@ -1047,6 +1049,7 @@ impl ControllerActor {
             materializations: VecDeque::new(),
             rtc_settlements: std::collections::HashMap::new(),
             retiring_transports: transport_retirement::RetiringTransports::new(shard_count),
+            ordered_holders: ordered_retirement::OrderedReceiverHolds::default(),
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
             source_watches: Default::default(),
@@ -3018,34 +3021,14 @@ impl ControllerActor {
                     self.retry_worker_media(receipt.publisher);
                 }
             }
-            ShardEvent::ShardDataReceiverReady(ready) => {
-                if ready.reference == 0
-                    || ready.binding.destination != shard
-                    || ready.binding.origin == shard
-                    || !self
-                        .core
-                        .registry
-                        .get_connection(ready.receiver.connection)
-                        .is_some_and(|(_, owner)| owner.shard_id == shard && owner.materialized)
-                    || !self
-                        .native_connections
-                        .contains_key(&ready.receiver.connection)
-                {
-                    return;
+            ShardEvent::OrderedReceiverDrained(drained) => {
+                let connection = drained.target().receiver.connection;
+                if self.ordered_holders.observe(shard, drained) {
+                    self.retry_ordered_receivers(connection);
                 }
-                let Some(publisher) = self
-                    .fabric_workers
-                    .as_ref()
-                    .and_then(|workers| workers.ordered_publisher(ready))
-                else {
-                    return;
-                };
-                let Some(source_room) = self
-                    .core
-                    .registry
-                    .get_connection(publisher)
-                    .and_then(|(_, owner)| owner.scope.joined_room())
-                else {
+            }
+            ShardEvent::ShardDataReceiverReady(ready) => {
+                let Some(source_room) = self.ordered_source_room(shard, ready) else {
                     return;
                 };
                 let Some(accepted) = self.lifecycle.record_ordered_receiver(source_room, ready)
@@ -3054,9 +3037,9 @@ impl ControllerActor {
                 };
                 let generation = self.lifecycle.next_generation();
                 if let Some(previous) = accepted.previous {
-                    self.stage_ordered_receiver(generation, previous, false);
+                    self.stage_ordered_withdrawal(generation, previous, false);
                 }
-                self.stage_ordered_receiver(generation, ready, true);
+                self.stage_ordered_grant(generation, ready);
                 self.publish_staged();
             }
             ShardEvent::TrackPublished(track) => {
@@ -3114,7 +3097,7 @@ impl ControllerActor {
                         .withdraw_ordered_receiver(connection_id, request.reference)
                 {
                     let generation = self.lifecycle.next_generation();
-                    self.stage_ordered_receiver(generation, ready, false);
+                    self.stage_ordered_withdrawal(generation, ready, false);
                     self.publish_staged();
                 }
                 let outcomes = self.lifecycle.set_owned_subscription(
@@ -3401,7 +3384,7 @@ impl ControllerActor {
         }
         if !admitted {
             if let Some(ready) = ordered {
-                self.stage_ordered_receiver(generation, ready, false);
+                self.stage_ordered_withdrawal(generation, ready, false);
             }
             // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
             self.publish_staged();
@@ -3423,18 +3406,17 @@ impl ControllerActor {
         }
         for (index, touched) in affected.into_iter().enumerate() {
             let writer_shard = ShardId::new(index);
-            let Some(writer) = self.updates.get_mut(index) else {
-                continue;
-            };
             if let Some(target) = ordered.filter(|ready| ready.binding.origin == writer_shard) {
-                let applied = writer.stage_ordered_receiver_cutoff(generation, target);
+                let Some(applied) = self.stage_ordered_withdrawal(generation, target, true) else {
+                    pulsebeam_runtime::fatal!(
+                        "ordered receiver withdrawal requires an owner receipt"
+                    );
+                };
                 acks.push(NativeCutoffReceipt::Ordered { target, applied });
-            } else if touched {
+            } else if touched && let Some(writer) = self.updates.get_mut(index) {
                 acks.push(NativeCutoffReceipt::Shard(writer.stage_cutoff(generation)));
-            } else {
-                continue;
+                self.mark_update_touched(writer_shard);
             }
-            self.mark_update_touched(writer_shard);
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
         self.publish_staged();
@@ -4001,17 +3983,80 @@ impl ControllerActor {
         self.publish_staged();
     }
 
-    fn stage_ordered_receiver(
+    fn ordered_source_room(
+        &self,
+        shard: ShardId,
+        ready: crate::route::fabric::ShardDataReady,
+    ) -> Option<ProjectRoomKey> {
+        if ready.reference == 0
+            || ready.binding.destination != shard
+            || ready.binding.origin == shard
+            || !self
+                .core
+                .registry
+                .get_connection(ready.receiver.connection)
+                .is_some_and(|(_, owner)| owner.shard_id == shard && owner.materialized)
+            || !self
+                .native_connections
+                .contains_key(&ready.receiver.connection)
+        {
+            return None;
+        }
+        let publisher = self.fabric_workers.as_ref()?.ordered_publisher(ready)?;
+        self.core
+            .registry
+            .get_connection(publisher)?
+            .1
+            .scope
+            .joined_room()
+    }
+
+    fn retry_ordered_receivers(&mut self, connection: ConnectionId) {
+        let desired: Vec<_> = self
+            .lifecycle
+            .ordered_receivers(connection)
+            .filter(|ready| {
+                self.ordered_source_room(ready.binding.destination, *ready)
+                    .is_some_and(|room| self.lifecycle.ordered_receiver_is_desired(room, *ready))
+            })
+            .collect();
+        for ready in desired {
+            let generation = self.lifecycle.next_generation();
+            self.stage_ordered_grant(generation, ready);
+            self.publish_staged();
+        }
+    }
+
+    fn stage_ordered_grant(
         &mut self,
         generation: u64,
         ready: crate::route::fabric::ShardDataReady,
-        enabled: bool,
     ) {
-        self.stage_update_at(
-            ready.binding.origin,
-            generation,
-            crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled },
-        );
+        if let Some(permit) = self.ordered_holders.issue(ready, generation) {
+            self.stage_update_at(
+                ready.binding.origin,
+                generation,
+                crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit),
+            );
+        }
+    }
+
+    fn stage_ordered_withdrawal(
+        &mut self,
+        generation: u64,
+        ready: crate::route::fabric::ShardDataReady,
+        require_receipt: bool,
+    ) -> Option<oneshot::Receiver<crate::route::fabric::ShardDataReady>> {
+        let proof = self.ordered_holders.withdraw(ready);
+        if proof.is_none() && !require_receipt {
+            return None;
+        }
+        let shard = ready.binding.origin;
+        let writer = self.updates.get_mut(shard.index())?;
+        let receipt =
+            writer.stage_ordered_receiver_cutoff(generation, ready, proof, require_receipt);
+        self.mark_update_touched(shard);
+        receipt
     }
 
     fn stage_update_at(
@@ -5382,7 +5427,7 @@ impl ControllerActor {
             self.publish_staged();
             let generation = self.lifecycle.next_generation();
             for ready in ordered {
-                self.stage_ordered_receiver(generation, ready, false);
+                self.stage_ordered_withdrawal(generation, ready, false);
             }
             self.publish_staged();
         }
