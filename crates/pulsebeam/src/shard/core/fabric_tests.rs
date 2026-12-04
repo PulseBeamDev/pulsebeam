@@ -11,6 +11,56 @@ use crate::{
 };
 
 #[test]
+fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
+    use crate::participant::ParticipantEffect;
+    use crate::route::{LinkRouteAttempt, RouteAction};
+    use crate::shard::updates::ShardUpdateApplication;
+    use crate::shard_update::{LinkRouteSpec, new_shard_update};
+
+    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
+    let shard = ShardId::new(0);
+    let mut execution = ShardExecution::new(
+        shard,
+        8,
+        1,
+        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+    );
+    let (publisher, _, owner) = participant(&mut execution, 1, "publisher");
+    let (replacement, _, _) = participant(&mut execution, 2, "replacement");
+    let publication = publisher.fixture_publication(TrackKind::Audio, "local");
+    let effect = ParticipantEffect::TrackPublished {
+        publication_id: publication,
+    };
+    let (mut writer, rx) = new_shard_update(shard);
+    let mut updates = ShardUpdateApplication::new(shard, rx);
+
+    writer.stage_participant_effect(1, ConnectionId::new(), effect.clone());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(execution.runtime.track_handle(publication).is_none());
+
+    writer.stage_participant_effect(2, publisher, effect.clone());
+    let mut route = writer.stage_link_route_install(
+        2,
+        LinkRouteSpec {
+            attempt: LinkRouteAttempt { shard, serial: 1 },
+            publication,
+            kind: crate::link::ReceiveKind::Reverse,
+        },
+    );
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    let track = execution.runtime.track_handle(publication).unwrap();
+    let address = route.try_recv().unwrap().address;
+    assert!(!execution.apply_participant_effect(replacement, effect));
+    assert_eq!(execution.runtime.source_origin(track), Some(owner));
+    assert_eq!(
+        execution.runtime.routes.resolve(address),
+        Some(RouteAction::Reverse { target: track })
+    );
+}
+
+#[test]
 fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
     use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};

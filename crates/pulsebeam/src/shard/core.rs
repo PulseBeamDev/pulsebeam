@@ -3598,13 +3598,31 @@ impl ShardExecution {
         connection: crate::entity::ConnectionId,
         effect: crate::participant::ParticipantEffect,
     ) -> bool {
-        use crate::participant::effect::ApplyEffect;
+        use crate::participant::{ParticipantEffect, effect::ApplyEffect};
 
-        let Some(track) = self.runtime.track_handle(effect.publication_id()) else {
-            return false;
-        };
         let Some(handle) = self.registry.resolve_connection(connection) else {
             return false;
+        };
+        let publication = effect.publication_id();
+        let track = match (self.runtime.track_handle(publication), &effect) {
+            (Some(track), ParticipantEffect::TrackPublished { .. })
+                if self.runtime.source_origin(track) != Some(handle) =>
+            {
+                return false;
+            }
+            (Some(_), ParticipantEffect::TrackPublished { .. })
+                if self.registry.is_quic_owner(handle) =>
+            {
+                // QUIC registered the exact source before announcing it.
+                return true;
+            }
+            (Some(track), _) => track,
+            (None, ParticipantEffect::TrackPublished { .. })
+                if self.rtp_publisher_io_authorized(handle) =>
+            {
+                self.runtime.install_track(publication, Some(handle))
+            }
+            (None, _) => return false,
         };
         if let Some(owner) = self.registered_rtc(handle) {
             owner.send(RtcControl::Effect(ApplyEffect { effect, track }));

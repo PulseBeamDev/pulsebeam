@@ -10402,11 +10402,13 @@ mod replacement_tests {
         ] {
             let mut installed = false;
             while let Ok(update) = updates.try_recv() {
-                installed |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::InsertTrackRuntime { publication_id, .. } if *publication_id == publication));
+                installed |= update.participant_effects.iter().any(|(_, effect)| {
+                    matches!(effect, crate::participant::ParticipantEffect::TrackPublished { publication_id } if *publication_id == publication)
+                });
             }
             assert!(
                 installed,
-                "both isolated publications must be installed before reconciliation"
+                "both isolated publishers must receive publication acceptance before reconciliation"
             );
         }
 

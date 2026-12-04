@@ -161,14 +161,13 @@ impl TrackLifecycleStager {
         &mut self,
         shard: ShardId,
         publication_id: PublicationKey,
-        origin: Option<ConnectionId>,
         publisher: Option<ConnectionId>,
     ) {
         self.operations.push(TrackLifecycleOperation::Update {
             shard,
             op: ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
-                origin,
+                origin: None,
             },
             publisher,
         });
@@ -1703,14 +1702,6 @@ impl TrackLifecycle {
         });
         self.reconcile_link_endpoint(identity, origin.shard, feedback, stager);
 
-        if !origin_was_resident {
-            stager.install_publication(
-                origin.shard,
-                identity.publication_id,
-                Some(origin.connection),
-                None,
-            );
-        }
         stager.receivers(
             origin.shard,
             ReceiverUpdate {
@@ -1793,7 +1784,6 @@ impl TrackLifecycle {
                 stager.install_publication(
                     shard,
                     identity.publication_id,
-                    None,
                     (!self.ingress.contains_key(&identity))
                         .then_some(desired.track.meta().connection_id),
                 );
@@ -2665,7 +2655,8 @@ mod tests {
         let origin = destination(&lifecycle, identity, 0);
         assert!(origin.resident);
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
-        assert!(operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
+        assert!(!operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
+        assert!(operations_on(&outcome, 0).contains(&OpKind::Published));
         assert!(receiver_updates_on(&outcome, 0).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }

@@ -106,7 +106,11 @@ impl ShardUpdateApplication {
             if !self.pending_update_lifecycle {
                 self.apply_pending_participant_effects(execution);
                 for (connection, effect) in &delta.participant_effects {
-                    if !execution.apply_participant_effect(*connection, effect.clone()) {
+                    if !execution.apply_participant_effect(*connection, effect.clone())
+                        && !matches!(effect, ParticipantEffect::TrackPublished { .. })
+                    {
+                        // Publication acceptance comes back to an already-installed owner.
+                        // An absent or fenced owner must not acquire it on a later retry.
                         self.pending_participant_effects
                             .push_back((*connection, effect.clone()));
                     }
