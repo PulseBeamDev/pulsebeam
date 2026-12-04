@@ -321,8 +321,6 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
     fn publish_track(&mut self, track: Track) {
         debug_assert_eq!(track.meta().origin, self.id);
         debug_assert_eq!(track.meta().connection_id, self.connection_id);
-        let mut track = track;
-        track.set_reverse(None);
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Control(ShardEvent::TrackPublished(track)));

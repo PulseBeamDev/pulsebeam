@@ -705,7 +705,6 @@ pub enum Track {
 pub struct AudioTrack {
     pub meta: TrackMeta,
     pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 #[derive(Debug, Clone)]
@@ -716,7 +715,6 @@ pub struct VideoTrack {
     pub(crate) format: Option<pulsebeam_proto::state::CodecFormat>,
     pub layers: Vec<TrackLayer>,
     stats: VideoStats,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 #[derive(Debug, Clone)]
@@ -727,7 +725,6 @@ pub struct DataTrack {
     pub(crate) capture_clock: Option<pulsebeam_proto::state::DataV1CaptureClock>,
     pub topic: Option<crate::track::Topic>,
     pub lane: crate::track::DataLane,
-    pub reverse: Option<crate::route::NodeRouteAddress>,
 }
 
 mod wan_budget;
@@ -1198,19 +1195,11 @@ impl NullStats {
 }
 
 impl Track {
-    pub fn audio(meta: TrackMeta, reverse: Option<crate::route::NodeRouteAddress>) -> Self {
-        Self::Audio(AudioTrack {
-            meta,
-            reverse,
-            format: None,
-        })
+    pub fn audio(meta: TrackMeta) -> Self {
+        Self::Audio(AudioTrack { meta, format: None })
     }
 
-    pub fn video(
-        meta: TrackMeta,
-        layers: Vec<TrackLayer>,
-        reverse: Option<crate::route::NodeRouteAddress>,
-    ) -> Self {
+    pub fn video(meta: TrackMeta, layers: Vec<TrackLayer>) -> Self {
         Self::Video(VideoTrack {
             meta,
             guarantees_video_dd: false,
@@ -1218,16 +1207,10 @@ impl Track {
             format: None,
             stats: VideoStats::new(&layers),
             layers,
-            reverse,
         })
     }
 
-    pub fn data(
-        meta: TrackMeta,
-        topic: Topic,
-        lane: DataLane,
-        reverse: Option<crate::route::NodeRouteAddress>,
-    ) -> Self {
+    pub fn data(meta: TrackMeta, topic: Topic, lane: DataLane) -> Self {
         Self::Data(DataTrack {
             meta,
             topic: Some(topic),
@@ -1235,7 +1218,6 @@ impl Track {
             record_dd: false,
             capture_clock: None,
             lane,
-            reverse,
         })
     }
 
@@ -1258,7 +1240,6 @@ impl Track {
             record_dd,
             capture_clock,
             lane,
-            reverse: None,
         })
     }
 
@@ -1291,22 +1272,6 @@ impl Track {
 
     pub fn kind(&self) -> TrackKind {
         self.id().kind()
-    }
-
-    pub fn reverse(&self) -> Option<crate::route::NodeRouteAddress> {
-        match self {
-            Self::Audio(track) => track.reverse,
-            Self::Video(track) => track.reverse,
-            Self::Data(track) => track.reverse,
-        }
-    }
-
-    pub fn set_reverse(&mut self, reverse: Option<crate::route::NodeRouteAddress>) {
-        match self {
-            Self::Audio(track) => track.reverse = reverse,
-            Self::Video(track) => track.reverse = reverse,
-            Self::Data(track) => track.reverse = reverse,
-        }
     }
 
     pub fn publication_label(&self) -> Option<String> {
@@ -1454,7 +1419,7 @@ pub fn new_audio(mid: Mid, meta: TrackMeta) -> (UpstreamTrack, Track) {
         }]),
         stats: UpstreamStats::Audio(NullStats::new()),
     };
-    (sender, Track::audio(meta, None))
+    (sender, Track::audio(meta))
 }
 
 /// Construct a new video track sender and its per-layer descriptors.
@@ -1551,7 +1516,6 @@ fn new_video_encodings(
         format: None,
         layers,
         stats: stats.clone(),
-        reverse: None,
     });
 
     (

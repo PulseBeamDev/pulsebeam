@@ -738,7 +738,6 @@ fn quic_opus_preparation_checks_capabilities_and_receiver_source_format() {
             .codecs
             .first()
             .and_then(|codec| codec.format.clone()),
-        reverse: None,
     };
     let source = Track::Audio(audio.clone());
     let track = track_descriptor(&source).unwrap();

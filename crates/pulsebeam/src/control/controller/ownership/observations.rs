@@ -148,7 +148,6 @@ impl PublicationFact {
             track::Kind::Audio(audio) => MediaTrack::Audio(crate::track::AudioTrack {
                 meta,
                 format: Some(audio.format.clone()?),
-                reverse: None,
             }),
             track::Kind::Video(video) => {
                 let layers = self
@@ -161,7 +160,7 @@ impl PublicationFact {
                         quality,
                     })
                     .collect();
-                let MediaTrack::Video(mut track) = MediaTrack::video(meta, layers, None) else {
+                let MediaTrack::Video(mut track) = MediaTrack::video(meta, layers) else {
                     return None;
                 };
                 track.format = Some(video.format.clone()?);

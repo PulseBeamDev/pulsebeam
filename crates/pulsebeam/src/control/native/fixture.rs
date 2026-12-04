@@ -14,7 +14,7 @@ fn opus() -> wire::CodecFormat {
 }
 
 pub(crate) fn audio_track(meta: TrackMeta) -> Track {
-    let Track::Audio(mut audio) = Track::audio(meta, None) else {
+    let Track::Audio(mut audio) = Track::audio(meta) else {
         unreachable!()
     };
     audio.format = Some(opus());

@@ -1318,11 +1318,10 @@ impl TrackLifecycle {
         now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
-        let mut desired = self.desired_state(identity, registry);
+        let desired = self.desired_state(identity, registry);
 
         if let Some(origin) = desired.origin {
-            let placement = self.ensure_destination(identity, origin.shard, now);
-            self.ensure_reverse_route(identity, &mut desired.track, placement.placement.route);
+            self.ensure_destination(identity, origin.shard, now);
         }
         self.reserve_candidate_destinations(identity, &desired, now);
 
@@ -1523,27 +1522,6 @@ impl TrackLifecycle {
         destination
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "the desired track is cloned from the topology entry updated here"
-    )]
-    fn ensure_reverse_route(
-        &mut self,
-        identity: TrackAncestry,
-        desired_track: &mut Track,
-        route: NodeRouteAddress,
-    ) {
-        if !desired_track.requires_reverse_route() || desired_track.reverse().is_some() {
-            return;
-        }
-
-        desired_track.set_reverse(Some(route));
-        self.topology
-            .track_mut(identity)
-            .expect("published track disappeared while installing its reverse route")
-            .set_reverse(Some(route));
-    }
-
     fn reserve_candidate_destinations(
         &mut self,
         identity: TrackAncestry,
@@ -1700,15 +1678,19 @@ impl TrackLifecycle {
         remote_interest: bool,
         receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
-    ) {
+    ) -> Option<NodeRouteAddress> {
         let placement = self
             .placements
             .get(&(identity, origin.shard))
             .copied()
             .expect("origin placement must exist before staging its track view");
         let origin_was_resident = placement.resident;
+        let reverse = desired
+            .track
+            .requires_reverse_route()
+            .then_some(placement.placement.route);
 
-        if desired.track.requires_reverse_route() {
+        if reverse.is_some() {
             if !placement.route_installed {
                 stager.route_update(
                     origin.shard,
@@ -1741,7 +1723,7 @@ impl TrackLifecycle {
                 receiver_changes,
                 remote_interest,
                 wan_transit: false,
-                reverse: desired.track.reverse(),
+                reverse,
             },
         );
         self.set_resident(identity, origin.shard, true);
@@ -1754,6 +1736,7 @@ impl TrackLifecycle {
                 },
             );
         }
+        reverse
     }
 
     #[allow(
@@ -1768,7 +1751,7 @@ impl TrackLifecycle {
     ) {
         let active = desired.active_remote_shards();
         let mut receiver_changes = self.receiver_changes(identity, desired);
-        if let Some(origin) = desired.origin {
+        let reverse = desired.origin.and_then(|origin| {
             self.stage_origin_view(
                 identity,
                 desired,
@@ -1776,8 +1759,8 @@ impl TrackLifecycle {
                 !active.is_empty(),
                 receiver_changes.remove(&origin.shard).unwrap_or_default(),
                 stager,
-            );
-        }
+            )
+        });
         let data = match &desired.track {
             Track::Data(data) => data
                 .fabric_source
@@ -1809,7 +1792,7 @@ impl TrackLifecycle {
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_interest: false,
                     wan_transit: desired.transit == Some(shard),
-                    reverse: desired.track.reverse(),
+                    reverse,
                 },
             );
             self.set_resident(identity, shard, true);
@@ -2233,10 +2216,10 @@ mod tests {
                     .map_or((DataLane::Latest, label), |topic| {
                         (DataLane::Ordered, topic)
                     });
-                Track::data(meta, Topic::for_test(topic), lane, None)
+                Track::data(meta, Topic::for_test(topic), lane)
             }
-            TrackKind::Audio => Track::audio(meta, None),
-            TrackKind::Video => Track::video(meta, Vec::new(), None),
+            TrackKind::Audio => Track::audio(meta),
+            TrackKind::Video => Track::video(meta, Vec::new()),
         }
     }
 
@@ -2830,7 +2813,7 @@ mod tests {
         let connection = registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id;
         let mut meta = track(TrackKind::Audio, 1, 1, "audio").meta().clone();
         meta.connection_id = connection;
-        let track = Track::audio(meta, None);
+        let track = Track::audio(meta);
         let identity = TrackAncestry::from_track(&track);
         let now = Instant::now();
         lifecycle.publish(track, &registry, now).unwrap();
@@ -4013,6 +3996,7 @@ mod tests {
             let publication = track(kind, 1, 1, label);
             let identity = TrackAncestry::from_track(&publication);
             let requires_reverse = publication.requires_reverse_route();
+            let version_before = lifecycle.catalog_version();
             let publish = lifecycle
                 .publish(publication, &registry, Instant::now())
                 .unwrap();
@@ -4024,6 +4008,8 @@ mod tests {
                 "reverse-route installation must match track semantics for {kind:?}"
             );
             assert_eq!(origin.route_installed, requires_reverse);
+            let published_version = lifecycle.catalog_version();
+            assert_eq!(published_version, version_before + 1);
 
             let reconcile = lifecycle
                 .subscribe(
@@ -4040,6 +4026,7 @@ mod tests {
                 reverse_install_on(&reconcile, 0).is_none(),
                 "reconciliation must not reinstall an already-installed reverse route"
             );
+            assert_eq!(lifecycle.catalog_version(), published_version);
             assert_internal_invariants(&lifecycle, &registry);
         }
     }

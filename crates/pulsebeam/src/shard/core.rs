@@ -4418,10 +4418,7 @@ impl ShardExecution {
         pending: PendingRtcPublisher,
         committed: Option<PublisherCommit>,
     ) {
-        if let Some(PublisherCommit {
-            attached,
-            mut track,
-        }) = committed
+        if let Some(PublisherCommit { attached, track }) = committed
             && track.id() == pending.preparation.publication
             && self.registry.connection_id(publisher) == Some(track.meta().connection_id)
             && attached.source == pending.source
@@ -4431,7 +4428,6 @@ impl ShardExecution {
                 .runtime
                 .publish_reserved_data_source(pending.track, publisher, attached)
         {
-            track.set_reverse(None);
             self.notify_quic_fabric_change(pending.track, track.id());
             self.pipeline
                 .push_shard_event(ShardEvent::TrackPublished(track));

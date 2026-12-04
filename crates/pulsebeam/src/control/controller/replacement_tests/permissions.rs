@@ -468,8 +468,8 @@ pub(super) fn source(
         track_id: Some(crate::entity::TrackId::new(label).unwrap()),
     };
     match kind {
-        TrackKind::Audio => Track::audio(meta, None),
-        TrackKind::Video => Track::video(meta, Vec::new(), None),
+        TrackKind::Audio => Track::audio(meta),
+        TrackKind::Video => Track::video(meta, Vec::new()),
         TrackKind::Data => Track::data_publication(meta, crate::track::DataLane::Ordered),
     }
 }

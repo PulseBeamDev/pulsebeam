@@ -8817,7 +8817,6 @@ mod replacement_tests {
                 },
                 crate::track::Topic::for_test("topic"),
                 crate::track::DataLane::Ordered,
-                None,
             )
         };
         let first = make_track(1);
@@ -11828,7 +11827,6 @@ mod replacement_tests {
                 },
                 crate::track::Topic::for_test("chat"),
                 crate::track::DataLane::Latest,
-                None,
             )
         };
         let stale_track = make_track(room_id, stale);

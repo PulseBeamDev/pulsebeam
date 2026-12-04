@@ -373,7 +373,6 @@ impl Installed {
             Track::Audio(AudioTrack {
                 meta: meta.clone(),
                 format,
-                reverse: None,
             })
         } else {
             let mut track = Track::video(
@@ -384,7 +383,6 @@ impl Installed {
                     encoding: crate::track::SourceEncoding::Rid(None),
                     quality: crate::track::LayerQuality::Low,
                 }],
-                None,
             );
             if let Track::Video(video) = &mut track {
                 video.format = format;

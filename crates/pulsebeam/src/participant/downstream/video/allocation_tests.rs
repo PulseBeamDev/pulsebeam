@@ -8,7 +8,7 @@ fn camera() -> (Track, LayerStates) {
         Mid::from("v0"),
         ["q", "h", "f"].map(SimulcastLayer::new).to_vec(),
     );
-    let track = Track::video(tx.meta, built.layers().to_vec(), None);
+    let track = Track::video(tx.meta, built.layers().to_vec());
     for (quality, bitrate) in [
         (LayerQuality::Low, 150_000),
         (LayerQuality::Medium, 400_000),
@@ -28,7 +28,7 @@ fn scalable_camera() -> (Track, LayerStates) {
         Mid::from("v0"),
         vec![SimulcastLayer::new("f")],
     );
-    let track = Track::video(tx.meta, built.layers().to_vec(), None);
+    let track = Track::video(tx.meta, built.layers().to_vec());
     let layer = track.by_quality(LayerQuality::High).unwrap();
     let state = state_of_mut(&mut states, layer);
     state.update_for_test().bitrate(300_000);
