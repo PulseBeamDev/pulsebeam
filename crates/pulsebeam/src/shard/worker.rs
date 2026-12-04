@@ -221,7 +221,6 @@ pub(crate) enum ShardFrame {
     FabricDataReceipt(crate::route::fabric::ShardDataReceipt),
     FabricDataRepair(crate::route::fabric::ShardDataRepair),
     FabricDataRepairImage(crate::route::fabric::ShardDataRepairImage),
-    FabricRefresh(crate::route::fabric::ShardBinding),
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
@@ -399,7 +398,7 @@ pub(crate) fn send_link_frame(
             (Instant::now(), None)
         }
         ShardFrame::FabricWanImage { .. } => return false,
-        ShardFrame::Reverse { .. } | ShardFrame::FabricRefresh(_) => (Instant::now(), None),
+        ShardFrame::Reverse { .. } => (Instant::now(), None),
     };
     let received_at = pulsebeam_link::ReceiveTime {
         monotonic: pulsebeam_link::LinkTime::from_nanos(
@@ -440,11 +439,6 @@ pub(super) fn bind_received_frame(
                 && receipt.binding.destination.shard() != shard
                 && received.tag == shard_tag(shard)
         }
-        ShardFrame::FabricRefresh(binding) => {
-            binding.origin == shard
-                && binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
         ShardFrame::FabricWanImage { .. } => false,
         ShardFrame::Reverse { address, .. } => {
             let Some(destination) = tagged_route() else {
@@ -482,6 +476,8 @@ impl IngressTransport for LinkTransport {
 
 pub(crate) struct ShardWorker {
     core: ShardCore,
+    media_ready: pulsebeam_fabric::media::worker::ReadyPort,
+    media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
     socket_inbox: Option<super::socket_ingress::SocketInbox>,
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
@@ -554,7 +550,10 @@ impl Service for ShardWorker {
         match ready {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => return Poll::Ready(Err(std::io::Error::other(error))),
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Ok(())) => {
+                self.media_ready.begin_turn();
+                self.media_feedback.begin_turn();
+            }
         }
         let at = pulsebeam_runtime::net::ReceiveTime::now();
         let busy_start = at.monotonic;
@@ -619,9 +618,17 @@ impl ShardWorker {
         wall: WallAnchor,
         global_clock: crate::clock::reference::Snapshot,
         clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
+        media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
         let shard_count = frame_txs.len();
-        let mut core = ShardCore::new(shard_id, max_gso_segments, shard_count, wall, update_rx);
+        let mut core = ShardCore::with_media(
+            shard_id,
+            max_gso_segments,
+            shard_count,
+            wall,
+            update_rx,
+            media,
+        );
         core.set_global_clock(global_clock);
         let router = LinkTransport::new(shard_id, frame_txs, clock_origin);
         let recorder = ShardRecorder::shared();
@@ -629,6 +636,8 @@ impl ShardWorker {
         let health_metrics = ShardHealthMetrics::register(&recorder);
 
         Self {
+            media_ready: core.media_ready_port().clone(),
+            media_feedback: core.media_feedback_port().clone(),
             core,
             quic: None,
             socket_inbox: None,
@@ -753,6 +762,8 @@ impl ShardWorker {
             biased;
             true = self.core.update_readable() => {}
             true = self.clock_rx.readable() => {}
+            () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => {}
+            () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => {}
             () = async {
                 if let Some(quic) = &mut self.quic { quic.ready().await; }
             }, if quic_enabled => {}
@@ -916,9 +927,7 @@ impl ShardWorker {
                         quic.receive(target, datagram.as_received(), now);
                     }
                 }
-                frame => self
-                    .core
-                    .on_shard_frames(std::iter::once(frame), now, &self.router),
+                frame => self.core.on_shard_frames(std::iter::once(frame), now),
             }
         }
         if frames == SHARD_FRAME_BUDGET {
@@ -948,6 +957,7 @@ impl ShardWorker {
             }
         }
 
+        self.core.drain_worker_fabric_readiness(now);
         if let Some(port) = socket {
             port.with_writer(|writer| self.poll_rtc(writer))?;
         }
@@ -961,11 +971,7 @@ impl ShardWorker {
         if let Some(port) = socket {
             port.with_writer(|writer| self.poll_rtc(writer))?;
         }
-        if self
-            .core
-            .flush_participant_events(&self.router, SHARD_PIPELINE_BUDGET)
-            == SHARD_PIPELINE_BUDGET
-        {
+        if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("participant_events");
         }
 

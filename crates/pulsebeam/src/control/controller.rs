@@ -872,6 +872,7 @@ impl NativeReadyLane {
 
 pub struct ControllerActor {
     links: Option<super::link::Links>,
+    fabric_workers: Option<super::fabric_workers::FabricWorkers>,
     router: crate::control::router::ShardRouter,
     core: ControllerCore,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -995,6 +996,7 @@ impl ControllerActor {
         let (deletion_tx, deletion_rx) = pulsebeam_runtime::sync::mpsc::channel(API_COMMAND_BUDGET);
         Self {
             links: None,
+            fabric_workers: None,
             router: crate::control::router::ShardRouter::new(shard_contexts),
             core,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -3339,6 +3341,14 @@ impl ControllerActor {
                         TrackLifecycleOperation::Update { shard, .. }
                         | TrackLifecycleOperation::Plans { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
+                        TrackLifecycleOperation::RtpRelation { binding, .. } => {
+                            if let Some(touched) =
+                                affected.get_mut(binding.destination.shard().index())
+                            {
+                                *touched = true;
+                            }
+                            binding.origin
+                        }
                     };
                     if let Some(touched) = affected.get_mut(target.index()) {
                         *touched = true;
@@ -3757,9 +3767,24 @@ impl ControllerActor {
 }
 
 impl ControllerActor {
+    pub(crate) fn set_fabric_workers(
+        &mut self,
+        mesh: pulsebeam_fabric::media::worker::MediaMesh,
+        workers: Vec<usize>,
+    ) {
+        self.fabric_workers = Some(super::fabric_workers::FabricWorkers::new(mesh, workers));
+    }
+
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
         for operation in outcome.operations {
             match operation {
+                TrackLifecycleOperation::RtpRelation {
+                    binding,
+                    encoding,
+                    emission,
+                } => {
+                    self.stage_worker_rtp_relation(outcome.generation, binding, encoding, emission);
+                }
                 TrackLifecycleOperation::Update {
                     shard,
                     op,
@@ -3778,6 +3803,46 @@ impl ControllerActor {
                 } => self.stage_participant_at(shard, outcome.generation, connection, effect),
             }
         }
+    }
+
+    fn stage_worker_rtp_relation(
+        &mut self,
+        generation: u64,
+        binding: crate::route::fabric::ShardBinding,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        emission: crate::route::fabric::local::Emission,
+    ) {
+        use crate::shard_update::ShardUpdateOp;
+        let Some((group, feedback)) = self
+            .fabric_workers
+            .as_mut()
+            .and_then(|workers| workers.prepare(binding))
+        else {
+            debug_assert!(cfg!(test), "RTP relationship must target attached workers");
+            return;
+        };
+        self.stage_update_at(
+            binding.destination.shard(),
+            generation,
+            ShardUpdateOp::InstallWorkerRtpReceiver {
+                binding,
+                encoding,
+                emission,
+                replica: group.as_ref().map(|route| route.replica()),
+                feedback: feedback.clone(),
+            },
+            None,
+        );
+        self.stage_update_at(
+            binding.origin,
+            generation,
+            ShardUpdateOp::InstallWorkerRtpSender {
+                binding,
+                group,
+                feedback,
+            },
+            None,
+        );
     }
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
@@ -3821,6 +3886,11 @@ impl ControllerActor {
             _ => None,
         };
         update.stage(generation, op);
+        if let Some(address) = retired
+            && let Some(workers) = self.fabric_workers.as_mut()
+        {
+            workers.retire(address);
+        }
         if let (Some((address, action)), Some(links)) = (installed, self.links.as_mut())
             && links.network_enabled()
         {

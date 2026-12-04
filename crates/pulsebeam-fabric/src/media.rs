@@ -17,6 +17,7 @@ pub mod reliable;
 pub mod repair;
 pub mod target_demand;
 pub mod timing;
+pub mod worker;
 
 /// Source-scoped reduction of refresh requests from authorized branches.
 #[derive(Default)]

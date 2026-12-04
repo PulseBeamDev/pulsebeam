@@ -172,6 +172,18 @@ pub(crate) enum ShardUpdateOp {
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
     },
+    InstallWorkerRtpReceiver {
+        binding: crate::route::fabric::ShardBinding,
+        encoding: crate::route::fabric::RtpSourceEncoding,
+        emission: crate::route::fabric::local::Emission,
+        replica: Option<pulsebeam_fabric::media::worker::Replica>,
+        feedback: pulsebeam_fabric::media::worker::PreparedFeedback,
+    },
+    InstallWorkerRtpSender {
+        binding: crate::route::fabric::ShardBinding,
+        group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
+        feedback: pulsebeam_fabric::media::worker::PreparedFeedback,
+    },
     RetireRoute {
         address: NodeRouteAddress,
     },
@@ -815,8 +827,12 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
-            Self::BindShardFabricDestination { binding } => binding.origin == shard,
+            Self::InstallShardFabricSource { binding, .. }
+            | Self::InstallWorkerRtpReceiver { binding, .. } => {
+                binding.destination.shard() == shard
+            }
+            Self::BindShardFabricDestination { binding }
+            | Self::InstallWorkerRtpSender { binding, .. } => binding.origin == shard,
             Self::SetShardDataReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard

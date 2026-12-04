@@ -1,0 +1,360 @@
+use std::{
+    cell::{Ref, RefCell, RefMut},
+    collections::{BTreeMap, BTreeSet},
+    io,
+    num::NonZeroU64,
+    rc::Rc,
+    task::{Context, Poll, Waker},
+};
+
+use pulsebeam_runtime::{
+    rt::{
+        WorkerSlot, WorkerStartup,
+        readiness::{Readiness, Work},
+    },
+    time::Instant,
+};
+
+use crate::distribution::{Id, SourceHandle, SubscriberSpace};
+
+use super::fanout::{Emission, SourceFanout};
+
+mod ingress;
+pub use ingress::{
+    FeedbackId, MediaInbox, MediaIngress, MediaMesh, PreparedFeedback, PreparedMediaGroup, Replica,
+};
+
+const MEDIA: WorkerSlot<WorkerMedia> = WorkerSlot::FABRIC;
+
+type SourceState = Rc<RefCell<SourceFanout>>;
+
+struct InstalledSource {
+    state: SourceState,
+    emission: Emission,
+    publisher: bool,
+    subscribers: BTreeSet<SubscriberSpace>,
+    feedback: Option<Rc<RefCell<FeedbackState>>>,
+}
+
+struct FeedbackState {
+    active: BTreeSet<FeedbackId>,
+    pending: BTreeSet<FeedbackId>,
+    wake: ReaderWake,
+}
+
+pub struct FeedbackRegistration {
+    state: Rc<RefCell<FeedbackState>>,
+    id: FeedbackId,
+}
+
+impl FeedbackRegistration {
+    pub fn id(&self) -> FeedbackId {
+        self.id
+    }
+}
+
+impl Drop for FeedbackRegistration {
+    fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.active.remove(&self.id);
+        state.pending.remove(&self.id);
+        state.wake.update(!state.pending.is_empty());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Residence {
+    Local(NonZeroU64),
+    Remote(Replica),
+}
+
+type Sources = BTreeMap<Residence, InstalledSource>;
+
+/// Retained source and replica state resident on a single runtime worker.
+#[derive(Clone, Default)]
+pub struct WorkerMedia(Rc<RefCell<Sources>>);
+
+impl WorkerMedia {
+    pub fn current() -> io::Result<Self> {
+        MEDIA.with(|media| media.clone())
+    }
+
+    fn attach(startup: &mut WorkerStartup<'_>) -> io::Result<Self> {
+        let media = Self::default();
+        startup.register(MEDIA, Rc::new(RefCell::new(media.clone())))?;
+        Ok(media)
+    }
+
+    pub fn insert(&self, fanout: SourceFanout) -> ResidentSource {
+        self.install(Residence::Local(Id::allocate().generation()), fanout, None)
+    }
+
+    /// A prepared relationship may attach another reader to the same exact
+    /// source on this worker. Callers still install and authorize its branch separately.
+    pub fn install_replica(
+        &self,
+        incarnation: NonZeroU64,
+        emission: Emission,
+        space: SubscriberSpace,
+    ) -> Option<ResidentSource> {
+        let residence = Residence::Local(incarnation);
+        let mut sources = self.0.borrow_mut();
+        let installed = sources.get_mut(&residence)?;
+        if !installed.publisher {
+            return None;
+        }
+        self.lease(residence, installed, emission, space)
+    }
+
+    pub fn bind_remote(
+        &self,
+        replica: Replica,
+        emission: Emission,
+        space: SubscriberSpace,
+    ) -> Option<ResidentSource> {
+        if pulsebeam_runtime::rt::current_worker().is_some_and(|worker| worker != replica.worker())
+        {
+            return None;
+        }
+        let residence = Residence::Remote(replica);
+        if let Some(installed) = self.0.borrow_mut().get_mut(&residence) {
+            return self.lease(residence, installed, emission, space);
+        }
+        Some(self.install(residence, SourceFanout::new(emission), Some(space)))
+    }
+
+    fn request_refresh(&self, source: NonZeroU64, id: FeedbackId) -> bool {
+        let sources = self.0.borrow();
+        let Some(state) = sources
+            .get(&Residence::Local(source))
+            .and_then(|s| s.feedback.as_ref())
+        else {
+            return false;
+        };
+        let mut state = state.borrow_mut();
+        if !state.active.contains(&id) {
+            return false;
+        }
+        if state.pending.insert(id) {
+            state.wake.update(true);
+        }
+        true
+    }
+
+    fn lease(
+        &self,
+        residence: Residence,
+        installed: &mut InstalledSource,
+        emission: Emission,
+        space: SubscriberSpace,
+    ) -> Option<ResidentSource> {
+        if installed.emission != emission || !installed.subscribers.insert(space) {
+            return None;
+        }
+        Some(ResidentSource {
+            owner: self.clone(),
+            residence,
+            state: installed.state.clone(),
+            space: Some(space),
+        })
+    }
+
+    fn install(
+        &self,
+        residence: Residence,
+        fanout: SourceFanout,
+        space: Option<SubscriberSpace>,
+    ) -> ResidentSource {
+        let emission = fanout.emission();
+        let state = Rc::new(RefCell::new(fanout));
+        let replaced = self.0.borrow_mut().insert(
+            residence,
+            InstalledSource {
+                state: state.clone(),
+                emission,
+                publisher: space.is_none(),
+                subscribers: space.into_iter().collect(),
+                feedback: None,
+            },
+        );
+        debug_assert!(
+            replaced.is_none(),
+            "an installed source keeps its exact state"
+        );
+        ResidentSource {
+            owner: self.clone(),
+            residence,
+            state,
+            space,
+        }
+    }
+}
+
+/// The installation's lease on retained state. Packet borrows cannot outlive it.
+pub struct ResidentSource {
+    owner: WorkerMedia,
+    residence: Residence,
+    state: SourceState,
+    space: Option<SubscriberSpace>,
+}
+
+impl ResidentSource {
+    pub fn incarnation(&self) -> NonZeroU64 {
+        match self.residence {
+            Residence::Local(incarnation) => incarnation,
+            Residence::Remote(replica) => replica.source(),
+        }
+    }
+
+    pub fn register_feedback(
+        &self,
+        feedback: &PreparedFeedback,
+        port: &ReadyPort,
+        source: SourceHandle,
+    ) -> Option<FeedbackRegistration> {
+        if self.residence != Residence::Local(feedback.source()) || self.space.is_some() {
+            return None;
+        }
+        let mut sources = self.owner.0.borrow_mut();
+        let installed = sources.get_mut(&self.residence)?;
+        if installed.feedback.is_none() {
+            installed.feedback = Some(Rc::new(RefCell::new(FeedbackState {
+                active: BTreeSet::new(),
+                pending: BTreeSet::new(),
+                wake: port.bind(source)?,
+            })));
+        }
+        let state = installed.feedback.as_ref()?;
+        let id = feedback.id();
+        state
+            .borrow_mut()
+            .active
+            .insert(id)
+            .then(|| FeedbackRegistration {
+                state: state.clone(),
+                id,
+            })
+    }
+
+    pub fn take_refresh(&self) -> Option<FeedbackId> {
+        let sources = self.owner.0.borrow();
+        let mut state = sources
+            .get(&self.residence)?
+            .feedback
+            .as_ref()?
+            .borrow_mut();
+        let id = state.pending.pop_first()?;
+        state.wake.update(!state.pending.is_empty());
+        Some(id)
+    }
+
+    pub fn read(&self) -> Ref<'_, SourceFanout> {
+        self.state.borrow()
+    }
+
+    pub fn write(&self) -> RefMut<'_, SourceFanout> {
+        self.state.borrow_mut()
+    }
+}
+
+/// Exact source readiness for one pinned consumer sharing the worker store.
+#[derive(Clone, Default)]
+pub struct ReadyPort(Rc<RefCell<ReadyState>>);
+
+#[derive(Default)]
+struct ReadyState {
+    sources: Readiness<SourceHandle>,
+    waker: Option<Waker>,
+}
+
+impl ReadyPort {
+    pub fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut ready = self.0.borrow_mut();
+        if ready.sources.next_action(Instant::now()).is_some() {
+            ready.waker = None;
+            Poll::Ready(())
+        } else {
+            match &mut ready.waker {
+                Some(waker) => waker.clone_from(cx.waker()),
+                slot @ None => *slot = Some(cx.waker().clone()),
+            }
+            Poll::Pending
+        }
+    }
+
+    pub fn begin_turn(&self) {
+        self.0.borrow_mut().waker = None;
+    }
+
+    pub fn take(&self, now: Instant) -> Option<SourceHandle> {
+        self.0
+            .borrow_mut()
+            .sources
+            .take(now)
+            .map(|(source, _)| source)
+    }
+
+    pub(super) fn bind(&self, source: SourceHandle) -> Option<ReaderWake> {
+        self.0
+            .borrow_mut()
+            .sources
+            .register(source)
+            .then(|| ReaderWake {
+                port: self.clone(),
+                source,
+            })
+    }
+}
+
+pub(super) struct ReaderWake {
+    port: ReadyPort,
+    source: SourceHandle,
+}
+
+impl ReaderWake {
+    pub(super) fn update(&self, readable: bool) {
+        let wake = {
+            let mut state = self.port.0.borrow_mut();
+            state.sources.update(
+                self.source,
+                Work {
+                    read: readable,
+                    ..Work::default()
+                },
+            );
+            if readable { state.waker.take() } else { None }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for ReaderWake {
+    fn drop(&mut self) {
+        self.port.0.borrow_mut().sources.retire(self.source);
+    }
+}
+
+impl Drop for ResidentSource {
+    fn drop(&mut self) {
+        let mut sources = self.owner.0.borrow_mut();
+        let Some(installed) = sources.get_mut(&self.residence) else {
+            debug_assert!(false, "resident source must have an installation");
+            return;
+        };
+        if let Some(space) = self.space {
+            installed.subscribers.remove(&space);
+            self.state
+                .borrow_mut()
+                .retain_destinations(|subscriber| subscriber.space() != space);
+        } else {
+            installed.publisher = false;
+            installed.feedback = None;
+            self.state.borrow_mut().fence();
+        }
+        if !installed.publisher && installed.subscribers.is_empty() {
+            sources.remove(&self.residence);
+        }
+    }
+}

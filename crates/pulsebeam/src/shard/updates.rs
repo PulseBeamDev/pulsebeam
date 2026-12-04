@@ -105,15 +105,15 @@ impl ShardUpdateApplication {
                 for op in delta
                     .lifecycle
                     .iter()
-                    .filter(|op| matches!(op, ShardUpdateOp::InsertTrackRuntime { .. }))
+                    .filter(|op| phase(op) == LifecyclePhase::Runtime)
                 {
                     self.apply_lifecycle_op(execution, op);
                 }
-                for op in delta.lifecycle.iter().filter(|op| {
-                    !is_retire(op)
-                        && !is_fabric_binding(op)
-                        && !matches!(op, ShardUpdateOp::InsertTrackRuntime { .. })
-                }) {
+                for op in delta
+                    .lifecycle
+                    .iter()
+                    .filter(|op| phase(op) == LifecyclePhase::Route)
+                {
                     self.apply_lifecycle_op(execution, op);
                 }
                 self.pending_update_lifecycle = true;
@@ -138,10 +138,18 @@ impl ShardUpdateApplication {
                 self.pending_update = Some(delta);
                 break;
             }
-            for op in delta.lifecycle.iter().filter(|op| is_fabric_binding(op)) {
+            for op in delta
+                .lifecycle
+                .iter()
+                .filter(|op| phase(op) == LifecyclePhase::Binding)
+            {
                 self.apply_lifecycle_op(execution, op);
             }
-            for op in delta.lifecycle.iter().filter(|op| is_retire(op)) {
+            for op in delta
+                .lifecycle
+                .iter()
+                .filter(|op| phase(op) == LifecyclePhase::Retire)
+            {
                 if let ShardUpdateOp::RemoveParticipant {
                     connection,
                     address,
@@ -294,23 +302,28 @@ impl ShardUpdateApplication {
     }
 }
 
-fn is_fabric_binding(op: &ShardUpdateOp) -> bool {
-    matches!(
-        op,
-        ShardUpdateOp::InstallShardFabricSource { .. }
-            | ShardUpdateOp::BindShardFabricDestination { .. }
-            | ShardUpdateOp::SetShardDataReceiver { .. }
-    )
+#[derive(PartialEq, Eq)]
+enum LifecyclePhase {
+    Runtime,
+    Route,
+    Binding,
+    Retire,
 }
 
-fn is_retire(op: &ShardUpdateOp) -> bool {
-    matches!(
-        op,
+fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
+    match op {
+        ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
+        ShardUpdateOp::InstallRoute { .. } | ShardUpdateOp::Placeholder => LifecyclePhase::Route,
+        ShardUpdateOp::InstallShardFabricSource { .. }
+        | ShardUpdateOp::BindShardFabricDestination { .. }
+        | ShardUpdateOp::SetShardDataReceiver { .. }
+        | ShardUpdateOp::InstallWorkerRtpReceiver { .. }
+        | ShardUpdateOp::InstallWorkerRtpSender { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::RetireRoute { .. }
-            | ShardUpdateOp::RetireTransport { .. }
-            | ShardUpdateOp::RemoveParticipant { .. }
-            | ShardUpdateOp::RemoveTrackRuntime { .. }
-    )
+        | ShardUpdateOp::RetireTransport { .. }
+        | ShardUpdateOp::RemoveParticipant { .. }
+        | ShardUpdateOp::RemoveTrackRuntime { .. } => LifecyclePhase::Retire,
+    }
 }
 
 #[cfg(test)]

@@ -221,7 +221,7 @@ route_family!(
 /// incarnation. Pairing it with the epoch is what makes a delayed datagram
 /// addressed to the previous tenant fail closed instead of being delivered to
 /// the current one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeRouteAddress {
     pub route: RouteId,
     pub epoch: u16,

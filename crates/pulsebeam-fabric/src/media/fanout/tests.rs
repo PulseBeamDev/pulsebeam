@@ -1419,11 +1419,32 @@ fn slow_branch_does_not_consume_retry_or_copy_the_shared_image() {
 }
 
 fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
-    let mut fanout = SourceFanout::new(emission());
+    let worker = crate::media::worker::WorkerMedia::default();
+    let publisher = worker.insert(SourceFanout::new(emission()));
     let slow = Subscriber::allocate();
     let fast = Subscriber::allocate();
-    let left = fanout.install_branch(slow, emission()).unwrap();
+    assert!(
+        worker
+            .install_replica(publisher.incarnation(), Emission::DATA, slow.space())
+            .is_none()
+    );
+    let replica = worker
+        .install_replica(publisher.incarnation(), emission(), slow.space())
+        .unwrap();
+    let slow_port = ReadyPort::default();
+    let fast_port = ReadyPort::default();
+    let mut aliases = SlotMap::<SourceHandle, ()>::with_key();
+    let slow_alias = aliases.insert(());
+    let fast_alias = aliases.insert(());
+    let left = {
+        let mut fanout = replica.write();
+        let left = fanout.install_branch(slow, emission()).unwrap();
+        fanout.bind_ready_port(slow.space(), &slow_port, slow_alias);
+        left
+    };
+    let mut fanout = publisher.write();
     let right = fanout.install_branch(fast, emission()).unwrap();
+    fanout.bind_ready_port(fast.space(), &fast_port, fast_alias);
     let now = Instant::now();
     let count = u32::try_from(QUEUE_PACKETS).unwrap();
     let offer = |fanout: &mut SourceFanout, at, sequence, payload: &[u8]| {
@@ -1436,15 +1457,19 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             fanout.offer(at, at, u64::from(sequence), packet)
         }
     };
-    assert!(fanout.pop_live_readiness().is_none());
+    assert!(fanout.pop_live_readiness(fast.space()).is_none());
     for sequence in 0..count {
         let report = offer(&mut fanout, now, sequence, b"opaque").unwrap();
         assert_eq!(report.enqueued, 2);
+        assert_eq!(fast_port.take(now), Some(fast_alias));
+        assert_eq!(fanout.pop_live_readiness(fast.space()), Some((right, fast)));
+        assert!(fanout.pop_live_readiness(fast.space()).is_none());
         if sequence == 0 {
-            assert_eq!(fanout.pop_live_readiness(), Some((left, slow)));
+            assert_eq!(slow_port.take(now), Some(slow_alias));
+            assert_eq!(fanout.pop_live_readiness(slow.space()), Some((left, slow)));
+        } else {
+            assert_eq!(slow_port.take(now), None);
         }
-        assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
-        assert!(fanout.pop_live_readiness().is_none());
         let fast_copy = fanout.take(now, right, fast).unwrap();
         assert_eq!(fast_copy.payload(), b"opaque");
         assert_eq!(
@@ -1467,8 +1492,8 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             ..Offers::default()
         }
     );
-    assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
-    assert!(fanout.pop_live_readiness().is_none());
+    assert_eq!(fanout.pop_live_readiness(fast.space()), Some((right, fast)));
+    assert!(fanout.pop_live_readiness(fast.space()).is_none());
     let fast_copy = fanout.take(now, right, fast).unwrap();
     assert_eq!(fast_copy.payload(), b"retry");
     let fast_payload = fast_copy.payload().as_ptr();
@@ -1521,7 +1546,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
             ..Offers::default()
         }
     );
-    assert!(fanout.pop_live_readiness().is_none());
+    assert!(fanout.pop_live_readiness(fast.space()).is_none());
     assert!(fanout.take(retry_at, right, fast).is_none());
     for _ in 2..count {
         fanout.take(retry_at, left, slow).unwrap();
@@ -1544,13 +1569,28 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
         b"fresh"
     );
     assert!(fanout.retire_branch(left));
+    assert_eq!(slow_port.take(expires), None);
     let replacement = fanout.install_branch(slow, emission()).unwrap();
+    fanout.bind_ready_port(slow.space(), &slow_port, slow_alias);
     assert_ne!(left, replacement);
-    assert_eq!(fanout.pop_live_readiness(), Some((right, fast)));
-    assert!(fanout.pop_live_readiness().is_none());
+    assert_eq!(fanout.pop_live_readiness(fast.space()), Some((right, fast)));
+    assert!(fanout.pop_live_readiness(slow.space()).is_none());
     offer(&mut fanout, expires, successor + 1, b"replacement").unwrap();
-    assert_eq!(fanout.pop_live_readiness(), Some((replacement, slow)));
-    assert!(fanout.pop_live_readiness().is_none());
+    assert_eq!(slow_port.take(expires), Some(slow_alias));
+    assert_eq!(
+        fanout.pop_live_readiness(slow.space()),
+        Some((replacement, slow))
+    );
+    assert!(fanout.pop_live_readiness(slow.space()).is_none());
+    drop(fanout);
+    let incarnation = publisher.incarnation();
+    drop(publisher);
+    assert!(!replica.read().authorizes(replacement, slow));
+    assert!(
+        worker
+            .install_replica(incarnation, emission(), fast.space())
+            .is_none()
+    );
 }
 
 fn dd_switch_packet(
@@ -2740,16 +2780,19 @@ fn expiry_and_branch_incarnation_fence_queued_work() {
         .offer(expired, expired, 3, packet(3, b"revoked"))
         .unwrap();
     fanout.retain_destinations(|_| false);
-    assert!(fanout.live_readiness.is_empty());
+    assert!(fanout.live_readiness.0.is_empty());
     assert!(fanout.take(expired, replacement, receiver).is_none());
     assert!(fanout.take(expired, other, stranger).is_none());
     let resumed = fanout.install_branch(receiver, emission()).unwrap();
-    assert!(fanout.pop_live_readiness().is_none());
+    assert!(fanout.pop_live_readiness(receiver.space()).is_none());
     fanout
         .offer(expired, expired, 4, packet(4, b"resumed"))
         .unwrap();
-    assert_eq!(fanout.pop_live_readiness(), Some((resumed, receiver)));
-    assert!(fanout.pop_live_readiness().is_none());
+    assert_eq!(
+        fanout.pop_live_readiness(receiver.space()),
+        Some((resumed, receiver))
+    );
+    assert!(fanout.pop_live_readiness(receiver.space()).is_none());
 }
 
 #[test]

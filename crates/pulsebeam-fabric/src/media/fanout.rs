@@ -1,7 +1,7 @@
 //! Source-scoped fanout for canonical media.
 //! Local branch queues carry positions into one immutable packet store.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::num::NonZeroU64;
 
 use crate::distribution::{ChildPort, Cursor, CursorPosition, Retained};
@@ -14,6 +14,7 @@ use crate::media::{
     },
     fate::MediaFate,
     repair::Repairs,
+    worker::{ReaderWake, ReadyPort},
 };
 #[cfg(test)]
 use pulsebeam_core::fabric::FabricPacket;
@@ -28,7 +29,7 @@ use pulsebeam_core::{
 use pulsebeam_runtime::time::{Duration, Instant};
 use slotmap::SlotMap;
 
-use crate::distribution::Subscriber;
+use crate::distribution::{SourceHandle, Subscriber, SubscriberSpace};
 use crate::wan::{
     live::{LiveAdmissions, LiveOffer, LiveWork, POSITIONS, Transit},
     relay::OfferReport,
@@ -304,11 +305,94 @@ pub struct SourceFanout {
     high: Option<u64>,
     fates: Retained<MediaFate>,
     branches: SlotMap<FabricBranchHandle, Branch>,
-    live_readiness: VecDeque<FabricBranchHandle>,
+    live_readiness: ReadyReaders,
     fenced: bool,
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
     expectations: Option<Box<reliable::Expectations>>,
+}
+
+#[derive(Default)]
+struct ReadyReaders(BTreeMap<SubscriberSpace, ReadyLane>);
+
+#[derive(Default)]
+struct ReadyLane {
+    installed: usize,
+    pending: VecDeque<FabricBranchHandle>,
+    refresh_enabled: bool,
+    refresh_pending: bool,
+    wake: Option<ReaderWake>,
+}
+
+impl ReadyLane {
+    fn retain(&mut self, keep: impl FnMut(&FabricBranchHandle) -> bool) {
+        if !self.pending.is_empty() {
+            self.pending.retain(keep);
+            self.clear_if_drained();
+        }
+    }
+
+    fn clear_if_drained(&self) {
+        if self.pending.is_empty()
+            && !self.refresh_pending
+            && let Some(wake) = &self.wake
+        {
+            wake.update(false);
+        }
+    }
+}
+
+impl ReadyReaders {
+    fn install(&mut self, subscriber: Subscriber) {
+        let lane = self.0.entry(subscriber.space()).or_default();
+        lane.installed = lane.installed.saturating_add(1);
+        lane.pending
+            .reserve(lane.installed.saturating_sub(lane.pending.len()));
+    }
+
+    fn uninstall(&mut self, subscriber: Subscriber) -> Option<&mut ReadyLane> {
+        let Entry::Occupied(mut entry) = self.0.entry(subscriber.space()) else {
+            debug_assert!(false, "installed branch must have a ready lane");
+            return None;
+        };
+        if entry.get().installed <= 1 {
+            entry.remove();
+            return None;
+        }
+        let lane = entry.get_mut();
+        lane.installed = lane.installed.saturating_sub(1);
+        Some(entry.into_mut())
+    }
+
+    fn remove(&mut self, handle: FabricBranchHandle, branch: &Branch) {
+        if let Some(lane) = self.uninstall(branch.destination)
+            && branch.live_ready_pending
+        {
+            lane.retain(|&ready| ready != handle);
+        }
+    }
+
+    fn signal_refresh(&mut self, subscriber: Subscriber) {
+        if let Some(lane) = self.0.get_mut(&subscriber.space())
+            && lane.refresh_enabled
+            && !std::mem::replace(&mut lane.refresh_pending, true)
+            && let Some(wake) = &lane.wake
+        {
+            wake.update(true);
+        }
+    }
+
+    fn signal(&mut self, subscriber: Subscriber, handle: FabricBranchHandle) {
+        if let Some(lane) = self.0.get_mut(&subscriber.space()) {
+            let detached = lane.pending.is_empty();
+            lane.pending.push_back(handle);
+            if detached && let Some(wake) = &lane.wake {
+                wake.update(true);
+            }
+        } else {
+            debug_assert!(false, "installed branch must have a ready lane");
+        }
+    }
 }
 
 pub enum ViewerDemand<Branch> {
@@ -449,7 +533,7 @@ impl SourceFanout {
             fates: Retained::default(),
             media_identity: None,
             branches: SlotMap::with_key(),
-            live_readiness: VecDeque::new(),
+            live_readiness: ReadyReaders::default(),
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
             expectations: None,
@@ -518,8 +602,7 @@ impl SourceFanout {
         let handle = self
             .branches
             .insert(Branch::new(destination, filter, qualified_whole));
-        self.live_readiness
-            .reserve(self.branches.len() - self.live_readiness.len());
+        self.live_readiness.install(destination);
         Some(handle)
     }
 
@@ -541,7 +624,7 @@ impl SourceFanout {
             return None;
         }
         let old = self.branches.remove(previous)?;
-        self.live_readiness.retain(|&ready| ready != previous);
+        self.live_readiness.remove(previous, &old);
         let replacement = self.install_filtered_branch(destination, self.emission, target)?;
         let next = self.branches.get_mut(replacement)?;
         next.dd_reset = old.dd_reset;
@@ -1473,10 +1556,16 @@ impl SourceFanout {
     }
 
     pub fn retain_destinations(&mut self, mut authorized: impl FnMut(Subscriber) -> bool) {
-        self.branches
-            .retain(|_, branch| authorized(branch.destination));
-        self.live_readiness
-            .retain(|&handle| self.branches.contains_key(handle));
+        self.branches.retain(|_, branch| {
+            if authorized(branch.destination) {
+                return true;
+            }
+            self.live_readiness.uninstall(branch.destination);
+            false
+        });
+        for lane in self.live_readiness.0.values_mut() {
+            lane.retain(|&handle| self.branches.contains_key(handle));
+        }
     }
 
     pub fn authorizes(&self, handle: FabricBranchHandle, destination: Subscriber) -> bool {
@@ -1522,8 +1611,11 @@ impl SourceFanout {
     }
 
     pub fn retire_branch(&mut self, handle: FabricBranchHandle) -> bool {
-        self.live_readiness.retain(|&ready| ready != handle);
-        self.branches.remove(handle).is_some()
+        let Some(branch) = self.branches.remove(handle) else {
+            return false;
+        };
+        self.live_readiness.remove(handle, &branch);
+        true
     }
 
     pub fn branch_has_pending(&self, handle: FabricBranchHandle, subscriber: Subscriber) -> bool {
@@ -1532,18 +1624,60 @@ impl SourceFanout {
             .is_some_and(|branch| branch.destination == subscriber && !branch.queue.is_empty())
     }
 
+    /// Bind readiness to the consumer's alias for this source, independently
+    /// of the source handle used by the publisher and by other consumers.
+    pub fn bind_ready_port(
+        &mut self,
+        space: SubscriberSpace,
+        port: &ReadyPort,
+        alias: SourceHandle,
+    ) {
+        let Some(lane) = self.live_readiness.0.get_mut(&space) else {
+            return;
+        };
+        if lane.wake.is_none() {
+            lane.wake = port.bind(alias);
+            if let Some(wake) = &lane.wake
+                && !lane.pending.is_empty()
+            {
+                wake.update(true);
+            }
+        }
+    }
+
+    pub fn enable_worker_refresh(&mut self, space: SubscriberSpace) {
+        if let Some(lane) = self.live_readiness.0.get_mut(&space) {
+            lane.refresh_enabled = true;
+        }
+    }
+
+    pub fn take_worker_refresh(&mut self, space: SubscriberSpace) -> bool {
+        let Some(lane) = self.live_readiness.0.get_mut(&space) else {
+            return false;
+        };
+        let pending = std::mem::take(&mut lane.refresh_pending);
+        lane.clear_if_drained();
+        pending
+    }
+
     /// Consume an exact live-input edge, not the queued packet. A blocked
     /// reader must re-arm from its own writability, not from a duplicate offer.
-    pub fn pop_live_readiness(&mut self) -> Option<(FabricBranchHandle, Subscriber)> {
-        while let Some(handle) = self.live_readiness.pop_front() {
+    pub fn pop_live_readiness(
+        &mut self,
+        space: SubscriberSpace,
+    ) -> Option<(FabricBranchHandle, Subscriber)> {
+        let lane = self.live_readiness.0.get_mut(&space)?;
+        while let Some(handle) = lane.pending.pop_front() {
             let Some(branch) = self.branches.get_mut(handle) else {
                 continue;
             };
             branch.live_ready_pending = false;
             if !branch.queue.is_empty() {
+                lane.clear_if_drained();
                 return Some((handle, branch.destination));
             }
         }
+        lane.clear_if_drained();
         None
     }
 
@@ -1658,11 +1792,11 @@ impl SourceFanout {
         Ok((hops, report))
     }
 
-    fn fence(&mut self) {
+    pub(super) fn fence(&mut self) {
         self.fenced = true;
         self.fates.clear();
         self.branches.clear();
-        self.live_readiness.clear();
+        self.live_readiness.0.clear();
     }
 
     pub fn retain_endpoint_data(&mut self, sequence: u64, packet: OwnedPacket) {
@@ -1907,6 +2041,7 @@ impl SourceFanout {
         for (handle, branch) in &mut self.branches {
             branch.discard_stale(now, &self.fates, |_| true);
             let empty = branch.queue.is_empty();
+            let needs_refresh = (report.awaiting_entry, report.suspended);
             branch.offer(
                 now,
                 work,
@@ -1915,6 +2050,9 @@ impl SourceFanout {
                 sequence == high,
                 &mut report,
             );
+            if needs_refresh != (report.awaiting_entry, report.suspended) {
+                self.live_readiness.signal_refresh(branch.destination);
+            }
             branch.signal_live_readiness(handle, empty, &mut self.live_readiness);
         }
         Ok(report)
@@ -2005,6 +2143,7 @@ impl SourceFanout {
                     branch.omitted = branch.omitted.saturating_add(skipped);
                     branch.last_omitted = position.checked_sub(1);
                 }
+                let needs_refresh = (report.awaiting_entry, report.suspended);
                 branch.offer(
                     now,
                     work,
@@ -2013,6 +2152,9 @@ impl SourceFanout {
                     true,
                     &mut report,
                 );
+                if needs_refresh != (report.awaiting_entry, report.suspended) {
+                    self.live_readiness.signal_refresh(branch.destination);
+                }
                 branch.signal_live_readiness(handle, empty, &mut self.live_readiness);
             }
             if let Some(frozen) = self.fates.get_mut(&position) {
@@ -2328,11 +2470,11 @@ impl Branch {
         &mut self,
         handle: FabricBranchHandle,
         was_empty: bool,
-        ready: &mut VecDeque<FabricBranchHandle>,
+        ready: &mut ReadyReaders,
     ) {
         if was_empty && !self.queue.is_empty() && !self.live_ready_pending {
             self.live_ready_pending = true;
-            ready.push_back(handle);
+            ready.signal(self.destination, handle);
         }
     }
 

@@ -512,6 +512,7 @@ pub(crate) struct ShardExecution {
 }
 
 impl ShardCore {
+    #[cfg(test)]
     pub(crate) fn new(
         shard_id: impl Into<crate::id::ShardId>,
         max_gso_segments: usize,
@@ -519,15 +520,79 @@ impl ShardCore {
         wall: WallAnchor,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
     ) -> Self {
-        let shard_id = shard_id.into();
+        Self::with_media(
+            shard_id.into(),
+            max_gso_segments,
+            shard_count,
+            wall,
+            update_rx,
+            Default::default(),
+        )
+    }
+
+    pub(super) fn with_media(
+        shard_id: crate::id::ShardId,
+        max_gso_segments: usize,
+        shard_count: usize,
+        wall: WallAnchor,
+        update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
+        media: pulsebeam_fabric::media::worker::WorkerMedia,
+    ) -> Self {
         Self {
-            execution: ShardExecution::new(shard_id, max_gso_segments, shard_count, wall),
+            execution: ShardExecution::with_media(
+                shard_id,
+                max_gso_segments,
+                shard_count,
+                wall,
+                media,
+            ),
             updates: ShardUpdateApplication::new(shard_id, update_rx),
         }
     }
 
     pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
         self.execution.registry.set_ice_aliases(aliases);
+    }
+
+    pub(super) fn media_ready_port(&self) -> &pulsebeam_fabric::media::worker::ReadyPort {
+        &self.execution.runtime.ready_sources
+    }
+
+    pub(super) fn media_feedback_port(&self) -> &pulsebeam_fabric::media::worker::ReadyPort {
+        &self.execution.runtime.ready_feedback
+    }
+
+    pub(super) fn drain_worker_fabric_readiness(&mut self, now: Instant) {
+        for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
+            let Some(source) = self.media_ready_port().take(now) else {
+                break;
+            };
+            match self
+                .execution
+                .runtime
+                .fabric_emission(source)
+                .map(Emission::profile)
+            {
+                Some(Profile::Data) => self.execution.dispatch_fabric_data_ready(source, now),
+                Some(_) => {
+                    self.execution.dispatch_fabric_rtp_ready(source, now);
+                    if self.execution.runtime.take_worker_refresh_needed(source)
+                        && let Some((branch, destination)) =
+                            self.execution.fabric_refresh_candidate(source)
+                    {
+                        self.execution
+                            .request_fabric_refresh(destination, branch, now);
+                    }
+                }
+                None => (),
+            }
+        }
+        for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
+            let Some(source) = self.media_feedback_port().take(now) else {
+                break;
+            };
+            self.execution.drive_worker_fabric_feedback(source, now);
+        }
     }
 
     pub(super) fn enable_registered_rtc(
@@ -1175,20 +1240,18 @@ impl ShardCore {
         };
         let current = lease.map(|lease| lease.endpoint.branch);
         let mut had_repair = false;
-        let Some(handoff) = execution.runtime.admit_fabric_data(
-            branch,
-            receiver,
-            now,
-            current,
-            |sequence, packet, repair| {
-                had_repair = repair.is_some();
-                if had_repair && !reliable {
-                    DataWrite::Rejected
-                } else {
-                    write(sequence, packet, repair)
-                }
-            },
-        ) else {
+        let Some(handoff) =
+            execution
+                .runtime
+                .admit_fabric_data(branch, receiver, now, current, |offer| {
+                    had_repair = offer.repair.is_some();
+                    if had_repair && !reliable {
+                        DataWrite::Rejected
+                    } else {
+                        write(offer.sequence, offer.packet, offer.repair)
+                    }
+                })
+        else {
             return false;
         };
         if let Some((request, lease)) = handoff.completed.zip(lease) {
@@ -1316,9 +1379,8 @@ impl ShardCore {
         &mut self,
         frames: impl IntoIterator<Item = ShardFrame>,
         now: Instant,
-        router: &impl IngressTransport,
     ) {
-        self.execution.on_shard_frames(frames, now, router);
+        self.execution.on_shard_frames(frames, now);
     }
 
     pub(super) fn on_network_fabric(
@@ -1532,12 +1594,8 @@ impl ShardCore {
         self.execution.flush_stream_buffers(now, budget)
     }
 
-    pub(crate) fn flush_participant_events(
-        &mut self,
-        router: &impl IngressTransport,
-        budget: usize,
-    ) -> usize {
-        self.execution.flush_participant_events(router, budget)
+    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
+        self.execution.flush_participant_events(budget)
     }
 
     pub(crate) fn has_pending_events(&self) -> bool {
@@ -1735,18 +1793,35 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     fn new(
         shard_id: crate::id::ShardId,
         max_gso_segments: usize,
         shard_count: usize,
         wall: WallAnchor,
     ) -> Self {
+        Self::with_media(
+            shard_id,
+            max_gso_segments,
+            shard_count,
+            wall,
+            Default::default(),
+        )
+    }
+
+    fn with_media(
+        shard_id: crate::id::ShardId,
+        max_gso_segments: usize,
+        shard_count: usize,
+        wall: WallAnchor,
+        media: pulsebeam_fabric::media::worker::WorkerMedia,
+    ) -> Self {
         debug_assert!(shard_count > 0);
         // A node cannot bind more sockets than `PackedRoute` can address, and
         // the route's shard field is 12 bits — so this cannot overflow. Clamp
         // rather than panic: a shard that mis-sizes its own steering table
         // should drop packets it cannot own, not take the process down.
-        let runtime = ShardRuntime::new(shard_id);
+        let runtime = ShardRuntime::with_media(shard_id, media);
         Self {
             shard_id,
             registry: ParticipantRegistry::new(shard_id, max_gso_segments),
@@ -3117,8 +3192,8 @@ impl ShardExecution {
                             .data_publisher(source, publisher, installation)?;
                     let fragment = lookup.request.fragment;
                     let (sequence, packet, expires) =
-                        data.cached_original(fanout, fragment.unit_seq, fragment.index, now)?;
-                    (sequence == handoff.located.sequence).then_some((packet, expires))
+                        data.cached_original(&fanout, fragment.unit_seq, fragment.index, now)?;
+                    (sequence == handoff.located.sequence).then(|| (packet.clone(), expires))
                 })();
                 (Some(source), cached)
             }
@@ -3250,6 +3325,42 @@ impl ShardExecution {
             }
             crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
+            }
+            crate::shard_update::ShardUpdateOp::InstallWorkerRtpReceiver {
+                binding,
+                encoding,
+                emission,
+                replica,
+                feedback,
+            } => {
+                if let Some(track) = self.runtime.track_handle(binding.publication)
+                    && let Some(plan) = self.plans.get(track)
+                    && self
+                        .runtime
+                        .install_worker_rtp_receiver(
+                            *binding, *encoding, *emission, *replica, feedback, plan,
+                        )
+                        .is_some()
+                    && Self::local_rtp_profile_enabled(emission.profile())
+                {
+                    self.wake_installed_fabric_receivers(track, binding.publication);
+                }
+            }
+            crate::shard_update::ShardUpdateOp::InstallWorkerRtpSender {
+                binding,
+                group,
+                feedback,
+            } => {
+                if let Some(track) = self.runtime.track_handle(binding.publication)
+                    && let Some(plan) = self.plans.get(track)
+                {
+                    let _ = self.runtime.bind_worker_rtp_sender(
+                        *binding,
+                        group.as_ref(),
+                        feedback,
+                        plan,
+                    );
+                }
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);
@@ -4001,7 +4112,7 @@ impl ShardExecution {
                 } else {
                     self.runtime
                         .repair_fanout(branch.source())
-                        .map_or(RepairAdmission::Ineligible, |fanout| {
+                        .map_or(RepairAdmission::Ineligible, |mut fanout| {
                             fanout.request_data_repair(now, target, request)
                         })
                 };
@@ -4030,7 +4141,7 @@ impl ShardExecution {
                             crate::route::fabric::network_repair::InterestEvent::Cancel(interest),
                         );
                     }
-                } else if let Some(fanout) = self.runtime.repair_fanout(branch.source()) {
+                } else if let Some(mut fanout) = self.runtime.repair_fanout(branch.source()) {
                     fanout.cancel_data_repair(target, request);
                 }
             }
@@ -4352,13 +4463,13 @@ impl ShardExecution {
         else {
             return OriginalResolution::Revoked;
         };
-        let Some((data, fanout)) = self
-            .runtime
-            .data_publisher_mut(source, publisher, installation)
+        let Some((data, mut fanout)) =
+            self.runtime
+                .data_publisher_mut(source, publisher, installation)
         else {
             return OriginalResolution::Revoked;
         };
-        let result = data.request_original(fanout, fragment.unit_seq, fragment.index, now);
+        let result = data.request_original(&mut fanout, fragment.unit_seq, fragment.index, now);
         if let OriginalResolution::Request(request) = result {
             owner.send_fabric_original_request(owned, endpoint, request);
             self.dirty.mark(publisher, owner);
@@ -4610,26 +4721,29 @@ impl ShardExecution {
         if owner.fabric_data_input_installation(source) != Some(installation) {
             return;
         }
-        let Some((data, fanout)) = self
-            .runtime
-            .data_publisher_mut(source, publisher, installation)
+        let Some((data, mut fanout)) =
+            self.runtime
+                .data_publisher_mut(source, publisher, installation)
         else {
             return;
         };
         match input {
-            DataPublisherInput::Publish(bytes) => match data.publish(fanout, &bytes, at, data_time)
-            {
-                Ok(position) => self.offer_fabric_data_position(publisher, now, position),
-                Err(Error::SourceConflict) => {
-                    self.runtime.fence_local_fabric_source(source, publisher);
-                    if owner.retire_fabric_data_input(source, installation) {
-                        self.dirty.mark(publisher, owner);
+            DataPublisherInput::Publish(bytes) => {
+                let publication = data.publish(&mut fanout, &bytes, at, data_time);
+                drop(fanout);
+                match publication {
+                    Ok(position) => self.offer_fabric_data_position(publisher, now, position),
+                    Err(Error::SourceConflict) => {
+                        self.runtime.fence_local_fabric_source(source, publisher);
+                        if owner.retire_fabric_data_input(source, installation) {
+                            self.dirty.mark(publisher, owner);
+                        }
                     }
+                    Err(_) => (),
                 }
-                Err(_) => (),
-            },
+            }
             DataPublisherInput::OriginalUnavailable(demand) => {
-                data.original_unavailable(fanout, demand, at);
+                data.original_unavailable(&mut fanout, demand, at);
             }
             DataPublisherInput::Clock(control) => {
                 if let Some(response) =
@@ -4691,7 +4805,7 @@ impl ShardExecution {
     ) {
         if report.enqueued != 0 || (reliable.is_some() && report.duplicates != 0) {
             if let Some(admission) = reliable
-                && let Some(fanout) = self.runtime.repair_fanout(source)
+                && let Some(mut fanout) = self.runtime.repair_fanout(source)
             {
                 fanout.claim_live_data(
                     now,
@@ -4725,6 +4839,13 @@ impl ShardExecution {
         if report.awaiting_entry == 0 && report.suspended == 0 {
             return None;
         }
+        self.fabric_refresh_candidate(source)
+    }
+
+    fn fabric_refresh_candidate(
+        &mut self,
+        source: FabricSourceHandle,
+    ) -> Option<(FabricLocalBranch, ParticipantHandle)> {
         let unix_now = self.fabric_unix_time();
         let registry = &mut self.registry;
         self.runtime
@@ -4735,21 +4856,6 @@ impl ShardExecution {
                     || unix_now
                         .is_some_and(|now| registry.current_quic_owner_authorized(destination, now))
             })
-    }
-
-    fn send_shard_fabric_refresh(
-        &mut self,
-        destination: ParticipantHandle,
-        branch: FabricLocalBranch,
-        now: Instant,
-        router: &impl IngressTransport,
-    ) {
-        if let Some(binding) = self
-            .runtime
-            .prepare_shard_fabric_refresh(branch, destination, now)
-        {
-            router.send_frame(binding.origin, ShardFrame::FabricRefresh(binding));
-        }
     }
 
     #[cfg(test)]
@@ -5361,12 +5467,6 @@ impl ShardExecution {
         {
             return;
         }
-        let Some((offer, receipt)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
-        else {
-            return;
-        };
-        let sequence = offer.sequence;
-        let capture = offer.evidence.capture;
         let Some(owner) = self
             .registered_rtc_path
             .as_mut()
@@ -5378,11 +5478,20 @@ impl ShardExecution {
             && owner.pending_output.is_none()
             && owner.tcp_ticket.is_none()
             && let Some(whep) = &mut owner.whep
-            && owner.link.send(RtcControl::Rtp(Box::new(WhepOffer {
-                branch,
-                sequence,
-                offer: offer.into_owned(),
-            })))
+            && let Some((Some((sequence, capture)), receipt)) =
+                self.runtime
+                    .with_fabric_rtp(branch, destination, now, |offer| {
+                        let sequence = offer.sequence;
+                        let capture = offer.evidence.capture;
+                        owner
+                            .link
+                            .send(RtcControl::Rtp(Box::new(WhepOffer {
+                                branch,
+                                sequence,
+                                offer: offer.into_owned(),
+                            })))
+                            .then_some((sequence, capture))
+                    })
         {
             whep.pending = Some(PendingWhepAdmission {
                 branch,
@@ -5500,15 +5609,19 @@ impl ShardExecution {
         let Some(receiver) = self.registry.resolve_mut(destination) else {
             return RtcFabricRtpStep::Empty;
         };
-        let Some((offer, receipt)) = self.runtime.prepare_fabric_rtp(branch, destination, now)
+        let Some(((result, header, capture, _sequence), receipt)) =
+            self.runtime
+                .with_fabric_rtp(branch, destination, now, |offer| {
+                    let header = offer.packet.header();
+                    let capture = offer.evidence.capture;
+                    let sequence = offer.sequence;
+                    let result = receiver.accept_fabric_rtp(branch, offer, video_source, now);
+                    (result, header, capture, sequence)
+                })
         else {
             return RtcFabricRtpStep::Empty;
         };
-        let header = offer.packet.header();
-        let capture = offer.evidence.capture;
-        #[cfg(feature = "sim")]
-        let sequence = offer.sequence;
-        let replaced = match receiver.accept_fabric_rtp(branch, offer, video_source, now) {
+        let replaced = match result {
             Ok(replaced) => replaced,
             Err(AdmissionError::Rtc(
                 pulsebeam_rtc::WriteError::WouldBlock | pulsebeam_rtc::WriteError::InvalidState,
@@ -5532,7 +5645,7 @@ impl ShardExecution {
         }
         #[cfg(feature = "sim")]
         if header.profile == pulsebeam_core::fabric::Profile::Vp9 {
-            crate::sim_metrics::wan_repair::vp9_rtc_enqueued(sequence, header.timestamp);
+            crate::sim_metrics::wan_repair::vp9_rtc_enqueued(_sequence, header.timestamp);
         }
         RtcFabricRtpStep::Accepted(header.profile, replaced)
     }
@@ -5668,21 +5781,24 @@ impl ShardExecution {
                 (self.runtime.fabric_incarnation(branch.source()) == Some(lease.endpoint.source))
                     .then_some(lease.endpoint.branch)
             });
-        let Some((offer, admission)) =
-            self.runtime
-                .prepare_fabric_data(branch, destination, now, current_branch)
-        else {
-            return false;
-        };
-        let repair = offer.repair.is_some();
+        let mut repair = false;
         #[cfg(feature = "sim")]
-        let stale = matches!(owner, FabricOwner::Shard(_))
-            && crate::sim_metrics::is_stale_shard_data(
-                offer.packet.payload(),
-                receiver.connection_id,
-            );
-        let result = receiver.accept_fabric_data(branch, offer);
-        let Some(handoff) = admission.settle(result) else {
+        let mut stale = false;
+        let Some(handoff) =
+            self.runtime
+                .admit_fabric_data(branch, destination, now, current_branch, |offer| {
+                    repair = offer.repair.is_some();
+                    #[cfg(feature = "sim")]
+                    {
+                        stale = matches!(owner, FabricOwner::Shard(_))
+                            && crate::sim_metrics::is_stale_shard_data(
+                                offer.packet.payload(),
+                                receiver.connection_id,
+                            );
+                    }
+                    receiver.accept_fabric_data(branch, offer)
+                })
+        else {
             return false;
         };
         #[cfg(feature = "sim")]
@@ -5777,6 +5893,13 @@ impl ShardExecution {
         if !self.fabric_refresh_receiver_authorized(destination) {
             return;
         }
+        if matches!(
+            self.runtime.fabric_handoff_owner(branch, destination),
+            Some(crate::shard::router::FabricOwner::Shard(_))
+        ) {
+            let _ = self.runtime.offer_worker_refresh(branch, destination, now);
+            return;
+        }
         if self.runtime.can_project_network_vp9(branch.source()) {
             if let Some(interest) = self.runtime.network_media_refresh(branch.source(), now) {
                 self.pipeline
@@ -5800,6 +5923,30 @@ impl ShardExecution {
                     ssrc,
                 )
             });
+    }
+
+    fn drive_worker_fabric_feedback(&mut self, source: FabricSourceHandle, now: Instant) {
+        let unix_now = self.fabric_unix_time();
+        let registry = &mut self.registry;
+        let dirty = &mut self.dirty;
+        let rtc = self.registered_rtc_path.as_deref();
+        let _delivered = self
+            .runtime
+            .drive_worker_refresh(source, now, |publisher, ssrc| {
+                Self::deliver_fabric_refresh(
+                    registry,
+                    dirty,
+                    rtc,
+                    (now, unix_now),
+                    source,
+                    publisher,
+                    ssrc,
+                )
+            });
+        #[cfg(feature = "sim")]
+        if _delivered {
+            crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
+        }
     }
 
     fn deliver_fabric_refresh(
@@ -6026,17 +6173,12 @@ impl ShardExecution {
         processed
     }
 
-    pub(crate) fn flush_participant_events(
-        &mut self,
-        router: &impl IngressTransport,
-        budget: usize,
-    ) -> usize {
-        self.flush_participant_events_with_clock(router, budget, Instant::now)
+    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
+        self.flush_participant_events_with_clock(budget, Instant::now)
     }
 
     fn flush_participant_events_with_clock(
         &mut self,
-        router: &impl IngressTransport,
         budget: usize,
         now: impl Fn() -> Instant,
     ) -> usize {
@@ -6146,15 +6288,10 @@ impl ShardExecution {
                                 self.reset_fabric_output(destination, branch);
                             }
                             match self.runtime.fabric_handoff_owner(branch, destination) {
-                                Some(crate::shard::router::FabricOwner::Shard(_)) => {
-                                    self.send_shard_fabric_refresh(
-                                        destination,
-                                        branch,
-                                        now(),
-                                        router,
-                                    );
-                                }
-                                Some(crate::shard::router::FabricOwner::Local(_)) => {
+                                Some(
+                                    crate::shard::router::FabricOwner::Shard(_)
+                                    | crate::shard::router::FabricOwner::Local(_),
+                                ) => {
                                     self.request_fabric_refresh(destination, branch, now());
                                 }
                                 Some(crate::shard::router::FabricOwner::Network) => {
@@ -6286,7 +6423,6 @@ impl ShardExecution {
         &mut self,
         frames: impl IntoIterator<Item = ShardFrame>,
         now: Instant,
-        router: &impl IngressTransport,
     ) {
         for frame in frames {
             #[cfg(feature = "sim")]
@@ -6296,19 +6432,19 @@ impl ShardExecution {
                 }
                 if let Some(held) = crate::sim_metrics::take_released_shard_data(&frame, now) {
                     for delayed in held {
-                        self.on_shard_frame(delayed, now, router);
+                        self.on_shard_frame(delayed, now);
                     }
                 }
                 if let Some(late) = crate::sim_metrics::take_expired_shard_data_receipt(&frame, now)
                 {
-                    self.on_shard_frame(late, now, router);
+                    self.on_shard_frame(late, now);
                 }
             }
-            self.on_shard_frame(frame, now, router);
+            self.on_shard_frame(frame, now);
         }
     }
 
-    fn on_shard_frame(&mut self, frame: ShardFrame, now: Instant, router: &impl IngressTransport) {
+    fn on_shard_frame(&mut self, frame: ShardFrame, now: Instant) {
         match frame {
             ShardFrame::Ingress {
                 batch,
@@ -6340,7 +6476,7 @@ impl ShardExecution {
                         if let Some((branch, destination)) =
                             self.awaiting_fabric_refresh(source, &report)
                         {
-                            self.send_shard_fabric_refresh(destination, branch, now, router);
+                            self.request_fabric_refresh(destination, branch, now);
                         }
                     } else if report.enqueued != 0 {
                         self.dispatch_fabric_data_ready(source, now);
@@ -6379,33 +6515,6 @@ impl ShardExecution {
                         }
                         _ => {}
                     }
-                }
-            }
-            ShardFrame::FabricRefresh(binding) => {
-                let unix_now = self.fabric_unix_time();
-                let registry = &mut self.registry;
-                let dirty = &mut self.dirty;
-                let rtc = self.registered_rtc_path.as_deref();
-                let delivered = self.runtime.request_shard_fabric_refresh(
-                    binding,
-                    now,
-                    |source, publisher, ssrc| {
-                        Self::deliver_fabric_refresh(
-                            registry,
-                            dirty,
-                            rtc,
-                            (now, unix_now),
-                            source,
-                            publisher,
-                            ssrc,
-                        )
-                    },
-                );
-                #[cfg(not(feature = "sim"))]
-                let _ = delivered;
-                #[cfg(feature = "sim")]
-                if delivered {
-                    crate::sim_metrics::record_routing_counter("fabric_rtp_shard_refresh");
                 }
             }
             ShardFrame::QuicIngress { .. } | ShardFrame::FabricWanImage { .. } => {}
@@ -6458,7 +6567,7 @@ impl ShardExecution {
             ShardFrame::FabricDataRepairImage(ShardDataRepairImage {
                 repair,
                 sequence,
-                packet: packet.clone(),
+                packet,
             }),
         );
     }
@@ -6494,7 +6603,7 @@ impl ShardExecution {
             self.runtime.fabric_subscriber(receiver),
             lease.endpoint.branch,
         );
-        let Some(fanout) = self.runtime.repair_fanout(source) else {
+        let Some(mut fanout) = self.runtime.repair_fanout(source) else {
             return;
         };
         #[cfg(feature = "sim")]
@@ -6507,6 +6616,7 @@ impl ShardExecution {
             image.packet,
             None,
         );
+        drop(fanout);
         #[cfg(feature = "sim")]
         if outcome == RepairQueue::Queued
             && let Ok(identity) = identity
@@ -6705,20 +6815,26 @@ impl ShardExecution {
                         })
                 });
             let Some((destination, connection, lease)) = lease else {
-                if let Some(fanout) = self.runtime.repair_fanout(source) {
+                if let Some(mut fanout) = self.runtime.repair_fanout(source) {
                     fanout.cancel_data_repair(target, request);
                 }
                 continue;
             };
-            let Some(fanout) = self.runtime.repair_fanout(source) else {
+            let Some(mut fanout) = self.runtime.repair_fanout(source) else {
                 break;
             };
-            let status = if now >= work.expires {
+            let terminal = if now >= work.expires {
                 Some(RepairStatus::Expired)
             } else if fanout.repair_until(now, target, request).is_none() {
                 Some(RepairStatus::Revoked)
             } else {
                 fanout.defer_data_repair(now, work);
+                None
+            };
+            drop(fanout);
+            let status = if terminal.is_some() {
+                terminal
+            } else {
                 if work.queued {
                     self.drain_fabric_data_branch(branch, destination, now);
                     continue;
@@ -6775,10 +6891,12 @@ impl ShardExecution {
                 };
                 match resolution {
                     OriginalResolution::Cached { sequence, expires } if now < expires => {
-                        let Some(fanout) = self.runtime.repair_fanout(source) else {
+                        let Some(mut fanout) = self.runtime.repair_fanout(source) else {
                             continue;
                         };
-                        match fanout.enqueue_data_repair(now, target, request, sequence) {
+                        let queued = fanout.enqueue_data_repair(now, target, request, sequence);
+                        drop(fanout);
+                        match queued {
                             RepairQueue::Queued | RepairQueue::Backpressured => {
                                 self.drain_fabric_data_branch(branch, destination, now);
                                 None
@@ -6794,8 +6912,10 @@ impl ShardExecution {
                 }
             };
             if let Some(status) = status
-                && let Some(fanout) = self.runtime.repair_fanout(source)
-                && fanout.cancel_data_repair(target, request)
+                && self
+                    .runtime
+                    .repair_fanout(source)
+                    .is_some_and(|mut fanout| fanout.cancel_data_repair(target, request))
             {
                 self.report_fabric_repair(destination, lease, request, status);
             }
@@ -7333,7 +7453,7 @@ mod wrong_owner_tests {
                     handle,
                 })
                 .connected(source, destination, ingress);
-            assert_eq!(core.flush_participant_events(&router, 1), 1);
+            assert_eq!(core.flush_participant_events(1), 1);
             assert!(matches!(
                 core.pop_shard_event(),
                 Some(ShardEvent::TransportAuthenticated {

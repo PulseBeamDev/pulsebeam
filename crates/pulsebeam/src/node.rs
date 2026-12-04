@@ -890,6 +890,11 @@ impl NodeBuilder {
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(workers = data_threads, "starting data workers");
         let mut shard_executor = DataExecutor::new(execution, shutdown.clone()).await?;
+        let workers = NonZeroUsize::new(shard_executor.worker_count())
+            .context("missing dataplane workers")?;
+        use pulsebeam_fabric::media::worker::{MediaIngress, MediaMesh, WorkerMedia};
+        let (media_mesh, media_inboxes) =
+            MediaMesh::new(workers, const { NonZeroUsize::new(256).unwrap() });
         let rtc_registrar = shard_executor.runnable_registrar();
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         if let Some(control) = self.runtime_control
@@ -904,6 +909,15 @@ impl NodeBuilder {
         #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
         let mut admission_placement = self.admission_placement;
         let result: Result<()> = async {
+        let media_service_base = shard_count.checked_mul(3).context("media service identity exhausted")?;
+        for inbox in media_inboxes {
+            let worker = inbox.worker();
+            let id = media_service_base.checked_add(worker).context("media service identity exhausted")?;
+            shard_executor.spawn_on(id, worker, move |startup| {
+                let ingress = MediaIngress::attach(startup, inbox)?;
+                Ok(pulsebeam_runtime::rt::ManagedService::new(ingress))
+            }).await?;
+        }
         let ice_aliases = crate::ice_aliases::IceAliases::new();
         #[cfg(feature = "sim")]
         if let Some(socket) = udp_sockets.first() {
@@ -1017,6 +1031,7 @@ impl NodeBuilder {
         });
 
         let mut shard_contexts = Vec::with_capacity(shard_count);
+        let mut fabric_workers = Vec::with_capacity(shard_count);
 
         // Only built when something will scrape it, so a node without the
         // internal server never pays for a snapshot it would throw away.
@@ -1114,6 +1129,7 @@ impl NodeBuilder {
                 (None, 1)
             };
             let rtc_registrar = rtc_registrar.clone();
+            let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             let (record, residence) = if admission_placement.is_some() {
                 let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
@@ -1124,6 +1140,9 @@ impl NodeBuilder {
 
             let launch =
                 move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
+                    let worker = pulsebeam_runtime::rt::current_worker()
+                        .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
+                    let media = WorkerMedia::current()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
                         max_gso_segments,
@@ -1139,6 +1158,7 @@ impl NodeBuilder {
                         wall_anchor,
                         initial_global_clock,
                         clock_rx,
+                        media,
                     );
                     shard.set_ice_aliases(shard_ice_aliases);
                     if let Some(ingress) = quic {
@@ -1146,18 +1166,18 @@ impl NodeBuilder {
                     }
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     if let Some(record) = record {
-                        let worker = pulsebeam_runtime::rt::current_worker()
-                            .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
                         let socket_service = socket_inbox.as_ref().map(|inbox| inbox.service);
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
                     if let Some(inbox) = socket_inbox {
                         shard.attach_socket(inbox, rtc_registrar, worker);
                     }
+                    let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))
                 };
 
             shard_executor.spawn_on(shard_id.index(), worker, launch).await?;
+            fabric_workers.push(attached_worker.await.context("Fabric consumer attachment")?);
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             if let (Some(placement), Some(residence)) = (admission_placement.as_mut(), residence) {
                 placement.services.push(residence.await.context("pinned service residence")?);
@@ -1212,6 +1232,7 @@ impl NodeBuilder {
             controller.set_sim_ownership_peer(peer.clone());
         }
         controller.set_links(links, frame_ports, clock_origin);
+        controller.set_fabric_workers(media_mesh.clone(), fabric_workers);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }
@@ -1493,6 +1514,7 @@ impl NodeBuilder {
             Ok(())
         };
         let data_result = shard_executor.finish().await;
+        drop(media_mesh);
         result?;
         tcp_result?;
         data_result?;

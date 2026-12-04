@@ -692,12 +692,6 @@ impl FabricRtpFixture {
     ) -> usize {
         use crate::shard::worker::bind_received_frame;
 
-        struct IngressOnly;
-        impl IngressTransport for IngressOnly {
-            fn send_frame(&self, _: ShardId, _: ShardFrame) {
-                panic!("AV1 forward witness did not configure a reverse route");
-            }
-        }
         let cross = self.cross_shard.as_mut().unwrap();
         let mailbox = cross.mailbox.as_mut().unwrap();
         let mut batch = Vec::new();
@@ -711,8 +705,7 @@ impl FabricRtpFixture {
             assert_ne!(offer.binding.origin, self.execution.shard_id);
             inspect(&offer.packet);
             assert!(bind_received_frame(self.execution.shard_id, &mut frame));
-            self.execution
-                .on_shard_frames([frame.packet], now, &IngressOnly);
+            self.execution.on_shard_frames([frame.packet], now);
         }
         received
     }
@@ -1119,14 +1112,7 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn flush_receiver_feedback_with_clock(&mut self, now: impl Fn() -> Instant) {
-        struct Local;
-        impl IngressTransport for Local {
-            fn send_frame(&self, _: ShardId, _: ShardFrame) {
-                panic!("fixture must stay on one shard");
-            }
-        }
-        self.execution
-            .flush_participant_events_with_clock(&Local, 64, now);
+        self.execution.flush_participant_events_with_clock(64, now);
     }
 
     pub(crate) fn offer(
@@ -1463,14 +1449,16 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
                 core.pop_quic_fabric_reader(active_reader, now),
                 Some(branch)
             );
-            let (offer, receipt) = core
+            let (image, receipt) = core
                 .execution
                 .runtime
-                .prepare_fabric_rtp(branch, active_reader, now)
+                .with_fabric_rtp(branch, active_reader, now, |offer| {
+                    assert_eq!(offer.sequence, 1);
+                    offer.packet.payload().as_ptr()
+                })
                 .unwrap();
-            assert_eq!(offer.sequence, 1);
             if index == 0 {
-                deferred = Some((receipt, offer.packet.payload().as_ptr()));
+                deferred = Some((receipt, image));
             } else {
                 assert!(core.execution.runtime.accept_fabric_rtp(receipt));
             }
@@ -1492,14 +1480,16 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             core.pop_quic_fabric_reader(active_reader, now),
             Some(branch)
         );
-        let (offer, receipt) = core
+        let (image, receipt) = core
             .execution
             .runtime
-            .prepare_fabric_rtp(branch, active_reader, now)
+            .with_fabric_rtp(branch, active_reader, now, |offer| {
+                assert_eq!(offer.sequence, 1, "deferred position must not advance");
+                offer.packet.payload().as_ptr()
+            })
             .unwrap();
-        assert_eq!(offer.sequence, 1, "deferred position must not advance");
         let (superseded, retained_image) = deferred.unwrap();
-        assert_eq!(offer.packet.payload().as_ptr(), retained_image);
+        assert_eq!(image, retained_image);
         assert!(core.execution.runtime.accept_fabric_rtp(receipt));
         assert!(!core.execution.runtime.accept_fabric_rtp(superseded));
         core.rearm_quic_fabric_reader(active_reader, branch, false);
@@ -1507,12 +1497,12 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             core.pop_quic_fabric_reader(active_reader, now),
             Some(branch)
         );
-        let (offer, receipt) = core
+        let (sequence, receipt) = core
             .execution
             .runtime
-            .prepare_fabric_rtp(branch, active_reader, now)
+            .with_fabric_rtp(branch, active_reader, now, |offer| offer.sequence)
             .unwrap();
-        assert_eq!(offer.sequence, 2);
+        assert_eq!(sequence, 2);
         assert!(core.execution.runtime.accept_fabric_rtp(receipt));
         assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
     }
@@ -2321,9 +2311,9 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
                 receiver_handle,
                 now,
                 Some(receiver.branch),
-                |position, image, repair| {
-                    assert_eq!((position, repair), (0, Some(request)));
-                    assert_eq!(image.payload(), crate::participant::data_fabric::R4);
+                |offer| {
+                    assert_eq!((offer.sequence, offer.repair), (0, Some(request)));
+                    assert_eq!(offer.packet.payload(), crate::participant::data_fabric::R4);
                     true
                 }
             )
@@ -2395,13 +2385,6 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     use crate::shard_update::{CompiledRoute, TrackRouteAction};
     use pulsebeam_link::{Destination, LinkControl, LinkTime};
     use pulsebeam_runtime::time::Duration;
-
-    struct Local;
-    impl IngressTransport for Local {
-        fn send_frame(&self, _: ShardId, _: ShardFrame) {
-            panic!("a receiving shard must not re-originate the offer");
-        }
-    }
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
@@ -2559,7 +2542,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     assert!(!bind_received_frame(shard, &mut received));
     received.tag = tag;
     assert!(bind_received_frame(shard, &mut received));
-    execution.on_shard_frames([received.packet], now, &Local);
+    execution.on_shard_frames([received.packet], now);
     assert_eq!(
         execution.admit_fabric(original, receiver, now, |_, _, packet, _| {
             assert!(packet.same_content(&value));
@@ -2591,31 +2574,30 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
         });
     }
     assert_eq!(producer.flush_stream_buffers(retry_at, 8), 1);
-    // Move the receiving shard and its live mailbox together, with work
-    // outstanding. Execution placement must not change routing identity.
-    let (mut execution, mut rx) = std::thread::scope(|scope| {
+    // Only the lane and its owned record can cross a thread boundary.
+    // The receiving execution and its retained state stay pinned.
+    let (mut received, mut rx) = std::thread::scope(|scope| {
         scope
             .spawn(move || {
                 let mut batch = Vec::new();
                 assert_eq!(rx.try_recv_batch(&mut batch, 2), 1);
-                let mut moved = batch.pop().unwrap();
-                assert!(bind_received_frame(shard, &mut moved));
-                execution.on_shard_frames([moved.packet], retry_at, &Local);
-                assert_eq!(
-                    execution.admit_fabric(original, receiver, retry_at, |_, seq, image, _| {
-                        assert_eq!(seq, 2);
-                        assert!(image.same_content(&large.arrival_view(7).unwrap()));
-                        assert_eq!(image.header(), large.header());
-                        assert_eq!(image.remaining_hops(), large.remaining_hops());
-                        Ok::<_, ()>(())
-                    }),
-                    Ok(Some(()))
-                );
-                (execution, rx)
+                (batch.pop().unwrap(), rx)
             })
             .join()
             .unwrap()
     });
+    assert!(bind_received_frame(shard, &mut received));
+    execution.on_shard_frames([received.packet], retry_at);
+    assert_eq!(
+        execution.admit_fabric(original, receiver, retry_at, |_, seq, image, _| {
+            assert_eq!(seq, 2);
+            assert!(image.same_content(&large.arrival_view(7).unwrap()));
+            assert_eq!(image.header(), large.header());
+            assert_eq!(image.remaining_hops(), large.remaining_hops());
+            Ok::<_, ()>(())
+        }),
+        Ok(Some(()))
+    );
 
     // Removing and re-adding the same live connection cannot grant it the
     // entitlement of mailbox work sent before the removal.
@@ -2686,7 +2668,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     });
     assert!(execution.runtime.shard_fabric_source(binding).is_none());
     assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-    execution.on_shard_frames([frames.pop().unwrap().packet], retry_at, &Local);
+    execution.on_shard_frames([frames.pop().unwrap().packet], retry_at);
     let mut stale = offer.clone();
     stale.binding.destination = new_binding.destination;
     assert_eq!(
@@ -2737,7 +2719,7 @@ fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
     assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
     let mut received = frames.pop().unwrap();
     assert!(bind_received_frame(shard, &mut received));
-    execution.on_shard_frames([received.packet], retry_at, &Local);
+    execution.on_shard_frames([received.packet], retry_at);
     assert_eq!(
         execution.admit_fabric(successor, reconnected, retry_at, |_, sequence, image, _| {
             assert_eq!(sequence, 4);

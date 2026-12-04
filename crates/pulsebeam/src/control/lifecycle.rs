@@ -112,6 +112,11 @@ impl TrackDestination {
 }
 
 pub(super) enum TrackLifecycleOperation {
+    RtpRelation {
+        binding: crate::route::fabric::ShardBinding,
+        encoding: RtpSourceEncoding,
+        emission: Emission,
+    },
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
@@ -1837,6 +1842,16 @@ impl TrackLifecycle {
                     origin: origin.shard,
                     incarnation,
                 };
+                if let Some(encoding) = encoding {
+                    stager
+                        .operations
+                        .push(TrackLifecycleOperation::RtpRelation {
+                            binding,
+                            encoding,
+                            emission,
+                        });
+                    continue;
+                }
                 stager.update(
                     shard,
                     ShardUpdateOp::InstallShardFabricSource {
@@ -2284,6 +2299,7 @@ mod tests {
                     ShardUpdateOp::Placeholder => kinds.push(OpKind::Placeholder),
                     _ => {}
                 },
+                TrackLifecycleOperation::RtpRelation { .. } => {}
             }
         }
         kinds
@@ -2839,24 +2855,18 @@ mod tests {
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::Update {
-                        shard,
-                        op:
-                            ShardUpdateOp::InstallShardFabricSource {
-                                binding, emission, ..
-                            },
-                        ..
+                    TrackLifecycleOperation::RtpRelation {
+                        binding, emission, ..
                     } => {
                         assert_eq!(emission.profile(), Profile::Opus);
-                        Some((*shard, *binding))
+                        Some([
+                            (binding.destination.shard(), *binding),
+                            (binding.origin, *binding),
+                        ])
                     }
-                    TrackLifecycleOperation::Update {
-                        shard,
-                        op: ShardUpdateOp::BindShardFabricDestination { binding },
-                        ..
-                    } => Some((*shard, *binding)),
                     _ => None,
                 })
+                .flatten()
                 .collect::<Vec<_>>()
         };
         assert!(fabric_ops(&unqualified).is_empty());

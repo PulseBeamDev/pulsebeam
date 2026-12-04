@@ -12,6 +12,14 @@ pub struct WorkerMesh<T> {
     routes: Vec<MeshRoute<T>>,
 }
 
+impl<T> Clone for WorkerMesh<T> {
+    fn clone(&self) -> Self {
+        Self {
+            routes: self.routes.clone(),
+        }
+    }
+}
+
 impl<T> WorkerMesh<T> {
     /// Return inbound owners in the same order as their setup slots.
     pub fn new(workers: NonZeroUsize, capacity: NonZeroUsize) -> (Self, Vec<MeshInbox<T>>) {

@@ -1,18 +1,19 @@
 //! Retained records and the cursors that refer to them.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 use std::ops::RangeBounds;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Id(u64);
+pub(crate) struct Id(NonZeroU64);
 
 // Identity spans resolver lifetimes. Only installation allocates an ID.
 #[allow(
     clippy::disallowed_types,
     reason = "independent setup-only identity allocator"
 )]
-static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Id {
     #[allow(
@@ -25,8 +26,14 @@ impl Id {
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                     next.checked_add(1)
                 })
+                .ok()
+                .and_then(NonZeroU64::new)
                 .expect("fabric IDs exhausted"),
         )
+    }
+
+    pub(crate) fn generation(self) -> NonZeroU64 {
+        self.0
     }
 }
 
@@ -45,6 +52,10 @@ pub struct Subscriber {
 impl Subscriber {
     pub fn allocate() -> Self {
         SubscriberSpace::allocate().bind_generation(0)
+    }
+
+    pub fn space(self) -> SubscriberSpace {
+        self.namespace
     }
 }
 
