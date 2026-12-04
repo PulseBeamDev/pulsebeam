@@ -142,7 +142,7 @@ pub(crate) enum ShardUpdateOp {
     },
     UpdateNetworkReverse(NetworkReverseUpdate),
     SetWanTransit {
-        publication: PublicationKey,
+        source: PublicationSource,
         enabled: bool,
     },
     InstallOrderedWorkerReceiver(OrderedReceiverPermit),
@@ -167,9 +167,6 @@ pub(crate) enum ShardUpdateOp {
     RemoveParticipant {
         connection: ConnectionId,
         address: NodeTransportAddress,
-    },
-    RemoveTrackRuntime {
-        publication_id: PublicationKey,
     },
 }
 
@@ -274,6 +271,15 @@ pub(crate) struct PublicationHolder {
     pub publisher: ConnectionId,
 }
 
+impl PublicationHolder {
+    pub(crate) fn source(self) -> PublicationSource {
+        PublicationSource {
+            publication: self.publication,
+            publisher: self.publisher,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(
     clippy::disallowed_types,
@@ -308,7 +314,7 @@ impl PublicationResidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LocalPublicationEnd {
+pub(crate) struct PublicationSource {
     pub publication: PublicationKey,
     pub publisher: ConnectionId,
 }
@@ -352,7 +358,8 @@ pub(crate) struct ShardUpdate {
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_route_installs: Vec<InstallLinkRoute>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
-    pub local_publication_ends: Vec<LocalPublicationEnd>,
+    pub local_publication_ends: Vec<PublicationSource>,
+    pub mirror_ends: Vec<PublicationSource>,
     pub publication_cutoffs: Vec<PublicationResidence>,
     pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
@@ -384,6 +391,7 @@ impl ShardUpdate {
             link_route_installs: Vec::new(),
             link_route_cutoffs: Vec::new(),
             local_publication_ends: Vec::new(),
+            mirror_ends: Vec::new(),
             publication_cutoffs: Vec::new(),
             ordered_receiver_cutoffs: Vec::new(),
         }
@@ -412,6 +420,7 @@ impl ShardUpdate {
             && self.link_route_installs.is_empty()
             && self.link_route_cutoffs.is_empty()
             && self.local_publication_ends.is_empty()
+            && self.mirror_ends.is_empty()
             && self.publication_cutoffs.is_empty()
             && self.ordered_receiver_cutoffs.is_empty()
     }
@@ -805,11 +814,7 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_local_publication_end(
-        &mut self,
-        generation: u64,
-        end: LocalPublicationEnd,
-    ) {
+    pub(crate) fn stage_local_publication_end(&mut self, generation: u64, end: PublicationSource) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
@@ -819,6 +824,16 @@ impl ShardUpdateWriter {
             );
         }
         commit.local_publication_ends.push(end);
+    }
+
+    pub(crate) fn stage_mirror_end(&mut self, generation: u64, source: PublicationSource) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("mirror withdrawal must use the current shard generation");
+        }
+        commit.mirror_ends.push(source);
     }
 
     pub(crate) fn stage_publication_cutoff(
@@ -1025,8 +1040,7 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::RemoveTrackRuntime { .. }
-            | Self::ExpectLocalFeedback { .. }
+            Self::ExpectLocalFeedback { .. }
             | Self::InstallLocalFeedback { .. }
             | Self::UpdateNetworkReverse(_)
             | Self::SetWanTransit { .. } => true,
@@ -1070,7 +1084,10 @@ mod tests {
         writer.stage(
             7,
             ShardUpdateOp::SetWanTransit {
-                publication: publication_id,
+                source: PublicationSource {
+                    publication: publication_id,
+                    publisher: crate::entity::ConnectionId::new(),
+                },
                 enabled: true,
             },
         );
@@ -1089,11 +1106,12 @@ mod tests {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (publication_id, _) = receiver_update();
+        let source = PublicationSource {
+            publication: publication_id,
+            publisher: crate::entity::ConnectionId::new(),
+        };
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
-            writer.stage(
-                generation,
-                ShardUpdateOp::RemoveTrackRuntime { publication_id },
-            );
+            writer.stage_mirror_end(generation, source);
             assert_eq!(writer.publish(), Some(generation));
         }
         let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
@@ -1129,15 +1147,19 @@ mod tests {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (publication_id, _) = receiver_update();
+        let source = PublicationSource {
+            publication: publication_id,
+            publisher: crate::entity::ConnectionId::new(),
+        };
         writer.stage(
             1,
             ShardUpdateOp::SetWanTransit {
-                publication: publication_id,
+                source,
                 enabled: true,
             },
         );
         assert_eq!(writer.enqueue(), Some(1));
-        writer.stage(2, ShardUpdateOp::RemoveTrackRuntime { publication_id });
+        writer.stage_mirror_end(2, source);
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());

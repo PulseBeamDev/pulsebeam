@@ -3379,12 +3379,13 @@ impl ControllerActor {
             if admitted {
                 for op in &outcome.operations {
                     let target = match op {
-                        TrackLifecycleOperation::Update { shard, .. }
+                        TrackLifecycleOperation::WanTransit { shard, .. }
                         | TrackLifecycleOperation::EndLocalPublication { shard, .. }
                         | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                         | TrackLifecycleOperation::InstallFeedback { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
+                        TrackLifecycleOperation::EndMirror(holder) => holder.shard,
                         TrackLifecycleOperation::MediaRelation { binding, .. } => {
                             if let Some(touched) = affected.get_mut(binding.destination.index()) {
                                 *touched = true;
@@ -3864,12 +3865,19 @@ impl ControllerActor {
                     writer.stage_local_publication_end(outcome.generation, end);
                     self.mark_update_touched(shard);
                 }
-                TrackLifecycleOperation::Update {
+                TrackLifecycleOperation::WanTransit {
                     shard,
-                    op,
-                    publisher,
+                    source,
+                    enabled,
                 } => {
-                    self.stage_publication_lifecycle(shard, outcome.generation, op, publisher);
+                    self.stage_update_at(
+                        shard,
+                        outcome.generation,
+                        crate::shard_update::ShardUpdateOp::SetWanTransit { source, enabled },
+                    );
+                }
+                TrackLifecycleOperation::EndMirror(holder) => {
+                    self.stage_mirror_withdrawal(outcome.generation, holder);
                 }
                 TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
                     self.stage_receiver_update_at(shard, outcome.generation, update);
@@ -4099,31 +4107,20 @@ impl ControllerActor {
         receipt
     }
 
-    fn stage_publication_lifecycle(
+    fn stage_mirror_withdrawal(
         &mut self,
-        shard: ShardId,
         generation: u64,
-        op: crate::shard_update::ShardUpdateOp,
-        publisher: Option<ConnectionId>,
+        holder: crate::shard_update::PublicationHolder,
     ) {
-        use crate::shard_update::{PublicationHolder, ShardUpdateOp};
-
-        if let Some(publisher) = publisher
-            && let ShardUpdateOp::RemoveTrackRuntime { publication_id } = op
-            && let Some(residence) = self.publication_holders.withdrawal(PublicationHolder {
-                shard,
-                publication: publication_id,
-                publisher,
-            })
-        {
-            let Some(writer) = self.updates.get_mut(shard.index()) else {
-                pulsebeam_runtime::fatal!("publication withdrawal must target its issued shard");
-            };
+        let Some(writer) = self.updates.get_mut(holder.shard.index()) else {
+            pulsebeam_runtime::fatal!("publication withdrawal must target its issued shard");
+        };
+        if let Some(residence) = self.publication_holders.withdrawal(holder) {
             writer.stage_publication_cutoff(generation, residence);
-            self.mark_update_touched(shard);
-            return;
+        } else {
+            writer.stage_mirror_end(generation, holder.source());
         }
-        self.stage_update_at(shard, generation, op);
+        self.mark_update_touched(holder.shard);
     }
 
     fn stage_update_at(
@@ -7381,7 +7378,10 @@ mod replacement_tests {
             let publication_id =
                 first.fixture_publication(crate::entity::TrackKind::Audio, "remote-holder");
             let generation = actor.lifecycle.next_generation();
-            remote_execution.fixture_remote_residence(publication_id);
+            remote_execution.fixture_mirror(crate::shard_update::PublicationSource {
+                publication: publication_id,
+                publisher: first,
+            });
             actor.publication_holders.issue(
                 crate::shard_update::PublicationHolder {
                     shard: remote,
@@ -7391,11 +7391,13 @@ mod replacement_tests {
                 generation,
             );
             let generation = actor.lifecycle.next_generation();
-            actor.stage_publication_lifecycle(
-                remote,
+            actor.stage_mirror_withdrawal(
                 generation,
-                crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
-                Some(first),
+                crate::shard_update::PublicationHolder {
+                    shard: remote,
+                    publication: publication_id,
+                    publisher: first,
+                },
             );
             actor.publish_staged();
             actor.remove_incarnation(participant, first);
@@ -8429,7 +8431,10 @@ mod replacement_tests {
         let publication_id =
             connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
         let generation = actor.lifecycle.next_generation();
-        shards[1].fixture_remote_residence(publication_id);
+        shards[1].fixture_mirror(crate::shard_update::PublicationSource {
+            publication: publication_id,
+            publisher: connection,
+        });
         actor.publication_holders.issue(
             crate::shard_update::PublicationHolder {
                 shard: remote,
@@ -8518,11 +8523,13 @@ mod replacement_tests {
         actor.ownership.retire(&old_ticket, now);
         assert!(actor.ownership.has_incarnation(incarnation));
         let generation = actor.lifecycle.next_generation();
-        actor.stage_publication_lifecycle(
-            remote,
+        actor.stage_mirror_withdrawal(
             generation,
-            crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
-            Some(connection),
+            crate::shard_update::PublicationHolder {
+                shard: remote,
+                publication: publication_id,
+                publisher: connection,
+            },
         );
         actor.publish_staged();
         actor.ownership.queue_retirement(incarnation);
@@ -10456,10 +10463,12 @@ mod replacement_tests {
         );
         while let Ok(update) = right_updates.try_recv() {
             assert!(update.local_publication_ends.is_empty());
-            assert!(!update.lifecycle.iter().any(|op| matches!(
-                op,
-                ShardUpdateOp::RemoveTrackRuntime { .. } | ShardUpdateOp::RetireTransport { .. }
-            )));
+            assert!(
+                !update
+                    .lifecycle
+                    .iter()
+                    .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }))
+            );
         }
 
         left.close(from_right).await.unwrap();

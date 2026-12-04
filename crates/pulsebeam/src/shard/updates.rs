@@ -175,10 +175,20 @@ impl ShardUpdateApplication {
                     local_publication_ended = true;
                 }
             }
-            for residence in &delta.publication_cutoffs {
-                let publication = residence.holder.publication;
-                execution.retire_publication(publication);
-                self.discard_publication_effects(publication);
+            for source in delta.mirror_ends.iter().copied().chain(
+                delta
+                    .publication_cutoffs
+                    .iter()
+                    .map(|residence| residence.holder.source()),
+            ) {
+                if execution.end_mirror(source) {
+                    self.discard_publication_effects(source.publication);
+                } else {
+                    self.pending_participant_effects.retain(|(_, effect)| {
+                        !matches!(effect, ParticipantEffect::TrackCandidateAdded { track }
+                            if track.id() == source.publication && track.meta().connection_id == source.publisher)
+                    });
+                }
             }
             for op in delta
                 .lifecycle
@@ -278,6 +288,7 @@ impl ShardUpdateApplication {
                 })
                 .collect::<Vec<_>>();
             if local_publication_ended
+                || !delta.mirror_ends.is_empty()
                 || !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
                 || !link_routes.is_empty()
@@ -425,14 +436,9 @@ impl ShardUpdateApplication {
 
     fn apply_lifecycle_op(&mut self, execution: &mut ShardExecution, op: &ShardUpdateOp) {
         execution.apply_lifecycle_op(op);
-        match op {
-            ShardUpdateOp::RemoveParticipant { connection, .. } => self
-                .pending_participant_effects
-                .retain(|(pending, _)| *pending != *connection),
-            ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
-                self.discard_publication_effects(*publication_id);
-            }
-            _ => {}
+        if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
+            self.pending_participant_effects
+                .retain(|(pending, _)| *pending != *connection);
         }
     }
 
@@ -469,8 +475,7 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         ShardUpdateOp::RetireWorkerMediaSender(_)
         | ShardUpdateOp::RetireWorkerMediaReceiver(_)
         | ShardUpdateOp::RetireTransport { .. }
-        | ShardUpdateOp::RemoveParticipant { .. }
-        | ShardUpdateOp::RemoveTrackRuntime { .. } => LifecyclePhase::Retire,
+        | ShardUpdateOp::RemoveParticipant { .. } => LifecyclePhase::Retire,
     }
 }
 

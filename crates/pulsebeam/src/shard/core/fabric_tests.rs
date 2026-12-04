@@ -15,7 +15,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     use crate::participant::ParticipantEffect;
     use crate::route::{LinkRouteAttempt, RouteAction};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{LinkRouteSpec, LocalPublicationEnd, new_shard_update};
+    use crate::shard_update::{LinkRouteSpec, PublicationSource, new_shard_update};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -67,7 +67,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
 
     writer.stage_local_publication_end(
         3,
-        LocalPublicationEnd {
+        PublicationSource {
             publication,
             publisher: replacement,
         },
@@ -79,7 +79,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     assert!(execution.registry.remove(publisher, transport).is_some());
     writer.stage_local_publication_end(
         4,
-        LocalPublicationEnd {
+        PublicationSource {
             publication,
             publisher,
         },
@@ -455,15 +455,20 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     assert_eq!(delayed.try_recv(), Ok(None));
     assert_eq!(retired.try_recv(), Ok(target.attempt));
 
+    let publisher = ConnectionId::new();
     let transit = LinkRouteSpec {
         attempt: LinkRouteAttempt { shard, serial: 2 },
-        publication: ConnectionId::new().fixture_publication(TrackKind::Audio, "transit-only"),
+        publication: publisher.fixture_publication(TrackKind::Audio, "transit-only"),
         ..target
+    };
+    let source = crate::shard_update::PublicationSource {
+        publication: transit.publication,
+        publisher,
     };
     writer.stage(
         6,
         ShardUpdateOp::SetWanTransit {
-            publication: transit.publication,
+            source,
             enabled: true,
         },
     );
@@ -497,6 +502,44 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(installed.try_recv(), Ok(Some(child)));
+
+    let stale = crate::shard_update::PublicationSource {
+        publisher: ConnectionId::new(),
+        ..source
+    };
+    writer.stage(
+        8,
+        ShardUpdateOp::SetWanTransit {
+            source: stale,
+            enabled: false,
+        },
+    );
+    writer.stage_mirror_end(8, stale);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(
+        execution.runtime.track_handle(source.publication),
+        Some(track)
+    );
+    assert!(
+        execution
+            .runtime
+            .network_fabric_source(destination)
+            .is_some()
+    );
+
+    writer.stage(
+        9,
+        ShardUpdateOp::SetWanTransit {
+            source,
+            enabled: false,
+        },
+    );
+    writer.stage_mirror_end(9, source);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(execution.runtime.track_handle(source.publication).is_none());
+    assert!(execution.runtime.network_fabric_source(destination).is_none());
 }
 
 #[derive(Clone, Copy)]
@@ -842,15 +885,13 @@ impl FabricRtpFixture {
         let receiver = self.receiver().connection_id;
         self.execution
             .apply_receiver_update(&ReceiverUpdate::withdraw(old, [receiver]));
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: old,
-            });
+        self.execution.retire_publication(old);
+        let publisher = self.publisher().connection_id;
         let track = self
             .execution
             .runtime
-            .install_track(publication, Some(self.publisher));
-        let publisher = self.publisher().connection_id;
+            .install_local_track(publication, self.publisher, publisher)
+            .unwrap();
         assert!(self.execution.apply_participant_effect(
             publisher,
             crate::participant::ParticipantEffect::TrackPublished {

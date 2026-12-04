@@ -18,9 +18,7 @@ use crate::{
     id::ShardId,
     participant::ParticipantEffect,
     route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    shard_update::{
-        LocalPublicationEnd, PublicationHolder, ReceiverChange, ReceiverUpdate, ShardUpdateOp,
-    },
+    shard_update::{PublicationHolder, PublicationSource, ReceiverChange, ReceiverUpdate},
     track::{Track, TrackSelector},
 };
 
@@ -178,17 +176,18 @@ pub(super) enum TrackLifecycleOperation {
     LinkEndpoint(EndpointChange),
     EndLocalPublication {
         shard: ShardId,
-        end: LocalPublicationEnd,
+        end: PublicationSource,
     },
     InstallFeedback {
         shard: ShardId,
         target: Endpoint,
     },
-    Update {
+    WanTransit {
         shard: ShardId,
-        op: ShardUpdateOp,
-        publisher: Option<ConnectionId>,
+        source: PublicationSource,
+        enabled: bool,
     },
+    EndMirror(PublicationHolder),
     ReceiverUpdate {
         shard: ShardId,
         update: ReceiverUpdate,
@@ -221,11 +220,11 @@ impl TrackLifecycleStager {
         }
     }
 
-    fn update(&mut self, shard: ShardId, op: ShardUpdateOp) {
-        self.operations.push(TrackLifecycleOperation::Update {
+    fn transit(&mut self, shard: ShardId, source: PublicationSource, enabled: bool) {
+        self.operations.push(TrackLifecycleOperation::WanTransit {
             shard,
-            op,
-            publisher: None,
+            source,
+            enabled,
         });
     }
 
@@ -1778,7 +1777,8 @@ impl TrackLifecycle {
                     .then_some(remote_receiver_demand),
             },
         );
-        let destination = self.reconcile_transit(identity, origin.shard, false, stager);
+        let destination =
+            self.reconcile_transit(identity, origin.shard, origin.connection, false, stager);
         destination.local_publisher = Some(origin.connection);
         destination.remote_receiver_demand = remote_receiver_demand;
 
@@ -1858,7 +1858,13 @@ impl TrackLifecycle {
                     remote_demand_change: None,
                 },
             );
-            self.reconcile_transit(identity, shard, desired.transit == Some(shard), stager);
+            self.reconcile_transit(
+                identity,
+                shard,
+                desired.track.meta().connection_id,
+                desired.transit == Some(shard),
+                stager,
+            );
             if initializing.contains(&shard)
                 && let Some(target) = feedback
             {
@@ -1957,14 +1963,19 @@ impl TrackLifecycle {
                 remote_demand_change: destination.remote_receiver_demand.then_some(false),
             },
         );
-        if destination.wan_transit {
-            stager.update(
-                shard,
-                ShardUpdateOp::SetWanTransit {
-                    publication: identity.publication_id,
-                    enabled: false,
-                },
+        let Some(track) = self.topology.track(identity) else {
+            debug_assert!(
+                false,
+                "withdrawing a delivery requires its issued publication"
             );
+            return;
+        };
+        let source = PublicationSource {
+            publication: identity.publication_id,
+            publisher: track.meta().connection_id,
+        };
+        if destination.wan_transit {
+            stager.transit(shard, source, false);
         }
         if let Some(origin) = destination.worker_interest {
             stager
@@ -1983,24 +1994,20 @@ impl TrackLifecycle {
                 .operations
                 .push(TrackLifecycleOperation::EndLocalPublication {
                     shard,
-                    end: LocalPublicationEnd {
+                    end: PublicationSource {
                         publication: identity.publication_id,
                         publisher,
                     },
                 });
             return;
         }
-        let publisher = (!self.ingress.contains_key(&identity))
-            .then(|| self.topology.track(identity))
-            .flatten()
-            .map(|track| track.meta().connection_id);
-        stager.operations.push(TrackLifecycleOperation::Update {
-            shard,
-            op: ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: identity.publication_id,
-            },
-            publisher,
-        });
+        stager
+            .operations
+            .push(TrackLifecycleOperation::EndMirror(PublicationHolder {
+                shard,
+                publication: source.publication,
+                publisher: source.publisher,
+            }));
     }
 
     fn stage_track_effect(
@@ -2184,6 +2191,7 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         shard: ShardId,
+        publisher: ConnectionId,
         transit: bool,
         stager: &mut TrackLifecycleStager,
     ) -> &mut TrackDestination {
@@ -2193,12 +2201,13 @@ impl TrackLifecycle {
             .expect("track destination disappeared during reconciliation");
         if destination.wan_transit != transit {
             destination.wan_transit = transit;
-            stager.update(
+            stager.transit(
                 shard,
-                ShardUpdateOp::SetWanTransit {
+                PublicationSource {
                     publication: identity.publication_id,
-                    enabled: transit,
+                    publisher,
                 },
+                transit,
             );
         }
         destination
@@ -2359,16 +2368,13 @@ mod tests {
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
                 TrackLifecycleOperation::EndLocalPublication { .. }
-                | TrackLifecycleOperation::Update {
-                    op: ShardUpdateOp::RemoveTrackRuntime { .. },
-                    ..
-                } => {
+                | TrackLifecycleOperation::EndMirror(_) => {
                     kinds.push(OpKind::RemoveRuntime);
                 }
                 TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
-                TrackLifecycleOperation::Update { .. }
+                TrackLifecycleOperation::WanTransit { .. }
                 | TrackLifecycleOperation::MediaRelation { .. }
                 | TrackLifecycleOperation::InstallFeedback { .. } => {}
             }
@@ -2411,11 +2417,9 @@ mod tests {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::EndLocalPublication { shard: held, .. }
-                | TrackLifecycleOperation::Update {
-                    shard: held,
-                    op: ShardUpdateOp::RemoveTrackRuntime { .. },
-                    ..
-                } if *held == shard => {
+                | TrackLifecycleOperation::EndMirror(PublicationHolder { shard: held, .. })
+                    if *held == shard =>
+                {
                     kinds.push(OpKind::RemoveRuntime);
                 }
                 _ => {}
@@ -2828,9 +2832,14 @@ mod tests {
                 role: EndpointRole::Ingress(upstream),
             })
         );
-        assert!(installed.operations.iter().any(|operation| matches!(operation,
-            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: true }, .. }
-            if *destination == shard && *held == publication)));
+        assert!(
+            installed
+                .operations
+                .iter()
+                .any(|operation| matches!(operation,
+            TrackLifecycleOperation::WanTransit { shard: destination, source, enabled: true }
+            if *destination == shard && source.publication == publication))
+        );
         assert!(
             !installed
                 .operations
@@ -2846,9 +2855,14 @@ mod tests {
         let retired = lifecycle
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
             .unwrap();
-        assert!(retired.operations.iter().any(|operation| matches!(operation,
-            TrackLifecycleOperation::Update { shard: destination, op: ShardUpdateOp::SetWanTransit { publication: held, enabled: false }, .. }
-            if *destination == shard && *held == publication)));
+        assert!(
+            retired
+                .operations
+                .iter()
+                .any(|operation| matches!(operation,
+            TrackLifecycleOperation::WanTransit { shard: destination, source, enabled: false }
+            if *destination == shard && source.publication == publication))
+        );
         assert!(op_kinds(&retired).contains(&OpKind::RetireRoute));
         assert!(op_kinds(&retired).contains(&OpKind::RemoveRuntime));
     }
@@ -3800,10 +3814,8 @@ mod tests {
         assert!(lifecycle.ingress_sources(endpoint).next().is_none());
         assert!(!viewer_removed.operations.iter().any(|operation| matches!(
             operation,
-            TrackLifecycleOperation::Update {
-                op: ShardUpdateOp::SetWanTransit { .. },
-                ..
-            } | TrackLifecycleOperation::LinkEndpoint(EndpointChange::Withdraw(_))
+            TrackLifecycleOperation::WanTransit { .. }
+                | TrackLifecycleOperation::LinkEndpoint(EndpointChange::Withdraw(_))
         )));
         lifecycle
             .withdraw_routed_ingress(endpoint, publication, &registry, now)

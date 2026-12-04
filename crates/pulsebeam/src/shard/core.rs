@@ -1617,6 +1617,14 @@ impl ShardCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_mirror(&mut self, source: crate::shard_update::PublicationSource) {
+        self.execution
+            .runtime
+            .install_remote_track(source.publication, source.publisher)
+            .unwrap();
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_publication_receiver(
         &self,
         publication: crate::entity::PublicationKey,
@@ -3348,11 +3356,8 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
                 self.runtime.update_network_feedback(update);
             }
-            crate::shard_update::ShardUpdateOp::SetWanTransit {
-                publication,
-                enabled,
-            } => {
-                self.runtime.set_wan_transit(*publication, *enabled);
+            crate::shard_update::ShardUpdateOp::SetWanTransit { source, enabled } => {
+                self.runtime.set_wan_transit(*source, *enabled);
             }
             crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
                 self.runtime.install_ordered_worker_receiver(permit.clone());
@@ -3441,24 +3446,38 @@ impl ShardExecution {
                 }
                 self.retire_rtc_binding(*connection, *address);
             }
-            crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
-                self.retire_publication(*publication_id);
-            }
         }
     }
 
     pub(super) fn end_local_publication(
         &mut self,
-        source: crate::shard_update::LocalPublicationEnd,
+        source: crate::shard_update::PublicationSource,
     ) -> bool {
-        if self.runtime.source_connection(source.publication) != Some(source.publisher) {
+        let Some(track) = self.runtime.track_handle(source.publication) else {
+            return false;
+        };
+        if self.runtime.publication_publisher(track) != Some(source.publisher)
+            || self.runtime.source_origin(track).is_none()
+        {
             return false;
         }
         self.retire_publication(source.publication);
         true
     }
 
-    pub(super) fn retire_publication(&mut self, publication: crate::entity::PublicationKey) {
+    pub(super) fn end_mirror(&mut self, source: crate::shard_update::PublicationSource) -> bool {
+        if let Some(track) = self.runtime.track_handle(source.publication) {
+            if self.runtime.publication_publisher(track) != Some(source.publisher)
+                || self.runtime.source_origin(track).is_some()
+            {
+                return false;
+            }
+            self.retire_publication(source.publication);
+        }
+        true
+    }
+
+    fn retire_publication(&mut self, publication: crate::entity::PublicationKey) {
         if let Some(track) = self.runtime.track_handle(publication) {
             debug_assert!(
                 !self.has_receiver_demand(track),
@@ -3632,6 +3651,12 @@ impl ShardExecution {
                 // QUIC registered the exact source before announcing it.
                 return true;
             }
+            (Some(handle), ParticipantEffect::TrackCandidateAdded { track })
+                if self.runtime.publication_publisher(handle)
+                    != Some(track.meta().connection_id) =>
+            {
+                return false;
+            }
             (Some(track), _) => track,
             (None, ParticipantEffect::TrackPublished { .. })
                 if self.rtp_publisher_io_authorized(handle) =>
@@ -3650,7 +3675,10 @@ impl ShardExecution {
                     .resolve_connection(track.meta().connection_id)
                     .is_none() =>
             {
-                let Some(track) = self.runtime.install_remote_track(publication) else {
+                let Some(track) = self
+                    .runtime
+                    .install_remote_track(publication, track.meta().connection_id)
+                else {
                     return false;
                 };
                 track
@@ -8215,9 +8243,7 @@ mod wrong_owner_tests {
                 publication_id,
                 [receiver],
             ));
-        core.execution.apply_lifecycle_op(
-            &crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
-        );
+        core.execution.retire_publication(publication_id);
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -8374,7 +8400,10 @@ mod wrong_owner_tests {
             })
             .collect::<Vec<_>>();
         for publication_id in &track_ids {
-            core.fixture_remote_residence(*publication_id);
+            core.fixture_mirror(crate::shard_update::PublicationSource {
+                publication: *publication_id,
+                publisher: connection,
+            });
         }
         let receiver_updates = track_ids
             .iter()
@@ -8458,10 +8487,11 @@ mod wrong_owner_tests {
         );
         writer.stage_publication_cutoff(3, residence.clone());
         for publication_id in track_ids.iter().skip(1) {
-            writer.stage(
+            writer.stage_mirror_end(
                 3,
-                crate::shard_update::ShardUpdateOp::RemoveTrackRuntime {
-                    publication_id: *publication_id,
+                crate::shard_update::PublicationSource {
+                    publication: *publication_id,
+                    publisher: connection,
                 },
             );
         }

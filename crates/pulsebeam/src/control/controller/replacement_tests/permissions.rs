@@ -576,13 +576,14 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         );
         if index >= 2 {
             assert!(outcome.operations.iter().all(|operation| match operation {
-                TrackLifecycleOperation::Update { shard, .. }
+                TrackLifecycleOperation::WanTransit { shard, .. }
                 | TrackLifecycleOperation::EndLocalPublication { shard, .. }
                 | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                 | TrackLifecycleOperation::InstallFeedback { shard, .. }
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),
                 TrackLifecycleOperation::LinkEndpoint(change) => change.shard() != ShardId::new(1),
+                TrackLifecycleOperation::EndMirror(holder) => holder.shard != ShardId::new(1),
                 TrackLifecycleOperation::MediaRelation { binding, .. } =>
                     binding.destination != ShardId::new(1) && binding.origin != ShardId::new(1),
                 TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } =>

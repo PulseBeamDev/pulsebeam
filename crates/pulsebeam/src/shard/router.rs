@@ -541,17 +541,12 @@ struct LocalFeedback {
     pending: Vec<(Instant, ReversePacket)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalTrackOrigin {
-    participant: ParticipantHandle,
-    connection: crate::entity::ConnectionId,
-}
-
 struct TrackRuntime {
     id: crate::entity::PublicationKey,
     media: TrackSources,
     reserved_media: TrackSources,
-    origin: Option<LocalTrackOrigin>,
+    publisher: crate::entity::ConnectionId,
+    origin: Option<ParticipantHandle>,
     local_feedback: Option<Box<LocalFeedback>>,
     network_feedback: Option<crate::shard_update::CompiledRoute>,
     wan_transit: bool,
@@ -686,20 +681,14 @@ impl ShardRuntime {
     }
 
     pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
-        self.tracks
-            .get(handle)?
-            .origin
-            .map(|origin| origin.participant)
+        self.tracks.get(handle)?.origin
     }
 
-    pub(super) fn source_connection(
+    pub(super) fn publication_publisher(
         &self,
-        publication: crate::entity::PublicationKey,
+        track: TrackHandle,
     ) -> Option<crate::entity::ConnectionId> {
-        self.tracks
-            .get(self.track_handle(publication)?)?
-            .origin
-            .map(|origin| origin.connection)
+        Some(self.tracks.get(track)?.publisher)
     }
 
     pub(super) fn receivers(&self, track: TrackHandle) -> &[ParticipantHandle] {
@@ -793,9 +782,7 @@ impl ShardRuntime {
             return None;
         }
         let bound = self.tracks.get_mut(track)?;
-        if bound
-            .origin
-            .is_none_or(|origin| origin.participant != publisher)
+        if bound.origin != Some(publisher)
             || !admits_fabric_encoding(
                 bound
                     .fabric_slots()
@@ -863,9 +850,7 @@ impl ShardRuntime {
         let Some(track) = self.tracks.get_mut(track) else {
             return false;
         };
-        if track
-            .origin
-            .is_none_or(|origin| origin.participant != publisher)
+        if track.origin != Some(publisher)
             || sources.is_empty()
             || sources.iter().enumerate().any(|(i, source)| {
                 !track.reserved_media.sources().contains(source)
@@ -2263,13 +2248,14 @@ impl ShardRuntime {
 
     pub(super) fn set_wan_transit(
         &mut self,
-        publication: crate::entity::PublicationKey,
+        source: crate::shard_update::PublicationSource,
         enabled: bool,
     ) {
-        let handle = match self.track_handle(publication) {
+        let handle = match self.track_handle(source.publication) {
             Some(handle) => handle,
             None if enabled => {
-                let Some(handle) = self.install_remote_track(publication) else {
+                let Some(handle) = self.install_remote_track(source.publication, source.publisher)
+                else {
                     return;
                 };
                 handle
@@ -2279,7 +2265,10 @@ impl ShardRuntime {
         let Some(track) = self.tracks.get_mut(handle) else {
             return;
         };
-        if track.origin.is_some() || track.wan_transit == enabled {
+        if track.origin.is_some()
+            || track.publisher != source.publisher
+            || track.wan_transit == enabled
+        {
             return;
         }
         track.wan_transit = enabled;
@@ -4726,20 +4715,15 @@ impl ShardRuntime {
         participant: ParticipantHandle,
         connection: crate::entity::ConnectionId,
     ) -> Option<TrackHandle> {
-        self.install_track_for(
-            publication,
-            Some(LocalTrackOrigin {
-                participant,
-                connection,
-            }),
-        )
+        self.install_track_for(publication, connection, Some(participant))
     }
 
     pub(super) fn install_remote_track(
         &mut self,
         publication: crate::entity::PublicationKey,
+        publisher: crate::entity::ConnectionId,
     ) -> Option<TrackHandle> {
-        self.install_track_for(publication, None)
+        self.install_track_for(publication, publisher, None)
     }
 
     #[cfg(test)]
@@ -4750,10 +4734,8 @@ impl ShardRuntime {
     ) -> TrackHandle {
         self.install_track_for(
             publication,
-            origin.map(|participant| LocalTrackOrigin {
-                participant,
-                connection: crate::entity::ConnectionId::from_bytes([0; 16]),
-            }),
+            crate::entity::ConnectionId::from_bytes([0; 16]),
+            origin,
         )
         .unwrap()
     }
@@ -4761,15 +4743,18 @@ impl ShardRuntime {
     fn install_track_for(
         &mut self,
         publication_id: crate::entity::PublicationKey,
-        origin: Option<LocalTrackOrigin>,
+        publisher: crate::entity::ConnectionId,
+        origin: Option<ParticipantHandle>,
     ) -> Option<TrackHandle> {
         if let Some(handle) = self.track_handle(publication_id) {
-            return (self.tracks.get(handle)?.origin == origin).then_some(handle);
+            let held = self.tracks.get(handle)?;
+            return (held.origin == origin && held.publisher == publisher).then_some(handle);
         }
         let handle = self.tracks.insert(TrackRuntime {
             id: publication_id,
             media: TrackSources::default(),
             reserved_media: TrackSources::default(),
+            publisher,
             origin,
             local_feedback: None,
             network_feedback: None,
@@ -4911,7 +4896,7 @@ impl ShardRuntime {
             return None;
         };
         let runtime = self.tracks.get(target)?;
-        let origin = runtime.origin?.participant;
+        let origin = runtime.origin?;
         Some((origin, target))
     }
 }
