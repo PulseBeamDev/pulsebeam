@@ -1669,25 +1669,6 @@ impl TrackLifecycle {
                 },
             );
         }
-
-        let mut added_bindings = desired
-            .bindings
-            .difference(&previous_bindings)
-            .copied()
-            .collect::<Vec<_>>();
-        added_bindings.sort();
-        for participant in added_bindings {
-            debug_assert!(desired.candidates.contains(&participant));
-            self.stage_track_effect(
-                identity,
-                desired.locations.get(&participant),
-                registry,
-                stager,
-                ParticipantEffect::TrackSubscribed {
-                    publication_id: identity.publication_id,
-                },
-            );
-        }
     }
 
     fn reconcile_remote_residency(
@@ -2025,11 +2006,7 @@ impl TrackLifecycle {
             return;
         };
         let participant = location.participant;
-        let requires_placement = matches!(
-            effect,
-            ParticipantEffect::TrackCandidateAdded { .. }
-                | ParticipantEffect::TrackSubscribed { .. }
-        );
+        let requires_placement = matches!(effect, ParticipantEffect::TrackCandidateAdded { .. });
         if !self.placements.contains_key(&(identity, location.shard)) {
             if requires_placement {
                 debug_assert!(
@@ -2711,12 +2688,9 @@ mod tests {
         let (identity, outcome) = publish_audio(&mut lifecycle, &registry, 1, 1);
         assert_eq!(
             effect_kinds(&outcome),
-            vec![
-                EffectKind::CandidateAdded,
-                EffectKind::Subscribed,
-                EffectKind::Published,
-            ]
+            vec![EffectKind::CandidateAdded, EffectKind::Published]
         );
+        assert_eq!(receiver_updates_on(&outcome, 0), [identity.publication_id]);
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert_internal_invariants(&lifecycle, &registry);
@@ -2739,10 +2713,8 @@ mod tests {
             .pop()
             .unwrap();
 
-        assert_eq!(
-            effect_kinds(&outcome),
-            vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
-        );
+        assert_eq!(effect_kinds(&outcome), [EffectKind::CandidateAdded]);
+        assert_eq!(receiver_updates_on(&outcome, 0), [identity.publication_id]);
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert!(forward_install_on(&outcome, 0).is_none());
@@ -2778,7 +2750,8 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
+        assert!(effect_kinds(&activate).is_empty());
+        assert_eq!(receiver_updates_on(&activate, 0), [identity.publication_id]);
         assert!(lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
 
         let deactivate = lifecycle.deactivate(
@@ -2923,10 +2896,7 @@ mod tests {
         assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
-        assert_eq!(
-            operations_on(&outcome, 1),
-            vec![OpKind::Subscribed, OpKind::ReceiverChanges]
-        );
+        assert_eq!(operations_on(&outcome, 1), vec![OpKind::ReceiverChanges]);
         assert_eq!(
             receiver_updates_on(&outcome, 1),
             vec![identity.publication_id]
@@ -3592,10 +3562,8 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert_eq!(
-            effect_kinds(&first),
-            vec![EffectKind::CandidateAdded, EffectKind::Subscribed]
-        );
+        assert_eq!(effect_kinds(&first), [EffectKind::CandidateAdded]);
+        assert_eq!(receiver_updates_on(&first, 0), [identity.publication_id]);
 
         let second = lifecycle
             .subscribe(
@@ -4550,7 +4518,11 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert_eq!(effect_kinds(&first_activate), vec![EffectKind::Subscribed]);
+        assert!(effect_kinds(&first_activate).is_empty());
+        assert_eq!(
+            receiver_updates_on(&first_activate, 1),
+            [identity.publication_id]
+        );
         assert!(forward_install_on(&first_activate, 1).is_none());
         assert_eq!(
             destination(&lifecycle, identity, 1).worker_interest,
@@ -4754,7 +4726,8 @@ mod tests {
                 &registry,
                 Instant::now(),
             );
-            assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
+            assert!(effect_kinds(&activate).is_empty());
+            assert_eq!(receiver_updates_on(&activate, 1), [identity.publication_id]);
             assert!(
                 lifecycle
                     .placements

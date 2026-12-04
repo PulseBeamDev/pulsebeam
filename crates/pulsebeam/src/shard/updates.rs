@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use pulsebeam_runtime::sync::oneshot;
 
@@ -111,7 +111,7 @@ impl ShardUpdateApplication {
                         execution.apply_participant_effect(*connection, effect.clone());
                     }
                 }
-                self.discard_withdrawn_grants(&delta.participant_effects);
+                self.cancel_withdrawn_candidates(&delta.participant_effects);
                 self.apply_pending_participant_effects(execution);
                 for (connection, effect) in &delta.participant_effects {
                     if !matches!(effect, ParticipantEffect::TrackPublished { .. })
@@ -394,33 +394,22 @@ impl ShardUpdateApplication {
         self.pending_update.is_some() || self.update_rx.readable().await
     }
 
-    fn discard_withdrawn_grants(&mut self, effects: &[(ConnectionId, ParticipantEffect)]) {
+    fn cancel_withdrawn_candidates(&mut self, effects: &[(ConnectionId, ParticipantEffect)]) {
         if self.pending_participant_effects.is_empty() {
             return;
         }
-        let mut withdrawals = HashMap::new();
-        for (connection, effect) in effects {
-            let candidate = match effect {
-                ParticipantEffect::TrackCandidateRemoved { .. } => true,
-                ParticipantEffect::TrackUnsubscribed { .. } => false,
-                _ => continue,
-            };
-            withdrawals
-                .entry((*connection, effect.publication_id()))
-                .and_modify(|held| *held |= candidate)
-                .or_insert(candidate);
-        }
+        let withdrawals: HashSet<_> = effects
+            .iter()
+            .filter_map(|(connection, effect)| {
+                matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. })
+                    .then_some((*connection, effect.publication_id()))
+            })
+            .collect();
         if !withdrawals.is_empty() {
             self.pending_participant_effects
-                .retain(|(connection, effect)| !match effect {
-                    ParticipantEffect::TrackCandidateAdded { .. } => withdrawals
-                        .get(&(*connection, effect.publication_id()))
-                        .copied()
-                        .unwrap_or(false),
-                    ParticipantEffect::TrackSubscribed { .. } => {
-                        withdrawals.contains_key(&(*connection, effect.publication_id()))
-                    }
-                    _ => false,
+                .retain(|(connection, effect)| {
+                    !matches!(effect, ParticipantEffect::TrackCandidateAdded { .. })
+                        || !withdrawals.contains(&(*connection, effect.publication_id()))
                 });
         }
     }

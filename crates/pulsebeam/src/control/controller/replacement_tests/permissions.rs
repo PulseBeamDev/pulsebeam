@@ -569,9 +569,10 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             index < 2
         );
         assert_eq!(
-            effects
-                .iter()
-                .any(|effect| matches!(effect, ParticipantEffect::TrackSubscribed { .. })),
+            outcome.operations.iter().any(|operation| matches!(operation,
+                TrackLifecycleOperation::ReceiverUpdate { shard, update }
+                if *shard == ShardId::new(1)
+                    && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Install(connection_id(3))))),
             index < 2
         );
         if index >= 2 {
@@ -677,9 +678,8 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .iter()
             .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateAdded { .. }))
     );
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, ParticipantEffect::TrackSubscribed { .. }))
-    );
+    assert!(restored.operations.iter().any(|operation| matches!(operation,
+        TrackLifecycleOperation::ReceiverUpdate { shard, update }
+        if *shard == ShardId::new(1)
+            && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Install(connection_id(3))))));
 }

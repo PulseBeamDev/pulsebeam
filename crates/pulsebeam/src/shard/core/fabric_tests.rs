@@ -1118,12 +1118,6 @@ impl FabricRtpFixture {
                 PublicationSource::from(track),
                 [connection],
             ));
-        assert!(self.execution.apply_participant_effect(
-            connection,
-            ParticipantEffect::TrackSubscribed {
-                publication_id: track.id()
-            }
-        ));
     }
 
     pub(crate) fn flush_receiver_feedback(&mut self) {
