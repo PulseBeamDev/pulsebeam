@@ -7,10 +7,10 @@ use pulsebeam_queue as mailbox;
 use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
-use crate::shard_update::{ShardUpdate, ShardUpdateOp};
+use crate::shard_update::{ShardUpdate, ShardUpdateOp, TransportCutoff};
 
 use super::core::ShardExecution;
-use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
+use super::worker::{RtcPredecessor, SHARD_RECEIVER_UPDATE_BUDGET};
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
@@ -32,6 +32,7 @@ struct CutoffAcknowledgements {
     writers: Vec<WriterRetirement>,
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
+    transports: Vec<TransportCutoff>,
     quic: Option<oneshot::Receiver<()>>,
 }
 
@@ -74,7 +75,7 @@ impl ShardUpdateApplication {
         while applied < budget
             && execution.finish_registered_udp_cutoff()
             && execution.finish_registered_rtc_retirement()
-            && self.finish_cutoff()
+            && self.finish_cutoff(|target| execution.transport_cutoff_applied(target))
         {
             if self.pending_update.is_none() {
                 let Ok(delta) = self.update_rx.try_recv() else {
@@ -220,19 +221,20 @@ impl ShardUpdateApplication {
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
             }
-            if !delta.cutoff_acks.is_empty() {
+            if !delta.cutoff_acks.is_empty() || !delta.transport_cutoffs.is_empty() {
                 execution.fence_udp_writes();
                 let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: execution.fence_tcp_writes(),
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
+                    transports: std::mem::take(&mut delta.transport_cutoffs),
                     quic,
                 });
                 if execution.finish_registered_udp_cutoff()
                     && execution.finish_registered_rtc_retirement()
                 {
-                    self.finish_cutoff();
+                    self.finish_cutoff(|target| execution.transport_cutoff_applied(target));
                 }
             }
             self.reset_pending();
@@ -241,7 +243,7 @@ impl ShardUpdateApplication {
         applied
     }
 
-    fn finish_cutoff(&mut self) -> bool {
+    fn finish_cutoff(&mut self, mut transport_applied: impl FnMut(RtcPredecessor) -> bool) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
             if cutoff.active_writer().is_some() {
                 return false;
@@ -256,6 +258,11 @@ impl ShardUpdateApplication {
         if let Some(cutoff) = self.pending_cutoff.take() {
             for reply in cutoff.replies {
                 let _ = reply.send(());
+            }
+            for TransportCutoff { target, applied } in cutoff.transports {
+                if transport_applied(target) {
+                    let _ = applied.send(target);
+                }
             }
         }
         true
@@ -367,22 +374,32 @@ mod tests {
                 let (first, stopped_first) = WriterRetirement::fixture();
                 let (second, stopped_second) = WriterRetirement::fixture();
                 let (reply, mut result) = oneshot::channel();
+                let (applied, mut retired) = oneshot::channel();
+                let target = RtcPredecessor {
+                    connection: ConnectionId::new(),
+                    transport: crate::route::NodeTransportAddress::new(
+                        crate::route::TransportRoute::new(crate::id::ShardId::new(0), 1),
+                        1,
+                    ),
+                };
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
                     writers: vec![first, second],
                     wake: Default::default(),
                     replies: vec![reply],
+                    transports: vec![TransportCutoff { target, applied }],
                     quic: None,
                 });
 
-                assert!(!updates.finish_cutoff());
+                assert!(!updates.finish_cutoff(|held| held == target));
                 assert!(matches!(
                     result.try_recv(),
                     Err(oneshot::error::TryRecvError::Empty)
                 ));
                 stopped_first.cancel();
-                assert!(!updates.finish_cutoff());
+                assert!(!updates.finish_cutoff(|held| held == target));
+                assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 let signal = std::sync::Arc::new(Signal(AtomicBool::new(false)));
                 let waker = Waker::from(signal.clone());
                 assert!(
@@ -396,8 +413,9 @@ mod tests {
                     signal.0.load(Ordering::Relaxed),
                     "writer retirement wakes a parked shard"
                 );
-                assert!(updates.finish_cutoff());
+                assert!(updates.finish_cutoff(|held| held == target));
                 assert_eq!(result.try_recv(), Ok(()));
+                assert_eq!(retired.try_recv(), Ok(target));
             },
         );
     }

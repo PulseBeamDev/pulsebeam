@@ -691,6 +691,18 @@ impl ParticipantRegistry {
         (self.rtc_binding(handle)?.ingress == transport).then_some(handle)
     }
 
+    pub(super) fn holds_transport(
+        &self,
+        connection: ConnectionId,
+        address: NodeTransportAddress,
+    ) -> bool {
+        self.resolve_transport(address).is_some()
+            || self
+                .resolve_connection(connection)
+                .and_then(|handle| self.participants.get(handle))
+                .is_some_and(|owner| owner.ingress() == address)
+    }
+
     pub(super) fn resolves_addressed_rtc(&self, ingress: crate::ice_aliases::Addressed) -> bool {
         self.resolve_rtc(ingress.target.connection, ingress.target.address)
             .and_then(|handle| self.rtc_binding(handle)?.ingress_key)

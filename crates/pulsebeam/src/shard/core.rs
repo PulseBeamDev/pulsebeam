@@ -3473,6 +3473,16 @@ impl ShardExecution {
         }
     }
 
+    pub(super) fn transport_cutoff_applied(&self, target: RtcPredecessor) -> bool {
+        !self
+            .registry
+            .holds_transport(target.connection, target.transport)
+            && !self.pending_replacements.iter().any(|pending| {
+                pending.transport == target.transport
+                    && pending.config.connection_id == target.connection
+            })
+    }
+
     fn retire_rtc_binding(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -8040,6 +8050,53 @@ mod wrong_owner_tests {
         core.execution.apply_lifecycle_op(
             &crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
         );
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn local_transport_receipt_requires_retiring_the_owner_not_just_its_alias() {
+        use crate::shard_update::ShardUpdateOp;
+        let shard = ShardId::new(0);
+        let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
+        let mut core = ShardCore::new(
+            shard,
+            4,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+            update_rx,
+        );
+        let (connection, handle, _) =
+            super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
+        let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+        let target = RtcPredecessor {
+            connection,
+            transport,
+        };
+        writer.stage(1, ShardUpdateOp::RetireTransport { address: transport });
+        let mut alias_removed = writer.stage_transport_cutoff(1, target);
+        assert_eq!(writer.publish(), Some(1));
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(core.execution.registry.resolve_transport(transport), None);
+        assert_eq!(
+            core.execution.registry.resolve_connection(connection),
+            Some(handle)
+        );
+        assert_eq!(
+            alias_removed.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        writer.stage(
+            2,
+            ShardUpdateOp::RemoveParticipant {
+                connection,
+                address: transport,
+            },
+        );
+        let mut retired = writer.stage_transport_cutoff(2, target);
+        assert_eq!(writer.publish(), Some(2));
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(core.execution.registry.resolve_connection(connection), None);
+        assert_eq!(retired.try_recv(), Ok(target));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

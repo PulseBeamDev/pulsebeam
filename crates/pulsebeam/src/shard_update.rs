@@ -9,6 +9,7 @@ use crate::route::fabric::{
     LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, network_repair::RepairChild,
 };
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
+use crate::shard::worker::RtcPredecessor;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
@@ -261,6 +262,12 @@ pub(crate) struct UpdateLiveRelay {
 }
 
 #[derive(Debug)]
+pub(crate) struct TransportCutoff {
+    pub target: RtcPredecessor,
+    pub applied: oneshot::Sender<RtcPredecessor>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
@@ -283,6 +290,7 @@ pub(crate) struct ShardUpdate {
     pub publisher_sends: Vec<UpdatePublisherSend>,
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
+    pub transport_cutoffs: Vec<TransportCutoff>,
 }
 
 impl ShardUpdate {
@@ -308,6 +316,7 @@ impl ShardUpdate {
             publisher_sends: Vec::new(),
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
+            transport_cutoffs: Vec::new(),
         }
     }
 
@@ -330,12 +339,17 @@ impl ShardUpdate {
             && self.publisher_sends.is_empty()
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
+            && self.transport_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
             && self.lifecycle.iter().all(|op| op.is_owned_by(shard))
+            && self
+                .transport_cutoffs
+                .iter()
+                .all(|cutoff| cutoff.target.transport.shard() == shard)
             && self
                 .fabric_children
                 .iter()
@@ -636,6 +650,26 @@ impl ShardUpdateWriter {
         generation: u64,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         self.stage_link_cutoff(generation, Vec::new())
+    }
+
+    pub(crate) fn stage_transport_cutoff(
+        &mut self,
+        generation: u64,
+        target: RtcPredecessor,
+    ) -> oneshot::Receiver<RtcPredecessor> {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || target.transport.shard() != self.shard {
+            pulsebeam_runtime::fatal!(
+                "transport cutoff must target the generation and transport owner"
+            );
+        }
+        let (applied, receipt) = oneshot::channel();
+        commit
+            .transport_cutoffs
+            .push(TransportCutoff { target, applied });
+        receipt
     }
 
     pub(crate) fn stage_link_cutoff(

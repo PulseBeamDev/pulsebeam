@@ -16,7 +16,7 @@ pub(super) struct Submission {
 struct LocalCutoff {
     endpoint: Option<EndpointKey>,
     target: RtcPredecessor,
-    applied: oneshot::Receiver<()>,
+    applied: oneshot::Receiver<RtcPredecessor>,
 }
 
 pub(super) struct RetiringTransports {
@@ -87,7 +87,7 @@ impl RetiringTransports {
         &mut self,
         endpoint: Option<EndpointKey>,
         target: RtcPredecessor,
-        applied: oneshot::Receiver<()>,
+        applied: oneshot::Receiver<RtcPredecessor>,
     ) {
         let Some(queue) = self.local_cutoffs.get_mut(target.transport.shard().index()) else {
             pulsebeam_runtime::fatal!("transport retirement must target a configured shard");
@@ -110,11 +110,11 @@ impl RetiringTransports {
             };
             let positive = match cx.as_deref_mut() {
                 Some(cx) => match Pin::new(&mut next.applied).poll(cx) {
-                    Poll::Ready(result) => result.is_ok(),
+                    Poll::Ready(result) => result.is_ok_and(|held| held == next.target),
                     Poll::Pending => continue,
                 },
                 None => match next.applied.try_recv() {
-                    Ok(()) => true,
+                    Ok(held) => held == next.target,
                     Err(oneshot::error::TryRecvError::Closed) => false,
                     Err(oneshot::error::TryRecvError::Empty) => continue,
                 },
@@ -167,14 +167,26 @@ mod tests {
         assert!(retiring.submission(endpoint, Some(second), shard).is_none());
         retiring.withdraw(endpoint, second);
         assert!(retiring.submission(endpoint, None, shard).is_none());
-        assert!(!retiring.complete(
-            endpoint,
-            RtcPredecessor {
-                transport: NodeTransportAddress::new(first.transport.route, 2),
-                ..first
-            }
-        ));
+        let (respond, applied) = oneshot::channel();
+        retiring.expect_local_cutoff(Some(endpoint), second, applied);
+        respond
+            .send(RtcPredecessor {
+                transport: NodeTransportAddress::new(second.transport.route, 2),
+                ..second
+            })
+            .unwrap();
+        assert_eq!(
+            retiring.next_local_cutoff(None),
+            Some((Some(endpoint), second, false))
+        );
         assert!(retiring.submission(endpoint, None, shard).is_none());
+        let (respond, applied) = oneshot::channel();
+        retiring.expect_local_cutoff(Some(endpoint), second, applied);
+        respond.send(second).unwrap();
+        assert_eq!(
+            retiring.next_local_cutoff(None),
+            Some((Some(endpoint), second, true))
+        );
         assert!(retiring.complete(endpoint, second));
         assert_eq!(
             retiring

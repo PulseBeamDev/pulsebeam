@@ -2779,17 +2779,15 @@ impl ControllerActor {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
         };
-        let removed = update.stage_cutoff(generation);
+        let target = RtcPredecessor {
+            connection,
+            transport,
+        };
+        let removed = update.stage_transport_cutoff(generation, target);
         let ack =
             (!cutoffs.is_empty() || settle_rtc.is_some()).then(|| update.stage_cutoff(generation));
-        self.retiring_transports.expect_local_cutoff(
-            None,
-            RtcPredecessor {
-                connection,
-                transport,
-            },
-            removed,
-        );
+        self.retiring_transports
+            .expect_local_cutoff(None, target, removed);
         self.mark_update_touched(shard);
         self.publish_staged();
         self.ownership.queue_retirement(incarnation);
@@ -5425,7 +5423,7 @@ impl ControllerActor {
             );
             if !owned || retained.is_none() {
                 // This receipt belongs to the same generation as the exact removal.
-                let applied = update.stage_cutoff(generation);
+                let applied = update.stage_transport_cutoff(generation, target);
                 self.retiring_transports
                     .expect_local_cutoff(retained, target, applied);
             }
