@@ -34,7 +34,7 @@ use crate::track::{SelectionPolicy, TrackSelector};
 use crate::{
     control::{
         core::{ControllerCore, RoomPartitionPlacement},
-        lifecycle::{TrackLifecycle, TrackLifecycleOperation, TrackLifecycleOutcome},
+        lifecycle::{PublicationDemandChanges, TrackLifecycle, TrackLifecycleOutcome},
         negotiator::{Negotiator, NegotiatorError},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
@@ -3375,22 +3375,11 @@ impl ControllerActor {
             .unwrap_or_else(|| self.lifecycle.next_generation());
         for outcome in outcomes {
             if admitted {
-                for op in &outcome.operations {
-                    let target = match op {
-                        TrackLifecycleOperation::WanTransit { shard, .. }
-                        | TrackLifecycleOperation::EndLocalPublication { shard, .. }
-                        | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
-                        | TrackLifecycleOperation::InstallFeedback { shard, .. }
-                        | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
-                        TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
-                        TrackLifecycleOperation::EndMirror(holder) => holder.shard,
-                    };
-                    if let Some(touched) = affected.get_mut(target.index()) {
+                for shard in outcome.affected_shards() {
+                    if let Some(touched) = affected.get_mut(shard.index()) {
                         *touched = true;
                     }
                 }
-            }
-            if admitted {
                 self.apply_track_lifecycle_recording(outcome, &mut affected);
             } else {
                 self.apply_track_lifecycle(outcome);
@@ -3835,104 +3824,94 @@ impl ControllerActor {
         outcome: TrackLifecycleOutcome,
         affected: &mut [bool],
     ) {
-        let mut worker_changes = match (self.fabric_workers.as_mut(), outcome.local_source) {
+        let TrackLifecycleOutcome {
+            generation,
+            signals,
+            demand,
+        } = outcome;
+        for signal in signals {
+            if let Some(holder) = signal.residence {
+                self.publication_holders.issue(holder, generation);
+            }
+            self.stage_participant_at(signal.shard, generation, signal.connection, signal.effect);
+        }
+        self.apply_publication_demand(generation, demand, affected);
+    }
+
+    fn apply_publication_demand(
+        &mut self,
+        generation: u64,
+        demand: PublicationDemandChanges,
+        affected: &mut [bool],
+    ) {
+        let mut worker_changes = match (self.fabric_workers.as_mut(), demand.local_source) {
             (Some(workers), Some((room, source))) => workers.reconcile_demand(
                 source,
                 self.lifecycle
                     .worker_media_offers(room, source, &self.core.registry),
-                outcome
-                    .operations
+                demand
+                    .receiver_demand
                     .iter()
-                    .filter_map(|operation| match operation {
-                        TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
-                            Some((*shard, update))
-                        }
-                        _ => None,
-                    }),
+                    .map(|(shard, update)| (*shard, update)),
             ),
             _ => super::fabric_workers::WorkerMediaChanges::default(),
         };
         if let Some(workers) = self.fabric_workers.as_mut() {
-            for source in outcome.ended_sources {
+            for source in demand.ended_sources {
                 let ended = workers.reconcile_demand(source, None, std::iter::empty());
                 debug_assert!(ended.installs.is_empty());
                 worker_changes.retirements.extend(ended.retirements);
             }
         }
-        for operation in outcome.operations {
-            match operation {
-                TrackLifecycleOperation::LinkEndpoint(change) => {
-                    self.stage_link_endpoint(outcome.generation, change);
-                }
-                TrackLifecycleOperation::EndLocalPublication { shard, end } => {
-                    let Some(writer) = self.updates.get_mut(shard.index()) else {
-                        pulsebeam_runtime::fatal!("publication end must target its source shard");
-                    };
-                    writer.stage_local_publication_end(outcome.generation, end);
-                    self.mark_update_touched(shard);
-                }
-                TrackLifecycleOperation::WanTransit {
-                    shard,
-                    source,
-                    enabled,
-                } => {
-                    let Some(writer) = self.updates.get_mut(shard.index()) else {
-                        pulsebeam_runtime::fatal!(
-                            "WAN transit demand must target its owning shard"
-                        );
-                    };
-                    if enabled {
-                        self.publication_holders.issue(
-                            crate::shard_update::PublicationHolder {
-                                shard,
-                                publication: source.publication,
-                                publisher: source.publisher,
-                            },
-                            outcome.generation,
-                        );
-                    }
-                    writer.stage_wan_transit(outcome.generation, source, enabled);
-                    self.mark_update_touched(shard);
-                }
-                TrackLifecycleOperation::EndMirror(holder) => {
-                    self.stage_mirror_withdrawal(outcome.generation, holder);
-                }
-                TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
-                    self.stage_receiver_update_at(shard, outcome.generation, update);
-                }
-                TrackLifecycleOperation::InstallFeedback {
-                    shard,
-                    target,
-                    source,
-                } => {
-                    if let (Some(links), Some(writer)) =
-                        (self.links.as_mut(), self.updates.get_mut(shard.index()))
-                    {
-                        links.stage_local_feedback(
-                            target,
-                            source,
-                            shard,
-                            outcome.generation,
-                            writer,
-                        );
-                        self.mark_update_touched(shard);
-                    }
-                }
-                TrackLifecycleOperation::ParticipantEffect {
-                    shard,
-                    connection,
-                    effect,
-                    residence,
-                    ..
-                } => {
-                    if let Some(holder) = residence {
-                        self.publication_holders.issue(holder, outcome.generation);
-                    }
-                    self.stage_participant_at(shard, outcome.generation, connection, effect);
-                }
+        for change in demand.link_endpoints {
+            self.stage_link_endpoint(generation, change);
+        }
+        for (shard, transit) in demand.wan_transit {
+            let Some(writer) = self.updates.get_mut(shard.index()) else {
+                pulsebeam_runtime::fatal!("WAN transit demand must target its owning shard");
+            };
+            if transit.enabled {
+                self.publication_holders.issue(
+                    crate::shard_update::PublicationHolder {
+                        shard,
+                        publication: transit.source.publication,
+                        publisher: transit.source.publisher,
+                    },
+                    generation,
+                );
+            }
+            writer.stage_wan_transit(generation, transit.source, transit.enabled);
+            self.mark_update_touched(shard);
+        }
+        for (shard, update) in demand.receiver_demand {
+            self.stage_receiver_update_at(shard, generation, update);
+        }
+        for feedback in demand.feedback {
+            if let (Some(links), Some(writer)) = (
+                self.links.as_mut(),
+                self.updates.get_mut(feedback.shard.index()),
+            ) {
+                links.stage_local_feedback(
+                    feedback.target,
+                    feedback.source,
+                    feedback.shard,
+                    generation,
+                    writer,
+                );
+                self.mark_update_touched(feedback.shard);
             }
         }
-        self.stage_worker_media_changes(outcome.generation, worker_changes, affected);
+        for (shard, source) in demand.local_ends {
+            let Some(writer) = self.updates.get_mut(shard.index()) else {
+                pulsebeam_runtime::fatal!("publication end must target its source shard");
+            };
+            writer.stage_local_publication_end(generation, source);
+            self.mark_update_touched(shard);
+        }
+        for holder in demand.mirror_ends {
+            self.stage_mirror_withdrawal(generation, holder);
+        }
+        self.stage_worker_media_changes(generation, worker_changes, affected);
     }
 
     fn retry_worker_media(&mut self, publisher: ConnectionId, deferred: Vec<PublicationKey>) {
@@ -6286,7 +6265,8 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn transit_only_publication_retires_through_its_issued_holder() {
-        use crate::shard_update::PublicationHolder;
+        use crate::control::lifecycle::{RoutedIngressDemand, RoutedIngressResidence};
+        use crate::shard_update::{PublicationHolder, PublicationSource};
         use crate::track::{DataLane, Track, TrackMeta};
 
         let mut actor = actor_with_shards(2);
@@ -6323,11 +6303,13 @@ mod replacement_tests {
         );
         let hold = actor
             .lifecycle
-            .reconcile_routed_ingress(
-                track,
-                peer,
-                Default::default(),
-                Some(shard),
+            .apply_routed_ingress_demand(
+                RoutedIngressDemand {
+                    track,
+                    peer,
+                    receivers: Default::default(),
+                    transit: Some(shard),
+                },
                 &actor.core.registry,
                 now,
             )
@@ -6346,7 +6328,18 @@ mod replacement_tests {
 
         let withdraw = actor
             .lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &actor.core.registry, now)
+            .withdraw_routed_ingress(
+                RoutedIngressResidence {
+                    endpoint,
+                    source: PublicationSource {
+                        publication,
+                        publisher,
+                    },
+                    peer,
+                },
+                &actor.core.registry,
+                now,
+            )
             .unwrap();
         actor.publish_track_lifecycle(withdraw);
         assert!(actor.publication_holders.withdrawal(holder).is_some());

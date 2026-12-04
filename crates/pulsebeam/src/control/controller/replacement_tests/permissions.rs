@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::lifecycle::{TrackLifecycleOperation, TrackLifecycleOutcome};
+use crate::control::lifecycle::TrackLifecycleOutcome;
 use crate::control::permissions::ResourcePermissions;
 use crate::control::topology::TrackAncestry;
 use crate::control::ufrag::IceUfrag;
@@ -477,16 +477,10 @@ fn subscriber_effects(
     subscriber: ParticipantId,
 ) -> Vec<&ParticipantEffect> {
     outcome
-        .operations
+        .signals
         .iter()
-        .filter_map(|operation| match operation {
-            TrackLifecycleOperation::ParticipantEffect {
-                participant,
-                effect,
-                ..
-            } if *participant == subscriber => Some(effect),
-            _ => None,
-        })
+        .filter(|signal| signal.participant == subscriber)
+        .map(|signal| &signal.effect)
         .collect()
 }
 
@@ -569,23 +563,22 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             index < 2
         );
         assert_eq!(
-            outcome.operations.iter().any(|operation| matches!(operation,
-                TrackLifecycleOperation::ReceiverUpdate { shard, update }
-                if *shard == ShardId::new(1)
-                    && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Install(connection_id(3))))),
+            outcome
+                .demand
+                .receiver_demand
+                .iter()
+                .any(|(shard, update)| *shard == ShardId::new(1)
+                    && update.receiver_changes.contains(
+                        &crate::shard_update::ReceiverChange::Install(connection_id(3))
+                    )),
             index < 2
         );
         if index >= 2 {
-            assert!(outcome.operations.iter().all(|operation| match operation {
-                TrackLifecycleOperation::WanTransit { shard, .. }
-                | TrackLifecycleOperation::EndLocalPublication { shard, .. }
-                | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
-                | TrackLifecycleOperation::InstallFeedback { shard, .. }
-                | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
-                    *shard != ShardId::new(1),
-                TrackLifecycleOperation::LinkEndpoint(change) => change.shard() != ShardId::new(1),
-                TrackLifecycleOperation::EndMirror(holder) => holder.shard != ShardId::new(1),
-            }));
+            assert!(
+                outcome
+                    .affected_shards()
+                    .all(|shard| shard != ShardId::new(1))
+            );
         }
     }
     lease.permissions = permissions(
@@ -620,10 +613,16 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .iter()
             .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. }))
     );
-    assert!(removed.operations.iter().any(|operation| matches!(operation,
-        TrackLifecycleOperation::ReceiverUpdate { shard, update }
-        if *shard == ShardId::new(1)
-            && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Withdraw(connection_id(3))))));
+    assert!(
+        removed
+            .demand
+            .receiver_demand
+            .iter()
+            .any(|(shard, update)| *shard == ShardId::new(1)
+                && update.receiver_changes.contains(
+                    &crate::shard_update::ReceiverChange::Withdraw(connection_id(3))
+                ))
+    );
     let preserved = actor.lifecycle.reconcile(
         TrackAncestry::from_track(&sources[0]),
         &actor.core.registry,
@@ -674,8 +673,14 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             .iter()
             .any(|effect| matches!(effect, ParticipantEffect::TrackCandidateAdded { .. }))
     );
-    assert!(restored.operations.iter().any(|operation| matches!(operation,
-        TrackLifecycleOperation::ReceiverUpdate { shard, update }
-        if *shard == ShardId::new(1)
-            && update.receiver_changes.contains(&crate::shard_update::ReceiverChange::Install(connection_id(3))))));
+    assert!(
+        restored
+            .demand
+            .receiver_demand
+            .iter()
+            .any(|(shard, update)| *shard == ShardId::new(1)
+                && update.receiver_changes.contains(
+                    &crate::shard_update::ReceiverChange::Install(connection_id(3))
+                ))
+    );
 }

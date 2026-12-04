@@ -22,10 +22,12 @@ use crate::{
                 self, fabric::WanLiveRouteAck, wan_source::WanSourceWindow, wan_transit,
             },
         },
+        lifecycle::{RoutedIngressDemand, RoutedIngressResidence},
         link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
     },
     entity::{ConnectionId, EndpointKey, PublicationId, PublicationKey, TrackKind},
     route::fabric::LiveNetworkChild,
+    shard_update::PublicationSource,
 };
 
 use super::{
@@ -450,23 +452,25 @@ impl Receives {
             // The canonical peer scopes the shard route; it need not carry a
             // packet. Keep that scope while the signed publisher is unchanged.
             let canonical = old.as_ref().map_or(upstream.network, |old| old.canonical);
-            if let Some(outcome) = actor.lifecycle.reconcile_routed_ingress(
-                track,
-                canonical,
-                receivers,
-                transit,
+            let residence = RoutedIngressResidence {
+                endpoint: key.0,
+                source: PublicationSource::from(&track),
+                peer: canonical,
+            };
+            if let Some(outcome) = actor.lifecycle.apply_routed_ingress_demand(
+                RoutedIngressDemand {
+                    track,
+                    peer: canonical,
+                    receivers,
+                    transit,
+                },
                 &actor.core.registry,
                 now,
             ) {
                 actor.publish_track_lifecycle(outcome);
                 actor.notify_scoped_source_changed(&meta);
             }
-            if !actor.lifecycle.has_routed_ingress(
-                key.0,
-                source.publisher.publication,
-                source.publisher.connection,
-                canonical,
-            ) {
+            if !actor.lifecycle.has_routed_ingress(residence) {
                 if let Some(old) = old {
                     retire(actor, key, old, &mut updates, now);
                 }
@@ -681,10 +685,18 @@ fn retire(
         .lifecycle
         .source_exact(endpoint.room, publication)
         .map(|track| track.meta().clone());
+    let residence = RoutedIngressResidence {
+        endpoint,
+        source: PublicationSource {
+            publication,
+            publisher: installed.source.publisher.connection,
+        },
+        peer: installed.canonical,
+    };
     if let Some(outcome) =
         actor
             .lifecycle
-            .withdraw_routed_ingress(endpoint, publication, &actor.core.registry, now)
+            .withdraw_routed_ingress(residence, &actor.core.registry, now)
     {
         actor.publish_track_lifecycle(outcome);
         if let Some(meta) = meta {
