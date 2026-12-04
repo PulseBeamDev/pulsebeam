@@ -173,6 +173,9 @@ impl ShardUpdateApplication {
             {
                 self.apply_lifecycle_op(execution, op);
             }
+            for install in delta.worker_media_installs.drain(..) {
+                execution.install_worker_media(&install);
+            }
             for feedback in delta.local_feedback.drain(..) {
                 execution.runtime.update_local_feedback(&feedback);
             }
@@ -212,6 +215,9 @@ impl ShardUpdateApplication {
                             if track.id() == source.publication && track.meta().connection_id == source.publisher)
                     });
                 }
+            }
+            for request in &delta.worker_media_retirements {
+                execution.retire_worker_media(request);
             }
             for op in delta
                 .lifecycle
@@ -264,20 +270,13 @@ impl ShardUpdateApplication {
                 }
             }
             let media = delta
-                .lifecycle
-                .iter()
-                .filter_map(|op| {
-                    let (retirement, owner) = match op {
-                        ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
-                            (retirement, WorkerMediaOwner::Sender)
-                        }
-                        ShardUpdateOp::RetireWorkerMediaReceiver(retirement) => {
-                            (retirement, WorkerMediaOwner::Receiver)
-                        }
-                        _ => return None,
-                    };
+                .worker_media_retirements
+                .drain(..)
+                .filter_map(|request| {
+                    let retirement = request.retirement;
+                    let owner = request.owner;
                     (!retirement.cutoff.is_live() && !retirement.cutoff.owner_drained(owner))
-                        .then(|| (retirement.clone(), owner))
+                        .then_some((retirement, owner))
                 })
                 .collect::<Vec<_>>();
             if local_publication_ended
@@ -445,13 +444,10 @@ enum LifecyclePhase {
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InstallOrderedWorkerReceiver(_)
-        | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
-        | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
-        | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
-        ShardUpdateOp::RetireWorkerMediaSender(_)
-        | ShardUpdateOp::RetireWorkerMediaReceiver(_)
-        | ShardUpdateOp::RetireTransport { .. }
-        | ShardUpdateOp::RemoveParticipant { .. } => LifecyclePhase::Retire,
+        | ShardUpdateOp::RemoveOrderedWorkerReceiver(_) => LifecyclePhase::Binding,
+        ShardUpdateOp::RetireTransport { .. } | ShardUpdateOp::RemoveParticipant { .. } => {
+            LifecyclePhase::Retire
+        }
     }
 }
 

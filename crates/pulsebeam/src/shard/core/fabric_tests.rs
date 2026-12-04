@@ -7,7 +7,9 @@ use crate::{
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{PublicationSource, ReceiverUpdate, ShardUpdateOp},
+    shard_update::{
+        PublicationSource, ReceiverUpdate, RetireWorkerMedia, ShardUpdateOp, WorkerMediaInstall,
+    },
 };
 
 #[test]
@@ -2141,8 +2143,8 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         DataExpectation, ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance,
     };
     use crate::route::fabric::{
-        ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation,
-        WorkerMediaRetirement,
+        ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaOwner,
+        WorkerMediaRelation, WorkerMediaRetirement,
     };
     use pulsebeam_fabric::media::{
         reliable::PortNotice,
@@ -2191,12 +2193,12 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         cutoff: WorkerMediaCutoff::default(),
         prepared: PreparedMediaControl::Ordered(port.clone()),
     };
-    producer.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaSender {
+    producer.install_worker_media(&WorkerMediaInstall::Sender {
         binding,
         group: None,
         control: control.clone(),
     });
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaReceiver {
+    execution.install_worker_media(&WorkerMediaInstall::Receiver {
         binding,
         encoding: None,
         emission,
@@ -2404,14 +2406,15 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         ExpectationWrite::Revoked
     );
     control.cutoff.fence();
-    execution.apply_lifecycle_op(&ShardUpdateOp::RetireWorkerMediaReceiver(
-        WorkerMediaRetirement {
+    execution.retire_worker_media(&RetireWorkerMedia {
+        owner: WorkerMediaOwner::Receiver,
+        retirement: WorkerMediaRetirement {
             publisher: publisher_id,
             binding,
             replica: None,
             cutoff: control.cutoff,
         },
-    ));
+    });
     assert!(execution.runtime.shard_fabric_source(binding).is_none());
     assert_eq!(project(now, port.id(), stale), ExpectationWrite::Revoked);
 }

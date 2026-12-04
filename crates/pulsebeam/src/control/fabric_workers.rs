@@ -13,8 +13,20 @@ use crate::{
         WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement,
         local::Emission,
     },
-    shard_update::{PublicationSource, ReceiverChange, ReceiverUpdate, ShardUpdateOp},
+    shard_update::{PublicationSource, ReceiverChange, ReceiverUpdate, WorkerMediaInstall},
 };
+
+#[derive(Default)]
+pub(super) struct WorkerMediaChanges {
+    pub installs: Vec<WorkerMediaInstall>,
+    pub retirements: Vec<WorkerMediaRetirement>,
+}
+
+impl WorkerMediaChanges {
+    pub(super) fn is_empty(&self) -> bool {
+        self.installs.is_empty() && self.retirements.is_empty()
+    }
+}
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
 type WorkerInterestKey = (ShardId, PublicationKey, ShardId);
@@ -104,8 +116,8 @@ impl FabricWorkers {
         source: PublicationSource,
         installed: Option<(ShardId, MediaOffers)>,
         updates: impl Iterator<Item = (ShardId, &'a ReceiverUpdate)>,
-    ) -> Vec<(ShardId, ShardUpdateOp)> {
-        let mut operations = Vec::new();
+    ) -> WorkerMediaChanges {
+        let mut changes = WorkerMediaChanges::default();
         let previous = self.demand.remove(&source);
         let Some((origin, offers)) = installed else {
             self.cancel_deferred(source);
@@ -115,10 +127,12 @@ impl FabricWorkers {
                     .into_keys()
                     .filter(|&shard| shard != previous.origin)
                 {
-                    self.retire_demand(source, previous.origin, shard, &mut operations);
+                    changes
+                        .retirements
+                        .extend(self.retire(shard, previous.origin, source));
                 }
             }
-            return operations;
+            return changes;
         };
         let mut receivers = previous.map_or_else(BTreeMap::new, |previous| {
             if origin != previous.origin {
@@ -127,7 +141,9 @@ impl FabricWorkers {
                     .keys()
                     .filter(|&&shard| shard != previous.origin)
                 {
-                    self.retire_demand(source, previous.origin, shard, &mut operations);
+                    changes
+                        .retirements
+                        .extend(self.retire(shard, previous.origin, source));
                 }
             }
             previous.receivers
@@ -151,40 +167,28 @@ impl FabricWorkers {
             if connections.is_empty() {
                 receivers.remove(&shard);
                 if was_active && shard != origin {
-                    self.retire_demand(source, origin, shard, &mut operations);
+                    changes
+                        .retirements
+                        .extend(self.retire(shard, origin, source));
                 }
             }
         }
         self.cancel_deferred(source);
         for &shard in receivers.keys().filter(|&&shard| shard != origin) {
-            operations.extend(self.prepare_demand(source, origin, shard, offers.clone()));
+            changes
+                .installs
+                .extend(self.prepare_demand(source, origin, shard, offers.clone()));
         }
         if !receivers.is_empty() {
             self.demand
                 .insert(source, WorkerDemand { origin, receivers });
         }
-        operations
+        changes
     }
 
     fn cancel_deferred(&mut self, source: PublicationSource) {
         if let Some(holders) = self.holders.get_mut(&source.publisher) {
             holders.deferred.remove(&source.publication);
-        }
-    }
-
-    fn retire_demand(
-        &mut self,
-        source: PublicationSource,
-        origin: ShardId,
-        shard: ShardId,
-        operations: &mut Vec<(ShardId, ShardUpdateOp)>,
-    ) {
-        for retirement in self.retire(shard, origin, source) {
-            operations.push((
-                origin,
-                ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
-            ));
-            operations.push((shard, ShardUpdateOp::RetireWorkerMediaReceiver(retirement)));
         }
     }
 
@@ -194,7 +198,7 @@ impl FabricWorkers {
         origin: ShardId,
         destination: ShardId,
         offers: MediaOffers,
-    ) -> impl Iterator<Item = (ShardId, ShardUpdateOp)> + '_ {
+    ) -> impl Iterator<Item = WorkerMediaInstall> + '_ {
         offers.into_iter().filter_map(move |offer| {
             let binding = WorkerMediaRelation {
                 publication: source.publication,
@@ -209,18 +213,14 @@ impl FabricWorkers {
                 offer.encoding,
                 offer.emission,
             )?;
-            Some(if let Some(receiver) = self.receiver_install(binding) {
-                (destination, receiver)
-            } else {
-                (
-                    origin,
-                    ShardUpdateOp::InstallWorkerMediaSender {
+            Some(
+                self.receiver_install(binding)
+                    .unwrap_or(WorkerMediaInstall::Sender {
                         binding,
                         group,
                         control,
-                    },
-                )
-            })
+                    }),
+            )
         })
     }
 
@@ -394,7 +394,7 @@ impl FabricWorkers {
     pub(super) fn receiver_install(
         &self,
         relation: WorkerMediaRelation,
-    ) -> Option<crate::shard_update::ShardUpdateOp> {
+    ) -> Option<WorkerMediaInstall> {
         let binding = self
             .bindings
             .get(&receiver_key(relation))?
@@ -402,18 +402,16 @@ impl FabricWorkers {
         if binding.relation != relation || !binding.control.cutoff.has_sender() {
             return None;
         }
-        Some(
-            crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
-                binding: relation,
-                encoding: binding.encoding,
-                emission: binding.emission,
-                replica: binding
-                    .group
-                    .and_then(|key| self.groups.get(&key))
-                    .map(|group| group.route.replica()),
-                control: binding.control.clone(),
-            },
-        )
+        Some(WorkerMediaInstall::Receiver {
+            binding: relation,
+            encoding: binding.encoding,
+            emission: binding.emission,
+            replica: binding
+                .group
+                .and_then(|key| self.groups.get(&key))
+                .map(|group| group.route.replica()),
+            control: binding.control.clone(),
+        })
     }
 
     pub(super) fn rollback_pending(
@@ -534,19 +532,17 @@ mod tests {
         });
         let installed = Some((origin, offers));
         let staged = workers.reconcile_demand(source, installed.clone(), std::iter::empty());
-        let [(shard, ShardUpdateOp::InstallWorkerMediaSender { control, .. })] = staged.as_slice()
-        else {
+        let [WorkerMediaInstall::Sender { control, .. }] = staged.installs.as_slice() else {
             panic!("retained receiver reasons should share one sender install");
         };
-        assert_eq!(*shard, origin);
+        assert_eq!(staged.installs[0].shard(), origin);
         let remove = update(vec![ReceiverChange::Withdraw(first)]);
         let remaining = workers.reconcile_demand(
             source,
             installed.clone(),
             [(destination, &remove)].into_iter(),
         );
-        let [(_, ShardUpdateOp::InstallWorkerMediaSender { control: same, .. })] =
-            remaining.as_slice()
+        let [WorkerMediaInstall::Sender { control: same, .. }] = remaining.installs.as_slice()
         else {
             panic!("withdrawing one receiver must leave the other receiver's binding live");
         };
@@ -559,16 +555,15 @@ mod tests {
             installed.clone(),
             [(destination, &remove)].into_iter(),
         );
-        let [
-            (sender, ShardUpdateOp::RetireWorkerMediaSender(send)),
-            (receiver, ShardUpdateOp::RetireWorkerMediaReceiver(recv)),
-        ] = retired.as_slice()
-        else {
-            panic!("last receiver withdrawal must retire both owners");
+        assert!(retired.installs.is_empty());
+        let [retirement] = retired.retirements.as_slice() else {
+            panic!("last receiver withdrawal must retire the binding");
         };
-        assert_eq!((*sender, *receiver), (origin, destination));
-        assert!(send.cutoff.same_lifetime(&control.cutoff));
-        assert!(recv.cutoff.same_lifetime(&control.cutoff));
+        assert_eq!(
+            (retirement.binding.origin, retirement.binding.destination),
+            (origin, destination)
+        );
+        assert!(retirement.cutoff.same_lifetime(&control.cutoff));
         assert!(!control.cutoff.is_live());
         assert!(
             workers
@@ -617,18 +612,18 @@ mod tests {
             assert!(installs.next().is_none());
             first
         };
-        let Some((
-            shard,
-            ShardUpdateOp::InstallWorkerMediaSender {
-                binding,
-                control: first,
-                ..
-            },
-        )) = first_install
+        assert_eq!(
+            first_install.as_ref().map(WorkerMediaInstall::shard),
+            Some(relation.origin)
+        );
+        let Some(WorkerMediaInstall::Sender {
+            binding,
+            control: first,
+            ..
+        }) = first_install
         else {
             panic!("expected one sender install from a matching demand and source offer");
         };
-        assert_eq!(shard, relation.origin);
         assert_eq!(binding, relation);
         let (_group, other) = workers
             .prepare(

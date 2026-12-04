@@ -3421,16 +3421,14 @@ impl ShardExecution {
         Some(address)
     }
 
-    pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
-        debug_assert!(op.is_owned_by(self.shard_id));
-        match op {
-            crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
-                self.runtime.install_ordered_worker_receiver(permit.clone());
-            }
-            crate::shard_update::ShardUpdateOp::RemoveOrderedWorkerReceiver(ready) => {
-                self.runtime.remove_ordered_worker_receiver(*ready);
-            }
-            crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
+    pub(super) fn install_worker_media(
+        &mut self,
+        install: &crate::shard_update::WorkerMediaInstall,
+    ) {
+        use crate::shard_update::WorkerMediaInstall;
+        debug_assert_eq!(install.shard(), self.shard_id);
+        match install {
+            WorkerMediaInstall::Receiver {
                 binding,
                 encoding,
                 emission,
@@ -3464,7 +3462,7 @@ impl ShardExecution {
                         },
                     ));
             }
-            crate::shard_update::ShardUpdateOp::InstallWorkerMediaSender {
+            WorkerMediaInstall::Sender {
                 binding,
                 group,
                 control,
@@ -3484,18 +3482,37 @@ impl ShardExecution {
                         },
                     ));
             }
-            crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
-                self.runtime.retire_worker_media_sender(retirement);
-            }
-            crate::shard_update::ShardUpdateOp::RetireWorkerMediaReceiver(retirement) => {
+        }
+    }
+
+    pub(super) fn retire_worker_media(&mut self, request: &crate::shard_update::RetireWorkerMedia) {
+        use crate::route::fabric::WorkerMediaOwner;
+        debug_assert_eq!(request.shard(), self.shard_id);
+        let retirement = &request.retirement;
+        match request.owner {
+            WorkerMediaOwner::Sender => self.runtime.retire_worker_media_sender(retirement),
+            WorkerMediaOwner::Receiver => {
                 if let Some(track) = self.runtime.retire_worker_media_receiver(retirement) {
                     self.notify_quic_fabric_change(track, retirement.binding.publication);
                 }
             }
-            crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
+        }
+    }
+
+    pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
+        use crate::shard_update::ShardUpdateOp;
+        debug_assert!(op.is_owned_by(self.shard_id));
+        match op {
+            ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
+                self.runtime.install_ordered_worker_receiver(permit.clone());
+            }
+            ShardUpdateOp::RemoveOrderedWorkerReceiver(ready) => {
+                self.runtime.remove_ordered_worker_receiver(*ready);
+            }
+            ShardUpdateOp::RetireTransport { address } => {
                 self.registry.retire_transport(*address);
             }
-            crate::shard_update::ShardUpdateOp::RemoveParticipant {
+            ShardUpdateOp::RemoveParticipant {
                 connection,
                 address,
             } => {
@@ -8436,7 +8453,7 @@ mod wrong_owner_tests {
             WorkerMediaRelation, WorkerMediaRetirement,
         };
         use crate::shard::updates::QuicUpdate;
-        use crate::shard_update::ShardUpdateOp;
+        use crate::shard_update::RetireWorkerMedia;
 
         let origin = ShardId::new(0);
         let destination = ShardId::new(1);
@@ -8453,19 +8470,22 @@ mod wrong_owner_tests {
         let cutoff = WorkerMediaCutoff::default();
         let replacement = WorkerMediaCutoff::default();
         cutoff.fence();
-        writer.stage(
+        writer.stage_worker_media_retirement(
             1,
-            ShardUpdateOp::RetireWorkerMediaReceiver(WorkerMediaRetirement {
-                publisher: crate::entity::ConnectionId::new(),
-                binding: WorkerMediaRelation {
-                    destination,
-                    publication,
-                    origin,
-                    incarnation: std::num::NonZeroU64::MIN,
+            RetireWorkerMedia {
+                owner: WorkerMediaOwner::Receiver,
+                retirement: WorkerMediaRetirement {
+                    publisher: crate::entity::ConnectionId::new(),
+                    binding: WorkerMediaRelation {
+                        destination,
+                        publication,
+                        origin,
+                        incarnation: std::num::NonZeroU64::MIN,
+                    },
+                    replica: None,
+                    cutoff: cutoff.clone(),
                 },
-                replica: None,
-                cutoff: cutoff.clone(),
-            }),
+            },
         );
         let receiver = crate::entity::ConnectionId::new();
         let ready = ShardDataReady {

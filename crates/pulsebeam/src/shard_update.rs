@@ -136,23 +136,50 @@ pub(crate) struct InstallLinkRoute {
     reason = "shard updates are control-plane messages and runtime state stays inline"
 )]
 #[derive(Debug, Clone)]
-pub(crate) enum ShardUpdateOp {
-    InstallOrderedWorkerReceiver(OrderedReceiverPermit),
-    RemoveOrderedWorkerReceiver(ShardDataReady),
-    InstallWorkerMediaReceiver {
+pub(crate) enum WorkerMediaInstall {
+    Receiver {
         binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
         replica: Option<pulsebeam_fabric::media::worker::Replica>,
         control: crate::route::fabric::WorkerMediaControl,
     },
-    InstallWorkerMediaSender {
+    Sender {
         binding: crate::route::fabric::WorkerMediaRelation,
         group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
         control: crate::route::fabric::WorkerMediaControl,
     },
-    RetireWorkerMediaSender(crate::route::fabric::WorkerMediaRetirement),
-    RetireWorkerMediaReceiver(crate::route::fabric::WorkerMediaRetirement),
+}
+
+impl WorkerMediaInstall {
+    pub(crate) fn shard(&self) -> ShardId {
+        match self {
+            Self::Receiver { binding, .. } => binding.destination,
+            Self::Sender { binding, .. } => binding.origin,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RetireWorkerMedia {
+    pub retirement: crate::route::fabric::WorkerMediaRetirement,
+    pub owner: crate::route::fabric::WorkerMediaOwner,
+}
+
+impl RetireWorkerMedia {
+    pub(crate) fn shard(&self) -> ShardId {
+        use crate::route::fabric::WorkerMediaOwner;
+        match self.owner {
+            WorkerMediaOwner::Sender => self.retirement.binding.origin,
+            WorkerMediaOwner::Receiver => self.retirement.binding.destination,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ShardUpdateOp {
+    InstallOrderedWorkerReceiver(OrderedReceiverPermit),
+    RemoveOrderedWorkerReceiver(ShardDataReady),
     RetireTransport {
         address: NodeTransportAddress,
     },
@@ -319,6 +346,8 @@ pub(crate) struct ShardUpdate {
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
+    pub worker_media_installs: Vec<WorkerMediaInstall>,
+    pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub local_feedback: Vec<LocalFeedbackUpdate>,
     pub network_feedback: Vec<NetworkReverseUpdate>,
@@ -347,6 +376,8 @@ impl ShardUpdate {
             generation,
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
+            worker_media_installs: Vec::new(),
+            worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
             local_feedback: Vec::new(),
             network_feedback: Vec::new(),
@@ -372,6 +403,8 @@ impl ShardUpdate {
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
+            && self.worker_media_installs.is_empty()
+            && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
             && self.local_feedback.is_empty()
             && self.network_feedback.is_empty()
@@ -396,6 +429,14 @@ impl ShardUpdate {
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
+            && self
+                .worker_media_installs
+                .iter()
+                .all(|install| install.shard() == shard)
+            && self
+                .worker_media_retirements
+                .iter()
+                .all(|retirement| retirement.shard() == shard)
             && self.lifecycle.iter().all(|op| op.is_owned_by(shard))
             && self
                 .transport_cutoffs
@@ -752,6 +793,34 @@ impl ShardUpdateWriter {
         receipt
     }
 
+    pub(crate) fn stage_worker_media_install(
+        &mut self,
+        generation: u64,
+        install: WorkerMediaInstall,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || install.shard() != self.shard {
+            pulsebeam_runtime::fatal!("worker-media install must target its shard generation");
+        }
+        commit.worker_media_installs.push(install);
+    }
+
+    pub(crate) fn stage_worker_media_retirement(
+        &mut self,
+        generation: u64,
+        retirement: RetireWorkerMedia,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || retirement.shard() != self.shard {
+            pulsebeam_runtime::fatal!("worker-media retirement must target its shard generation");
+        }
+        commit.worker_media_retirements.push(retirement);
+    }
+
     pub fn stage(&mut self, generation: u64, op: ShardUpdateOp) {
         let commit = self
             .staged
@@ -895,10 +964,6 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            Self::InstallWorkerMediaReceiver { binding, .. } => binding.destination == shard,
-            Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
-            Self::RetireWorkerMediaSender(retirement) => retirement.binding.origin == shard,
-            Self::RetireWorkerMediaReceiver(retirement) => retirement.binding.destination == shard,
             Self::InstallOrderedWorkerReceiver(permit) => permit.target().binding.origin == shard,
             Self::RemoveOrderedWorkerReceiver(ready) => ready.binding.origin == shard,
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {

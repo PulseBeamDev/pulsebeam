@@ -3839,7 +3839,7 @@ impl ControllerActor {
         outcome: TrackLifecycleOutcome,
         affected: &mut [bool],
     ) {
-        let mut worker_operations = match (self.fabric_workers.as_mut(), outcome.local_source) {
+        let mut worker_changes = match (self.fabric_workers.as_mut(), outcome.local_source) {
             (Some(workers), Some((room, source))) => workers.reconcile_demand(
                 source,
                 self.lifecycle
@@ -3854,15 +3854,13 @@ impl ControllerActor {
                         _ => None,
                     }),
             ),
-            _ => Vec::new(),
+            _ => super::fabric_workers::WorkerMediaChanges::default(),
         };
         if let Some(workers) = self.fabric_workers.as_mut() {
             for source in outcome.ended_sources {
-                worker_operations.extend(workers.reconcile_demand(
-                    source,
-                    None,
-                    std::iter::empty(),
-                ));
+                let ended = workers.reconcile_demand(source, None, std::iter::empty());
+                debug_assert!(ended.installs.is_empty());
+                worker_changes.retirements.extend(ended.retirements);
             }
         }
         for operation in outcome.operations {
@@ -3928,12 +3926,7 @@ impl ControllerActor {
                 }
             }
         }
-        for (shard, operation) in worker_operations {
-            self.stage_update_at(shard, outcome.generation, operation);
-            if let Some(touched) = affected.get_mut(shard.index()) {
-                *touched = true;
-            }
-        }
+        self.stage_worker_media_changes(outcome.generation, worker_changes, affected);
     }
 
     fn retry_worker_media(&mut self, publisher: ConnectionId, deferred: Vec<PublicationKey>) {
@@ -3966,10 +3959,11 @@ impl ControllerActor {
             let offers = self
                 .lifecycle
                 .worker_media_offers(room, source, &self.core.registry);
-            for (shard, operation) in workers.reconcile_demand(source, offers, std::iter::empty()) {
+            let changes = workers.reconcile_demand(source, offers, std::iter::empty());
+            if !changes.is_empty() {
                 let generation =
                     *generation.get_or_insert_with(|| self.lifecycle.next_generation());
-                self.stage_update_at(shard, generation, operation);
+                self.stage_worker_media_changes(generation, changes, &mut []);
             }
         }
         if generation.is_some() {
@@ -3997,7 +3991,7 @@ impl ControllerActor {
                 return;
             };
             let generation = self.lifecycle.next_generation();
-            self.stage_update_at(receipt.binding.destination, generation, operation);
+            self.stage_worker_media_install(generation, operation);
         } else {
             if matches!(receipt.side, WorkerMediaOwner::Sender) && receipt.cutoff.has_sender() {
                 return;
@@ -4011,22 +4005,59 @@ impl ControllerActor {
         self.publish_staged();
     }
 
+    fn stage_worker_media_changes(
+        &mut self,
+        generation: u64,
+        changes: super::fabric_workers::WorkerMediaChanges,
+        affected: &mut [bool],
+    ) {
+        for install in changes.installs {
+            if let Some(touched) = affected.get_mut(install.shard().index()) {
+                *touched = true;
+            }
+            self.stage_worker_media_install(generation, install);
+        }
+        for retirement in changes.retirements {
+            for shard in [retirement.binding.origin, retirement.binding.destination] {
+                if let Some(touched) = affected.get_mut(shard.index()) {
+                    *touched = true;
+                }
+            }
+            self.stage_worker_media_retirement(generation, retirement);
+        }
+    }
+
+    fn stage_worker_media_install(
+        &mut self,
+        generation: u64,
+        install: crate::shard_update::WorkerMediaInstall,
+    ) {
+        let shard = install.shard();
+        let Some(writer) = self.updates.get_mut(shard.index()) else {
+            pulsebeam_runtime::fatal!("worker-media install must target its owner");
+        };
+        writer.stage_worker_media_install(generation, install);
+        self.mark_update_touched(shard);
+    }
+
     fn stage_worker_media_retirement(
         &mut self,
         generation: u64,
         retirement: crate::route::fabric::WorkerMediaRetirement,
     ) {
-        use crate::shard_update::ShardUpdateOp;
-        self.stage_update_at(
-            retirement.binding.origin,
-            generation,
-            ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
-        );
-        self.stage_update_at(
-            retirement.binding.destination,
-            generation,
-            ShardUpdateOp::RetireWorkerMediaReceiver(retirement),
-        );
+        use crate::{route::fabric::WorkerMediaOwner, shard_update::RetireWorkerMedia};
+        for (retirement, owner) in [
+            (retirement.clone(), WorkerMediaOwner::Sender),
+            (retirement, WorkerMediaOwner::Receiver),
+        ] {
+            let request = RetireWorkerMedia { retirement, owner };
+            let shard = request.shard();
+            let Some(writer) = self.updates.get_mut(shard.index()) else {
+                pulsebeam_runtime::fatal!("worker-media retirement must target its owner");
+            };
+            writer.stage_worker_media_retirement(generation, request);
+            self.mark_update_touched(shard);
+        }
     }
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
@@ -7743,7 +7774,7 @@ mod replacement_tests {
             },
             entity::TrackKind,
             route::fabric::{WorkerMediaOwner, WorkerMediaRelation, local::Emission},
-            shard_update::ShardUpdateOp,
+            shard_update::WorkerMediaInstall,
             track::{DataLane, Track},
         };
         use pulsebeam_fabric::media::worker::MediaMesh;
@@ -7863,7 +7894,7 @@ mod replacement_tests {
             let mut saw_install = || {
                 let mut installed = false;
                 while let Ok(update) = sender_updates.try_recv() {
-                    installed |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::InstallWorkerMediaSender { binding, .. } if binding.publication == publication));
+                    installed |= update.worker_media_installs.iter().any(|install| matches!(install, WorkerMediaInstall::Sender { binding, .. } if binding.publication == publication));
                 }
                 installed
             };
