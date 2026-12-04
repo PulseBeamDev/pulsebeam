@@ -3290,16 +3290,27 @@ impl ShardExecution {
 
     pub(super) fn install_link_route(&mut self, target: crate::shard_update::LinkRouteSpec) {
         if let Some(action) = self.link_route_action(target) {
-            self.runtime.routes.install_action(target.address, action);
+            self.runtime
+                .routes
+                .open(target.attempt, action, Instant::now());
         }
     }
 
-    pub(super) fn link_route_installed(&self, target: crate::shard_update::LinkRouteSpec) -> bool {
-        self.link_route_action(target)
-            .is_some_and(|action| self.runtime.routes.resolve(target.address) == Some(action))
+    pub(super) fn link_route_installed(
+        &self,
+        target: crate::shard_update::LinkRouteSpec,
+    ) -> Option<crate::shard_update::InstalledLinkRoute> {
+        let address = self.runtime.routes.address(target.attempt)?;
+        let action = self.link_route_action(target)?;
+        (self.runtime.routes.resolve(address) == Some(action))
+            .then_some(crate::shard_update::InstalledLinkRoute { target, address })
     }
 
-    pub(super) fn retire_link_route(&mut self, address: crate::route::NodeRouteAddress) {
+    pub(super) fn retire_link_route(
+        &mut self,
+        target: crate::route::LinkRouteAttempt,
+    ) -> Option<crate::route::NodeRouteAddress> {
+        let address = self.runtime.routes.close(target)?;
         self.runtime
             .retire_fabric_route(address, |publication, receivers| {
                 for &receiver in receivers {
@@ -3307,6 +3318,7 @@ impl ShardExecution {
                 }
             });
         let _ = self.runtime.routes.retire(address);
+        Some(address)
     }
 
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
@@ -7299,7 +7311,6 @@ mod wrong_owner_tests {
         );
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "consistent");
-        let route = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 7), 1);
 
         writer.stage(
             1,
@@ -7309,7 +7320,7 @@ mod wrong_owner_tests {
             },
         );
         let target = crate::shard_update::LinkRouteSpec {
-            address: route,
+            attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: publication_id,
             kind: crate::link::ReceiveKind::Forward,
         };
@@ -7339,7 +7350,9 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert_eq!(installed.try_recv(), Ok(target));
+        let installed = installed.try_recv().unwrap();
+        assert_eq!(installed.target, target);
+        let route = installed.address;
         assert_eq!(
             wrong_kind.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
@@ -8306,7 +8319,6 @@ mod wrong_owner_tests {
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,
         );
-        let route = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 8), 1);
         let connection = crate::entity::ConnectionId::new();
         let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let track_ids = (0..=crate::shard::worker::SHARD_RECEIVER_UPDATE_BUDGET)
@@ -8331,16 +8343,22 @@ mod wrong_owner_tests {
             .collect();
 
         let target = crate::shard_update::LinkRouteSpec {
-            address: route,
+            attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: track_ids[0],
             kind: crate::link::ReceiveKind::Forward,
         };
         let mut install = writer.stage_link_route_install(1, target);
         writer.stage_receiver_updates(1, receiver_updates);
-        let mut retirement = writer.stage_link_route_cutoff(1, route, Vec::new());
+        let mut retirement = writer.stage_link_route_cutoff(1, target.attempt, Vec::new());
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
+        let route = core
+            .execution
+            .runtime
+            .routes
+            .address(target.attempt)
+            .unwrap();
         assert!(core.execution.runtime.routes.resolve(route).is_some());
         assert!(matches!(
             retirement.try_recv(),
@@ -8361,7 +8379,7 @@ mod wrong_owner_tests {
 
         assert_eq!(core.apply_updates(1), 1);
         assert!(core.execution.runtime.routes.resolve(route).is_none());
-        assert_eq!(retirement.try_recv(), Ok(route));
+        assert_eq!(retirement.try_recv(), Ok(target.attempt));
         assert_eq!(
             install.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
@@ -8373,7 +8391,12 @@ mod wrong_owner_tests {
         assert_eq!(core.apply_updates(1), 1);
         assert_eq!(cutoff.await, Ok(()));
 
-        let _install = writer.stage_link_route_install(3, target);
+        let mut obsolete = writer.stage_link_route_install(3, target);
+        let next = crate::shard_update::LinkRouteSpec {
+            attempt: crate::route::LinkRouteAttempt { shard, serial: 2 },
+            ..target
+        };
+        let _install = writer.stage_link_route_install(3, next);
         writer.stage_receiver_updates(
             3,
             track_ids
@@ -8383,7 +8406,7 @@ mod wrong_owner_tests {
                 })
                 .collect(),
         );
-        let _route_cutoff = writer.stage_link_route_cutoff(3, route, Vec::new());
+        let _route_cutoff = writer.stage_link_route_cutoff(3, next.attempt, Vec::new());
         let residence = crate::shard_update::PublicationResidence::new(
             crate::shard_update::PublicationHolder {
                 shard,
@@ -8404,6 +8427,9 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(3));
         assert_eq!(core.apply_updates(1), 0);
         let runtime = &core.execution.runtime;
+        assert!(runtime.routes.address(target.attempt).is_none());
+        let next_route = runtime.routes.address(next.attempt).unwrap();
+        assert_ne!(next_route.route, route.route);
         let held_receivers = track_ids
             .iter()
             .filter_map(|id| runtime.track_handle(*id))
@@ -8411,7 +8437,7 @@ mod wrong_owner_tests {
             .count();
         assert_eq!(held_receivers, 1);
         assert!(!residence.is_drained());
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert!(core.execution.runtime.routes.resolve(next_route).is_some());
         assert!(
             track_ids
                 .iter()
@@ -8420,7 +8446,11 @@ mod wrong_owner_tests {
 
         assert_eq!(core.apply_updates(1), 1);
         assert!(residence.is_drained());
-        assert!(core.execution.runtime.routes.resolve(route).is_none());
+        assert!(core.execution.runtime.routes.resolve(next_route).is_none());
+        assert_eq!(
+            obsolete.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
         assert!(
             track_ids
                 .iter()

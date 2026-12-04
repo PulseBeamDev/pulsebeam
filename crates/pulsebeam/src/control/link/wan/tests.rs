@@ -142,7 +142,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let (committed, receipt) = oneshot::channel();
     let target = LinkRouteSpec {
-        address,
+        attempt: LinkRouteAttempt {
+            shard: address.shard(),
+            serial: 1,
+        },
         publication,
         kind: ReceiveKind::Forward,
     };
@@ -178,7 +181,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         links.stage_wan_live_receive(now, spec(), |_, _| panic!("uncommitted route")),
         Err(BindError::Closed)
     ));
-    committed.send(target).unwrap();
+    committed
+        .send(InstalledLinkRoute { target, address })
+        .unwrap();
     let mut wrong_ingress = spec();
     wrong_ingress.canonical_ingress = sender_peer;
     assert!(matches!(
@@ -586,7 +591,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let added = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 3), 1);
     let (committed, receipt) = oneshot::channel();
     let added_target = LinkRouteSpec {
-        address: added,
+        attempt: LinkRouteAttempt {
+            shard: added.shard(),
+            serial: 2,
+        },
         publication,
         kind: ReceiveKind::Forward,
     };
@@ -598,7 +606,12 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         }),
         receipt,
     );
-    committed.send(added_target).unwrap();
+    committed
+        .send(InstalledLinkRoute {
+            target: added_target,
+            address: added,
+        })
+        .unwrap();
     links.reap();
     assert!(!links.retain_routed_wan_receive(peer, routed_window, now + timeout, now));
     for _ in 0..2 {
@@ -621,7 +634,10 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let (committed, receipt) = oneshot::channel();
     let target = LinkRouteSpec {
-        address: replacement_address,
+        attempt: LinkRouteAttempt {
+            shard: replacement_address.shard(),
+            serial: 3,
+        },
         publication: replacement_source.publisher.publication,
         kind: ReceiveKind::Forward,
     };
@@ -633,7 +649,12 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         }),
         receipt,
     );
-    committed.send(target).unwrap();
+    committed
+        .send(InstalledLinkRoute {
+            target,
+            address: replacement_address,
+        })
+        .unwrap();
     let replacement_window = links
         .stage_wan_live_receive(now, replacement, |child, _| {
             let (installed, receipt) = oneshot::channel();

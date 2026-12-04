@@ -37,7 +37,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
-    link_routes: Vec<LinkRouteCutoff>,
+    link_routes: Vec<(LinkRouteCutoff, Option<crate::route::NodeRouteAddress>)>,
     publications: Vec<PublicationResidence>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
     media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
@@ -150,9 +150,14 @@ impl ShardUpdateApplication {
             {
                 self.apply_lifecycle_op(execution, op);
             }
-            for cutoff in &delta.link_route_cutoffs {
-                execution.retire_link_route(cutoff.target);
-            }
+            let link_routes: Vec<_> = delta
+                .link_route_cutoffs
+                .drain(..)
+                .map(|cutoff| {
+                    let address = execution.retire_link_route(cutoff.target);
+                    (cutoff, address)
+                })
+                .collect();
             for op in delta
                 .lifecycle
                 .iter()
@@ -229,8 +234,8 @@ impl ShardUpdateApplication {
                 execution.sample_viewer_projection(sample);
             }
             for InstallLinkRoute { target, applied } in delta.link_route_installs.drain(..) {
-                if execution.link_route_installed(target) {
-                    let _ = applied.send(target);
+                if let Some(receipt) = execution.link_route_installed(target) {
+                    let _ = applied.send(receipt);
                 }
             }
             let media = delta
@@ -252,7 +257,7 @@ impl ShardUpdateApplication {
                 .collect::<Vec<_>>();
             if !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
-                || !delta.link_route_cutoffs.is_empty()
+                || !link_routes.is_empty()
                 || !delta.publication_cutoffs.is_empty()
                 || !delta.ordered_receiver_cutoffs.is_empty()
                 || !media.is_empty()
@@ -264,7 +269,7 @@ impl ShardUpdateApplication {
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
-                    link_routes: std::mem::take(&mut delta.link_route_cutoffs),
+                    link_routes,
                     publications: std::mem::take(&mut delta.publication_cutoffs),
                     ordered_receivers: std::mem::take(&mut delta.ordered_receiver_cutoffs),
                     media,
@@ -320,8 +325,12 @@ impl ShardUpdateApplication {
             for residence in cutoff.publications {
                 execution.confirm_publication_drain(residence, self.generation);
             }
-            for LinkRouteCutoff { target, applied } in cutoff.link_routes {
-                if execution.runtime.routes.resolve(target).is_none() {
+            let now = pulsebeam_runtime::time::Instant::now();
+            for (LinkRouteCutoff { target, applied }, address) in cutoff.link_routes {
+                if execution.runtime.routes.address(target).is_none()
+                    && address
+                        .is_none_or(|address| execution.runtime.routes.confirm_closed(address, now))
+                {
                     let _ = applied.send(target);
                 }
             }
@@ -457,10 +466,17 @@ mod tests {
                         1,
                     ),
                 };
-                let route = crate::route::NodeRouteAddress::new(
-                    crate::route::RouteId::new(crate::id::ShardId::new(0), 1),
-                    1,
-                );
+                let route = crate::route::LinkRouteAttempt { shard, serial: 1 };
+                let publication = target
+                    .connection
+                    .fixture_publication(crate::entity::TrackKind::Video, "cutoff");
+                execution.runtime.install_track(publication, None);
+                execution.install_link_route(crate::shard_update::LinkRouteSpec {
+                    attempt: route,
+                    publication,
+                    kind: crate::link::ReceiveKind::Reverse,
+                });
+                let address = execution.retire_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();
                 first.cancel();
                 second.cancel();
@@ -469,10 +485,13 @@ mod tests {
                     wake: Default::default(),
                     replies: vec![reply],
                     transports: vec![TransportCutoff { target, applied }],
-                    link_routes: vec![LinkRouteCutoff {
-                        target: route,
-                        applied: route_applied,
-                    }],
+                    link_routes: vec![(
+                        LinkRouteCutoff {
+                            target: route,
+                            applied: route_applied,
+                        },
+                        Some(address),
+                    )],
                     publications: Vec::new(),
                     ordered_receivers: Vec::new(),
                     media: Vec::new(),

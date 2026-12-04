@@ -104,23 +104,25 @@ impl ReceiverUpdate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct LinkRouteAttempt {
-    pub shard: ShardId,
-    pub serial: u64,
-}
+pub(crate) use crate::route::LinkRouteAttempt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkRouteSpec {
-    pub address: NodeRouteAddress,
+    pub attempt: LinkRouteAttempt,
     pub publication: PublicationKey,
     pub kind: crate::link::ReceiveKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InstalledLinkRoute {
+    pub target: LinkRouteSpec,
+    pub address: NodeRouteAddress,
 }
 
 #[derive(Debug)]
 pub(crate) struct InstallLinkRoute {
     pub target: LinkRouteSpec,
-    pub applied: oneshot::Sender<LinkRouteSpec>,
+    pub applied: oneshot::Sender<InstalledLinkRoute>,
 }
 
 #[allow(
@@ -311,8 +313,8 @@ impl PublicationResidence {
 
 #[derive(Debug)]
 pub(crate) struct LinkRouteCutoff {
-    pub target: NodeRouteAddress,
-    pub applied: oneshot::Sender<NodeRouteAddress>,
+    pub target: LinkRouteAttempt,
+    pub applied: oneshot::Sender<LinkRouteAttempt>,
 }
 
 #[derive(Debug)]
@@ -420,11 +422,11 @@ impl ShardUpdate {
             && self
                 .link_route_installs
                 .iter()
-                .all(|install| install.target.address.shard() == shard)
+                .all(|install| install.target.attempt.shard == shard)
             && self
                 .link_route_cutoffs
                 .iter()
-                .all(|cutoff| cutoff.target.shard() == shard)
+                .all(|cutoff| cutoff.target.shard == shard)
             && self.publication_cutoffs.iter().all(|residence| {
                 residence.holder.shard == shard && residence.issued_at <= self.generation
             })
@@ -819,7 +821,7 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
         target: LinkRouteSpec,
-    ) -> oneshot::Receiver<LinkRouteSpec> {
+    ) -> oneshot::Receiver<InstalledLinkRoute> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
@@ -836,9 +838,9 @@ impl ShardUpdateWriter {
     pub(crate) fn stage_link_route_cutoff(
         &mut self,
         generation: u64,
-        target: NodeRouteAddress,
+        target: LinkRouteAttempt,
         bindings: Vec<pulsebeam_link::BindingCutoff>,
-    ) -> oneshot::Receiver<NodeRouteAddress> {
+    ) -> oneshot::Receiver<LinkRouteAttempt> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));

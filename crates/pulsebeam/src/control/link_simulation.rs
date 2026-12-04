@@ -8,7 +8,6 @@ use super::*;
 use crate::clock::WallAnchor;
 use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
-use crate::route::RouteId;
 use crate::shard::core::ShardCore;
 use crate::shard_update::{LinkRouteSpec, ShardUpdateOp};
 use pulsebeam_link::{
@@ -149,7 +148,6 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 let mut shards = Vec::new();
                 for index in 0..2 {
                     let shard = ShardId::new(index);
-                    let address = NodeRouteAddress::new(RouteId::new(shard, 7), 3);
                     let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
                     let mut core = ShardCore::new(
                         shard,
@@ -166,14 +164,15 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         },
                     );
                     let target = LinkRouteSpec {
-                        address,
+                        attempt: LinkRouteAttempt { shard, serial: 1 },
                         publication: track,
                         kind: ReceiveKind::Reverse,
                     };
                     b.install_after(target, None, writer.stage_link_route_install(1, target));
                     assert_eq!(writer.publish(), Some(1));
                     assert_eq!(core.apply_updates(64), 1);
-                    destinations.push(address);
+                    b.reap();
+                    destinations.push(b.addresses[&target.attempt]);
                     shards.push((writer, core));
                 }
                 let published = b.destinations(track, None);
@@ -206,9 +205,11 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         origin: None,
                     },
                 );
-                let source_address = NodeRouteAddress::new(RouteId::new(source, 1), 1);
                 let target = LinkRouteSpec {
-                    address: source_address,
+                    attempt: LinkRouteAttempt {
+                        shard: source,
+                        serial: 1,
+                    },
                     publication: track,
                     kind: ReceiveKind::Reverse,
                 };
@@ -283,11 +284,12 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 assert_eq!(received(&b, bid, 2).await.local_full, 1);
                 let (writer, core) = &mut shards[1];
                 let address = destinations[1];
-                b.retire_registration(address, None, |bindings, reverse| {
+                let attempt = b.route_actions[&address].route.attempt;
+                b.retire_registration(address, |bindings, reverse| {
                     assert!(reverse.is_none());
                     RetirementReceipt::Route(
-                        address,
-                        writer.stage_link_route_cutoff(2, address, bindings),
+                        attempt,
+                        writer.stage_link_route_cutoff(2, attempt, bindings),
                     )
                 });
                 assert_eq!(writer.publish(), Some(2));
@@ -307,11 +309,12 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
 
                 let (writer, core) = &mut shards[0];
                 let address = destinations[0];
-                b.retire_registration(address, None, |bindings, reverse| {
+                let attempt = b.route_actions[&address].route.attempt;
+                b.retire_registration(address, |bindings, reverse| {
                     assert!(reverse.is_none());
                     RetirementReceipt::Route(
-                        address,
-                        writer.stage_link_route_cutoff(2, address, bindings),
+                        attempt,
+                        writer.stage_link_route_cutoff(2, attempt, bindings),
                     )
                 });
                 assert_eq!(writer.publish(), Some(2));

@@ -12,8 +12,8 @@ use crate::{
 
 #[test]
 fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
+    use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
-    use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
     use crate::shard_update::{LinkRouteSpec, new_shard_update};
     use pulsebeam_link::{
@@ -33,7 +33,19 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
     let (receiver, _, member) = participant(&mut execution, 1, "receiver");
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
     execution.runtime.install_track(publication, None);
-    let destination = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
+    let (mut writer, rx) = new_shard_update(shard);
+    let mut updates = ShardUpdateApplication::new(shard, rx);
+    let target = LinkRouteSpec {
+        attempt: LinkRouteAttempt { shard, serial: 1 },
+        publication,
+        kind: crate::link::ReceiveKind::Forward,
+    };
+    let mut route = writer.stage_link_route_install(1, target);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    let installed = route.try_recv().unwrap();
+    assert_eq!(installed.target, target);
+    let destination = installed.address;
     let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
     let credential = SecretCredential::generate().unwrap();
     let association = link
@@ -79,28 +91,19 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
         emission: Emission::new(Profile::Opus, &[]).unwrap(),
         window: Some(window),
     };
-    let (mut writer, rx) = new_shard_update(shard);
-    let mut updates = ShardUpdateApplication::new(shard, rx);
-    let target = LinkRouteSpec {
-        address: destination,
-        publication,
-        kind: crate::link::ReceiveKind::Forward,
-    };
-    let mut route = writer.stage_link_route_install(1, target);
-    let mut without_receiver = writer.stage_live_network_child(1, child, lifetime());
+    let mut without_receiver = writer.stage_live_network_child(2, child, lifetime());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(route.try_recv(), Ok(target));
     assert_eq!(without_receiver.try_recv(), Ok(None));
 
-    writer.stage_receiver_updates(2, vec![ReceiverUpdate::install(publication, [receiver])]);
-    let mut installed = writer.stage_live_network_child(2, child, lifetime());
+    writer.stage_receiver_updates(3, vec![ReceiverUpdate::install(publication, [receiver])]);
+    let mut installed = writer.stage_live_network_child(3, child, lifetime());
     let repair_ingress = FabricIngress {
         purpose: pulsebeam_link::FabricPurpose::RepairOnly,
         ..child.ingress
     };
     let mut wrong_purpose = writer.stage_live_network_child(
-        2,
+        3,
         LiveNetworkChild {
             ingress: repair_ingress,
             ..child
@@ -108,7 +111,7 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
         lifetime(),
     );
     let mut conflicting = writer.stage_live_network_child(
-        2,
+        3,
         LiveNetworkChild {
             incarnation: std::num::NonZeroU64::new(2).unwrap(),
             ..child
@@ -226,7 +229,7 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
         .unwrap(),
     };
     let mut receipt =
-        writer.stage_live_network_child(3, next, link.receive_port_cutoff(adjacent, port).unwrap());
+        writer.stage_live_network_child(4, next, link.receive_port_cutoff(adjacent, port).unwrap());
     assert_eq!(
         execution.runtime.offer_live_network(
             destination,
@@ -280,12 +283,12 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
         Err(crate::route::fabric::local::Rejection::Binding)
     );
 
-    let mut retired = writer.stage_link_route_cutoff(4, destination, Vec::new());
-    let mut delayed = writer.stage_live_network_child(4, child, lifetime());
+    let mut retired = writer.stage_link_route_cutoff(5, target.attempt, Vec::new());
+    let mut delayed = writer.stage_live_network_child(5, child, lifetime());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(delayed.try_recv(), Ok(None));
-    assert_eq!(retired.try_recv(), Ok(destination));
+    assert_eq!(retired.try_recv(), Ok(target.attempt));
 }
 
 #[derive(Clone, Copy)]

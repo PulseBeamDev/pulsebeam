@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -10,11 +10,11 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::link::ReceiveKind;
 use crate::route::fabric::local::Emission;
-use crate::route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
+use crate::route::{NodeRouteAddress, RouteId};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
-    CompiledRoute, LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate,
-    ShardUpdateOp, ShardUpdateWriter,
+    CompiledRoute, InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange,
+    NetworkReverseUpdate, ShardUpdateOp, ShardUpdateWriter,
 };
 pub(super) mod wan;
 
@@ -78,16 +78,36 @@ impl EndpointChange {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Registration {
-    attempt: LinkRouteAttempt,
-    address: NodeRouteAddress,
-}
-
 struct PendingFeedback {
     publication: PublicationKey,
-    origin: LinkRouteAttempt,
     consumers: BTreeSet<ShardId>,
+}
+
+struct PendingInstallation {
+    action: ReceiveAction,
+    receipt: oneshot::Receiver<InstalledLinkRoute>,
+    outcome: InstallationOutcome,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallationOutcome {
+    Pending,
+    Rejected,
+    Installed(NodeRouteAddress),
+}
+
+impl PendingInstallation {
+    fn check(&self, receipt: Option<InstalledLinkRoute>) -> InstallationOutcome {
+        match receipt {
+            Some(receipt)
+                if receipt.target == self.action.route
+                    && receipt.address.shard() == receipt.target.attempt.shard =>
+            {
+                InstallationOutcome::Installed(receipt.address)
+            }
+            _ => InstallationOutcome::Rejected,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,21 +146,19 @@ impl ReceiveBranch {
 enum Retirement {
     Binding(BindingId),
     ReceivePort(BindingId, PortId),
-    Slot(NodeRouteAddress),
 }
 
 impl Retirement {
     fn binding(&self) -> Option<BindingId> {
         match *self {
             Self::Binding(binding) | Self::ReceivePort(binding, _) => Some(binding),
-            Self::Slot(_) => None,
         }
     }
 }
 
 enum RetirementReceipt {
     Bindings(oneshot::Receiver<()>),
-    Route(NodeRouteAddress, oneshot::Receiver<NodeRouteAddress>),
+    Route(LinkRouteAttempt, oneshot::Receiver<LinkRouteAttempt>),
 }
 
 impl RetirementReceipt {
@@ -199,17 +217,16 @@ pub(super) struct Links {
     node: Option<RelayNode>,
     ports: Vec<PortId>,
     clock_origin: Instant,
-    slots: Vec<SlotAllocator>,
-    endpoints: HashMap<Endpoint, Registration>,
+    endpoints: HashMap<Endpoint, LinkRouteAttempt>,
     last_attempt: u64,
-    feedback_pending: HashMap<NodeRouteAddress, PendingFeedback>,
+    feedback_pending: HashMap<LinkRouteAttempt, PendingFeedback>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     ingress_routes: IngressRoutes,
     sends: Vec<SendBranch>,
-    installed: HashSet<NodeRouteAddress>,
+    addresses: HashMap<LinkRouteAttempt, NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
-    installations: HashMap<NodeRouteAddress, (oneshot::Receiver<LinkRouteSpec>, Option<bool>)>,
+    installations: HashMap<LinkRouteAttempt, PendingInstallation>,
     receives: HashMap<BindingId, ReceiveBranch>,
     retirements: Vec<PendingRetirement>,
 }
@@ -227,14 +244,6 @@ impl Links {
             peers: HashMap::new(),
             peer_ids: HashMap::new(),
             node: None,
-            slots: (0..ports.len())
-                .map(|index| {
-                    SlotAllocator::with_max_slots(
-                        ShardId::new(index),
-                        PackedRoute::MAX_SLOT.saturating_add(1),
-                    )
-                })
-                .collect(),
             ports,
             clock_origin,
             endpoints: HashMap::new(),
@@ -244,7 +253,7 @@ impl Links {
             feedback_routes: HashMap::new(),
             ingress_routes: IngressRoutes::new(),
             sends: Vec::new(),
-            installed: HashSet::new(),
+            addresses: HashMap::new(),
             route_actions: HashMap::new(),
             installations: HashMap::new(),
             receives: HashMap::new(),
@@ -397,7 +406,7 @@ impl Links {
         let &owner = self
             .feedback_routes
             .get(&(shard, track))
-            .filter(|address| self.installed.contains(address))
+            .filter(|address| self.route_actions.contains_key(address))
             .ok_or(pulsebeam_link::BindError::Closed)?;
         if self.sends.iter().any(|branch| branch.owner == owner) {
             return Err(pulsebeam_link::BindError::Capacity);
@@ -407,7 +416,7 @@ impl Links {
             .bind_send(Destination::Network { peer, address })?;
         let route = CompiledRoute {
             // The remote Link receiver supplies its own destination DeliveryTag.
-            address: NodeRouteAddress::new(crate::route::RouteId::from_raw(0), 0),
+            address: NodeRouteAddress::new(RouteId::from_raw(0), 0),
             tx,
             clock_origin: self.clock_origin,
         };
@@ -492,10 +501,9 @@ impl Links {
     ) -> Vec<crate::link::ReceiveDestination> {
         self.reap();
         let mut destinations: Vec<_> = self
-            .installed
+            .route_actions
             .iter()
-            .filter_map(|address| {
-                let action = self.route_actions.get(address)?;
+            .filter_map(|(address, action)| {
                 if action.route.publication != track
                     || action.scope.and_then(|scope| scope.ingress) != ingress_peer
                 {
@@ -526,11 +534,11 @@ impl Links {
                 });
             }
             EndpointChange::Withdraw(endpoint) => {
-                self.withdraw_endpoint(endpoint, |address, bindings, reverse| {
+                self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
                     if let Some(reverse) = reverse {
                         writer.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
                     }
-                    writer.stage_link_route_cutoff(generation, address, bindings)
+                    writer.stage_link_route_cutoff(generation, attempt, bindings)
                 });
             }
         }
@@ -539,25 +547,18 @@ impl Links {
     pub(super) fn register_endpoint(
         &mut self,
         endpoint: Endpoint,
-        install: impl FnOnce(LinkRouteSpec) -> oneshot::Receiver<LinkRouteSpec>,
+        install: impl FnOnce(LinkRouteSpec) -> oneshot::Receiver<InstalledLinkRoute>,
     ) {
         if self.endpoints.contains_key(&endpoint) {
             return;
         }
-        let Some(slots) = self.slots.get_mut(endpoint.shard.index()) else {
+        if self.ports.get(endpoint.shard.index()).is_none() {
             debug_assert!(false, "endpoint must target a Link port");
             return;
-        };
-        let (slot, epoch) = slots.allocate(Instant::now());
-        let address = NodeRouteAddress::new(RouteId::new(endpoint.shard, slot), epoch);
+        }
         let (kind, ingress) = match endpoint.role {
             EndpointRole::Ingress(peer) => (ReceiveKind::Forward, Some(peer)),
             EndpointRole::Feedback => (ReceiveKind::Reverse, None),
-        };
-        let target = LinkRouteSpec {
-            address,
-            kind,
-            publication: endpoint.publication,
         };
         self.last_attempt = self
             .last_attempt
@@ -567,8 +568,12 @@ impl Links {
             shard: endpoint.shard,
             serial: self.last_attempt,
         };
-        self.endpoints
-            .insert(endpoint, Registration { address, attempt });
+        let target = LinkRouteSpec {
+            attempt,
+            kind,
+            publication: endpoint.publication,
+        };
+        self.endpoints.insert(endpoint, attempt);
         self.install_after(
             target,
             Some(RouteScope {
@@ -586,7 +591,7 @@ impl Links {
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) {
-        let Some(Registration { address, attempt }) = self.endpoints.get(&endpoint).copied() else {
+        let Some(&attempt) = self.endpoints.get(&endpoint) else {
             return;
         };
         if endpoint.role != EndpointRole::Feedback {
@@ -600,7 +605,7 @@ impl Links {
                 origin: attempt,
             },
         );
-        if self.installed.contains(&address) {
+        if let Some(&address) = self.addresses.get(&attempt) {
             writer.stage(
                 generation,
                 ShardUpdateOp::InstallLocalFeedback {
@@ -609,12 +614,11 @@ impl Links {
                     route: self.compile(address),
                 },
             );
-        } else if self.installations.contains_key(&address) {
+        } else if self.installations.contains_key(&attempt) {
             self.feedback_pending
-                .entry(address)
+                .entry(attempt)
                 .or_insert_with(|| PendingFeedback {
                     publication,
-                    origin: attempt,
                     consumers: BTreeSet::new(),
                 })
                 .consumers
@@ -624,20 +628,20 @@ impl Links {
 
     pub(super) fn take_ready_feedback(&mut self) -> Vec<(ShardId, ShardUpdateOp)> {
         let mut ready = Vec::new();
-        self.feedback_pending.retain(|address, pending| {
-            if self.installed.contains(address) {
+        self.feedback_pending.retain(|attempt, pending| {
+            if let Some(&address) = self.addresses.get(attempt) {
                 ready.push((
-                    *address,
+                    address,
                     pending.publication,
-                    pending.origin,
+                    *attempt,
                     std::mem::take(&mut pending.consumers),
                 ));
                 false
             } else {
-                self.installations.contains_key(address)
+                self.installations.contains_key(attempt)
             }
         });
-        ready.sort_unstable_by_key(|(address, _, _, _)| (address.route.get(), address.epoch));
+        ready.sort_unstable_by_key(|(_, _, attempt, _)| attempt.serial);
         let mut updates = Vec::new();
         for (address, publication, origin, consumers) in ready {
             let route = self.compile(address);
@@ -659,37 +663,43 @@ impl Links {
         &mut self,
         endpoint: Endpoint,
         stage: impl FnOnce(
-            NodeRouteAddress,
+            LinkRouteAttempt,
             Vec<pulsebeam_link::BindingCutoff>,
             Option<NetworkReverseUpdate>,
-        ) -> oneshot::Receiver<NodeRouteAddress>,
+        ) -> oneshot::Receiver<LinkRouteAttempt>,
     ) {
-        let Some(Registration { address, .. }) = self.endpoints.remove(&endpoint) else {
+        let Some(attempt) = self.endpoints.remove(&endpoint) else {
             return;
         };
-        self.retire_registration(
-            address,
-            Some(Retirement::Slot(address)),
-            |bindings, reverse| {
-                RetirementReceipt::Route(address, stage(address, bindings, reverse))
-            },
-        );
+        self.installations.remove(&attempt);
+        self.feedback_pending.remove(&attempt);
+        if let Some(address) = self.addresses.get(&attempt).copied() {
+            self.retire_registration(address, |bindings, reverse| {
+                RetirementReceipt::Route(attempt, stage(attempt, bindings, reverse))
+            });
+        } else {
+            drop(stage(attempt, Vec::new(), None));
+        }
     }
 
     fn install_after(
         &mut self,
         route: LinkRouteSpec,
         scope: Option<RouteScope>,
-        ack: oneshot::Receiver<LinkRouteSpec>,
+        receipt: oneshot::Receiver<InstalledLinkRoute>,
     ) {
-        let address = route.address;
         debug_assert!(
-            !self.route_actions.contains_key(&address),
-            "register a fresh route identity"
+            !self.installations.contains_key(&route.attempt)
+                && !self.addresses.contains_key(&route.attempt)
         );
-        self.route_actions
-            .insert(address, ReceiveAction { route, scope });
-        self.installations.insert(address, (ack, None));
+        self.installations.insert(
+            route.attempt,
+            PendingInstallation {
+                action: ReceiveAction { route, scope },
+                receipt,
+                outcome: InstallationOutcome::Pending,
+            },
+        );
     }
 
     pub(super) fn bind_receive(
@@ -707,9 +717,6 @@ impl Links {
         let mut destinations = Vec::with_capacity(addresses.len());
         let mut expected = None;
         for address in &addresses {
-            if !self.installed.contains(address) {
-                return Err(pulsebeam_link::BindError::Closed);
-            }
             let action = self
                 .route_actions
                 .get(address)
@@ -765,16 +772,15 @@ impl Links {
         track: PublicationKey,
         address: NodeRouteAddress,
     ) -> bool {
-        self.installed.contains(&address)
-            && self.route_actions.get(&address).is_some_and(|action| {
-                action.route.kind == ReceiveKind::Forward
-                    && action.route.publication == track
-                    && action.scope
-                        == Some(RouteScope {
-                            room,
-                            ingress: Some(peer),
-                        })
-            })
+        self.route_actions.get(&address).is_some_and(|action| {
+            action.route.kind == ReceiveKind::Forward
+                && action.route.publication == track
+                && action.scope
+                    == Some(RouteScope {
+                        room,
+                        ingress: Some(peer),
+                    })
+        })
     }
 
     pub(super) fn unbind_receive(&mut self, binding: BindingId) {
@@ -824,10 +830,8 @@ impl Links {
     }
 
     #[cfg(test)]
-    fn contains(&self, address: NodeRouteAddress) -> bool {
-        self.routes.contains_key(&address)
-            || self.installed.contains(&address)
-            || self.installations.contains_key(&address)
+    fn contains(&self, attempt: LinkRouteAttempt) -> bool {
+        self.addresses.contains_key(&attempt) || self.installations.contains_key(&attempt)
     }
 
     #[cfg(test)]
@@ -839,7 +843,7 @@ impl Links {
             Option<NetworkReverseUpdate>,
         ) -> oneshot::Receiver<()>,
     ) {
-        self.retire_registration(address, None, |bindings, reverse| {
+        self.retire_registration(address, |bindings, reverse| {
             RetirementReceipt::Bindings(stage(bindings, reverse))
         });
     }
@@ -847,15 +851,15 @@ impl Links {
     fn retire_registration(
         &mut self,
         address: NodeRouteAddress,
-        slot: Option<Retirement>,
         stage: impl FnOnce(
             Vec<pulsebeam_link::BindingCutoff>,
             Option<NetworkReverseUpdate>,
         ) -> RetirementReceipt,
     ) {
-        self.installed.remove(&address);
-        self.feedback_pending.remove(&address);
         if let Some(action) = self.route_actions.remove(&address) {
+            let attempt = action.route.attempt;
+            self.addresses.remove(&attempt);
+            self.feedback_pending.remove(&attempt);
             let source = (address.shard(), action.route.publication);
             if self.feedback_routes.get(&source) == Some(&address) {
                 self.feedback_routes.remove(&source);
@@ -883,8 +887,7 @@ impl Links {
                 }
             }
         }
-        self.installations.remove(&address);
-        let mut retirements: Vec<_> = slot.into_iter().collect();
+        let mut retirements = Vec::new();
         let withdrawn = self
             .sends
             .iter()
@@ -910,21 +913,20 @@ impl Links {
                 }
             }
         }
+        let bindings = retirements
+            .iter()
+            .filter_map(|action| match *action {
+                Retirement::ReceivePort(binding, port) => {
+                    self.control.receive_port_cutoff(binding, port)
+                }
+                Retirement::Binding(_) => None,
+            })
+            .chain(local_cutoff)
+            .collect();
+        let receipt = stage(bindings, withdrawn);
         if !retirements.is_empty() {
-            let bindings = retirements
-                .iter()
-                .filter_map(|action| match *action {
-                    Retirement::ReceivePort(binding, port) => {
-                        self.control.receive_port_cutoff(binding, port)
-                    }
-                    Retirement::Binding(_) | Retirement::Slot(_) => None,
-                })
-                .chain(local_cutoff)
-                .collect();
-            self.retirements.push(PendingRetirement::new(
-                retirements,
-                stage(bindings, withdrawn),
-            ));
+            self.retirements
+                .push(PendingRetirement::new(retirements, receipt));
         }
     }
 
@@ -932,18 +934,14 @@ impl Links {
         let mut ready = self
             .feedback_pending
             .keys()
-            .any(|address| self.installed.contains(address));
-        for (address, (ack, outcome)) in &mut self.installations {
-            if outcome.is_none()
-                && let Poll::Ready(result) = Pin::new(ack).poll(cx)
+            .any(|attempt| self.addresses.contains_key(attempt));
+        for pending in self.installations.values_mut() {
+            if pending.outcome == InstallationOutcome::Pending
+                && let Poll::Ready(result) = Pin::new(&mut pending.receipt).poll(cx)
             {
-                *outcome = Some(result.is_ok_and(|receipt| {
-                    self.route_actions
-                        .get(address)
-                        .is_some_and(|action| action.route == receipt)
-                }));
+                pending.outcome = pending.check(result.ok());
             }
-            ready |= outcome.is_some();
+            ready |= pending.outcome != InstallationOutcome::Pending;
         }
         for retirement in &mut self.retirements {
             ready |= retirement.confirm(Some(cx));
@@ -960,43 +958,40 @@ impl Links {
         for wan in self.wan.values_mut() {
             wan.reap(&mut self.control, now);
         }
-        self.installations.retain(|address, (ack, outcome)| {
-            if outcome.is_none() {
-                *outcome = match ack.try_recv() {
-                    Ok(receipt) => Some(
-                        self.route_actions
-                            .get(address)
-                            .is_some_and(|action| action.route == receipt),
-                    ),
-                    Err(oneshot::error::TryRecvError::Closed) => Some(false),
-                    Err(oneshot::error::TryRecvError::Empty) => None,
+        self.installations.retain(|attempt, pending| {
+            if pending.outcome == InstallationOutcome::Pending {
+                pending.outcome = match pending.receipt.try_recv() {
+                    Ok(receipt) => pending.check(Some(receipt)),
+                    Err(oneshot::error::TryRecvError::Closed) => InstallationOutcome::Rejected,
+                    Err(oneshot::error::TryRecvError::Empty) => InstallationOutcome::Pending,
                 };
             }
-            if *outcome == Some(true) {
-                self.installed.insert(*address);
-                if let Some(action) = self.route_actions.get(address) {
-                    self.feedback_routes
-                        .insert((address.shard(), action.route.publication), *address);
-                    if let (
-                        ReceiveKind::Forward,
-                        Some(RouteScope {
-                            room,
-                            ingress: Some(peer),
-                        }),
-                    ) = (action.route.kind, action.scope)
-                    {
-                        self.ingress_routes
-                            .entry(peer)
-                            .or_default()
-                            .entry((room, action.route.publication))
-                            .or_default()
-                            .insert(*address);
-                    }
+            if let InstallationOutcome::Installed(address) = pending.outcome
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.route_actions.entry(address)
+            {
+                let action = pending.action;
+                entry.insert(action);
+                self.addresses.insert(*attempt, address);
+                self.feedback_routes
+                    .insert((address.shard(), action.route.publication), address);
+                if let (
+                    ReceiveKind::Forward,
+                    Some(RouteScope {
+                        room,
+                        ingress: Some(peer),
+                    }),
+                ) = (action.route.kind, action.scope)
+                {
+                    self.ingress_routes
+                        .entry(peer)
+                        .or_default()
+                        .entry((room, action.route.publication))
+                        .or_default()
+                        .insert(address);
                 }
-            } else if *outcome == Some(false) {
-                self.route_actions.remove(address);
             }
-            outcome.is_none()
+            pending.outcome == InstallationOutcome::Pending
         });
         self.retirements.retain_mut(|retirement| {
             let retired = retirement.confirm(None);
@@ -1004,11 +999,6 @@ impl Links {
                 for action in &retirement.actions {
                     match *action {
                         Retirement::Binding(binding) => self.control.unbind(binding),
-                        Retirement::Slot(address) => {
-                            if let Some(slots) = self.slots.get_mut(address.shard().index()) {
-                                slots.retire_placement(address.route.slot(), address.epoch, now);
-                            }
-                        }
                         Retirement::ReceivePort(binding, port) => {
                             self.control.unbind_receive_port(binding, port);
                             if let Some(branch) = self.receives.get_mut(&binding) {
@@ -1089,7 +1079,10 @@ mod tests {
         let track = crate::entity::ConnectionId::from_bytes([5; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "network-source");
         let target = LinkRouteSpec {
-            address,
+            attempt: LinkRouteAttempt {
+                shard: address.shard(),
+                serial: 1,
+            },
             publication: track,
             kind: ReceiveKind::Reverse,
         };
@@ -1100,25 +1093,34 @@ mod tests {
             links.bind_receive(replacement, vec![address]),
             Err(pulsebeam_link::BindError::Closed)
         );
-        installed.send(target).unwrap();
+        installed
+            .send(InstalledLinkRoute { target, address })
+            .unwrap();
         let receive = links.bind_receive(replacement, vec![address]).unwrap();
         assert!(links.receives.contains_key(&receive.binding));
         let other_address =
             NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(1), 2), 1);
         let other_track = crate::entity::ConnectionId::from_bytes([5; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "other-source");
-        for (publication, kind) in [
-            (track, ReceiveKind::Forward),
-            (other_track, ReceiveKind::Reverse),
+        for (serial, publication, kind) in [
+            (2, track, ReceiveKind::Forward),
+            (3, other_track, ReceiveKind::Reverse),
         ] {
             let target = LinkRouteSpec {
-                address: other_address,
+                attempt: LinkRouteAttempt {
+                    shard: other_address.shard(),
+                    serial,
+                },
                 publication,
                 kind,
             };
             let (ack, wait) = oneshot::channel();
             links.install_after(target, None, wait);
-            ack.send(target).unwrap();
+            ack.send(InstalledLinkRoute {
+                target,
+                address: other_address,
+            })
+            .unwrap();
             assert_eq!(
                 links.bind_receive(replacement, vec![address, other_address]),
                 Err(pulsebeam_link::BindError::Closed)
@@ -1237,13 +1239,16 @@ mod tests {
         assert!(links.destinations(track, None).is_empty());
         for receipt in [
             None,
-            Some(LinkRouteSpec {
-                publication: other_track,
-                ..target
+            Some(InstalledLinkRoute {
+                target: LinkRouteSpec {
+                    publication: other_track,
+                    ..target
+                },
+                address,
             }),
-            Some(LinkRouteSpec {
+            Some(InstalledLinkRoute {
+                target,
                 address: other_address,
-                ..target
             }),
         ] {
             let (ack, wait) = oneshot::channel();
@@ -1257,7 +1262,7 @@ mod tests {
                 links.bind_receive(replacement, vec![address]),
                 Err(pulsebeam_link::BindError::Closed)
             );
-            assert!(!links.installed.contains(&address));
+            assert!(!links.route_actions.contains_key(&address));
         }
         links.close_peer(replacement);
     }
@@ -1274,110 +1279,109 @@ mod tests {
                 .fixture_publication(crate::entity::TrackKind::Video, name),
             role: EndpointRole::Feedback,
         };
-        let stage = |links: &mut Links, change: EndpointChange| {
-            let (mut writer, mut updates) = crate::shard_update::new_shard_update(change.shard());
-            links.stage_endpoint_change(change, 1, &mut writer);
-            assert_eq!(writer.publish(), Some(1));
-            updates.try_recv().unwrap()
-        };
-        let register = |links: &mut Links, endpoint: Endpoint| {
-            let mut staged = stage(links, EndpointChange::Install(endpoint));
-            let Registration { address, attempt } = links.endpoints[&endpoint];
-            let consumer = ShardId::new(1);
-            let (mut writer, mut updates) = crate::shard_update::new_shard_update(consumer);
-            links.stage_local_feedback(endpoint, consumer, 1, &mut writer);
-            assert_eq!(writer.publish(), Some(1));
-            assert!(matches!(updates.try_recv().unwrap().lifecycle.as_slice(),
-                [ShardUpdateOp::ExpectLocalFeedback { publication, origin }] if *publication == endpoint.publication && *origin == attempt));
-            assert!(links.take_ready_feedback().is_empty());
-            let install = staged.link_route_installs.pop().unwrap();
-            assert_eq!(
-                install.target,
-                LinkRouteSpec {
-                    address,
-                    publication: endpoint.publication,
-                    kind: ReceiveKind::Reverse
-                }
-            );
-            assert!(staged.cutoff_acks.is_empty());
-            install.applied.send(install.target).unwrap();
-            links.reap();
-            assert!(matches!(links.take_ready_feedback().as_slice(),
-                [(shard, ShardUpdateOp::InstallLocalFeedback { publication, origin, route })] if *shard == consumer && *publication == endpoint.publication && *origin == attempt && route.address == address));
-            assert!(links.take_ready_feedback().is_empty());
-            address
-        };
+        let shard = ShardId::new(0);
+        let now = Instant::now();
+        let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
+        let mut core = crate::shard::core::ShardCore::new(
+            shard,
+            4,
+            1,
+            crate::clock::WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+            updates,
+        );
+        let install =
+            |links: &mut Links, writer: &mut ShardUpdateWriter, endpoint: Endpoint, generation| {
+                writer.stage(
+                    generation,
+                    ShardUpdateOp::InsertTrackRuntime {
+                        publication_id: endpoint.publication,
+                        origin: None,
+                    },
+                );
+                links.stage_endpoint_change(EndpointChange::Install(endpoint), generation, writer);
+                assert_eq!(writer.publish(), Some(generation));
+                let attempt = links.endpoints[&endpoint];
+                assert!(!links.addresses.contains_key(&attempt));
+                attempt
+            };
         let original = endpoint("camera");
-        let initial = register(&mut links, original);
-        let mut staged = stage(&mut links, EndpointChange::Withdraw(original));
-        let retired = staged.link_route_cutoffs.pop().unwrap();
-        assert_eq!(retired.target, initial);
-        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
-        let premature = register(&mut links, endpoint("screen"));
-        assert_ne!(premature.route.slot(), initial.route.slot());
-
-        retired.applied.send(initial).unwrap();
+        let initial_attempt = install(&mut links, &mut writer, original, 1);
+        let consumer = ShardId::new(1);
+        let (mut consumer_writer, mut consumer_updates) =
+            crate::shard_update::new_shard_update(consumer);
+        links.stage_local_feedback(original, consumer, 1, &mut consumer_writer);
+        assert_eq!(consumer_writer.publish(), Some(1));
+        assert!(
+            matches!(consumer_updates.try_recv().unwrap().lifecycle.as_slice(),
+            [ShardUpdateOp::ExpectLocalFeedback { publication, origin }] if *publication == original.publication && *origin == initial_attempt)
+        );
+        assert!(links.take_ready_feedback().is_empty());
+        assert_eq!(core.apply_updates(1), 1);
         links.reap();
-        let early = register(&mut links, endpoint("desk"));
-        assert_ne!(early.route.slot(), initial.route.slot());
+        let initial = links.addresses[&initial_attempt];
+        assert!(matches!(links.take_ready_feedback().as_slice(),
+            [(shard, ShardUpdateOp::InstallLocalFeedback { publication, origin, route })]
+            if *shard == consumer && *publication == original.publication && *origin == initial_attempt && route.address == initial));
+
+        links.stage_endpoint_change(EndpointChange::Withdraw(original), 2, &mut writer);
+        assert_eq!(writer.publish(), Some(2));
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
-        let next = register(&mut links, original);
+        let premature = install(&mut links, &mut writer, endpoint("screen"), 3);
+        assert_eq!(core.apply_updates(2), 2);
+        links.reap();
+        assert_ne!(links.addresses[&premature].route, initial.route);
+        assert!(!links.addresses.contains_key(&initial_attempt));
+
+        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
+        let next = install(&mut links, &mut writer, original, 4);
+        assert_eq!(core.apply_updates(1), 1);
+        links.reap();
+        let next = links.addresses[&next];
         assert_eq!(next.route, initial.route);
         assert_ne!(next.epoch, initial.epoch);
-
-        let mut wrong = stage(&mut links, EndpointChange::Withdraw(original));
-        wrong
-            .link_route_cutoffs
-            .pop()
-            .unwrap()
-            .applied
-            .send(initial)
-            .unwrap();
-        drop(stage(
-            &mut links,
-            EndpointChange::Withdraw(endpoint("screen")),
-        ));
-        links.reap();
-        assert_eq!(links.retirements.len(), 2);
-        assert!(
-            links
-                .retirements
-                .iter()
-                .all(|retirement| retirement.confirmed == Some(false))
-        );
-        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
-        let other = register(&mut links, endpoint("other"));
-        assert_ne!(other.route, next.route);
-        assert_ne!(other.route, premature.route);
     }
 
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
-        let control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-        let mut links = Links::new(control, Vec::new(), Instant::now());
-        let address = NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 7), 1);
-        let track = crate::entity::ConnectionId::from_bytes([9; 16])
-            .fixture_publication(crate::entity::TrackKind::Audio, "retired");
-        let (installed, installation) = oneshot::channel();
-        let target = LinkRouteSpec {
-            address,
-            publication: track,
-            kind: ReceiveKind::Forward,
+        let mut control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let (port, _rx) = control.create_port().unwrap();
+        let mut links = Links::new(control, vec![port], Instant::now());
+        let shard = ShardId::new(0);
+        let endpoint = Endpoint {
+            shard,
+            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),
+            publication: crate::entity::ConnectionId::from_bytes([9; 16])
+                .fixture_publication(crate::entity::TrackKind::Video, "retired"),
+            role: EndpointRole::Feedback,
         };
-        links.install_after(target, None, installation);
-        assert!(links.contains(address));
-        let (retired, retirement) = oneshot::channel();
-        links.retire_after(address, |_, _| retirement);
-        // Dropping the obsolete observer cancels the old installation, even if
-        // that shard's queued generation applies after retirement was staged.
-        assert!(installed.send(target).is_err());
-        let _ = retired.send(());
+        let (installed, installation) = oneshot::channel();
+        links.register_endpoint(endpoint, |_| installation);
+        let attempt = links.endpoints[&endpoint];
+        assert!(links.contains(attempt));
+        let (_retired, retirement) = oneshot::channel();
+        links.withdraw_endpoint(endpoint, |target, bindings, reverse| {
+            assert_eq!(target, attempt);
+            assert!(bindings.is_empty());
+            assert!(reverse.is_none());
+            retirement
+        });
+        let address = NodeRouteAddress::new(RouteId::new(shard, 7), 1);
+        assert!(
+            installed
+                .send(InstalledLinkRoute {
+                    target: LinkRouteSpec {
+                        attempt,
+                        publication: endpoint.publication,
+                        kind: ReceiveKind::Reverse
+                    },
+                    address,
+                })
+                .is_err()
+        );
         links.reap();
-        assert!(!links.contains(address));
-        assert!(!links.installed.contains(&address));
-        assert!(links.installations.is_empty());
-        assert!(links.destinations(track, None).is_empty());
-        assert!(links.route_actions.is_empty());
+        assert!(!links.contains(attempt));
+        assert!(!links.route_actions.contains_key(&address));
+        assert!(links.destinations(endpoint.publication, None).is_empty());
     }
 
     #[test]
@@ -1396,8 +1400,12 @@ mod tests {
                 crate::media::KeyframeRequestKind::Pli,
             ),
         };
+        let attempt = LinkRouteAttempt {
+            shard: address.shard(),
+            serial: 2,
+        };
         let (ack, wait) = oneshot::channel();
-        links.retire_after(address, |_, _| wait);
+        links.retire_registration(address, |_, _| RetirementReceipt::Route(attempt, wait));
         links.reap();
         assert!(
             compiled
@@ -1405,7 +1413,7 @@ mod tests {
                 .try_send(frame(), LinkTime::from_nanos(u64::MAX))
                 .is_ok()
         );
-        ack.send(()).unwrap();
+        ack.send(attempt).unwrap();
         links.reap();
         assert!(
             matches!(compiled.tx.try_send(frame(), LinkTime::from_nanos(u64::MAX)), Err(error) if error.kind == SendErrorKind::Stale)
@@ -1421,5 +1429,20 @@ mod tests {
         let mut batch = Vec::new();
         assert_eq!(rx.try_recv_batch(&mut batch, 2), 1);
         assert_eq!(rx.drop_counts().stale, 1);
+
+        let (ack, wait) = oneshot::channel();
+        links.retire_registration(address, |_, _| RetirementReceipt::Route(attempt, wait));
+        ack.send(LinkRouteAttempt {
+            serial: 1,
+            ..attempt
+        })
+        .unwrap();
+        links.reap();
+        assert!(
+            replacement
+                .tx
+                .try_send(frame(), LinkTime::from_nanos(u64::MAX))
+                .is_ok()
+        );
     }
 }

@@ -367,7 +367,15 @@ async fn send_data(
         },
         |target| {
             let (commit, receipt) = oneshot::channel();
-            commit.send(target).unwrap();
+            commit
+                .send(crate::shard_update::InstalledLinkRoute {
+                    target,
+                    address: crate::route::NodeRouteAddress::new(
+                        crate::route::RouteId::new(target.attempt.shard, 0),
+                        0,
+                    ),
+                })
+                .unwrap();
             receipt
         },
     );

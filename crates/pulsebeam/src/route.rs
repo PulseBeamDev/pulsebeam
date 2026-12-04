@@ -18,7 +18,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use pulsebeam_runtime::time::{Duration, Instant};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::id::ShardId;
 
@@ -344,22 +344,21 @@ impl SlotAllocator {
         }
     }
 
-    /// `(slot, epoch)`. A `slot` equal to the pre-call [`Self::high_water`]
-    /// is fresh and the caller must push one entry; anything lower is a
-    /// quarantined slot coming back, already bumped to a new epoch.
+    #[cfg(test)]
     pub(crate) fn allocate(&mut self, now: Instant) -> (u32, u16) {
-        self.allocate_inner(now)
+        self.try_allocate(now).expect("route table exhausted")
     }
 
     pub(crate) fn allocate_transport(&mut self, now: Instant) -> (u32, u16) {
-        self.allocate_inner(now)
+        self.try_allocate(now)
+            .unwrap_or_else(|| pulsebeam_runtime::fatal!("transport route table exhausted"))
     }
 
     #[allow(
         clippy::expect_used,
         reason = "a quarantined slot is allocated from the route table that owns its metadata"
     )]
-    fn allocate_inner(&mut self, now: Instant) -> (u32, u16) {
+    fn try_allocate(&mut self, now: Instant) -> Option<(u32, u16)> {
         // FIFO from the oldest retirement, so a slot is only reused once no
         // datagram addressed to its previous incarnation could still arrive.
         if let Some(&(slot, retired_at)) = self.quarantine.front()
@@ -379,14 +378,13 @@ impl SlotAllocator {
                 tracing::warn!(slot, "route epoch wrapped");
             }
             *epoch = epoch.wrapping_add(1);
-            return (slot, *epoch);
+            return Some((slot, *epoch));
         }
 
         let slot = u32::try_from(self.epochs.len()).unwrap_or(u32::MAX);
-        assert!(
-            slot < self.max_slots && slot <= PackedRoute::MAX_SLOT,
-            "route table exhausted"
-        );
+        if slot >= self.max_slots || slot > PackedRoute::MAX_SLOT {
+            return None;
+        }
         if self.epochs.len() == self.epochs.capacity() {
             let new_capacity = self.epochs.capacity().saturating_mul(2).max(1);
             tracing::warn!(
@@ -398,7 +396,7 @@ impl SlotAllocator {
         self.epochs.push(0);
         self.quarantined.push(false);
         debug_assert_eq!(self.epochs.len(), self.quarantined.len());
-        (slot, 0)
+        Some((slot, 0))
     }
 
     /// An asynchronous release can outlive its placement. Only the live
@@ -440,6 +438,12 @@ impl SlotAllocator {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct LinkRouteAttempt {
+    pub shard: ShardId,
+    pub serial: u64,
+}
+
 /// The shard's route table, addressed by slot.
 #[derive(Debug)]
 pub(crate) struct RouteRuntime {
@@ -452,6 +456,9 @@ pub(crate) struct RouteRuntime {
     /// making one colder.
     slots: Vec<Option<RouteRuntimeEntry>>,
     reverse_dedup: Vec<Option<VecDeque<ReverseDedupEntry>>>,
+    allocator: SlotAllocator,
+    attempts: HashMap<LinkRouteAttempt, NodeRouteAddress>,
+    last_attempt: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -471,7 +478,47 @@ impl RouteRuntime {
             shard_id,
             slots: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
             reverse_dedup: Vec::with_capacity(ROUTE_TABLE_PREALLOCATED_SLOTS),
+            allocator: SlotAllocator::with_max_slots(
+                shard_id,
+                PackedRoute::MAX_SLOT.saturating_add(1),
+            ),
+            attempts: HashMap::new(),
+            last_attempt: 0,
         }
+    }
+
+    pub(crate) fn open(&mut self, attempt: LinkRouteAttempt, action: RouteAction, now: Instant) {
+        if attempt.shard != self.shard_id || attempt.serial <= self.last_attempt {
+            return;
+        }
+        self.last_attempt = attempt.serial;
+        let Some((slot, epoch)) = self.allocator.try_allocate(now) else {
+            return;
+        };
+        let address = NodeRouteAddress::new(RouteId::new(self.shard_id, slot), epoch);
+        self.install_action(address, action);
+        self.attempts.insert(attempt, address);
+    }
+
+    pub(crate) fn address(&self, attempt: LinkRouteAttempt) -> Option<NodeRouteAddress> {
+        self.attempts.get(&attempt).copied()
+    }
+
+    pub(crate) fn close(&mut self, attempt: LinkRouteAttempt) -> Option<NodeRouteAddress> {
+        if attempt.shard != self.shard_id {
+            return None;
+        }
+        self.last_attempt = self.last_attempt.max(attempt.serial);
+        self.attempts.remove(&attempt)
+    }
+
+    pub(crate) fn confirm_closed(&mut self, address: NodeRouteAddress, now: Instant) -> bool {
+        if address.shard() != self.shard_id || self.resolve(address).is_some() {
+            return false;
+        }
+        self.allocator
+            .retire_placement(address.route.slot(), address.epoch, now);
+        true
     }
 
     fn ensure_slot(&mut self, index: usize) {
@@ -483,7 +530,7 @@ impl RouteRuntime {
         debug_assert_eq!(self.slots.len(), self.reverse_dedup.len());
     }
 
-    pub fn install_action(&mut self, address: NodeRouteAddress, action: RouteAction) {
+    fn install_action(&mut self, address: NodeRouteAddress, action: RouteAction) {
         debug_assert_eq!(
             address.shard(),
             self.shard_id,
@@ -759,6 +806,34 @@ mod tests {
             runtime.entry_mut(address(0, 9, 1)).is_none(),
             "a slot that was never installed has no accounting"
         );
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn a_closed_attempt_holds_capacity_until_drained_and_quarantined() {
+        let shard = ShardId::new(0);
+        let mut runtime = RouteRuntime::new(shard);
+        runtime.allocator = SlotAllocator::with_max_slots(shard, 1);
+        let attempt = |serial| LinkRouteAttempt { shard, serial };
+        let action = RouteAction::Forward {
+            target: crate::keys::TrackHandle::default(),
+        };
+        runtime.open(attempt(1), action, Instant::now());
+        let old = runtime.close(attempt(1)).unwrap();
+        assert!(runtime.retire(old));
+        pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
+        runtime.open(attempt(2), action, Instant::now());
+        assert!(runtime.address(attempt(2)).is_none());
+        assert!(runtime.confirm_closed(old, Instant::now()));
+        runtime.open(attempt(3), action, Instant::now());
+        assert!(runtime.address(attempt(3)).is_none());
+        pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
+        runtime.open(attempt(1), action, Instant::now());
+        assert!(runtime.address(attempt(1)).is_none());
+        runtime.open(attempt(4), action, Instant::now());
+        let new = runtime.address(attempt(4)).unwrap();
+        assert_eq!(new.route, old.route);
+        assert_ne!(new.epoch, old.epoch);
+        assert_eq!(runtime.resolve(new), Some(action));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
