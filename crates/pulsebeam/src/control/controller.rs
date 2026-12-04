@@ -2800,8 +2800,12 @@ impl ControllerActor {
         let removed = update.stage_transport_cutoff(generation, target);
         let ack = (!cutoffs.is_empty() || settle_rtc.is_some())
             .then(|| update.stage_transport_cutoff(generation, target));
-        self.retiring_transports
-            .expect_local_cutoff(None, target, removed);
+        self.retiring_transports.expect_local_cutoff(
+            None,
+            target,
+            removed,
+            Some(cutoff::HolderProofs::default()),
+        );
         self.mark_update_touched(shard);
         self.publish_staged();
         self.ownership.queue_retirement(incarnation);
@@ -3023,15 +3027,19 @@ impl ControllerActor {
                 {
                     self.retry_worker_media(receipt.publisher);
                 }
+                self.complete_transport_holder_cutoff(receipt.publisher);
             }
             ShardEvent::PublicationResidenceDrained(drained) => {
+                let connection = drained.holder.publisher;
                 self.publication_holders.observe(shard, drained);
+                self.complete_transport_holder_cutoff(connection);
             }
             ShardEvent::OrderedReceiverDrained(drained) => {
                 let connection = drained.target().receiver.connection;
                 if self.ordered_holders.observe(shard, drained) {
                     self.retry_ordered_receivers(connection);
                 }
+                self.complete_transport_holder_cutoff(connection);
             }
             ShardEvent::ShardDataReceiverReady(ready) => {
                 let Some(source_room) = self.ordered_source_room(shard, ready) else {
@@ -5576,6 +5584,12 @@ impl ControllerActor {
             .endpoint()
             .filter(|&endpoint| self.retiring_transports.contains(endpoint, target));
         let owned = self.ownership.has_incarnation(incarnation);
+        let local_cutoff = !owned || retained.is_none();
+        let holders = if local_cutoff {
+            self.snapshot_holders(incarnation).map(|(_, proofs)| proofs)
+        } else {
+            None
+        };
         let generation = self.lifecycle.next_generation();
         if let Some(update) = self.updates.get_mut(meta.shard_id.index()) {
             update.stage(
@@ -5589,16 +5603,22 @@ impl ControllerActor {
                     address,
                 },
             );
-            if !owned || retained.is_none() {
+            if local_cutoff {
                 // This receipt belongs to the same generation as the exact removal.
                 let applied = update.stage_transport_cutoff(generation, target);
                 self.retiring_transports
-                    .expect_local_cutoff(retained, target, applied);
+                    .expect_local_cutoff(retained, target, applied, holders);
             }
             self.mark_update_touched(meta.shard_id);
             self.publish_staged();
         }
         self.ownership.queue_retirement(incarnation);
+    }
+
+    fn complete_transport_holder_cutoff(&mut self, connection: ConnectionId) {
+        if let Some((endpoint, target)) = self.retiring_transports.confirm_holders(connection) {
+            self.complete_local_transport_cutoff(endpoint, target);
+        }
     }
 
     fn complete_local_transport_cutoff(
@@ -7231,7 +7251,7 @@ mod replacement_tests {
         }
 
         let shard = ShardId::new(0);
-        let mut actor = actor_with_shards(1);
+        let mut actor = actor_with_shards(2);
         let (writer, updates) = new_shard_update(shard);
         actor.updates[0] = writer;
         let now = Instant::now();
@@ -7349,6 +7369,38 @@ mod replacement_tests {
         }
 
         if matches!(mode, UnownedReplacement::DeleteBeforeRejoin) {
+            let remote = ShardId::new(1);
+            let (writer, updates) = new_shard_update(remote);
+            actor.updates[1] = writer;
+            let mut remote_execution = crate::shard::core::ShardCore::new(
+                remote,
+                4,
+                1,
+                crate::clock::WallAnchor::new(UNIX_EPOCH, now),
+                updates,
+            );
+            let publication_id =
+                first.fixture_publication(crate::entity::TrackKind::Audio, "remote-holder");
+            let generation = actor.lifecycle.next_generation();
+            actor.stage_publication_lifecycle(
+                remote,
+                generation,
+                crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
+                    publication_id,
+                    origin: None,
+                },
+                Some(first),
+            );
+            actor.publish_staged();
+            assert_eq!(remote_execution.apply_updates(1), 1);
+            let generation = actor.lifecycle.next_generation();
+            actor.stage_publication_lifecycle(
+                remote,
+                generation,
+                crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
+                Some(first),
+            );
+            actor.publish_staged();
             actor.remove_incarnation(participant, first);
             assert!(!actor.current_incarnation(participant, first));
             let second = connection_id(3);
@@ -7379,9 +7431,17 @@ mod replacement_tests {
             assert!(actor.retiring_transports.contains(endpoint, retired));
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
-            assert!(!actor.retiring_transports.contains(endpoint, retired));
+            assert!(
+                actor.retiring_transports.contains(endpoint, retired),
+                "a local receipt alone cannot recycle the predecessor transport"
+            );
             assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
             assert!(response.await.unwrap().is_ok());
+            assert_eq!(remote_execution.apply_updates(1), 1);
+            let event = remote_execution.pop_shard_event().unwrap();
+            assert!(matches!(event, ShardEvent::PublicationResidenceDrained(_)));
+            actor.handle_shard_event((remote, event));
+            assert!(!actor.retiring_transports.contains(endpoint, retired));
             assert_eq!(execution.participant_count(), 1);
             return;
         }

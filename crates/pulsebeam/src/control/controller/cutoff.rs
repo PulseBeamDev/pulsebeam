@@ -110,7 +110,7 @@ struct IssuedCutoff {
 }
 
 #[derive(Default)]
-struct HolderProofs {
+pub(super) struct HolderProofs {
     media: Vec<WorkerMediaCutoff>,
     ordered: Vec<OrderedReceiverPermit>,
     publications: Vec<PublicationResidence>,
@@ -133,7 +133,7 @@ impl HolderProofs {
             )
     }
 
-    fn is_drained(&self) -> bool {
+    pub(super) fn is_drained(&self) -> bool {
         self.media.iter().all(WorkerMediaCutoff::is_drained)
             && self.ordered.iter().all(OrderedReceiverPermit::is_drained)
             && self
@@ -192,7 +192,10 @@ impl Completion {
 }
 
 impl ControllerActor {
-    fn snapshot_holders(&self, incarnation: Incarnation) -> Option<(Vec<ShardId>, HolderProofs)> {
+    pub(super) fn snapshot_holders(
+        &self,
+        incarnation: Incarnation,
+    ) -> Option<(Vec<ShardId>, HolderProofs)> {
         let media = self
             .fabric_workers
             .as_ref()

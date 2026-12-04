@@ -7,7 +7,12 @@ use std::{
 
 use pulsebeam_runtime::sync::oneshot;
 
-use crate::{entity::EndpointKey, id::ShardId, shard::worker::RtcPredecessor};
+use super::cutoff::HolderProofs;
+use crate::{
+    entity::{ConnectionId, EndpointKey},
+    id::ShardId,
+    shard::worker::RtcPredecessor,
+};
 
 pub(super) struct Submission {
     pub(super) predecessor: Option<RtcPredecessor>,
@@ -17,6 +22,13 @@ struct LocalCutoff {
     endpoint: Option<EndpointKey>,
     target: RtcPredecessor,
     applied: oneshot::Receiver<RtcPredecessor>,
+    holders: Option<HolderProofs>,
+}
+
+struct DrainingTransport {
+    endpoint: Option<EndpointKey>,
+    target: RtcPredecessor,
+    holders: HolderProofs,
 }
 
 pub(super) struct RetiringTransports {
@@ -24,6 +36,7 @@ pub(super) struct RetiringTransports {
     // of an endpoint, never a second index of its logical incumbent.
     withdrawn: HashMap<EndpointKey, arrayvec::ArrayVec<RtcPredecessor, 2>>,
     local_cutoffs: Vec<VecDeque<LocalCutoff>>,
+    draining: HashMap<ConnectionId, DrainingTransport>,
 }
 
 impl RetiringTransports {
@@ -31,6 +44,7 @@ impl RetiringTransports {
         Self {
             withdrawn: HashMap::new(),
             local_cutoffs: (0..shards).map(|_| VecDeque::new()).collect(),
+            draining: HashMap::new(),
         }
     }
 
@@ -88,6 +102,7 @@ impl RetiringTransports {
         endpoint: Option<EndpointKey>,
         target: RtcPredecessor,
         applied: oneshot::Receiver<RtcPredecessor>,
+        holders: Option<HolderProofs>,
     ) {
         let Some(queue) = self.local_cutoffs.get_mut(target.transport.shard().index()) else {
             pulsebeam_runtime::fatal!("transport retirement must target a configured shard");
@@ -96,6 +111,7 @@ impl RetiringTransports {
             endpoint,
             target,
             applied,
+            holders,
         });
     }
 
@@ -119,11 +135,46 @@ impl RetiringTransports {
                     Err(oneshot::error::TryRecvError::Empty) => continue,
                 },
             };
-            let ready = (next.endpoint, next.target, positive);
+            let endpoint = next.endpoint;
+            let target = next.target;
+            let holders = next.holders.take();
             queue.pop_front();
-            return Some(ready);
+            let Some(holders) = holders.filter(|_| positive) else {
+                return Some((endpoint, target, false));
+            };
+            if holders.is_drained() {
+                return Some((endpoint, target, true));
+            }
+            // A remote holder must not stall other transport receipts on this writer.
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.draining.entry(target.connection)
+            {
+                entry.insert(DrainingTransport {
+                    endpoint,
+                    target,
+                    holders,
+                });
+            } else {
+                pulsebeam_runtime::fatal!("multiple live transport retirements for one connection");
+            }
+            return Some((endpoint, target, false));
         }
         None
+    }
+
+    pub(super) fn confirm_holders(
+        &mut self,
+        connection: ConnectionId,
+    ) -> Option<(Option<EndpointKey>, RtcPredecessor)> {
+        let std::collections::hash_map::Entry::Occupied(entry) = self.draining.entry(connection)
+        else {
+            return None;
+        };
+        if !entry.get().holders.is_drained() {
+            return None;
+        }
+        let drained = entry.remove();
+        Some((drained.endpoint, drained.target))
     }
 }
 
@@ -168,7 +219,12 @@ mod tests {
         retiring.withdraw(endpoint, second);
         assert!(retiring.submission(endpoint, None, shard).is_none());
         let (respond, applied) = oneshot::channel();
-        retiring.expect_local_cutoff(Some(endpoint), second, applied);
+        retiring.expect_local_cutoff(
+            Some(endpoint),
+            second,
+            applied,
+            Some(HolderProofs::default()),
+        );
         respond
             .send(RtcPredecessor {
                 transport: NodeTransportAddress::new(second.transport.route, 2),
@@ -181,7 +237,12 @@ mod tests {
         );
         assert!(retiring.submission(endpoint, None, shard).is_none());
         let (respond, applied) = oneshot::channel();
-        retiring.expect_local_cutoff(Some(endpoint), second, applied);
+        retiring.expect_local_cutoff(
+            Some(endpoint),
+            second,
+            applied,
+            Some(HolderProofs::default()),
+        );
         respond.send(second).unwrap();
         assert_eq!(
             retiring.next_local_cutoff(None),
