@@ -3983,7 +3983,13 @@ impl ControllerActor {
         if let (Some(address), Some(links)) = (retired, self.links.as_mut())
             && links.contains(address)
         {
-            links.retire_after(address, |bindings| {
+            links.retire_after(address, |bindings, reverse| {
+                if let Some(reverse) = reverse {
+                    update.stage(
+                        generation,
+                        crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
+                    );
+                }
                 update.stage_link_cutoff(generation, bindings)
             });
         }
@@ -4000,18 +4006,12 @@ impl ControllerActor {
             debug_assert!(false, "plans must target a live shard");
             return;
         };
-        let mut retired = Vec::new();
         if let Some(links) = &mut self.links {
-            for update in &mut plans {
-                retired.extend(links.prepare_plan(shard, update));
+            for plan in plans.iter_mut().filter_map(|update| update.plan.as_mut()) {
+                plan.compiled_reverse = plan.reverse_route.map(|address| links.compile(address));
             }
         }
         update.stage_plans(generation, plans);
-        if !retired.is_empty()
-            && let Some(links) = &mut self.links
-        {
-            links.retire_bindings_after(retired, update.stage_cutoff(generation));
-        }
         self.mark_update_touched(shard);
     }
 

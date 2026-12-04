@@ -10,7 +10,7 @@ use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
 use crate::route::RouteId;
 use crate::shard::core::ShardCore;
-use crate::shard_update::{ShardUpdateOp, TrackRouteAction};
+use crate::shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction};
 use pulsebeam_link::{
     LinkError, LinkRx, LinkTime, NetworkClass, NetworkId, NetworkPeer, PeerRole, SecretCredential,
     SendErrorKind,
@@ -202,18 +202,10 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 );
                 let receive = b.bind_receive(bid, destinations.clone()).unwrap();
                 let source = ShardId::new(0);
-                let mut plan = TrackPlanUpdate {
+                let plan = TrackPlanUpdate {
                     publication_id: track,
                     plan: Some(TrackPlan::default()),
                 };
-                assert!(a.prepare_plan(source, &mut plan).is_empty());
-                let (binding, reverse) =
-                    a.bind_reverse(source, track, aid, receive.address).unwrap();
-                let crate::shard_update::NetworkReverseChange::Install(route) = &reverse.change
-                else {
-                    panic!("expected reverse installation")
-                };
-                let tx = route.tx.clone();
                 let (mut source_writer, updates) = crate::shard_update::new_shard_update(source);
                 let mut source_core = ShardCore::new(
                     source,
@@ -230,8 +222,33 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     },
                 );
                 source_writer.stage_plans(1, vec![plan]);
-                source_writer.stage(1, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                let source_address = NodeRouteAddress::new(RouteId::new(source, 1), 1);
+                let action = TrackRouteAction::Reverse {
+                    publication_id: track,
+                };
+                source_writer.stage(
+                    1,
+                    ShardUpdateOp::InstallRoute {
+                        address: source_address,
+                        action,
+                    },
+                );
+                a.install_after(source_address, action, None, source_writer.stage_cutoff(1));
+                assert!(matches!(
+                    a.bind_reverse(source, track, aid, receive.address),
+                    Err(pulsebeam_link::BindError::Closed)
+                ));
                 assert_eq!(source_writer.publish(), Some(1));
+                assert_eq!(source_core.apply_updates(64), 1);
+                let (binding, reverse) =
+                    a.bind_reverse(source, track, aid, receive.address).unwrap();
+                let crate::shard_update::NetworkReverseChange::Install(route) = &reverse.change
+                else {
+                    panic!("expected reverse installation")
+                };
+                let tx = route.tx.clone();
+                source_writer.stage(2, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                assert_eq!(source_writer.publish(), Some(2));
                 assert_eq!(source_core.apply_updates(64), 1);
                 let frame = |ssrc: u32| ShardFrame::Reverse {
                     address: destinations[0],
@@ -288,7 +305,8 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         address: destinations[1],
                     },
                 );
-                b.retire_after(destinations[1], |bindings| {
+                b.retire_after(destinations[1], |bindings, reverse| {
+                    assert!(reverse.is_none());
                     writer.stage_link_cutoff(2, bindings)
                 });
                 assert_eq!(writer.publish(), Some(2));
@@ -313,7 +331,8 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         address: destinations[0],
                     },
                 );
-                b.retire_after(destinations[0], |bindings| {
+                b.retire_after(destinations[0], |bindings, reverse| {
+                    assert!(reverse.is_none());
                     writer.stage_link_cutoff(2, bindings)
                 });
                 assert_eq!(writer.publish(), Some(2));
@@ -342,11 +361,11 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 );
 
                 let (_, clear) = a.remove_send(binding).unwrap();
-                source_writer.stage(2, ShardUpdateOp::UpdateNetworkReverse(clear));
-                a.retire_bindings_after(vec![binding], source_writer.stage_cutoff(2));
+                source_writer.stage(3, ShardUpdateOp::UpdateNetworkReverse(clear));
+                a.retire_bindings_after(vec![binding], source_writer.stage_cutoff(3));
                 tx.try_send(frame(6), LinkTime::from_nanos(u64::MAX))
                     .unwrap();
-                assert_eq!(source_writer.publish(), Some(2));
+                assert_eq!(source_writer.publish(), Some(3));
                 assert_eq!(source_core.apply_updates(64), 1);
                 a.reap();
                 assert_eq!(

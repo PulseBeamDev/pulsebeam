@@ -11,10 +11,8 @@ use pulsebeam_runtime::time::Instant;
 use crate::route::NodeRouteAddress;
 use crate::route::fabric::local::Emission;
 use crate::shard::worker::ShardFrame;
-#[cfg(test)]
-use crate::shard_update::TrackPlan;
 use crate::shard_update::{
-    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, TrackPlanUpdate, TrackRouteAction,
+    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, TrackRouteAction,
 };
 pub(super) mod wan;
 
@@ -27,16 +25,17 @@ use crate::{
 struct SendBranch {
     binding: BindingId,
     peer: pulsebeam_link::NetworkId,
-    source: (ShardId, PublicationKey),
+    owner: NodeRouteAddress,
+    publication: PublicationKey,
     route: CompiledRoute,
 }
 
 impl SendBranch {
     fn withdrawal(&self) -> (ShardId, NetworkReverseUpdate) {
         (
-            self.source.0,
+            self.owner.shard(),
             NetworkReverseUpdate {
-                publication: self.source.1,
+                publication: self.publication,
                 change: NetworkReverseChange::Withdraw(self.route.clone()),
             },
         )
@@ -103,7 +102,7 @@ pub(super) struct Links {
     ports: Vec<PortId>,
     clock_origin: Instant,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
-    reverse_sources: HashSet<(ShardId, PublicationKey)>,
+    feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     sends: Vec<SendBranch>,
     installed: HashSet<NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
@@ -128,7 +127,7 @@ impl Links {
             ports,
             clock_origin,
             routes: HashMap::new(),
-            reverse_sources: HashSet::new(),
+            feedback_routes: HashMap::new(),
             sends: Vec::new(),
             installed: HashSet::new(),
             route_actions: HashMap::new(),
@@ -276,14 +275,16 @@ impl Links {
         peer: pulsebeam_link::NetworkId,
         address: pulsebeam_link::NodeRouteKey,
     ) -> Result<(BindingId, NetworkReverseUpdate), pulsebeam_link::BindError> {
+        self.reap();
         if !self.peers.contains_key(&peer) {
             return Err(pulsebeam_link::BindError::Closed);
         }
-        let source = (shard, track);
-        if !self.reverse_sources.contains(&source) {
-            return Err(pulsebeam_link::BindError::Closed);
-        }
-        if self.sends.iter().any(|branch| branch.source == source) {
+        let &owner = self
+            .feedback_routes
+            .get(&(shard, track))
+            .filter(|address| self.installed.contains(address))
+            .ok_or(pulsebeam_link::BindError::Closed)?;
+        if self.sends.iter().any(|branch| branch.owner == owner) {
             return Err(pulsebeam_link::BindError::Capacity);
         }
         let (binding, tx) = self
@@ -298,7 +299,8 @@ impl Links {
         self.sends.push(SendBranch {
             binding,
             peer,
-            source,
+            owner,
+            publication: track,
             route: route.clone(),
         });
         Ok((
@@ -320,36 +322,6 @@ impl Links {
             .position(|branch| branch.binding == binding)?;
         let branch = self.sends.remove(index);
         Some(branch.withdrawal())
-    }
-
-    pub(super) fn prepare_plan(
-        &mut self,
-        shard: ShardId,
-        update: &mut TrackPlanUpdate,
-    ) -> Vec<BindingId> {
-        let source = (shard, update.publication_id);
-        match &mut update.plan {
-            Some(plan) => {
-                if self.network_enabled() {
-                    self.reverse_sources.insert(source);
-                }
-                plan.compiled_reverse = plan.reverse_route.map(|address| self.compile(address));
-                Vec::new()
-            }
-            None => {
-                self.reverse_sources.remove(&source);
-                let mut bindings = Vec::new();
-                self.sends.retain(|branch| {
-                    if branch.source == source {
-                        bindings.push(branch.binding);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                bindings
-            }
-        }
     }
 
     pub(super) fn retire_bindings_after(
@@ -592,12 +564,29 @@ impl Links {
     pub(super) fn retire_after(
         &mut self,
         address: NodeRouteAddress,
-        stage: impl FnOnce(Vec<pulsebeam_link::BindingCutoff>) -> oneshot::Receiver<()>,
+        stage: impl FnOnce(
+            Vec<pulsebeam_link::BindingCutoff>,
+            Option<NetworkReverseUpdate>,
+        ) -> oneshot::Receiver<()>,
     ) {
         self.installed.remove(&address);
-        self.route_actions.remove(&address);
+        if let Some(action) = self.route_actions.remove(&address) {
+            let source = (address.shard(), action.route.publication_id());
+            if self.feedback_routes.get(&source) == Some(&address) {
+                self.feedback_routes.remove(&source);
+            }
+        }
         self.installations.remove(&address);
         let mut retirements = Vec::new();
+        let withdrawn = self
+            .sends
+            .iter()
+            .position(|branch| branch.owner == address)
+            .map(|index| {
+                let branch = self.sends.remove(index);
+                retirements.push(Retirement::Binding(branch.binding));
+                branch.withdrawal().1
+            });
         if let Some((binding, _)) = self.routes.remove(&address) {
             retirements.push(Retirement::Binding(binding));
         }
@@ -623,7 +612,8 @@ impl Links {
                     Retirement::Binding(_) => None,
                 })
                 .collect();
-            self.retirements.push((retirements, stage(bindings), false));
+            self.retirements
+                .push((retirements, stage(bindings, withdrawn), false));
         }
     }
 
@@ -665,6 +655,10 @@ impl Links {
             }
             if *outcome == Some(true) {
                 self.installed.insert(*address);
+                if let Some(action) = self.route_actions.get(address) {
+                    self.feedback_routes
+                        .insert((address.shard(), action.route.publication_id()), *address);
+                }
             } else if *outcome == Some(false) {
                 self.route_actions.remove(address);
             }
@@ -789,7 +783,7 @@ mod tests {
                 Err(pulsebeam_link::BindError::Closed)
             );
             let (ack, wait) = oneshot::channel();
-            links.retire_after(other_address, |_| wait);
+            links.retire_after(other_address, |_, _| wait);
             let _ = ack.send(());
             links.reap();
         }
@@ -802,15 +796,7 @@ mod tests {
             }]
         );
         let shard = ShardId::new(0);
-        let mut source = TrackPlanUpdate {
-            publication_id: track,
-            plan: Some(TrackPlan::new(
-                [crate::entity::ConnectionId::new()],
-                Some(address),
-            )),
-        };
-        assert!(links.prepare_plan(shard, &mut source).is_empty());
-        assert_eq!(source.plan.as_ref().unwrap().receiver_changes.len(), 1);
+
         let (reverse_binding, reverse) = links
             .bind_reverse(shard, track, replacement, receive.address)
             .unwrap();
@@ -851,15 +837,32 @@ mod tests {
         let NetworkReverseChange::Install(route) = next.change else {
             panic!("expected reverse installation")
         };
-        let tx = route.tx;
-        let mut withdrawal = TrackPlanUpdate {
-            publication_id: track,
-            plan: None,
-        };
-        let bindings = links.prepare_plan(shard, &mut withdrawal);
-        assert_eq!(bindings, vec![next_binding]);
+        let tx = route.tx.clone();
         let (cleared, wait) = oneshot::channel();
-        links.retire_bindings_after(bindings, wait);
+        links.retire_after(address, |_, reverse| {
+            let reverse = reverse.expect("the retiring registration owns the reverse binding");
+            assert_eq!(reverse.publication, track);
+            assert!(
+                matches!(reverse.change, NetworkReverseChange::Withdraw(held) if held == route)
+            );
+            wait
+        });
+        assert!(links.retirements.iter().any(|(bindings, _, _)| {
+            bindings
+                .iter()
+                .any(|action| action.binding() == next_binding)
+                && bindings
+                    .iter()
+                    .any(|action| action.binding() == receive.binding)
+        }));
+        assert!(matches!(
+            links.bind_reverse(shard, track, replacement, receive.address),
+            Err(pulsebeam_link::BindError::Closed)
+        ));
+        assert_eq!(
+            links.bind_receive(replacement, vec![address]),
+            Err(pulsebeam_link::BindError::Closed)
+        );
         links.reap();
         let frame = || ShardFrame::Reverse {
             address,
@@ -887,20 +890,6 @@ mod tests {
             Err(pulsebeam_link::BindError::Closed)
         ));
 
-        let (retired, wait) = oneshot::channel();
-        links.retire_after(address, |_| wait);
-        links.reap();
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        assert!(links.retirements.iter().any(|(bindings, _, _)| {
-            bindings
-                .iter()
-                .any(|action| action.binding() == receive.binding)
-        }));
-        retired.send(()).unwrap();
-        links.reap();
         assert!(links.retirements.is_empty());
         assert!(links.destinations(track, None).is_empty());
         let (failed, wait) = oneshot::channel();
@@ -932,7 +921,7 @@ mod tests {
         );
         assert!(links.contains(address));
         let (retired, retirement) = oneshot::channel();
-        links.retire_after(address, |_| retirement);
+        links.retire_after(address, |_, _| retirement);
         // Dropping the obsolete observer cancels the old installation, even if
         // that shard's queued generation applies after retirement was staged.
         assert!(installed.send(()).is_err());
@@ -962,7 +951,7 @@ mod tests {
             ),
         };
         let (ack, wait) = oneshot::channel();
-        links.retire_after(address, |_| wait);
+        links.retire_after(address, |_, _| wait);
         links.reap();
         assert!(
             compiled
