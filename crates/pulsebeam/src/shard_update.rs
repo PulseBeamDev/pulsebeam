@@ -168,6 +168,7 @@ pub(crate) enum ShardUpdateOp {
         connection: ConnectionId,
         address: NodeTransportAddress,
     },
+    #[cfg(test)]
     InsertTrackRuntime {
         publication_id: PublicationKey,
         origin: Option<ConnectionId>,
@@ -1005,8 +1006,9 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::InsertTrackRuntime { .. }
-            | Self::RemoveTrackRuntime { .. }
+            #[cfg(test)]
+            Self::InsertTrackRuntime { .. } => true,
+            Self::RemoveTrackRuntime { .. }
             | Self::ExpectLocalFeedback { .. }
             | Self::InstallLocalFeedback { .. }
             | Self::UpdateNetworkReverse(_)

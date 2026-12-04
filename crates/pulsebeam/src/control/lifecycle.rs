@@ -18,7 +18,7 @@ use crate::{
     id::ShardId,
     participant::ParticipantEffect,
     route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    shard_update::{ReceiverChange, ReceiverUpdate, ShardUpdateOp},
+    shard_update::{PublicationHolder, ReceiverChange, ReceiverUpdate, ShardUpdateOp},
     track::{Track, TrackSelector},
 };
 
@@ -120,6 +120,7 @@ pub(super) enum TrackLifecycleOperation {
     ParticipantEffect {
         shard: ShardId,
         connection: ConnectionId,
+        residence: Option<PublicationHolder>,
         #[cfg(test)]
         participant: ParticipantId,
         effect: ParticipantEffect,
@@ -157,22 +158,6 @@ impl TrackLifecycleStager {
             .push(TrackLifecycleOperation::LinkEndpoint(change));
     }
 
-    fn install_publication(
-        &mut self,
-        shard: ShardId,
-        publication_id: PublicationKey,
-        publisher: Option<ConnectionId>,
-    ) {
-        self.operations.push(TrackLifecycleOperation::Update {
-            shard,
-            op: ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
-            },
-            publisher,
-        });
-    }
-
     fn receivers(&mut self, shard: ShardId, update: ReceiverUpdate) {
         if !update.is_empty() {
             self.operations
@@ -180,11 +165,17 @@ impl TrackLifecycleStager {
         }
     }
 
-    fn participant(&mut self, location: BoundParticipantLocation, effect: ParticipantEffect) {
+    fn participant(
+        &mut self,
+        location: BoundParticipantLocation,
+        effect: ParticipantEffect,
+        residence: Option<PublicationHolder>,
+    ) {
         self.operations
             .push(TrackLifecycleOperation::ParticipantEffect {
                 shard: location.shard,
                 connection: location.connection,
+                residence,
                 #[cfg(test)]
                 participant: location.participant,
                 effect,
@@ -1728,6 +1719,7 @@ impl TrackLifecycle {
                 ParticipantEffect::TrackPublished {
                     publication_id: identity.publication_id,
                 },
+                None,
             );
         }
         feedback
@@ -1780,14 +1772,6 @@ impl TrackLifecycle {
                 active.contains(&shard)
             );
 
-            if !destination.resident && desired.transit != Some(shard) {
-                stager.install_publication(
-                    shard,
-                    identity.publication_id,
-                    (!self.ingress.contains_key(&identity))
-                        .then_some(desired.track.meta().connection_id),
-                );
-            }
             stager.receivers(
                 shard,
                 ReceiverUpdate {
@@ -1964,7 +1948,18 @@ impl TrackLifecycle {
             return;
         }
 
-        stager.participant(location, effect);
+        let residence = if matches!(effect, ParticipantEffect::TrackCandidateAdded { .. }) {
+            self.local_origin(identity, registry)
+                .filter(|origin| origin.shard != location.shard)
+                .map(|origin| PublicationHolder {
+                    shard: location.shard,
+                    publication: identity.publication_id,
+                    publisher: origin.connection,
+                })
+        } else {
+            None
+        };
+        stager.participant(location, effect, residence);
     }
 
     fn stage_track_removal(
@@ -2032,6 +2027,7 @@ impl TrackLifecycle {
                 ParticipantEffect::TrackUnpublished {
                     publication_id: identity.publication_id,
                 },
+                None,
             );
         }
 
@@ -2846,7 +2842,13 @@ mod tests {
         assert!(remote.resident);
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
-        assert!(operations_on(&outcome, 1).contains(&OpKind::InsertRuntime));
+        assert!(outcome.operations.iter().any(|operation| matches!(operation,
+            TrackLifecycleOperation::ParticipantEffect {
+                residence: Some(holder),
+                effect: ParticipantEffect::TrackCandidateAdded { .. },
+                ..
+            } if holder.shard == ShardId::new(1) && holder.publication == identity.publication_id
+        )));
         assert!(receiver_updates_on(&outcome, 1).is_empty());
         assert_eq!(lifecycle.placements.len(), 2);
         assert_internal_invariants(&lifecycle, &registry);

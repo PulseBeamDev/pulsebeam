@@ -61,6 +61,63 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
 }
 
 #[test]
+fn candidate_residence_requires_a_live_recipient_and_cannot_reopen_after_cutoff() {
+    use crate::participant::ParticipantEffect;
+    use crate::shard::updates::ShardUpdateApplication;
+    use crate::shard_update::{PublicationHolder, PublicationResidence, new_shard_update};
+
+    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
+    let shard = ShardId::new(0);
+    let mut execution = ShardExecution::new(
+        shard,
+        8,
+        1,
+        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+    );
+    let viewer = ConnectionId::new();
+    let publisher = ConnectionId::new();
+    let publication = publisher.fixture_publication(TrackKind::Audio, "candidate");
+    let track = crate::control::native::fixture::audio_track(crate::track::TrackMeta {
+        room: ProjectRoomKey::fixture(RoomId::new("fabric-candidate").unwrap()),
+        id: publication,
+        origin: ParticipantId::new("remote").unwrap(),
+        connection_id: publisher,
+        track_id: None,
+    });
+    let effect = ParticipantEffect::TrackCandidateAdded {
+        track: Box::new(track),
+    };
+    let (mut writer, rx) = new_shard_update(shard);
+    let mut updates = ShardUpdateApplication::new(shard, rx);
+    let holder = PublicationHolder {
+        shard,
+        publication,
+        publisher,
+    };
+    let residence = PublicationResidence::new(holder, 1);
+
+    writer.stage_participant_effect(1, viewer, effect.clone());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(execution.runtime.track_handle(publication).is_none());
+
+    writer.stage_publication_cutoff(2, residence.clone());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(residence.is_drained());
+    participant_for_connection(&mut execution, 1, "viewer", viewer);
+    updates.apply_pending_participant_effects(&mut execution);
+    assert!(execution.runtime.track_handle(publication).is_none());
+
+    writer.stage_participant_effect(3, viewer, effect);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    let track = execution.runtime.track_handle(publication).unwrap();
+    assert!(execution.runtime.source_origin(track).is_none());
+    assert!(execution.runtime.receivers(track).is_empty());
+}
+
+#[test]
 fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
@@ -1118,7 +1175,15 @@ fn participant(
     slot: u32,
     name: &str,
 ) -> (ConnectionId, NodeTransportAddress, ParticipantHandle) {
-    let connection_id = ConnectionId::new();
+    participant_for_connection(execution, slot, name, ConnectionId::new())
+}
+
+fn participant_for_connection(
+    execution: &mut ShardExecution,
+    slot: u32,
+    name: &str,
+    connection_id: ConnectionId,
+) -> (ConnectionId, NodeTransportAddress, ParticipantHandle) {
     let address = NodeTransportAddress::new(TransportRoute::new(execution.shard_id, slot), 1);
     assert!(execution.add_participant(
         address,

@@ -3434,6 +3434,7 @@ impl ShardExecution {
                 }
                 self.retire_rtc_binding(*connection, *address);
             }
+            #[cfg(test)]
             crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
                 origin,
@@ -3622,8 +3623,21 @@ impl ShardExecution {
             {
                 self.runtime.install_track(publication, Some(handle))
             }
+            (None, ParticipantEffect::TrackCandidateAdded { track })
+                if self
+                    .registry
+                    .resolve_connection(track.meta().connection_id)
+                    .is_none() =>
+            {
+                self.runtime.install_track(publication, None)
+            }
             (None, _) => return false,
         };
+        if matches!(effect, ParticipantEffect::TrackCandidateAdded { .. })
+            && self.registry.is_quic_owner(handle)
+        {
+            return true;
+        }
         if let Some(owner) = self.registered_rtc(handle) {
             owner.send(RtcControl::Effect(ApplyEffect { effect, track }));
             return true;

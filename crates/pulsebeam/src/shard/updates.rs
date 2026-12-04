@@ -104,13 +104,18 @@ impl ShardUpdateApplication {
                 break;
             };
             if !self.pending_update_lifecycle {
+                // Establish exact local origins before any candidate can acquire a mirror.
+                // A publication acceptance for an absent owner is never retried.
+                for (connection, effect) in &delta.participant_effects {
+                    if matches!(effect, ParticipantEffect::TrackPublished { .. }) {
+                        execution.apply_participant_effect(*connection, effect.clone());
+                    }
+                }
                 self.apply_pending_participant_effects(execution);
                 for (connection, effect) in &delta.participant_effects {
-                    if !execution.apply_participant_effect(*connection, effect.clone())
-                        && !matches!(effect, ParticipantEffect::TrackPublished { .. })
+                    if !matches!(effect, ParticipantEffect::TrackPublished { .. })
+                        && !execution.apply_participant_effect(*connection, effect.clone())
                     {
-                        // Publication acceptance comes back to an already-installed owner.
-                        // An absent or fenced owner must not acquire it on a later retry.
                         self.pending_participant_effects
                             .push_back((*connection, effect.clone()));
                     }
@@ -375,9 +380,14 @@ impl ShardUpdateApplication {
 
     fn apply_lifecycle_op(&mut self, execution: &mut ShardExecution, op: &ShardUpdateOp) {
         execution.apply_lifecycle_op(op);
-        if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
-            self.pending_participant_effects
-                .retain(|(pending, _)| *pending != *connection);
+        match op {
+            ShardUpdateOp::RemoveParticipant { connection, .. } => self
+                .pending_participant_effects
+                .retain(|(pending, _)| *pending != *connection),
+            ShardUpdateOp::RemoveTrackRuntime { publication_id } => self
+                .pending_participant_effects
+                .retain(|(_, effect)| effect.publication_id() != *publication_id),
+            _ => {}
         }
     }
 
@@ -397,8 +407,9 @@ enum LifecyclePhase {
 
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
-        ShardUpdateOp::InsertTrackRuntime { .. }
-        | ShardUpdateOp::SetWanTransit { enabled: true, .. } => LifecyclePhase::Runtime,
+        #[cfg(test)]
+        ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
+        ShardUpdateOp::SetWanTransit { enabled: true, .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::ExpectLocalFeedback { .. }
         | ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)

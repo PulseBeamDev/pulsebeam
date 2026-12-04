@@ -3878,8 +3878,14 @@ impl ControllerActor {
                     shard,
                     connection,
                     effect,
+                    residence,
                     ..
-                } => self.stage_participant_at(shard, outcome.generation, connection, effect),
+                } => {
+                    if let Some(holder) = residence {
+                        self.publication_holders.issue(holder, outcome.generation);
+                    }
+                    self.stage_participant_at(shard, outcome.generation, connection, effect);
+                }
             }
         }
     }
@@ -4094,42 +4100,33 @@ impl ControllerActor {
     ) {
         use crate::shard_update::{PublicationHolder, ShardUpdateOp};
 
-        if let Some(publisher) = publisher {
-            match op {
-                ShardUpdateOp::InsertTrackRuntime {
-                    publication_id: publication,
-                    ..
-                } => {
-                    self.publication_holders.issue(
-                        PublicationHolder {
-                            shard,
-                            publication,
-                            publisher,
-                        },
-                        generation,
-                    );
-                }
-                ShardUpdateOp::RemoveTrackRuntime {
-                    publication_id: publication,
-                } => {
-                    let holder = PublicationHolder {
-                        shard,
-                        publication,
-                        publisher,
-                    };
-                    if let Some(residence) = self.publication_holders.withdrawal(holder) {
-                        let Some(writer) = self.updates.get_mut(shard.index()) else {
-                            pulsebeam_runtime::fatal!(
-                                "publication withdrawal must target its issued shard"
-                            );
-                        };
-                        writer.stage_publication_cutoff(generation, residence);
-                        self.mark_update_touched(shard);
-                        return;
-                    }
-                }
-                _ => {}
-            }
+        #[cfg(test)]
+        if let Some(publisher) = publisher
+            && let ShardUpdateOp::InsertTrackRuntime { publication_id, .. } = op
+        {
+            self.publication_holders.issue(
+                PublicationHolder {
+                    shard,
+                    publication: publication_id,
+                    publisher,
+                },
+                generation,
+            );
+        }
+        if let Some(publisher) = publisher
+            && let ShardUpdateOp::RemoveTrackRuntime { publication_id } = op
+            && let Some(residence) = self.publication_holders.withdrawal(PublicationHolder {
+                shard,
+                publication: publication_id,
+                publisher,
+            })
+        {
+            let Some(writer) = self.updates.get_mut(shard.index()) else {
+                pulsebeam_runtime::fatal!("publication withdrawal must target its issued shard");
+            };
+            writer.stage_publication_cutoff(generation, residence);
+            self.mark_update_touched(shard);
+            return;
         }
         self.stage_update_at(shard, generation, op);
     }
