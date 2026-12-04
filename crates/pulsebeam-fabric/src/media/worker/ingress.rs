@@ -171,6 +171,15 @@ pub enum OrderedFeedback {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct OrderedRepairImage {
+    pub receiver: ReceiverObligation,
+    pub request: RepairRequest,
+    pub sequence: u64,
+    pub packet: OwnedPacket,
+    pub expires: Instant,
+}
+
 /// Exact attachment for a frozen Ordered projection, distinct from its media group.
 #[derive(Clone)]
 pub struct PreparedOrderedPort {
@@ -246,6 +255,27 @@ impl PreparedOrderedPort {
             None => ExpectationWrite::Revoked,
         }
     }
+    pub(super) fn repair(&self, local: &WorkerMedia, now: Instant, image: OrderedRepairImage) {
+        if now >= image.expires {
+            return;
+        }
+        let residence = self.residence;
+        let port = self.id;
+        match &self.route {
+            Some(route) => {
+                let _ = route.try_send(Incoming::OrderedRepair {
+                    residence,
+                    port,
+                    image,
+                });
+            }
+            None if current_worker().is_none_or(|worker| worker == self.worker) => {
+                local.receive_ordered_repair(residence, port, now, image)
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn feedback(&self, local: &WorkerMedia, event: OrderedFeedback) -> ExpectationWrite {
         let source = self.source();
         let port = self.id;
@@ -329,6 +359,11 @@ impl MediaInbox {
 enum Incoming {
     Media(Media),
     Ordered(OrderedUnit),
+    OrderedRepair {
+        residence: Residence,
+        port: ChildPort,
+        image: OrderedRepairImage,
+    },
     OrderedFeedback {
         source: NonZeroU64,
         port: ChildPort,
@@ -378,6 +413,15 @@ impl MediaIngress {
                     input.unit,
                     &input.receivers,
                 );
+                return;
+            }
+            Incoming::OrderedRepair {
+                residence,
+                port,
+                image,
+            } => {
+                self.media
+                    .receive_ordered_repair(residence, port, now, image);
                 return;
             }
             Incoming::OrderedFeedback {

@@ -894,6 +894,47 @@ impl SourceFanout {
         Ok(admission)
     }
 
+    pub(super) fn enqueue_projected_repair(
+        &mut self,
+        space: SubscriberSpace,
+        now: Instant,
+        image: super::worker::OrderedRepairImage,
+    ) -> RepairQueue {
+        if now >= image.expires {
+            return RepairQueue::Unavailable;
+        }
+        let Some(projection) = self.ordered_projections.get(&space) else {
+            return RepairQueue::Unavailable;
+        };
+        let Some(target) = self.branches.iter().find_map(|(branch, state)| {
+            let destination = state.destination;
+            (destination.space() == space && state.ordered_receiver == Some(image.receiver))
+                .then(|| {
+                    projection.for_child(
+                        now,
+                        image.request.fragment.unit_seq,
+                        (branch, destination),
+                    )
+                })
+                .flatten()
+                .map(|_| RepairTarget {
+                    branch,
+                    destination,
+                    incarnation: image.receiver.generation,
+                })
+        }) else {
+            return RepairQueue::Unavailable;
+        };
+        self.enqueue_repair_image(
+            now,
+            target,
+            image.request,
+            image.sequence,
+            image.packet,
+            None,
+        )
+    }
+
     fn ordered(&self, space: SubscriberSpace) -> Option<&reliable::Expectations> {
         self.ordered_projections
             .get(&space)
@@ -1430,6 +1471,7 @@ impl SourceFanout {
             return RepairQueue::Unavailable;
         };
         branch.discard_stale(now, &self.fates, |_| true);
+        let was_empty = branch.queue.is_empty();
         let Some(repairs) = &mut branch.repairs else {
             return RepairQueue::Unavailable;
         };
@@ -1475,6 +1517,7 @@ impl SourceFanout {
             }
         }
         if repairs.claim(now, request, sequence) {
+            branch.signal_live_readiness(target.branch, was_empty, &mut self.live_readiness);
             RepairQueue::Queued
         } else {
             RepairQueue::Unavailable

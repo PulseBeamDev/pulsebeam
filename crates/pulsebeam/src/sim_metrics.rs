@@ -537,6 +537,32 @@ pub fn release_shard_data_cutoff() {
     });
 }
 
+fn hold_repair(
+    trace: &mut ShardDataTrace,
+    image: &crate::route::fabric::ShardDataRepairImage,
+) -> bool {
+    if !matches!(
+        trace.fault,
+        ShardDataFault::BindingCutoff | ShardDataFault::LateJoin
+    ) || trace.replayed_before_cutoff_deadline
+        || !trace.notice.is_some_and(|(binding, unit, _)| {
+            binding == image.repair.binding && unit == image.repair.request.fragment.unit_seq
+        })
+    {
+        return false;
+    }
+    trace.held.repair.get_or_insert_with(|| image.clone());
+    true
+}
+
+pub(crate) fn delay_worker_data_repair(image: &crate::route::fabric::ShardDataRepairImage) -> bool {
+    SAMPLES.with_borrow_mut(|s| {
+        s.shard_data
+            .as_mut()
+            .is_some_and(|trace| hold_repair(trace, image))
+    })
+}
+
 pub(crate) fn delay_shard_data_frame(frame: &crate::shard::worker::ShardFrame) -> bool {
     use crate::shard::worker::ShardFrame;
     SAMPLES.with_borrow_mut(|s| {
@@ -561,14 +587,7 @@ pub(crate) fn delay_shard_data_frame(frame: &crate::shard::worker::ShardFrame) -
                 trace.held.notice.get_or_insert_with(|| notice.clone());
                 true
             }
-            ShardFrame::FabricDataRepairImage(image)
-                if image.repair.binding == binding
-                    && image.repair.request.fragment.unit_seq == unit
-                    && !trace.replayed_before_cutoff_deadline =>
-            {
-                trace.held.repair.get_or_insert_with(|| image.clone());
-                true
-            }
+            ShardFrame::FabricDataRepairImage(image) => hold_repair(trace, image),
             _ => false,
         }
     })

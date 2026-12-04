@@ -25,8 +25,8 @@ use super::{
 
 mod ingress;
 pub use ingress::{
-    FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, PreparedFeedback,
-    PreparedMediaGroup, PreparedOrderedPort, Replica,
+    FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, OrderedRepairImage,
+    PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica,
 };
 
 const MEDIA: WorkerSlot<WorkerMedia> = WorkerSlot::FABRIC;
@@ -189,6 +189,24 @@ impl WorkerMedia {
             Ok(_) => ExpectationWrite::Queued,
             Err(ExpectationError::Capacity) => ExpectationWrite::Backpressured,
             Err(_) => ExpectationWrite::Revoked,
+        }
+    }
+
+    fn receive_ordered_repair(
+        &self,
+        residence: Residence,
+        port: ChildPort,
+        now: Instant,
+        image: OrderedRepairImage,
+    ) {
+        let sources = self.0.borrow();
+        if let Some(installed) = sources.get(&residence)
+            && let Some(&space) = installed.ordered_ports.get(&port)
+        {
+            installed
+                .state
+                .borrow_mut()
+                .enqueue_projected_repair(space, now, image);
         }
     }
 
@@ -452,6 +470,17 @@ impl ResidentSource {
         let id = state.pending.pop_first()?;
         state.wake.update(!state.pending.is_empty());
         Some(id)
+    }
+
+    pub fn send_ordered_repair(
+        &self,
+        port: &PreparedOrderedPort,
+        now: Instant,
+        image: OrderedRepairImage,
+    ) {
+        if self.space.is_none() && self.residence == Residence::Local(port.source()) {
+            port.repair(&self.owner, now, image);
+        }
     }
 
     pub fn project_ordered(

@@ -5793,12 +5793,19 @@ impl ShardExecution {
         let mut repair = false;
         #[cfg(feature = "sim")]
         let mut stale = false;
+        #[cfg(feature = "sim")]
+        let mut repaired = None;
         let Some(handoff) =
             self.runtime
                 .admit_fabric_data(branch, destination, now, current_branch, |offer| {
                     repair = offer.repair.is_some();
                     #[cfg(feature = "sim")]
                     {
+                        if repair && matches!(owner, FabricOwner::Shard(_)) {
+                            repaired =
+                                pulsebeam_proto::data_record::wire_identity(offer.packet.payload())
+                                    .ok();
+                        }
                         stale = matches!(owner, FabricOwner::Shard(_))
                             && crate::sim_metrics::is_stale_shard_data(
                                 offer.packet.payload(),
@@ -5815,6 +5822,10 @@ impl ShardExecution {
             crate::sim_metrics::record_stale_shard_data_write();
         }
         if handoff.written {
+            #[cfg(feature = "sim")]
+            if let Some(fragment) = repaired {
+                crate::sim_metrics::record_shard_data_repair(fragment);
+            }
             if let Some(request) = handoff.completed
                 && let Some(lease) = receiver.reliable_subscriber_branch(branch)
             {
@@ -6572,12 +6583,13 @@ impl ShardExecution {
         use crate::{
             participant::data_fabric::OriginalResolution, route::fabric::ShardDataRepairImage,
         };
-        let Some((source, publisher, installation, route, count)) =
+        let Some((source, publisher, installation, route, port, count)) =
             self.runtime.resolve_shard_data_repair(now, repair)
         else {
             return;
         };
         let route = route.clone();
+        let port = port.cloned();
         if !self.fabric_publisher_authorized(publisher, source) {
             return;
         }
@@ -6603,15 +6615,22 @@ impl ShardExecution {
         {
             return;
         }
-        crate::shard::worker::send_link_frame(
-            &route.tx,
-            route.clock_origin,
-            ShardFrame::FabricDataRepairImage(ShardDataRepairImage {
-                repair,
-                sequence,
-                packet,
-            }),
-        );
+        let image = ShardDataRepairImage {
+            repair,
+            sequence,
+            packet,
+            expires: expires.min(deadline),
+        };
+        if let Some(port) = port {
+            self.runtime
+                .send_worker_ordered_repair(source, &port, now, image);
+        } else {
+            crate::shard::worker::send_link_frame(
+                &route.tx,
+                route.clock_origin,
+                ShardFrame::FabricDataRepairImage(image),
+            );
+        }
     }
 
     fn on_shard_data_repair_image(
@@ -6648,8 +6667,6 @@ impl ShardExecution {
         let Some(mut fanout) = self.runtime.repair_fanout(source) else {
             return;
         };
-        #[cfg(feature = "sim")]
-        let identity = pulsebeam_proto::data_record::wire_identity(image.packet.payload());
         let outcome = fanout.enqueue_repair_image(
             now,
             target,
@@ -6659,12 +6676,6 @@ impl ShardExecution {
             None,
         );
         drop(fanout);
-        #[cfg(feature = "sim")]
-        if outcome == RepairQueue::Queued
-            && let Ok(identity) = identity
-        {
-            crate::sim_metrics::record_shard_data_repair(identity);
-        }
         if matches!(outcome, RepairQueue::Queued | RepairQueue::Backpressured) {
             self.drain_fabric_data_branch(branch, receiver, now);
         }

@@ -3732,11 +3732,7 @@ impl ShardRuntime {
                 );
                 if let Some((old_port, old_notice, repair)) = fault.replay {
                     let _ = fanout.project_ordered(&old_port, now, old_notice);
-                    let _ = crate::shard::worker::send_link_frame(
-                        &destination.route.tx,
-                        destination.route.clock_origin,
-                        ShardFrame::FabricDataRepairImage(repair),
-                    );
+                    fanout.send_ordered_repair(&old_port, now, repair.into_worker());
                 }
                 if fault.held {
                     return ExpectationWrite::Queued;
@@ -3815,11 +3811,15 @@ impl ShardRuntime {
         let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
             return None;
         };
-        let (port, event) = bound.fanout.take_ordered_feedback()?;
-        let dest = destinations
-            .get(&port)
-            .filter(|dest| dest.route.tx.is_live())?;
-        Some((dest.binding, event))
+        while let Some((port, event)) = bound.fanout.take_ordered_feedback() {
+            if let Some(dest) = destinations
+                .get(&port)
+                .filter(|dest| dest.route.tx.is_live())
+            {
+                return Some((dest.binding, event));
+            }
+        }
+        None
     }
 
     pub(super) fn send_worker_ordered_feedback(
@@ -3859,6 +3859,7 @@ impl ShardRuntime {
         ParticipantHandle,
         Option<pulsebeam_rtc::DataChannelInstallation>,
         &crate::shard_update::CompiledRoute,
+        Option<&PreparedOrderedPort>,
         u16,
     )> {
         let track = self.track_handle(repair.binding.publication)?;
@@ -3891,8 +3892,27 @@ impl ShardRuntime {
             *participant,
             bound.reliable_installation,
             &destination.route,
+            destination.ordered.as_ref(),
             count,
         ))
+    }
+
+    pub(super) fn send_worker_ordered_repair(
+        &self,
+        source: FabricSourceHandle,
+        port: &PreparedOrderedPort,
+        now: Instant,
+        image: crate::route::fabric::ShardDataRepairImage,
+    ) {
+        if let Some(bound) = self.fabric_sources.get(source) {
+            #[cfg(feature = "sim")]
+            if crate::sim_metrics::delay_worker_data_repair(&image) {
+                return;
+            }
+            bound
+                .fanout
+                .send_ordered_repair(port, now, image.into_worker());
+        }
     }
 
     pub(super) fn cached_data_original(

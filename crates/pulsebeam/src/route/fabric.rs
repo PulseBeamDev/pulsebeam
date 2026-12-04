@@ -80,6 +80,19 @@ pub(crate) struct ShardDataRepairImage {
     pub(crate) repair: ShardDataRepair,
     pub(crate) sequence: u64,
     pub(crate) packet: local::OwnedPacket,
+    pub(crate) expires: pulsebeam_runtime::time::Instant,
+}
+
+impl ShardDataRepairImage {
+    pub(crate) fn into_worker(self) -> pulsebeam_fabric::media::worker::OrderedRepairImage {
+        pulsebeam_fabric::media::worker::OrderedRepairImage {
+            receiver: self.repair.receiver.obligation(),
+            request: self.repair.request,
+            sequence: self.sequence,
+            packet: self.packet,
+            expires: self.expires,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
