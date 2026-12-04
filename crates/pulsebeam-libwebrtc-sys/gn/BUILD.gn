@@ -3,10 +3,23 @@ import("//build/config/rust.gni")
 
 declare_args() {
   pulsebeam_native = false
+  # Native Linux ARM64 uses the matching Cargo-locked cxxbridge from Bazel.
+  pulsebeam_bazel_cxxbridge = false
 }
 
-_generator = "//third_party/rust/cxxbridge_cmd/v1:cxxbridge($rust_macro_toolchain)"
-_generator_exe = get_label_info(_generator, "root_out_dir") + "/cxxbridge"
+if (pulsebeam_bazel_cxxbridge) {
+  _generator_exe = "//pulsebeam/cxxbridge"
+  rtc_source_set("cxx_cpp") {
+    sources = [
+      "//third_party/rust/chromium_crates_io/vendor/cxx-v1/src/cxx.cc",
+      "//third_party/rust/cxx/v1/cxx.h",
+    ]
+    defines = [ "CXX_RS_EXPORT=" ]
+  }
+} else {
+  _generator = "//third_party/rust/cxxbridge_cmd/v1:cxxbridge($rust_macro_toolchain)"
+  _generator_exe = get_label_info(_generator, "root_out_dir") + "/cxxbridge"
+}
 _header = "$root_gen_dir/pulsebeam/pulsebeam-webrtc-sys/src/lib.rs.h"
 _implementation = "$target_gen_dir/bridge.cc"
 
@@ -15,7 +28,9 @@ action("bridge") {
   sources = [ "pulsebeam-webrtc-sys/src/bridge.rs" ]
   inputs = [ _generator_exe ]
   outputs = [ _header, _implementation ]
-  deps = [ _generator ]
+  if (!pulsebeam_bazel_cxxbridge) {
+    deps = [ _generator ]
+  }
   args = [
     rebase_path(_generator_exe, root_build_dir),
     rebase_path(sources[0], root_build_dir),
@@ -81,7 +96,6 @@ rtc_static_library("pulsebeam") {
   ]
   deps = [
     ":bridge",
-    "//build/rust:cxx_cppdeps_lib",
     "//third_party/boringssl",
     "//api:field_trials",
     "//api:frame_transformer_factory",
@@ -104,6 +118,11 @@ rtc_static_library("pulsebeam") {
     "//logging:ice_log",
     "//logging:rtc_event_log_parser",
   ]
+  if (pulsebeam_bazel_cxxbridge) {
+    deps += [ ":cxx_cpp" ]
+  } else {
+    deps += [ "//build/rust:cxx_cppdeps_lib" ]
+  }
   if (pulsebeam_native) {
     defines = [ "PULSEBEAM_WEBRTC_NATIVE_AUDIO=1" ]
     deps += [ "//modules/desktop_capture" ]

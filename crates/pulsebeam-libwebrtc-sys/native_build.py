@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -105,9 +106,11 @@ def siso_config(template, host, runtime):
             .replace("@PULSEBEAM_RUNTIME@", runtime))
 
 
-def siso_command(siso, build, executor, endpoint=None, root_target="pulsebeam:native"):
+def siso_command(siso, build, executor, endpoint=None, root_target="pulsebeam:native", *, linux_x64=True):
     local_jobs = 2 if executor == "reapi" else 8
-    command = [siso, "ninja", "-C", build, f"-local_jobs={local_jobs}", "-k=8", "-load=@config//pulsebeam.star"]
+    command = [siso, "ninja", "-C", build, f"-local_jobs={local_jobs}", "-k=8"]
+    if linux_x64:
+        command.append("-load=@config//pulsebeam.star")
     if executor == "local":
         command += ["-offline"]
     else:
@@ -211,7 +214,7 @@ def repository_sources(value):
     return source
 
 
-def write_notices(gn, root, build, source, env, notices, manifest):
+def write_notices(gn, root, build, source, env, notices, manifest, *, host_os="linux", host_cpu="x64"):
     # Reuse the pinned upstream mapping, but invoke the exact GN binary used for
     # this build instead of its depot_tools wrapper.
     sys.modules["find_depot_tools"] = types.ModuleType("find_depot_tools")
@@ -239,7 +242,7 @@ def write_notices(gn, root, build, source, env, notices, manifest):
     if not libraries:
         raise RuntimeError("WebRTC GN license closure is empty")
     # GN's cxxbridge and its Rust dependencies are host-only build tools.
-    host_toolchain = "(//build/toolchain/linux:clang_x64_for_rust_host_build_tools)"
+    host_toolchain = f"(//build/toolchain/{host_os}:clang_{host_cpu}_for_rust_host_build_tools)"
     if "rust" in libraries:
         if any(not label.endswith(host_toolchain) for label in libraries["rust"]):
             raise RuntimeError(f"unmapped GN Rust runtime dependency: {sorted(libraries['rust'])}")
@@ -290,6 +293,9 @@ def main():
     sources = parser.add_mutually_exclusive_group(required=True)
     sources.add_argument("--source-root")
     sources.add_argument("--source-manifest", dest="source_root", type=repository_sources)
+    parser.add_argument("--host-config", type=Path)
+    parser.add_argument("--target-os", choices=("linux", "mac"), default="linux")
+    parser.add_argument("--target-cpu", choices=("x64", "arm64"), default="x64")
     for name in ("bridge", "overlay", "host-bin", "build", "flavor", "owned-cargo-manifest"):
         parser.add_argument("--" + name, required=True)
     for name in ("pulsebeam", "webrtc", "runtime", "notices", "license-manifest", "capture-source", "capture-output"):
@@ -300,6 +306,14 @@ def main():
     parser.add_argument("--reapi-tls-dir", default="")
     parser.add_argument("--reapi-runtime", default="")
     args = parser.parse_args()
+    args.host_os = {"Linux": "linux", "Darwin": "mac"}.get(platform.system())
+    args.host_cpu = {"x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine())
+    host = (args.host_os, args.host_cpu)
+    target = (args.target_os, args.target_cpu)
+    if host != target and (host, target) != (("linux", "x64"), ("linux", "arm64")):
+        parser.error(f"WebRTC cannot build {target} from {host}")
+    if args.host_os == "mac" and not args.host_config:
+        parser.error("macOS requires the selected runner's Xcode SDK identity")
     try:
         args.siso_tls_env = siso_tls_environment(args.executor, args.reapi, args.reapi_tls_dir, args.reapi_runtime)
     except (OSError, ValueError) as error:
@@ -312,7 +326,8 @@ def main():
     if args.executor == "reapi":
         build(args)
     else:
-        with native_build_lock(f"/dev/shm/pulsebeam-webrtc-build-{os.getuid()}.lock") as lock_fd:
+        lock_dir = "/dev/shm" if args.host_os == "linux" else "/tmp"
+        with native_build_lock(f"{lock_dir}/pulsebeam-webrtc-build-{os.getuid()}.lock") as lock_fd:
             build(args, lock_fd)
 
 
@@ -323,6 +338,8 @@ def build(args, lock_fd=None):
     bridge = Path(args.bridge).absolute()
     output_build = Path(args.build).absolute()
     host = Path((Path(args.host_bin).absolute().parent / "host-bin").read_text().strip())
+    linux = args.target_os == "linux"
+    linux_x64 = args.host_os == "linux" and args.host_cpu == "x64"
     output_build.parent.mkdir(parents=True, exist_ok=True)
     env = {
         "PATH": str(host),
@@ -334,6 +351,10 @@ def build(args, lock_fd=None):
         "PKG_CONFIG_LIBDIR": "",
         "SISO_TELEMETRY": "0",
     }
+    if not linux:
+        xc = json.loads(args.host_config.read_text())
+        env["DEVELOPER_DIR"] = xc["developer_dir"]
+        env["PATH"] += ":/usr/bin:/bin:/usr/sbin"
     with tempfile.TemporaryDirectory(prefix="webrtc-gn-", dir=output_build.parent) as temporary:
         root = Path(temporary)
         env["HOME"] = str(root / ".home")
@@ -360,12 +381,34 @@ def build(args, lock_fd=None):
         # rustfmt resolves ignore patterns relative to the real config path; a
         # symlink into the upstream checkout puts generated files outside it.
         stage_file(root, ".rustfmt.toml")
-        siso_star = siso_config((overlay / "siso.star").read_text(), host, args.reapi_runtime)
-        stage_file(root, "build/config/siso/pulsebeam.star", siso_star.encode())
-        stage_file(root, "pulsebeam/remote.sh", (overlay / "remote.sh.in").read_bytes().replace(b"@PULSEBEAM_HOST_TOOLS@", os.fsencode(host)))
-        (package / "remote.sh").chmod(0o755)
+        if linux_x64:
+            siso_star = siso_config((overlay / "siso.star").read_text(), host, args.reapi_runtime)
+            stage_file(root, "build/config/siso/pulsebeam.star", siso_star.encode())
+            stage_file(root, "pulsebeam/remote.sh", (overlay / "remote.sh.in").read_bytes().replace(b"@PULSEBEAM_HOST_TOOLS@", os.fsencode(host)))
+            (package / "remote.sh").chmod(0o755)
         native = args.flavor == "native"
         config = (overlay / "args.gn").read_text()
+        clang = root / "third_party/llvm-build/Release+Asserts"
+        if linux and not linux_x64:
+            cxxbridge = host / "cxxbridge"
+            version = subprocess.check_output([cxxbridge, "--version"], env=env, text=True).split()[-1]
+            owned_version = tomllib.loads(Path(args.owned_cargo_manifest).read_text())["dependencies"]["cxx"][1:]
+            if version != owned_version:
+                raise ValueError(f"cxxbridge executable {version} does not match CXX {owned_version}")
+            (package / "cxxbridge").symlink_to(cxxbridge)
+            clang = root / "third_party/pulsebeam-llvm"
+            config += ('\npulsebeam_bazel_cxxbridge = true\nenable_rust = false\nenable_rust_cxx = false\n'
+                       'clang_base_path = "//third_party/pulsebeam-llvm"\nclang_version = "23"\n'
+                       'clang_use_chrome_plugins = false\n')
+        config += f'\ntarget_os = "{args.target_os}"\ntarget_cpu = "{args.target_cpu}"\n'
+        if linux:
+            debian_cpu = {"x64": "amd64", "arm64": "arm64"}[args.target_cpu]
+            config += f'use_sysroot = true\ntarget_sysroot = "//build/linux/debian_bullseye_{debian_cpu}-sysroot"\n'
+            if args.target_cpu == "arm64":
+                # Keep baseline NEON without pulling Chromium's newer SME compiler runtime into the Bazel link.
+                config += "libyuv_use_sme = false\n"
+        else:
+            config += 'mac_deployment_target = "13.0"\n'
         if not args.capture_source:
             config += f"\npulsebeam_native = {str(native).lower()}\n"
         config += f"rtc_include_internal_audio_device = {str(native).lower()}\n"
@@ -375,10 +418,11 @@ def build(args, lock_fd=None):
             config += "rtc_link_pipewire = false\nrtc_include_pulse_audio = true\n"
         if args.asan:
             config += "is_asan = true\ndcheck_always_on = true\n"
-        config += f'pkg_config = "{host / "pkg-config"}"\n'
-        config += 'custom_toolchain = "//pulsebeam/toolchain:clang_x64"\n'
+        if linux:
+            config += f'pkg_config = "{host / "pkg-config"}"\n'
+            config += f'custom_toolchain = "//pulsebeam/toolchain:clang_{args.target_cpu}"\n'
         config += f"use_remoteexec = {str(args.executor != 'local').lower()}\n"
-        gn = root / "buildtools/linux64/gn"
+        gn = root / "buildtools" / ("linux64" if linux else "mac") / "gn"
         siso = root / "third_party/siso/cipd/siso"
         stage_args = {"executor": args.executor, "cwd": root, "env": env, "lock_fd": lock_fd}
         run_stage([gn, "gen", build, f"--root={root}", f"--root-target={target}", "--ide=json", "--args=" + config],
@@ -386,23 +430,24 @@ def build(args, lock_fd=None):
         siso_stage_args = stage_args | {"env": env | args.siso_tls_env}
         if args.capture_output:
             driver_name = Path(args.capture_source).stem
-            run_stage(siso_command(siso, build, args.executor, args.reapi, driver_name),
+            run_stage(siso_command(siso, build, args.executor, args.reapi, driver_name, linux_x64=linux_x64),
                       stage="Siso capture", log=build / "siso.INFO", **siso_stage_args)
             shutil.copyfile(build / driver_name, args.capture_output)
             Path(args.capture_output).chmod(0o755)
             return
         graph = json.loads((build / "project.json").read_text())
         objects = runtime_objects(graph["targets"])
-        write_notices(gn, root, build, source, env, args.notices, args.license_manifest)
+        write_notices(gn, root, build, source, env, args.notices, args.license_manifest,
+                      host_os=args.host_os, host_cpu=args.host_cpu)
         targets = ["obj/pulsebeam/libpulsebeam.a", "obj/libwebrtc.a", *objects]
-        run_stage(siso_command(siso, build, args.executor, args.reapi) + targets,
+        run_stage(siso_command(siso, build, args.executor, args.reapi, linux_x64=linux_x64) + targets,
                   stage="Siso build", log=build / "siso.INFO", **siso_stage_args)
         runtime = Path(args.runtime).absolute()
         runtime.parent.mkdir(parents=True, exist_ok=True)
         runtime.unlink(missing_ok=True)
         response = build / "runtime.rsp"
         response.write_text("\n".join(json.dumps(value) for value in objects) + "\n")
-        run([root / "third_party/llvm-build/Release+Asserts/bin/llvm-ar", "rcsD", runtime, "@" + str(response)], cwd=build, env=env, lock_fd=lock_fd)
+        run([clang / "bin/llvm-ar", "rcsD", runtime, "@" + str(response)], cwd=build, env=env, lock_fd=lock_fd)
         for name, relative in {
             "pulsebeam": "obj/pulsebeam/libpulsebeam.a",
             "webrtc": "obj/libwebrtc.a",

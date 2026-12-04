@@ -12,16 +12,25 @@ def _client_resources(_os, _inputs):
 
 
 def _native_build_impl(ctx):
-    if not ctx.target_platform_has_constraint(ctx.attr._linux[platform_common.ConstraintValueInfo]) or not ctx.target_platform_has_constraint(ctx.attr._x86_64[platform_common.ConstraintValueInfo]):
-        fail("pulsebeam-webrtc-sys source builds support Linux x86_64 only")
+    linux = ctx.target_platform_has_constraint(ctx.attr._linux[platform_common.ConstraintValueInfo])
+    mac = ctx.target_platform_has_constraint(ctx.attr._macos[platform_common.ConstraintValueInfo])
+    x64 = ctx.target_platform_has_constraint(ctx.attr._x86_64[platform_common.ConstraintValueInfo])
+    arm64 = ctx.target_platform_has_constraint(ctx.attr._aarch64[platform_common.ConstraintValueInfo])
+    if not ((linux or mac) and (x64 or arm64)):
+        fail("WebRTC supports Linux and macOS x86_64/ARM64 source builds")
     flavor = ctx.attr._flavor[BuildSettingInfo].value
     asan = ctx.attr._asan[BuildSettingInfo].value
     executor = ctx.attr._executor[BuildSettingInfo].value
+    if not (linux and x64) and (flavor != "core" or asan or executor != "local" or ctx.file.capture):
+        fail("Desktop media, ASan, fixture capture, and Siso REAPI still require Linux x86_64")
     identity = flavor + ("-asan" if asan else "")
     capture = ctx.file.capture
     prefix = ctx.label.name + "/" + identity + "/"
     args = ctx.actions.args()
     args.add("--source-manifest", ctx.file._source_manifest)
+    args.add("--host-config", ctx.file._host_config)
+    args.add("--target-os", "linux" if linux else "mac")
+    args.add("--target-cpu", "x64" if x64 else "arm64")
     args.add("--bridge", ctx.file.bridge)
     args.add("--owned-cargo-manifest", ctx.file._owned_cargo_manifest)
     args.add("--overlay", ctx.file._overlay.dirname)
@@ -64,7 +73,7 @@ def _native_build_impl(ctx):
         executable = ctx.file._python,
         arguments = [ctx.file._runner.path, args],
         inputs = depset(
-            direct = [ctx.file.bridge, ctx.file._runner, ctx.file._source_manifest, ctx.file._owned_cargo_manifest] + ctx.files.adapters + ctx.files._overlay_files + inputs,
+            direct = [ctx.file.bridge, ctx.file._runner, ctx.file._source_manifest, ctx.file._host_config, ctx.file._owned_cargo_manifest] + ctx.files.adapters + ctx.files._overlay_files + inputs,
             transitive = [ctx.attr._host_tools[DefaultInfo].files],
         ),
         outputs = outputs,
@@ -98,12 +107,15 @@ native_build = rule(
         "_reapi_tls_dir": attr.label(default = ":reapi_tls_dir"),
         "_reapi_runtime": attr.label(default = ":reapi_runtime"),
         "_linux": attr.label(default = "@platforms//os:linux"),
+        "_macos": attr.label(default = "@platforms//os:macos"),
         "_x86_64": attr.label(default = "@platforms//cpu:x86_64"),
+        "_aarch64": attr.label(default = "@platforms//cpu:aarch64"),
         "_runner": attr.label(default = ":native_build.py", allow_single_file = True),
         "_owned_cargo_manifest": attr.label(default = ":Cargo.toml", allow_single_file = True),
         "_overlay": attr.label(default = ":gn/BUILD.gn", allow_single_file = True),
         "_overlay_files": attr.label_list(default = [":gn/BUILD.gn", ":gn/args.gn", ":gn/bridge.py", ":gn/runtime.cc", ":gn/remote.sh.in", ":gn/siso.star", ":gn/toolchain/BUILD.gn", ":gn/rust/cxx.h"], allow_files = True),
         "_source_manifest": attr.label(default = "@webrtc_upstream//:sources.sha256", allow_single_file = True),
+        "_host_config": attr.label(default = "@webrtc_upstream//:host.json", allow_single_file = True),
         "_host_tools": attr.label(default = "@webrtc_host//:tools", cfg = "exec"),
         "_python": attr.label(default = "@webrtc_host//:bin/python3", allow_single_file = True, cfg = "exec"),
     },

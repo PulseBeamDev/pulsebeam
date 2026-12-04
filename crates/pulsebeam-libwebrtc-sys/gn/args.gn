@@ -23,8 +23,5 @@ rtc_enable_protobuf = true
 symbol_level = 0
 use_siso = true
 treat_warnings_as_errors = false
-target_os = "linux"
-target_cpu = "x64"
-use_sysroot = true
-target_sysroot = "//build/linux/debian_bullseye_amd64-sysroot"
+# Host SDK/architecture selection belongs to the Bazel action.
 use_custom_libcxx = true

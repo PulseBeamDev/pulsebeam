@@ -8,3 +8,12 @@ clang_toolchain("clang_x64") {
     current_os = "linux"
   }
 }
+
+clang_toolchain("clang_arm64") {
+  extra_cppflags = "-fno-fast-math -ffp-contract=off"
+  extra_asmflags = "-fno-fast-math -ffp-contract=off"
+  toolchain_args = {
+    current_cpu = "arm64"
+    current_os = "linux"
+  }
+}

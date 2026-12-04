@@ -18,9 +18,10 @@ class RustArchivePinsTests(unittest.TestCase):
     def setUp(self):
         self.artifacts = []
         self.expected = {}
+        hosts = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"]
         for component in ["cargo", "clippy-preview", "llvm-tools-preview", "rust-analyzer-preview",
                           "rust-src", "rust-std", "rustc", "rustfmt-preview"]:
-            targets = ["*"] if component == "rust-src" else ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+            targets = ["*"] if component == "rust-src" else hosts.copy()
             if component == "rust-std":
                 targets.append("wasm32-unknown-unknown")
             for target in targets:
@@ -40,7 +41,7 @@ class RustArchivePinsTests(unittest.TestCase):
         download.assert_called_once_with("https://static.rust-lang.org/dist/channel-rust-1.99.0.toml")
         return result
 
-    def test_archive_keys_cover_linux_hosts_wasm_and_shared_source(self):
+    def test_archive_keys_cover_linux_and_macos_hosts_wasm_and_shared_source(self):
         result = self.fetch("\n".join(reversed(self.artifacts)))
         self.assertEqual(result, self.expected)
         self.assertEqual(list(result), sorted(result))

@@ -80,13 +80,14 @@ browsers = use_extension("//tools:browsers.bzl", "browsers")
 use_repo(browsers, "browser_chromedriver", "browser_chromium", "browser_firefox", "browser_geckodriver")
 
 os_inputs = use_extension("//tools:os.bzl", "os_inputs")
-use_repo(os_inputs, "nixpkgs", "nix_sdk", "host_runtime")
+use_repo(os_inputs, "nixpkgs", "nix_sdk", "nix_arm64_sdk", "host_runtime")
 
 test_tools = use_extension("//tools:test-tools.bzl", "test_tools")
 use_repo(test_tools, "admission_model_tools", "codec_authoring_tools", "contract_test_tools", "kani_linux", "kani_sysroot", "verus_linux", "verus_sysroot")
 
 native = use_extension("//tools:native.bzl", "native")
-native.toolchain(llvm_version = "20.1.8")
+# 20.1.7 has upstream macOS LLVM binaries for both architectures.
+native.toolchain(llvm_version = "20.1.8", darwin_llvm_version = "20.1.7")
 use_repo(native, "llvm_toolchain", "llvm_toolchain_llvm")
 register_toolchains("@llvm_toolchain//:all")
 
@@ -187,11 +188,12 @@ oci.pull(
 use_repo(oci, "distroless", "distroless_linux_amd64")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
+DARWIN_TRIPLES = ["x86_64-apple-darwin", "aarch64-apple-darwin"]
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
     manifests = ["//:Cargo.toml"],
-    supported_platform_triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"],
+    supported_platform_triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] + DARWIN_TRIPLES,
     skip_cargo_lockfile_overwrite = True,
     host_tools = "@pulsebeam_rust_host_tools//:BUILD.bazel",
 )
@@ -204,7 +206,28 @@ CMAKE_ENV = {
     "PULSEBEAM_NINJA": "$${pwd}/$(REAL_NINJA)",
 }
 CMAKE_INJECTIONS = {"//tools:cmake.sh": "@pulsebeam"}
-crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["crates", "str0m_native", "str0m_rtc"])
+LLVM_AR = "@llvm_toolchain_llvm//:bin/llvm-ar"
+LLVM_AR_ENV = {"AR": "$(execpath " + LLVM_AR + ")"}
+LLVM_AR_INJECTIONS = {LLVM_AR: "@llvm_toolchain_llvm"}
+crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["str0m_native", "str0m_rtc"])
+crate.annotation(crate = "aws-lc-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS | LLVM_AR_INJECTIONS, repositories = ["crates"])
+# The Darwin C++ toolchain archives with libtool. rules_rust drops it for
+# Cargo build scripts, which would otherwise find an undeclared ar on PATH.
+crate.annotation_select(
+    crate = "aws-lc-sys",
+    triples = DARWIN_TRIPLES,
+    build_script_tools = [LLVM_AR],
+    build_script_env = LLVM_AR_ENV | {"AWS_LC_SYS_USE_SYSTEM": "0"},
+    repositories = ["crates"],
+)
+crate.annotation(crate = "libmimalloc-sys", label_injections = LLVM_AR_INJECTIONS, repositories = ["crates"])
+crate.annotation_select(
+    crate = "libmimalloc-sys",
+    triples = DARWIN_TRIPLES,
+    build_script_tools = [LLVM_AR],
+    build_script_env = LLVM_AR_ENV,
+    repositories = ["crates"],
+)
 crate.annotation(crate = "opusic-sys", build_script_tools = CMAKE_TOOLS, build_script_toolchains = CMAKE_TOOLCHAINS, build_script_env = CMAKE_ENV, label_injections = CMAKE_INJECTIONS, repositories = ["crates"])
 crate.annotation(
     crate = "openh264-sys2",

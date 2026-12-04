@@ -5,6 +5,13 @@ revision=$(git rev-parse --verify HEAD)
 dirty=false
 status=$(git status --porcelain --untracked-files=all)
 if [[ -n "$status" ]]; then dirty=true; fi
+if [[ $(uname -s) == Darwin ]]; then
+  digest=(shasum -a 256)
+  file_mode=(stat -f '%Lp')
+else
+  digest=(sha256sum)
+  file_mode=(stat --format='%a')
+fi
 fingerprint=$(
   {
     printf '%s\0' "$revision"
@@ -15,10 +22,10 @@ fingerprint=$(
         printf 'symlink\0'
         readlink -- "$file" || exit 1
       else
-        stat --format='%a' -- "$file" || exit 1
-        sha256sum -- "$file" || exit 1
+        "${file_mode[@]}" -- "$file" || exit 1
+        "${digest[@]}" -- "$file" || exit 1
       fi
     done || exit 1
-  } | sha256sum
+  } | "${digest[@]}"
 )
 printf 'STABLE_SIM_REVISION %s\nSTABLE_SIM_DIRTY %s\nSTABLE_SIM_FINGERPRINT %s\n' "$revision" "$dirty" "${fingerprint%% *}"

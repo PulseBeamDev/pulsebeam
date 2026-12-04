@@ -18,6 +18,7 @@ string_flag(name = "reapi_tls_dir", build_setting_default = "")
 string_flag(name = "reapi_runtime", build_setting_default = "")
 config_setting(name = "native_selected", flag_values = {":flavor": "native"})
 config_setting(name = "asan_selected", flag_values = {":asan": "true"})
+config_setting(name = "macos", constraint_values = ["@platforms//os:macos"])
 
 native_build(
     name = "gn_native",
@@ -66,7 +67,13 @@ cc_library(
         ":native_selected": ["@webrtc_upstream//:desktop"],
         "//conditions:default": [],
     }),
-    linkopts = ["-lpthread", "-ldl", "-lrt", "-lm"],
+    linkopts = select({
+        ":macos": ["-ObjC"] + [
+            "-Wl,-framework," + framework
+            for framework in ["Accelerate", "AudioToolbox", "CoreAudio", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "IOSurface", "Security", "VideoToolbox"]
+        ],
+        "//conditions:default": ["-lpthread", "-ldl", "-lrt", "-lm"],
+    }),
 )
 
 rust_library(

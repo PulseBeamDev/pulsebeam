@@ -1,17 +1,27 @@
-{ pkgs ? import <nixpkgs> {} }:
+{ pkgs ? import <nixpkgs> {}, targetSystem ? pkgs.stdenv.hostPlatform.system }:
+if pkgs.stdenv.hostPlatform.isDarwin && targetSystem == pkgs.stdenv.hostPlatform.system then
+  pkgs.runCommand "pulsebeam-macos-sdk" {} ''
+    mkdir -p "$out"
+    ln -s ${pkgs.apple-sdk_15.sdkroot}/* "$out/"
+  ''
+else
 let
+  # Take target libraries from the pinned binary package set. Assemble the
+  # sysroot on the exec host without running target executables.
+  target = if targetSystem == pkgs.stdenv.hostPlatform.system then pkgs else
+    import pkgs.path { system = targetSystem; };
   # libgcc_s.so's linker script needs the compiler's private static archives too.
   gccRuntime = pkgs.buildEnv {
     name = "pulsebeam-gcc-runtime";
-    paths = [ pkgs.stdenv.cc.cc pkgs.stdenv.cc.cc.lib ];
+    paths = [ target.stdenv.cc.cc target.stdenv.cc.cc.lib ];
     pathsToLink = [ "/lib" ];
   };
 in pkgs.buildEnv {
   name = "pulsebeam-linux-sdk";
   # Select concrete outputs, not glibc meta.outputsToInstall (which omits crt objects).
   paths = map toString [
-    pkgs.glibc pkgs.glibc.dev pkgs.linuxHeaders gccRuntime
-    pkgs.zlib pkgs.zlib.dev
+    target.glibc target.glibc.dev target.linuxHeaders gccRuntime
+    target.zlib target.zlib.dev
   ];
   pathsToLink = [ "/include" "/lib" ];
   postBuild = ''

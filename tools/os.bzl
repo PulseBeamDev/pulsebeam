@@ -3,16 +3,7 @@
 load("@rules_nixpkgs_core//:nixpkgs.bzl", "nixpkgs_local_repository", "nixpkgs_package")
 
 
-def _os_impl(ctx):
-    nixpkgs_local_repository(
-        name = "nixpkgs",
-        nix_flake_lock_file = Label("//tools/host:flake.lock"),
-    )
-    nixpkgs_package(
-        name = "nix_sdk",
-        nix_file = Label("//tools/host:sdk.nix"),
-        repository = "@nixpkgs",
-        build_file_content = """\
+_LINUX_SDK_BUILD = """\
 package(default_visibility = ["//visibility:public"])
 
 # A single directory becomes a Clang module-map umbrella. The projected
@@ -34,7 +25,54 @@ filegroup(
 )
 
 filegroup(name = "proof_headers", srcs = glob(["include/**"]))
-""",
+"""
+
+_DARWIN_SDK_BUILD = """\
+load("@rules_cc//cc/toolchains:args.bzl", "cc_args")
+load("@rules_cc//cc/toolchains:feature.bzl", "cc_feature")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "sysroot",
+    srcs = glob(["System/Library/**", "usr/include/**", "usr/lib/**", "SDKSettings.*"]),
+)
+
+# rustc needs an absolute SDKROOT for its own SDK lookup, independently of
+# the linker's sysroot flag. rules_rust substitutes ${pwd} in the link env.
+cc_args(
+    name = "sdkroot_env",
+    actions = ["@rules_cc//cc/toolchains/actions:link_actions"],
+    env = {"SDKROOT": "${{pwd}}/%s", "MACOSX_DEPLOYMENT_TARGET": "13.0"},
+)
+
+cc_feature(
+    name = "darwin_sdk",
+    args = [":sdkroot_env"],
+    feature_name = "pulsebeam_darwin_sdk",
+)
+"""
+
+SDK_EXEC_PATH = Label("@nix_sdk//:sysroot").workspace_root
+
+
+def _os_impl(ctx):
+    nixpkgs_local_repository(
+        name = "nixpkgs",
+        nix_flake_lock_file = Label("//tools/host:flake.lock"),
+    )
+    nixpkgs_package(
+        name = "nix_sdk",
+        nix_file = Label("//tools/host:sdk.nix"),
+        repository = "@nixpkgs",
+        build_file_content = _DARWIN_SDK_BUILD % SDK_EXEC_PATH if ctx.os.name == "mac os x" else _LINUX_SDK_BUILD,
+    )
+    nixpkgs_package(
+        name = "nix_arm64_sdk",
+        nix_file = Label("//tools/host:sdk.nix"),
+        nixopts = ["--argstr", "targetSystem", "aarch64-linux"],
+        repository = "@nixpkgs",
+        build_file_content = _LINUX_SDK_BUILD,
     )
     nixpkgs_package(
         name = "host_runtime",
@@ -46,4 +84,4 @@ filegroup(name = "proof_headers", srcs = glob(["include/**"]))
     return ctx.extension_metadata(reproducible = True)
 
 
-os_inputs = module_extension(implementation = _os_impl)
+os_inputs = module_extension(implementation = _os_impl, os_dependent = True)

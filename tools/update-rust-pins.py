@@ -19,7 +19,7 @@ from urllib.request import urlopen
 def rust_archive_hashes(version):
     with urlopen(f"https://static.rust-lang.org/dist/channel-rust-{version}.toml") as response:
         manifest = tomllib.loads(response.read().decode())
-    hosts = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+    hosts = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"]
     components = ["cargo", "clippy-preview", "llvm-tools-preview", "rust-analyzer-preview",
                   "rust-src", "rust-std", "rustc", "rustfmt-preview"]
     hashes = {}
@@ -282,6 +282,8 @@ use_repo(crate, "build_tools")
         triples = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
         if name == "wasm_crates":
             triples.append("wasm32-unknown-unknown")
+        else:
+            triples.extend(["x86_64-apple-darwin", "aarch64-apple-darwin"])
         fragment += f'''
 crate.from_cargo(
     name = "{name}",
