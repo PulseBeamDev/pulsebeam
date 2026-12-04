@@ -137,8 +137,12 @@ struct RtcFabricReaders {
 
 impl RtcFabricReaders {
     fn signal(&mut self, reader: RtcFabricReader, profile: Profile) {
-        let video = !matches!(profile, Profile::Data | Profile::Opus);
-        let lane = &mut self.lanes[usize::from(video)];
+        let [audio, video] = &mut self.lanes;
+        let lane = if matches!(profile, Profile::Data | Profile::Opus) {
+            audio
+        } else {
+            video
+        };
         lane.register(reader);
         lane.update(
             reader,
@@ -150,12 +154,16 @@ impl RtcFabricReaders {
     }
 
     fn take(&mut self, now: Instant) -> Option<RtcFabricReader> {
-        let first = usize::from(self.video_next);
-        for index in [first, 1 - first] {
-            let queue = &mut self.lanes[index];
+        let [audio, video] = &mut self.lanes;
+        let lanes = if self.video_next {
+            [(true, video), (false, audio)]
+        } else {
+            [(false, audio), (true, video)]
+        };
+        for (is_video, queue) in lanes {
             if let Some((reader, _)) = queue.take(now) {
                 queue.retire(reader);
-                self.video_next = index == 0;
+                self.video_next = !is_video;
                 return Some(reader);
             }
         }
@@ -4479,13 +4487,13 @@ impl ShardExecution {
         else {
             return OriginalResolution::Revoked;
         };
-        let Some((data, mut fanout)) =
-            self.runtime
-                .data_publisher_mut(source, publisher, installation)
+        let Some((data, fanout)) = self
+            .runtime
+            .data_publisher_mut(source, publisher, installation)
         else {
             return OriginalResolution::Revoked;
         };
-        let result = data.request_original(&mut fanout, fragment.unit_seq, fragment.index, now);
+        let result = data.request_original(&fanout, fragment.unit_seq, fragment.index, now);
         if let OriginalResolution::Request(request) = result {
             owner.send_fabric_original_request(owned, endpoint, request);
             self.dirty.mark(publisher, owner);
@@ -4759,7 +4767,7 @@ impl ShardExecution {
                 }
             }
             DataPublisherInput::OriginalUnavailable(demand) => {
-                data.original_unavailable(&mut fanout, demand, at);
+                data.original_unavailable(&fanout, demand, at);
             }
             DataPublisherInput::Clock(control) => {
                 if let Some(response) =
@@ -6514,7 +6522,7 @@ impl ShardExecution {
         #[cfg(feature = "sim")]
         match _accepted {
             Some(crate::route::fabric::local::ReceiptAcceptance::First) => {
-                crate::sim_metrics::record_shard_data_receipt(receipt, now)
+                crate::sim_metrics::record_shard_data_receipt(receipt, now);
             }
             None => crate::sim_metrics::record_rejected_shard_data_receipt(receipt, now),
             _ => {}

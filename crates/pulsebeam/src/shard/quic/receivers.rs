@@ -924,15 +924,15 @@ impl Installed {
                                 }
                             }
                         });
-                    if let Ok(None) = handoff {
-                        if let Some((key, _)) = output.wire.pending.as_ref() {
-                            rejected_filtered = key
-                                .rtp
-                                .is_some_and(|key| matches!(key.mode, output::Mode::Filtered(_)));
-                            output.wire.discard();
-                            if rejected_filtered {
-                                output.dd.lose_context();
-                            }
+                    if let Ok(None) = handoff
+                        && let Some((key, _)) = output.wire.pending.as_ref()
+                    {
+                        rejected_filtered = key
+                            .rtp
+                            .is_some_and(|key| matches!(key.mode, output::Mode::Filtered(_)));
+                        output.wire.discard();
+                        if rejected_filtered {
+                            output.dd.lose_context();
                         }
                     }
                     if rejected_filtered {

@@ -118,6 +118,10 @@ impl ParticipantIndex {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the slot table boxes this enum; box QUIC state only once"
+)]
 enum ShardOwner {
     Rtc(Box<ParticipantMeta>),
     RegisteredRtc(RtcBinding),
@@ -371,7 +375,7 @@ impl ParticipantRegistry {
         };
         match owner.fabric_changes {
             QuicFabricChanges::Idle => {
-                owner.fabric_changes = QuicFabricChanges::Publication(publication)
+                owner.fabric_changes = QuicFabricChanges::Publication(publication);
             }
             QuicFabricChanges::Publication(changed) if changed != publication => {
                 owner.fabric_changes = QuicFabricChanges::All;

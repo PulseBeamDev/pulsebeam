@@ -4456,10 +4456,10 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
     ) -> crate::participant::data_fabric::OriginalResolution {
         use crate::participant::data_fabric::OriginalResolution;
-        let Some((data, mut fanout)) = self.quic_repair_publisher(source, publisher) else {
+        let Some((data, fanout)) = self.quic_repair_publisher(source, publisher) else {
             return OriginalResolution::Revoked;
         };
-        data.request_original(&mut fanout, fragment.unit_seq, fragment.index, now)
+        data.request_original(&fanout, fragment.unit_seq, fragment.index, now)
     }
 
     pub(super) fn settle_quic_original_unavailable(
@@ -4470,7 +4470,7 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
         self.quic_repair_publisher(source, publisher)
-            .is_some_and(|(data, mut fanout)| data.original_unavailable(&mut fanout, demand, now))
+            .is_some_and(|(data, fanout)| data.original_unavailable(&fanout, demand, now))
     }
 
     fn quic_repair_publisher(

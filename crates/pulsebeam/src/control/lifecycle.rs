@@ -2338,7 +2338,7 @@ mod tests {
                     });
                 }
                 TrackLifecycleOperation::ReceiverUpdate { update, .. } => {
-                    kinds.push(receiver_update_kind(update))
+                    kinds.push(receiver_update_kind(update));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
                 TrackLifecycleOperation::Update { op, .. } => match op {
@@ -2347,7 +2347,7 @@ mod tests {
                     _ => {}
                 },
                 TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
-                    kinds.push(OpKind::WithdrawWorkerMedia)
+                    kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::MediaRelation { .. }
                 | TrackLifecycleOperation::InstallFeedback { .. } => {}
@@ -2383,12 +2383,12 @@ mod tests {
                     kinds.push(receiver_update_kind(update));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) if change.shard() == shard => {
-                    kinds.push(endpoint_kind(*change))
+                    kinds.push(endpoint_kind(*change));
                 }
                 TrackLifecycleOperation::WithdrawWorkerMedia { shard: held, .. }
                     if *held == shard =>
                 {
-                    kinds.push(OpKind::WithdrawWorkerMedia)
+                    kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::Update {
                     shard: held, op, ..

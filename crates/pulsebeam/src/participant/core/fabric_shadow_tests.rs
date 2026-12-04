@@ -3220,7 +3220,7 @@ impl NativeParticipantUdp {
             }
         }
         self.udp.flush(&mut self.shard, self.now, |bytes| {
-            deliver(&self.native, bytes)
+            deliver(&self.native, bytes);
         });
         self.shard.retry_receiver_fabric(self.now);
         self.now = self.now.checked_add(Duration::from_millis(1)).unwrap();
