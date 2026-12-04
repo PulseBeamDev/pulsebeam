@@ -477,12 +477,8 @@ impl ControllerActor {
         self.reconcile_peer_source_changes(affected, now);
         if !withdrawals.is_empty() {
             let generation = self.lifecycle.next_generation();
-            for (shard, reverse) in withdrawals {
-                self.stage_update_at(
-                    shard,
-                    generation,
-                    crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-                );
+            for reverse in withdrawals {
+                self.stage_network_feedback(generation, reverse);
             }
             self.publish_staged();
         }

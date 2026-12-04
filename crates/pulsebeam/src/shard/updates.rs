@@ -173,6 +173,9 @@ impl ShardUpdateApplication {
             {
                 self.apply_lifecycle_op(execution, op);
             }
+            for feedback in delta.network_feedback.drain(..) {
+                execution.runtime.update_network_feedback(&feedback);
+            }
             // Decide whether ingress still has local demand after receiver changes apply.
             for demand in delta.wan_transit.iter().filter(|demand| !demand.enabled) {
                 execution.runtime.set_wan_transit(demand.source, false);
@@ -440,7 +443,6 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::ExpectLocalFeedback { .. }
         | ShardUpdateOp::InstallLocalFeedback { .. }
-        | ShardUpdateOp::UpdateNetworkReverse(_)
         | ShardUpdateOp::InstallOrderedWorkerReceiver(_)
         | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }

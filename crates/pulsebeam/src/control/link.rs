@@ -28,19 +28,15 @@ struct SendBranch {
     binding: BindingId,
     peer: pulsebeam_link::NetworkId,
     owner: NodeRouteAddress,
-    publication: PublicationKey,
     route: CompiledRoute,
 }
 
 impl SendBranch {
-    fn withdrawal(&self) -> (ShardId, NetworkReverseUpdate) {
-        (
-            self.owner.shard(),
-            NetworkReverseUpdate {
-                publication: self.publication,
-                change: NetworkReverseChange::Withdraw(self.route.clone()),
-            },
-        )
+    fn withdrawal(&self) -> NetworkReverseUpdate {
+        NetworkReverseUpdate {
+            owner: self.owner,
+            change: NetworkReverseChange::Withdraw(self.route.clone()),
+        }
     }
 }
 
@@ -367,7 +363,7 @@ impl Links {
     pub(super) fn close_peer(
         &mut self,
         peer: pulsebeam_link::NetworkId,
-    ) -> Vec<(ShardId, NetworkReverseUpdate)> {
+    ) -> Vec<NetworkReverseUpdate> {
         self.control.close_network(peer);
         if let Some(wan) = self.wan.remove(&peer) {
             wan.retire(&mut self.control);
@@ -424,22 +420,18 @@ impl Links {
             binding,
             peer,
             owner,
-            publication: track,
             route: route.clone(),
         });
         Ok((
             binding,
             NetworkReverseUpdate {
-                publication: track,
+                owner,
                 change: NetworkReverseChange::Install(route),
             },
         ))
     }
 
-    pub(super) fn remove_send(
-        &mut self,
-        binding: BindingId,
-    ) -> Option<(ShardId, NetworkReverseUpdate)> {
+    pub(super) fn remove_send(&mut self, binding: BindingId) -> Option<NetworkReverseUpdate> {
         let index = self
             .sends
             .iter()
@@ -536,7 +528,7 @@ impl Links {
             EndpointChange::Withdraw(endpoint) => {
                 self.withdraw_endpoint(endpoint, |attempt, bindings, reverse| {
                     if let Some(reverse) = reverse {
-                        writer.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                        writer.stage_network_feedback(generation, reverse);
                     }
                     writer.stage_link_route_cutoff(generation, attempt, bindings)
                 });
@@ -895,7 +887,7 @@ impl Links {
             .map(|index| {
                 let branch = self.sends.remove(index);
                 retirements.push(Retirement::Binding(branch.binding));
-                branch.withdrawal().1
+                branch.withdrawal()
             });
         let local_cutoff = self.routes.remove(&address).and_then(|(binding, route)| {
             retirements.push(Retirement::Binding(binding));
@@ -1147,14 +1139,13 @@ mod tests {
             links.bind_reverse(shard, track, replacement, receive.address),
             Err(pulsebeam_link::BindError::Capacity)
         ));
-        assert_eq!(reverse.publication, track);
+        assert_eq!(reverse.owner, address);
         let NetworkReverseChange::Install(route) = reverse.change else {
             panic!("expected reverse installation")
         };
         let reverse_tx = route.tx.clone();
-        let (owner, withdrawn) = links.remove_send(reverse_binding).unwrap();
-        assert_eq!(owner, shard);
-        assert_eq!(withdrawn.publication, track);
+        let withdrawn = links.remove_send(reverse_binding).unwrap();
+        assert_eq!(withdrawn.owner, address);
         assert!(matches!(withdrawn.change, NetworkReverseChange::Withdraw(held) if held == route));
         let (reverse_cutoff, wait) = oneshot::channel();
         links.retire_bindings_after(vec![reverse_binding], wait);
@@ -1184,7 +1175,7 @@ mod tests {
         let (cleared, wait) = oneshot::channel();
         links.retire_after(address, |_, reverse| {
             let reverse = reverse.expect("the retiring registration owns the reverse binding");
-            assert_eq!(reverse.publication, track);
+            assert_eq!(reverse.owner, address);
             assert!(
                 matches!(reverse.change, NetworkReverseChange::Withdraw(held) if held == route)
             );

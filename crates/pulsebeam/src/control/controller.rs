@@ -1437,11 +1437,7 @@ impl ControllerActor {
                                 command.address,
                             )?;
                         let generation = self.lifecycle.next_generation();
-                        self.stage_update_at(
-                            command.shard,
-                            generation,
-                            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-                        );
+                        self.stage_network_feedback(generation, reverse);
                         self.publish_staged();
                         Ok(binding)
                     });
@@ -4156,20 +4152,31 @@ impl ControllerActor {
         self.mark_update_touched(shard);
     }
 
+    fn stage_network_feedback(
+        &mut self,
+        generation: u64,
+        reverse: crate::shard_update::NetworkReverseUpdate,
+    ) {
+        let shard = reverse.owner.shard();
+        let Some(writer) = self.updates.get_mut(shard.index()) else {
+            debug_assert!(false, "reverse feedback must target a configured shard");
+            return;
+        };
+        writer.stage_network_feedback(generation, reverse);
+        self.mark_update_touched(shard);
+    }
+
     fn retire_network_send(&mut self, binding: pulsebeam_link::BindingId) {
-        let Some((shard, reverse)) = self
+        let Some(reverse) = self
             .links
             .as_mut()
             .and_then(|links| links.remove_send(binding))
         else {
             return;
         };
+        let shard = reverse.owner.shard();
         let generation = self.lifecycle.next_generation();
-        self.stage_update_at(
-            shard,
-            generation,
-            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-        );
+        self.stage_network_feedback(generation, reverse);
         if let (Some(update), Some(links)) =
             (self.updates.get_mut(shard.index()), self.links.as_mut())
         {

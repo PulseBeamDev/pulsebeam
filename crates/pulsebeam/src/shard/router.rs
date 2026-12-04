@@ -4834,15 +4834,19 @@ impl ShardRuntime {
         &mut self,
         update: &crate::shard_update::NetworkReverseUpdate,
     ) {
-        use crate::shard_update::NetworkReverseChange;
-        let Some(track) = self
-            .track_handle(update.publication)
-            .and_then(|handle| self.tracks.get_mut(handle))
+        use crate::{route::RouteAction, shard_update::NetworkReverseChange};
+        let Some(RouteAction::Reverse { target } | RouteAction::Forward { target }) =
+            self.routes.resolve(update.owner)
         else {
             return;
         };
+        let Some(track) = self.tracks.get_mut(target) else {
+            return;
+        };
         match &update.change {
-            NetworkReverseChange::Install(route) if route.tx.local_delivery_tag().is_none() => {
+            NetworkReverseChange::Install(route)
+                if route.tx.local_delivery_tag().is_none() && route.tx.is_live() =>
+            {
                 track.network_feedback = Some(route.clone());
             }
             NetworkReverseChange::Withdraw(route)

@@ -36,7 +36,7 @@ pub(crate) enum NetworkReverseChange {
 
 #[derive(Debug, Clone)]
 pub(crate) struct NetworkReverseUpdate {
-    pub publication: PublicationKey,
+    pub owner: NodeRouteAddress,
     pub change: NetworkReverseChange,
 }
 
@@ -139,7 +139,6 @@ pub(crate) enum ShardUpdateOp {
         origin: LinkRouteAttempt,
         route: CompiledRoute,
     },
-    UpdateNetworkReverse(NetworkReverseUpdate),
     InstallOrderedWorkerReceiver(OrderedReceiverPermit),
     RemoveOrderedWorkerReceiver(ShardDataReady),
     InstallWorkerMediaReceiver {
@@ -323,6 +322,7 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub receiver_updates: Vec<ReceiverUpdate>,
+    pub network_feedback: Vec<NetworkReverseUpdate>,
     pub wan_transit: Vec<WanTransitDemand>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
@@ -349,6 +349,7 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
             receiver_updates: Vec::new(),
+            network_feedback: Vec::new(),
             wan_transit: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
@@ -372,6 +373,7 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
             && self.receiver_updates.is_empty()
+            && self.network_feedback.is_empty()
             && self.wan_transit.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
@@ -398,6 +400,10 @@ impl ShardUpdate {
                 .transport_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.transport.shard() == shard)
+            && self
+                .network_feedback
+                .iter()
+                .all(|feedback| feedback.owner.shard() == shard)
             && self
                 .link_route_installs
                 .iter()
@@ -448,6 +454,20 @@ pub(crate) struct ShardUpdateWriter {
 impl ShardUpdateWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub(crate) fn stage_network_feedback(
+        &mut self,
+        generation: u64,
+        feedback: NetworkReverseUpdate,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || feedback.owner.shard() != self.shard {
+            pulsebeam_runtime::fatal!("network feedback must target its shard generation");
+        }
+        commit.network_feedback.push(feedback);
     }
 
     pub(crate) fn stage_live_relay(
@@ -873,9 +893,7 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::ExpectLocalFeedback { .. }
-            | Self::InstallLocalFeedback { .. }
-            | Self::UpdateNetworkReverse(_) => true,
+            Self::ExpectLocalFeedback { .. } | Self::InstallLocalFeedback { .. } => true,
         }
     }
 }

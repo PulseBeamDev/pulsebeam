@@ -3438,9 +3438,6 @@ impl ShardExecution {
                 self.runtime
                     .install_local_feedback(*publication, *origin, route, Instant::now());
             }
-            crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
-                self.runtime.update_network_feedback(update);
-            }
             crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
                 self.runtime.install_ordered_worker_receiver(permit.clone());
             }
@@ -8222,9 +8219,13 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn compiled_network_reverse_overrides_the_local_reverse_route() {
+    async fn network_reverse_requires_the_exact_receive_owner() {
+        use crate::shard_update::{
+            LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate,
+            ShardUpdateOp,
+        };
         let shard = ShardId::new(0);
-        let (_, update_rx) = crate::shard_update::new_shard_update(shard);
+        let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let origin = Instant::now();
         let mut core = ShardCore::new(
             shard,
@@ -8240,7 +8241,16 @@ mod wrong_owner_tests {
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         use pulsebeam_link::{Destination, NetworkClass, NetworkPeer, PeerRole, SecretCredential};
         let (port, _rx) = control.create_port().unwrap();
-        let address = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 1), 1);
+        let attempt = LinkRouteAttempt { shard, serial: 1 };
+        let spec = LinkRouteSpec {
+            attempt,
+            publication: publication_id,
+            kind: crate::link::ReceiveKind::Reverse,
+        };
+        let mut installed = writer.stage_link_route_install(1, spec);
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
+        let address = installed.try_recv().unwrap().address;
         let (_, tx) = control
             .bind_send(Destination::Local {
                 port,
@@ -8276,10 +8286,6 @@ mod wrong_owner_tests {
             tx,
             clock_origin: origin,
         };
-        use crate::shard_update::{
-            LinkRouteAttempt, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp,
-        };
-        let attempt = LinkRouteAttempt { shard, serial: 1 };
         core.execution
             .apply_lifecycle_op(&ShardUpdateOp::ExpectLocalFeedback {
                 publication: publication_id,
@@ -8290,23 +8296,33 @@ mod wrong_owner_tests {
             origin: attempt,
             route,
         };
+        let stale = crate::route::NodeRouteAddress::new(address.route, address.epoch ^ 1);
         let mut wrong = local.clone();
-        wrong.address = crate::route::NodeRouteAddress::new(address.route, 2);
+        wrong.address = stale;
         core.execution.apply_lifecycle_op(&install_local(wrong));
         assert_eq!(core.execution.runtime.feedback_route(handle), None);
         core.execution
             .apply_lifecycle_op(&install_local(local.clone()));
         assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
-        let set_reverse = |change| {
-            ShardUpdateOp::UpdateNetworkReverse(NetworkReverseUpdate {
-                publication: publication_id,
-                change,
-            })
+        let install_reverse = |owner| NetworkReverseUpdate {
+            owner,
+            change: NetworkReverseChange::Install(reverse.clone()),
         };
-        core.execution
-            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Install(reverse.clone())));
-        core.execution
-            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(local.clone())));
+        writer.stage_network_feedback(2, install_reverse(stale));
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
+
+        writer.stage_network_feedback(3, install_reverse(address));
+        writer.stage_network_feedback(
+            3,
+            NetworkReverseUpdate {
+                owner: address,
+                change: NetworkReverseChange::Withdraw(local.clone()),
+            },
+        );
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
         core.execution
             .apply_receiver_update(&crate::shard_update::ReceiverUpdate {
                 source: core.execution.runtime.fixture_source(publication_id),
@@ -8317,9 +8333,40 @@ mod wrong_owner_tests {
             core.execution.runtime.feedback_route(handle),
             Some(&reverse)
         );
-        core.execution
-            .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(reverse)));
+        writer.stage_network_feedback(
+            4,
+            NetworkReverseUpdate {
+                owner: address,
+                change: NetworkReverseChange::Withdraw(reverse.clone()),
+            },
+        );
+        let mut retired = writer.stage_link_route_cutoff(4, attempt, Vec::new());
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(retired.try_recv(), Ok(attempt));
         assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
+
+        let mut mirror = writer.stage_link_route_install(
+            5,
+            LinkRouteSpec {
+                attempt: LinkRouteAttempt { shard, serial: 2 },
+                publication: publication_id,
+                kind: crate::link::ReceiveKind::Forward,
+            },
+        );
+        writer.stage_network_feedback(5, install_reverse(address));
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
+
+        let mirror = mirror.try_recv().unwrap().address;
+        writer.stage_network_feedback(6, install_reverse(mirror));
+        writer.publish().unwrap();
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(
+            core.execution.runtime.feedback_route(handle),
+            Some(&reverse)
+        );
     }
 
     #[cfg(debug_assertions)]

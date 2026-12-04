@@ -9,7 +9,7 @@ use crate::clock::WallAnchor;
 use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
 use crate::shard::core::ShardCore;
-use crate::shard_update::{LinkRouteSpec, ShardUpdateOp};
+use crate::shard_update::LinkRouteSpec;
 use pulsebeam_link::{
     LinkError, LinkRx, LinkTime, NetworkClass, NetworkId, NetworkPeer, PeerRole, SecretCredential,
     SendErrorKind,
@@ -219,7 +219,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     panic!("expected reverse installation")
                 };
                 let tx = route.tx.clone();
-                source_writer.stage(2, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                source_writer.stage_network_feedback(2, reverse);
                 assert_eq!(source_writer.publish(), Some(2));
                 assert_eq!(source_core.apply_updates(64), 1);
                 let frame = |ssrc: u32| ShardFrame::Reverse {
@@ -330,8 +330,8 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     "local saturation or retirement withheld transport feedback"
                 );
 
-                let (_, clear) = a.remove_send(binding).unwrap();
-                source_writer.stage(3, ShardUpdateOp::UpdateNetworkReverse(clear));
+                let clear = a.remove_send(binding).unwrap();
+                source_writer.stage_network_feedback(3, clear);
                 a.retire_bindings_after(vec![binding], source_writer.stage_cutoff(3));
                 tx.try_send(frame(6), LinkTime::from_nanos(u64::MAX))
                     .unwrap();
