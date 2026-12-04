@@ -918,7 +918,7 @@ pub struct ControllerActor {
     native_connections: std::collections::HashMap<ConnectionId, NativeService>,
     // Removed from the live registry but still retaining a terminal transport.
     retiring_native: std::collections::HashMap<ConnectionId, native_service::RetiringNative>,
-    source_lookup_index: native_service::SourceLookupIndex,
+    source_watches: native_service::NativeSourceWatches,
     data_branches: super::native::DataBranchIds,
     catalog: catalog::CatalogRuntime,
     native_ready: Option<NativeReadyLane>,
@@ -1041,7 +1041,7 @@ impl ControllerActor {
             retiring_transports: transport_retirement::RetiringTransports::new(shard_count),
             native_connections: std::collections::HashMap::new(),
             retiring_native: std::collections::HashMap::new(),
-            source_lookup_index: native_service::SourceLookupIndex::default(),
+            source_watches: Default::default(),
             data_branches: super::native::DataBranchIds::default(),
             catalog: catalog::CatalogRuntime::default(),
             native_ready,

@@ -1,6 +1,10 @@
 //! Indexed matching over typed names. The caller supplies the effective
 //! namespace and checks authority for the emitted candidates.
 
+mod watches;
+
+pub use watches::{SourceWatch, SourceWatches};
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     hash::Hash,
@@ -37,7 +41,7 @@ pub struct Selector<N, R, P, K, T> {
     pub track: Component<T>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Name<R, P, K, T> {
     pub room: R,
     pub participant: P,

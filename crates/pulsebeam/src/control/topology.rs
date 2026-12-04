@@ -448,7 +448,7 @@ impl TrackTopology {
     }
 }
 
-fn named_track(track: &Track) -> Option<NamedTrack> {
+pub(super) fn named_track(track: &Track) -> Option<NamedTrack> {
     let meta = track.meta();
     Some(NamedTrack {
         room: meta.room.room,

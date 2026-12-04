@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    control::permissions::{Component, SubscriptionSelector},
+    control::permissions::SubscriptionSelector,
     entity::{ProjectId, TrackId, TrackKind},
 };
+use pulsebeam_fabric::selector::{SourceWatch, SourceWatches};
 use pulsebeam_proto::state::CloseReason;
 
 const NATIVE_BUDGET: usize = 32;
@@ -10,81 +11,20 @@ const MAX_TERMINAL_HANDOFFS: usize = 256;
 const TERMINAL_HANDOFF_TIMEOUT: Duration = Duration::from_millis(100);
 const LOOKUP_WAKE_BUDGET: usize = 32;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SourceLookupKey {
+type NativeSourceWatch =
+    SourceWatch<ProjectId, crate::entity::RoomId, ParticipantId, TrackKind, TrackId>;
+pub(super) type NativeSourceWatches = SourceWatches<ConnectionId, NativeSourceWatch>;
+
+fn lookup_name(
     room: ProjectRoomKey,
-    participant: ParticipantId,
-    kind: TrackKind,
-    track_id: TrackId,
-}
-
-impl SourceLookupKey {
-    fn from_address(
-        room: ProjectRoomKey,
-        address: &pulsebeam_proto::state::LogicalSourceAddress,
-    ) -> Option<Self> {
-        Some(Self {
-            room,
-            participant: ParticipantId::new(&address.participant_id).ok()?,
-            kind: crate::control::native::track_kind(address.kind)?,
-            track_id: TrackId::new(&address.track_id).ok()?,
-        })
-    }
-
-    fn interest_keys(self) -> impl Iterator<Item = InterestKey> {
-        std::iter::once(InterestKey::Exact(self)).chain(
-            [Component::Any, Component::Literal(self.room.room)]
-                .into_iter()
-                .flat_map(move |room| {
-                    [Component::Any, Component::Literal(self.participant)]
-                        .into_iter()
-                        .flat_map(move |participant| {
-                            [Component::Any, Component::Literal(self.kind)]
-                                .into_iter()
-                                .flat_map(move |kind| {
-                                    [Component::Any, Component::Literal(self.track_id)]
-                                        .into_iter()
-                                        .map(move |track| {
-                                            InterestKey::Selector(
-                                                self.room.project,
-                                                SubscriptionSelector {
-                                                    project: Component::Any,
-                                                    room,
-                                                    participant,
-                                                    kind,
-                                                    track,
-                                                },
-                                            )
-                                        })
-                                })
-                        })
-                }),
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum InterestKey {
-    Exact(SourceLookupKey),
-    Selector(ProjectId, SubscriptionSelector),
-}
-
-impl InterestKey {
-    fn project_selector(self) -> (ProjectId, SubscriptionSelector) {
-        match self {
-            Self::Exact(key) => (
-                key.room.project,
-                SubscriptionSelector {
-                    project: Component::Literal(key.room.project),
-                    room: Component::Literal(key.room.room),
-                    participant: Component::Literal(key.participant),
-                    kind: Component::Literal(key.kind),
-                    track: Component::Literal(key.track_id),
-                },
-            ),
-            Self::Selector(project, selector) => (project, selector),
-        }
-    }
+    address: &pulsebeam_proto::state::LogicalSourceAddress,
+) -> Option<crate::control::topology::NamedTrack> {
+    Some(crate::control::topology::NamedTrack {
+        room: room.room,
+        participant: ParticipantId::new(&address.participant_id).ok()?,
+        kind: crate::control::native::track_kind(address.kind)?,
+        track: TrackId::new(&address.track_id).ok()?,
+    })
 }
 
 pub(super) type MediaInterestId = (ConnectionId, u64);
@@ -102,107 +42,6 @@ pub(super) struct MediaInterest {
     pub(super) scope: pulsebeam_core::auth::grants::SubscribeScope,
 }
 
-#[derive(Default)]
-pub(super) struct SourceLookupIndex {
-    by_source:
-        std::collections::BTreeMap<InterestKey, std::collections::BTreeSet<(ConnectionId, u64)>>,
-    by_owner: std::collections::BTreeMap<(ConnectionId, u64), InterestKey>,
-    selector_refs: std::collections::HashMap<ConnectionId, Vec<u64>>,
-    wake_queue: std::collections::VecDeque<InterestKey>,
-    wake_queued: std::collections::BTreeSet<InterestKey>,
-    wake_cursor: std::collections::BTreeMap<InterestKey, (ConnectionId, u64)>,
-    wake_again: std::collections::BTreeSet<InterestKey>,
-}
-
-impl SourceLookupIndex {
-    fn change(
-        &mut self,
-        connection: ConnectionId,
-        source_room: ProjectRoomKey,
-        change: crate::control::native::LookupInterestChange,
-    ) {
-        let next = change
-            .active
-            .then(|| SourceLookupKey::from_address(source_room, &change.address))
-            .flatten()
-            .map(InterestKey::Exact);
-        self.set_owner((connection, change.reference), next);
-    }
-
-    fn set_owner(&mut self, owner: (ConnectionId, u64), next: Option<InterestKey>) {
-        if self.by_owner.get(&owner).copied() == next {
-            return;
-        }
-        if let Some(previous) = self.by_owner.remove(&owner)
-            && let Some(owners) = self.by_source.get_mut(&previous)
-        {
-            owners.remove(&owner);
-            if owners.is_empty() {
-                self.by_source.remove(&previous);
-            }
-        }
-        if let Some(key) = next {
-            self.by_source.entry(key).or_default().insert(owner);
-            self.by_owner.insert(owner, key);
-        }
-    }
-
-    fn sync_selectors(
-        &mut self,
-        connection: ConnectionId,
-        project: ProjectId,
-        active: impl Iterator<Item = (u64, SubscriptionSelector)>,
-    ) {
-        let mut refs = Vec::new();
-        for (reference, mut selector) in active {
-            // Exact-project and project-any queries have the same authenticated scope.
-            selector.project = Component::Any;
-            self.set_owner(
-                (connection, reference),
-                Some(InterestKey::Selector(project, selector)),
-            );
-            refs.push(reference);
-        }
-        for previous in self.selector_refs.remove(&connection).into_iter().flatten() {
-            if !refs.contains(&previous) {
-                self.set_owner((connection, previous), None);
-            }
-        }
-        if !refs.is_empty() {
-            self.selector_refs.insert(connection, refs);
-        }
-    }
-
-    pub(super) fn remove_connection(&mut self, connection: ConnectionId) {
-        self.selector_refs.remove(&connection);
-        let owners = self
-            .by_owner
-            .range((connection, 0)..=(connection, u64::MAX))
-            .map(|(owner, _)| *owner)
-            .collect::<Vec<_>>();
-        for owner in owners {
-            self.set_owner(owner, None);
-        }
-    }
-
-    fn source_changed(&mut self, source: SourceLookupKey) {
-        for key in source.interest_keys() {
-            self.queue_wake(key);
-        }
-    }
-
-    fn queue_wake(&mut self, key: InterestKey) {
-        if !self.by_source.contains_key(&key) {
-            return;
-        }
-        if self.wake_queued.insert(key) {
-            self.wake_queue.push_back(key);
-        } else {
-            self.wake_again.insert(key);
-        }
-    }
-}
-
 pub(super) struct RetiringNative {
     handler: StateProtocolHandler,
     meta: crate::control::registry::ParticipantMeta,
@@ -215,11 +54,7 @@ impl ControllerActor {
         owner: MediaInterestId,
         wall_now: SystemTime,
     ) -> Option<(ProjectId, SubscriptionSelector, &AuthorizationLease)> {
-        let (project, selector) = self
-            .source_lookup_index
-            .by_owner
-            .get(&owner)?
-            .project_selector();
+        let (project, selector) = self.source_watches.watch(owner)?.scope();
         let native = self.native_connections.get(&owner.0)?;
         let meta = self
             .core
@@ -309,13 +144,8 @@ impl ControllerActor {
         wall_now: SystemTime,
         limit_ms: u64,
     ) -> Option<u64> {
-        let meta = track.meta();
-        let source = SourceLookupKey {
-            room: meta.room,
-            participant: meta.origin,
-            kind: track.id().kind(),
-            track_id: meta.track_id?,
-        };
+        let room = track.meta().room;
+        let source = crate::control::topology::named_track(track)?;
         let mut latest = None;
         for connection in self.lifecycle.enabled_exact_subscribers(track) {
             let Some(native) = self.native_connections.get(&connection) else {
@@ -331,13 +161,13 @@ impl ControllerActor {
             if let Some(lease) = meta.authorization.as_ref()
                 && meta.profile == SignalingProtocol::State
                 && meta.materialized
-                && meta.scope.project == source.room.project
+                && meta.scope.project == room.project
                 && !lease.is_expired_at(wall_now)
                 && lease.allows_current_room()
                 && lease.matches_scope(meta.scope, native.handler.participant)
                 && lease.permissions().allows_source_at_room(
                     pulsebeam_core::auth::grants::Action::Subscribe,
-                    source.room.room.as_str(),
+                    room.room.as_str(),
                     Some(source.participant.as_str()),
                     track,
                 )
@@ -349,34 +179,32 @@ impl ControllerActor {
                 latest = latest.max(Some(expiry));
             }
         }
-        for key in source.interest_keys() {
-            let Some(owners) = self.source_lookup_index.by_source.get(&key) else {
+        for owner in self
+            .source_watches
+            .matching_owners(room.project, source, LOOKUP_WAKE_BUDGET)
+        {
+            let Some((project, selector, lease)) = self.media_interest_lease(owner, wall_now)
+            else {
                 continue;
             };
-            for &owner in owners.iter().take(LOOKUP_WAKE_BUDGET) {
-                let Some((project, selector, lease)) = self.media_interest_lease(owner, wall_now)
-                else {
-                    continue;
-                };
-                if self
-                    .native_connections
-                    .get(&owner.0)
-                    .is_some_and(|native| native.handler.model.wants_media(owner.1))
-                    && lease.permissions().allows_selector_match(
-                        project,
-                        selector,
-                        source.room,
-                        source.participant,
-                        source.kind,
-                        source.track_id,
-                    )
-                {
-                    let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
-                    if expiry >= limit_ms {
-                        return Some(limit_ms);
-                    }
-                    latest = latest.max(Some(expiry));
+            if self
+                .native_connections
+                .get(&owner.0)
+                .is_some_and(|native| native.handler.model.wants_media(owner.1))
+                && lease.permissions().allows_selector_match(
+                    project,
+                    selector,
+                    room,
+                    source.participant,
+                    source.kind,
+                    source.track,
+                )
+            {
+                let expiry = lease.expiry().unix_seconds().saturating_mul(1_000);
+                if expiry >= limit_ms {
+                    return Some(limit_ms);
                 }
+                latest = latest.max(Some(expiry));
             }
         }
         latest
@@ -387,14 +215,10 @@ impl ControllerActor {
         after: Option<MediaInterestId>,
         wall_now: SystemTime,
     ) -> (Vec<MediaInterest>, Option<MediaInterestId>) {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut owners = self
-            .source_lookup_index
-            .by_owner
-            .range((after.map_or(Unbounded, Excluded), Unbounded));
+        let mut owners = self.source_watches.owners_after(after);
         let mut result = Vec::new();
         let mut last = None;
-        for (&owner, _) in owners.by_ref().take(LOOKUP_WAKE_BUDGET) {
+        for owner in owners.by_ref().take(LOOKUP_WAKE_BUDGET) {
             last = Some(owner);
             result.extend(self.media_interest(owner, wall_now));
         }
@@ -475,89 +299,41 @@ impl ControllerActor {
 
     pub(super) fn is_regional_selector_interest(&self, owner: MediaInterestId) -> bool {
         matches!(
-            self.source_lookup_index.by_owner.get(&owner),
-            Some(InterestKey::Selector(..))
+            self.source_watches.watch(owner),
+            Some(SourceWatch::Selector(..))
         )
     }
 
     pub(super) fn observe_regional_selector_coverage(&mut self, owner: MediaInterestId) {
-        if let Some(key @ InterestKey::Selector(..)) =
-            self.source_lookup_index.by_owner.get(&owner).copied()
-        {
-            self.source_lookup_index.queue_wake(key);
-        }
+        self.source_watches.observe_selector_coverage(owner);
     }
 
     fn service_lookup_wakes(&mut self) {
         for _ in 0..LOOKUP_WAKE_BUDGET {
-            let Some(key) = self.source_lookup_index.wake_queue.pop_front() else {
+            let mut missing = None;
+            if !self
+                .source_watches
+                .service_next(|(connection, reference), watch| {
+                    let Some(service) = self.native_connections.get_mut(&connection) else {
+                        missing = Some(connection);
+                        return true;
+                    };
+                    match watch {
+                        SourceWatch::Exact(..) => {
+                            service.handler.model.source_lookup_changed();
+                            service.handler.model.source_wait_changed();
+                        }
+                        SourceWatch::Selector(..) => {
+                            service.handler.model.selector_source_changed(reference);
+                        }
+                    }
+                    service.handler.handoff.schedule()
+                })
+            {
                 break;
-            };
-            if !self.source_lookup_index.wake_queued.contains(&key) {
-                continue;
             }
-            let cursor = self.source_lookup_index.wake_cursor.get(&key).copied();
-            let next = self
-                .source_lookup_index
-                .by_source
-                .get(&key)
-                .and_then(|owners| {
-                    owners
-                        .range((
-                            cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-                            std::ops::Bound::Unbounded,
-                        ))
-                        .next()
-                        .copied()
-                });
-            let Some(owner) = next else {
-                if self.source_lookup_index.wake_again.remove(&key) {
-                    self.source_lookup_index.wake_cursor.remove(&key);
-                    self.source_lookup_index.wake_queue.push_back(key);
-                    continue;
-                }
-                self.source_lookup_index.wake_queued.remove(&key);
-                self.source_lookup_index.wake_cursor.remove(&key);
-                continue;
-            };
-            let (connection, reference) = owner;
-            let Some(service) = self.native_connections.get_mut(&connection) else {
-                self.source_lookup_index.remove_connection(connection);
-                self.source_lookup_index.wake_queue.push_back(key);
-                continue;
-            };
-            match key {
-                InterestKey::Exact(_) => {
-                    service.handler.model.source_lookup_changed();
-                    service.handler.model.source_wait_changed();
-                }
-                InterestKey::Selector(..) => {
-                    service.handler.model.selector_source_changed(reference);
-                }
-            }
-            if !service.handler.handoff.schedule() {
-                self.source_lookup_index.wake_queue.push_back(key);
-                continue;
-            }
-            self.source_lookup_index.wake_cursor.insert(key, owner);
-            let more = self
-                .source_lookup_index
-                .by_source
-                .get(&key)
-                .is_some_and(|owners| {
-                    owners
-                        .range((std::ops::Bound::Excluded(owner), std::ops::Bound::Unbounded))
-                        .next()
-                        .is_some()
-                });
-            if more {
-                self.source_lookup_index.wake_queue.push_back(key);
-            } else if self.source_lookup_index.wake_again.remove(&key) {
-                self.source_lookup_index.wake_cursor.remove(&key);
-                self.source_lookup_index.wake_queue.push_back(key);
-            } else {
-                self.source_lookup_index.wake_queued.remove(&key);
-                self.source_lookup_index.wake_cursor.remove(&key);
+            if let Some(connection) = missing {
+                self.source_watches.remove_connection(connection);
             }
         }
     }
@@ -615,7 +391,7 @@ impl ControllerActor {
             .filter(|meta| meta.scope.room == native.room)
         else {
             self.catalog.remove_connection(connection);
-            self.source_lookup_index.remove_connection(connection);
+            self.source_watches.remove_connection(connection);
             return;
         };
         let room = meta.scope.joined_room();
@@ -716,11 +492,18 @@ impl ControllerActor {
                 );
                 for change in native.model.take_lookup_changes() {
                     if let Some(source_room) = self.source_room(connection, &change.address.room) {
-                        self.source_lookup_index
-                            .change(connection, source_room, change);
+                        let name = change
+                            .active
+                            .then(|| lookup_name(source_room, &change.address))
+                            .flatten();
+                        self.source_watches.set_exact(
+                            (connection, change.reference),
+                            source_room.project,
+                            name,
+                        );
                     }
                 }
-                self.source_lookup_index.sync_selectors(
+                self.source_watches.sync_selectors(
                     connection,
                     project,
                     native.model.selector_interests(),
@@ -757,7 +540,7 @@ impl ControllerActor {
                 }
                 tracing::warn!(?error, connection_id = %connection, "native controller connection failed");
                 self.catalog.remove_connection(connection);
-                self.source_lookup_index.remove_connection(connection);
+                self.source_watches.remove_connection(connection);
                 self.remove_incarnation(participant, connection);
             }
         }
@@ -776,7 +559,7 @@ impl ControllerActor {
     ) -> Option<NativeService> {
         let native = self.native_connections.remove(&connection)?;
         self.catalog.remove_connection(connection);
-        self.source_lookup_index.remove_connection(connection);
+        self.source_watches.remove_connection(connection);
         if let Some(deadline) = native.deadline {
             self.native_deadlines.remove(&(deadline, connection));
         }
@@ -901,12 +684,15 @@ impl ControllerActor {
 
     pub(super) fn notify_scoped_source_changed(&mut self, meta: &crate::track::TrackMeta) {
         if let Some(track_id) = meta.track_id {
-            self.source_lookup_index.source_changed(SourceLookupKey {
-                room: meta.room,
-                participant: meta.origin,
-                kind: meta.id.kind(),
-                track_id,
-            });
+            self.source_watches.observe_source(
+                meta.room.project,
+                crate::control::topology::NamedTrack {
+                    room: meta.room.room,
+                    participant: meta.origin,
+                    kind: meta.id.kind(),
+                    track: track_id,
+                },
+            );
         }
     }
 
@@ -930,126 +716,5 @@ impl ControllerActor {
             Err(_) => Err(crate::control::native::OutputError::InvalidObservation),
         };
         self.finish_native_observation(connection, result.map(|_| ()));
-    }
-}
-
-#[cfg(test)]
-mod source_lookup_index_tests {
-    use super::*;
-
-    #[test]
-    fn selector_wakes_are_project_scoped_and_match_all_literal_components() {
-        let mut index = SourceLookupIndex::default();
-        let owner = ConnectionId::new();
-        let project = ProjectId::new();
-        let id = TrackId::new("camera").unwrap();
-        let selector = SubscriptionSelector {
-            project: Component::Literal(project),
-            room: Component::Any,
-            participant: Component::Any,
-            kind: Component::Literal(TrackKind::Video),
-            track: Component::Literal(id),
-        };
-        index.sync_selectors(owner, project, [(1, selector)].into_iter());
-        let key = SourceLookupKey {
-            room: ProjectRoomKey {
-                project,
-                room: crate::entity::RoomId::new("stage").unwrap(),
-            },
-            participant: ParticipantId::new("publisher").unwrap(),
-            kind: TrackKind::Video,
-            track_id: id,
-        };
-        index.source_changed(SourceLookupKey {
-            room: ProjectRoomKey {
-                project: ProjectId::new(),
-                ..key.room
-            },
-            ..key
-        });
-        index.source_changed(SourceLookupKey {
-            kind: TrackKind::Audio,
-            ..key
-        });
-        index.source_changed(SourceLookupKey {
-            track_id: TrackId::new("slides").unwrap(),
-            ..key
-        });
-        assert!(index.wake_queue.is_empty());
-        index.source_changed(key);
-        index.source_changed(SourceLookupKey {
-            room: ProjectRoomKey {
-                room: crate::entity::RoomId::new("studio").unwrap(),
-                ..key.room
-            },
-            ..key
-        });
-        assert_eq!(index.wake_queue.len(), 1);
-        assert!(index.wake_again.contains(index.wake_queue.front().unwrap()));
-        assert_eq!(
-            index.by_source.values().next().unwrap().first(),
-            Some(&(owner, 1))
-        );
-        index.sync_selectors(owner, project, std::iter::empty());
-        assert!(index.by_source.is_empty());
-        assert!(index.by_owner.is_empty());
-        assert!(index.selector_refs.is_empty());
-    }
-
-    #[test]
-    fn lookup_interest_wakes_coalesce_and_cleanup_with_owner_lifetimes() {
-        let mut index = SourceLookupIndex::default();
-        let first = ConnectionId::new();
-        let second = ConnectionId::new();
-        let address = pulsebeam_proto::state::LogicalSourceAddress {
-            room: String::from("source-room"),
-            participant_id: String::from("publisher"),
-            kind: pulsebeam_proto::state::TrackKind::Data as i32,
-            track_id: String::from("topic"),
-        };
-        let change = |reference, active| crate::control::native::LookupInterestChange {
-            reference,
-            address: address.clone(),
-            active,
-        };
-
-        let room = ProjectRoomKey {
-            project: crate::entity::ProjectId::new(),
-            room: crate::entity::RoomId::new(&address.room).unwrap(),
-        };
-        let other_project_room = ProjectRoomKey {
-            project: crate::entity::ProjectId::new(),
-            ..room
-        };
-        let key = SourceLookupKey::from_address(room, &address).unwrap();
-        index.change(first, room, change(1, true));
-        index.change(second, room, change(2, true));
-        index.source_changed(SourceLookupKey {
-            room: other_project_room,
-            ..key
-        });
-        index.source_changed(SourceLookupKey {
-            kind: TrackKind::Video,
-            ..key
-        });
-        assert!(index.wake_queue.is_empty());
-        for _ in 0..2 {
-            index.source_changed(key);
-        }
-        assert_eq!(index.wake_queue.len(), 1);
-        assert!(index.wake_again.contains(index.wake_queue.front().unwrap()));
-        assert_eq!(index.by_source.values().next().unwrap().len(), 2);
-        let (project, selector) = index.by_owner[&(first, 1)].project_selector();
-        assert_eq!(project, room.project);
-        assert_eq!(selector.room.literal(), Some(room.room));
-        assert_eq!(selector.participant.literal(), Some(key.participant));
-        assert_eq!(selector.kind.literal(), Some(key.kind));
-        assert_eq!(selector.track.literal(), Some(key.track_id));
-
-        index.change(first, room, change(1, false));
-        assert_eq!(index.by_source.values().next().unwrap().len(), 1);
-        index.remove_connection(second);
-        assert!(index.by_source.is_empty());
-        assert!(index.by_owner.is_empty());
     }
 }
