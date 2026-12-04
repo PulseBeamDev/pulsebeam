@@ -156,13 +156,13 @@ impl TrackLifecycleStager {
         &mut self,
         shard: ShardId,
         publication_id: PublicationKey,
-        origin: ConnectionId,
+        origin: Option<ConnectionId>,
     ) {
         self.update(
             shard,
             ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
-                origin: Some(origin),
+                origin,
             },
         );
     }
@@ -1655,7 +1655,13 @@ impl TrackLifecycle {
         });
         self.reconcile_link_endpoint(identity, origin.shard, feedback, stager);
 
-        stager.install_publication(origin.shard, identity.publication_id, origin.connection);
+        if !origin_was_resident {
+            stager.install_publication(
+                origin.shard,
+                identity.publication_id,
+                Some(origin.connection),
+            );
+        }
         stager.receivers(
             origin.shard,
             ReceiverUpdate {
@@ -1734,11 +1740,9 @@ impl TrackLifecycle {
                 active.contains(&shard)
             );
 
-            stager.install_publication(
-                shard,
-                identity.publication_id,
-                desired.track.meta().connection_id,
-            );
+            if !destination.resident {
+                stager.install_publication(shard, identity.publication_id, None);
+            }
             stager.receivers(
                 shard,
                 ReceiverUpdate {
@@ -2806,11 +2810,7 @@ mod tests {
         assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![
-                OpKind::Subscribed,
-                OpKind::InsertRuntime,
-                OpKind::ReceiverChanges,
-            ]
+            vec![OpKind::Subscribed, OpKind::ReceiverChanges]
         );
         assert_eq!(
             receiver_updates_on(&outcome, 1),
@@ -2834,6 +2834,7 @@ mod tests {
         assert_eq!(demand_changes(&outcome), [true]);
         let unchanged = lifecycle.reconcile(identity, &registry, Instant::now());
         assert!(demand_changes(&unchanged).is_empty());
+        assert!(!op_kinds(&unchanged).contains(&OpKind::InsertRuntime));
         let inactive = lifecycle.deactivate(
             room(1),
             participant(1),
@@ -3005,7 +3006,6 @@ mod tests {
             vec![
                 OpKind::Unsubscribed,
                 OpKind::WithdrawWorkerMedia,
-                OpKind::InsertRuntime,
                 OpKind::WithdrawReceivers,
             ]
         );

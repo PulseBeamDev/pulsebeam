@@ -3824,19 +3824,11 @@ impl ControllerActor {
                     self.stage_receiver_update_at(shard, outcome.generation, update);
                 }
                 TrackLifecycleOperation::InstallFeedback { shard, target } => {
-                    if let Some(route) = self
-                        .links
-                        .as_mut()
-                        .and_then(|links| links.local_feedback(target))
+                    if let (Some(links), Some(writer)) =
+                        (self.links.as_mut(), self.updates.get_mut(shard.index()))
                     {
-                        self.stage_update_at(
-                            shard,
-                            outcome.generation,
-                            crate::shard_update::ShardUpdateOp::InstallLocalFeedback {
-                                publication: target.publication,
-                                route,
-                            },
-                        );
+                        links.stage_local_feedback(target, outcome.generation, writer);
+                        self.mark_update_touched(shard);
                     }
                 }
                 TrackLifecycleOperation::ParticipantEffect {
@@ -3975,31 +3967,13 @@ impl ControllerActor {
     }
 
     fn stage_link_endpoint(&mut self, generation: u64, change: super::link::EndpointChange) {
-        use super::link::EndpointChange;
-        use crate::shard_update::ShardUpdateOp;
         let shard = change.shard();
-        let (Some(links), Some(update)) =
+        let (Some(links), Some(writer)) =
             (self.links.as_mut(), self.updates.get_mut(shard.index()))
         else {
             return;
         };
-        match change {
-            EndpointChange::Install(endpoint) => {
-                links.register_endpoint(endpoint, |address, action| {
-                    update.stage(generation, ShardUpdateOp::InstallRoute { address, action });
-                    update.stage_cutoff(generation)
-                })
-            }
-            EndpointChange::Withdraw(endpoint) => {
-                links.withdraw_endpoint(endpoint, |address, bindings, reverse| {
-                    update.stage(generation, ShardUpdateOp::RetireRoute { address });
-                    if let Some(reverse) = reverse {
-                        update.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
-                    }
-                    update.stage_link_cutoff(generation, bindings)
-                })
-            }
-        }
+        links.stage_endpoint_change(change, generation, writer);
         self.mark_update_touched(shard);
     }
 

@@ -12,7 +12,8 @@ use crate::route::fabric::local::Emission;
 use crate::route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
-    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, TrackRouteAction,
+    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp, ShardUpdateWriter,
+    TrackRouteAction,
 };
 pub(super) mod wan;
 
@@ -448,6 +449,31 @@ impl Links {
         destinations
     }
 
+    pub(super) fn stage_endpoint_change(
+        &mut self,
+        change: EndpointChange,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) {
+        match change {
+            EndpointChange::Install(endpoint) => {
+                self.register_endpoint(endpoint, |address, action| {
+                    writer.stage(generation, ShardUpdateOp::InstallRoute { address, action });
+                    writer.stage_cutoff(generation)
+                });
+            }
+            EndpointChange::Withdraw(endpoint) => {
+                self.withdraw_endpoint(endpoint, |address, bindings, reverse| {
+                    writer.stage(generation, ShardUpdateOp::RetireRoute { address });
+                    if let Some(reverse) = reverse {
+                        writer.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                    }
+                    writer.stage_link_cutoff(generation, bindings)
+                });
+            }
+        }
+    }
+
     pub(super) fn register_endpoint(
         &mut self,
         endpoint: Endpoint,
@@ -488,15 +514,26 @@ impl Links {
         );
     }
 
-    pub(super) fn local_feedback(&mut self, endpoint: Endpoint) -> Option<CompiledRoute> {
-        if endpoint.role != EndpointRole::Feedback {
-            return None;
+    pub(super) fn stage_local_feedback(
+        &mut self,
+        endpoint: Endpoint,
+        generation: u64,
+        writer: &mut ShardUpdateWriter,
+    ) {
+        if endpoint.role == EndpointRole::Feedback
+            && let Some(&address) = self.endpoints.get(&endpoint)
+        {
+            writer.stage(
+                generation,
+                ShardUpdateOp::InstallLocalFeedback {
+                    publication: endpoint.publication,
+                    route: self.compile(address),
+                },
+            );
         }
-        let address = *self.endpoints.get(&endpoint)?;
-        Some(self.compile(address))
     }
 
-    pub(super) fn withdraw_endpoint(
+    fn withdraw_endpoint(
         &mut self,
         endpoint: Endpoint,
         stage: impl FnOnce(
@@ -1078,20 +1115,28 @@ mod tests {
                 .fixture_publication(crate::entity::TrackKind::Video, name),
             role: EndpointRole::Feedback,
         };
-        let register = |links: &mut Links, endpoint| {
-            let (ready, ack) = oneshot::channel();
-            links.register_endpoint(endpoint, |_, _| ack);
-            ready.send(()).unwrap();
+        let stage = |links: &mut Links, change: EndpointChange| {
+            let (mut writer, mut updates) = crate::shard_update::new_shard_update(change.shard());
+            links.stage_endpoint_change(change, 1, &mut writer);
+            assert_eq!(writer.publish(), Some(1));
+            updates.try_recv().unwrap()
+        };
+        let register = |links: &mut Links, endpoint: Endpoint| {
+            let mut staged = stage(links, EndpointChange::Install(endpoint));
+            let address = links.endpoints[&endpoint];
+            assert!(matches!(staged.lifecycle.as_slice(),
+                [ShardUpdateOp::InstallRoute { address: held, action: TrackRouteAction::Reverse { publication_id } }]
+                if *held == address && *publication_id == endpoint.publication));
+            staged.cutoff_acks.pop().unwrap().send(()).unwrap();
             links.reap();
-            links.endpoints[&endpoint]
+            address
         };
         let original = endpoint("camera");
         let initial = register(&mut links, original);
-        let (retired, cutoff) = oneshot::channel();
-        links.withdraw_endpoint(original, |address, _, _| {
-            assert_eq!(address, initial);
-            cutoff
-        });
+        let mut staged = stage(&mut links, EndpointChange::Withdraw(original));
+        assert!(matches!(staged.lifecycle.as_slice(),
+            [ShardUpdateOp::RetireRoute { address }] if *address == initial));
+        let retired = staged.cutoff_acks.pop().unwrap();
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
         let premature = register(&mut links, endpoint("screen"));
         assert_ne!(premature.route.slot(), initial.route.slot());
