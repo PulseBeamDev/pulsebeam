@@ -7,6 +7,7 @@ use pulsebeam_queue as mailbox;
 use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
+use crate::route::fabric::{WorkerMediaCutoff, WorkerMediaOwner};
 use crate::shard_update::{ShardUpdate, ShardUpdateOp, TransportCutoff};
 
 use super::core::ShardExecution;
@@ -33,6 +34,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
+    media: Vec<(WorkerMediaCutoff, WorkerMediaOwner)>,
     quic: Option<oneshot::Receiver<()>>,
 }
 
@@ -221,7 +223,27 @@ impl ShardUpdateApplication {
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
             }
-            if !delta.cutoff_acks.is_empty() || !delta.transport_cutoffs.is_empty() {
+            let media = delta
+                .lifecycle
+                .iter()
+                .filter_map(|op| {
+                    let (retirement, owner) = match op {
+                        ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
+                            (retirement, WorkerMediaOwner::Sender)
+                        }
+                        ShardUpdateOp::RetireWorkerMediaReceiver(retirement) => {
+                            (retirement, WorkerMediaOwner::Receiver)
+                        }
+                        _ => return None,
+                    };
+                    (!retirement.cutoff.is_live() && !retirement.cutoff.owner_drained(owner))
+                        .then(|| (retirement.cutoff.clone(), owner))
+                })
+                .collect::<Vec<_>>();
+            if !delta.cutoff_acks.is_empty()
+                || !delta.transport_cutoffs.is_empty()
+                || !media.is_empty()
+            {
                 execution.fence_udp_writes();
                 let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
@@ -229,6 +251,7 @@ impl ShardUpdateApplication {
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
+                    media,
                     quic,
                 });
                 if execution.finish_registered_udp_cutoff()
@@ -256,6 +279,9 @@ impl ShardUpdateApplication {
             }
         }
         if let Some(cutoff) = self.pending_cutoff.take() {
+            for (lifetime, owner) in cutoff.media {
+                lifetime.confirm_owner_drained(owner);
+            }
             for reply in cutoff.replies {
                 let _ = reply.send(());
             }
@@ -382,6 +408,8 @@ mod tests {
                         1,
                     ),
                 };
+                let media = WorkerMediaCutoff::default();
+                media.fence();
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
@@ -389,6 +417,7 @@ mod tests {
                     wake: Default::default(),
                     replies: vec![reply],
                     transports: vec![TransportCutoff { target, applied }],
+                    media: vec![(media.clone(), WorkerMediaOwner::Receiver)],
                     quic: None,
                 });
 
@@ -399,6 +428,7 @@ mod tests {
                 ));
                 stopped_first.cancel();
                 assert!(!updates.finish_cutoff(|held| held == target));
+                assert!(!media.owner_drained(WorkerMediaOwner::Receiver));
                 assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
                 let signal = std::sync::Arc::new(Signal(AtomicBool::new(false)));
                 let waker = Waker::from(signal.clone());
@@ -416,6 +446,8 @@ mod tests {
                 assert!(updates.finish_cutoff(|held| held == target));
                 assert_eq!(result.try_recv(), Ok(()));
                 assert_eq!(retired.try_recv(), Ok(target));
+                assert!(media.owner_drained(WorkerMediaOwner::Receiver));
+                assert!(!media.owner_drained(WorkerMediaOwner::Sender));
             },
         );
     }

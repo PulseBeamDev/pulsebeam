@@ -8100,6 +8100,65 @@ mod wrong_owner_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn worker_media_withdrawal_confirms_only_its_side_after_output_drains() {
+        use crate::route::fabric::{
+            WorkerMediaCutoff, WorkerMediaOwner, WorkerMediaRelation, WorkerMediaRetirement,
+        };
+        use crate::shard::updates::QuicUpdate;
+        use crate::shard_update::ShardUpdateOp;
+
+        let origin = ShardId::new(0);
+        let destination = ShardId::new(1);
+        let (mut writer, update_rx) = crate::shard_update::new_shard_update(destination);
+        let mut core = ShardCore::new(
+            destination,
+            4,
+            1,
+            WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+            update_rx,
+        );
+        let publication = crate::entity::ConnectionId::new()
+            .fixture_publication(crate::entity::TrackKind::Audio, "retired");
+        let cutoff = WorkerMediaCutoff::default();
+        let replacement = WorkerMediaCutoff::default();
+        cutoff.fence();
+        writer.stage(
+            1,
+            ShardUpdateOp::RetireWorkerMediaReceiver(WorkerMediaRetirement {
+                binding: WorkerMediaRelation {
+                    destination,
+                    publication,
+                    origin,
+                    incarnation: std::num::NonZeroU64::MIN,
+                },
+                replica: None,
+                cutoff: cutoff.clone(),
+            }),
+        );
+        assert_eq!(writer.publish(), Some(1));
+        let (drained, receipt) = pulsebeam_runtime::sync::oneshot::channel();
+        let mut receipt = Some(receipt);
+        assert_eq!(
+            core.apply_updates_with_retirement(1, |event| {
+                assert!(matches!(event, QuicUpdate::FenceOutput));
+                receipt.take()
+            }),
+            1
+        );
+        assert!(!cutoff.owner_drained(WorkerMediaOwner::Receiver));
+        assert!(
+            futures_lite::future::poll_once(core.update_readable())
+                .await
+                .is_none()
+        );
+        drained.send(()).unwrap();
+        assert_eq!(core.apply_updates(1), 0);
+        assert!(cutoff.owner_drained(WorkerMediaOwner::Receiver));
+        assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
+        assert!(!replacement.owner_drained(WorkerMediaOwner::Receiver));
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn route_retirement_waits_for_all_receiver_withdrawals() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);

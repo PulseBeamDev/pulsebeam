@@ -1,6 +1,8 @@
 use std::num::NonZeroU64;
 
-pub(crate) use pulsebeam_fabric::media::worker::MediaAdmission as WorkerMediaCutoff;
+pub(crate) use pulsebeam_fabric::media::worker::{
+    MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
+};
 
 use pulsebeam_fabric::media::{
     expectation,
@@ -31,12 +33,6 @@ pub(crate) struct WorkerMediaInstallReceipt {
     pub(crate) cutoff: WorkerMediaCutoff,
     pub(crate) side: WorkerMediaOwner,
     pub(crate) installed: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum WorkerMediaOwner {
-    Sender,
-    Receiver,
 }
 
 impl WorkerMediaInstallReceipt {

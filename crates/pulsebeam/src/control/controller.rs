@@ -3874,37 +3874,33 @@ impl ControllerActor {
         shard: ShardId,
         receipt: crate::route::fabric::WorkerMediaInstallReceipt,
     ) {
-        use crate::{route::fabric::WorkerMediaOwner, shard_update::ShardUpdateOp};
+        use crate::route::fabric::WorkerMediaOwner;
         let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
         if receipt.shard() != shard || !workers.accepts_install(&receipt) {
             return;
         }
-        let (owner, operation) = if receipt.installed {
+        if receipt.installed {
             if !matches!(receipt.side, WorkerMediaOwner::Sender) || receipt.cutoff.is_active() {
                 return;
             }
-            (
-                receipt.binding.destination,
-                workers.receiver_install(receipt.binding),
-            )
+            let Some(operation) = workers.receiver_install(receipt.binding) else {
+                return;
+            };
+            let generation = self.lifecycle.next_generation();
+            self.stage_update_at(receipt.binding.destination, generation, operation);
         } else {
             if matches!(receipt.side, WorkerMediaOwner::Sender) && receipt.cutoff.has_sender() {
                 return;
             }
-            (
-                receipt.binding.origin,
-                workers
-                    .rollback_pending(&receipt)
-                    .map(ShardUpdateOp::RetireWorkerMediaSender),
-            )
-        };
-        if let Some(operation) = operation {
+            let Some(retirement) = workers.rollback_pending(&receipt) else {
+                return;
+            };
             let generation = self.lifecycle.next_generation();
-            self.stage_update_at(owner, generation, operation);
-            self.publish_staged();
+            self.stage_worker_media_retirement(generation, retirement);
         }
+        self.publish_staged();
     }
 
     fn withdraw_worker_media(
@@ -3914,22 +3910,30 @@ impl ControllerActor {
         origin: ShardId,
         publication: PublicationKey,
     ) {
-        use crate::shard_update::ShardUpdateOp;
         let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
         for retirement in workers.retire(shard, origin, publication) {
-            self.stage_update_at(
-                origin,
-                generation,
-                ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
-            );
-            self.stage_update_at(
-                shard,
-                generation,
-                ShardUpdateOp::RetireWorkerMediaReceiver(retirement),
-            );
+            self.stage_worker_media_retirement(generation, retirement);
         }
+    }
+
+    fn stage_worker_media_retirement(
+        &mut self,
+        generation: u64,
+        retirement: crate::route::fabric::WorkerMediaRetirement,
+    ) {
+        use crate::shard_update::ShardUpdateOp;
+        self.stage_update_at(
+            retirement.binding.origin,
+            generation,
+            ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
+        );
+        self.stage_update_at(
+            retirement.binding.destination,
+            generation,
+            ShardUpdateOp::RetireWorkerMediaReceiver(retirement),
+        );
     }
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {

@@ -8,6 +8,21 @@ const SENDER: u8 = 1;
 const ACTIVE: u8 = 2;
 const FENCED: u8 = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaOwner {
+    Sender,
+    Receiver,
+}
+
+impl MediaOwner {
+    fn drained_bit(self) -> u8 {
+        match self {
+            Self::Sender => 1 << 2,
+            Self::Receiver => 1 << 3,
+        }
+    }
+}
+
 /// Installation state for one exact worker binding. The receiving owner may
 /// activate it only after the sending owner installs; a fence is irreversible.
 #[derive(Clone, Debug)]
@@ -51,19 +66,32 @@ impl MediaAdmission {
     }
 
     pub fn is_live(&self) -> bool {
-        self.0.load(Ordering::Acquire) != FENCED
+        self.0.load(Ordering::Acquire) < FENCED
     }
 
     pub fn fence(&self) {
-        self.0.store(FENCED, Ordering::Release);
+        self.0.fetch_or(FENCED, Ordering::AcqRel);
     }
 
     pub fn fence_pending(&self) -> bool {
         self.0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current != ACTIVE).then_some(FENCED)
+                (current != ACTIVE).then_some(current | FENCED)
             })
             .is_ok()
+    }
+
+    pub fn owner_drained(&self, owner: MediaOwner) -> bool {
+        self.0.load(Ordering::Acquire) & owner.drained_bit() != 0
+    }
+
+    /// Called by the exact owner after its withdrawal and physical output fence.
+    pub fn confirm_owner_drained(&self, owner: MediaOwner) {
+        let _ = self
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current >= FENCED).then_some(current | owner.drained_bit())
+            });
     }
 
     pub fn same_lifetime(&self, other: &Self) -> bool {
@@ -90,8 +118,17 @@ mod tests {
         assert!(!sender.sender_installed());
         assert!(!binding.receiver_installed());
         assert!(!sender.is_active());
+        binding.confirm_owner_drained(MediaOwner::Sender);
+        assert!(sender.owner_drained(MediaOwner::Sender));
+        assert!(!sender.owner_drained(MediaOwner::Receiver));
+        sender.fence();
+        assert!(binding.owner_drained(MediaOwner::Sender));
+        assert!(!binding.is_live());
         let replacement = MediaAdmission::default();
         assert!(!binding.same_lifetime(&replacement));
+        replacement.confirm_owner_drained(MediaOwner::Receiver);
+        assert!(!replacement.owner_drained(MediaOwner::Receiver));
+        assert!(!replacement.owner_drained(MediaOwner::Sender));
         assert!(replacement.sender_installed());
         assert!(replacement.fence_pending());
         assert!(!replacement.receiver_installed());

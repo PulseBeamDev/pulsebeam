@@ -25,7 +25,7 @@ use super::{
 
 mod admission;
 mod ingress;
-pub use admission::MediaAdmission;
+pub use admission::{MediaAdmission, MediaOwner};
 pub use ingress::{
     FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, OrderedRepairImage,
     PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica,
