@@ -44,9 +44,14 @@ struct Binding {
     emission: Emission,
 }
 
+pub(super) struct MediaHolder {
+    pub(super) relation: WorkerMediaRelation,
+    pub(super) cutoff: WorkerMediaCutoff,
+}
+
 #[derive(Default)]
 struct PublisherHolders {
-    lifetimes: HashMap<WorkerMediaBindingId, WorkerMediaCutoff>,
+    lifetimes: HashMap<WorkerMediaBindingId, MediaHolder>,
     retry_desired: bool,
 }
 
@@ -134,7 +139,13 @@ impl FabricWorkers {
             cutoff: WorkerMediaCutoff::default(),
             prepared,
         };
-        self.reserve_holder(publisher, control.cutoff.clone())?;
+        self.reserve_holder(
+            publisher,
+            MediaHolder {
+                relation: binding,
+                cutoff: control.cutoff.clone(),
+            },
+        )?;
         if let (Some(key), Some(route)) = (group, &route) {
             let group = self.groups.entry(key).or_insert_with(|| Group {
                 route: route.clone(),
@@ -168,15 +179,16 @@ impl FabricWorkers {
         self
     }
 
-    fn reserve_holder(&mut self, publisher: ConnectionId, cutoff: WorkerMediaCutoff) -> Option<()> {
+    fn reserve_holder(&mut self, publisher: ConnectionId, holder: MediaHolder) -> Option<()> {
+        let id = holder.cutoff.id();
         if let Some(holders) = self.holders.get_mut(&publisher) {
             holders.lifetimes.try_reserve(1).ok()?;
-            holders.lifetimes.insert(cutoff.id(), cutoff);
+            holders.lifetimes.insert(id, holder);
         } else {
             self.holders.try_reserve(1).ok()?;
             let mut holders = PublisherHolders::default();
             holders.lifetimes.try_reserve(1).ok()?;
-            holders.lifetimes.insert(cutoff.id(), cutoff);
+            holders.lifetimes.insert(id, holder);
             self.holders.insert(publisher, holders);
         }
         Some(())
@@ -185,7 +197,7 @@ impl FabricWorkers {
     pub(super) fn holders(
         &self,
         publisher: ConnectionId,
-    ) -> Option<&HashMap<WorkerMediaBindingId, WorkerMediaCutoff>> {
+    ) -> Option<&HashMap<WorkerMediaBindingId, MediaHolder>> {
         self.holders
             .get(&publisher)
             .map(|holders| &holders.lifetimes)
@@ -207,9 +219,16 @@ impl FabricWorkers {
             return false;
         };
         let holders = entry.get_mut();
-        if holders.lifetimes.remove(&retired.cutoff.id()).is_none() {
+        if holders
+            .lifetimes
+            .get(&retired.cutoff.id())
+            .is_none_or(|holder| {
+                holder.relation != retired.binding || !holder.cutoff.same_lifetime(&retired.cutoff)
+            })
+        {
             return false;
         }
+        holders.lifetimes.remove(&retired.cutoff.id());
         let retry = std::mem::take(&mut holders.retry_desired);
         if holders.lifetimes.is_empty() {
             entry.remove();
@@ -376,7 +395,7 @@ mod tests {
         let holders = workers.holders(publisher).unwrap();
         assert_eq!(holders.len(), 1);
         let next_holder = holders.get(&next.cutoff.id()).unwrap();
-        assert!(next_holder.same_lifetime(&next.cutoff));
-        assert!(!next_holder.is_drained());
+        assert!(next_holder.cutoff.same_lifetime(&next.cutoff));
+        assert!(!next_holder.cutoff.is_drained());
     }
 }

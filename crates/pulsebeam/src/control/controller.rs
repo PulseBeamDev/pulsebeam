@@ -7878,14 +7878,14 @@ mod replacement_tests {
         }
 
         let now = pulsebeam_runtime::time::Instant::now();
-        let (mut actor, _commands) = actor_with_receivers(2);
-        actor.core = ControllerCore::with_shards(2, 4, RoomPartitionPlacement::Balanced);
+        let (mut actor, _commands) = actor_with_receivers(3);
+        actor.core = ControllerCore::with_shards(3, 4, RoomPartitionPlacement::Balanced);
         actor.negotiator = Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
             "127.0.0.1:6000".parse().unwrap(),
         )]);
         actor.updates.clear();
         let mut shards = Vec::new();
-        for index in 0..2 {
+        for index in 0..3 {
             let shard = ShardId::new(index);
             let (writer, updates) = new_shard_update(shard);
             actor.updates.push(writer);
@@ -8368,6 +8368,22 @@ mod replacement_tests {
             Err(ownership::Error::InvalidTransition)
         );
 
+        let remote = ShardId::new(1);
+        let publication_id =
+            connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
+        let generation = actor.lifecycle.next_generation();
+        actor.stage_publication_lifecycle(
+            remote,
+            generation,
+            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
+                publication_id,
+                origin: None,
+            },
+            Some(connection),
+        );
+        actor.publish_staged();
+        assert_eq!(shards[1].apply_updates(1), 1);
+
         let (bytes, acks) = actor
             .begin_native_delete(
                 DeleteNative {
@@ -8379,8 +8395,8 @@ mod replacement_tests {
             .unwrap();
         assert_eq!(
             acks.len(),
-            3,
-            "two prior shard fences plus delayed incarnation"
+            4,
+            "three prior shard fences plus delayed incarnation"
         );
         let (reply, mut response) = oneshot::channel();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
@@ -8446,6 +8462,14 @@ mod replacement_tests {
             .finish_retirement(&old_ticket, incarnation, true, now);
         actor.ownership.retire(&old_ticket, now);
         assert!(actor.ownership.has_incarnation(incarnation));
+        let generation = actor.lifecycle.next_generation();
+        actor.stage_publication_lifecycle(
+            remote,
+            generation,
+            crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
+            Some(connection),
+        );
+        actor.publish_staged();
         actor.ownership.queue_retirement(incarnation);
         actor.deletion_bytes = PENDING_NATIVE_DELETE_BYTES;
         actor.advance_incarnation_cutoffs();
@@ -8457,7 +8481,12 @@ mod replacement_tests {
         actor.advance_incarnation_cutoffs();
         assert!(actor.deletion_bytes > 0);
         assert!(actor.ownership.next_retirement().is_none());
-        assert_eq!(shards[1].apply_updates(1), 1);
+        assert_eq!(
+            shards[2].apply_updates(1),
+            0,
+            "a shard with no issued permit is not a cutoff owner"
+        );
+        assert_eq!(shards[0].apply_updates(1), 1);
         pulsebeam_runtime::task::yield_now().await;
         assert!(matches!(
             actor.deletion_rx.try_recv(),
@@ -8466,14 +8495,15 @@ mod replacement_tests {
         actor.advance_materializations();
         assert!(
             actor.command_backlog.is_empty(),
-            "the dependent shard fence cannot replace the predecessor's transport receipt"
+            "transport retirement cannot replace an earlier remote withdrawal's drain"
         );
         assert_eq!(shards[1].participant_count(), 1);
         assert!(matches!(
             next_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(shards[0].apply_updates(1), 1);
+        assert_eq!(shards[1].apply_updates(1), 1);
+        assert_eq!(shards[1].apply_updates(1), 1);
         let completed = actor.deletion_rx.recv().await.unwrap();
         let (ticket, predecessor, generation) = completed.ownership.as_ref().unwrap().binding();
         assert_eq!(ticket, &old_ticket);
@@ -9039,6 +9069,14 @@ mod replacement_tests {
             assert!(actor.current_incarnation(http_participant, http_connection));
             assert_eq!(actor.core.registry.catalog_version(), catalog_version);
 
+            let owner = actor
+                .core
+                .registry
+                .get_connection(http_connection)
+                .unwrap()
+                .1
+                .shard_id
+                .index();
             let mut deleting =
                 Box::pin(app.oneshot(mutation("DELETE", &claim_token, http_connection, None)));
             let command = pulsebeam_runtime::select! {
@@ -9052,14 +9090,18 @@ mod replacement_tests {
                     .await
                     .is_none()
             );
-            while shards[0].apply_updates(64) != 0 {}
+            while shards[owner].apply_updates(64) != 0 {}
             pulsebeam_runtime::task::yield_now().await;
             assert!(
                 futures_lite::future::poll_once(&mut deleting)
                     .await
                     .is_none()
             );
-            while shards[1].apply_updates(64) != 0 {}
+            for (index, shard) in shards.iter_mut().enumerate() {
+                if index != owner {
+                    while shard.apply_updates(64) != 0 {}
+                }
+            }
             assert_eq!(deleting.await.unwrap().status(), StatusCode::NO_CONTENT);
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);

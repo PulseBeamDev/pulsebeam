@@ -7,7 +7,7 @@ use super::{
 use crate::{
     id::ShardId,
     log,
-    route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff},
+    route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff, WorkerMediaOwner},
     shard::worker::RtcPredecessor,
     shard_update::{PublicationResidence, ShardUpdate, ShardUpdateWriter},
 };
@@ -109,12 +109,44 @@ struct IssuedCutoff {
     receipt: AppliedReceipt,
 }
 
-async fn finish_batch(
-    stamp: BatchStamp,
-    mut issued: Vec<IssuedCutoff>,
+#[derive(Default)]
+struct HolderProofs {
     media: Vec<WorkerMediaCutoff>,
     ordered: Vec<OrderedReceiverPermit>,
     publications: Vec<PublicationResidence>,
+}
+
+impl HolderProofs {
+    fn retained_bytes(&self) -> usize {
+        self.media
+            .capacity()
+            .saturating_mul(std::mem::size_of::<WorkerMediaCutoff>())
+            .saturating_add(
+                self.ordered
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<OrderedReceiverPermit>()),
+            )
+            .saturating_add(
+                self.publications
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PublicationResidence>()),
+            )
+    }
+
+    fn is_drained(&self) -> bool {
+        self.media.iter().all(WorkerMediaCutoff::is_drained)
+            && self.ordered.iter().all(OrderedReceiverPermit::is_drained)
+            && self
+                .publications
+                .iter()
+                .all(PublicationResidence::is_drained)
+    }
+}
+
+async fn finish_batch(
+    stamp: BatchStamp,
+    mut issued: Vec<IssuedCutoff>,
+    proofs: HolderProofs,
 ) -> Completion {
     let mut success = true;
     while let Some(IssuedCutoff {
@@ -131,9 +163,7 @@ async fn finish_batch(
             shard = key.shard.index(), generation = key.stamp.generation, accepted);
         success &= accepted;
     }
-    success &= media.iter().all(WorkerMediaCutoff::is_drained);
-    success &= ordered.iter().all(OrderedReceiverPermit::is_drained);
-    success &= publications.iter().all(PublicationResidence::is_drained);
+    success &= proofs.is_drained();
     let Stamp {
         ticket,
         incarnation,
@@ -162,22 +192,75 @@ impl Completion {
 }
 
 impl ControllerActor {
+    fn snapshot_holders(&self, incarnation: Incarnation) -> Option<(Vec<ShardId>, HolderProofs)> {
+        let media = self
+            .fabric_workers
+            .as_ref()
+            .and_then(|workers| workers.holders(incarnation.connection));
+        let ordered = self.ordered_holders.holders(incarnation.connection);
+        let publications = self.publication_holders.holders(incarnation.connection);
+        let media_count = media.map_or(0, std::collections::HashMap::len);
+        let ordered_count = ordered.map_or(0, std::collections::HashMap::len);
+        let publication_count = publications.map_or(0, std::collections::HashMap::len);
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(
+                1usize
+                    .saturating_add(media_count.saturating_mul(2))
+                    .saturating_add(ordered_count)
+                    .saturating_add(publication_count),
+            )
+            .ok()?;
+        let mut proofs = HolderProofs::default();
+        proofs.media.try_reserve_exact(media_count).ok()?;
+        proofs.ordered.try_reserve_exact(ordered_count).ok()?;
+        proofs
+            .publications
+            .try_reserve_exact(publication_count)
+            .ok()?;
+        shards.push(incarnation.transport.shard());
+        for holder in media.into_iter().flat_map(|holders| holders.values()) {
+            if holder.cutoff.is_drained() {
+                continue;
+            }
+            proofs.media.push(holder.cutoff.clone());
+            if !holder.cutoff.owner_drained(WorkerMediaOwner::Sender) {
+                shards.push(holder.relation.origin);
+            }
+            if !holder.cutoff.owner_drained(WorkerMediaOwner::Receiver) {
+                shards.push(holder.relation.destination);
+            }
+        }
+        for permit in ordered
+            .into_iter()
+            .flat_map(|holders| holders.values())
+            .filter(|permit| !permit.is_drained())
+        {
+            shards.push(permit.target().binding.origin);
+            proofs.ordered.push(permit.clone());
+        }
+        for residence in publications
+            .into_iter()
+            .flat_map(|holders| holders.values())
+            .filter(|residence| !residence.is_drained())
+        {
+            shards.push(residence.holder.shard);
+            proofs.publications.push(residence.clone());
+        }
+        shards.sort_unstable_by_key(|shard| shard.index());
+        shards.dedup();
+        Some((shards, proofs))
+    }
+
     pub(super) fn advance_incarnation_cutoffs(&mut self) {
         for _ in 0..API_COMMAND_BUDGET {
             let Some((ticket, incarnation)) = self.ownership.next_retirement() else {
                 break;
             };
-            let holders = self
-                .fabric_workers
-                .as_ref()
-                .and_then(|workers| workers.holders(incarnation.connection));
-            let ordered_holders = self.ordered_holders.holders(incarnation.connection);
-            let publication_holders = self.publication_holders.holders(incarnation.connection);
-            let publication_count = publication_holders.map_or(0, std::collections::HashMap::len);
-            let media_count = holders.map_or(0, std::collections::HashMap::len);
-            let ordered_count = ordered_holders.map_or(0, std::collections::HashMap::len);
-            let bytes = self
-                .updates
+            let Some((shards, proofs)) = self.snapshot_holders(incarnation) else {
+                break;
+            };
+            let bytes = shards
                 .len()
                 .saturating_mul(
                     std::mem::size_of::<ShardUpdate>()
@@ -189,55 +272,18 @@ impl ControllerActor {
                 )
                 .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
                 .saturating_add(ticket.retained_bytes())
-                .saturating_add(
-                    media_count.saturating_mul(std::mem::size_of::<WorkerMediaCutoff>()),
-                )
-                .saturating_add(
-                    ordered_count.saturating_mul(std::mem::size_of::<OrderedReceiverPermit>()),
-                )
-                .saturating_add(
-                    publication_count.saturating_mul(std::mem::size_of::<PublicationResidence>()),
-                );
+                .saturating_add(std::mem::size_of::<HolderProofs>())
+                .saturating_add(proofs.retained_bytes());
             let mut issued = Vec::new();
-            let mut media = Vec::new();
-            let mut ordered = Vec::new();
-            let mut publications = Vec::new();
             if self.deletion_bytes.saturating_add(bytes) > PENDING_NATIVE_DELETE_BYTES
-                || self
-                    .updates
-                    .get(incarnation.transport.shard().index())
-                    .is_none()
-                || self.updates.iter().any(ShardUpdateWriter::is_closed)
-                || issued.try_reserve_exact(self.updates.len()).is_err()
-                || media.try_reserve_exact(media_count).is_err()
-                || ordered.try_reserve_exact(ordered_count).is_err()
-                || publications.try_reserve_exact(publication_count).is_err()
+                || shards.iter().any(|shard| {
+                    self.updates
+                        .get(shard.index())
+                        .is_none_or(ShardUpdateWriter::is_closed)
+                })
+                || issued.try_reserve_exact(shards.len()).is_err()
             {
                 break;
-            }
-            if let Some(holders) = holders {
-                media.extend(
-                    holders
-                        .values()
-                        .filter(|cutoff| !cutoff.is_drained())
-                        .cloned(),
-                );
-            }
-            if let Some(holders) = ordered_holders {
-                ordered.extend(
-                    holders
-                        .values()
-                        .filter(|permit| !permit.is_drained())
-                        .cloned(),
-                );
-            }
-            if let Some(holders) = publication_holders {
-                publications.extend(
-                    holders
-                        .values()
-                        .filter(|residence| !residence.is_drained())
-                        .cloned(),
-                );
             }
             self.ownership.start_retirement(&ticket);
             self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
@@ -248,11 +294,14 @@ impl ControllerActor {
                 incarnation,
                 generation,
             });
-            for (index, writer) in self.updates.iter_mut().enumerate() {
-                // The controller's writer table is indexed by the destination shard.
+            for shard in shards {
+                let index = shard.index();
+                let Some(writer) = self.updates.get_mut(index) else {
+                    pulsebeam_runtime::fatal!("ownership cutoff targeted an unconfigured shard");
+                };
                 let key = ShardCutoffKey {
                     stamp: stamp.clone(),
-                    shard: ShardId::new(index),
+                    shard,
                 };
                 let outstanding = AckSlot::issue(key.clone());
                 issued.push(IssuedCutoff {
@@ -270,7 +319,7 @@ impl ControllerActor {
             self.publish_staged();
             let completed = self.deletion_tx.clone();
             pulsebeam_runtime::task::spawn(async move {
-                let completion = finish_batch(stamp, issued, media, ordered, publications).await;
+                let completion = finish_batch(stamp, issued, proofs).await;
                 let _ = completed
                     .send(NativeDeletionCompletion {
                         bytes,
