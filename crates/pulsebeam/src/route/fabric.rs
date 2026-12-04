@@ -19,7 +19,7 @@ pub(crate) mod relay;
 /// in-process offers. No publishing or receiving shard handle crosses the lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerMediaRelation {
-    pub destination: NodeRouteAddress,
+    pub destination: ShardId,
     pub publication: PublicationKey,
     pub origin: ShardId,
     pub incarnation: NonZeroU64,
@@ -43,7 +43,7 @@ impl WorkerMediaInstallReceipt {
     pub(crate) fn shard(&self) -> ShardId {
         match self.side {
             WorkerMediaOwner::Sender => self.binding.origin,
-            WorkerMediaOwner::Receiver => self.binding.destination.shard(),
+            WorkerMediaOwner::Receiver => self.binding.destination,
         }
     }
 }

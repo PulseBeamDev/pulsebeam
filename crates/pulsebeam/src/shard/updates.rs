@@ -320,6 +320,7 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::RetireRoute { .. }
         | ShardUpdateOp::RetireWorkerMediaSender(_)
+        | ShardUpdateOp::RetireWorkerMediaReceiver(_)
         | ShardUpdateOp::RetireTransport { .. }
         | ShardUpdateOp::RemoveParticipant { .. }
         | ShardUpdateOp::RemoveTrackRuntime { .. } => LifecyclePhase::Retire,

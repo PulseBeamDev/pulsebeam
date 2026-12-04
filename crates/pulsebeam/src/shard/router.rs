@@ -441,7 +441,7 @@ impl Drop for PublisherHop {
 }
 
 struct WorkerMediaGroup {
-    bindings: BTreeMap<NodeRouteAddress, (WorkerMediaCutoff, WorkerMediaBinding)>,
+    bindings: BTreeMap<ShardId, (WorkerMediaCutoff, WorkerMediaBinding)>,
     remote: Option<Box<WorkerMediaSend>>,
 }
 
@@ -1025,6 +1025,30 @@ impl ShardRuntime {
         }
     }
 
+    pub(super) fn retire_worker_media_receiver(
+        &mut self,
+        retirement: &WorkerMediaRetirement,
+    ) -> Option<TrackHandle> {
+        if retirement.cutoff.is_live() {
+            return None;
+        }
+        let track = self.shard_fabric_track(retirement.binding)?;
+        let source = self
+            .tracks
+            .get(track)?
+            .media
+            .sources()
+            .iter()
+            .copied()
+            .find(|&source| {
+                self.fabric_sources.get(source).is_some_and(|source| matches!(&source.ingress,
+                FabricIngress::Shard { binding, cutoff, .. }
+                    if *binding == retirement.binding && cutoff.same_lifetime(&retirement.cutoff)
+            ))
+            })?;
+        self.retire_fabric_source(source).then_some(track)
+    }
+
     pub(super) fn register_ordered_receiver(
         &self,
         branch: FabricLocalBranch,
@@ -1209,13 +1233,10 @@ impl ShardRuntime {
     }
 
     fn shard_fabric_track(&self, binding: WorkerMediaRelation) -> Option<TrackHandle> {
-        if binding.origin == binding.destination.shard() {
+        if binding.destination != self.shard_id || binding.origin == self.shard_id {
             return None;
         }
-        let RouteAction::Forward { target } = self.routes.resolve(binding.destination)? else {
-            return None;
-        };
-        (self.publication_id(target) == Some(binding.publication)).then_some(target)
+        self.track_handle(binding.publication)
     }
 
     pub(super) fn shard_fabric_source(
@@ -1994,37 +2015,27 @@ impl ShardRuntime {
         address: NodeRouteAddress,
         mut changed: impl FnMut(TrackHandle, crate::entity::PublicationKey),
     ) {
-        self.fabric_sources.retain(|source, bound| {
-            match &mut bound.ingress {
-                FabricIngress::Shard { binding, .. } if binding.destination == address => {
-                    if let Some(track) = self.tracks.get_mut(bound.track) {
-                        track.media.remove_fabric(source);
-                        changed(bound.track, track.id);
-                    }
-                    return false;
+        for (_, bound) in &mut self.fabric_sources {
+            if let FabricIngress::Network {
+                children,
+                repairs,
+                media_repairs,
+                relays,
+                ..
+            } = &mut bound.ingress
+            {
+                let before = children.len();
+                children.retain(|child| child.spec.destination != address);
+                repairs.retain(|repair| repair.child.destination != address);
+                media_repairs.retain(|repair| repair.child.parent.destination != address);
+                relays.retire_input(address);
+                if before != children.len()
+                    && let Some(track) = self.tracks.get(bound.track)
+                {
+                    changed(bound.track, track.id);
                 }
-                FabricIngress::Network {
-                    children,
-                    repairs,
-                    media_repairs,
-                    relays,
-                    ..
-                } => {
-                    let before = children.len();
-                    children.retain(|child| child.spec.destination != address);
-                    repairs.retain(|repair| repair.child.destination != address);
-                    media_repairs.retain(|repair| repair.child.parent.destination != address);
-                    relays.retire_input(address);
-                    if before != children.len()
-                        && let Some(track) = self.tracks.get(bound.track)
-                    {
-                        changed(bound.track, track.id);
-                    }
-                }
-                _ => {}
             }
-            true
-        });
+        }
     }
 
     pub(super) fn local_fabric_publication(
@@ -4629,13 +4640,9 @@ mod tests {
 
     #[test]
     fn ordered_readiness_requires_the_current_worker_port_and_incarnation() {
-        use crate::route::{
-            RouteId,
-            fabric::{ShardDataReady, ShardDataReceiver},
-        };
+        use crate::route::fabric::{ShardDataReady, ShardDataReceiver};
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
         let origin = ShardId::new(0);
-        let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 1), 1);
         let mut runtime = ShardRuntime::new(origin);
         let mut participants = SlotMap::<ParticipantHandle, ()>::with_key();
         let publisher = participants.insert(());
@@ -4645,7 +4652,7 @@ mod tests {
             .install_fabric_source(track, publisher, Emission::DATA, None, None)
             .unwrap();
         let binding = WorkerMediaRelation {
-            destination: address,
+            destination: ShardId::new(1),
             publication,
             origin,
             incarnation: runtime.fabric_incarnation(source).unwrap(),
@@ -5063,8 +5070,8 @@ mod tests {
     }
 
     #[test]
-    fn retiring_shard_route_removes_every_imported_encoding() {
-        use crate::route::{RouteId, fabric::RtpSourceEncoding};
+    fn retiring_a_worker_binding_removes_only_its_exact_imported_encoding() {
+        use crate::route::fabric::RtpSourceEncoding;
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
         let _rng = pulsebeam_runtime::rand::seeded_rng(1);
         let shard = ShardId::new(0);
@@ -5072,10 +5079,6 @@ mod tests {
         let receiver = SlotMap::<ParticipantHandle, ()>::with_key().insert(());
         let publication = publication_id(crate::entity::TrackKind::Video, "imported");
         let track = runtime.install_track(publication, None);
-        let route = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
-        runtime
-            .routes
-            .install_action(route, RouteAction::Forward { target: track });
         let plan = InstalledTrackPlan {
             local: vec![receiver],
             ..Default::default()
@@ -5086,7 +5089,7 @@ mod tests {
         let (mesh, _inboxes) = pulsebeam_fabric::media::worker::MediaMesh::new(workers, workers);
         let install = |runtime: &mut ShardRuntime, number: u32| {
             let binding = WorkerMediaRelation {
-                destination: route,
+                destination: shard,
                 publication,
                 origin: ShardId::new(1),
                 incarnation: NonZeroU64::new(u64::from(number)).unwrap(),
@@ -5117,17 +5120,27 @@ mod tests {
             assert_eq!(runtime.shard_fabric_source(binding), None);
             assert!(control.cutoff.receiver_installed());
             assert_eq!(runtime.shard_fabric_source(binding), Some(source));
-            (binding, source)
+            (
+                source,
+                WorkerMediaRetirement {
+                    binding,
+                    replica: Some(replica),
+                    cutoff: control.cutoff,
+                },
+            )
         };
-        let sources = [install(&mut runtime, 1), install(&mut runtime, 2)];
+        let (first, old) = install(&mut runtime, 1);
+        let (second, sibling) = install(&mut runtime, 2);
         assert!(runtime.fabric_source_for_track(track).is_none());
-        assert!(runtime.routes.retire(route));
-        runtime.retire_fabric_route(route, |_, _| {});
-        for (binding, source) in sources {
-            assert!(runtime.shard_fabric_source(binding).is_none());
-            assert!(runtime.fabric_incarnation(source).is_none());
-        }
-        assert!(runtime.tracks[track].media.sources().is_empty());
+        assert_eq!(runtime.retire_worker_media_receiver(&old), None);
+        old.cutoff.fence();
+        assert_eq!(runtime.retire_worker_media_receiver(&old), Some(track));
+        assert!(runtime.fabric_incarnation(first).is_none());
+        assert_eq!(runtime.shard_fabric_source(sibling.binding), Some(second));
+        let (next, replacement) = install(&mut runtime, 1);
+        assert_ne!(first, next);
+        assert_eq!(runtime.retire_worker_media_receiver(&old), None);
+        assert_eq!(runtime.shard_fabric_source(replacement.binding), Some(next));
     }
 
     #[test]

@@ -97,6 +97,7 @@ struct TrackDestination {
     placement: TrackPlacement,
     resident: bool,
     route_installed: bool,
+    worker_interest: Option<ShardId>,
 }
 
 impl TrackDestination {
@@ -105,6 +106,7 @@ impl TrackDestination {
             placement,
             resident: false,
             route_installed: false,
+            worker_interest: None,
         }
     }
 }
@@ -115,6 +117,11 @@ pub(super) enum TrackLifecycleOperation {
         encoding: Option<RtpSourceEncoding>,
         emission: Emission,
         policy: super::fabric_workers::MediaPolicy,
+    },
+    WithdrawWorkerMedia {
+        shard: ShardId,
+        origin: ShardId,
+        publication: PublicationKey,
     },
     Update {
         shard: ShardId,
@@ -1395,9 +1402,13 @@ impl TrackLifecycle {
                 if Some(shard) == origin {
                     track.requires_reverse_route()
                 } else {
-                    active_shards.contains(&shard)
+                    origin.is_none() && active_shards.contains(&shard)
                 },
-                "route residency must match origin semantics or active bindings"
+                "link routes exist for the local reverse leg or active WAN ingress"
+            );
+            debug_assert_eq!(
+                destination.worker_interest,
+                origin.filter(|&origin| shard != origin && active_shards.contains(&shard))
             );
         }
     }
@@ -1633,13 +1644,29 @@ impl TrackLifecycle {
 
         for (shard, destination) in destinations {
             let should_be_resident = candidate_shards.contains(&shard);
-            let should_have_route = active_shards.contains(&shard);
+            let active = active_shards.contains(&shard);
             if destination.resident && !should_be_resident {
                 self.stage_shard_withdrawal(shard, destination, stager);
-                self.set_destination_state(identity, shard, false, false);
+                self.clear_destination_state(identity, shard);
                 continue;
             }
-            if !destination.route_installed && should_have_route {
+            if let Some(origin) = desired.origin {
+                debug_assert!(!destination.route_installed);
+                if let Some(previous) = destination.worker_interest
+                    && (!active || previous != origin.shard)
+                {
+                    stager
+                        .operations
+                        .push(TrackLifecycleOperation::WithdrawWorkerMedia {
+                            shard,
+                            origin: previous,
+                            publication: identity.publication_id,
+                        });
+                }
+                self.set_worker_interest(identity, shard, active.then_some(origin.shard));
+                continue;
+            }
+            if !destination.route_installed && active {
                 stager.route_update(
                     shard,
                     ShardUpdateOp::InstallRoute {
@@ -1654,7 +1681,7 @@ impl TrackLifecycle {
                     }),
                 );
                 self.set_route_installed(identity, shard, true);
-            } else if destination.route_installed && !should_have_route {
+            } else if destination.route_installed && !active {
                 stager.update(
                     shard,
                     ShardUpdateOp::RetireRoute {
@@ -1781,7 +1808,10 @@ impl TrackLifecycle {
                 .get(&(identity, shard))
                 .copied()
                 .expect("candidate remote shard must have a reserved placement");
-            debug_assert_eq!(destination.route_installed, active.contains(&shard));
+            debug_assert_eq!(
+                destination.route_installed || destination.worker_interest.is_some(),
+                active.contains(&shard)
+            );
 
             self.stage_runtime_and_plan(
                 stager,
@@ -1801,7 +1831,7 @@ impl TrackLifecycle {
             };
             for (incarnation, encoding, emission) in data.into_iter().chain(rtp.clone()) {
                 let binding = crate::route::fabric::WorkerMediaRelation {
-                    destination: destination.placement.route,
+                    destination: shard,
                     publication: destination.placement.publication_id,
                     origin: origin.shard,
                     incarnation,
@@ -1891,6 +1921,15 @@ impl TrackLifecycle {
 
         // Stop publishing the view before retiring anything it references.
         stager.plan(shard, destination.placement.publication_id, None);
+        if let Some(origin) = destination.worker_interest {
+            stager
+                .operations
+                .push(TrackLifecycleOperation::WithdrawWorkerMedia {
+                    shard,
+                    origin,
+                    publication: destination.placement.publication_id,
+                });
+        }
         if destination.route_installed {
             stager.update(
                 shard,
@@ -2027,8 +2066,8 @@ impl TrackLifecycle {
                 self.stage_shard_withdrawal(shard, destination, stager);
             } else {
                 debug_assert!(
-                    !destination.route_installed,
-                    "reserved non-resident destination must not have an installed route"
+                    !destination.route_installed && destination.worker_interest.is_none(),
+                    "reserved non-resident destination must not own delivery"
                 );
             }
         }
@@ -2049,7 +2088,7 @@ impl TrackLifecycle {
 
         for (shard, destination) in unused {
             debug_assert!(!destination.resident);
-            debug_assert!(!destination.route_installed);
+            debug_assert!(!destination.route_installed && destination.worker_interest.is_none());
             let removed = self.placements.remove(&(identity, shard));
             debug_assert!(removed.is_some());
             self.allocator.release(destination.placement, now);
@@ -2120,19 +2159,28 @@ impl TrackLifecycle {
         clippy::expect_used,
         reason = "destination state is changed only for a placement reserved by this lifecycle"
     )]
-    fn set_destination_state(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        resident: bool,
-        route_installed: bool,
-    ) {
+    fn clear_destination_state(&mut self, identity: TrackAncestry, shard: ShardId) {
         let destination = self
             .placements
             .get_mut(&(identity, shard))
             .expect("track destination disappeared during reconciliation");
-        destination.resident = resident;
-        destination.route_installed = route_installed;
+        *destination = TrackDestination::reserved(destination.placement);
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "worker interest changes only for a reserved destination"
+    )]
+    fn set_worker_interest(
+        &mut self,
+        identity: TrackAncestry,
+        shard: ShardId,
+        interested: Option<ShardId>,
+    ) {
+        self.placements
+            .get_mut(&(identity, shard))
+            .expect("track destination disappeared during reconciliation")
+            .worker_interest = interested;
     }
 }
 
@@ -2165,6 +2213,7 @@ mod tests {
         InstallForward,
         InstallReverse,
         RetireRoute,
+        WithdrawWorkerMedia,
         InsertRuntime,
         RemoveRuntime,
         PlanSet,
@@ -2288,6 +2337,9 @@ mod tests {
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
                     _ => {}
                 },
+                TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
+                    kinds.push(OpKind::WithdrawWorkerMedia)
+                }
                 TrackLifecycleOperation::MediaRelation { .. } => {}
             }
         }
@@ -2321,6 +2373,11 @@ mod tests {
                             OpKind::PlanClear
                         });
                     }
+                }
+                TrackLifecycleOperation::WithdrawWorkerMedia { shard: held, .. }
+                    if *held == shard =>
+                {
+                    kinds.push(OpKind::WithdrawWorkerMedia)
                 }
                 TrackLifecycleOperation::Update {
                     shard: held, op, ..
@@ -2514,9 +2571,10 @@ mod tests {
                     destination.resident, has_candidate,
                     "remote runtime residency must exactly match candidate state"
                 );
+                assert!(!destination.route_installed);
                 assert_eq!(
-                    destination.route_installed, has_binding,
-                    "remote forward-route residency must exactly match active binding state"
+                    destination.worker_interest,
+                    has_binding.then_some(origin.shard)
                 );
             }
         }
@@ -2762,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_activation_installs_forward_route_before_publishing_remote_plan() {
+    fn remote_activation_records_worker_interest_without_a_forward_route() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -2785,19 +2843,12 @@ mod tests {
 
         let remote = destination(&lifecycle, identity, 1);
         assert!(remote.resident);
-        assert!(remote.route_installed);
-        assert_eq!(
-            forward_install_on(&outcome, 1),
-            Some((remote.placement.route, remote.placement.publication_id))
-        );
+        assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
+        assert!(!remote.route_installed);
+        assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![
-                OpKind::Subscribed,
-                OpKind::InstallForward,
-                OpKind::InsertRuntime,
-                OpKind::PlanSet,
-            ]
+            vec![OpKind::Subscribed, OpKind::InsertRuntime, OpKind::PlanSet,]
         );
         assert_eq!(
             plan_updates_on(&outcome, 1),
@@ -2846,10 +2897,7 @@ mod tests {
                         binding, emission, ..
                     } => {
                         assert_eq!(emission.profile(), Profile::Opus);
-                        Some([
-                            (binding.destination.shard(), *binding),
-                            (binding.origin, *binding),
-                        ])
+                        Some([(binding.destination, *binding), (binding.origin, *binding)])
                     }
                     _ => None,
                 })
@@ -2900,7 +2948,7 @@ mod tests {
             ))
         );
         let binding = crate::route::fabric::WorkerMediaRelation {
-            destination: destination(&lifecycle, identity, 1).placement.route,
+            destination: ShardId::new(1),
             publication: identity.publication_id,
             origin: ShardId::new(0),
             incarnation,
@@ -2969,7 +3017,7 @@ mod tests {
             operations_on(&outcome, 1),
             vec![
                 OpKind::Unsubscribed,
-                OpKind::RetireRoute,
+                OpKind::WithdrawWorkerMedia,
                 OpKind::InsertRuntime,
                 OpKind::PlanSet,
             ]
@@ -3289,7 +3337,7 @@ mod tests {
                 OpKind::Unsubscribed,
                 OpKind::CandidateRemoved,
                 OpKind::PlanClear,
-                OpKind::RetireRoute,
+                OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
         );
@@ -3338,7 +3386,7 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert!(!operations_on(&first_remove, 1).contains(&OpKind::RetireRoute));
+        assert!(!operations_on(&first_remove, 1).contains(&OpKind::WithdrawWorkerMedia));
         assert!(destination(&lifecycle, identity, 1).resident);
 
         let second_remove = lifecycle
@@ -3351,7 +3399,7 @@ mod tests {
             )
             .pop()
             .unwrap();
-        assert!(operations_on(&second_remove, 1).contains(&OpKind::RetireRoute));
+        assert!(operations_on(&second_remove, 1).contains(&OpKind::WithdrawWorkerMedia));
         assert!(
             !lifecycle
                 .placements
@@ -3395,8 +3443,8 @@ mod tests {
             .pop()
             .unwrap();
 
-        assert!(operations_on(&outcome, 1).contains(&OpKind::RetireRoute));
-        assert!(!operations_on(&outcome, 2).contains(&OpKind::RetireRoute));
+        assert!(operations_on(&outcome, 1).contains(&OpKind::WithdrawWorkerMedia));
+        assert!(!operations_on(&outcome, 2).contains(&OpKind::WithdrawWorkerMedia));
         assert!(
             !lifecycle
                 .placements
@@ -4135,7 +4183,7 @@ mod tests {
                 OpKind::Unsubscribed,
                 OpKind::CandidateRemoved,
                 OpKind::PlanClear,
-                OpKind::RetireRoute,
+                OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
         );
@@ -4321,7 +4369,11 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(effect_kinds(&first_activate), vec![EffectKind::Subscribed]);
-        assert!(forward_install_on(&first_activate, 1).is_some());
+        assert!(forward_install_on(&first_activate, 1).is_none());
+        assert_eq!(
+            destination(&lifecycle, identity, 1).worker_interest,
+            Some(ShardId::new(0))
+        );
 
         let second_activate = lifecycle.activate(
             room(1),
@@ -4346,7 +4398,7 @@ mod tests {
             effect_kinds(&first_deactivate),
             vec![EffectKind::Unsubscribed]
         );
-        assert!(operations_on(&first_deactivate, 1).contains(&OpKind::RetireRoute));
+        assert!(operations_on(&first_deactivate, 1).contains(&OpKind::WithdrawWorkerMedia));
 
         let second_deactivate = lifecycle.deactivate(
             room(1),
@@ -4357,7 +4409,7 @@ mod tests {
             Instant::now(),
         );
         assert!(effect_kinds(&second_deactivate).is_empty());
-        assert!(!operations_on(&second_deactivate, 1).contains(&OpKind::RetireRoute));
+        assert!(!operations_on(&second_deactivate, 1).contains(&OpKind::WithdrawWorkerMedia));
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4501,7 +4553,11 @@ mod tests {
                 });
                 let destination = destination(&lifecycle, identity, shard);
                 assert!(destination.resident);
-                assert_eq!(destination.route_installed, shard_active);
+                assert!(!destination.route_installed);
+                assert_eq!(
+                    destination.worker_interest,
+                    shard_active.then_some(ShardId::new(0))
+                );
             }
             assert_internal_invariants(&lifecycle, &registry);
         }
@@ -4549,7 +4605,7 @@ mod tests {
     }
 
     #[test]
-    fn active_view_updates_never_reference_an_uninstalled_remote_route() {
+    fn active_remote_views_do_not_install_worker_routes() {
         let (mut lifecycle, registry) = setup(3, &[(1, 1, 0), (2, 1, 1), (3, 1, 2)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
@@ -4567,17 +4623,15 @@ mod tests {
                 .unwrap();
             let shard = usize::from(subscriber - 1);
             let remote = destination(&lifecycle, identity, shard);
-            assert!(remote.route_installed);
-            assert_eq!(
-                forward_install_on(&outcome, shard),
-                Some((remote.placement.route, remote.placement.publication_id))
-            );
+            assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
+            assert!(!remote.route_installed);
+            assert!(forward_install_on(&outcome, shard).is_none());
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
 
     #[test]
-    fn teardown_plan_is_cleared_before_route_and_runtime_are_retired() {
+    fn teardown_clears_the_view_before_retiring_worker_media() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (_identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -4606,7 +4660,7 @@ mod tests {
             .unwrap();
         let retire = ops
             .iter()
-            .position(|kind| *kind == OpKind::RetireRoute)
+            .position(|kind| *kind == OpKind::WithdrawWorkerMedia)
             .unwrap();
         let remove = ops
             .iter()
@@ -4654,7 +4708,7 @@ mod tests {
     }
 
     #[test]
-    fn operation_stream_for_remote_activation_has_one_forward_install_and_two_views() {
+    fn operation_stream_for_worker_activation_has_no_forward_install_and_two_views() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -4681,7 +4735,7 @@ mod tests {
                 .iter()
                 .filter(|kind| **kind == OpKind::InstallForward)
                 .count(),
-            1
+            0
         );
         assert_eq!(
             kinds

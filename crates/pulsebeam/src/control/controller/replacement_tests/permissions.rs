@@ -583,8 +583,9 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),
                 TrackLifecycleOperation::MediaRelation { binding, .. } =>
-                    binding.destination.shard() != ShardId::new(1)
-                        && binding.origin != ShardId::new(1),
+                    binding.destination != ShardId::new(1) && binding.origin != ShardId::new(1),
+                TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } =>
+                    *shard != ShardId::new(1) && *origin != ShardId::new(1),
             }));
         }
     }

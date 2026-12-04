@@ -142,6 +142,7 @@ pub(crate) enum ShardUpdateOp {
         control: crate::route::fabric::WorkerMediaControl,
     },
     RetireWorkerMediaSender(crate::route::fabric::WorkerMediaRetirement),
+    RetireWorkerMediaReceiver(crate::route::fabric::WorkerMediaRetirement),
     RetireRoute {
         address: NodeRouteAddress,
     },
@@ -784,11 +785,10 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            Self::InstallWorkerMediaReceiver { binding, .. } => {
-                binding.destination.shard() == shard
-            }
+            Self::InstallWorkerMediaReceiver { binding, .. } => binding.destination == shard,
             Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
             Self::RetireWorkerMediaSender(retirement) => retirement.binding.origin == shard,
+            Self::RetireWorkerMediaReceiver(retirement) => retirement.binding.destination == shard,
             Self::SetOrderedWorkerReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard

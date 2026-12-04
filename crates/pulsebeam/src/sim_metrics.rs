@@ -601,7 +601,7 @@ fn release_worker_data(
     let (binding, unit, deadline) = trace.notice?;
     let held = &mut trace.held;
     if !held.release
-        || fresh_binding.destination.shard() != binding.destination.shard()
+        || fresh_binding.destination != binding.destination
         || fresh.unit.unit_seq == unit
         || held.projection.is_none()
         || held.repair.is_none()

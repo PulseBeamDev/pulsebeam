@@ -1,19 +1,21 @@
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     num::NonZeroU64,
 };
 
 use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedMediaGroup};
 
-use crate::route::{
-    NodeRouteAddress,
-    fabric::{
+use crate::{
+    entity::PublicationKey,
+    id::ShardId,
+    route::fabric::{
         RtpSourceEncoding, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
         WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement, local::Emission,
     },
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
+type WorkerInterestKey = (ShardId, PublicationKey, ShardId);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MediaPolicy {
@@ -40,7 +42,11 @@ pub(super) struct FabricWorkers {
     mesh: MediaMesh,
     workers: Vec<usize>,
     groups: BTreeMap<GroupKey, Group>,
-    bindings: BTreeMap<NodeRouteAddress, BTreeMap<NonZeroU64, Binding>>,
+    bindings: HashMap<WorkerInterestKey, BTreeMap<NonZeroU64, Binding>>,
+}
+
+fn receiver_key(binding: WorkerMediaRelation) -> WorkerInterestKey {
+    (binding.destination, binding.publication, binding.origin)
 }
 
 impl FabricWorkers {
@@ -49,7 +55,7 @@ impl FabricWorkers {
             mesh,
             workers,
             groups: BTreeMap::new(),
-            bindings: BTreeMap::new(),
+            bindings: HashMap::new(),
         }
     }
 
@@ -61,10 +67,10 @@ impl FabricWorkers {
         emission: Emission,
     ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
-        let &worker = self.workers.get(binding.destination.shard().index())?;
+        let &worker = self.workers.get(binding.destination.index())?;
         if let Some(installed) = self
             .bindings
-            .get(&binding.destination)
+            .get(&receiver_key(binding))
             .and_then(|by_source| by_source.get(&binding.incarnation))
         {
             let route = installed
@@ -111,7 +117,7 @@ impl FabricWorkers {
             prepared,
         };
         self.bindings
-            .entry(binding.destination)
+            .entry(receiver_key(binding))
             .or_default()
             .insert(
                 binding.incarnation,
@@ -129,7 +135,7 @@ impl FabricWorkers {
 
     pub(super) fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
         self.bindings
-            .get(&receipt.binding.destination)
+            .get(&receiver_key(receipt.binding))
             .and_then(|by_source| by_source.get(&receipt.binding.incarnation))
             .is_some_and(|binding| {
                 binding.relation == receipt.binding
@@ -143,7 +149,7 @@ impl FabricWorkers {
     ) -> Option<crate::shard_update::ShardUpdateOp> {
         let binding = self
             .bindings
-            .get(&relation.destination)?
+            .get(&receiver_key(relation))?
             .get(&relation.incarnation)?;
         if binding.relation != relation || !binding.control.cutoff.has_sender() {
             return None;
@@ -169,24 +175,29 @@ impl FabricWorkers {
         if !self.accepts_install(receipt) || !receipt.cutoff.fence_pending() {
             return None;
         }
-        let by_source = self.bindings.get_mut(&receipt.binding.destination)?;
+        let by_source = self.bindings.get_mut(&receiver_key(receipt.binding))?;
         let binding = by_source.remove(&receipt.binding.incarnation)?;
         if by_source.is_empty() {
-            self.bindings.remove(&receipt.binding.destination);
+            self.bindings.remove(&receiver_key(receipt.binding));
         }
         Some(self.fence(binding))
     }
 
     pub(super) fn accepts_ordered_readiness(&self, ready: ShardDataReady) -> bool {
-        self.bindings.get(&ready.binding.destination).and_then(|by_source| by_source.get(&ready.binding.incarnation)).is_some_and(|installed| {
+        self.bindings.get(&receiver_key(ready.binding)).and_then(|by_source| by_source.get(&ready.binding.incarnation)).is_some_and(|installed| {
             installed.relation == ready.binding
                 && installed.control.cutoff.is_active()
                 && matches!(&installed.control.prepared, PreparedMediaControl::Ordered(port) if port.id() == ready.port)
         })
     }
 
-    pub(super) fn retire(&mut self, address: NodeRouteAddress) -> Vec<WorkerMediaRetirement> {
-        let Some(bindings) = self.bindings.remove(&address) else {
+    pub(super) fn retire(
+        &mut self,
+        shard: ShardId,
+        origin: ShardId,
+        publication: PublicationKey,
+    ) -> Vec<WorkerMediaRetirement> {
+        let Some(bindings) = self.bindings.remove(&(shard, publication, origin)) else {
             return Vec::new();
         };
         bindings

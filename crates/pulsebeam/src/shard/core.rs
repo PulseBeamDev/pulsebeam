@@ -1610,8 +1610,21 @@ impl ShardCore {
     }
 
     #[cfg(test)]
-    pub(crate) fn installed_route_count(&self) -> usize {
-        self.execution.runtime.routes.len()
+    pub(crate) fn has_publication_receiver(
+        &self,
+        publication: crate::entity::PublicationKey,
+        connection: crate::entity::ConnectionId,
+    ) -> bool {
+        let Some(track) = self.execution.runtime.track_handle(publication) else {
+            return false;
+        };
+        let Some(receiver) = self.execution.registry.resolve_connection(connection) else {
+            return false;
+        };
+        self.execution
+            .plans
+            .get(track)
+            .is_some_and(|plan| plan.local.contains(&receiver))
     }
 
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
@@ -3380,6 +3393,11 @@ impl ShardExecution {
             }
             crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
                 self.runtime.retire_worker_media_sender(retirement);
+            }
+            crate::shard_update::ShardUpdateOp::RetireWorkerMediaReceiver(retirement) => {
+                if let Some(track) = self.runtime.retire_worker_media_receiver(retirement) {
+                    self.notify_quic_fabric_change(track, retirement.binding.publication);
+                }
             }
             crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
                 let _ = self.runtime.routes.retire(*address);

@@ -1877,11 +1877,10 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     use crate::route::fabric::local::{
         DataExpectation, ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance,
     };
-    use crate::route::{
-        NodeRouteAddress, RouteId,
-        fabric::{ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation},
+    use crate::route::fabric::{
+        ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation,
+        WorkerMediaRetirement,
     };
-    use crate::shard_update::TrackRouteAction;
     use pulsebeam_fabric::media::{
         reliable::PortNotice,
         worker::{MediaMesh, OrderedFeedback, PreparedMediaControl, WorkerMedia},
@@ -1912,9 +1911,8 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         publication_id: publication,
         plan: Some(TrackPlan::new([receiver_id, replacement_id], None)),
     });
-    let address = NodeRouteAddress::new(RouteId::new(shard, 3), 1);
     let binding = WorkerMediaRelation {
-        destination: address,
+        destination: shard,
         publication,
         origin,
         incarnation: producer
@@ -1935,18 +1933,12 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         group: None,
         control: control.clone(),
     });
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-        address,
-        action: TrackRouteAction::Forward {
-            publication_id: publication,
-        },
-    });
     execution.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaReceiver {
         binding,
         encoding: None,
         emission,
         replica: None,
-        control,
+        control: control.clone(),
     });
     let source = execution.runtime.shard_fabric_source(binding).unwrap();
     let branch = execution
@@ -2148,7 +2140,15 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         project(expires, port.id(), stale),
         ExpectationWrite::Revoked
     );
-    execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
+    control.cutoff.fence();
+    execution.apply_lifecycle_op(&ShardUpdateOp::RetireWorkerMediaReceiver(
+        WorkerMediaRetirement {
+            binding,
+            replica: None,
+            cutoff: control.cutoff,
+        },
+    ));
+    assert!(execution.runtime.shard_fabric_source(binding).is_none());
     assert_eq!(project(now, port.id(), stale), ExpectationWrite::Revoked);
 }
 

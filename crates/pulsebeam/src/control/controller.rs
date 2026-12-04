@@ -3006,7 +3006,7 @@ impl ControllerActor {
             }
             ShardEvent::ShardDataReceiverReady(ready) => {
                 if ready.reference == 0
-                    || ready.binding.destination.shard() != shard
+                    || ready.binding.destination != shard
                     || ready.binding.origin == shard
                     || !self
                         .fabric_workers
@@ -3352,12 +3352,16 @@ impl ControllerActor {
                         | TrackLifecycleOperation::Plans { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::MediaRelation { binding, .. } => {
-                            if let Some(touched) =
-                                affected.get_mut(binding.destination.shard().index())
-                            {
+                            if let Some(touched) = affected.get_mut(binding.destination.index()) {
                                 *touched = true;
                             }
                             binding.origin
+                        }
+                        TrackLifecycleOperation::WithdrawWorkerMedia { shard, origin, .. } => {
+                            if let Some(touched) = affected.get_mut(origin.index()) {
+                                *touched = true;
+                            }
+                            *shard
                         }
                     };
                     if let Some(touched) = affected.get_mut(target.index()) {
@@ -3802,6 +3806,13 @@ impl ControllerActor {
                         policy,
                     );
                 }
+                TrackLifecycleOperation::WithdrawWorkerMedia {
+                    shard,
+                    origin,
+                    publication,
+                } => {
+                    self.withdraw_worker_media(outcome.generation, shard, origin, publication);
+                }
                 TrackLifecycleOperation::Update {
                     shard,
                     op,
@@ -3838,7 +3849,7 @@ impl ControllerActor {
             return;
         };
         if let Some(receiver) = workers.receiver_install(binding) {
-            self.stage_update_at(binding.destination.shard(), generation, receiver, None);
+            self.stage_update_at(binding.destination, generation, receiver, None);
             return;
         }
         self.stage_update_at(
@@ -3870,7 +3881,7 @@ impl ControllerActor {
                 return;
             }
             (
-                receipt.binding.destination.shard(),
+                receipt.binding.destination,
                 workers.receiver_install(receipt.binding),
             )
         } else {
@@ -3888,6 +3899,33 @@ impl ControllerActor {
             let generation = self.lifecycle.next_generation();
             self.stage_update_at(owner, generation, operation, None);
             self.publish_staged();
+        }
+    }
+
+    fn withdraw_worker_media(
+        &mut self,
+        generation: u64,
+        shard: ShardId,
+        origin: ShardId,
+        publication: PublicationKey,
+    ) {
+        use crate::shard_update::ShardUpdateOp;
+        let Some(workers) = self.fabric_workers.as_mut() else {
+            return;
+        };
+        for retirement in workers.retire(shard, origin, publication) {
+            self.stage_update_at(
+                origin,
+                generation,
+                ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
+                None,
+            );
+            self.stage_update_at(
+                shard,
+                generation,
+                ShardUpdateOp::RetireWorkerMediaReceiver(retirement),
+                None,
+            );
         }
     }
 
@@ -3950,18 +3988,6 @@ impl ControllerActor {
             });
         }
         self.mark_update_touched(shard);
-        if let Some(address) = retired
-            && let Some(workers) = self.fabric_workers.as_mut()
-        {
-            for retirement in workers.retire(address) {
-                self.stage_update_at(
-                    retirement.binding.origin,
-                    generation,
-                    crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement),
-                    None,
-                );
-            }
-        }
     }
 
     fn stage_plans_at(
@@ -9790,15 +9816,6 @@ mod replacement_tests {
         };
         let mut left = actor_with_shards(2);
         let mut right = actor();
-        let mut link =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (source_port, _source_frames) = link.create_port().unwrap();
-        let (subscriber_port, _subscriber_frames) = link.create_port().unwrap();
-        left.links = Some(crate::control::link::Links::new(
-            link,
-            vec![source_port, subscriber_port],
-            now,
-        ));
         admit(&mut left, connection_id(1));
         admit(&mut right, connection_id(2));
         let subscriber = ParticipantId::new("receiver").unwrap();
@@ -9819,7 +9836,7 @@ mod replacement_tests {
         .unwrap();
         let (writer, reader) = new_shard_update(subscriber_shard);
         left.updates[1] = writer;
-        let mut route_shard = crate::shard::core::ShardCore::new(
+        let mut subscriber_core = crate::shard::core::ShardCore::new(
             subscriber_shard,
             4,
             2,
@@ -9838,7 +9855,7 @@ mod replacement_tests {
             subscriber_connection,
         );
         let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-        route_shard.on_command(
+        subscriber_core.on_command(
             ShardCommand::MaterializeParticipant {
                 transport: address,
                 ingress_key: None,
@@ -9933,11 +9950,10 @@ mod replacement_tests {
         let fresh_until = now + Duration::from_secs(10);
         let from_left = right.open(left_node, one).await.unwrap();
         let from_right = left.open(right_node, one).await.unwrap();
-        route_shard.apply_updates(16);
-        assert_eq!(
-            route_shard.installed_route_count(),
-            1,
-            "forwarding route must exist before defeat"
+        subscriber_core.apply_updates(16);
+        assert!(
+            subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
+            "the exact subscription must exist before defeat"
         );
         use crate::shard_update::ShardUpdateOp;
         for (updates, publication) in [
@@ -9987,11 +10003,10 @@ mod replacement_tests {
             .await
             .unwrap();
         assert!(left.read().await.unwrap().is_empty());
-        route_shard.apply_updates(16);
-        assert_eq!(
-            route_shard.installed_route_count(),
-            0,
-            "local forwarding route survived defeat"
+        subscriber_core.apply_updates(16);
+        assert!(
+            !subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
+            "the subscription to the defeated publication survived"
         );
         let mut removed_track = false;
         let mut retired_transport = false;
