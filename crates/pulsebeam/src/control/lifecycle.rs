@@ -168,6 +168,7 @@ pub(super) enum TrackLifecycleOperation {
     InstallFeedback {
         shard: ShardId,
         target: Endpoint,
+        source: PublicationSource,
     },
     WanTransit {
         shard: ShardId,
@@ -1779,6 +1780,7 @@ impl TrackLifecycle {
                     .push(TrackLifecycleOperation::InstallFeedback {
                         shard: origin.shard,
                         target,
+                        source: PublicationSource::from(&desired.track),
                     });
             }
             stager.participant(
@@ -1837,7 +1839,11 @@ impl TrackLifecycle {
             {
                 stager
                     .operations
-                    .push(TrackLifecycleOperation::InstallFeedback { shard, target });
+                    .push(TrackLifecycleOperation::InstallFeedback {
+                        shard,
+                        target,
+                        source,
+                    });
             }
         }
     }

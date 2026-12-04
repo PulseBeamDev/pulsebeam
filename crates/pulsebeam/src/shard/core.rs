@@ -3424,20 +3424,6 @@ impl ShardExecution {
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::ExpectLocalFeedback {
-                publication,
-                origin,
-            } => {
-                self.runtime.expect_local_feedback(*publication, *origin);
-            }
-            crate::shard_update::ShardUpdateOp::InstallLocalFeedback {
-                publication,
-                origin,
-                route,
-            } => {
-                self.runtime
-                    .install_local_feedback(*publication, *origin, route, Instant::now());
-            }
             crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
                 self.runtime.install_ordered_worker_receiver(permit.clone());
             }
@@ -8221,8 +8207,8 @@ mod wrong_owner_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn network_reverse_requires_the_exact_receive_owner() {
         use crate::shard_update::{
-            LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate,
-            ShardUpdateOp,
+            LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate, NetworkReverseChange,
+            NetworkReverseUpdate,
         };
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
@@ -8286,23 +8272,25 @@ mod wrong_owner_tests {
             tx,
             clock_origin: origin,
         };
-        core.execution
-            .apply_lifecycle_op(&ShardUpdateOp::ExpectLocalFeedback {
-                publication: publication_id,
-                origin: attempt,
-            });
-        let install_local = |route| ShardUpdateOp::InstallLocalFeedback {
-            publication: publication_id,
+        let source = core.execution.runtime.fixture_source(publication_id);
+        let local_feedback = |route| LocalFeedbackUpdate {
+            source,
             origin: attempt,
             route,
         };
         let stale = crate::route::NodeRouteAddress::new(address.route, address.epoch ^ 1);
         let mut wrong = local.clone();
         wrong.address = stale;
-        core.execution.apply_lifecycle_op(&install_local(wrong));
+        core.execution
+            .runtime
+            .update_local_feedback(&local_feedback(None));
+        core.execution
+            .runtime
+            .update_local_feedback(&local_feedback(Some(wrong)));
         assert_eq!(core.execution.runtime.feedback_route(handle), None);
         core.execution
-            .apply_lifecycle_op(&install_local(local.clone()));
+            .runtime
+            .update_local_feedback(&local_feedback(Some(local.clone())));
         assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
         let install_reverse = |owner| NetworkReverseUpdate {
             owner,

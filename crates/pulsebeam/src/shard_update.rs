@@ -28,6 +28,13 @@ impl CompiledRoute {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LocalFeedbackUpdate {
+    pub source: PublicationSource,
+    pub origin: LinkRouteAttempt,
+    pub route: Option<CompiledRoute>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum NetworkReverseChange {
     Install(CompiledRoute),
@@ -130,15 +137,6 @@ pub(crate) struct InstallLinkRoute {
 )]
 #[derive(Debug, Clone)]
 pub(crate) enum ShardUpdateOp {
-    ExpectLocalFeedback {
-        publication: PublicationKey,
-        origin: LinkRouteAttempt,
-    },
-    InstallLocalFeedback {
-        publication: PublicationKey,
-        origin: LinkRouteAttempt,
-        route: CompiledRoute,
-    },
     InstallOrderedWorkerReceiver(OrderedReceiverPermit),
     RemoveOrderedWorkerReceiver(ShardDataReady),
     InstallWorkerMediaReceiver {
@@ -322,6 +320,7 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub receiver_updates: Vec<ReceiverUpdate>,
+    pub local_feedback: Vec<LocalFeedbackUpdate>,
     pub network_feedback: Vec<NetworkReverseUpdate>,
     pub wan_transit: Vec<WanTransitDemand>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
@@ -349,6 +348,7 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
             receiver_updates: Vec::new(),
+            local_feedback: Vec::new(),
             network_feedback: Vec::new(),
             wan_transit: Vec::new(),
             data_expectations: Vec::new(),
@@ -373,6 +373,7 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
             && self.receiver_updates.is_empty()
+            && self.local_feedback.is_empty()
             && self.network_feedback.is_empty()
             && self.wan_transit.is_empty()
             && self.data_expectations.is_empty()
@@ -454,6 +455,16 @@ pub(crate) struct ShardUpdateWriter {
 impl ShardUpdateWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub(crate) fn stage_local_feedback(&mut self, generation: u64, feedback: LocalFeedbackUpdate) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("local feedback must target its shard generation");
+        }
+        commit.local_feedback.push(feedback);
     }
 
     pub(crate) fn stage_network_feedback(
@@ -893,7 +904,6 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            Self::ExpectLocalFeedback { .. } | Self::InstallLocalFeedback { .. } => true,
         }
     }
 }

@@ -1288,7 +1288,10 @@ impl ControllerActor {
             if !feedback.is_empty() {
                 let generation = self.lifecycle.next_generation();
                 for (shard, update) in feedback {
-                    self.stage_update_at(shard, generation, update);
+                    if let Some(writer) = self.updates.get_mut(shard.index()) {
+                        writer.stage_local_feedback(generation, update);
+                        self.mark_update_touched(shard);
+                    }
                 }
                 self.publish_staged();
             }
@@ -3893,11 +3896,21 @@ impl ControllerActor {
                 TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
                     self.stage_receiver_update_at(shard, outcome.generation, update);
                 }
-                TrackLifecycleOperation::InstallFeedback { shard, target } => {
+                TrackLifecycleOperation::InstallFeedback {
+                    shard,
+                    target,
+                    source,
+                } => {
                     if let (Some(links), Some(writer)) =
                         (self.links.as_mut(), self.updates.get_mut(shard.index()))
                     {
-                        links.stage_local_feedback(target, shard, outcome.generation, writer);
+                        links.stage_local_feedback(
+                            target,
+                            source,
+                            shard,
+                            outcome.generation,
+                            writer,
+                        );
                         self.mark_update_touched(shard);
                     }
                 }

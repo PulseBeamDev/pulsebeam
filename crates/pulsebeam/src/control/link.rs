@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -13,8 +13,8 @@ use crate::route::fabric::local::Emission;
 use crate::route::{NodeRouteAddress, RouteId};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
-    CompiledRoute, InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NetworkReverseChange,
-    NetworkReverseUpdate, ShardUpdateOp, ShardUpdateWriter,
+    CompiledRoute, InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, LocalFeedbackUpdate,
+    NetworkReverseChange, NetworkReverseUpdate, PublicationSource, ShardUpdateWriter,
 };
 pub(super) mod wan;
 
@@ -72,11 +72,6 @@ impl EndpointChange {
             Self::Install(endpoint) | Self::Withdraw(endpoint) => endpoint.shard,
         }
     }
-}
-
-struct PendingFeedback {
-    publication: PublicationKey,
-    consumers: BTreeSet<ShardId>,
 }
 
 struct PendingInstallation {
@@ -215,7 +210,7 @@ pub(super) struct Links {
     clock_origin: Instant,
     endpoints: HashMap<Endpoint, LinkRouteAttempt>,
     last_attempt: u64,
-    feedback_pending: HashMap<LinkRouteAttempt, PendingFeedback>,
+    feedback_pending: HashMap<LinkRouteAttempt, BTreeMap<ShardId, PublicationSource>>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     ingress_routes: IngressRoutes,
@@ -579,71 +574,63 @@ impl Links {
     pub(super) fn stage_local_feedback(
         &mut self,
         endpoint: Endpoint,
+        source: PublicationSource,
         consumer: ShardId,
         generation: u64,
         writer: &mut ShardUpdateWriter,
     ) {
-        let Some(&attempt) = self.endpoints.get(&endpoint) else {
+        let Some(&origin) = self.endpoints.get(&endpoint) else {
             return;
         };
-        if endpoint.role != EndpointRole::Feedback {
+        if endpoint.role != EndpointRole::Feedback || endpoint.publication != source.publication {
             return;
         }
-        let publication = endpoint.publication;
-        writer.stage(
+        writer.stage_local_feedback(
             generation,
-            ShardUpdateOp::ExpectLocalFeedback {
-                publication,
-                origin: attempt,
+            LocalFeedbackUpdate {
+                source,
+                origin,
+                route: None,
             },
         );
-        if let Some(&address) = self.addresses.get(&attempt) {
-            writer.stage(
+        if let Some(&address) = self.addresses.get(&origin) {
+            writer.stage_local_feedback(
                 generation,
-                ShardUpdateOp::InstallLocalFeedback {
-                    publication,
-                    origin: attempt,
-                    route: self.compile(address),
+                LocalFeedbackUpdate {
+                    source,
+                    origin,
+                    route: Some(self.compile(address)),
                 },
             );
-        } else if self.installations.contains_key(&attempt) {
+        } else if self.installations.contains_key(&origin) {
             self.feedback_pending
-                .entry(attempt)
-                .or_insert_with(|| PendingFeedback {
-                    publication,
-                    consumers: BTreeSet::new(),
-                })
-                .consumers
-                .insert(consumer);
+                .entry(origin)
+                .or_default()
+                .insert(consumer, source);
         }
     }
 
-    pub(super) fn take_ready_feedback(&mut self) -> Vec<(ShardId, ShardUpdateOp)> {
+    pub(super) fn take_ready_feedback(&mut self) -> Vec<(ShardId, LocalFeedbackUpdate)> {
         let mut ready = Vec::new();
-        self.feedback_pending.retain(|attempt, pending| {
+        self.feedback_pending.retain(|attempt, consumers| {
             if let Some(&address) = self.addresses.get(attempt) {
-                ready.push((
-                    address,
-                    pending.publication,
-                    *attempt,
-                    std::mem::take(&mut pending.consumers),
-                ));
+                ready.push((address, *attempt, std::mem::take(consumers)));
                 false
             } else {
                 self.installations.contains_key(attempt)
             }
         });
-        ready.sort_unstable_by_key(|(_, _, attempt, _)| attempt.serial);
+        ready.sort_unstable_by_key(|(_, attempt, _)| attempt.serial);
         let mut updates = Vec::new();
-        for (address, publication, origin, consumers) in ready {
+        for (address, origin, consumers) in ready {
             let route = self.compile(address);
-            updates.extend(consumers.into_iter().map(|shard| {
+            updates.extend(consumers.into_iter().map(|(shard, source)| {
                 (
                     shard,
-                    ShardUpdateOp::InstallLocalFeedback {
-                        publication,
+                    LocalFeedbackUpdate {
+                        source,
                         origin,
-                        route: route.clone(),
+                        route: Some(route.clone()),
                     },
                 )
             }));
@@ -1297,19 +1284,23 @@ mod tests {
         let consumer = ShardId::new(1);
         let (mut consumer_writer, mut consumer_updates) =
             crate::shard_update::new_shard_update(consumer);
-        links.stage_local_feedback(original, consumer, 1, &mut consumer_writer);
+        let source = PublicationSource {
+            publication: original.publication,
+            publisher: crate::entity::ConnectionId::from_bytes([5; 16]),
+        };
+        links.stage_local_feedback(original, source, consumer, 1, &mut consumer_writer);
         assert_eq!(consumer_writer.publish(), Some(1));
         assert!(
-            matches!(consumer_updates.try_recv().unwrap().lifecycle.as_slice(),
-            [ShardUpdateOp::ExpectLocalFeedback { publication, origin }] if *publication == original.publication && *origin == initial_attempt)
+            matches!(consumer_updates.try_recv().unwrap().local_feedback.as_slice(),
+            [LocalFeedbackUpdate { source: expected, origin, route: None }] if *expected == source && *origin == initial_attempt)
         );
         assert!(links.take_ready_feedback().is_empty());
         assert_eq!(core.apply_updates(1), 1);
         links.reap();
         let initial = links.addresses[&initial_attempt];
         assert!(matches!(links.take_ready_feedback().as_slice(),
-            [(shard, ShardUpdateOp::InstallLocalFeedback { publication, origin, route })]
-            if *shard == consumer && *publication == original.publication && *origin == initial_attempt && route.address == initial));
+            [(shard, LocalFeedbackUpdate { source: expected, origin, route: Some(route) })]
+            if *shard == consumer && *expected == source && *origin == initial_attempt && route.address == initial));
 
         links.stage_endpoint_change(EndpointChange::Withdraw(original), 2, &mut writer);
         assert_eq!(writer.publish(), Some(2));

@@ -173,6 +173,9 @@ impl ShardUpdateApplication {
             {
                 self.apply_lifecycle_op(execution, op);
             }
+            for feedback in delta.local_feedback.drain(..) {
+                execution.runtime.update_local_feedback(&feedback);
+            }
             for feedback in delta.network_feedback.drain(..) {
                 execution.runtime.update_network_feedback(&feedback);
             }
@@ -441,9 +444,7 @@ enum LifecyclePhase {
 
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
-        ShardUpdateOp::ExpectLocalFeedback { .. }
-        | ShardUpdateOp::InstallLocalFeedback { .. }
-        | ShardUpdateOp::InstallOrderedWorkerReceiver(_)
+        ShardUpdateOp::InstallOrderedWorkerReceiver(_)
         | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
