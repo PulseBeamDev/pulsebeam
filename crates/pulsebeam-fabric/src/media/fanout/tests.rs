@@ -192,7 +192,7 @@ fn reliable_expectations_settle_wholly_missing_units_without_extending_retention
     );
     for seq in 0..64 {
         assert_eq!(
-            fanout.tick_data_delivery(expires, |report| {
+            fanout.tick_data_delivery(first.space(), expires, |report| {
                 assert_eq!(
                     report,
                     DeliveryReport {
@@ -838,6 +838,80 @@ fn local_expectation_keeps_the_source_admission_deadline() {
 }
 
 #[test]
+fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
+    let data = Emission::new(Profile::Data, &[]).unwrap();
+    let mut source = SourceFanout::new(data);
+    let local = Subscriber::allocate();
+    let first = Subscriber::allocate();
+    let second = Subscriber::allocate();
+    let first_branch = source.install_branch(first, data).unwrap();
+    let second_branch = source.install_branch(second, data).unwrap();
+    source.install_branch(local, data).unwrap();
+    source.attach_ordered_projection(first.space());
+    source.attach_ordered_projection(second.space());
+    let now = Instant::now();
+    let expires = now + Duration::from_millis(120);
+    let unit = DataExpectation {
+        unit_seq: 6,
+        fragment_count: 1,
+    };
+    let incarnation = NonZeroU64::MIN;
+    assert_eq!(
+        source.accept_data_expectation_until(now, Some(expires), unit, |_, receiver| {
+            (local == receiver).then_some(incarnation)
+        }),
+        Ok(ExpectationAdmission::First)
+    );
+    for selected in [first, second] {
+        assert_eq!(
+            source.project_data_expectation(selected.space(), now, expires, unit, |_, receiver| {
+                assert_eq!(receiver, selected);
+                Some(incarnation)
+            }),
+            Ok(ExpectationAdmission::First)
+        );
+    }
+    let late = first.space().bind_generation(1);
+    source.install_branch(late, data).unwrap();
+    assert_eq!(
+        source.project_data_expectation(first.space(), now, expires, unit, |_, _| panic!(
+            "replay resnapshotted"
+        )),
+        Ok(ExpectationAdmission::Replay)
+    );
+    for selected in [second, first] {
+        assert_eq!(
+            source.tick_data_propagation(selected.space(), now, |_, receiver, _, _| {
+                assert_eq!(receiver, selected);
+                ExpectationWrite::Queued
+            }),
+            Some(PropagationStep::Attempted)
+        );
+    }
+    assert_eq!(
+        source.record_data_receipt(now, unit, first_branch, second, incarnation),
+        None
+    );
+    assert_eq!(
+        source.record_data_receipt(now, unit, first_branch, first, incarnation),
+        Some(ReceiptAcceptance::First)
+    );
+    assert_eq!(source.data_delivery_deadline(second.space()), Some(expires));
+    assert_eq!(source.data_delivery_deadline(local.space()), Some(expires));
+    assert_eq!(
+        source.tick_data_delivery(first.space(), now, |report| {
+            assert_eq!(report.outcome, DeliveryOutcome::Confirmed);
+            ExpectationWrite::Queued
+        }),
+        Some(())
+    );
+    assert_eq!(
+        source.record_data_receipt(expires, unit, second_branch, second, incarnation),
+        None
+    );
+}
+
+#[test]
 fn ordered_handoff_requires_membership_in_the_original_cohort() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
@@ -1092,7 +1166,9 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
     );
     assert!(!fanout.settle_data_propagation(retry, unit, branch, wrong, confirm));
     assert_eq!(
-        fanout.tick_data_delivery(retry, |_| panic!("propagation is not delivery")),
+        fanout.tick_data_delivery(destination.space(), retry, |_| panic!(
+            "propagation is not delivery"
+        )),
         None
     );
     assert_eq!(
@@ -1146,26 +1222,26 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         outcome: DeliveryOutcome::Confirmed,
     };
     assert_eq!(
-        fanout.tick_data_delivery(retry, |report| {
+        fanout.tick_data_delivery(destination.space(), retry, |report| {
             assert_eq!(report, confirmed);
             ExpectationWrite::Backpressured
         }),
         Some(())
     );
     assert_eq!(
-        fanout.tick_data_delivery(retry, |_| panic!("retry too soon")),
+        fanout.tick_data_delivery(destination.space(), retry, |_| panic!("retry too soon")),
         None
     );
     let at = retry + reliable::RETRY;
     assert_eq!(
-        fanout.tick_data_delivery(at, |report| {
+        fanout.tick_data_delivery(destination.space(), at, |report| {
             assert_eq!(report, confirmed);
             ExpectationWrite::Queued
         }),
         Some(())
     );
     assert_eq!(
-        fanout.tick_data_delivery(at, |_| panic!("already published")),
+        fanout.tick_data_delivery(destination.space(), at, |_| panic!("already published")),
         None
     );
     let retry = at;
@@ -1204,7 +1280,7 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         None
     );
     assert_eq!(
-        fanout.tick_data_delivery(retry, |report| {
+        fanout.tick_data_delivery(destination.space(), retry, |report| {
             assert_eq!(
                 report,
                 DeliveryReport {
@@ -1317,7 +1393,10 @@ fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
             history != ReceiptHistory::Backpressured
         );
     }
-    assert_eq!(fanout.tick_data_delivery(now, &mut write), None);
+    assert_eq!(
+        fanout.tick_data_delivery(receivers[0].space(), now, &mut write),
+        None
+    );
     for (((receiver, branch), incarnation), history) in recipients() {
         if history == ReceiptHistory::ReceiptArrived {
             assert_eq!(
@@ -1328,10 +1407,16 @@ fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
                 fanout.record_data_receipt(now, unit, branch, receiver, incarnation),
                 Some(ReceiptAcceptance::Replay)
             );
-            assert_eq!(fanout.tick_data_delivery(now, &mut write), Some(()));
+            assert_eq!(
+                fanout.tick_data_delivery(receiver.space(), now, &mut write),
+                Some(())
+            );
         }
     }
-    assert_eq!(fanout.tick_data_delivery(now, &mut write), None);
+    assert_eq!(
+        fanout.tick_data_delivery(receivers[0].space(), now, &mut write),
+        None
+    );
     for (((receiver, branch), incarnation), history) in recipients() {
         if history == ReceiptHistory::ReceiptLost {
             assert_eq!(
@@ -1340,10 +1425,16 @@ fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
             );
         }
         if history != ReceiptHistory::ReceiptArrived {
-            assert_eq!(fanout.tick_data_delivery(expiry, &mut write), Some(()));
+            assert_eq!(
+                fanout.tick_data_delivery(receivers[0].space(), expiry, &mut write),
+                Some(())
+            );
         }
     }
-    assert_eq!(fanout.tick_data_delivery(expiry, &mut write), None);
+    assert_eq!(
+        fanout.tick_data_delivery(receivers[0].space(), expiry, &mut write),
+        None
+    );
     let expected: BTreeMap<_, _> = incarnations
         .into_iter()
         .zip(histories)

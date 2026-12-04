@@ -309,6 +309,7 @@ pub struct SourceFanout {
     evidence: Option<Box<SourceEvidence>>,
     media_identity: Option<Box<MediaIdentity>>,
     expectations: Option<Box<reliable::Expectations>>,
+    ordered_projections: BTreeMap<SubscriberSpace, reliable::Expectations>,
 }
 
 #[derive(Default)]
@@ -536,6 +537,7 @@ impl SourceFanout {
             fenced: false,
             evidence: emission.selects_dd_encoding().then(Box::default),
             expectations: None,
+            ordered_projections: BTreeMap::new(),
         }
     }
 
@@ -805,6 +807,62 @@ impl SourceFanout {
         )
     }
 
+    pub(super) fn attach_ordered_projection(&mut self, space: SubscriberSpace) {
+        if self.emission.profile() == Profile::Data {
+            self.ordered_projections.entry(space).or_default();
+        }
+    }
+
+    pub(super) fn detach_ordered_projection(&mut self, space: SubscriberSpace) {
+        self.ordered_projections.remove(&space);
+    }
+
+    /// Install only the currently authorized projection of the publisher's
+    /// frozen cohort. This does not admit a new source unit.
+    pub fn project_data_expectation(
+        &mut self,
+        space: SubscriberSpace,
+        now: Instant,
+        expires: Instant,
+        unit: DataExpectation,
+        mut eligible: impl FnMut(FabricBranchHandle, Subscriber) -> Option<NonZeroU64>,
+    ) -> Result<ExpectationAdmission, ExpectationError> {
+        let projection = self
+            .ordered_projections
+            .get_mut(&space)
+            .filter(|_| !self.fenced)
+            .ok_or(ExpectationError::Binding)?;
+        let branches = &self.branches;
+        projection.accept(
+            now,
+            Some(expires),
+            unit,
+            || {
+                branches.iter().filter_map(move |(key, branch)| {
+                    let dest = branch.destination;
+                    if dest.space() != space {
+                        return None;
+                    }
+                    Some(((key, dest), eligible(key, dest)?))
+                })
+            },
+            Vec::new,
+            |_| {},
+        )
+    }
+
+    fn ordered(&self, space: SubscriberSpace) -> Option<&reliable::Expectations> {
+        self.ordered_projections
+            .get(&space)
+            .or(self.expectations.as_deref())
+    }
+
+    fn ordered_mut(&mut self, space: SubscriberSpace) -> Option<&mut reliable::Expectations> {
+        self.ordered_projections
+            .get_mut(&space)
+            .or(self.expectations.as_deref_mut())
+    }
+
     pub fn permits_child_data(&self, now: Instant, unit: DataExpectation, port: ChildPort) -> bool {
         self.expectations
             .as_ref()
@@ -891,7 +949,7 @@ impl SourceFanout {
         if !self.authorizes(target.branch, target.destination) {
             return None;
         }
-        self.expectations.as_ref()?.repair_until(
+        self.ordered(target.destination.space())?.repair_until(
             now,
             request.fragment,
             (target.branch, target.destination),
@@ -1131,9 +1189,8 @@ impl SourceFanout {
     }
 
     pub fn claim_live_data(&mut self, now: Instant, fragment: RepairFragment, sequence: u64) {
-        let Some(expectations) = &self.expectations else {
-            return;
-        };
+        let root = self.expectations.as_deref();
+        let projections = &self.ordered_projections;
         for (handle, branch) in &mut self.branches {
             if let Some(repairs) = &mut branch.repairs
                 && let Some(request) = repairs.for_fragment(fragment)
@@ -1141,14 +1198,19 @@ impl SourceFanout {
                     .queue
                     .iter()
                     .any(|queued| queued.sequence == sequence && queued.repair_only.is_none())
-                && expectations
-                    .repair_until(
-                        now,
-                        fragment,
-                        (handle, branch.destination),
-                        repairs.incarnation(),
-                    )
-                    .is_some()
+                && projections
+                    .get(&branch.destination.space())
+                    .or(root)
+                    .is_some_and(|expected| {
+                        expected
+                            .repair_until(
+                                now,
+                                fragment,
+                                (handle, branch.destination),
+                                repairs.incarnation(),
+                            )
+                            .is_some()
+                    })
             {
                 repairs.claim(now, request, sequence);
             }
@@ -1247,8 +1309,7 @@ impl SourceFanout {
                     && identity.index == request.fragment.index
                     && packet.header().marker == identity.final_fragment()
                     && self
-                        .expectations
-                        .as_ref()
+                        .ordered(target.destination.space())
                         .and_then(|expectations| {
                             expectations.for_child(
                                 now,
@@ -1395,6 +1456,10 @@ impl SourceFanout {
         if self.emission.profile() != Profile::Data || !self.authorizes(handle, destination) {
             return None;
         }
+        let expectations = self
+            .ordered_projections
+            .get(&destination.space())
+            .or(self.expectations.as_deref());
         let branch = self.branches.get_mut(handle)?;
         loop {
             branch.discard_stale(now, &self.fates, &permits);
@@ -1412,8 +1477,7 @@ impl SourceFanout {
                 ))
             });
             let request = claim.and_then(|(target, request)| {
-                self.expectations
-                    .as_ref()?
+                expectations?
                     .repair_until(
                         now,
                         request.fragment,
@@ -1430,8 +1494,7 @@ impl SourceFanout {
             if let Some(current) = current_incarnation
                 && !pulsebeam_proto::data_record::wire_identity(packet.payload()).is_ok_and(
                     |identity| {
-                        self.expectations
-                            .as_ref()
+                        expectations
                             .and_then(|expected| {
                                 expected.for_child(now, identity.unit_seq, (handle, destination))
                             })
@@ -1461,7 +1524,7 @@ impl SourceFanout {
     }
 
     pub fn data_propagation_deadline(&self, space: SubscriberSpace) -> Option<Instant> {
-        self.expectations.as_ref()?.deadline(space)
+        self.ordered(space)?.deadline(space)
     }
 
     pub fn tick_data_propagation(
@@ -1477,8 +1540,9 @@ impl SourceFanout {
     ) -> Option<PropagationStep> {
         let branches = &self.branches;
         let fenced = self.fenced;
-        self.expectations
-            .as_mut()?
+        self.ordered_projections
+            .get_mut(&space)
+            .or(self.expectations.as_deref_mut())?
             .tick(space, now, |(branch, destination), unit, incarnation| {
                 if fenced
                     || branches
@@ -1502,8 +1566,7 @@ impl SourceFanout {
     ) -> bool {
         self.authorizes(branch, destination)
             && self
-                .expectations
-                .as_mut()
+                .ordered_mut(destination.space())
                 .is_some_and(|ledger| ledger.settle(now, unit, (branch, destination), outcome))
     }
 
@@ -1518,7 +1581,7 @@ impl SourceFanout {
         if !self.authorizes(branch, destination) {
             return None;
         }
-        self.expectations.as_mut()?.record_receipt(
+        self.ordered_mut(destination.space())?.record_receipt(
             now,
             unit,
             (branch, destination),
@@ -1526,16 +1589,17 @@ impl SourceFanout {
         )
     }
 
-    pub fn data_delivery_deadline(&self) -> Option<Instant> {
-        self.expectations.as_ref()?.delivery_deadline()
+    pub fn data_delivery_deadline(&self, space: SubscriberSpace) -> Option<Instant> {
+        self.ordered(space)?.delivery_deadline()
     }
 
     pub fn tick_data_delivery(
         &mut self,
+        space: SubscriberSpace,
         now: Instant,
         write: impl FnOnce(DeliveryReport) -> ExpectationWrite,
     ) -> Option<()> {
-        self.expectations.as_mut()?.tick_delivery(now, write)
+        self.ordered_mut(space)?.tick_delivery(now, write)
     }
 
     pub fn branch_for(&self, destination: Subscriber) -> Option<FabricBranchHandle> {

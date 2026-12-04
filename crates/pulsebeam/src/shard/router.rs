@@ -4140,7 +4140,10 @@ impl ShardRuntime {
         self.fabric_sources
             .iter()
             .filter_map(|(source, bound)| {
-                let deadline = bound.fanout.read().data_delivery_deadline()?;
+                let deadline = bound
+                    .fanout
+                    .read()
+                    .data_delivery_deadline(self.subscribers.0)?;
                 let target = match bound.ingress.owner() {
                     FabricOwner::Local(publisher) => {
                         if let Some(installation) = bound.reliable_installation {
@@ -4168,7 +4171,10 @@ impl ShardRuntime {
         ) -> crate::route::fabric::local::ExpectationWrite,
     ) {
         if let Some(bound) = self.fabric_sources.get_mut(source) {
-            bound.fanout.write().tick_data_delivery(now, write);
+            bound
+                .fanout
+                .write()
+                .tick_data_delivery(self.subscribers.0, now, write);
         }
     }
 
