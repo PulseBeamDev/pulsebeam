@@ -193,22 +193,51 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
                 .ok_or(AdmissionError::Rtc(
                     pulsebeam_rtc::WriteError::UnknownStream,
                 ))?;
-        let (output, next) = self
-            .timeline
-            .prepare(
-                branch,
-                timeline::Input {
-                    sequence: evidence.output_position,
-                    timestamp: packet.header().timestamp,
-                },
-                at,
-                timeline::Transmitted {
-                    primary,
-                    sender_report,
-                },
-                replace_queued,
+        let input = timeline::Input {
+            sequence: evidence.output_position,
+            timestamp: packet.header().timestamp,
+        };
+        let transmitted = timeline::Transmitted {
+            primary,
+            sender_report,
+        };
+        let splice = evidence.splice_from.map(|previous| {
+            (
+                branch.with_branch(previous.branch),
+                previous.forwarded_through,
             )
-            .map_err(AdmissionError::Timeline)?;
+        });
+        let (output, next) = if let Some((previous, through)) = splice {
+            if !replace_queued
+                || self.committed_branch() != Some(previous)
+                || !self.strict_dd
+                || packet.header().profile != Profile::Vp9
+                || evidence.reset_after.is_some()
+            {
+                return Err(AdmissionError::Timeline(timeline::Rejected::Stale));
+            }
+            // Old work may have been paced when the snapshot was taken. Use
+            // the snapshot only if its exact send frontier is still current.
+            let previous_timestamp = self
+                .timeline
+                .output_index(through)
+                .filter(|&index| Some(index) == primary)
+                .and_then(|index| {
+                    rtc.forwarded_rtp_original(
+                        mid.as_str(),
+                        self.output.primary,
+                        previous.scope()?,
+                        index,
+                    )
+                })
+                .ok_or(AdmissionError::Timeline(timeline::Rejected::Stale))?;
+            self.timeline
+                .prepare_splice(branch, input, at, transmitted, previous_timestamp)
+        } else {
+            self.timeline
+                .prepare(branch, input, at, transmitted, replace_queued)
+        }
+        .map_err(AdmissionError::Timeline)?;
         let scope = branch
             .scope()
             .ok_or(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState))?
@@ -278,13 +307,18 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
             let mut write = Ok(());
             // RTC pending and repair lifetimes do not share a definitive expiry.
             let retention = Retention::SenderLifetime;
-            let result = mapper.offer(at, retention, input, |dd| {
+            let admit = |dd: Option<&[u8]>| {
                 if self.strict_dd && dd.is_none() {
                     return false;
                 }
                 write = enqueue(dd);
                 write.is_ok()
-            });
+            };
+            let result = if let Some((previous, _)) = splice {
+                mapper.offer_splice(at, retention, previous, input, admit)
+            } else {
+                mapper.offer(at, retention, input, admit)
+            };
             let may_omit = match (result, write) {
                 (Ok(()), _) => false,
                 (
@@ -337,6 +371,27 @@ impl SenderLeg<crate::shard::router::FabricLocalBranch> {
 
     pub(crate) fn committed_branch(&self) -> Option<crate::shard::router::FabricLocalBranch> {
         self.timeline.committed_source()
+    }
+
+    pub(crate) fn forwarded(
+        &self,
+        rtc: &pulsebeam_rtc::RtcConnection,
+        branch: crate::shard::router::FabricLocalBranch,
+        position: u64,
+    ) -> bool {
+        self.committed_branch() == Some(branch)
+            && branch
+                .scope()
+                .zip(self.timeline.output_index(position))
+                .is_some_and(|(scope, index)| {
+                    rtc.forwarded_rtp_original(
+                        self.output.mid.as_str(),
+                        self.output.primary,
+                        scope,
+                        index,
+                    )
+                    .is_some()
+                })
     }
 
     pub(crate) fn stage_branch(&mut self, branch: crate::shard::router::FabricLocalBranch) {

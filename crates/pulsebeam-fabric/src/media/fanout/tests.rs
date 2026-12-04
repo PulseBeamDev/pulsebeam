@@ -2420,6 +2420,153 @@ fn wan_vp9_downshift_requalifies_only_a_live_unforwarded_entry() {
 }
 
 #[test]
+fn wan_vp9_downshift_splices_only_from_complete_forwarded_ancestry() {
+    use pulsebeam_core::dd::{
+        DecodeTargetIndication::{NotPresent, Required, Switch},
+        DependencyDescriptor, DependencyDescriptorWriter, FrameDependencyTemplate,
+        TemplateDependencyStructure,
+        output::Mode,
+    };
+    let base = FrameDependencyTemplate {
+        dtis: [Switch, Switch].into_iter().collect(),
+        ..Default::default()
+    };
+    let upper = FrameDependencyTemplate {
+        spatial_id: 1,
+        dtis: [NotPresent, Required].into_iter().collect(),
+        frame_diffs: [1].into_iter().collect(),
+        ..Default::default()
+    };
+    let delta = FrameDependencyTemplate {
+        dtis: [Required, Required].into_iter().collect(),
+        frame_diffs: [2].into_iter().collect(),
+        ..Default::default()
+    };
+    let structure = TemplateDependencyStructure {
+        decode_target_count: 2,
+        templates: [base.clone(), delta.clone(), upper.clone()]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let emission = Emission::new(Profile::Vp9, &[ExtensionKind::DependencyDescriptor]).unwrap();
+    let now = Instant::now();
+    for (tail_forwarded, old_context, prequeued, live_ingress) in [
+        (true, true, false, true),
+        (true, true, true, true),
+        (false, true, true, true),
+        (true, false, true, true),
+        (true, true, true, false),
+    ] {
+        let mut fanout = SourceFanout::new(emission);
+        let destination = Subscriber::allocate();
+        let high = fanout
+            .install_filtered_branch(destination, emission, DecodeTarget::new(1).unwrap())
+            .unwrap();
+        let mut writer = DependencyDescriptorWriter::new();
+        let mut offer = |fanout: &mut SourceFanout, sequence| {
+            let (start, end, template, number, attached, dependencies) = match sequence {
+                100 => (true, false, 0, 10, true, &base),
+                101 => (false, true, 0, 10, false, &base),
+                102 => (true, true, 2, 11, false, &upper),
+                103 => (true, true, 1, 12, false, &delta),
+                _ => (true, true, 0, 13, true, &base),
+            };
+            let packet = write_dd_test_packet(
+                &mut writer,
+                Profile::Vp9,
+                sequence,
+                if sequence <= 102 { 9000 } else { 12000 },
+                &DependencyDescriptor {
+                    start_of_frame: start,
+                    end_of_frame: end,
+                    template_id: template,
+                    frame_number: number,
+                    attached_structure: attached.then(|| Box::new(structure.clone())),
+                    frame_dependencies: dependencies.clone(),
+                    ..Default::default()
+                },
+            );
+            fanout
+                .offer_bound_network(now, now, u64::from(sequence), NonZeroU64::MIN, packet, None)
+                .unwrap();
+        };
+        for sequence in 100..=102 + u32::from(prequeued) {
+            offer(&mut fanout, sequence);
+        }
+        let take = |fanout: &mut SourceFanout, branch| {
+            fanout
+                .admit_with_evidence(
+                    now,
+                    branch,
+                    destination,
+                    |_| true,
+                    |seq, _, evidence| {
+                        Ok::<_, std::convert::Infallible>((
+                            seq,
+                            evidence.mode,
+                            evidence.splice_from,
+                            evidence.entry,
+                            evidence.reset_after,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        // Both base packets can be enqueued at RTC while the upper packet is
+        // still queued at Fabric. Only the explicitly forwarded base counts.
+        for sequence in 100..=101 {
+            assert_eq!(take(&mut fanout, high).unwrap().0, sequence);
+        }
+        if !old_context {
+            assert!(fanout.lose_output_context(high, destination));
+        }
+        let low = fanout
+            .install_filtered_branch(destination, emission, DecodeTarget::new(0).unwrap())
+            .unwrap();
+        // Restaging an uncommitted candidate can carry such a fence. It
+        // cannot erase the committed leg's proof, or leak its stale queue.
+        fanout.branches[low].dd_reset = Some(101);
+        fanout.stage_wan_vp9_downshift(
+            now,
+            (high, low),
+            destination,
+            |position| position == 100 || position == 101 && tail_forwarded,
+            |_| live_ingress,
+        );
+        if !prequeued {
+            assert_eq!(take(&mut fanout, low), None);
+            offer(&mut fanout, 103);
+        }
+        let spliced = tail_forwarded && old_context && live_ingress;
+        assert_eq!(
+            take(&mut fanout, low),
+            spliced.then_some((
+                103,
+                Mode::Filtered(0),
+                Some(SpliceFrom {
+                    branch: high,
+                    forwarded_through: 101
+                }),
+                true,
+                None,
+            ))
+        );
+        offer(&mut fanout, 104);
+        assert_eq!(
+            take(&mut fanout, low),
+            Some((
+                104,
+                Mode::Filtered(0),
+                None,
+                !spliced,
+                (!spliced).then_some(101)
+            ))
+        );
+    }
+}
+
+#[test]
 fn wan_omission_carrier_bridges_only_the_proven_gap() {
     use pulsebeam_core::dd::{
         DecodeTargetIndication::Switch, DependencyDescriptor, FrameDependencyTemplate,

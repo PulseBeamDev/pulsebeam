@@ -5285,18 +5285,30 @@ impl ShardExecution {
                 "Staged WAN VP9 projection"
             );
             let now = Instant::now();
+            let downshift = Self::wan_vp9_downshift(
+                &self.runtime,
+                &mut self.registry,
+                branch,
+                destination,
+                now,
+            );
+            if let Some(previous) = downshift
+                && let Some(receiver) = self.registry.resolve_mut(destination)
+            {
+                self.runtime.stage_network_vp9_downshift(
+                    now,
+                    previous,
+                    branch,
+                    destination,
+                    |position| receiver.fabric_rtp_forwarded(mid, previous, position),
+                );
+            }
             if let Some(interest) = self.runtime.network_media_refresh(source, now) {
                 self.pipeline
                     .push_shard_event(ShardEvent::NetworkMediaRefresh(Box::new(interest)));
             } else if self.wan_vp9_followups.len() < MAX_WAN_VP9_FOLLOWUPS
                 && let Some(at) = self.runtime.network_vp9_followup_at(source, now)
-                && Self::wan_vp9_downshift(
-                    &self.runtime,
-                    &mut self.registry,
-                    branch,
-                    destination,
-                    now,
-                )
+                && downshift.is_some()
             {
                 self.wan_vp9_followups.insert((at, source));
             }
@@ -5319,30 +5331,18 @@ impl ShardExecution {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
         now: Instant,
-    ) -> bool {
-        let Some(receiver) = registry
+    ) -> Option<FabricLocalBranch> {
+        let receiver = registry
             .resolve_mut(destination)
-            .filter(|owner| owner.fabric_io_authorized())
-        else {
-            return false;
-        };
-        let Some(old) = receiver
+            .filter(|owner| owner.fabric_io_authorized())?;
+        let previous = receiver
             .staged_fabric_predecessor(branch)
-            .filter(|old| old.source() == branch.source())
-        else {
-            return false;
-        };
-        let Some((track, _)) = runtime.fabric_branch_video_source(branch) else {
-            return false;
-        };
-        let (Some(old), Some(next), Some((allowed, _))) = (
-            runtime.fabric_branch_target(old),
-            runtime.fabric_branch_target(branch),
-            receiver.wan_allowed_targets(track, now),
-        ) else {
-            return false;
-        };
-        allowed & (1 << old) == 0 && allowed & (1 << next) != 0
+            .filter(|old| old.source() == branch.source())?;
+        let (track, _) = runtime.fabric_branch_video_source(branch)?;
+        let old = runtime.fabric_branch_target(previous)?;
+        let next = runtime.fabric_branch_target(branch)?;
+        let (allowed, _) = receiver.wan_allowed_targets(track, now)?;
+        (allowed & (1 << old) == 0 && allowed & (1 << next) != 0).then_some(previous)
     }
 
     fn advance_wan_vp9_followups(&mut self, now: Instant) {
@@ -5366,6 +5366,7 @@ impl ShardExecution {
                 && runtime
                     .awaiting_fabric_refresh(source, |branch, destination| {
                         Self::wan_vp9_downshift(runtime, registry, branch, destination, now)
+                            .is_some()
                     })
                     .is_some();
             if waiting && let Some(interest) = self.runtime.network_vp9_followup(source, now) {

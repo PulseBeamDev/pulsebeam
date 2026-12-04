@@ -13,9 +13,11 @@ pub(super) struct Ancestry {
 
 struct AdmittedPacket {
     frame: u64,
+    output_position: Option<u64>,
     forwarded: bool,
 }
 
+#[derive(Clone)]
 struct AdmittedFrame {
     start: Option<u64>,
     end: Option<u64>,
@@ -49,7 +51,7 @@ impl Ancestry {
     pub(super) fn record(
         &mut self,
         number: u64,
-        sequence: u64,
+        (sequence, output_position): (u64, u64),
         evidence: &Qualified,
         initialized: bool,
     ) {
@@ -73,6 +75,7 @@ impl Ancestry {
         }
         self.packets.entry(sequence).or_insert(AdmittedPacket {
             frame: number,
+            output_position: Some(output_position),
             forwarded: false,
         });
     }
@@ -87,6 +90,44 @@ impl Ancestry {
 
     pub(super) fn discard_pending(&mut self) {
         self.packets.retain(|_, packet| packet.forwarded);
+    }
+
+    /// Keep only physically forwarded packets. Inherited packets keep their
+    /// ancestry but never name an output position in the new projection.
+    pub(super) fn forwarded_snapshot(
+        &self,
+        forwarded: impl Fn(u64) -> bool,
+    ) -> Option<(Self, (u64, u64), u64)> {
+        let mut frontier = None;
+        let mut high_frame = 0;
+        let mut packets = BTreeMap::new();
+        for (&sequence, packet) in &self.packets {
+            let position = packet
+                .output_position
+                .filter(|&position| forwarded(position));
+            if let Some(position) = position {
+                frontier = Some((sequence, position));
+            }
+            if packet.forwarded || position.is_some() {
+                high_frame = high_frame.max(packet.frame);
+                packets.insert(
+                    sequence,
+                    AdmittedPacket {
+                        output_position: None,
+                        forwarded: true,
+                        frame: packet.frame,
+                    },
+                );
+            }
+        }
+        Some((
+            Self {
+                packets,
+                frames: self.frames.clone(),
+            },
+            frontier?,
+            high_frame,
+        ))
     }
 
     pub(super) fn supports_switch(&self, number: u64, evidence: &Qualified, target: usize) -> bool {

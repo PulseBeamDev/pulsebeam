@@ -245,6 +245,12 @@ impl DependencyEvidence {
         (qualified.structure_sequence == structure_sequence).then_some(qualified)
     }
 
+    pub fn replay_live(&self, sequence: u64, raw: &[u8]) -> Option<(Qualified, FrameStatus)> {
+        let qualified = self.context.qualify(sequence, Some(raw)).ok()??;
+        let frame = self.frames.resolve_retained(sequence, &qualified)?;
+        Some((qualified, FrameStatus::Resolved(frame)))
+    }
+
     pub fn structure_for<'a>(
         &'a self,
         qualified: &'a Qualified,

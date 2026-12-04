@@ -1297,6 +1297,15 @@ impl RtcDriver {
             .rtp_egress_extension_id(mid.as_str(), Some(primary), uri)
     }
 
+    pub(super) fn fabric_rtp_forwarded(
+        &self,
+        leg: &crate::rtp::fabric_egress::SenderLeg<crate::shard::router::FabricLocalBranch>,
+        branch: crate::shard::router::FabricLocalBranch,
+        position: u64,
+    ) -> bool {
+        leg.forwarded(&self.rtc, branch, position)
+    }
+
     pub(super) fn fabric_rtp_sender_is_fresh(
         &self,
         output: crate::rtp::fabric_egress::OutputLeg,

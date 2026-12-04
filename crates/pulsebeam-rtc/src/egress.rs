@@ -435,6 +435,18 @@ impl MediaEgress {
         Some((sender.highest_sequence, sender.highest_sender_report))
     }
 
+    pub(crate) fn forwarded_original(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        scope: crate::MediaScope,
+        index: u64,
+    ) -> Option<u32> {
+        let sender = self.active_sender(mid, primary)?;
+        let packet = self.retained_packet(RetainedKey { sender, index })?;
+        scope.includes(packet.scope?).then_some(packet.timestamp)
+    }
+
     pub(crate) fn plaintext_rtp_sizes(
         &self,
         mid: &str,

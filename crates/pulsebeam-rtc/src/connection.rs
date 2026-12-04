@@ -445,6 +445,18 @@ impl RtcConnection {
         self.egress.progress(mid, primary)
     }
 
+    /// Wire timestamp of an exact retained primary transmission. Queue
+    /// admission, cancelled sends, and repair transmissions do not count.
+    pub fn forwarded_rtp_original(
+        &self,
+        mid: &str,
+        primary: Option<u32>,
+        scope: crate::MediaScope,
+        index: u64,
+    ) -> Option<u32> {
+        self.egress.forwarded_original(mid, primary, scope, index)
+    }
+
     /// The active output ID for a caller-supplied semantic media extension.
     pub fn rtp_egress_extension_id(
         &self,

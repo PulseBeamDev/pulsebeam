@@ -129,6 +129,23 @@ impl<S: Copy + Eq> OutputMapper<S> {
         self.commit(proposal)
     }
 
+    /// Keep the descriptor epoch and templates when a branch proves a
+    /// dependent downshift from the previously committed branch.
+    pub fn offer_splice(
+        &mut self,
+        now: Instant,
+        retention: impl Into<Retention>,
+        previous: S,
+        packet: Packet<'_, S>,
+        admit: impl FnOnce(Option<&[u8]>) -> bool,
+    ) -> Result<(), Rejected> {
+        let proposal = self.prepare_with_predecessor(now, retention, packet, Some(previous))?;
+        if !admit(proposal.descriptor()) {
+            return Err(Rejected::Admission);
+        }
+        self.commit(proposal)
+    }
+
     /// Prepare without publishing. Hold the proposal until final admission,
     /// or discard it if the source is fenced.
     pub fn prepare(
@@ -136,6 +153,16 @@ impl<S: Copy + Eq> OutputMapper<S> {
         now: Instant,
         retention: impl Into<Retention>,
         packet: Packet<'_, S>,
+    ) -> Result<Prepared<S>, Rejected> {
+        self.prepare_with_predecessor(now, retention, packet, None)
+    }
+
+    fn prepare_with_predecessor(
+        &self,
+        now: Instant,
+        retention: impl Into<Retention>,
+        packet: Packet<'_, S>,
+        previous: Option<S>,
     ) -> Result<Prepared<S>, Rejected> {
         if self.revision == u64::MAX {
             return Err(Rejected::Stale);
@@ -151,14 +178,21 @@ impl<S: Copy + Eq> OutputMapper<S> {
         let same_source = self
             .epoch
             .as_ref()
-            .is_some_and(|epoch| epoch.source == source);
+            .is_some_and(|epoch| epoch.source == previous.unwrap_or(source));
+        if previous.is_some_and(|previous| previous == source || !same_source || late || !entry) {
+            return Err(Rejected::Stale);
+        }
         let applicable = |mapping: &Mapping, dd: &Evidence<'_>| {
             same_source
                 && mapping.structure_origin == dd.qualified.structure_origin
                 && mapping.structure_sequence <= dd.qualified.structure_sequence
         };
         let Some(dd) = dd else {
-            return self.without_dd(mode, output_sequence);
+            return if previous.is_some() {
+                Err(Rejected::Bootstrap)
+            } else {
+                self.without_dd(mode, output_sequence)
+            };
         };
         let qualified = dd.qualified;
         let descriptor = &qualified.descriptor;
@@ -179,13 +213,21 @@ impl<S: Copy + Eq> OutputMapper<S> {
         }
         let new_mapping = current.is_none();
         let mode_change = current.is_some_and(|mapping| mapping.mode != mode);
+        if previous.is_some()
+            && !current.is_some_and(|mapping| {
+                matches!((mapping.mode, mode),
+                (Mode::Filtered(old), Mode::Filtered(next)) if next < old)
+            })
+        {
+            return Err(Rejected::Bootstrap);
+        }
         if matches!(mode, Mode::Filtered(_)) && (new_mapping || mode_change) && !entry {
             return Err(Rejected::Bootstrap);
         }
         if new_mapping && descriptor.attached_structure.is_none() {
             return self.without_dd(mode, output_sequence);
         }
-        let new_epoch = !same_source;
+        let new_epoch = !same_source || previous.is_some();
         let (anchor_in, anchor_out) = match self.epoch.as_ref().filter(|_| same_source) {
             Some(epoch) => (epoch.input, epoch.output),
             None => (

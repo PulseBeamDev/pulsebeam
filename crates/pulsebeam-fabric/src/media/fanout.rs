@@ -145,6 +145,7 @@ impl DataAdmission<'_> {
 pub struct OutputEvidence {
     pub mode: pulsebeam_core::dd::output::Mode,
     pub entry: bool,
+    pub splice_from: Option<SpliceFrom>,
     pub reset_after: Option<u64>,
     pub dd: Option<(u64, Qualified)>,
     pub output_position: u64,
@@ -152,6 +153,13 @@ pub struct OutputEvidence {
     pub ingress: Option<NonZeroU64>,
     pub capture: Option<pulsebeam_clock::deadline::Timing>,
     pub sender_ntp: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpliceFrom {
+    pub branch: FabricBranchHandle,
+    /// Exact forwarded frontier in the predecessor's projected positions.
+    pub forwarded_through: u64,
 }
 
 pub struct RtpOffer<'a> {
@@ -479,6 +487,7 @@ struct Branch {
     qualified_whole: bool,
     dd_reset: Option<u64>,
     dd_structure: Option<(u64, u64)>,
+    downshift_from: Option<SpliceFrom>,
     omitted: u64,
     last_omitted: Option<u64>,
     missing: VecDeque<MissingPosition>,
@@ -499,6 +508,7 @@ struct Queued {
     ingress: Option<NonZeroU64>,
     selection: pulsebeam_core::dd::output::Mode,
     entry: bool,
+    splice_from: Option<SpliceFrom>,
     frame: Option<FrameReservation>,
 }
 
@@ -520,6 +530,7 @@ impl Branch {
             filter,
             dd_reset: None,
             dd_structure: None,
+            downshift_from: None,
             omitted: 0,
             last_omitted: None,
             missing: VecDeque::new(),
@@ -692,6 +703,108 @@ impl SourceFanout {
         }
         next.signal_live_readiness(replacement, true, &mut self.live_readiness);
         Some(replacement)
+    }
+
+    /// Seed a fresh WAN target from the exact predecessor's confirmed output.
+    /// Neither the predecessor's branch cursor nor its queued work is inherited.
+    pub fn stage_wan_vp9_downshift(
+        &mut self,
+        now: Instant,
+        (previous, next): (FabricBranchHandle, FabricBranchHandle),
+        destination: Subscriber,
+        forwarded: impl Fn(u64) -> bool,
+        permits: impl Fn(NonZeroU64) -> bool,
+    ) {
+        if self.fenced || self.emission.profile() != Profile::Vp9 {
+            return;
+        }
+        let Some([old, new]) = self.branches.get_disjoint_mut([previous, next]) else {
+            return;
+        };
+        if old.destination != destination || new.destination != destination || !new.queue.is_empty()
+        {
+            return;
+        }
+        let (Some(old_filter), Some(target), Some(structure)) = (
+            &old.filter,
+            new.filter.as_ref().map(|filter| filter.selected_target()),
+            old.dd_structure,
+        ) else {
+            return;
+        };
+        let mut filter = Box::new(FilteredBranch::new(target, true));
+        let Some((source_frontier, forwarded_through)) =
+            filter.stage_downshift(old_filter, forwarded)
+        else {
+            return;
+        };
+        let mut staged = Branch::new(destination, Some(filter), false);
+        staged.dd_reset = new.dd_reset;
+        staged.dd_structure = Some(structure);
+        staged.downshift_from = Some(SpliceFrom {
+            branch: previous,
+            forwarded_through,
+        });
+        // A base frame may already be in the old paced queue. Requalify the
+        // bounded live suffix at the lower target instead of crediting it as
+        // forwarded or draining the now over-budget projection.
+        let mut replay = || {
+            let evidence = self.evidence.as_ref()?;
+            let through = evidence.ordered_through?;
+            let mut expected = source_frontier.checked_add(1)?;
+            if expected > through {
+                return Some(());
+            }
+            if through.saturating_sub(source_frontier) > u64::try_from(QUEUE_PACKETS).ok()? {
+                return None;
+            }
+            for (&sequence, frozen) in self.fates.range(expected..=through) {
+                if frozen.live_arrival.is_none() {
+                    continue;
+                }
+                let ingress = frozen.live_ingress.filter(|&ingress| permits(ingress))?;
+                if !frozen.live(now) {
+                    return None;
+                }
+                if expected < sequence {
+                    if covers_omission(frozen.omitted, expected..sequence) {
+                        staged.omitted = staged.omitted.saturating_add(sequence - expected);
+                    } else if !self
+                        .media_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.covers_padding(expected..sequence))
+                    {
+                        return None;
+                    }
+                }
+                let raw = frozen
+                    .packet
+                    .extensions()
+                    .find(|extension| extension.kind == ExtensionKind::DependencyDescriptor)?
+                    .value;
+                let dd = evidence.dd.replay_live(sequence, raw)?;
+                if dd.0.structure_origin != structure.1 {
+                    return None;
+                }
+                let work = LiveWork::new(
+                    self.high?,
+                    sequence,
+                    frozen.live_arrival?,
+                    frozen.packet.remaining_hops(),
+                )?;
+                let mut report = Offers::default();
+                staged.offer(now, work, Some(ingress), Some(&dd), true, &mut report);
+                if report.enqueued + report.omitted != 1 {
+                    return None;
+                }
+                expected = sequence.checked_add(1)?;
+            }
+            (expected > through).then_some(())
+        };
+        if replay().is_some() {
+            *new = staged;
+            new.signal_live_readiness(next, true, &mut self.live_readiness);
+        }
     }
 
     pub fn branch_target(&self, branch: FabricBranchHandle) -> Option<DecodeTarget> {
@@ -1517,6 +1630,7 @@ impl SourceFanout {
                         ingress,
                         selection: pulsebeam_core::dd::output::Mode::Whole,
                         entry: false,
+                        splice_from: None,
                         frame: None,
                     })
                     .is_ok()
@@ -2619,6 +2733,7 @@ impl SourceFanout {
             mode: queued.selection,
             marker,
             entry: queued.entry,
+            splice_from: queued.splice_from,
             reset_after: branch.dd_reset,
             dd,
             output_position: queued.output_position,
@@ -2803,7 +2918,8 @@ impl Branch {
                 if queue.is_full() {
                     return false;
                 }
-                if kind == Enqueue::Enter {
+                let entry = kind != Enqueue::Continue;
+                if entry {
                     queue.clear();
                 }
                 if queue
@@ -2815,7 +2931,10 @@ impl Branch {
                         hops,
                         ingress,
                         selection: pulsebeam_core::dd::output::Mode::Whole,
-                        entry: kind == Enqueue::Enter,
+                        entry,
+                        splice_from: (kind == Enqueue::Splice)
+                            .then_some(self.downshift_from)
+                            .flatten(),
                         frame,
                     })
                     .is_err()
@@ -2841,19 +2960,25 @@ impl Branch {
                     self.dd_structure.map(|(_, origin)| origin) != Some(q.structure_origin)
                 });
                 let reset = changed && !filter.awaiting_entry();
-                if reset {
+                if reset || changed && filter.awaiting_downshift() {
                     filter.lose_context();
                 }
                 if let Some(q) = qualified {
                     self.dd_structure = Some((q.structure_sequence, q.structure_origin));
                 }
                 let qualified = qualified.filter(|q| {
-                    !filter.awaiting_entry() || q.descriptor.attached_structure.is_some()
+                    !filter.awaiting_entry()
+                        || filter.awaiting_downshift() && ingress.is_some() && in_order
+                        || q.descriptor.attached_structure.is_some()
                 });
-                let mut decision = filter.offer(sequence, frame, qualified, enqueue);
+                let mut decision =
+                    filter.offer_projected((sequence, output_position), frame, qualified, enqueue);
                 if reset && decision != Decision::Entered || decision == Decision::Refused {
                     filter.lose_context();
                     decision = Decision::Suspended;
+                }
+                if !filter.awaiting_downshift() {
+                    self.downshift_from = None;
                 }
                 if decision == Decision::Suspended {
                     self.dd_reset = self.dd_reset.max(Some(sequence));
@@ -2864,6 +2989,12 @@ impl Branch {
                     packet.selection = pulsebeam_core::dd::output::Mode::Filtered(
                         filter.selected_target().index(),
                     );
+                    if packet.splice_from.is_some() {
+                        // The inherited restage fence guarded this uncommitted
+                        // queue, not the predecessor's decoder mapping. The
+                        // splice has passed it and installed its own frame fence.
+                        self.dd_reset = None;
+                    }
                 }
                 filtered = Some(decision);
                 matches!(decision, Decision::Admitted | Decision::Entered)
@@ -2933,6 +3064,7 @@ impl Branch {
     fn reset_dd_output(&mut self, fence: Option<u64>) -> bool {
         self.dd_reset = self.dd_reset.max(fence);
         self.entry_waiting_tail = None;
+        self.downshift_from = None;
         if !self.requires_dd() {
             return false;
         }

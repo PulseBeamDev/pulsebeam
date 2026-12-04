@@ -1141,6 +1141,18 @@ impl Connection {
         })
     }
 
+    pub(crate) fn fabric_rtp_forwarded(
+        &self,
+        mid: Mid,
+        branch: FabricLocalBranch,
+        position: u64,
+    ) -> bool {
+        self.media_egress.get(&mid).is_some_and(|output| {
+            self.transport
+                .fabric_rtp_forwarded(&output.leg, branch, position)
+        })
+    }
+
     pub(crate) fn staged_fabric_predecessor(
         &self,
         branch: FabricLocalBranch,

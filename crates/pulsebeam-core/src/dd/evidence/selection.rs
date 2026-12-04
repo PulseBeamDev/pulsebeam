@@ -36,6 +36,8 @@ pub enum Enqueue {
     Continue,
     /// Atomically replace pending work only if the first packet can be queued.
     Enter,
+    /// Enter a lower target using only the predecessor's confirmed ancestry.
+    Splice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +57,7 @@ pub struct FilteredBranch {
     pending: Option<DecodeTarget>,
     independent_entry_qualified: bool,
     active: bool,
+    downshift: bool,
     highest_evaluated: Option<u64>,
     fence: Option<u64>,
     high_frame: Option<u64>,
@@ -71,6 +74,7 @@ impl FilteredBranch {
             pending: None,
             independent_entry_qualified,
             active: false,
+            downshift: false,
             highest_evaluated: None,
             fence: None,
             high_frame: None,
@@ -100,6 +104,32 @@ impl FilteredBranch {
         self.pending = (target != self.target).then_some(target);
     }
 
+    /// Arm a fresh lower target with a snapshot, not the predecessor's pending work.
+    /// The caller must bind both branches to the same source and sending leg.
+    pub fn stage_downshift(
+        &mut self,
+        previous: &Self,
+        forwarded: impl Fn(u64) -> bool,
+    ) -> Option<(u64, u64)> {
+        if self.highest_evaluated.is_some()
+            || !previous.active
+            || self.target.0 >= previous.target.0
+        {
+            return None;
+        }
+        let (ancestry, frontier, high_frame) = previous.ancestry.forwarded_snapshot(forwarded)?;
+        self.ancestry = ancestry;
+        self.fence = Some(frontier.0);
+        self.highest_evaluated = self.fence;
+        self.high_frame = Some(high_frame);
+        self.downshift = true;
+        Some(frontier)
+    }
+
+    pub fn awaiting_downshift(&self) -> bool {
+        self.downshift
+    }
+
     /// Confirm irreversible local forwarding of a previously admitted source
     /// position in this branch's current source incarnation. This is not a
     /// remote reception acknowledgment.
@@ -118,6 +148,16 @@ impl FilteredBranch {
         evidence: Option<&Qualified>,
         enqueue: impl FnOnce(Enqueue) -> bool,
     ) -> Decision {
+        self.offer_projected((sequence, sequence), frame, evidence, enqueue)
+    }
+
+    pub fn offer_projected(
+        &mut self,
+        position @ (sequence, _): (u64, u64),
+        frame: FrameStatus,
+        evidence: Option<&Qualified>,
+        enqueue: impl FnOnce(Enqueue) -> bool,
+    ) -> Decision {
         if self.fence.is_some_and(|fence| sequence <= fence)
             || self
                 .highest_evaluated
@@ -132,7 +172,8 @@ impl FilteredBranch {
         let (FrameStatus::Resolved(number), Some(evidence)) = (frame, evidence) else {
             return self.suspend();
         };
-        let high = self.high_frame.map_or(number, |high| high.max(number));
+        let previous_high = self.high_frame;
+        let high = previous_high.map_or(number, |high| high.max(number));
         let oldest = high.saturating_sub(FRAME_HISTORY.saturating_sub(1));
         if number < oldest {
             return Decision::Fenced;
@@ -170,14 +211,31 @@ impl FilteredBranch {
             && self
                 .ancestry
                 .supports_switch(number, evidence, usize::from(desired.0));
-        let entry =
-            (fresh && independent && (!self.active || self.pending.is_some())) || can_switch;
+        let indication = desired.indication(evidence);
+        let splice = self.downshift
+            && !independent
+            && fresh
+            && previous_high.is_some_and(|high| number > high)
+            && evidence.descriptor.start_of_frame
+            && indication.is_some_and(|dti| dti != DecodeTargetIndication::NotPresent)
+            && self
+                .ancestry
+                .supports_switch(number, evidence, usize::from(desired.0));
+        if self.downshift && indication == Some(DecodeTargetIndication::NotPresent) {
+            return Decision::Omitted;
+        }
+        let entry = (fresh && independent && (!self.active || self.pending.is_some()))
+            || can_switch
+            || splice;
         if entry
-            && let Some(indication) = desired
-                .indication(evidence)
-                .filter(|dti| *dti != DecodeTargetIndication::NotPresent)
+            && let Some(indication) =
+                indication.filter(|dti| *dti != DecodeTargetIndication::NotPresent)
         {
-            if !enqueue(Enqueue::Enter) {
+            if !enqueue(if splice {
+                Enqueue::Splice
+            } else {
+                Enqueue::Enter
+            }) {
                 return Decision::Refused;
             }
             self.fence = sequence.checked_sub(1);
@@ -189,13 +247,17 @@ impl FilteredBranch {
             }
             self.frames.insert(number, indication);
             self.ancestry
-                .record(number, sequence, evidence, independent);
+                .record(number, position, evidence, independent);
+            self.downshift = false;
             self.target = desired;
             self.pending = None;
             self.active = true;
             return Decision::Entered;
         }
         if !self.active {
+            if self.downshift {
+                self.suspend();
+            }
             return Decision::AwaitingEntry;
         }
         let Some(indication) = self.target.indication(evidence) else {
@@ -213,7 +275,7 @@ impl FilteredBranch {
             Decision::Omitted
         } else if enqueue(Enqueue::Continue) {
             self.ancestry
-                .record(number, sequence, evidence, independent);
+                .record(number, position, evidence, independent);
             Decision::Admitted
         } else {
             Decision::Refused
@@ -226,6 +288,7 @@ impl FilteredBranch {
 
     fn suspend(&mut self) -> Decision {
         self.fence = self.highest_evaluated;
+        self.downshift = false;
         self.frames.clear();
         self.ancestry = Ancestry::default();
         if std::mem::replace(&mut self.active, false) {

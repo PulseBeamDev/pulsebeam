@@ -676,7 +676,11 @@ impl VideoAllocator {
         else {
             return false;
         };
-        if slot.fabric_gate == FabricGate::AwaitAllocation {
+        if slot.fabric_gate == FabricGate::AwaitAllocation
+            || self
+                .wan_allowed_targets(track, Instant::now())
+                .is_some_and(|(allowed, _)| allowed & (1 << target) == 0)
+        {
             return false;
         }
         let matches = |(publication, source): StreamId| {

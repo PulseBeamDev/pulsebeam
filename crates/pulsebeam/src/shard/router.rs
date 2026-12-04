@@ -92,6 +92,10 @@ impl FabricLocalBranch {
         }
     }
 
+    pub(crate) fn with_branch(self, branch: FabricBranchHandle) -> Self {
+        Self { branch, ..self }
+    }
+
     pub(crate) fn scope(self) -> Option<pulsebeam_rtc::MediaScope> {
         use slotmap::Key;
         let source = u128::from(self.source.data().as_ffi());
@@ -2484,6 +2488,36 @@ impl ShardRuntime {
             source: previous.source,
             branch,
         })
+    }
+
+    pub(super) fn stage_network_vp9_downshift(
+        &mut self,
+        now: pulsebeam_runtime::time::Instant,
+        previous: FabricLocalBranch,
+        next: FabricLocalBranch,
+        destination: ParticipantHandle,
+        forwarded: impl Fn(u64) -> bool,
+    ) {
+        if previous.source != next.source || !self.can_project_network_vp9(next.source) {
+            return;
+        }
+        if let Some(bound) = self.fabric_sources.get_mut(next.source)
+            && let FabricIngress::Network { children, .. } = &bound.ingress
+        {
+            bound.fanout.write().stage_wan_vp9_downshift(
+                now,
+                (previous.branch, next.branch),
+                self.subscribers.subscriber(destination),
+                forwarded,
+                |ingress| {
+                    children.iter().any(|child| {
+                        child.ingress == ingress
+                            && child.spec.window.is_some()
+                            && child.lifetime.is_live()
+                    })
+                },
+            );
+        }
     }
 
     pub(super) fn retire_unbound_network_video_branch(

@@ -91,6 +91,45 @@ impl<B: Copy + Eq> Timeline<B> {
         self.epoch.map(|epoch| epoch.source)
     }
 
+    pub(super) fn output_index(&self, position: u64) -> Option<u64> {
+        let epoch = self.epoch?;
+        epoch
+            .output_sequence
+            .checked_add(position.checked_sub(epoch.input_sequence)?)
+    }
+
+    /// Change projection at a fresh picture without restarting the RTP clock
+    /// or reusing any index the previous branch could have handed off.
+    pub(super) fn prepare_splice(
+        &self,
+        source: B,
+        input: Input,
+        now: Instant,
+        transmitted: Transmitted,
+        previous_timestamp: u32,
+    ) -> Result<(Projected, Self), Rejected> {
+        let mut next = *self;
+        let epoch = next
+            .epoch
+            .as_mut()
+            .filter(|epoch| epoch.source != source)
+            .ok_or(Rejected::Stale)?;
+        let ahead = input
+            .timestamp
+            .wrapping_add(epoch.timestamp_offset)
+            .wrapping_sub(previous_timestamp);
+        if !(1..TIMESTAMP_HALF).contains(&ahead) {
+            return Err(Rejected::Stale);
+        }
+        epoch.source = source;
+        epoch.input_sequence = input.sequence;
+        epoch.output_sequence = self
+            .sequence_high
+            .checked_add(1)
+            .ok_or(Rejected::IndexExhausted)?;
+        next.prepare(source, input, now, transmitted, false)
+    }
+
     /// `cut` is an explicit authorized branch/source change. The caller fences
     /// previous queued work in the same transaction as accepting the new write.
     pub fn prepare(

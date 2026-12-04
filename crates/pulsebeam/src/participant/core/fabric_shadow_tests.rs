@@ -3985,6 +3985,7 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
         let packet = handoff.into_payload_storage::<bytes::Bytes>();
         assert_eq!(packet.payload().as_ptr(), allocation);
         let evidence = OutputEvidence {
+            splice_from: None,
             mode: Mode::Whole,
             entry: false,
             reset_after: None,

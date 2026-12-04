@@ -94,6 +94,20 @@ impl Frames {
         }
     }
 
+    pub fn resolve_retained(&self, sequence: u64, evidence: &Qualified) -> Option<u64> {
+        let descriptor = &evidence.descriptor;
+        let number = extend_frame(self.high?, u64::from(descriptor.frame_number))?;
+        let frame = self.frames.get(&number)?;
+        (!frame.contradictory
+            && (frame.first_seen..=frame.last_seen).contains(&sequence)
+            && frame.structure_origin == evidence.structure_origin
+            && frame.dependencies == descriptor.frame_dependencies
+            && frame.target_chains == evidence.target_chains
+            && (frame.start == Some(sequence)) == descriptor.start_of_frame
+            && (frame.end == Some(sequence)) == descriptor.end_of_frame)
+            .then_some(number)
+    }
+
     pub fn is_consistent(&self, number: u64) -> bool {
         self.frames
             .get(&number)
