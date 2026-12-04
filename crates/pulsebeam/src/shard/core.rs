@@ -3356,9 +3356,6 @@ impl ShardExecution {
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
                 self.runtime.update_network_feedback(update);
             }
-            crate::shard_update::ShardUpdateOp::SetWanTransit { source, enabled } => {
-                self.runtime.set_wan_transit(*source, *enabled);
-            }
             crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
                 self.runtime.install_ordered_worker_receiver(permit.clone());
             }

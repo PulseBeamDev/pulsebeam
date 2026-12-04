@@ -3870,11 +3870,13 @@ impl ControllerActor {
                     source,
                     enabled,
                 } => {
-                    self.stage_update_at(
-                        shard,
-                        outcome.generation,
-                        crate::shard_update::ShardUpdateOp::SetWanTransit { source, enabled },
-                    );
+                    let Some(writer) = self.updates.get_mut(shard.index()) else {
+                        pulsebeam_runtime::fatal!(
+                            "WAN transit demand must target its owning shard"
+                        );
+                    };
+                    writer.stage_wan_transit(outcome.generation, source, enabled);
+                    self.mark_update_touched(shard);
                 }
                 TrackLifecycleOperation::EndMirror(holder) => {
                     self.stage_mirror_withdrawal(outcome.generation, holder);

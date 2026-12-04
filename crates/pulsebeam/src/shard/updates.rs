@@ -121,12 +121,9 @@ impl ShardUpdateApplication {
                             .push_back((*connection, effect.clone()));
                     }
                 }
-                for op in delta
-                    .lifecycle
-                    .iter()
-                    .filter(|op| phase(op) == LifecyclePhase::Runtime)
-                {
-                    self.apply_lifecycle_op(execution, op);
+                // A transit-only shard needs the source before its receive route can bind.
+                for demand in delta.wan_transit.iter().filter(|demand| demand.enabled) {
+                    execution.runtime.set_wan_transit(demand.source, true);
                 }
                 for install in &delta.link_route_installs {
                     execution.install_link_route(install.target);
@@ -159,6 +156,10 @@ impl ShardUpdateApplication {
                 .filter(|op| phase(op) == LifecyclePhase::Binding)
             {
                 self.apply_lifecycle_op(execution, op);
+            }
+            // Decide whether ingress still has local demand after receiver changes apply.
+            for demand in delta.wan_transit.iter().filter(|demand| !demand.enabled) {
+                execution.runtime.set_wan_transit(demand.source, false);
             }
             let link_routes: Vec<_> = delta
                 .link_route_cutoffs
@@ -456,18 +457,15 @@ impl ShardUpdateApplication {
 
 #[derive(PartialEq, Eq)]
 enum LifecyclePhase {
-    Runtime,
     Binding,
     Retire,
 }
 
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
-        ShardUpdateOp::SetWanTransit { enabled: true, .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::ExpectLocalFeedback { .. }
         | ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)
-        | ShardUpdateOp::SetWanTransit { enabled: false, .. }
         | ShardUpdateOp::InstallOrderedWorkerReceiver(_)
         | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }

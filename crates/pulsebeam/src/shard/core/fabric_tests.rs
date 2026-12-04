@@ -465,13 +465,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: transit.publication,
         publisher,
     };
-    writer.stage(
-        6,
-        ShardUpdateOp::SetWanTransit {
-            source,
-            enabled: true,
-        },
-    );
+    writer.stage_wan_transit(6, source, true);
     let mut transit_route = writer.stage_link_route_install(6, transit);
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
@@ -507,13 +501,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publisher: ConnectionId::new(),
         ..source
     };
-    writer.stage(
-        8,
-        ShardUpdateOp::SetWanTransit {
-            source: stale,
-            enabled: false,
-        },
-    );
+    writer.stage_wan_transit(8, stale, false);
     writer.stage_mirror_end(8, stale);
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
@@ -528,18 +516,17 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
             .is_some()
     );
 
-    writer.stage(
-        9,
-        ShardUpdateOp::SetWanTransit {
-            source,
-            enabled: false,
-        },
-    );
+    writer.stage_wan_transit(9, source, false);
     writer.stage_mirror_end(9, source);
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert!(execution.runtime.track_handle(source.publication).is_none());
-    assert!(execution.runtime.network_fabric_source(destination).is_none());
+    assert!(
+        execution
+            .runtime
+            .network_fabric_source(destination)
+            .is_none()
+    );
 }
 
 #[derive(Clone, Copy)]

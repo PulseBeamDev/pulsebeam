@@ -141,10 +141,6 @@ pub(crate) enum ShardUpdateOp {
         route: CompiledRoute,
     },
     UpdateNetworkReverse(NetworkReverseUpdate),
-    SetWanTransit {
-        source: PublicationSource,
-        enabled: bool,
-    },
     InstallOrderedWorkerReceiver(OrderedReceiverPermit),
     RemoveOrderedWorkerReceiver(ShardDataReady),
     InstallWorkerMediaReceiver {
@@ -320,6 +316,12 @@ pub(crate) struct PublicationSource {
 }
 
 #[derive(Debug)]
+pub(crate) struct WanTransitDemand {
+    pub source: PublicationSource,
+    pub enabled: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct LinkRouteCutoff {
     pub target: LinkRouteAttempt,
     pub applied: oneshot::Sender<LinkRouteAttempt>,
@@ -339,6 +341,7 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
     pub receiver_updates: Vec<ReceiverUpdate>,
+    pub wan_transit: Vec<WanTransitDemand>,
     pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
     pub repair_children: Vec<InstallNetworkChild<RepairChild>>,
     pub media_repair_children:
@@ -372,6 +375,7 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
             receiver_updates: Vec::new(),
+            wan_transit: Vec::new(),
             fabric_children: Vec::new(),
             repair_children: Vec::new(),
             media_repair_children: Vec::new(),
@@ -401,6 +405,7 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
             && self.receiver_updates.is_empty()
+            && self.wan_transit.is_empty()
             && self.fabric_children.is_empty()
             && self.repair_children.is_empty()
             && self.media_repair_children.is_empty()
@@ -826,6 +831,23 @@ impl ShardUpdateWriter {
         commit.local_publication_ends.push(end);
     }
 
+    pub(crate) fn stage_wan_transit(
+        &mut self,
+        generation: u64,
+        source: PublicationSource,
+        enabled: bool,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("WAN transit demand must use the current shard generation");
+        }
+        commit
+            .wan_transit
+            .push(WanTransitDemand { source, enabled });
+    }
+
     pub(crate) fn stage_mirror_end(&mut self, generation: u64, source: PublicationSource) {
         let commit = self
             .staged
@@ -1042,8 +1064,7 @@ impl ShardUpdateOp {
             }
             Self::ExpectLocalFeedback { .. }
             | Self::InstallLocalFeedback { .. }
-            | Self::UpdateNetworkReverse(_)
-            | Self::SetWanTransit { .. } => true,
+            | Self::UpdateNetworkReverse(_) => true,
         }
     }
 }
@@ -1077,19 +1098,17 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_and_receiver_changes_share_one_ordered_generation() {
+    fn transit_and_receiver_changes_share_one_ordered_generation() {
         let shard = ShardId::new(1);
         let (mut writer, mut rx) = new_shard_update(shard);
         let (publication_id, receiver_updates) = receiver_update();
-        writer.stage(
+        writer.stage_wan_transit(
             7,
-            ShardUpdateOp::SetWanTransit {
-                source: PublicationSource {
-                    publication: publication_id,
-                    publisher: crate::entity::ConnectionId::new(),
-                },
-                enabled: true,
+            PublicationSource {
+                publication: publication_id,
+                publisher: crate::entity::ConnectionId::new(),
             },
+            true,
         );
         writer.stage_receiver_updates(7, receiver_updates);
         assert_eq!(writer.publish(), Some(7));
@@ -1097,7 +1116,7 @@ mod tests {
         let commit = rx.try_recv().unwrap();
         assert_eq!(commit.shard, shard);
         assert_eq!(commit.generation, 7);
-        assert_eq!(commit.lifecycle.len(), 1);
+        assert_eq!(commit.wan_transit.len(), 1);
         assert_eq!(commit.receiver_updates.len(), 1);
     }
 
@@ -1151,13 +1170,7 @@ mod tests {
             publication: publication_id,
             publisher: crate::entity::ConnectionId::new(),
         };
-        writer.stage(
-            1,
-            ShardUpdateOp::SetWanTransit {
-                source,
-                enabled: true,
-            },
-        );
+        writer.stage_wan_transit(1, source, true);
         assert_eq!(writer.enqueue(), Some(1));
         writer.stage_mirror_end(2, source);
         assert_eq!(writer.enqueue(), Some(2));

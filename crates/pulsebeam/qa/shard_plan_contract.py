@@ -9,7 +9,7 @@ import sys
 WITNESSES = (
     "control::link::tests::link_quarantines_an_endpoint_slot_only_after_its_cutoff",
     "route::tests::accounting_is_scoped_to_one_incarnation",
-    "shard_update::tests::lifecycle_and_receiver_changes_share_one_ordered_generation",
+    "shard_update::tests::transit_and_receiver_changes_share_one_ordered_generation",
     "shard_update::tests::queued_generations_remain_in_order",
     "shard::core::wrong_owner_tests::route_retirement_waits_for_all_receiver_withdrawals",
     "shard::core::wrong_owner_tests::replacement_waits_for_exact_receiver_withdrawal",
