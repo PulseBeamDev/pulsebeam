@@ -7,7 +7,10 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 
 use crate::route::{
     NodeRouteAddress,
-    fabric::{WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation, WorkerMediaRetirement},
+    fabric::{
+        ShardDataReady, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation,
+        WorkerMediaRetirement,
+    },
 };
 
 type GroupKey = (NonZeroU64, usize, MediaPolicy);
@@ -112,6 +115,14 @@ impl FabricWorkers {
                 },
             );
         Some((route, control))
+    }
+
+    pub(super) fn accepts_ordered_readiness(&self, ready: ShardDataReady) -> bool {
+        self.bindings.get(&ready.binding.destination).and_then(|by_source| by_source.get(&ready.binding.incarnation)).is_some_and(|installed| {
+            installed.relation == ready.binding
+                && installed.control.cutoff.is_live()
+                && matches!(&installed.control.prepared, PreparedMediaControl::Ordered(port) if port.id() == ready.port)
+        })
     }
 
     pub(super) fn retire(&mut self, address: NodeRouteAddress) -> Vec<WorkerMediaRetirement> {

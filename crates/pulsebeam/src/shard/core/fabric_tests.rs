@@ -1972,15 +1972,17 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         branch: NonZeroU64::MAX,
         ..stale
     };
-    assert!(
+    assert_eq!(
         execution
             .runtime
-            .register_ordered_receiver(branch, receiver_handle, receiver)
+            .register_ordered_receiver(branch, receiver_handle, receiver),
+        Some(port.id()),
     );
-    assert!(
+    assert_eq!(
         execution
             .runtime
-            .register_ordered_receiver(replaced_branch, replacement, current)
+            .register_ordered_receiver(replaced_branch, replacement, current),
+        Some(port.id()),
     );
     let unit = DataExpectation {
         unit_seq: 3,

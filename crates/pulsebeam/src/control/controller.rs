@@ -3001,6 +3001,10 @@ impl ControllerActor {
                     || ready.binding.destination.shard() != shard
                     || ready.binding.origin == shard
                     || !self
+                        .fabric_workers
+                        .as_ref()
+                        .is_some_and(|workers| workers.accepts_ordered_readiness(ready))
+                    || !self
                         .core
                         .registry
                         .get_connection(ready.receiver.connection)
@@ -3011,12 +3015,11 @@ impl ControllerActor {
                 {
                     return;
                 }
-                let previous = self.lifecycle.record_ordered_receiver(ready);
-                if previous == Some(ready) {
+                let Some(accepted) = self.lifecycle.record_ordered_receiver(ready) else {
                     return;
-                }
+                };
                 let generation = self.lifecycle.next_generation();
-                if let Some(previous) = previous {
+                if let Some(previous) = accepted.previous {
                     self.stage_ordered_receiver(generation, previous, false);
                 }
                 self.stage_ordered_receiver(generation, ready, true);

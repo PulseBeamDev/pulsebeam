@@ -4239,7 +4239,7 @@ impl ShardExecution {
                 connection,
                 branch: lease.endpoint.branch,
             };
-            if self
+            if let Some(port) = self
                 .runtime
                 .register_ordered_receiver(branch, receiver, member)
             {
@@ -4247,6 +4247,7 @@ impl ShardExecution {
                     .push_shard_event(ShardEvent::ShardDataReceiverReady(
                         crate::route::fabric::ShardDataReady {
                             binding,
+                            port,
                             reference,
                             receiver: member,
                         },

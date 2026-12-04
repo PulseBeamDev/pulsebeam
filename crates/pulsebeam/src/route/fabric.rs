@@ -95,6 +95,7 @@ impl ShardDataReceiver {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReady {
     pub(crate) binding: WorkerMediaRelation,
+    pub(crate) port: pulsebeam_fabric::distribution::ChildPort,
     pub(crate) receiver: ShardDataReceiver,
     pub(crate) reference: u64,
 }

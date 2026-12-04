@@ -1004,22 +1004,23 @@ impl ShardRuntime {
         branch: FabricLocalBranch,
         destination: ParticipantHandle,
         member: crate::route::fabric::ShardDataReceiver,
-    ) -> bool {
-        let Some(source) = self.fabric_sources.get(branch.source) else {
-            return false;
+    ) -> Option<ChildPort> {
+        let source = self.fabric_sources.get(branch.source)?;
+        let FabricIngress::Shard {
+            cutoff,
+            ordered: Some(port),
+            ..
+        } = &source.ingress
+        else {
+            return None;
         };
-        match &source.ingress {
-            FabricIngress::Shard {
-                cutoff,
-                ordered: Some(_),
-                ..
-            } if cutoff.is_live() => source.fanout.write().register_ordered_receiver(
+        (cutoff.is_live()
+            && source.fanout.write().register_ordered_receiver(
                 branch.branch,
                 self.subscribers.subscriber(destination),
                 member.obligation(),
-            ),
-            _ => false,
-        }
+            ))
+        .then_some(port.id())
     }
 
     pub(super) fn set_shard_data_ready(
@@ -1037,8 +1038,8 @@ impl ShardRuntime {
             return None;
         };
         let destination = destinations
-            .values_mut()
-            .find(|entry| entry.binding == ready.binding && entry.cutoff.is_live())?;
+            .get_mut(&ready.port)
+            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_live())?;
         let receivers = &mut destination.ordered_receivers;
         if !enabled {
             let index = receivers
@@ -4629,8 +4630,15 @@ mod tests {
             origin,
             incarnation: runtime.fabric_incarnation(source).unwrap(),
         };
+        let workers = std::num::NonZeroUsize::new(2).unwrap();
+        let (mesh, _inboxes) = pulsebeam_fabric::media::worker::MediaMesh::new(workers, workers);
+        let group = mesh.prepare(1, binding.incarnation).unwrap();
+        let port = mesh
+            .prepare_ordered(0, 1, binding.incarnation, Some(&group))
+            .unwrap();
         let current = ShardDataReady {
             binding,
+            port: port.id(),
             reference: 1,
             receiver: ShardDataReceiver {
                 connection: crate::entity::ConnectionId::new(),
@@ -4638,12 +4646,6 @@ mod tests {
             },
         };
         assert_eq!(runtime.set_shard_data_ready(current, true), None);
-        let workers = std::num::NonZeroUsize::new(2).unwrap();
-        let (mesh, _inboxes) = pulsebeam_fabric::media::worker::MediaMesh::new(workers, workers);
-        let group = mesh.prepare(1, binding.incarnation).unwrap();
-        let port = mesh
-            .prepare_ordered(0, 1, binding.incarnation, Some(&group))
-            .unwrap();
         let cutoff = WorkerMediaCutoff::new();
         let control = WorkerMediaControl {
             cutoff: cutoff.clone(),
@@ -4818,6 +4820,10 @@ mod tests {
         let replacement = mesh
             .prepare_ordered(0, 1, binding.incarnation, Some(&group))
             .unwrap();
+        let replacement_ready = ShardDataReady {
+            port: replacement.id(),
+            ..successor
+        };
         let replacement = WorkerMediaControl {
             cutoff: WorkerMediaCutoff::new(),
             prepared: PreparedMediaControl::Ordered(replacement),
@@ -4827,7 +4833,11 @@ mod tests {
             Some(())
         );
         runtime.retire_worker_media_sender(&retirement);
-        assert_eq!(runtime.set_shard_data_ready(successor, true), Some(()));
+        assert_eq!(runtime.set_shard_data_ready(successor, true), None);
+        assert_eq!(
+            runtime.set_shard_data_ready(replacement_ready, true),
+            Some(())
+        );
         assert_eq!(
             runtime.record_shard_data_receipt(source, child_port, retry, receipt),
             None

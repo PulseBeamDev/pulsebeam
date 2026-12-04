@@ -292,6 +292,10 @@ fn same_ingress_track(existing: &Track, offered: &Track) -> bool {
         })
 }
 
+pub(super) struct AcceptedOrderedReadiness {
+    pub(super) previous: Option<ShardDataReady>,
+}
+
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
     allocator: TrackPlacementAllocator,
@@ -359,11 +363,19 @@ impl TrackLifecycle {
     pub(super) fn record_ordered_receiver(
         &mut self,
         ready: ShardDataReady,
-    ) -> Option<ShardDataReady> {
-        self.ordered_receivers
+    ) -> Option<AcceptedOrderedReadiness> {
+        let receivers = self
+            .ordered_receivers
             .entry(ready.receiver.connection)
-            .or_default()
-            .insert(ready.reference, ready)
+            .or_default();
+        if receivers.get(&ready.reference).is_some_and(|previous| {
+            *previous == ready || previous.receiver.branch > ready.receiver.branch
+        }) {
+            return None;
+        }
+        Some(AcceptedOrderedReadiness {
+            previous: receivers.insert(ready.reference, ready),
+        })
     }
 
     pub(super) fn withdraw_ordered_receiver(
