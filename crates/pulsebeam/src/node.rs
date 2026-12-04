@@ -105,11 +105,11 @@ impl NodeRole {
 
 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AdmissionResidence {
-    pub(crate) connection: crate::entity::ConnectionId,
-    pub(crate) service: usize,
-    pub(crate) worker: usize,
-    pub(crate) socket_service: Option<usize>,
+pub struct AdmissionResidence {
+    pub connection: crate::entity::ConnectionId,
+    pub service: usize,
+    pub worker: usize,
+    pub socket_service: Option<usize>,
 }
 
 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -286,6 +286,20 @@ impl NodeBuilder {
     }
 
     /// Notify when the controller mailbox exists, before controller spawn and HTTP binding.
+    #[cfg(feature = "sim")]
+    pub fn with_sim_admission_placement(
+        mut self,
+        workers: impl IntoIterator<Item = usize>,
+        active: pulsebeam_runtime::sync::mpsc::Sender<AdmissionResidence>,
+    ) -> Self {
+        self.admission_placement = Some(AdmissionPlacement {
+            order: workers.into_iter().collect(),
+            active,
+            services: Vec::new(),
+        });
+        self
+    }
+
     #[cfg(feature = "sim")]
     pub fn with_sim_startup_notification(
         mut self,

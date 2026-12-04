@@ -3207,7 +3207,17 @@ impl ShardRuntime {
                     report.record(frozen.work.enqueue(now, &mut remote.admissions, || true));
                     continue;
                 }
-                report.record(remote.route.offer(now, &mut remote.admissions, &frozen));
+                let outcome = remote.route.offer(now, &mut remote.admissions, &frozen);
+                #[cfg(feature = "sim")]
+                if ordered.is_some()
+                    && outcome == pulsebeam_fabric::wan::live::LiveOffer::Enqueued
+                {
+                    crate::sim_metrics::record_ordered_mesh_offer(
+                        remote.route.replica().worker(),
+                        frozen.packet.payload(),
+                    );
+                }
+                report.record(outcome);
             }
             for hop in publisher_sends {
                 if hop.route.tx.is_protected_base() {

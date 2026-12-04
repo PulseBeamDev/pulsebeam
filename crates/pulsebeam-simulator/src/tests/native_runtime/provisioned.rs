@@ -1410,11 +1410,17 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
         .simulation_duration(Duration::from_secs(25))
         .rng_seed(seed)
         .build();
-    sim.host(node_ip, move || async move {
-        sfu_node_builder(node_ip, pulsebeam_runtime::rand::seeded_rng(seed), 2)
-            .run(tokio_util::sync::CancellationToken::new())
-            .await
-            .map_err(Into::into)
+    let placement = [1, 0, 1, 0, 1];
+    let (active, mut residences) = pulsebeam_runtime::sync::mpsc::channel(placement.len());
+    sim.host(node_ip, move || {
+        let active = active.clone();
+        async move {
+            sfu_node_builder(node_ip, pulsebeam_runtime::rand::seeded_rng(seed), 2)
+                .with_sim_admission_placement(placement, active)
+                .run(tokio_util::sync::CancellationToken::new())
+                .await
+                .map_err(Into::into)
+        }
     });
     sim.client(client_ip, async move {
         prove_payload(
@@ -1428,12 +1434,17 @@ fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
                 verify_subscriptions: false,
             },
         )
-        .await
-        .map(|_| ())
-        .map_err(Into::into)
+        .await?;
+        for worker in placement {
+            let residence = residences.try_recv()?;
+            if residence.worker != worker {
+                return Err(anyhow::anyhow!("wrong worker placement: {residence:?}").into());
+            }
+        }
+        Ok(())
     });
     run_sim_or_timeout(&mut sim, Duration::from_secs(20))
-        .map_err(|error| anyhow::anyhow!("two-shard Ordered simulation failed: {error:#}"))
+        .map_err(|error| anyhow::anyhow!("two-worker Ordered simulation failed: {error:#}"))
 }
 
 pub(super) fn install_provisioned_nodes(
@@ -1989,9 +2000,13 @@ async fn prove_payload(
             viewer_ip,
             token("late-local-viewer", &["join", "subscribe"], 3600_u64)?.token,
         )?;
+        let (same_worker, _) = agent_for(
+            viewer_ip,
+            token("same-worker-viewer", &["join", "subscribe"], 3600_u64)?.token,
+        )?;
         prove_local_ordered_late_join(
             &origin,
-            &late,
+            (&late, &same_worker),
             &publication,
             &replacement,
             (ROOM, TRACK, PUBLISHER, &pub_id),
@@ -2749,7 +2764,7 @@ async fn await_ordered_admission(
 
 async fn prove_local_ordered_late_join(
     origin: &Agent,
-    late: &Agent,
+    (late, same_worker): (&Agent, &Agent),
     publication: &pulsebeam_agent_native::ffi::DataPublication,
     original: &pulsebeam_agent_native::ffi::DataSubscription,
     (room, track, publisher, source): (&str, &str, &str, &str),
@@ -2822,8 +2837,130 @@ async fn prove_local_ordered_late_join(
         trace.replayed_before_cutoff_deadline && trace.stale_writes == 0,
         "expected the same shard route with one additional ready receiver, and no old fragment writes to it: {trace:?}"
     );
+    let fresh_fragments = pulsebeam_proto::data_record::fragment_count(fresh.len())
+        .map_err(|error| anyhow::anyhow!("fixture fragment count: {error:?}"))?;
+    let mut fresh_crossings: Vec<_> = trace
+        .mesh_live
+        .iter()
+        .filter(|(_, fragment)| fragment.unit_seq == newer)
+        .copied()
+        .collect();
+    fresh_crossings.sort_unstable_by_key(|(_, fragment)| fragment.index);
+    anyhow::ensure!(
+        fresh_crossings.len() == usize::from(fresh_fragments)
+            && fresh_crossings
+                .iter()
+                .enumerate()
+                .all(|(index, (worker, fragment))| *worker == 1
+                    && usize::from(fragment.index) == index),
+        "fresh fragments must cross once for both remote readers: {fresh_crossings:?}"
+    );
     events.close().await;
+
+    let local = subscribe_reliable(same_worker, room, track, publisher)?;
+    same_worker.join(room.into())?;
+    wait_connected_when(same_worker, None, |_| true).await?;
+    let states = local.updates()?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(state) = states.next().await? {
+            if state.execution == core_ffi::PublicationExecution::Installed {
+                anyhow::ensure!(state.source_track_id.as_deref() == Some(source));
+                return Ok(());
+            }
+        }
+        anyhow::bail!("same-worker subscriber did not install")
+    })
+    .await??;
+    prove_ordered_worker_group(
+        origin,
+        publication,
+        [original, &joined, &local],
+        (track, publisher, source),
+    )
+    .await?;
+    same_worker.close().await?;
     late.close().await?;
+    Ok(())
+}
+
+async fn prove_ordered_worker_group(
+    origin: &Agent,
+    publication: &pulsebeam_agent_native::ffi::DataPublication,
+    [remote_a, remote_b, local]: [&pulsebeam_agent_native::ffi::DataSubscription; 3],
+    (track, publisher, source): (&str, &str, &str),
+) -> anyhow::Result<()> {
+    use core_ffi::{ReliableDelivery, ReliablePublishEvent};
+    use pulsebeam::sim_metrics::{ShardDataFault, arm_shard_data_trace, take_shard_data_trace};
+    let events = origin.events();
+    for (fault, payload) in [
+        (ShardDataFault::None, b"shared worker payload".as_slice()),
+        (
+            ShardDataFault::FirstLiveOffer,
+            b"shared worker repair".as_slice(),
+        ),
+    ] {
+        arm_shard_data_trace(fault);
+        publication.send(payload.to_vec(), None).await?;
+        let (incarnation, unit) = await_ordered_admission(&events, track).await?;
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(
+                next_ordered_payload(remote_a, (publisher, source)),
+                next_ordered_payload(remote_b, (publisher, source)),
+                next_ordered_payload(local, (publisher, source))
+            )
+        })
+        .await??;
+        for (received_unit, data) in [received.0, received.1, received.2] {
+            anyhow::ensure!(received_unit == unit && data == payload);
+        }
+        let receipts = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut receipts = std::collections::BTreeSet::new();
+            while receipts.len() < 3 {
+                let (observed_source, event) = next_reliable_sdk_event(&events, track).await?;
+                if let ReliablePublishEvent::Delivery {
+                    unit_seq,
+                    outcome,
+                    branch,
+                } = event
+                {
+                    anyhow::ensure!(
+                        observed_source == incarnation
+                            && unit_seq == unit
+                            && outcome == ReliableDelivery::Confirmed
+                            && receipts.insert(branch),
+                        "expected one exact receipt per receiver: {event:?}"
+                    );
+                }
+            }
+            Ok::<_, anyhow::Error>(receipts)
+        })
+        .await??;
+        let trace =
+            take_shard_data_trace().ok_or_else(|| anyhow::anyhow!("missing worker media trace"))?;
+        anyhow::ensure!(
+            trace.live.len() == 1 && trace.live[0].unit_seq == unit && trace.live[0].count == 1,
+            "expected one remote offer for the frozen unit: {trace:?}"
+        );
+        if fault == ShardDataFault::None {
+            anyhow::ensure!(
+                trace.mesh_live == [(1, trace.live[0])] && trace.repaired.is_empty(),
+                "expected zero local or irrelevant crossings: {trace:?}"
+            );
+        } else {
+            anyhow::ensure!(
+                trace.mesh_live.is_empty()
+                    && trace.dropped == Some(trace.live[0])
+                    && trace.repaired == [trace.live[0]; 2],
+                "expected exactly the two remote repairs, not a local repair: {trace:?}"
+            );
+        }
+        anyhow::ensure!(
+            trace
+                .accepted_receipt
+                .is_some_and(|(_, _, branch)| receipts.contains(&branch))
+        );
+    }
+    events.close().await;
     Ok(())
 }
 

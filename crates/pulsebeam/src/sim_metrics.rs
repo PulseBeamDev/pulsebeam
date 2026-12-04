@@ -347,6 +347,7 @@ pub struct ShardDataTrace {
     pub expired_unit_reclaimed: bool,
     pub accepted_receipt: Option<(u64, u64, u64)>,
     pub live: Vec<ShardFragment>,
+    pub mesh_live: Vec<(usize, ShardFragment)>,
     pub dropped: Option<ShardFragment>,
     pub repaired: Vec<ShardFragment>,
 }
@@ -386,6 +387,16 @@ pub(crate) fn drop_shard_data_offer(record: &[u8]) -> bool {
             false
         }
     })
+}
+
+pub(crate) fn record_ordered_mesh_offer(worker: usize, packet: &[u8]) {
+    SAMPLES.with_borrow_mut(|s| {
+        if let Some(trace) = &mut s.shard_data
+            && let Ok(fragment) = pulsebeam_proto::data_record::wire_identity(packet)
+        {
+            trace.mesh_live.push((worker, fragment));
+        }
+    });
 }
 
 pub(crate) fn record_shard_data_repair(fragment: ShardFragment) {
