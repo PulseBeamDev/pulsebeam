@@ -883,7 +883,7 @@ impl NativeReadyLane {
 pub struct ControllerActor {
     links: Option<super::link::Links>,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
-    fabric_readers: Vec<crate::shard::fabric_reads::FabricReadSender>,
+    fabric_owners: Vec<crate::shard::fabric_owner::FabricOwnerSender>,
     router: crate::control::router::ShardRouter,
     core: ControllerCore,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1010,7 +1010,7 @@ impl ControllerActor {
         Self {
             links: None,
             fabric_workers: None,
-            fabric_readers: Vec::new(),
+            fabric_owners: Vec::new(),
             router: crate::control::router::ShardRouter::new(shard_contexts),
             core,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -3824,11 +3824,11 @@ impl ControllerActor {
         self.fabric_workers = Some(super::fabric_workers::FabricWorkers::new(mesh, workers));
     }
 
-    pub(crate) fn set_fabric_readers(
+    pub(crate) fn set_fabric_owners(
         &mut self,
-        readers: Vec<crate::shard::fabric_reads::FabricReadSender>,
+        owners: Vec<crate::shard::fabric_owner::FabricOwnerSender>,
     ) {
-        self.fabric_readers = readers;
+        self.fabric_owners = owners;
     }
 
     fn apply_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {
@@ -4297,7 +4297,7 @@ impl ControllerActor {
                     .iter()
                     .map(|&child| {
                         let index = child.destination.shard().index();
-                        match (self.fabric_readers.get(index), self.updates.get(index)) {
+                        match (self.fabric_owners.get(index), self.updates.get(index)) {
                             (Some(reader), Some(writer)) if !writer.is_closed() => {
                                 reader.viewer_projection(writer.published_through(), child, expires)
                             }
@@ -4400,7 +4400,7 @@ impl ControllerActor {
                     .updates
                     .get(index)
                     .filter(|writer| !writer.is_closed())?;
-                let reader = self.fabric_readers.get(index)?;
+                let reader = self.fabric_owners.get(index)?;
                 Some((
                     publisher,
                     reader.publisher_anchor(writer.published_through(), anchor),
@@ -4441,19 +4441,19 @@ impl ControllerActor {
         interest: crate::route::fabric::network_repair::Interest,
         sequence: u64,
     ) -> Option<crate::route::fabric::network_repair::RepairChild> {
-        let shard = interest.parent.destination.shard();
-        let links = self.links.as_mut()?;
+        self.publish_staged();
+        let index = interest.parent.destination.shard().index();
         let writer = self
             .updates
-            .get_mut(shard.index())
+            .get(index)
             .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let receipt = links.stage_wan_repair_receive(now, interest, sequence, |child, lifetime| {
-            writer.stage_repair_network_child(generation, child, lifetime)
-        });
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        receipt.ok()
+        let owner = self.fabric_owners.get(index)?;
+        self.links
+            .as_mut()?
+            .stage_wan_repair_receive(now, interest, sequence, |child, lifetime, result| {
+                owner.prepare_data_repair(writer.published_through(), child, lifetime, result);
+            })
+            .ok()
     }
 
     fn stage_wan_media_repair_receive(
@@ -4463,23 +4463,25 @@ impl ControllerActor {
         position: u64,
         expires: pulsebeam_runtime::time::Instant,
     ) -> Option<crate::route::fabric::network_repair::MediaRepairChild> {
-        let shard = parent.destination.shard();
-        let links = self.links.as_mut()?;
+        self.publish_staged();
+        let index = parent.destination.shard().index();
         let writer = self
             .updates
-            .get_mut(shard.index())
+            .get(index)
             .filter(|writer| !writer.is_closed())?;
-        let generation = self.lifecycle.next_generation();
-        let receipt = links.stage_wan_media_repair_receive(
-            now,
-            parent,
-            position,
-            expires,
-            |child, lifetime| writer.stage_media_repair_child(generation, child, lifetime),
-        );
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        receipt.ok()
+        let owner = self.fabric_owners.get(index)?;
+        self.links
+            .as_mut()?
+            .stage_wan_media_repair_receive(
+                now,
+                parent,
+                position,
+                expires,
+                |child, lifetime, result| {
+                    owner.prepare_media_repair(writer.published_through(), child, lifetime, result);
+                },
+            )
+            .ok()
     }
 
     fn cancel_peer_repair_receive(

@@ -379,12 +379,39 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         expires: now + Duration::from_secs(1),
     };
     let position = start + 0xffff;
+    let mut rejected_gate = None;
+    let rejected = links
+        .stage_wan_repair_receive(now, interest, position, |_, cutoff, result| {
+            rejected_gate = Some((cutoff, result));
+        })
+        .unwrap();
+    assert!(matches!(
+        links.stage_wan_repair_receive(now, interest, position, |_, _, _| {
+            panic!("a duplicate receive must not enqueue owner work");
+        }),
+        Err(BindError::Closed)
+    ));
+    let (rejected_cutoff, result) = rejected_gate.unwrap();
+    drop(result);
+    pulsebeam_runtime::time::timeout(timeout, async {
+        loop {
+            links.reap();
+            if let Poll::Ready(window) = links.wan_repair_receive_state(interest, rejected, now) {
+                assert!(window.is_none());
+                break;
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!rejected_cutoff.is_live());
+    assert!(live_cutoff.is_live());
+
     let mut repair_gate = None;
     let repair = links
-        .stage_wan_repair_receive(now, interest, position, |child, cutoff| {
-            let (installed, receipt) = oneshot::channel();
-            repair_gate = Some((installed, child, cutoff));
-            receipt
+        .stage_wan_repair_receive(now, interest, position, |child, cutoff, result| {
+            repair_gate = Some((result, child, cutoff));
         })
         .unwrap();
     assert_eq!(

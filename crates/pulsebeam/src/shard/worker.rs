@@ -436,7 +436,7 @@ pub(crate) struct ShardWorker {
     tcp_inbox: Option<crate::ice_tcp::Inbox>,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
-    fabric_reads: super::fabric_reads::FabricReadReceiver,
+    fabric_owner: super::fabric_owner::FabricOwnerReceiver,
     clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
@@ -563,7 +563,7 @@ impl ShardWorker {
         tcp_inbox: Option<crate::ice_tcp::Inbox>,
         command_rx: mailbox::Receiver<ShardCommand>,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
-        fabric_reads: super::fabric_reads::FabricReadReceiver,
+        fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
         frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
         frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
@@ -599,7 +599,7 @@ impl ShardWorker {
             tcp_inbox,
             loop_start: Instant::now(),
             command_rx,
-            fabric_reads,
+            fabric_owner,
             clock_rx,
             event_tx,
             shard_event_backlog: VecDeque::new(),
@@ -717,7 +717,7 @@ impl ShardWorker {
         pulsebeam_runtime::select! {
             biased;
             true = self.core.update_readable() => {}
-            true = self.fabric_reads.readable() => {}
+            true = self.fabric_owner.readable() => {}
             true = self.clock_rx.readable() => {}
             () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => {}
             () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => {}
@@ -850,8 +850,8 @@ impl ShardWorker {
         {
             self.tick_budget_hit("shard_update");
         }
-        if self.fabric_reads.drain(&mut self.core) {
-            self.tick_budget_hit("fabric_reads");
+        if self.fabric_owner.drain(&mut self.core) {
+            self.tick_budget_hit("fabric_owner");
         }
         self.frame_batch.clear();
         let frames = self

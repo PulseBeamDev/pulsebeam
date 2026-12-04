@@ -1239,7 +1239,7 @@ impl Links {
         now: Instant,
         interest: Interest,
         sequence: u64,
-        stage_child: impl FnOnce(RepairChild, BindingCutoff) -> oneshot::Receiver<Option<RepairChild>>,
+        prepare_child: impl FnOnce(RepairChild, BindingCutoff, oneshot::Sender<Option<RepairChild>>),
     ) -> Result<RepairChild, BindError> {
         self.reap();
         let parent = interest.parent;
@@ -1302,10 +1302,11 @@ impl Links {
             unbind(&mut self.control, bindings);
             return Err(BindError::Closed);
         };
+        let (result, receipt) = oneshot::channel();
         let install = ChildInstall {
             child,
             tx: tx.clone(),
-            receipt: stage_child(child, cutoff),
+            receipt,
         };
         let (report, installed) = oneshot::channel();
         let Some(peer) = self.wan.get_mut(&parent.ingress.association) else {
@@ -1332,6 +1333,7 @@ impl Links {
                 repair: Some(ReceiveRepair::Data(Box::new((interest, child)))),
             },
         );
+        prepare_child(child, cutoff, result);
         Ok(child)
     }
 
@@ -1381,10 +1383,11 @@ impl Links {
         parent: LiveNetworkChild,
         position: u64,
         expires: Instant,
-        stage_child: impl FnOnce(
+        prepare_child: impl FnOnce(
             MediaRepairChild,
             BindingCutoff,
-        ) -> oneshot::Receiver<Option<MediaRepairChild>>,
+            oneshot::Sender<Option<MediaRepairChild>>,
+        ),
     ) -> Result<MediaRepairChild, BindError> {
         self.reap();
         let live = parent.window.ok_or(BindError::UnsupportedProfile)?;
@@ -1432,10 +1435,11 @@ impl Links {
             unbind(&mut self.control, bindings);
             return Err(BindError::Closed);
         };
+        let (result, receipt) = oneshot::channel();
         let install = ChildInstall {
             child,
             tx: tx.clone(),
-            receipt: stage_child(child, cutoff),
+            receipt,
         };
         let (report, installed) = oneshot::channel();
         let Some(peer) = self.wan.get_mut(&parent.ingress.association) else {
@@ -1461,6 +1465,7 @@ impl Links {
                 repair: Some(ReceiveRepair::Media(child)),
             },
         );
+        prepare_child(child, cutoff, result);
         Ok(child)
     }
 

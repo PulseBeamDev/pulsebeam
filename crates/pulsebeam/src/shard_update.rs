@@ -7,7 +7,7 @@ use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{
     LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, OrderedReceiverPermit,
-    ShardDataReady, network_repair::RepairChild,
+    ShardDataReady,
 };
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::worker::RtcPredecessor;
@@ -339,9 +339,6 @@ pub(crate) struct ShardUpdate {
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub wan_transit: Vec<WanTransitDemand>,
     pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
-    pub repair_children: Vec<InstallNetworkChild<RepairChild>>,
-    pub media_repair_children:
-        Vec<InstallNetworkChild<crate::route::fabric::network_repair::MediaRepairChild>>,
     pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
@@ -371,8 +368,6 @@ impl ShardUpdate {
             receiver_updates: Vec::new(),
             wan_transit: Vec::new(),
             fabric_children: Vec::new(),
-            repair_children: Vec::new(),
-            media_repair_children: Vec::new(),
             data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
@@ -399,8 +394,6 @@ impl ShardUpdate {
             && self.receiver_updates.is_empty()
             && self.wan_transit.is_empty()
             && self.fabric_children.is_empty()
-            && self.repair_children.is_empty()
-            && self.media_repair_children.is_empty()
             && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
@@ -447,14 +440,6 @@ impl ShardUpdate {
                 .fabric_children
                 .iter()
                 .all(|install| install.child.destination.shard() == shard)
-            && self
-                .repair_children
-                .iter()
-                .all(|install| install.child.destination.shard() == shard)
-            && self
-                .media_repair_children
-                .iter()
-                .all(|install| install.child.parent.destination.shard() == shard)
             && self
                 .data_expectations
                 .iter()
@@ -533,50 +518,6 @@ impl ShardUpdateWriter {
         }
         let (result, receipt) = oneshot::channel();
         commit.fabric_children.push(InstallNetworkChild {
-            child,
-            lifetime,
-            result,
-        });
-        receipt
-    }
-
-    pub(crate) fn stage_repair_network_child(
-        &mut self,
-        generation: u64,
-        child: RepairChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-    ) -> oneshot::Receiver<Option<RepairChild>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || child.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a Fabric repair child must be installed at its shard generation"
-            );
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.repair_children.push(InstallNetworkChild {
-            child,
-            lifetime,
-            result,
-        });
-        receipt
-    }
-
-    pub(crate) fn stage_media_repair_child(
-        &mut self,
-        generation: u64,
-        child: crate::route::fabric::network_repair::MediaRepairChild,
-        lifetime: pulsebeam_link::BindingCutoff,
-    ) -> oneshot::Receiver<Option<crate::route::fabric::network_repair::MediaRepairChild>> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || child.parent.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!("a WAN media repair child must target its shard generation");
-        }
-        let (result, receipt) = oneshot::channel();
-        commit.media_repair_children.push(InstallNetworkChild {
             child,
             lifetime,
             result,

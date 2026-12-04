@@ -236,11 +236,6 @@ impl ShardUpdateApplication {
                     .result
                     .send(execution.install_live_network_child(install.child, install.lifetime));
             }
-            for install in delta.media_repair_children.drain(..) {
-                let _ = install
-                    .result
-                    .send(execution.install_media_repair_child(install.child, install.lifetime));
-            }
             for observation in delta.publisher_observations.drain(..) {
                 execution.observe_publisher_data_expectation(observation);
             }
@@ -257,11 +252,6 @@ impl ShardUpdateApplication {
             }
             for interest in delta.repair_unavailable.drain(..) {
                 execution.settle_unavailable_network_repair(interest);
-            }
-            for repair in delta.repair_children.drain(..) {
-                let _ = repair
-                    .result
-                    .send(execution.install_repair_network_child(repair.child, repair.lifetime));
             }
             for update in delta.publisher_sends.drain(..) {
                 let _ = update

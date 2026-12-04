@@ -1348,6 +1348,28 @@ impl ShardCore {
         self.execution.sample_viewer_projection(child, expires)
     }
 
+    pub(super) fn prepare_data_repair(
+        &mut self,
+        child: crate::route::fabric::network_repair::RepairChild,
+        lifetime: pulsebeam_link::BindingCutoff,
+    ) -> Option<crate::route::fabric::network_repair::RepairChild> {
+        if child.destination.shard() != self.execution.shard_id {
+            return None;
+        }
+        self.execution.install_repair_network_child(child, lifetime)
+    }
+
+    pub(super) fn prepare_media_repair(
+        &mut self,
+        child: crate::route::fabric::network_repair::MediaRepairChild,
+        lifetime: pulsebeam_link::BindingCutoff,
+    ) -> Option<crate::route::fabric::network_repair::MediaRepairChild> {
+        if child.parent.destination.shard() != self.execution.shard_id {
+            return None;
+        }
+        self.execution.install_media_repair_child(child, lifetime)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
         self.updates.apply(&mut self.execution, budget)

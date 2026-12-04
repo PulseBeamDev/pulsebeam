@@ -1067,7 +1067,7 @@ impl NodeBuilder {
         };
 
         let mut view_writers = Vec::with_capacity(shard_count);
-        let mut fabric_readers = Vec::with_capacity(shard_count);
+        let mut fabric_owners = Vec::with_capacity(shard_count);
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -1081,8 +1081,8 @@ impl NodeBuilder {
             let shard_id = ShardId::new(shard_idx);
             let (update_writer, update_reader) = crate::shard_update::new_shard_update(shard_id);
             view_writers.push(update_writer);
-            let (fabric_reader, fabric_read_rx) = crate::shard::fabric_reads::channel();
-            fabric_readers.push(fabric_reader);
+            let (fabric_owner, fabric_owner_rx) = crate::shard::fabric_owner::channel();
+            fabric_owners.push(fabric_owner);
             let (shard_command_tx, shard_command_rx) = mailbox::bounded(
                 const {
                     core::num::NonZeroUsize::new(crate::shard::worker::SHARD_COMMAND_CAPACITY)
@@ -1166,7 +1166,7 @@ impl NodeBuilder {
                         tcp_rx,
                         shard_command_rx,
                         update_reader,
-                        fabric_read_rx,
+                        fabric_owner_rx,
                         shard_event_tx,
                         frame_rx,
                         frame_txs,
@@ -1251,7 +1251,7 @@ impl NodeBuilder {
         }
         controller.set_links(links, frame_ports, clock_origin);
         controller.set_fabric_workers(media_mesh.clone(), fabric_workers);
-        controller.set_fabric_readers(fabric_readers);
+        controller.set_fabric_owners(fabric_owners);
         if let Some(node) = relay_node {
             controller.set_link_node(node);
         }

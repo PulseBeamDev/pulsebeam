@@ -1,10 +1,15 @@
 use std::num::NonZeroUsize;
 
+use pulsebeam_link::BindingCutoff;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
-    route::fabric::{LiveNetworkChild, target_demand::Observation},
+    route::fabric::{
+        LiveNetworkChild,
+        network_repair::{MediaRepairChild, RepairChild},
+        target_demand::Observation,
+    },
     shard_update::{PublisherAnchor, PublisherPosition},
 };
 
@@ -13,19 +18,25 @@ use super::core::ShardCore;
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
 const BUDGET: usize = 32;
 
-pub(crate) struct FabricReadSender(mailbox::Sender<Request>);
+pub(crate) struct FabricOwnerSender(mailbox::Sender<Request>);
 
-pub(crate) struct FabricReadReceiver {
+pub(crate) struct FabricOwnerReceiver {
     mailbox: mailbox::Receiver<Request>,
     waiting: Option<Request>,
 }
 
 struct Request {
     after: u64,
-    read: Read,
+    operation: Operation,
 }
 
-enum Read {
+struct Prepare<T> {
+    child: T,
+    lifetime: BindingCutoff,
+    result: oneshot::Sender<Option<T>>,
+}
+
+enum Operation {
     Anchor {
         publisher: PublisherAnchor,
         result: oneshot::Sender<Option<PublisherPosition>>,
@@ -35,31 +46,41 @@ enum Read {
         expires: Instant,
         result: oneshot::Sender<Observation>,
     },
+    Repair(Box<Prepare<RepairChild>>),
+    MediaRepair(Box<Prepare<MediaRepairChild>>),
 }
 
-pub(crate) fn channel() -> (FabricReadSender, FabricReadReceiver) {
+pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
     let (sender, mailbox) = mailbox::bounded(CAPACITY);
     (
-        FabricReadSender(sender),
-        FabricReadReceiver {
+        FabricOwnerSender(sender),
+        FabricOwnerReceiver {
             mailbox,
             waiting: None,
         },
     )
 }
 
-impl FabricReadSender {
+impl FabricOwnerSender {
+    fn ask<T>(
+        &self,
+        after: u64,
+        operation: impl FnOnce(oneshot::Sender<T>) -> Operation,
+    ) -> oneshot::Receiver<T> {
+        let (result, receipt) = oneshot::channel();
+        let _ = self.0.try_send(Request {
+            after,
+            operation: operation(result),
+        });
+        receipt
+    }
+
     pub(crate) fn publisher_anchor(
         &self,
         after: u64,
         publisher: PublisherAnchor,
     ) -> oneshot::Receiver<Option<PublisherPosition>> {
-        let (result, receipt) = oneshot::channel();
-        let _ = self.0.try_send(Request {
-            after,
-            read: Read::Anchor { publisher, result },
-        });
-        receipt
+        self.ask(after, |result| Operation::Anchor { publisher, result })
     }
 
     pub(crate) fn viewer_projection(
@@ -68,20 +89,49 @@ impl FabricReadSender {
         child: LiveNetworkChild,
         expires: Instant,
     ) -> oneshot::Receiver<Observation> {
-        let (result, receipt) = oneshot::channel();
+        self.ask(after, |result| Operation::Viewer {
+            child,
+            expires,
+            result,
+        })
+    }
+
+    pub(crate) fn prepare_data_repair(
+        &self,
+        after: u64,
+        child: RepairChild,
+        lifetime: BindingCutoff,
+        result: oneshot::Sender<Option<RepairChild>>,
+    ) {
         let _ = self.0.try_send(Request {
             after,
-            read: Read::Viewer {
+            operation: Operation::Repair(Box::new(Prepare {
                 child,
-                expires,
+                lifetime,
                 result,
-            },
+            })),
         });
-        receipt
+    }
+
+    pub(crate) fn prepare_media_repair(
+        &self,
+        after: u64,
+        child: MediaRepairChild,
+        lifetime: BindingCutoff,
+        result: oneshot::Sender<Option<MediaRepairChild>>,
+    ) {
+        let _ = self.0.try_send(Request {
+            after,
+            operation: Operation::MediaRepair(Box::new(Prepare {
+                child,
+                lifetime,
+                result,
+            })),
+        });
     }
 }
 
-impl FabricReadReceiver {
+impl FabricOwnerReceiver {
     pub(super) async fn readable(&mut self) -> bool {
         if self.waiting.is_some() {
             std::future::pending().await
@@ -99,11 +149,11 @@ impl FabricReadReceiver {
                 self.waiting = Some(request);
                 return false;
             }
-            match request.read {
-                Read::Anchor { publisher, result } => {
+            match request.operation {
+                Operation::Anchor { publisher, result } => {
                     let _ = result.send(core.read_publisher_anchor(publisher));
                 }
-                Read::Viewer {
+                Operation::Viewer {
                     child,
                     expires,
                     result,
@@ -111,6 +161,22 @@ impl FabricReadReceiver {
                     if let Some(observation) = core.read_viewer_projection(child, expires) {
                         let _ = result.send(observation);
                     }
+                }
+                Operation::Repair(prepare) => {
+                    let Prepare {
+                        child,
+                        lifetime,
+                        result,
+                    } = *prepare;
+                    let _ = result.send(core.prepare_data_repair(child, lifetime));
+                }
+                Operation::MediaRepair(prepare) => {
+                    let Prepare {
+                        child,
+                        lifetime,
+                        result,
+                    } = *prepare;
+                    let _ = result.send(core.prepare_media_repair(child, lifetime));
                 }
             }
         }
