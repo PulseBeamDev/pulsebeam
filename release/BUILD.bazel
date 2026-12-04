@@ -1,4 +1,5 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load(":cli.bzl", "cli_artifacts")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_clippy_test")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files")
@@ -57,6 +58,8 @@ run_binary(
     out_dirs = ["artifacts"],
 )
 
+cli_artifacts()
+
 GLOBAL_INPUTS = [SERVER_MANIFEST, "distribution.toml", "installer.sh.in"]
 GLOBAL_ARGS = [
     "--manifest", "$(location //crates/pulsebeam:Cargo.toml)",
@@ -85,7 +88,22 @@ py_test(
     data = GLOBAL_INPUTS,
 )
 
-test_suite(name = "fast", tests = [":plan_contract", ":publication_contract"])
+test_suite(name = "fast", tests = [":plan_contract", ":publication_contract", ":cli_release_contract"])
+
+py_test(
+    name = "cli_release_contract",
+    srcs = ["archive_contract.py", "cli_contract.py", "cli_contract_test.py", "elf_contract.py", "stage_publication.py"],
+    main = "cli_contract_test.py",
+    imports = ["."],
+    size = "small",
+    args = [
+        "--config", "$(rootpath distribution.toml)",
+        "--manifest", "$(rootpath //release/npm:package.json)",
+        "--npx", "$(rootpath //release/npm:npx)",
+    ],
+    data = ["distribution.toml", "//release/npm:package.json", "//release/npm:npx"],
+    deps = ["//release/npm:cli_package_lib"],
+)
 
 py_test(
     name = "publication_contract",

@@ -1,0 +1,16 @@
+{
+  "name": "@pulsebeam/cli",
+  "version": "0.3.2",
+  "description": "PulseBeam command-line tools",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PulseBeamDev/pulsebeam.git"
+  },
+  "bin": {
+    "pulsebeam-cli": "cli.cjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -57,7 +57,7 @@ class ReleaseContract(unittest.TestCase):
                 command.assert_called_once()
 
     def test_package_scoped_versions(self):
-        for key, name in release.PACKAGES.items():
+        for key, name in release.SDK_PACKAGES.items():
             version = MANIFESTS[name]["version"]
             self.assertEqual(release.plan(f"npm-{key}-v{version}", MANIFESTS), {
                 "name": name, "version": version,
@@ -68,7 +68,7 @@ class ReleaseContract(unittest.TestCase):
                 release.plan(tag, MANIFESTS)
 
     def test_local_versions_match_ci_plans(self):
-        for key, name in release.PACKAGES.items():
+        for key, name in release.SDK_PACKAGES.items():
             for version, channel in (("0.2.0", "latest"), ("0.3.0-rc.1", "next")):
                 with self.subTest(key=key, version=version):
                     manifests = copy.deepcopy(MANIFESTS)
@@ -145,7 +145,7 @@ class ReleaseContract(unittest.TestCase):
                 name = json.load(archive.extractfile("package/package.json"))["name"]
             release.validate_archive(path, MANIFESTS[name])
             names.add(name)
-        self.assertEqual(names, set(release.PACKAGES.values()))
+        self.assertEqual(names, set(release.SDK_PACKAGES.values()))
 
     def test_agent_release_contract_is_wired(self):
         manifest = MANIFESTS["@pulsebeam/agent"]

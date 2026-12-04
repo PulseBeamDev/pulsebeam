@@ -30,19 +30,19 @@ def verify_checksum(path):
     return digest
 
 
-def archive_binary(archive, *, out=None):
+def archive_binary(archive, *, out=None, binary="pulsebeam", documents=("LICENSE", "README.md")):
     stem = archive.name.removesuffix(".tar.xz")
     with tarfile.open(archive, "r:xz") as bundle:
         members = [(member.name.removeprefix("./").rstrip("/"), member) for member in bundle]
         entries = {name: member for name, member in members}
         assert len(entries) == len(members), "duplicate archive member"
-        assert set(entries) - {"", "."} == {stem, f"{stem}/pulsebeam", f"{stem}/LICENSE", f"{stem}/README.md"}
+        assert set(entries) - {"", "."} == {stem, *(f"{stem}/{item}" for item in (binary, *documents))}
         assert entries[stem].isdir()
         assert all(member.mtime == 0 for member in entries.values())
-        for item, mode in [("pulsebeam", 0o755), ("LICENSE", 0o644), ("README.md", 0o644)]:
+        for item in (binary, *documents):
             member = entries[f"{stem}/{item}"]
-            assert member.isfile() and member.mode == mode, member
-        with bundle.extractfile(entries[f"{stem}/pulsebeam"]) as source:
+            assert member.isfile() and member.mode == (0o755 if item == binary else 0o644), member
+        with bundle.extractfile(entries[f"{stem}/{binary}"]) as source:
             if out is None:
                 return hashlib.file_digest(source, "sha256").hexdigest()
             with out.open("xb") as destination:

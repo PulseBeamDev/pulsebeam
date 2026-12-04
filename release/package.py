@@ -12,9 +12,14 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("archive", "manifest", "config", "out", "triple"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--distribution", choices=("distribution", "cli"), default="distribution")
     args = parser.parse_args()
-    config = tomllib.loads(Path(args.config).read_text())["distribution"]
-    package = tomllib.loads(Path(args.manifest).read_text())["package"]
+    config = tomllib.loads(Path(args.config).read_text())[args.distribution]
+    manifest = Path(args.manifest).read_text()
+    package = (
+        {"name": config["name"], "version": json.loads(manifest)["version"]}
+        if args.distribution == "cli" else tomllib.loads(manifest)["package"]
+    )
     if args.triple not in config["targets"]:
         parser.error("unsupported release target")
     stem = f"{package['name']}-{args.triple}"
@@ -22,7 +27,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     archive = out / f"{stem}.tar.xz"
     shutil.copyfile(args.archive, archive)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     (out / f"{archive.name}.sha256").write_text(f"{digest}  {archive.name}\n")
     metadata = {
         "package": package["name"], "version": package["version"], "target": args.triple,

@@ -1,7 +1,8 @@
-name: Publish npm SDK
+name: Validate or publish npm packages
 on:
   push:
-    tags: ['npm-web-v*', 'npm-react-v*', 'npm-server-v*']
+    tags: ['npm-web-v*', 'npm-react-v*', 'npm-server-v*', 'npm-cli-v*']
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -9,6 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
+    if: github.event_name == 'push' && !startsWith(github.ref_name, 'npm-cli-v')
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
@@ -23,3 +25,164 @@ jobs:
         run: ./bazel test //:test --test_output=errors
       - name: Publish validated Bazel artifact using npm OIDC
         run: ./bazel run //release/npm:publish -- --tag "$GITHUB_REF_NAME"
+  cli_plan:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'npm-cli-v')
+    runs-on: ubuntu-24.04
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-ci
+      - name: Validate CLI version and release identity
+        id: plan
+        env:
+          VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ "$VALIDATE_ONLY" == true ]]; then
+            tag="npm-cli-v$(jq -r .version release/npm/package.json)"
+          fi
+          plan=$(./bazel run --config=local //release/npm:plan -- --tag "$tag")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
+  cli_build:
+    needs: cli_plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            platform: //tools:linux_arm64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-ci
+      - name: Complete repository acceptance on the development host
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: ./bazel test --config=local //:test --test_output=errors
+      - name: Build the CLI and both distribution formats
+        env:
+          CLI_PLATFORM: ${{ matrix.platform }}
+        run: |
+          flags=()
+          if [[ -n "$CLI_PLATFORM" ]]; then flags+=(--platforms="$CLI_PLATFORM"); fi
+          ./bazel build --config=local --config=release "${flags[@]}" \
+            //crates/pulsebeam-cli:pulsebeam-cli //release:cli_local //release/npm:cli_local \
+            --build_event_json_file="$RUNNER_TEMP/cli-release.bep.jsonl"
+      - name: Retain build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-bep-${{ matrix.target }}
+          path: ${{ runner.temp }}/cli-release.bep.jsonl
+          if-no-files-found: warn
+      - name: Gather the exact archives and their Bazel-built binary
+        run: |
+          mkdir "$RUNNER_TEMP/cli-bundle"
+          cp bazel-bin/release/cli-artifacts/* bazel-bin/release/npm/cli-artifacts/* \
+            bazel-bin/crates/pulsebeam-cli/pulsebeam-cli "$RUNNER_TEMP/cli-bundle"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/cli-bundle/*
+          if-no-files-found: error
+  cli_qualify:
+    needs: cli_build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-build-${{ matrix.target }}
+          path: ${{ runner.temp }}/cli-bundle
+      - name: Run the exact release artifacts on the target CPU
+        run: |
+          bundle="$RUNNER_TEMP/cli-bundle"
+          ./bazel run --config=local //release:qualify_cli -- --github "$bundle" --packages "$bundle" \
+            --binary "$bundle/pulsebeam-cli" --receipt "$RUNNER_TEMP/cli-install-receipt.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-receipt-${{ matrix.target }}
+          path: ${{ runner.temp }}/cli-install-receipt.json
+          if-no-files-found: error
+  cli_stage:
+    needs: [cli_plan, cli_qualify]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-build-*
+          path: inputs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-receipt-*
+          path: proofs
+      - name: Stage only the qualified archives
+        env:
+          RELEASE_PLAN: ${{ needs.cli_plan.outputs.plan }}
+          RELEASE_TAG: ${{ needs.cli_plan.outputs.tag }}
+        run: |
+          for dir in inputs/cli-build-*; do
+            target=${dir#inputs/cli-build-}
+            rm "$dir/pulsebeam-cli"
+            mv "$dir" "inputs/$target"
+            mv "proofs/cli-receipt-$target" "proofs/$target"
+          done
+          python3 release/stage_publication.py --inputs inputs --proofs proofs \
+            --cli-config release/distribution.toml --tag "$RELEASE_TAG" --plan "$RELEASE_PLAN" --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-staged
+          path: dist/*
+          if-no-files-found: error
+  publish_cli:
+    if: github.event_name == 'push'
+    needs: [cli_stage]
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-staged
+          path: dist
+      - name: Publish the staged CLI packages using npm OIDC
+        run: |
+          args=()
+          for archive in "$PWD"/dist/npm/*.tgz; do args+=(--archive "$archive"); done
+          ./bazel run --config=local //release/npm:publish_cli -- --tag "$GITHUB_REF_NAME" "${args[@]}"
+  github_cli:
+    needs: [cli_plan, publish_cli]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-staged
+          path: dist
+      - name: Publish the qualified CLI archives to GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DIST_TAG: ${{ fromJSON(needs.cli_plan.outputs.plan).dist_tag }}
+        run: |
+          args=()
+          if [[ "$DIST_TAG" == next ]]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/github/* --verify-tag --generate-notes --latest=false "${args[@]}"

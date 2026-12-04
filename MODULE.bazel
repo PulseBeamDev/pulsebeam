@@ -153,7 +153,18 @@ http_archive(
     urls = ["https://registry.npmjs.org/npm/-/npm-11.6.4.tgz"],
     sha256 = "9c07edca12853cddbf4fed4e372485aa60c064f9bf3e4cd157a2db5518a1792b",
     strip_prefix = "package",
-    build_file_content = 'load("@aspect_rules_js//js:defs.bzl", "js_binary")\njs_binary(name = "npm", entry_point = "bin/npm-cli.js", data = glob(["**"], exclude = ["BUILD.bazel"]), visibility = ["//visibility:public"])',
+    build_file_content = """
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+[
+    js_binary(
+        name = tool,
+        entry_point = "bin/" + tool + "-cli.js",
+        data = glob(["**"], exclude = ["BUILD.bazel"]),
+        visibility = ["//visibility:public"],
+    )
+    for tool in ["npm", "npx"]
+]
+""",
 )
 
 webrtc = use_extension("//crates/pulsebeam-libwebrtc-sys:repositories.bzl", "webrtc")

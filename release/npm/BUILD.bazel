@@ -1,4 +1,6 @@
-load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+load("@aspect_rules_js//js:defs.bzl", "js_test")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -16,60 +18,144 @@ ARCHIVES = [
 ]
 MANIFEST_ARGS = [arg for manifest in MANIFESTS for arg in ["--manifest", "$(rootpath %s)" % manifest]]
 ARCHIVE_ARGS = [arg for archive in ARCHIVES for arg in ["--archive", "$(rootpath %s)" % archive]]
+CLI_MANIFEST = "package.json"
+RELEASE_MODULE = "release.npm.release"
+
+py_library(
+    name = "cli_package_lib",
+    srcs = ["cli_package.py"],
+    data = ["cli.cjs"],
+    visibility = ["//release:__pkg__"],
+)
+
+py_library(
+    name = "release_lib",
+    srcs = ["release.py"],
+    visibility = ["//visibility:private"],
+    deps = [":cli_package_lib"],
+)
 
 alias(name = "npm", actual = "@npm_cli//:npm")
+alias(name = "npx", actual = "@npm_cli//:npx")
 
 py_binary(
     name = "login",
-    srcs = ["release.py"],
-    main = "release.py",
+    main_module = RELEASE_MODULE,
     data = [":npm"],
     args = ["--npm", "$(rootpath :npm)", "--login"],
+    deps = [":release_lib"],
 )
 
 [
     py_binary(
         name = "publish_" + key,
-        srcs = ["release.py"],
-        main = "release.py",
+        main_module = RELEASE_MODULE,
         data = [manifest, archive, ":npm"],
         args = [
             "--manifest", "$(rootpath %s)" % manifest,
             "--archive", "$(rootpath %s)" % archive,
             "--npm", "$(rootpath :npm)", "--package", key, "--publish",
         ],
+        deps = [":release_lib"],
     )
     for key, manifest, archive in zip(["web", "react", "server", "agent"], MANIFESTS, ARCHIVES)
 ]
 
 py_binary(
     name = "plan",
-    srcs = ["release.py"],
-    main = "release.py",
-    data = MANIFESTS,
-    args = MANIFEST_ARGS,
+    main_module = RELEASE_MODULE,
+    data = MANIFESTS + [CLI_MANIFEST],
+    args = MANIFEST_ARGS + ["--manifest", "$(rootpath %s)" % CLI_MANIFEST],
+    deps = [":release_lib"],
 )
 
 py_binary(
     name = "publish",
-    srcs = ["release.py"],
-    main = "release.py",
+    main_module = RELEASE_MODULE,
     data = MANIFESTS + ARCHIVES + [":npm"],
     args = MANIFEST_ARGS + ARCHIVE_ARGS + ["--npm", "$(rootpath :npm)", "--publish"],
+    deps = [":release_lib"],
+)
+
+CLI_PLATFORMS = {
+    "linux-x64": ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    "linux-arm64": ["@platforms//os:linux", "@platforms//cpu:aarch64"],
+}
+
+[
+    config_setting(name = platform, constraint_values = constraints)
+    for platform, constraints in CLI_PLATFORMS.items()
+]
+
+CLI_BINARY = "//crates/pulsebeam-cli:pulsebeam-cli"
+
+py_binary(
+    name = "cli_packager",
+    main_module = "release.npm.cli_package",
+    visibility = ["//visibility:private"],
+    deps = [":cli_package_lib"],
+)
+
+run_binary(
+    name = "cli_local",
+    srcs = [CLI_BINARY, CLI_MANIFEST, "//crates/pulsebeam-cli:README.md", "//crates/pulsebeam-cli:LICENSE", "//crates/pulsebeam-libwebrtc-sys:webrtc_notices"],
+    args = [
+        "--manifest", "$(location %s)" % CLI_MANIFEST,
+        "--binary", "$(location %s)" % CLI_BINARY,
+        "--readme", "$(location //crates/pulsebeam-cli:README.md)",
+        "--license", "$(location //crates/pulsebeam-cli:LICENSE)",
+        "--webrtc-notices", "$(location //crates/pulsebeam-libwebrtc-sys:webrtc_notices)",
+        "--out", "$(RULEDIR)/cli-artifacts",
+        "--platform",
+    ] + select({":" + platform: [platform] for platform in CLI_PLATFORMS}),
+    out_dirs = ["cli-artifacts"],
+    target_compatible_with = select(
+        {":" + platform: [] for platform in CLI_PLATFORMS} |
+        {"//conditions:default": ["@platforms//:incompatible"]},
+    ),
+    tool = ":cli_packager",
+)
+
+py_binary(
+    name = "publish_cli",
+    main_module = RELEASE_MODULE,
+    data = [CLI_MANIFEST, ":npm"],
+    args = ["--manifest", "$(rootpath %s)" % CLI_MANIFEST, "--npm", "$(rootpath :npm)", "--publish"],
+    deps = [":release_lib"],
+)
+
+py_test(
+    name = "cli_synthetic",
+    size = "small",
+    srcs = ["cli_synthetic_test.py"],
+    main = "cli_synthetic_test.py",
+    data = [CLI_MANIFEST],
+    tags = ["block-network"],
+    deps = [":cli_package_lib", ":release_lib"],
+)
+
+js_test(
+    name = "cli_launcher_test",
+    size = "small",
+    data = [CLI_MANIFEST, "cli.cjs"],
+    entry_point = "cli_launcher_test.cjs",
+    tags = ["block-network"],
 )
 
 py_test(
     name = "agent_synthetic",
-    srcs = ["agent_synthetic_test.py", "release.py"],
+    srcs = ["agent_synthetic_test.py"],
     main = "agent_synthetic_test.py",
+    deps = [":release_lib"],
 )
 
 py_test(
     name = "contract",
-    srcs = ["release_test.py", "release.py"],
+    srcs = ["release_test.py"],
     main = "release_test.py",
     data = MANIFESTS + ARCHIVES + [":npm", ":login", ":publish_web", ":publish_react", ":publish_server", ":publish_agent"],
     args = MANIFEST_ARGS + ARCHIVE_ARGS + ["--npm", "$(rootpath :npm)", "--login", "$(rootpath :login)"] + [
         arg for key in ["web", "react", "server", "agent"] for arg in ["--publisher", "$(rootpath :publish_%s)" % key]
     ],
+    deps = [":release_lib"],
 )

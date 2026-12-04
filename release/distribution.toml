@@ -4,3 +4,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 tag-prefix = "pulsebeam-v"
 repository = "PulseBeamDev/pulsebeam"
 install-path = "CARGO_HOME"
+
+[cli]
+name = "pulsebeam-cli"
+tag-prefix = "npm-cli-v"
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

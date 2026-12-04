@@ -154,7 +154,7 @@ acceptance invocation, and OIDC credentials. Ordinary builds/tests never publish
 Versions come from the package manifests. CI Git tags must exactly match the
 corresponding manifest's version. Stable releases automatically publish with
 the `latest` npm dist-tag; prereleases use `next`, leaving `latest` unchanged.
-Each release publishes only its named package. Publish a compatible Web version
+Each SDK release publishes only its named package. Publish a compatible Web version
 before React: React retains its declared runtime dependency, and the publisher
 checks that the public registry can resolve it before uploading React.
 Server releases do not change the browser packages.
@@ -249,5 +249,94 @@ provenance, an explicit channel, and lifecycle scripts disabled. A failing gate,
 version mismatch, absent compatible Web dependency, or npm authorization failure
 stops publication. npm versions are immutable; correct a failed release before
 retrying the same unoccupied version, or bump the version if it already exists.
-This setup does not push tags, create GitHub releases, or publish SDKs to other
-registries.
+SDK publication does not push tags, create GitHub releases, or publish SDKs to
+other registries.
+
+## PulseBeam CLI
+
+After the first stable CLI release is published, run this from an empty working
+directory with Node.js and npm available:
+
+```sh
+npx @pulsebeam/cli --help
+```
+
+The help lists `key`, `bench`, `incident`, `ownership`, and `token`. Use
+`npx @pulsebeam/cli@next --help` for a published prerelease. Keep optional
+npm dependencies enabled. npm installs the matching platform package, and
+the wrapper runs its precompiled executable. No compilation or separate
+binary download is needed. Without Node.js, download the matching `pulsebeam-cli-<target>.tar.xz`
+and `.sha256` from the same `npm-cli-v<version>` GitHub release, verify the
+checksum, extract the archive, and run `./pulsebeam-cli --help` inside it.
+
+### Qualify a CLI release
+
+Update `release/npm/package.json`. That version pins both optional packages and
+must match `npm-cli-v<version>`.
+
+| Qualification runner | GitHub archive target | npm optional dependency |
+| --- | --- | --- |
+| Ubuntu 24.04 x86_64 | `x86_64-unknown-linux-gnu` | `@pulsebeam/cli-linux-x64` |
+| Ubuntu 24.04 ARM64 | `aarch64-unknown-linux-gnu` | `@pulsebeam/cli-linux-arm64` |
+
+A platform is supported only after its native qualification passes. Linux
+requires glibc, not musl. The install check verifies the Ubuntu 24.04 ELF
+runtime ABI baseline. This matrix covers the CLI's core WebRTC build, including
+`bench`, not the native desktop SDK or macOS.
+
+Run the **Validate or publish npm packages** workflow manually to stage releases
+without publishing. It builds both variants on Linux x86_64 and qualifies the
+resulting archives on their target CPUs without rebuilding the CLI there.
+
+To reproduce the ARM64 build on Linux x86_64 with the repository's Nix inputs:
+
+```sh
+./bazel build --config=local --config=release --platforms=//tools:linux_arm64 \
+  //crates/pulsebeam-cli:pulsebeam-cli //release:cli_local //release/npm:cli_local
+```
+
+Omit `--platforms` for a native x86_64 build. Copy the following outputs into one
+bundle directory on the matching Linux runner:
+
+- `bazel-bin/crates/pulsebeam-cli/pulsebeam-cli`
+- `bazel-bin/release/cli-artifacts/*` (GitHub archive, checksum and metadata)
+- `bazel-bin/release/npm/cli-artifacts/*` (wrapper and native npm tarballs)
+
+Set `bundle` to that directory's absolute path and run:
+
+```sh
+./bazel run --config=local //release:qualify_cli -- \
+  --github "$bundle" --packages "$bundle" --binary "$bundle/pulsebeam-cli" \
+  --receipt "$bundle/cli-install-receipt.json"
+```
+
+The check compares the archived binaries to the Bazel-built CLI, then runs
+`npx` with a fresh home and cache, a loopback registry, and lifecycle scripts
+disabled. Staging rejects missing, altered or mismatched artifacts and requires
+the same wrapper bytes from both builds. For a native build and install check
+in one command, run `./bazel test --config=local --config=release //release:cli_install_contract`.
+
+### Publish the CLI
+
+For first publication, take `npm/*.tgz` from the validated `cli-staged` artifact.
+After approval and `./bazel run //release/npm:login`, use the pinned publisher
+with local npm credentials:
+
+```sh
+args=()
+for archive in "$PWD"/dist/npm/*.tgz; do args+=(--archive "$archive"); done
+./bazel run //release/npm:publish_cli -- --package cli "${args[@]}"
+```
+
+Pass exactly one wrapper and both native tarballs. Configure `npm.yml` and
+environment `npm` as trusted publisher for **each** of the three npm packages
+before using tag automation. Once configured, an authorized push of
+`npm-cli-v<version>` runs the same qualification before trusted npm publication.
+Platform packages publish first and the wrapper publishes last. Stable
+versions use `latest`; prereleases use `next`. The GitHub release receives
+only the standalone archives and their checksums and does not replace the
+repository's latest server release.
+
+npm does not roll back uploads if a later upload fails. Check which versions
+exist before retrying. If npm completed and only GitHub publication failed,
+retry only the GitHub job using the same staged assets.

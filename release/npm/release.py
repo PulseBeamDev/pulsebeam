@@ -1,4 +1,4 @@
-"""Manifest-versioned npm plans, local login, and explicit SDK publication."""
+"""Manifest-versioned npm plans, local login, and explicit publication."""
 
 import argparse
 import base64
@@ -9,12 +9,18 @@ import re
 import subprocess
 import tarfile
 
-PACKAGES = {
+if __package__:
+    from . import cli_package
+else:
+    import cli_package
+
+SDK_PACKAGES = {
     "web": "@pulsebeam/web",
     "react": "@pulsebeam/react",
     "server": "@pulsebeam/server",
     "agent": "@pulsebeam/agent",
 }
+PACKAGES = {**SDK_PACKAGES, "cli": cli_package.CLI}
 REGISTRY = "https://registry.npmjs.org/"
 VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -42,7 +48,7 @@ def plan(tag, manifests):
             if tag[len(prefix):] != release["version"]:
                 raise ValueError("tag does not match the package manifest version")
             return release
-    raise ValueError("expected npm-web-v*, npm-react-v*, npm-server-v* or npm-agent-v* tag")
+    raise ValueError("expected a package-scoped tag: " + ", ".join(f"npm-{key}-v*" for key in PACKAGES))
 
 
 def validate_agent(manifest, files):
@@ -155,6 +161,26 @@ def publish(release, manifest, archive, npm, *, trusted=True):
     ], check=True)
 
 
+def cli_publication(args, release, base):
+    if not (args.archive or args.publish):
+        return
+    expected = cli_package.manifests(base)
+    archives = {}
+    for path in args.archive:
+        name = cli_package.validate_archive(path, expected)
+        if name in archives:
+            raise ValueError(f"multiple CLI archives for {name}")
+        archives[name] = path.resolve()
+    if missing := expected.keys() - archives.keys():
+        raise ValueError("missing CLI archives: " + ", ".join(sorted(missing)))
+    if args.publish:
+        if args.npm is None:
+            raise ValueError("CLI publication requires the Bazel npm CLI")
+        npm = str(args.npm.absolute())
+        for name in (*cli_package.NATIVE, cli_package.CLI):
+            publish({**release, "name": name}, expected[name], archives[name], npm, trusted=args.tag is not None)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", action="append", type=Path, default=[])
@@ -180,19 +206,23 @@ def main():
         json.loads(path.read_text()) for path in args.manifest
     )}
     release = plan(args.tag, manifests) if args.tag else package_plan(args.package, manifests)
-    archives = {}
-    for path in args.archive:
-        with tarfile.open(path) as archive:
-            name = json.load(archive.extractfile("package/package.json"))["name"]
-        validate_archive(path, manifests[name])
-        archives[name] = path.resolve()
-    if args.publish:
-        if args.npm is None or release["name"] not in archives:
-            raise ValueError("publication needs the Bazel CLI and validated archive")
-        publish(
-            release, manifests[release["name"]], archives[release["name"]],
-            str(args.npm.absolute()), trusted=args.tag is not None,
-        )
+    name = release["name"]
+    if name == cli_package.CLI:
+        cli_publication(args, release, manifests[name])
+    else:
+        archives = {}
+        for path in args.archive:
+            with tarfile.open(path) as archive:
+                archive_name = json.load(archive.extractfile("package/package.json"))["name"]
+            validate_archive(path, manifests[archive_name])
+            archives[archive_name] = path.resolve()
+        if args.publish:
+            if args.npm is None or name not in archives:
+                raise ValueError("publication needs the Bazel CLI and validated archive")
+            publish(
+                release, manifests[name], archives[name],
+                str(args.npm.absolute()), trusted=args.tag is not None,
+            )
     print(json.dumps(release, sort_keys=True))
 
 
