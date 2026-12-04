@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
 };
 
@@ -23,7 +23,7 @@ use crate::{
         NodeRouteAddress,
         fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
     },
-    shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction},
+    shard_update::{ReceiverChange, ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction},
     track::{Track, TrackSelector},
 };
 
@@ -244,25 +244,13 @@ impl DesiredTrackState {
         shards.sort_by_key(|shard| shard.index());
         shards
     }
-
-    fn local_bindings(&self, shard: ShardId) -> Vec<ConnectionId> {
-        let mut connections = self
-            .bindings
-            .iter()
-            .filter_map(|participant| self.locations.get(participant))
-            .filter(|location| location.shard == shard)
-            .map(|location| location.connection)
-            .collect::<Vec<_>>();
-        connections.sort();
-        connections
-    }
 }
 
 struct RuntimePlan {
     shard: ShardId,
     origin: ConnectionId,
     publication_id: PublicationKey,
-    local: Vec<ConnectionId>,
+    receiver_changes: Vec<ReceiverChange>,
     remote_interest: bool,
     wan_transit: bool,
     reverse: Option<NodeRouteAddress>,
@@ -1710,6 +1698,7 @@ impl TrackLifecycle {
         desired: &DesiredTrackState,
         origin: BoundParticipantLocation,
         remote_interest: bool,
+        receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
     ) {
         let placement = self
@@ -1749,7 +1738,7 @@ impl TrackLifecycle {
                 shard: origin.shard,
                 origin: origin.connection,
                 publication_id: placement.placement.publication_id,
-                local: desired.local_bindings(origin.shard),
+                receiver_changes,
                 remote_interest,
                 wan_transit: false,
                 reverse: desired.track.reverse(),
@@ -1778,8 +1767,16 @@ impl TrackLifecycle {
         stager: &mut TrackLifecycleStager,
     ) {
         let active = desired.active_remote_shards();
+        let mut receiver_changes = self.receiver_changes(identity, desired);
         if let Some(origin) = desired.origin {
-            self.stage_origin_view(identity, desired, origin, !active.is_empty(), stager);
+            self.stage_origin_view(
+                identity,
+                desired,
+                origin,
+                !active.is_empty(),
+                receiver_changes.remove(&origin.shard).unwrap_or_default(),
+                stager,
+            );
         }
         let data = match &desired.track {
             Track::Data(data) => data
@@ -1809,7 +1806,7 @@ impl TrackLifecycle {
                     shard,
                     origin: desired.track.meta().connection_id,
                     publication_id: destination.placement.publication_id,
-                    local: desired.local_bindings(shard),
+                    receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_interest: false,
                     wan_transit: desired.transit == Some(shard),
                     reverse: desired.track.reverse(),
@@ -1846,6 +1843,42 @@ impl TrackLifecycle {
         }
     }
 
+    fn receiver_changes(
+        &self,
+        identity: TrackAncestry,
+        desired: &DesiredTrackState,
+    ) -> HashMap<ShardId, Vec<ReceiverChange>> {
+        let previous_locations = self.locations.get(&identity);
+        let previous: BTreeSet<_> = self
+            .bindings
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .filter_map(|subscriber| previous_locations?.get(subscriber))
+            .map(|location| (location.shard, location.connection))
+            .collect();
+        let next: BTreeSet<_> = desired
+            .bindings
+            .iter()
+            .filter_map(|subscriber| desired.locations.get(subscriber))
+            .map(|location| (location.shard, location.connection))
+            .collect();
+        let mut changes: HashMap<_, Vec<_>> = HashMap::new();
+        for &(shard, connection) in previous.difference(&next) {
+            changes
+                .entry(shard)
+                .or_default()
+                .push(ReceiverChange::Withdraw(connection));
+        }
+        for &(shard, connection) in next.difference(&previous) {
+            changes
+                .entry(shard)
+                .or_default()
+                .push(ReceiverChange::Install(connection));
+        }
+        changes
+    }
+
     fn stage_runtime_and_plan(&self, stager: &mut TrackLifecycleStager, runtime: RuntimePlan) {
         stager.update(
             runtime.shard,
@@ -1855,9 +1888,13 @@ impl TrackLifecycle {
             },
         );
 
-        let mut plan = TrackPlan::new(runtime.local, runtime.reverse);
-        plan.remote_interest = runtime.remote_interest;
-        plan.wan_transit = runtime.wan_transit;
+        let plan = TrackPlan {
+            receiver_changes: runtime.receiver_changes,
+            remote_interest: runtime.remote_interest,
+            wan_transit: runtime.wan_transit,
+            reverse_route: runtime.reverse,
+            ..TrackPlan::default()
+        };
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
 
@@ -2701,7 +2738,7 @@ mod tests {
             route_scope: Some(super::super::link::RouteScope { ingress: Some(peer), .. }), ..
         } if *publication_id == publication && *peer == upstream)));
         assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
-            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.local.is_empty() && plan.wan_transit)))));
+            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.receiver_changes.is_empty() && plan.wan_transit)))));
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }

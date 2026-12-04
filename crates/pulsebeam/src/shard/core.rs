@@ -3692,26 +3692,43 @@ impl ShardExecution {
             // queued before the controller observes that cutoff is stale.
             return 0;
         };
-        if let Some(plan) = &operation.plan {
-            debug_assert!(plan.is_valid());
-            if !plan.has_exact_compilation() {
-                tracing::warn!("ignored a plan whose compiled destinations do not match");
-                return 0;
-            }
+        if let Some(plan) = &operation.plan
+            && (!plan.is_valid() || !plan.has_exact_compilation())
+        {
+            tracing::warn!(
+                "ignored a plan with conflicting receiver changes or compiled destinations"
+            );
+            return 0;
         }
         let previous = self.has_planned_subscribers(track_handle);
         self.notify_quic_fabric_change(track_handle, operation.publication_id);
         let cost = match &operation.plan {
             Some(plan) => {
-                let local: Vec<_> = plan
-                    .local
+                use crate::shard_update::ReceiverChange;
+                let mut local = self.plans.remove(track_handle).unwrap_or_default().local;
+                let withdrawn: std::collections::HashSet<_> = plan
+                    .receiver_changes
                     .iter()
-                    .filter_map(|connection| {
-                        let handle = self.registry.resolve_connection(*connection);
-                        debug_assert!(handle.is_some(), "a track plan must name a live connection");
-                        handle
+                    .filter_map(|change| match *change {
+                        ReceiverChange::Withdraw(connection) => Some(connection),
+                        ReceiverChange::Install(_) => None,
                     })
                     .collect();
+                local.retain(|&handle| {
+                    self.registry
+                        .connection_id(handle)
+                        .is_some_and(|connection| !withdrawn.contains(&connection))
+                });
+                let origin = self.runtime.source_origin(track_handle);
+                for change in &plan.receiver_changes {
+                    if let ReceiverChange::Install(connection) = *change
+                        && let Some(receiver) = self.registry.resolve_connection(connection)
+                        && Some(receiver) != origin
+                        && !local.contains(&receiver)
+                    {
+                        local.push(receiver);
+                    }
+                }
                 self.plans.insert(
                     track_handle,
                     crate::shard::router::InstalledTrackPlan {
@@ -3725,7 +3742,7 @@ impl ShardExecution {
                             .cloned(),
                     },
                 );
-                plan.local
+                plan.receiver_changes
                     .len()
                     .saturating_add(usize::from(plan.remote_interest))
                     .saturating_add(usize::from(
@@ -7854,7 +7871,12 @@ mod wrong_owner_tests {
                 3,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::default()),
+                    plan: Some(TrackPlan {
+                        receiver_changes: vec![crate::shard_update::ReceiverChange::Withdraw(
+                            old_id,
+                        )],
+                        ..TrackPlan::default()
+                    }),
                 }],
             );
             writer.stage(

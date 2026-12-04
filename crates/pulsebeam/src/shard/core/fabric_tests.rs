@@ -485,10 +485,9 @@ impl FabricRtpFixture {
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        let rtc = self.receiver().connection_id;
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([rtc, connection], None)),
+            plan: Some(TrackPlan::new([connection], None)),
         });
         let branch = self
             .execution
@@ -506,10 +505,13 @@ impl FabricRtpFixture {
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        let rtc = self.receiver().connection_id;
+        let connection = self.execution.registry.connection_id(receiver).unwrap();
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([rtc], None)),
+            plan: Some(TrackPlan {
+                receiver_changes: vec![crate::shard_update::ReceiverChange::Withdraw(connection)],
+                ..TrackPlan::default()
+            }),
         });
         assert!(!self.execution.quic_rtp_branch_live(branch, receiver));
     }

@@ -27,9 +27,23 @@ impl CompiledRoute {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiverChange {
+    Install(ConnectionId),
+    Withdraw(ConnectionId),
+}
+
+impl ReceiverChange {
+    fn connection(self) -> ConnectionId {
+        match self {
+            Self::Install(connection) | Self::Withdraw(connection) => connection,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TrackPlan {
-    pub local: Vec<ConnectionId>,
+    pub receiver_changes: Vec<ReceiverChange>,
     pub remote_interest: bool,
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
@@ -38,17 +52,15 @@ pub(crate) struct TrackPlan {
 }
 
 impl TrackPlan {
+    #[cfg(test)]
     pub(crate) fn new(
-        local: impl IntoIterator<Item = ConnectionId>,
+        receivers: impl IntoIterator<Item = ConnectionId>,
         reverse_route: Option<NodeRouteAddress>,
     ) -> Self {
         Self {
-            local: unique(local, "local"),
-            remote_interest: false,
-            wan_transit: false,
+            receiver_changes: receivers.into_iter().map(ReceiverChange::Install).collect(),
             reverse_route,
-            compiled_reverse: None,
-            compiled_network_reverse: None,
+            ..Self::default()
         }
     }
 
@@ -67,29 +79,11 @@ impl TrackPlan {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        fn distinct<K: Copy + Eq + std::hash::Hash>(values: &[K]) -> bool {
-            let mut seen = HashSet::with_capacity(values.len());
-            values.iter().copied().all(|value| seen.insert(value))
-        }
-
-        distinct(&self.local)
+        let mut seen = HashSet::with_capacity(self.receiver_changes.len());
+        self.receiver_changes
+            .iter()
+            .all(|change| seen.insert(change.connection()))
     }
-}
-
-fn unique<K>(values: impl IntoIterator<Item = K>, name: &str) -> Vec<K>
-where
-    K: Copy + Eq + std::hash::Hash + std::fmt::Debug,
-{
-    let mut result = Vec::new();
-    let mut seen = HashSet::new();
-    for value in values {
-        if !seen.insert(value) {
-            debug_assert!(false, "a track plan cannot contain duplicate {name} values");
-            continue;
-        }
-        result.push(value);
-    }
-    result
 }
 
 #[derive(Debug, Clone)]
@@ -816,11 +810,14 @@ mod tests {
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
         let mut plan = TrackPlan {
-            local: vec![receiver, receiver],
+            receiver_changes: vec![
+                ReceiverChange::Install(receiver),
+                ReceiverChange::Withdraw(receiver),
+            ],
             ..Default::default()
         };
         assert!(!plan.is_valid());
-        plan.local.pop();
+        plan.receiver_changes.pop();
         assert!(plan.is_valid());
     }
 

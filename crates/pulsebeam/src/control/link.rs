@@ -334,11 +334,16 @@ impl Links {
         let source = (shard, update.publication_id);
         match &mut update.plan {
             Some(plan) => {
-                let mut base = plan.clone();
-                base.compiled_reverse = None;
-                base.compiled_network_reverse = None;
                 if self.network_enabled() {
-                    self.plans.insert(source, base);
+                    self.plans.insert(
+                        source,
+                        TrackPlan {
+                            remote_interest: plan.remote_interest,
+                            wan_transit: plan.wan_transit,
+                            reverse_route: plan.reverse_route,
+                            ..TrackPlan::default()
+                        },
+                    );
                 }
                 plan.compiled_reverse = plan.reverse_route.map(|address| self.compile(address));
                 plan.compiled_network_reverse = self
@@ -816,12 +821,13 @@ mod tests {
         let shard = ShardId::new(0);
         let mut source = TrackPlanUpdate {
             publication_id: track,
-            plan: Some(TrackPlan {
-                reverse_route: Some(address),
-                ..Default::default()
-            }),
+            plan: Some(TrackPlan::new(
+                [crate::entity::ConnectionId::new()],
+                Some(address),
+            )),
         };
         assert!(links.prepare_plan(shard, &mut source).is_empty());
+        assert_eq!(source.plan.as_ref().unwrap().receiver_changes.len(), 1);
         let (reverse_binding, mut reverse_plan) = links
             .bind_reverse(shard, track, replacement, receive.address)
             .unwrap();
@@ -830,6 +836,14 @@ mod tests {
             Err(pulsebeam_link::BindError::Capacity)
         ));
         assert!(links.prepare_plan(shard, &mut reverse_plan).is_empty());
+        assert!(
+            reverse_plan
+                .plan
+                .as_ref()
+                .unwrap()
+                .receiver_changes
+                .is_empty()
+        );
         let reverse_tx = reverse_plan
             .plan
             .as_ref()
