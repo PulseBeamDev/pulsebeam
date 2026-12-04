@@ -18,7 +18,7 @@ use crate::{
     id::ShardId,
     participant::ParticipantEffect,
     route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    shard_update::{ReceiverChange, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
+    shard_update::{ReceiverChange, ReceiverUpdate, ShardUpdateOp},
     track::{Track, TrackSelector},
 };
 
@@ -111,9 +111,9 @@ pub(super) enum TrackLifecycleOperation {
         shard: ShardId,
         op: ShardUpdateOp,
     },
-    Plan {
+    ReceiverUpdate {
         shard: ShardId,
-        update: TrackPlanUpdate,
+        update: ReceiverUpdate,
     },
     ParticipantEffect {
         shard: ShardId,
@@ -152,14 +152,26 @@ impl TrackLifecycleStager {
             .push(TrackLifecycleOperation::LinkEndpoint(change));
     }
 
-    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: TrackPlan) {
-        self.operations.push(TrackLifecycleOperation::Plan {
+    fn install_publication(
+        &mut self,
+        shard: ShardId,
+        publication_id: PublicationKey,
+        origin: ConnectionId,
+    ) {
+        self.update(
             shard,
-            update: TrackPlanUpdate {
+            ShardUpdateOp::InsertTrackRuntime {
                 publication_id,
-                plan,
+                origin: Some(origin),
             },
-        });
+        );
+    }
+
+    fn receivers(&mut self, shard: ShardId, update: ReceiverUpdate) {
+        if !update.is_empty() {
+            self.operations
+                .push(TrackLifecycleOperation::ReceiverUpdate { shard, update });
+        }
     }
 
     fn participant(&mut self, location: BoundParticipantLocation, effect: ParticipantEffect) {
@@ -220,14 +232,6 @@ impl DesiredTrackState {
         shards.sort_by_key(|shard| shard.index());
         shards
     }
-}
-
-struct RuntimePlan {
-    shard: ShardId,
-    origin: ConnectionId,
-    publication_id: PublicationKey,
-    receiver_changes: Vec<ReceiverChange>,
-    remote_demand_change: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1651,11 +1655,10 @@ impl TrackLifecycle {
         });
         self.reconcile_link_endpoint(identity, origin.shard, feedback, stager);
 
-        self.stage_runtime_and_plan(
-            stager,
-            RuntimePlan {
-                shard: origin.shard,
-                origin: origin.connection,
+        stager.install_publication(origin.shard, identity.publication_id, origin.connection);
+        stager.receivers(
+            origin.shard,
+            ReceiverUpdate {
                 publication_id: identity.publication_id,
                 receiver_changes,
                 remote_demand_change: (placement.remote_receiver_demand != remote_receiver_demand)
@@ -1731,11 +1734,14 @@ impl TrackLifecycle {
                 active.contains(&shard)
             );
 
-            self.stage_runtime_and_plan(
-                stager,
-                RuntimePlan {
-                    shard,
-                    origin: desired.track.meta().connection_id,
+            stager.install_publication(
+                shard,
+                identity.publication_id,
+                desired.track.meta().connection_id,
+            );
+            stager.receivers(
+                shard,
+                ReceiverUpdate {
                     publication_id: identity.publication_id,
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_demand_change: None,
@@ -1818,22 +1824,6 @@ impl TrackLifecycle {
         changes
     }
 
-    fn stage_runtime_and_plan(&self, stager: &mut TrackLifecycleStager, runtime: RuntimePlan) {
-        stager.update(
-            runtime.shard,
-            ShardUpdateOp::InsertTrackRuntime {
-                publication_id: runtime.publication_id,
-                origin: Some(runtime.origin),
-            },
-        );
-
-        let plan = TrackPlan {
-            receiver_changes: runtime.receiver_changes,
-            remote_demand_change: runtime.remote_demand_change,
-        };
-        stager.plan(runtime.shard, runtime.publication_id, plan);
-    }
-
     fn stage_shard_withdrawal(
         &self,
         identity: TrackAncestry,
@@ -1848,16 +1838,14 @@ impl TrackLifecycle {
                 .iter()
                 .all(|change| matches!(change, ReceiverChange::Withdraw(_)))
         );
-        if !receiver_changes.is_empty() || destination.remote_receiver_demand {
-            stager.plan(
-                shard,
-                identity.publication_id,
-                TrackPlan {
-                    receiver_changes,
-                    remote_demand_change: destination.remote_receiver_demand.then_some(false),
-                },
-            );
-        }
+        stager.receivers(
+            shard,
+            ReceiverUpdate {
+                publication_id: identity.publication_id,
+                receiver_changes,
+                remote_demand_change: destination.remote_receiver_demand.then_some(false),
+            },
+        );
         if destination.wan_transit {
             stager.update(
                 shard,
@@ -2184,7 +2172,7 @@ mod tests {
         WithdrawWorkerMedia,
         InsertRuntime,
         RemoveRuntime,
-        PlanSet,
+        ReceiverChanges,
         WithdrawReceivers,
     }
 
@@ -2286,8 +2274,8 @@ mod tests {
                         EffectKind::Unpublished => OpKind::Unpublished,
                     });
                 }
-                TrackLifecycleOperation::Plan { update, .. } => {
-                    kinds.push(receiver_update_kind(&update.plan))
+                TrackLifecycleOperation::ReceiverUpdate { update, .. } => {
+                    kinds.push(receiver_update_kind(update))
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
                 TrackLifecycleOperation::Update { op, .. } => match op {
@@ -2324,12 +2312,12 @@ mod tests {
                         EffectKind::Unpublished => OpKind::Unpublished,
                     });
                 }
-                TrackLifecycleOperation::Plan {
+                TrackLifecycleOperation::ReceiverUpdate {
                     shard: held,
                     update,
                     ..
                 } if *held == shard => {
-                    kinds.push(receiver_update_kind(&update.plan));
+                    kinds.push(receiver_update_kind(update));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) if change.shard() == shard => {
                     kinds.push(endpoint_kind(*change))
@@ -2352,7 +2340,7 @@ mod tests {
         kinds
     }
 
-    fn receiver_update_kind(plan: &TrackPlan) -> OpKind {
+    fn receiver_update_kind(plan: &ReceiverUpdate) -> OpKind {
         if plan.remote_demand_change == Some(false)
             || !plan.receiver_changes.is_empty()
                 && plan
@@ -2362,17 +2350,17 @@ mod tests {
         {
             OpKind::WithdrawReceivers
         } else {
-            OpKind::PlanSet
+            OpKind::ReceiverChanges
         }
     }
 
-    fn plan_updates_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<PublicationKey> {
+    fn receiver_updates_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<PublicationKey> {
         let shard = ShardId::new(shard);
         outcome
             .operations
             .iter()
             .filter_map(|operation| match operation {
-                TrackLifecycleOperation::Plan {
+                TrackLifecycleOperation::ReceiverUpdate {
                     shard: held,
                     update,
                     ..
@@ -2598,7 +2586,7 @@ mod tests {
         assert!(origin.resident);
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert!(operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
-        assert!(operations_on(&outcome, 0).contains(&OpKind::PlanSet));
+        assert!(receiver_updates_on(&outcome, 0).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -2744,8 +2732,8 @@ mod tests {
                 .operations
                 .iter()
                 .any(|operation| matches!(operation,
-            TrackLifecycleOperation::Plan { update, .. }
-            if !update.plan.receiver_changes.is_empty()))
+            TrackLifecycleOperation::ReceiverUpdate { update, .. }
+            if !update.receiver_changes.is_empty()))
         );
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
@@ -2784,7 +2772,7 @@ mod tests {
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert!(operations_on(&outcome, 1).contains(&OpKind::InsertRuntime));
-        assert!(plan_updates_on(&outcome, 1).contains(&identity.publication_id));
+        assert!(receiver_updates_on(&outcome, 1).is_empty());
         assert_eq!(lifecycle.placements.len(), 2);
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -2818,19 +2806,26 @@ mod tests {
         assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(
             operations_on(&outcome, 1),
-            vec![OpKind::Subscribed, OpKind::InsertRuntime, OpKind::PlanSet,]
+            vec![
+                OpKind::Subscribed,
+                OpKind::InsertRuntime,
+                OpKind::ReceiverChanges,
+            ]
         );
-        assert_eq!(plan_updates_on(&outcome, 1), vec![identity.publication_id]);
+        assert_eq!(
+            receiver_updates_on(&outcome, 1),
+            vec![identity.publication_id]
+        );
         let demand_changes = |outcome: &TrackLifecycleOutcome| -> Vec<_> {
             outcome
                 .operations
                 .iter()
                 .filter_map(|operation| match operation {
-                    TrackLifecycleOperation::Plan { shard, update }
+                    TrackLifecycleOperation::ReceiverUpdate { shard, update }
                         if *shard == ShardId::new(0)
                             && update.publication_id == identity.publication_id =>
                     {
-                        update.plan.remote_demand_change
+                        update.remote_demand_change
                     }
                     _ => None,
                 })
@@ -3186,7 +3181,7 @@ mod tests {
                 .contains_key(&(identity, ShardId::new(1)))
         );
         assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(!plan_updates_on(&outcome, 1).contains(&remote_track_id));
+        assert!(!receiver_updates_on(&outcome, 1).contains(&remote_track_id));
         assert!(operations_on(&outcome, 1).contains(&OpKind::RemoveRuntime));
         assert_internal_invariants(&lifecycle, &registry);
         assert!(
@@ -3334,9 +3329,9 @@ mod tests {
         );
         let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
         assert!(outcome.operations.iter().any(|op| matches!(op,
-            TrackLifecycleOperation::Plan { shard, update } if *shard == ShardId::new(1)
+            TrackLifecycleOperation::ReceiverUpdate { shard, update } if *shard == ShardId::new(1)
                 && update.publication_id == identity.publication_id
-                && update.plan.receiver_changes == [ReceiverChange::Withdraw(receiver)])));
+                && update.receiver_changes == [ReceiverChange::Withdraw(receiver)])));
         assert!(
             !lifecycle
                 .placements
@@ -4686,11 +4681,11 @@ mod tests {
             });
 
         assert_eq!(effect_track_id, Some(identity.publication_id));
-        assert_eq!(plan_updates_on(&outcome, 1), vec![identity.publication_id]);
+        assert!(receiver_updates_on(&outcome, 1).is_empty());
     }
 
     #[test]
-    fn operation_stream_for_worker_activation_has_no_forward_install_and_two_views() {
+    fn worker_activation_emits_publisher_demand_and_exact_receiver_changes() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
         let _ = lifecycle.subscribe(
@@ -4710,29 +4705,36 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let kinds = op_kinds(&outcome);
-
+        assert!(!op_kinds(&outcome).contains(&OpKind::InstallForward));
+        let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
+        let updates: Vec<_> = outcome
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                TrackLifecycleOperation::ReceiverUpdate { shard, update } => Some((*shard, update)),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::InstallForward)
-                .count(),
-            0
-        );
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::InsertRuntime)
-                .count(),
-            2,
-            "origin and destination views are rebuilt in the generation"
-        );
-        assert_eq!(
-            kinds
-                .iter()
-                .filter(|kind| **kind == OpKind::PlanSet)
-                .count(),
-            2
+            updates,
+            [
+                (
+                    ShardId::new(0),
+                    &ReceiverUpdate {
+                        publication_id: identity.publication_id,
+                        receiver_changes: vec![],
+                        remote_demand_change: Some(true)
+                    }
+                ),
+                (
+                    ShardId::new(1),
+                    &ReceiverUpdate {
+                        publication_id: identity.publication_id,
+                        receiver_changes: vec![ReceiverChange::Install(receiver)],
+                        remote_demand_change: None
+                    }
+                ),
+            ]
         );
     }
 }

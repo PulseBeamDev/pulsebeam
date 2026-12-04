@@ -10,7 +10,7 @@ use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
 use crate::route::RouteId;
 use crate::shard::core::ShardCore;
-use crate::shard_update::{ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction};
+use crate::shard_update::{ShardUpdateOp, TrackRouteAction};
 use pulsebeam_link::{
     LinkError, LinkRx, LinkTime, NetworkClass, NetworkId, NetworkPeer, PeerRole, SecretCredential,
     SendErrorKind,
@@ -202,10 +202,6 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 );
                 let receive = b.bind_receive(bid, destinations.clone()).unwrap();
                 let source = ShardId::new(0);
-                let plan = TrackPlanUpdate {
-                    publication_id: track,
-                    plan: TrackPlan::default(),
-                };
                 let (mut source_writer, updates) = crate::shard_update::new_shard_update(source);
                 let mut source_core = ShardCore::new(
                     source,
@@ -221,7 +217,6 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         origin: None,
                     },
                 );
-                source_writer.stage_plans(1, vec![plan]);
                 let source_address = NodeRouteAddress::new(RouteId::new(source, 1), 1);
                 let action = TrackRouteAction::Reverse {
                     publication_id: track,

@@ -3348,7 +3348,7 @@ impl ControllerActor {
                 for op in &outcome.operations {
                     let target = match op {
                         TrackLifecycleOperation::Update { shard, .. }
-                        | TrackLifecycleOperation::Plan { shard, .. }
+                        | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                         | TrackLifecycleOperation::InstallFeedback { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
@@ -3820,8 +3820,8 @@ impl ControllerActor {
                 TrackLifecycleOperation::Update { shard, op } => {
                     self.stage_update_at(shard, outcome.generation, op);
                 }
-                TrackLifecycleOperation::Plan { shard, update } => {
-                    self.stage_plan_at(shard, outcome.generation, update);
+                TrackLifecycleOperation::ReceiverUpdate { shard, update } => {
+                    self.stage_receiver_update_at(shard, outcome.generation, update);
                 }
                 TrackLifecycleOperation::InstallFeedback { shard, target } => {
                     if let Some(route) = self
@@ -4003,17 +4003,17 @@ impl ControllerActor {
         self.mark_update_touched(shard);
     }
 
-    fn stage_plan_at(
+    fn stage_receiver_update_at(
         &mut self,
         shard: ShardId,
         generation: u64,
-        plan: crate::shard_update::TrackPlanUpdate,
+        receiver_update: crate::shard_update::ReceiverUpdate,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "plans must target a live shard");
+            debug_assert!(false, "receiver updates must target a live shard");
             return;
         };
-        update.stage_plans(generation, vec![plan]);
+        update.stage_receiver_updates(generation, vec![receiver_update]);
         self.mark_update_touched(shard);
     }
 

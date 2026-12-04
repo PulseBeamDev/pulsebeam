@@ -18,7 +18,7 @@ CASES = {
         "execution_attempts_and_grants_fence_stale_work_and_expired_commits",
     ),
     "shard::core::fabric_tests": (
-        "exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff",
+        "exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff",
         "shard_data_notice_admits_only_current_exact_receivers",
     ),
     "participant::downstream::video::assignment_tests": (

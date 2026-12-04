@@ -53,32 +53,45 @@ impl ReceiverChange {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct TrackPlan {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReceiverUpdate {
+    pub publication_id: PublicationKey,
     pub receiver_changes: Vec<ReceiverChange>,
     // Commit both changes before notifying the publisher so a receiver handoff
     // cannot temporarily deactivate native RTP.
     pub remote_demand_change: Option<bool>,
 }
 
-impl TrackPlan {
+impl ReceiverUpdate {
     #[cfg(test)]
-    pub(crate) fn new(receivers: impl IntoIterator<Item = ConnectionId>) -> Self {
+    pub(crate) fn install(
+        publication_id: PublicationKey,
+        receivers: impl IntoIterator<Item = ConnectionId>,
+    ) -> Self {
         Self {
+            publication_id,
             receiver_changes: receivers.into_iter().map(ReceiverChange::Install).collect(),
-            ..Self::default()
+            remote_demand_change: None,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn withdraw(receivers: impl IntoIterator<Item = ConnectionId>) -> Self {
+    pub(crate) fn withdraw(
+        publication_id: PublicationKey,
+        receivers: impl IntoIterator<Item = ConnectionId>,
+    ) -> Self {
         Self {
+            publication_id,
             receiver_changes: receivers
                 .into_iter()
                 .map(ReceiverChange::Withdraw)
                 .collect(),
-            ..Self::default()
+            remote_demand_change: None,
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.receiver_changes.is_empty() && self.remote_demand_change.is_none()
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -87,12 +100,6 @@ impl TrackPlan {
             .iter()
             .all(|change| seen.insert(change.connection()))
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TrackPlanUpdate {
-    pub publication_id: PublicationKey,
-    pub plan: TrackPlan,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -259,7 +266,7 @@ pub(crate) struct ShardUpdate {
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub lifecycle: Vec<ShardUpdateOp>,
-    pub plans: Vec<TrackPlanUpdate>,
+    pub receiver_updates: Vec<ReceiverUpdate>,
     pub fabric_children: Vec<InstallNetworkChild<LiveNetworkChild>>,
     pub repair_children: Vec<InstallNetworkChild<RepairChild>>,
     pub media_repair_children:
@@ -285,7 +292,7 @@ impl ShardUpdate {
             generation,
             participant_effects: Vec::new(),
             lifecycle: Vec::new(),
-            plans: Vec::new(),
+            receiver_updates: Vec::new(),
             fabric_children: Vec::new(),
             repair_children: Vec::new(),
             media_repair_children: Vec::new(),
@@ -307,7 +314,7 @@ impl ShardUpdate {
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
             && self.lifecycle.is_empty()
-            && self.plans.is_empty()
+            && self.receiver_updates.is_empty()
             && self.fabric_children.is_empty()
             && self.repair_children.is_empty()
             && self.media_repair_children.is_empty()
@@ -672,17 +679,17 @@ impl ShardUpdateWriter {
         commit.participant_effects.push((connection, effect));
     }
 
-    pub fn stage_plans(&mut self, generation: u64, plans: Vec<TrackPlanUpdate>) {
-        if plans.is_empty() {
+    pub fn stage_receiver_updates(&mut self, generation: u64, updates: Vec<ReceiverUpdate>) {
+        if updates.is_empty() {
             return;
         }
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
         if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a shard generation cannot mix plan generations");
+            pulsebeam_runtime::fatal!("a shard generation cannot mix receiver update generations");
         }
-        commit.plans.extend(plans);
+        commit.receiver_updates.extend(updates);
     }
 
     pub fn publish(&mut self) -> Option<u64> {
@@ -812,25 +819,24 @@ impl ShardUpdateOp {
 mod tests {
     use super::*;
 
-    fn track_plan() -> (PublicationKey, Vec<TrackPlanUpdate>) {
+    fn receiver_update() -> (PublicationKey, Vec<ReceiverUpdate>) {
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        let plans = vec![TrackPlanUpdate {
-            publication_id,
-            plan: TrackPlan::default(),
-        }];
-        (publication_id, plans)
+        let update = ReceiverUpdate::install(publication_id, [ConnectionId::new()]);
+        (publication_id, vec![update])
     }
 
     #[test]
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
-        let mut plan = TrackPlan {
+        let (publication_id, _) = receiver_update();
+        let mut plan = ReceiverUpdate {
+            publication_id,
             receiver_changes: vec![
                 ReceiverChange::Install(receiver),
                 ReceiverChange::Withdraw(receiver),
             ],
-            ..Default::default()
+            remote_demand_change: None,
         };
         assert!(!plan.is_valid());
         plan.receiver_changes.pop();
@@ -838,10 +844,10 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_and_plan_are_one_ordered_generation_without_shared_interpretation() {
+    fn lifecycle_and_receiver_changes_share_one_ordered_generation() {
         let shard = ShardId::new(1);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, plans) = track_plan();
+        let (publication_id, receiver_updates) = receiver_update();
         writer.stage(
             7,
             ShardUpdateOp::InsertTrackRuntime {
@@ -849,21 +855,21 @@ mod tests {
                 origin: None,
             },
         );
-        writer.stage_plans(7, plans);
+        writer.stage_receiver_updates(7, receiver_updates);
         assert_eq!(writer.publish(), Some(7));
 
         let commit = rx.try_recv().unwrap();
         assert_eq!(commit.shard, shard);
         assert_eq!(commit.generation, 7);
         assert_eq!(commit.lifecycle.len(), 1);
-        assert_eq!(commit.plans.len(), 1);
+        assert_eq!(commit.receiver_updates.len(), 1);
     }
 
     #[test]
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, _) = track_plan();
+        let (publication_id, _) = receiver_update();
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
             writer.stage(
                 generation,
@@ -903,7 +909,7 @@ mod tests {
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, _) = track_plan();
+        let (publication_id, _) = receiver_update();
         writer.stage(
             1,
             ShardUpdateOp::InsertTrackRuntime {

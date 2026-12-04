@@ -432,9 +432,8 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
     actor.commit_materialization(pending, wall).unwrap();
     let mut forwarded = Vec::new();
     while let Ok(update) = updates.try_recv() {
-        forwarded.extend(update.plans.iter().filter_map(|entry| {
+        forwarded.extend(update.receiver_updates.iter().filter_map(|entry| {
             entry
-                .plan
                 .receiver_changes
                 .contains(&crate::shard_update::ReceiverChange::Install(
                     listener_connection,
@@ -578,7 +577,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
         if index >= 2 {
             assert!(outcome.operations.iter().all(|operation| match operation {
                 TrackLifecycleOperation::Update { shard, .. }
-                | TrackLifecycleOperation::Plan { shard, .. }
+                | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                 | TrackLifecycleOperation::InstallFeedback { shard, .. }
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),

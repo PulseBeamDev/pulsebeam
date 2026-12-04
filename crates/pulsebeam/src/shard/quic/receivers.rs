@@ -1013,7 +1013,7 @@ mod tests {
         participant::data_fabric::{QuicInstallation, SubscriberLease},
         route::{NodeTransportAddress, TransportRoute},
         shard::participants::QuicGrant,
-        shard_update::{TrackPlan, TrackPlanUpdate, new_shard_update},
+        shard_update::{ReceiverUpdate, new_shard_update},
     };
     use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
     use pulsebeam_proto::data_endpoint::{DATA_V1, Format};
@@ -1111,11 +1111,8 @@ mod tests {
         assert!(installed.subscribers.by_branch.is_empty());
         installed.subscribers.owned.insert(reference, resource);
 
-        let plan = TrackPlanUpdate {
-            publication_id: publication,
-            plan: TrackPlan::new([receiver]),
-        };
-        assert_eq!(core.quic_execution().apply_plan(&plan), 1);
+        let plan = ReceiverUpdate::install(publication, [receiver]);
+        assert_eq!(core.quic_execution().apply_receiver_update(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let branch = installed.subscribers.owned[&reference].branch.unwrap();
         assert!(installed.subscriber_output_live(reference, 1, branch));
@@ -1145,16 +1142,14 @@ mod tests {
             matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && execution.ready)
         );
 
-        core.quic_execution().apply_plan(&plan);
+        core.quic_execution().apply_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert_eq!(installed.subscribers.owned[&reference].branch, Some(branch));
         assert!(controller.fact().is_none());
 
         core.rearm_quic_fabric_reader(receiver_handle, branch, true);
-        core.quic_execution().apply_plan(&TrackPlanUpdate {
-            plan: TrackPlan::withdraw([receiver]),
-            ..plan
-        });
+        core.quic_execution()
+            .apply_receiver_update(&ReceiverUpdate::withdraw(plan.publication_id, [receiver]));
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert!(installed.subscribers.owned[&reference].branch.is_none());
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
@@ -1168,7 +1163,7 @@ mod tests {
             matches!(controller.fact(), Some(Fact::Resource(ResourceObservation::Receiver { binding, execution })) if binding == reference && !execution.ready)
         );
 
-        core.quic_execution().apply_plan(&plan);
+        core.quic_execution().apply_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         let replacement = installed.subscribers.owned[&reference].branch.unwrap();
         assert_ne!(branch, replacement);

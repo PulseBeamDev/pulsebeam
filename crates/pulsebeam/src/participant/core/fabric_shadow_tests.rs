@@ -1281,7 +1281,7 @@ fn install_fabric_test_subscription(
     );
     assert!(shard.receiver().fabric_data.is_empty());
 
-    shard.apply_data_subscription_plan(track, work.reference);
+    shard.install_data_subscription_receiver(track, work.reference);
     let (owner, mut sink) = shard.receiver_with_sink();
     for _ in 0..8 {
         if !owner.advance_native_source(&mut sink) {

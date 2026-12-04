@@ -10,7 +10,7 @@ use crate::participant::ParticipantEffect;
 use crate::shard_update::{ShardUpdate, ShardUpdateOp};
 
 use super::core::ShardExecution;
-use super::worker::SHARD_PLAN_OPERATION_BUDGET;
+use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
 
 pub(crate) struct ShardUpdateApplication {
     shard_id: crate::id::ShardId,
@@ -18,7 +18,7 @@ pub(crate) struct ShardUpdateApplication {
     update_rx: mailbox::Receiver<Box<ShardUpdate>>,
     pending_update: Option<Box<ShardUpdate>>,
     pending_update_lifecycle: bool,
-    pending_plan_index: usize,
+    pending_receiver_index: usize,
     pending_participant_effects: VecDeque<(ConnectionId, ParticipantEffect)>,
     pending_cutoff: Option<CutoffAcknowledgements>,
 }
@@ -52,7 +52,7 @@ impl ShardUpdateApplication {
             update_rx,
             pending_update: None,
             pending_update_lifecycle: false,
-            pending_plan_index: 0,
+            pending_receiver_index: 0,
             pending_participant_effects: VecDeque::new(),
             pending_cutoff: None,
         }
@@ -119,22 +119,22 @@ impl ShardUpdateApplication {
                 self.pending_update_lifecycle = true;
             }
             let end = self
-                .pending_plan_index
-                .saturating_add(SHARD_PLAN_OPERATION_BUDGET)
-                .min(delta.plans.len());
+                .pending_receiver_index
+                .saturating_add(SHARD_RECEIVER_UPDATE_BUDGET)
+                .min(delta.receiver_updates.len());
             let operations = delta
-                .plans
-                .get(self.pending_plan_index..end)
+                .receiver_updates
+                .get(self.pending_receiver_index..end)
                 .unwrap_or_default();
             let touched = operations.iter().fold(0usize, |touched, operation| {
-                touched.saturating_add(execution.apply_plan(operation))
+                touched.saturating_add(execution.apply_receiver_update(operation))
             });
-            self.pending_plan_index = end;
+            self.pending_receiver_index = end;
             #[cfg(not(feature = "sim"))]
             let _ = touched;
             #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_work("plan_entries_touched", touched);
-            if self.pending_plan_index < delta.plans.len() {
+            crate::sim_metrics::record_routing_work("receiver_changes_touched", touched);
+            if self.pending_receiver_index < delta.receiver_updates.len() {
                 self.pending_update = Some(delta);
                 break;
             }
@@ -161,7 +161,7 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            // This fences lifecycle/plan cutoff, not delivery of observation effects.
+            // This fences lifecycle and receiver cutoff, not delivery of observation effects.
             for binding in delta.cutoff_bindings.drain(..) {
                 binding.fence();
             }
@@ -298,7 +298,7 @@ impl ShardUpdateApplication {
     fn reset_pending(&mut self) {
         self.pending_update = None;
         self.pending_update_lifecycle = false;
-        self.pending_plan_index = 0;
+        self.pending_receiver_index = 0;
     }
 }
 
