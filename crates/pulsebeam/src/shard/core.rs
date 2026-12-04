@@ -8256,11 +8256,7 @@ mod wrong_owner_tests {
             },
         );
         writer.stage_receiver_updates(1, receiver_updates);
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
-        );
-        let mut retirement = writer.stage_cutoff(1);
+        let mut retirement = writer.stage_link_route_cutoff(1, route, Vec::new());
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
@@ -8284,7 +8280,7 @@ mod wrong_owner_tests {
 
         assert_eq!(core.apply_updates(1), 1);
         assert!(core.execution.runtime.routes.resolve(route).is_none());
-        assert_eq!(retirement.try_recv(), Ok(()));
+        assert_eq!(retirement.try_recv(), Ok(route));
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)

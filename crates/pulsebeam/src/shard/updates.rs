@@ -8,7 +8,9 @@ use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
-use crate::shard_update::{OrderedReceiverCutoff, ShardUpdate, ShardUpdateOp, TransportCutoff};
+use crate::shard_update::{
+    LinkRouteCutoff, OrderedReceiverCutoff, ShardUpdate, ShardUpdateOp, TransportCutoff,
+};
 
 use super::core::ShardExecution;
 use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
@@ -34,6 +36,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
+    link_routes: Vec<LinkRouteCutoff>,
     ordered_receivers: Vec<OrderedReceiverCutoff>,
     media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
     quic: Option<oneshot::Receiver<()>>,
@@ -243,6 +246,7 @@ impl ShardUpdateApplication {
                 .collect::<Vec<_>>();
             if !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
+                || !delta.link_route_cutoffs.is_empty()
                 || !delta.ordered_receiver_cutoffs.is_empty()
                 || !media.is_empty()
             {
@@ -253,6 +257,7 @@ impl ShardUpdateApplication {
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
+                    link_routes: std::mem::take(&mut delta.link_route_cutoffs),
                     ordered_receivers: std::mem::take(&mut delta.ordered_receiver_cutoffs),
                     media,
                     quic,
@@ -301,6 +306,11 @@ impl ShardUpdateApplication {
                     execution.confirm_ordered_receiver_drain(permit);
                 }
                 if let Some(applied) = applied {
+                    let _ = applied.send(target);
+                }
+            }
+            for LinkRouteCutoff { target, applied } in cutoff.link_routes {
+                if execution.runtime.routes.resolve(target).is_none() {
                     let _ = applied.send(target);
                 }
             }
@@ -438,6 +448,11 @@ mod tests {
                         1,
                     ),
                 };
+                let route = crate::route::NodeRouteAddress::new(
+                    crate::route::RouteId::new(crate::id::ShardId::new(0), 1),
+                    1,
+                );
+                let (route_applied, mut route_retired) = oneshot::channel();
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
@@ -445,6 +460,10 @@ mod tests {
                     wake: Default::default(),
                     replies: vec![reply],
                     transports: vec![TransportCutoff { target, applied }],
+                    link_routes: vec![LinkRouteCutoff {
+                        target: route,
+                        applied: route_applied,
+                    }],
                     ordered_receivers: Vec::new(),
                     media: Vec::new(),
                     quic: None,
@@ -458,6 +477,10 @@ mod tests {
                 stopped_first.cancel();
                 assert!(!updates.finish_cutoff(&mut execution));
                 assert_eq!(retired.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                assert_eq!(
+                    route_retired.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                );
                 let signal = std::sync::Arc::new(Signal(AtomicBool::new(false)));
                 let waker = Waker::from(signal.clone());
                 assert!(
@@ -474,6 +497,7 @@ mod tests {
                 assert!(updates.finish_cutoff(&mut execution));
                 assert_eq!(result.try_recv(), Ok(()));
                 assert_eq!(retired.try_recv(), Ok(target));
+                assert_eq!(route_retired.try_recv(), Ok(route));
             },
         );
     }

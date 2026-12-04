@@ -267,6 +267,12 @@ pub(crate) struct TransportCutoff {
 }
 
 #[derive(Debug)]
+pub(crate) struct LinkRouteCutoff {
+    pub target: NodeRouteAddress,
+    pub applied: oneshot::Sender<NodeRouteAddress>,
+}
+
+#[derive(Debug)]
 pub(crate) struct OrderedReceiverCutoff {
     pub target: ShardDataReady,
     pub tracked: Option<OrderedReceiverPermit>,
@@ -297,6 +303,7 @@ pub(crate) struct ShardUpdate {
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
+    pub link_route_cutoffs: Vec<LinkRouteCutoff>,
     pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
 
@@ -324,6 +331,7 @@ impl ShardUpdate {
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
+            link_route_cutoffs: Vec::new(),
             ordered_receiver_cutoffs: Vec::new(),
         }
     }
@@ -348,6 +356,7 @@ impl ShardUpdate {
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
+            && self.link_route_cutoffs.is_empty()
             && self.ordered_receiver_cutoffs.is_empty()
     }
 
@@ -359,6 +368,10 @@ impl ShardUpdate {
                 .transport_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.transport.shard() == shard)
+            && self
+                .link_route_cutoffs
+                .iter()
+                .all(|cutoff| cutoff.target.shard() == shard)
             && self
                 .ordered_receiver_cutoffs
                 .iter()
@@ -718,6 +731,24 @@ impl ShardUpdateWriter {
                 applied,
             });
         }
+        receipt
+    }
+
+    pub(crate) fn stage_link_route_cutoff(
+        &mut self,
+        generation: u64,
+        target: NodeRouteAddress,
+        bindings: Vec<pulsebeam_link::BindingCutoff>,
+    ) -> oneshot::Receiver<NodeRouteAddress> {
+        self.stage(generation, ShardUpdateOp::RetireRoute { address: target });
+        let Some(commit) = self.staged.as_mut() else {
+            pulsebeam_runtime::fatal!("route cutoff must include its withdrawal");
+        };
+        let (applied, receipt) = oneshot::channel();
+        commit.cutoff_bindings.extend(bindings);
+        commit
+            .link_route_cutoffs
+            .push(LinkRouteCutoff { target, applied });
         receipt
     }
 

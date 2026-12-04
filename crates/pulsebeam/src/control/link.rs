@@ -125,6 +125,58 @@ impl Retirement {
     }
 }
 
+enum RetirementReceipt {
+    Bindings(oneshot::Receiver<()>),
+    Route(NodeRouteAddress, oneshot::Receiver<NodeRouteAddress>),
+}
+
+impl RetirementReceipt {
+    fn poll(&mut self, cx: Option<&mut Context<'_>>) -> Poll<bool> {
+        fn received<T>(
+            rx: &mut oneshot::Receiver<T>,
+            cx: Option<&mut Context<'_>>,
+        ) -> Poll<Option<T>> {
+            match cx {
+                Some(cx) => Pin::new(rx).poll(cx).map(Result::ok),
+                None => match rx.try_recv() {
+                    Ok(receipt) => Poll::Ready(Some(receipt)),
+                    Err(oneshot::error::TryRecvError::Closed) => Poll::Ready(None),
+                    Err(oneshot::error::TryRecvError::Empty) => Poll::Pending,
+                },
+            }
+        }
+        match self {
+            Self::Bindings(rx) => received(rx, cx).map(|ack| ack.is_some()),
+            Self::Route(target, rx) => received(rx, cx).map(|address| address == Some(*target)),
+        }
+    }
+}
+
+struct PendingRetirement {
+    actions: Vec<Retirement>,
+    receipt: RetirementReceipt,
+    confirmed: Option<bool>,
+}
+
+impl PendingRetirement {
+    fn new(actions: Vec<Retirement>, receipt: RetirementReceipt) -> Self {
+        Self {
+            actions,
+            receipt,
+            confirmed: None,
+        }
+    }
+
+    fn confirm(&mut self, cx: Option<&mut Context<'_>>) -> bool {
+        if self.confirmed.is_none()
+            && let Poll::Ready(result) = self.receipt.poll(cx)
+        {
+            self.confirmed = Some(result);
+        }
+        self.confirmed == Some(true)
+    }
+}
+
 pub(super) struct Links {
     control: LinkControl<ShardFrame>,
     host: Option<pulsebeam_queue::Sender<crate::link::host::Command>>,
@@ -144,7 +196,7 @@ pub(super) struct Links {
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
     installations: HashMap<NodeRouteAddress, (oneshot::Receiver<()>, Option<bool>)>,
     receives: HashMap<BindingId, ReceiveBranch>,
-    retirements: Vec<(Vec<Retirement>, oneshot::Receiver<()>, bool)>,
+    retirements: Vec<PendingRetirement>,
 }
 
 impl Links {
@@ -376,10 +428,9 @@ impl Links {
         ack: oneshot::Receiver<()>,
     ) {
         if !bindings.is_empty() {
-            self.retirements.push((
+            self.retirements.push(PendingRetirement::new(
                 bindings.into_iter().map(Retirement::Binding).collect(),
-                ack,
-                false,
+                RetirementReceipt::Bindings(ack),
             ));
         }
     }
@@ -464,11 +515,10 @@ impl Links {
             }
             EndpointChange::Withdraw(endpoint) => {
                 self.withdraw_endpoint(endpoint, |address, bindings, reverse| {
-                    writer.stage(generation, ShardUpdateOp::RetireRoute { address });
                     if let Some(reverse) = reverse {
                         writer.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
                     }
-                    writer.stage_link_cutoff(generation, bindings)
+                    writer.stage_link_route_cutoff(generation, address, bindings)
                 });
             }
         }
@@ -540,7 +590,7 @@ impl Links {
             NodeRouteAddress,
             Vec<pulsebeam_link::BindingCutoff>,
             Option<NetworkReverseUpdate>,
-        ) -> oneshot::Receiver<()>,
+        ) -> oneshot::Receiver<NodeRouteAddress>,
     ) {
         let Some(address) = self.endpoints.remove(&endpoint) else {
             return;
@@ -548,7 +598,9 @@ impl Links {
         self.retire_registration(
             address,
             Some(Retirement::Slot(address)),
-            |bindings, reverse| stage(address, bindings, reverse),
+            |bindings, reverse| {
+                RetirementReceipt::Route(address, stage(address, bindings, reverse))
+            },
         );
     }
 
@@ -656,8 +708,8 @@ impl Links {
     pub(super) fn unbind_receive(&mut self, binding: BindingId) {
         let removed = self.receives.remove(&binding);
         let mut owned = removed.is_some();
-        for (bindings, _, _) in &mut self.retirements {
-            bindings.retain(|pending| {
+        for retirement in &mut self.retirements {
+            retirement.actions.retain(|pending| {
                 if pending.binding() == Some(binding) {
                     owned = true;
                     false
@@ -715,7 +767,9 @@ impl Links {
             Option<NetworkReverseUpdate>,
         ) -> oneshot::Receiver<()>,
     ) {
-        self.retire_registration(address, None, stage);
+        self.retire_registration(address, None, |bindings, reverse| {
+            RetirementReceipt::Bindings(stage(bindings, reverse))
+        });
     }
 
     fn retire_registration(
@@ -725,7 +779,7 @@ impl Links {
         stage: impl FnOnce(
             Vec<pulsebeam_link::BindingCutoff>,
             Option<NetworkReverseUpdate>,
-        ) -> oneshot::Receiver<()>,
+        ) -> RetirementReceipt,
     ) {
         self.installed.remove(&address);
         if let Some(action) = self.route_actions.remove(&address) {
@@ -767,9 +821,10 @@ impl Links {
                 retirements.push(Retirement::Binding(branch.binding));
                 branch.withdrawal().1
             });
-        if let Some((binding, _)) = self.routes.remove(&address) {
+        let local_cutoff = self.routes.remove(&address).and_then(|(binding, route)| {
             retirements.push(Retirement::Binding(binding));
-        }
+            route.tx.local_cutoff()
+        });
         if let Some(&port) = self.ports.get(address.shard().index()) {
             for (binding, branch) in &mut self.receives {
                 if let Some(index) = branch
@@ -791,9 +846,12 @@ impl Links {
                     }
                     Retirement::Binding(_) | Retirement::Slot(_) => None,
                 })
+                .chain(local_cutoff)
                 .collect();
-            self.retirements
-                .push((retirements, stage(bindings, withdrawn), false));
+            self.retirements.push(PendingRetirement::new(
+                retirements,
+                stage(bindings, withdrawn),
+            ));
         }
     }
 
@@ -807,11 +865,8 @@ impl Links {
             }
             ready |= outcome.is_some();
         }
-        for (_, ack, done) in &mut self.retirements {
-            if !*done {
-                *done = Pin::new(ack).poll(cx).is_ready();
-            }
-            ready |= *done;
+        for retirement in &mut self.retirements {
+            ready |= retirement.confirm(Some(cx));
         }
         if ready {
             Poll::Ready(())
@@ -859,11 +914,10 @@ impl Links {
             }
             outcome.is_none()
         });
-        self.retirements.retain_mut(|(bindings, ack, done)| {
-            let retired =
-                *done || !matches!(ack.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        self.retirements.retain_mut(|retirement| {
+            let retired = retirement.confirm(None);
             if retired {
-                for action in bindings {
+                for action in &retirement.actions {
                     match *action {
                         Retirement::Binding(binding) => self.control.unbind(binding),
                         Retirement::Slot(address) => {
@@ -1047,11 +1101,13 @@ mod tests {
             );
             wait
         });
-        assert!(links.retirements.iter().any(|(bindings, _, _)| {
-            bindings
+        assert!(links.retirements.iter().any(|retirement| {
+            retirement
+                .actions
                 .iter()
                 .any(|action| action.binding() == Some(next_binding))
-                && bindings
+                && retirement
+                    .actions
                     .iter()
                     .any(|action| action.binding() == Some(receive.binding))
         }));
@@ -1136,12 +1192,13 @@ mod tests {
         let mut staged = stage(&mut links, EndpointChange::Withdraw(original));
         assert!(matches!(staged.lifecycle.as_slice(),
             [ShardUpdateOp::RetireRoute { address }] if *address == initial));
-        let retired = staged.cutoff_acks.pop().unwrap();
+        let retired = staged.link_route_cutoffs.pop().unwrap();
+        assert_eq!(retired.target, initial);
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
         let premature = register(&mut links, endpoint("screen"));
         assert_ne!(premature.route.slot(), initial.route.slot());
 
-        retired.send(()).unwrap();
+        retired.applied.send(initial).unwrap();
         links.reap();
         let early = register(&mut links, endpoint("desk"));
         assert_ne!(early.route.slot(), initial.route.slot());
@@ -1149,6 +1206,31 @@ mod tests {
         let next = register(&mut links, original);
         assert_eq!(next.route, initial.route);
         assert_ne!(next.epoch, initial.epoch);
+
+        let mut wrong = stage(&mut links, EndpointChange::Withdraw(original));
+        wrong
+            .link_route_cutoffs
+            .pop()
+            .unwrap()
+            .applied
+            .send(initial)
+            .unwrap();
+        drop(stage(
+            &mut links,
+            EndpointChange::Withdraw(endpoint("screen")),
+        ));
+        links.reap();
+        assert_eq!(links.retirements.len(), 2);
+        assert!(
+            links
+                .retirements
+                .iter()
+                .all(|retirement| retirement.confirmed == Some(false))
+        );
+        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
+        let other = register(&mut links, endpoint("other"));
+        assert_ne!(other.route, next.route);
+        assert_ne!(other.route, premature.route);
     }
 
     #[test]
