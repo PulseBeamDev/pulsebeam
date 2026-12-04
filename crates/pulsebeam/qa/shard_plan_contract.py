@@ -15,7 +15,7 @@ WITNESSES = (
     "shard::core::wrong_owner_tests::replacement_waits_for_old_plans_to_release_the_participant_handle",
     "shard::core::wrong_owner_tests::compiled_network_reverse_overrides_the_local_reverse_route",
     "shard::core::fabric_tests::exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff",
-    "shard::core::fabric_tests::shard_mailbox_preserves_fabric_image_and_fences_rebound_sources",
+    "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
     "shard::core::fabric_tests::wan_child_receipt_requires_the_installed_plan_and_exact_window",
     "control::link::tests::late_installation_ack_cannot_resurrect_a_retired_destination",
     "control::link::tests::route_binding_retires_only_after_destination_cutoff_and_fences_queued_work",

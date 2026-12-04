@@ -19,7 +19,7 @@ CASES = {
     ),
     "shard::core::fabric_tests": (
         "exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff",
-        "shard_mailbox_preserves_fabric_image_and_fences_rebound_sources",
+        "shard_data_notice_admits_only_current_exact_receivers",
     ),
     "participant::downstream::video::assignment_tests": (
         "force_switch_to_different_track_clears_active_immediately",

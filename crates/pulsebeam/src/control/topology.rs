@@ -1,28 +1,27 @@
 use std::collections::{HashMap, HashSet};
 
 use pulsebeam_fabric::{
-    interest::Interests,
+    interest::{Declaration, Membership},
     selector::{Name, NamedSources},
 };
 use pulsebeam_runtime::time::Instant;
-use slotmap::{SlotMap, new_key_type};
 
 use crate::{
-    entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, TrackKind},
+    entity::{
+        ConnectionId, EndpointKey, ParticipantId, ProjectId, ProjectRoomKey, PublicationKey,
+        RoomId, TrackId, TrackKind,
+    },
     id::ShardId,
     route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator},
-    track::{SelectionPolicy, Track, TrackSelector},
+    track::{SelectionPolicy, Track, TrackFilter},
 };
 
-use crate::entity::{ProjectId, RoomId, TrackId};
+#[cfg(test)]
+use crate::track::TrackSelector;
 
 pub(crate) type NamedTrack = Name<RoomId, ParticipantId, TrackKind, TrackId>;
 type NamedTracks =
     NamedSources<ProjectId, RoomId, ParticipantId, TrackKind, TrackId, PublicationKey>;
-
-new_key_type! {
-    pub(crate) struct SubscriptionKey;
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TrackAncestry {
@@ -66,46 +65,14 @@ impl From<EndpointKey> for Subscriber {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Subscription {
-    pub id: SubscriptionKey,
-    pub subscriber: Subscriber,
-    pub selector: TrackSelector,
-    pub selection: SelectionPolicy,
-    pub owned_ref: Option<u64>,
-}
-
-#[derive(Debug)]
-struct Publication {
-    track: Track,
-    label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SubscriptionAnchor {
-    Track(PublicationKey),
-    Publisher(ParticipantId),
-    Label(String),
-    Kind(TrackKind),
-    Any,
-}
+type Subscription = Declaration<PublicationKey, Subscriber, ParticipantId, TrackKind>;
 
 #[derive(Debug, Default)]
 struct RoomTrackTopology {
     catalog_version: u64,
-    tracks: HashMap<PublicationKey, Publication>,
-    by_publisher: HashMap<ParticipantId, HashSet<PublicationKey>>,
+    tracks: HashMap<PublicationKey, Track>,
     by_incarnation: HashMap<(ParticipantId, ConnectionId), HashSet<PublicationKey>>,
-    by_kind: HashMap<TrackKind, HashSet<PublicationKey>>,
-    by_label: HashMap<String, HashSet<PublicationKey>>,
-    subscriptions: SlotMap<SubscriptionKey, Subscription>,
-    owned: HashMap<(Subscriber, u64), SubscriptionKey>,
-    by_track: HashMap<PublicationKey, HashSet<SubscriptionKey>>,
-    by_subscriber_publisher: HashMap<ParticipantId, HashSet<SubscriptionKey>>,
-    by_subscription_kind: HashMap<TrackKind, HashSet<SubscriptionKey>>,
-    by_subscription_label: HashMap<String, HashSet<SubscriptionKey>>,
-    unconstrained: HashSet<SubscriptionKey>,
-    interests: Interests<PublicationKey, Subscriber, SubscriptionKey>,
+    membership: Membership<PublicationKey, Subscriber, ParticipantId, TrackKind>,
 }
 
 #[derive(Debug, Default)]
@@ -123,7 +90,6 @@ impl TrackTopology {
         if !self.publication_ids.insert(identity.publication_id) {
             return None;
         }
-        let label = track.publication_label();
         if let Some(name) = named_track(&track) {
             let inserted =
                 self.named
@@ -136,45 +102,31 @@ impl TrackTopology {
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
         room.catalog_version = self.catalog_version;
-        room.index_track(identity, track.meta().connection_id, label.as_deref());
-        room.tracks
-            .insert(identity.publication_id, Publication { track, label });
-        room.add_publication_reasons(identity);
+        let inserted = room.membership.publish(
+            identity.publication_id,
+            identity.publisher,
+            identity.kind(),
+            track.publication_label(),
+        );
+        debug_assert!(inserted);
+        let indexed = room
+            .by_incarnation
+            .entry((identity.publisher, track.meta().connection_id))
+            .or_default()
+            .insert(identity.publication_id);
+        debug_assert!(indexed);
+        room.tracks.insert(identity.publication_id, track);
         Some(identity)
     }
 
     pub(crate) fn unpublish(&mut self, identity: TrackAncestry) -> Option<Track> {
         let room = self.rooms.get_mut(&identity.room_id)?;
-        if room
-            .tracks
-            .get(&identity.publication_id)?
-            .track
-            .meta()
-            .origin
-            != identity.publisher
-        {
+        if room.tracks.get(&identity.publication_id)?.meta().origin != identity.publisher {
             return None;
         }
-        // Owned exact bindings belong to this source presentation, not to a
-        // future presentation that happens to reuse the physical publication key.
-        let owned = room
-            .by_track
-            .get(&identity.publication_id)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&id| {
-                room.subscriptions
-                    .get(id)
-                    .is_some_and(|subscription| subscription.owned_ref.is_some())
-            })
-            .collect::<Vec<_>>();
-        for id in owned {
-            room.unsubscribe(id);
-        }
-        let publication = room.tracks.remove(&identity.publication_id)?;
+        let track = room.tracks.remove(&identity.publication_id)?;
         self.publication_ids.remove(&identity.publication_id);
-        if let Some(name) = named_track(&publication.track) {
+        if let Some(name) = named_track(&track) {
             let removed =
                 self.named
                     .remove(identity.room_id.project, name, identity.publication_id);
@@ -185,14 +137,14 @@ impl TrackTopology {
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
         room.catalog_version = self.catalog_version;
-        debug_assert_eq!(TrackAncestry::from_track(&publication.track), identity);
-        room.unindex_track(
-            identity,
-            publication.track.meta().connection_id,
-            publication.label.as_deref(),
+        let removed = remove_indexed(
+            &mut room.by_incarnation,
+            (identity.publisher, track.meta().connection_id),
+            identity.publication_id,
         );
-        room.interests.remove_source(&identity.publication_id);
-        Some(publication.track)
+        debug_assert!(removed);
+        room.membership.unpublish(identity.publication_id);
+        Some(track)
     }
 
     pub(crate) fn track(&self, identity: TrackAncestry) -> Option<&Track> {
@@ -201,7 +153,7 @@ impl TrackTopology {
     }
 
     pub(crate) fn source(&self, room_id: ProjectRoomKey, track: PublicationKey) -> Option<&Track> {
-        Some(&self.rooms.get(&room_id)?.tracks.get(&track)?.track)
+        self.rooms.get(&room_id)?.tracks.get(&track)
     }
 
     pub(crate) fn exact_named_sources(
@@ -223,7 +175,7 @@ impl TrackTopology {
                         track: track_id,
                     },
                 )
-                .filter_map(move |id| room.tracks.get(&id).map(|publication| &publication.track)),
+                .filter_map(move |id| room.tracks.get(&id)),
         )
     }
 
@@ -242,7 +194,7 @@ impl TrackTopology {
         self.rooms
             .get(&room_id)
             .into_iter()
-            .flat_map(|room| room.tracks.values().map(|publication| &publication.track))
+            .flat_map(|room| room.tracks.values())
     }
 
     pub(crate) fn catalog_version(&self) -> u64 {
@@ -252,7 +204,7 @@ impl TrackTopology {
     pub(super) fn has_local_subscriber(&self, room: ProjectRoomKey) -> bool {
         self.rooms
             .get(&room)
-            .is_some_and(|room| !room.subscriptions.is_empty())
+            .is_some_and(|room| room.membership.has_declarations())
     }
 
     pub(crate) fn room_catalog_version(&self, room: ProjectRoomKey) -> u64 {
@@ -267,11 +219,9 @@ impl TrackTopology {
             .get(&endpoint.room)
             .into_iter()
             .flat_map(move |room| {
-                room.by_publisher
-                    .get(&endpoint.participant)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|id| room.tracks.get(id).map(|publication| &publication.track))
+                room.membership
+                    .published_by(endpoint.participant)
+                    .filter_map(|id| room.tracks.get(&id))
             })
     }
 
@@ -286,19 +236,19 @@ impl TrackTopology {
                 .get(&(publisher, connection))
                 .into_iter()
                 .flatten()
-                .filter_map(|id| room.tracks.get(id).map(|publication| &publication.track))
+                .filter_map(|id| room.tracks.get(id))
         })
     }
 
     pub(crate) fn track_mut(&mut self, identity: TrackAncestry) -> Option<&mut Track> {
         let room = self.rooms.get_mut(&identity.room_id)?;
-        let publication = room.tracks.get_mut(&identity.publication_id)?;
+        let track = room.tracks.get_mut(&identity.publication_id)?;
         self.catalog_version = self
             .catalog_version
             .checked_add(1)
             .unwrap_or_else(|| pulsebeam_runtime::fatal!("publication catalog version exhausted"));
         room.catalog_version = self.catalog_version;
-        Some(&mut publication.track)
+        Some(track)
     }
 
     #[cfg(test)]
@@ -308,21 +258,15 @@ impl TrackTopology {
         subscriber: ParticipantId,
         selector: TrackSelector,
         selection: SelectionPolicy,
-    ) -> SubscriptionKey {
-        let room = self.rooms.entry(room_id).or_default();
-        let id = room.subscriptions.insert_with_key(|id| Subscription {
-            id,
-            subscriber: Subscriber::Joined(EndpointKey {
+    ) -> pulsebeam_fabric::interest::InterestId {
+        self.rooms.entry(room_id).or_default().membership.declare(
+            Subscriber::Joined(EndpointKey {
                 room: room_id,
                 participant: subscriber,
             }),
-            selector: selector.clone(),
+            selector.0,
             selection,
-            owned_ref: None,
-        });
-        room.index_subscription(&selector, id);
-        room.add_subscription_reasons(id);
-        id
+        )
     }
 
     #[cfg(test)]
@@ -354,33 +298,20 @@ impl TrackTopology {
         track: PublicationKey,
         enabled: bool,
     ) -> bool {
-        let room = self.rooms.entry(source_room).or_default();
-        let selector = TrackSelector::track(track);
-        if let Some(previous) = room.owned.get(&(subscriber, reference)).copied() {
-            if room
-                .subscriptions
-                .get(previous)
-                .is_none_or(|subscription| subscription.selector != selector)
-            {
-                return false;
-            }
-            room.unsubscribe(previous);
-        }
-        let id = room.subscriptions.insert_with_key(|id| Subscription {
-            id,
-            subscriber,
-            selector: selector.clone(),
-            selection: if enabled {
-                SelectionPolicy::All
-            } else {
-                SelectionPolicy::Allocated
-            },
-            owned_ref: Some(reference),
-        });
-        room.owned.insert((subscriber, reference), id);
-        room.index_subscription(&selector, id);
-        room.add_subscription_reasons(id);
-        true
+        self.rooms
+            .entry(source_room)
+            .or_default()
+            .membership
+            .set_exact(
+                subscriber,
+                reference,
+                track,
+                if enabled {
+                    SelectionPolicy::All
+                } else {
+                    SelectionPolicy::Allocated
+                },
+            )
     }
 
     pub(crate) fn remove_owned(
@@ -390,8 +321,7 @@ impl TrackTopology {
         reference: u64,
     ) -> Option<Subscription> {
         let room = self.rooms.get_mut(&room_id)?;
-        let id = *room.owned.get(&(subscriber.into(), reference))?;
-        room.unsubscribe(id)
+        room.membership.withdraw_exact(subscriber.into(), reference)
     }
 
     #[cfg(test)]
@@ -406,14 +336,7 @@ impl TrackTopology {
             room: room_id,
             participant: subscriber,
         });
-        let id = room.subscriptions.iter().find_map(|(id, subscription)| {
-            (subscription.owned_ref.is_none()
-                && subscription.subscriber == subscriber
-                && subscription.selector == selector)
-                .then_some(id)
-        });
-        let id = id?;
-        room.unsubscribe(id)
+        room.membership.withdraw_matching(subscriber, &selector.0)
     }
 
     #[cfg(test)]
@@ -424,13 +347,13 @@ impl TrackTopology {
         self.rooms
             .get(&identity.room_id)
             .into_iter()
-            .flat_map(move |room| room.matching_subscriptions(identity))
+            .flat_map(move |room| room.membership.matching(identity.publication_id).cloned())
     }
 
     pub(crate) fn has_candidate(&self, identity: TrackAncestry, subscriber: Subscriber) -> bool {
         self.rooms.get(&identity.room_id).is_some_and(|room| {
-            room.interests
-                .contains(&identity.publication_id, subscriber)
+            room.membership
+                .contains(identity.publication_id, subscriber)
         })
     }
 
@@ -441,7 +364,7 @@ impl TrackTopology {
         self.rooms
             .get(&identity.room_id)
             .into_iter()
-            .flat_map(move |room| room.candidate_subscribers(identity.publication_id))
+            .flat_map(move |room| room.membership.candidates(identity.publication_id))
     }
 
     pub(super) fn enabled_exact_subscribers(
@@ -450,21 +373,16 @@ impl TrackTopology {
         publication: PublicationKey,
     ) -> impl Iterator<Item = ConnectionId> + '_ {
         self.rooms.get(&room).into_iter().flat_map(move |room| {
-            room.by_track
-                .get(&publication)
-                .into_iter()
-                .flatten()
-                .filter_map(|&id| {
-                    let subscription = room.subscriptions.get(id)?;
-                    match subscription.subscriber {
-                        Subscriber::Connection(connection)
-                            if subscription.owned_ref.is_some()
-                                && subscription.selection == SelectionPolicy::All =>
-                        {
-                            Some(connection)
-                        }
-                        _ => None,
+            room.membership
+                .exact_declarations(publication)
+                .filter_map(|subscription| match subscription.subscriber {
+                    Subscriber::Connection(connection)
+                        if subscription.owned_ref.is_some()
+                            && subscription.selection == SelectionPolicy::All =>
+                    {
+                        Some(connection)
                     }
+                    _ => None,
                 })
         })
     }
@@ -476,7 +394,7 @@ impl TrackTopology {
         self.rooms
             .get(&identity.room_id)
             .into_iter()
-            .flat_map(move |room| room.active_subscribers(identity.publication_id))
+            .flat_map(move |room| room.membership.active(identity.publication_id))
     }
 
     pub(crate) fn activate(
@@ -492,8 +410,8 @@ impl TrackTopology {
             debug_assert!(false, "activation must target a live room catalog");
             return false;
         };
-        room.interests
-            .activate(&identity.publication_id, subscriber)
+        room.membership
+            .activate(identity.publication_id, subscriber)
     }
 
     pub(crate) fn deactivate(
@@ -502,8 +420,8 @@ impl TrackTopology {
         subscriber: impl Into<Subscriber>,
     ) -> bool {
         self.rooms.get_mut(&identity.room_id).is_some_and(|room| {
-            room.interests
-                .deactivate(&identity.publication_id, subscriber.into())
+            room.membership
+                .deactivate(identity.publication_id, subscriber.into())
         })
     }
 
@@ -514,10 +432,11 @@ impl TrackTopology {
     pub(crate) fn matching_tracks(
         &self,
         room_id: ProjectRoomKey,
-        selector: &TrackSelector,
+        selector: &TrackFilter,
     ) -> Vec<TrackAncestry> {
         self.rooms.get(&room_id).map_or_else(Vec::new, |room| {
-            room.selector_tracks(selector)
+            room.membership
+                .matching_sources(selector)
                 .into_iter()
                 .filter_map(|track| room.identity(room_id, track))
                 .collect()
@@ -534,7 +453,7 @@ impl TrackTopology {
 
     pub(crate) fn remove_subscriber(&mut self, subscriber: Subscriber) {
         for room in self.rooms.values_mut() {
-            room.remove_subscriber(subscriber);
+            room.membership.withdraw_subscriber(subscriber);
         }
     }
 
@@ -566,280 +485,9 @@ impl RoomTrackTopology {
         let publication = self.tracks.get(&track)?;
         Some(TrackAncestry {
             room_id,
-            publisher: publication.track.meta().origin,
+            publisher: publication.meta().origin,
             publication_id: track,
         })
-    }
-
-    fn index_track(
-        &mut self,
-        identity: TrackAncestry,
-        connection: ConnectionId,
-        label: Option<&str>,
-    ) {
-        debug_assert!(!self.tracks.contains_key(&identity.publication_id));
-        let inserted = self
-            .by_incarnation
-            .entry((identity.publisher, connection))
-            .or_default()
-            .insert(identity.publication_id);
-        debug_assert!(inserted);
-        let publisher_inserted = self
-            .by_publisher
-            .entry(identity.publisher)
-            .or_default()
-            .insert(identity.publication_id);
-        debug_assert!(publisher_inserted);
-        let kind_inserted = self
-            .by_kind
-            .entry(identity.kind())
-            .or_default()
-            .insert(identity.publication_id);
-        debug_assert!(kind_inserted);
-        if let Some(label) = label {
-            let label_inserted = self
-                .by_label
-                .entry(label.to_owned())
-                .or_default()
-                .insert(identity.publication_id);
-            debug_assert!(label_inserted);
-        }
-    }
-
-    fn unindex_track(
-        &mut self,
-        identity: TrackAncestry,
-        connection: ConnectionId,
-        label: Option<&str>,
-    ) {
-        let removed = remove_indexed(
-            &mut self.by_incarnation,
-            (identity.publisher, connection),
-            identity.publication_id,
-        );
-        debug_assert!(removed);
-        let publisher_removed = remove_indexed(
-            &mut self.by_publisher,
-            identity.publisher,
-            identity.publication_id,
-        );
-        debug_assert!(publisher_removed);
-        let kind_removed =
-            remove_indexed(&mut self.by_kind, identity.kind(), identity.publication_id);
-        debug_assert!(kind_removed);
-        if let Some(label) = label {
-            let label_removed = remove_indexed(
-                &mut self.by_label,
-                label.to_owned(),
-                identity.publication_id,
-            );
-            debug_assert!(label_removed);
-        }
-    }
-
-    fn selector_tracks(&self, selector: &TrackSelector) -> Vec<PublicationKey> {
-        let candidates: Vec<_> = if let Some(track) = selector.track {
-            self.tracks
-                .contains_key(&track)
-                .then_some(track)
-                .into_iter()
-                .collect()
-        } else if let Some(publisher) = selector.publisher {
-            self.by_publisher
-                .get(&publisher)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect()
-        } else if let Some(label) = selector.label.as_ref() {
-            self.by_label
-                .get(label)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect()
-        } else if let Some(kind) = selector.kind {
-            self.by_kind
-                .get(&kind)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect()
-        } else {
-            self.tracks.keys().copied().collect()
-        };
-        candidates
-            .into_iter()
-            .filter(|track| {
-                let publication = self.tracks.get(track);
-                debug_assert!(
-                    publication.is_some(),
-                    "catalog index must reference a publication"
-                );
-                publication.is_some_and(|publication| selector.matches(&publication.track))
-            })
-            .collect()
-    }
-
-    fn anchor(selector: &TrackSelector) -> SubscriptionAnchor {
-        if let Some(track) = selector.track {
-            SubscriptionAnchor::Track(track)
-        } else if let Some(publisher) = selector.publisher {
-            SubscriptionAnchor::Publisher(publisher)
-        } else if let Some(label) = selector.label.as_ref() {
-            SubscriptionAnchor::Label(label.clone())
-        } else if let Some(kind) = selector.kind {
-            SubscriptionAnchor::Kind(kind)
-        } else {
-            SubscriptionAnchor::Any
-        }
-    }
-
-    fn index_subscription(&mut self, selector: &TrackSelector, id: SubscriptionKey) {
-        let inserted = match Self::anchor(selector) {
-            SubscriptionAnchor::Track(track) => self.by_track.entry(track).or_default().insert(id),
-            SubscriptionAnchor::Publisher(publisher) => self
-                .by_subscriber_publisher
-                .entry(publisher)
-                .or_default()
-                .insert(id),
-            SubscriptionAnchor::Label(label) => self
-                .by_subscription_label
-                .entry(label)
-                .or_default()
-                .insert(id),
-            SubscriptionAnchor::Kind(kind) => self
-                .by_subscription_kind
-                .entry(kind)
-                .or_default()
-                .insert(id),
-            SubscriptionAnchor::Any => self.unconstrained.insert(id),
-        };
-        debug_assert!(inserted);
-    }
-
-    fn unindex_subscription(&mut self, selector: &TrackSelector, id: SubscriptionKey) {
-        let removed = match Self::anchor(selector) {
-            SubscriptionAnchor::Track(track) => remove_indexed(&mut self.by_track, track, id),
-            SubscriptionAnchor::Publisher(publisher) => {
-                remove_indexed(&mut self.by_subscriber_publisher, publisher, id)
-            }
-            SubscriptionAnchor::Label(label) => {
-                remove_indexed(&mut self.by_subscription_label, label, id)
-            }
-            SubscriptionAnchor::Kind(kind) => {
-                remove_indexed(&mut self.by_subscription_kind, kind, id)
-            }
-            SubscriptionAnchor::Any => self.unconstrained.remove(&id),
-        };
-        debug_assert!(
-            removed,
-            "subscription index must contain every subscription"
-        );
-    }
-
-    fn matching_subscription_keys(&self, identity: TrackAncestry) -> HashSet<SubscriptionKey> {
-        let Some(publication) = self.tracks.get(&identity.publication_id) else {
-            return HashSet::new();
-        };
-        debug_assert_eq!(TrackAncestry::from_track(&publication.track), identity);
-        let mut candidates = self.unconstrained.clone();
-        for ids in [
-            self.by_track.get(&identity.publication_id),
-            self.by_subscriber_publisher.get(&identity.publisher),
-            self.by_subscription_kind.get(&identity.kind()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            candidates.extend(ids.iter().copied());
-        }
-        if let Some(label) = publication.label.as_ref()
-            && let Some(ids) = self.by_subscription_label.get(label)
-        {
-            candidates.extend(ids.iter().copied());
-        }
-        candidates.retain(|id| {
-            self.subscriptions
-                .get(*id)
-                .is_some_and(|subscription| subscription.selector.matches(&publication.track))
-        });
-        candidates
-    }
-
-    #[cfg(test)]
-    fn matching_subscriptions(
-        &self,
-        identity: TrackAncestry,
-    ) -> impl Iterator<Item = Subscription> + '_ {
-        self.matching_subscription_keys(identity)
-            .into_iter()
-            .filter_map(|id| self.subscriptions.get(id).cloned())
-    }
-
-    fn add_publication_reasons(&mut self, identity: TrackAncestry) {
-        for id in self.matching_subscription_keys(identity) {
-            self.add_reason(identity.publication_id, id);
-        }
-    }
-
-    fn add_subscription_reasons(&mut self, id: SubscriptionKey) {
-        let Some(subscription) = self.subscriptions.get(id).cloned() else {
-            debug_assert!(false, "new subscription must be live");
-            return;
-        };
-        for track in self.selector_tracks(&subscription.selector) {
-            self.add_reason(track, id);
-        }
-    }
-
-    fn add_reason(&mut self, track: PublicationKey, id: SubscriptionKey) {
-        let Some(subscription) = self.subscriptions.get(id) else {
-            debug_assert!(false, "reason must reference a live subscription");
-            return;
-        };
-        let inserted =
-            self.interests
-                .insert(track, subscription.subscriber, id, subscription.selection);
-        debug_assert!(inserted);
-    }
-
-    fn unsubscribe(&mut self, id: SubscriptionKey) -> Option<Subscription> {
-        let subscription = self.subscriptions.remove(id)?;
-        if let Some(reference) = subscription.owned_ref {
-            self.owned.remove(&(subscription.subscriber, reference));
-        }
-        self.unindex_subscription(&subscription.selector, id);
-        for track in self.selector_tracks(&subscription.selector) {
-            let removed =
-                self.interests
-                    .remove(&track, subscription.subscriber, &id, subscription.selection);
-            debug_assert!(removed);
-        }
-        Some(subscription)
-    }
-
-    fn candidate_subscribers(
-        &self,
-        track: PublicationKey,
-    ) -> impl Iterator<Item = Subscriber> + '_ {
-        self.interests.candidates(track)
-    }
-
-    fn active_subscribers(&self, track: PublicationKey) -> impl Iterator<Item = Subscriber> + '_ {
-        self.interests.active(track)
-    }
-
-    fn remove_subscriber(&mut self, subscriber: Subscriber) {
-        let subscriptions: Vec<_> = self
-            .subscriptions
-            .iter()
-            .filter_map(|(id, subscription)| (subscription.subscriber == subscriber).then_some(id))
-            .collect();
-        for id in subscriptions {
-            let removed = self.unsubscribe(id);
-            debug_assert!(removed.is_some());
-        }
     }
 }
 
@@ -1323,7 +971,7 @@ mod tests {
         );
         assert_eq!(topology.active_subscribers(identity).count(), 0);
         topology.set_owned(room(1), subscriber, 1, identity.publication_id, true);
-        assert_eq!(topology.rooms[&room(1)].subscriptions.len(), 2);
+        assert_eq!(topology.matches(identity).count(), 2);
         let other = participant(4);
         topology.set_owned(room(1), other, 1, identity.publication_id, true);
         topology
@@ -1356,7 +1004,6 @@ mod tests {
                 )
                 .is_none()
         );
-        assert!(topology.rooms[&room(1)].owned.is_empty());
     }
 
     #[test]

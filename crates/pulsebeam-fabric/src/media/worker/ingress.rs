@@ -91,9 +91,8 @@ impl MediaMesh {
             {
                 (Residence::Remote(group.replica), Some(group.route.clone()))
             }
-            Some(_) => return None,
             None if origin == worker => (Residence::Local(source), None),
-            None => return None,
+            Some(_) | None => return None,
         };
         let upstream = self.0.prepare(origin)?;
         Some(PreparedOrderedPort {
@@ -270,7 +269,7 @@ impl PreparedOrderedPort {
                 });
             }
             None if current_worker().is_none_or(|worker| worker == self.worker) => {
-                local.receive_ordered_repair(residence, port, now, image)
+                local.receive_ordered_repair(residence, port, now, image);
             }
             None => {}
         }

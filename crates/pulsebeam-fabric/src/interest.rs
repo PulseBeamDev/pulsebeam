@@ -1,5 +1,9 @@
 //! Overlapping selection reasons for prepared source-destination pairs.
 
+mod membership;
+
+pub use membership::{Declaration, InterestId, Membership, SourceFilter};
+
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,

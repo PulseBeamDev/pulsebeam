@@ -739,7 +739,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector);
+        let identities = self.topology.matching_tracks(room_id, &selector.0);
         let _ = self
             .topology
             .subscribe(room_id, subscriber, selector, selection);
@@ -755,7 +755,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Vec<TrackLifecycleOutcome> {
-        let identities = self.topology.matching_tracks(room_id, &selector);
+        let identities = self.topology.matching_tracks(room_id, &selector.0);
         if self
             .topology
             .remove_matching(room_id, subscriber, selector)
@@ -1172,7 +1172,7 @@ impl TrackLifecycle {
         }
         let identities = self
             .topology
-            .matching_tracks(request.source_room, &TrackSelector::track(request.track));
+            .matching_tracks(request.source_room, &TrackSelector::track(request.track).0);
         if !self.topology.set_owned_scoped(
             request.source_room,
             Subscriber::Connection(connection),
