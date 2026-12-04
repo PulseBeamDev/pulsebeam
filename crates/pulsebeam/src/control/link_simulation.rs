@@ -156,13 +156,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, origin),
                         updates,
                     );
-                    writer.stage(
-                        1,
-                        ShardUpdateOp::InsertTrackRuntime {
-                            publication_id: track,
-                            origin: None,
-                        },
-                    );
+                    core.fixture_remote_residence(track);
                     let target = LinkRouteSpec {
                         attempt: LinkRouteAttempt { shard, serial: 1 },
                         publication: track,
@@ -198,13 +192,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, origin),
                     updates,
                 );
-                source_writer.stage(
-                    1,
-                    ShardUpdateOp::InsertTrackRuntime {
-                        publication_id: track,
-                        origin: None,
-                    },
-                );
+                source_core.fixture_remote_residence(track);
                 let target = LinkRouteSpec {
                     attempt: LinkRouteAttempt {
                         shard: source,

@@ -168,11 +168,6 @@ pub(crate) enum ShardUpdateOp {
         connection: ConnectionId,
         address: NodeTransportAddress,
     },
-    #[cfg(test)]
-    InsertTrackRuntime {
-        publication_id: PublicationKey,
-        origin: Option<ConnectionId>,
-    },
     RemoveTrackRuntime {
         publication_id: PublicationKey,
     },
@@ -806,15 +801,14 @@ impl ShardUpdateWriter {
         generation: u64,
         residence: PublicationResidence,
     ) {
-        self.stage(
-            generation,
-            ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: residence.holder.publication,
-            },
-        );
-        let Some(commit) = self.staged.as_mut() else {
-            pulsebeam_runtime::fatal!("publication cutoff must include its withdrawal");
-        };
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!(
+                "publication withdrawal must use the current shard generation"
+            );
+        }
         commit.publication_cutoffs.push(residence);
     }
 
@@ -1006,8 +1000,6 @@ impl ShardUpdateOp {
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }
-            #[cfg(test)]
-            Self::InsertTrackRuntime { .. } => true,
             Self::RemoveTrackRuntime { .. }
             | Self::ExpectLocalFeedback { .. }
             | Self::InstallLocalFeedback { .. }
@@ -1052,9 +1044,9 @@ mod tests {
         let (publication_id, receiver_updates) = receiver_update();
         writer.stage(
             7,
-            ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
+            ShardUpdateOp::SetWanTransit {
+                publication: publication_id,
+                enabled: true,
             },
         );
         writer.stage_receiver_updates(7, receiver_updates);
@@ -1114,9 +1106,9 @@ mod tests {
         let (publication_id, _) = receiver_update();
         writer.stage(
             1,
-            ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
+            ShardUpdateOp::SetWanTransit {
+                publication: publication_id,
+                enabled: true,
             },
         );
         assert_eq!(writer.enqueue(), Some(1));

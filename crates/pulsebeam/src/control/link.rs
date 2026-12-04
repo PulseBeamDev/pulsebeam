@@ -1289,23 +1289,20 @@ mod tests {
             crate::clock::WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
             updates,
         );
-        let install =
-            |links: &mut Links, writer: &mut ShardUpdateWriter, endpoint: Endpoint, generation| {
-                writer.stage(
-                    generation,
-                    ShardUpdateOp::InsertTrackRuntime {
-                        publication_id: endpoint.publication,
-                        origin: None,
-                    },
-                );
-                links.stage_endpoint_change(EndpointChange::Install(endpoint), generation, writer);
-                assert_eq!(writer.publish(), Some(generation));
-                let attempt = links.endpoints[&endpoint];
-                assert!(!links.addresses.contains_key(&attempt));
-                attempt
-            };
+        let install = |links: &mut Links,
+                       core: &mut crate::shard::core::ShardCore,
+                       writer: &mut ShardUpdateWriter,
+                       endpoint: Endpoint,
+                       generation| {
+            core.fixture_remote_residence(endpoint.publication);
+            links.stage_endpoint_change(EndpointChange::Install(endpoint), generation, writer);
+            assert_eq!(writer.publish(), Some(generation));
+            let attempt = links.endpoints[&endpoint];
+            assert!(!links.addresses.contains_key(&attempt));
+            attempt
+        };
         let original = endpoint("camera");
-        let initial_attempt = install(&mut links, &mut writer, original, 1);
+        let initial_attempt = install(&mut links, &mut core, &mut writer, original, 1);
         let consumer = ShardId::new(1);
         let (mut consumer_writer, mut consumer_updates) =
             crate::shard_update::new_shard_update(consumer);
@@ -1326,14 +1323,14 @@ mod tests {
         links.stage_endpoint_change(EndpointChange::Withdraw(original), 2, &mut writer);
         assert_eq!(writer.publish(), Some(2));
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
-        let premature = install(&mut links, &mut writer, endpoint("screen"), 3);
+        let premature = install(&mut links, &mut core, &mut writer, endpoint("screen"), 3);
         assert_eq!(core.apply_updates(2), 2);
         links.reap();
         assert_ne!(links.addresses[&premature].route, initial.route);
         assert!(!links.addresses.contains_key(&initial_attempt));
 
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
-        let next = install(&mut links, &mut writer, original, 4);
+        let next = install(&mut links, &mut core, &mut writer, original, 4);
         assert_eq!(core.apply_updates(1), 1);
         links.reap();
         let next = links.addresses[&next];

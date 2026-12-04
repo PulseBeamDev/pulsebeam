@@ -167,6 +167,11 @@ impl ShardUpdateApplication {
                     (cutoff, address)
                 })
                 .collect();
+            for residence in &delta.publication_cutoffs {
+                let publication = residence.holder.publication;
+                execution.retire_publication(publication);
+                self.discard_publication_effects(publication);
+            }
             for op in delta
                 .lifecycle
                 .iter()
@@ -384,11 +389,16 @@ impl ShardUpdateApplication {
             ShardUpdateOp::RemoveParticipant { connection, .. } => self
                 .pending_participant_effects
                 .retain(|(pending, _)| *pending != *connection),
-            ShardUpdateOp::RemoveTrackRuntime { publication_id } => self
-                .pending_participant_effects
-                .retain(|(_, effect)| effect.publication_id() != *publication_id),
+            ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
+                self.discard_publication_effects(*publication_id);
+            }
             _ => {}
         }
+    }
+
+    fn discard_publication_effects(&mut self, publication: crate::entity::PublicationKey) {
+        self.pending_participant_effects
+            .retain(|(_, effect)| effect.publication_id() != publication);
     }
 
     fn reset_pending(&mut self) {
@@ -407,8 +417,6 @@ enum LifecyclePhase {
 
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
-        #[cfg(test)]
-        ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::SetWanTransit { enabled: true, .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::ExpectLocalFeedback { .. }
         | ShardUpdateOp::InstallLocalFeedback { .. }

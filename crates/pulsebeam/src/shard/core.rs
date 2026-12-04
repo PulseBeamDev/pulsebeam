@@ -1610,6 +1610,11 @@ impl ShardCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn fixture_remote_residence(&mut self, publication: crate::entity::PublicationKey) {
+        self.execution.runtime.install_track(publication, None);
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_publication_receiver(
         &self,
         publication: crate::entity::PublicationKey,
@@ -3434,25 +3439,20 @@ impl ShardExecution {
                 }
                 self.retire_rtc_binding(*connection, *address);
             }
-            #[cfg(test)]
-            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin,
-            } => {
-                let origin =
-                    origin.and_then(|connection| self.registry.resolve_connection(connection));
-                self.runtime.install_track(*publication_id, origin);
-            }
             crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
-                if let Some(track) = self.runtime.track_handle(*publication_id) {
-                    debug_assert!(
-                        !self.has_receiver_demand(track),
-                        "receiver withdrawal must precede runtime retirement"
-                    );
-                }
-                self.runtime.retire_track(*publication_id);
+                self.retire_publication(*publication_id);
             }
         }
+    }
+
+    pub(super) fn retire_publication(&mut self, publication: crate::entity::PublicationKey) {
+        if let Some(track) = self.runtime.track_handle(publication) {
+            debug_assert!(
+                !self.has_receiver_demand(track),
+                "receiver withdrawal must precede publication retirement"
+            );
+        }
+        self.runtime.retire_track(publication);
     }
 
     fn begin_registered_rtc_retirement(
@@ -7344,13 +7344,7 @@ mod wrong_owner_tests {
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "consistent");
 
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
-            },
-        );
+        core.fixture_remote_residence(publication_id);
         let target = crate::shard_update::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: publication_id,
@@ -7901,13 +7895,7 @@ mod wrong_owner_tests {
             );
             let publication_id = crate::entity::ConnectionId::new()
                 .fixture_publication(crate::entity::TrackKind::Audio, "mic");
-            writer.stage(
-                1,
-                ShardUpdateOp::InsertTrackRuntime {
-                    publication_id,
-                    origin: None,
-                },
-            );
+            core.fixture_remote_residence(publication_id);
             writer
                 .stage_receiver_updates(1, vec![ReceiverUpdate::install(publication_id, [old_id])]);
             writer.publish();
@@ -8180,7 +8168,7 @@ mod wrong_owner_tests {
 
     #[cfg(debug_assertions)]
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    #[should_panic(expected = "receiver withdrawal must precede runtime retirement")]
+    #[should_panic(expected = "receiver withdrawal must precede publication retirement")]
     async fn runtime_retirement_rejects_a_live_receiver() {
         let shard = ShardId::new(0);
         let (_, update_rx) = crate::shard_update::new_shard_update(shard);
@@ -8359,13 +8347,7 @@ mod wrong_owner_tests {
             })
             .collect::<Vec<_>>();
         for publication_id in &track_ids {
-            writer.stage(
-                1,
-                crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                    publication_id: *publication_id,
-                    origin: None,
-                },
-            );
+            core.fixture_remote_residence(*publication_id);
         }
         let receiver_updates = track_ids
             .iter()

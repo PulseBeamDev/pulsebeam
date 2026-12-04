@@ -2219,7 +2219,6 @@ mod tests {
         InstallReverse,
         RetireRoute,
         WithdrawWorkerMedia,
-        InsertRuntime,
         RemoveRuntime,
         ReceiverChanges,
         WithdrawReceivers,
@@ -2327,15 +2326,17 @@ mod tests {
                     kinds.push(receiver_update_kind(update));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
-                TrackLifecycleOperation::Update { op, .. } => match op {
-                    ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
-                    ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    _ => {}
-                },
+                TrackLifecycleOperation::Update {
+                    op: ShardUpdateOp::RemoveTrackRuntime { .. },
+                    ..
+                } => {
+                    kinds.push(OpKind::RemoveRuntime);
+                }
                 TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
-                TrackLifecycleOperation::MediaRelation { .. }
+                TrackLifecycleOperation::Update { .. }
+                | TrackLifecycleOperation::MediaRelation { .. }
                 | TrackLifecycleOperation::InstallFeedback { .. } => {}
             }
         }
@@ -2377,12 +2378,12 @@ mod tests {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
                 TrackLifecycleOperation::Update {
-                    shard: held, op, ..
-                } if *held == shard => match op {
-                    ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
-                    ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
-                    _ => {}
-                },
+                    shard: held,
+                    op: ShardUpdateOp::RemoveTrackRuntime { .. },
+                    ..
+                } if *held == shard => {
+                    kinds.push(OpKind::RemoveRuntime);
+                }
                 _ => {}
             }
         }
@@ -2651,7 +2652,6 @@ mod tests {
         let origin = destination(&lifecycle, identity, 0);
         assert!(origin.resident);
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
-        assert!(!operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
         assert!(operations_on(&outcome, 0).contains(&OpKind::Published));
         assert!(receiver_updates_on(&outcome, 0).is_empty());
         assert_internal_invariants(&lifecycle, &registry);
@@ -2805,10 +2805,6 @@ mod tests {
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }
-                | TrackLifecycleOperation::Update {
-                    op: ShardUpdateOp::InsertTrackRuntime { .. },
-                    ..
-                }
         )));
         let retired = lifecycle
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
@@ -2907,7 +2903,6 @@ mod tests {
         assert_eq!(demand_changes(&outcome), [true]);
         let unchanged = lifecycle.reconcile(identity, &registry, Instant::now());
         assert!(demand_changes(&unchanged).is_empty());
-        assert!(!op_kinds(&unchanged).contains(&OpKind::InsertRuntime));
         let inactive = lifecycle.deactivate(
             room(1),
             participant(1),
@@ -3720,7 +3715,6 @@ mod tests {
             )
             .unwrap();
         assert!(forward_install_on(&offered, 0).is_some());
-        assert!(!op_kinds(&offered).contains(&OpKind::InsertRuntime));
         assert!(
             lifecycle
                 .source_for_connection(room, one, publication, &registry)

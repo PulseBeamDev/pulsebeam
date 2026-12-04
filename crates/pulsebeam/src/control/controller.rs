@@ -4100,19 +4100,6 @@ impl ControllerActor {
     ) {
         use crate::shard_update::{PublicationHolder, ShardUpdateOp};
 
-        #[cfg(test)]
-        if let Some(publisher) = publisher
-            && let ShardUpdateOp::InsertTrackRuntime { publication_id, .. } = op
-        {
-            self.publication_holders.issue(
-                PublicationHolder {
-                    shard,
-                    publication: publication_id,
-                    publisher,
-                },
-                generation,
-            );
-        }
         if let Some(publisher) = publisher
             && let ShardUpdateOp::RemoveTrackRuntime { publication_id } = op
             && let Some(residence) = self.publication_holders.withdrawal(PublicationHolder {
@@ -7386,17 +7373,15 @@ mod replacement_tests {
             let publication_id =
                 first.fixture_publication(crate::entity::TrackKind::Audio, "remote-holder");
             let generation = actor.lifecycle.next_generation();
-            actor.stage_publication_lifecycle(
-                remote,
-                generation,
-                crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                    publication_id,
-                    origin: None,
+            remote_execution.fixture_remote_residence(publication_id);
+            actor.publication_holders.issue(
+                crate::shard_update::PublicationHolder {
+                    shard: remote,
+                    publication: publication_id,
+                    publisher: first,
                 },
-                Some(first),
+                generation,
             );
-            actor.publish_staged();
-            assert_eq!(remote_execution.apply_updates(1), 1);
             let generation = actor.lifecycle.next_generation();
             actor.stage_publication_lifecycle(
                 remote,
@@ -8436,17 +8421,15 @@ mod replacement_tests {
         let publication_id =
             connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
         let generation = actor.lifecycle.next_generation();
-        actor.stage_publication_lifecycle(
-            remote,
-            generation,
-            crate::shard_update::ShardUpdateOp::InsertTrackRuntime {
-                publication_id,
-                origin: None,
+        shards[1].fixture_remote_residence(publication_id);
+        actor.publication_holders.issue(
+            crate::shard_update::PublicationHolder {
+                shard: remote,
+                publication: publication_id,
+                publisher: connection,
             },
-            Some(connection),
+            generation,
         );
-        actor.publish_staged();
-        assert_eq!(shards[1].apply_updates(1), 1);
 
         let (bytes, acks) = actor
             .begin_native_delete(
