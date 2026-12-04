@@ -168,6 +168,13 @@ impl ShardUpdateApplication {
                     (cutoff, address)
                 })
                 .collect();
+            let mut local_publication_ended = false;
+            for &end in &delta.local_publication_ends {
+                if execution.end_local_publication(end) {
+                    self.discard_publication_effects(end.publication);
+                    local_publication_ended = true;
+                }
+            }
             for residence in &delta.publication_cutoffs {
                 let publication = residence.holder.publication;
                 execution.retire_publication(publication);
@@ -270,7 +277,8 @@ impl ShardUpdateApplication {
                         .then(|| (retirement.clone(), owner))
                 })
                 .collect::<Vec<_>>();
-            if !delta.cutoff_acks.is_empty()
+            if local_publication_ended
+                || !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
                 || !link_routes.is_empty()
                 || !delta.publication_cutoffs.is_empty()

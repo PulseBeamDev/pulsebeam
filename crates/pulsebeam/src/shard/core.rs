@@ -731,11 +731,12 @@ impl ShardCore {
         clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
         emission: Emission,
     ) -> Option<(FabricSourceHandle, std::num::NonZeroU64)> {
+        let connection = self.execution.registry.connection_id(publisher)?;
         let runtime = &mut self.execution.runtime;
         if runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = runtime.install_track(publication, Some(publisher));
+        let track = runtime.install_local_track(publication, publisher, connection)?;
         let result = (|| {
             let source = runtime.install_fabric_source(track, publisher, emission, None, None)?;
             let incarnation = runtime.fabric_incarnation(source)?;
@@ -778,11 +779,12 @@ impl ShardCore {
             .and_then(|clock| clock.now(now))
             .map(|estimate| (now, estimate));
         let primary = *encoding.primary;
+        let connection = self.execution.registry.connection_id(publisher)?;
         let runtime = &mut self.execution.runtime;
         if runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = runtime.install_track(publication, Some(publisher));
+        let track = runtime.install_local_track(publication, publisher, connection)?;
         let result = (|| {
             use pulsebeam_core::fabric::Profile;
             let refresh = (emission.profile() == Profile::H264
@@ -3445,6 +3447,17 @@ impl ShardExecution {
         }
     }
 
+    pub(super) fn end_local_publication(
+        &mut self,
+        source: crate::shard_update::LocalPublicationEnd,
+    ) -> bool {
+        if self.runtime.source_connection(source.publication) != Some(source.publisher) {
+            return false;
+        }
+        self.retire_publication(source.publication);
+        true
+    }
+
     pub(super) fn retire_publication(&mut self, publication: crate::entity::PublicationKey) {
         if let Some(track) = self.runtime.track_handle(publication) {
             debug_assert!(
@@ -3623,7 +3636,13 @@ impl ShardExecution {
             (None, ParticipantEffect::TrackPublished { .. })
                 if self.rtp_publisher_io_authorized(handle) =>
             {
-                self.runtime.install_track(publication, Some(handle))
+                let Some(track) = self
+                    .runtime
+                    .install_local_track(publication, handle, connection)
+                else {
+                    return false;
+                };
+                track
             }
             (None, ParticipantEffect::TrackCandidateAdded { track })
                 if self
@@ -3631,7 +3650,10 @@ impl ShardExecution {
                     .resolve_connection(track.meta().connection_id)
                     .is_none() =>
             {
-                self.runtime.install_track(publication, None)
+                let Some(track) = self.runtime.install_remote_track(publication) else {
+                    return false;
+                };
+                track
             }
             (None, _) => return false,
         };
@@ -4451,7 +4473,10 @@ impl ShardExecution {
         if self.runtime.track_handle(publication).is_some() {
             return None;
         }
-        let track = self.runtime.install_track(publication, Some(publisher));
+        let connection = self.registry.connection_id(publisher)?;
+        let track = self
+            .runtime
+            .install_local_track(publication, publisher, connection)?;
         let clock = stage
             .capture_clock
             .as_ref()

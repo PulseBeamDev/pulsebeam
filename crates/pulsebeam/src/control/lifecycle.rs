@@ -18,7 +18,9 @@ use crate::{
     id::ShardId,
     participant::ParticipantEffect,
     route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    shard_update::{PublicationHolder, ReceiverChange, ReceiverUpdate, ShardUpdateOp},
+    shard_update::{
+        LocalPublicationEnd, PublicationHolder, ReceiverChange, ReceiverUpdate, ShardUpdateOp,
+    },
     track::{Track, TrackSelector},
 };
 
@@ -83,6 +85,7 @@ impl BoundParticipantLocation {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackDestination {
+    local_publisher: Option<ConnectionId>,
     link_endpoint: Option<Endpoint>,
     worker_interest: Option<ShardId>,
     wan_transit: bool,
@@ -173,6 +176,10 @@ pub(super) enum TrackLifecycleOperation {
         publication: PublicationKey,
     },
     LinkEndpoint(EndpointChange),
+    EndLocalPublication {
+        shard: ShardId,
+        end: LocalPublicationEnd,
+    },
     InstallFeedback {
         shard: ShardId,
         target: Endpoint,
@@ -1771,8 +1778,9 @@ impl TrackLifecycle {
                     .then_some(remote_receiver_demand),
             },
         );
-        self.reconcile_transit(identity, origin.shard, false, stager)
-            .remote_receiver_demand = remote_receiver_demand;
+        let destination = self.reconcile_transit(identity, origin.shard, false, stager);
+        destination.local_publisher = Some(origin.connection);
+        destination.remote_receiver_demand = remote_receiver_demand;
 
         if initializing {
             if let Some(target) = feedback {
@@ -1969,6 +1977,18 @@ impl TrackLifecycle {
         }
         if let Some(endpoint) = destination.link_endpoint {
             stager.endpoint(EndpointChange::Withdraw(endpoint));
+        }
+        if let Some(publisher) = destination.local_publisher {
+            stager
+                .operations
+                .push(TrackLifecycleOperation::EndLocalPublication {
+                    shard,
+                    end: LocalPublicationEnd {
+                        publication: identity.publication_id,
+                        publisher,
+                    },
+                });
+            return;
         }
         let publisher = (!self.ingress.contains_key(&identity))
             .then(|| self.topology.track(identity))
@@ -2338,7 +2358,8 @@ mod tests {
                     kinds.push(receiver_update_kind(update));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
-                TrackLifecycleOperation::Update {
+                TrackLifecycleOperation::EndLocalPublication { .. }
+                | TrackLifecycleOperation::Update {
                     op: ShardUpdateOp::RemoveTrackRuntime { .. },
                     ..
                 } => {
@@ -2389,7 +2410,8 @@ mod tests {
                 {
                     kinds.push(OpKind::WithdrawWorkerMedia);
                 }
-                TrackLifecycleOperation::Update {
+                TrackLifecycleOperation::EndLocalPublication { shard: held, .. }
+                | TrackLifecycleOperation::Update {
                     shard: held,
                     op: ShardUpdateOp::RemoveTrackRuntime { .. },
                     ..

@@ -15,7 +15,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     use crate::participant::ParticipantEffect;
     use crate::route::{LinkRouteAttempt, RouteAction};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{LinkRouteSpec, new_shard_update};
+    use crate::shard_update::{LinkRouteSpec, LocalPublicationEnd, new_shard_update};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -25,7 +25,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
     );
-    let (publisher, _, owner) = participant(&mut execution, 1, "publisher");
+    let (publisher, transport, owner) = participant(&mut execution, 1, "publisher");
     let (replacement, _, _) = participant(&mut execution, 2, "replacement");
     let publication = publisher.fixture_publication(TrackKind::Audio, "local");
     let effect = ParticipantEffect::TrackPublished {
@@ -64,6 +64,33 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
         execution.runtime.routes.resolve(address),
         Some(RouteAction::Reverse { target: track })
     );
+
+    writer.stage_local_publication_end(
+        3,
+        LocalPublicationEnd {
+            publication,
+            publisher: replacement,
+        },
+    );
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(execution.runtime.track_handle(publication), Some(track));
+
+    assert!(execution.registry.remove(publisher, transport).is_some());
+    writer.stage_local_publication_end(
+        4,
+        LocalPublicationEnd {
+            publication,
+            publisher,
+        },
+    );
+    let mut retired =
+        writer.stage_link_route_cutoff(4, LinkRouteAttempt { shard, serial: 1 }, Vec::new());
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert!(retired.try_recv().is_ok());
+    assert!(execution.runtime.track_handle(publication).is_none());
+    assert!(execution.runtime.routes.resolve(address).is_none());
 }
 
 #[test]

@@ -307,6 +307,12 @@ impl PublicationResidence {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalPublicationEnd {
+    pub publication: PublicationKey,
+    pub publisher: ConnectionId,
+}
+
 #[derive(Debug)]
 pub(crate) struct LinkRouteCutoff {
     pub target: LinkRouteAttempt,
@@ -346,6 +352,7 @@ pub(crate) struct ShardUpdate {
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_route_installs: Vec<InstallLinkRoute>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
+    pub local_publication_ends: Vec<LocalPublicationEnd>,
     pub publication_cutoffs: Vec<PublicationResidence>,
     pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
@@ -376,6 +383,7 @@ impl ShardUpdate {
             transport_cutoffs: Vec::new(),
             link_route_installs: Vec::new(),
             link_route_cutoffs: Vec::new(),
+            local_publication_ends: Vec::new(),
             publication_cutoffs: Vec::new(),
             ordered_receiver_cutoffs: Vec::new(),
         }
@@ -403,6 +411,7 @@ impl ShardUpdate {
             && self.transport_cutoffs.is_empty()
             && self.link_route_installs.is_empty()
             && self.link_route_cutoffs.is_empty()
+            && self.local_publication_ends.is_empty()
             && self.publication_cutoffs.is_empty()
             && self.ordered_receiver_cutoffs.is_empty()
     }
@@ -794,6 +803,22 @@ impl ShardUpdateWriter {
             });
         }
         receipt
+    }
+
+    pub(crate) fn stage_local_publication_end(
+        &mut self,
+        generation: u64,
+        end: LocalPublicationEnd,
+    ) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!(
+                "local publication end must use the current shard generation"
+            );
+        }
+        commit.local_publication_ends.push(end);
     }
 
     pub(crate) fn stage_publication_cutoff(

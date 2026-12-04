@@ -3380,6 +3380,7 @@ impl ControllerActor {
                 for op in &outcome.operations {
                     let target = match op {
                         TrackLifecycleOperation::Update { shard, .. }
+                        | TrackLifecycleOperation::EndLocalPublication { shard, .. }
                         | TrackLifecycleOperation::ReceiverUpdate { shard, .. }
                         | TrackLifecycleOperation::InstallFeedback { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
@@ -3855,6 +3856,13 @@ impl ControllerActor {
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => {
                     self.stage_link_endpoint(outcome.generation, change);
+                }
+                TrackLifecycleOperation::EndLocalPublication { shard, end } => {
+                    let Some(writer) = self.updates.get_mut(shard.index()) else {
+                        pulsebeam_runtime::fatal!("publication end must target its source shard");
+                    };
+                    writer.stage_local_publication_end(outcome.generation, end);
+                    self.mark_update_touched(shard);
                 }
                 TrackLifecycleOperation::Update {
                     shard,
@@ -10433,7 +10441,10 @@ mod replacement_tests {
         let mut removed_track = false;
         let mut retired_transport = false;
         while let Ok(update) = left_updates.try_recv() {
-            removed_track |= update.lifecycle.iter().any(|op| matches!(op, ShardUpdateOp::RemoveTrackRuntime { publication_id } if *publication_id == low_publication));
+            removed_track |= update
+                .local_publication_ends
+                .iter()
+                .any(|end| end.publication == low_publication && end.publisher == connection_id(1));
             retired_transport |= update
                 .lifecycle
                 .iter()
@@ -10444,6 +10455,7 @@ mod replacement_tests {
             "defeat publishes a cutoff for the local publication and transport"
         );
         while let Ok(update) = right_updates.try_recv() {
+            assert!(update.local_publication_ends.is_empty());
             assert!(!update.lifecycle.iter().any(|op| matches!(
                 op,
                 ShardUpdateOp::RemoveTrackRuntime { .. } | ShardUpdateOp::RetireTransport { .. }
