@@ -318,7 +318,9 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
-        let connection = track.meta().connection_id;
+        let meta = track.meta();
+        Self::bound_publisher(meta, registry)?;
+        let connection = meta.connection_id;
         let identity = self.topology.publish(track)?;
         crate::log::publication_event(
             identity.room_id.project,
@@ -828,10 +830,7 @@ impl TrackLifecycle {
         {
             return None;
         }
-        let meta = source.meta();
-        let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.materialized && publisher.scope.joined_room() == Some(room_id))
-            .then_some(publisher.shard_id)
+        Some(Self::bound_publisher(source.meta(), registry)?.shard_id)
     }
 
     pub(super) fn network_publisher_anchor(
@@ -1149,9 +1148,8 @@ impl TrackLifecycle {
                 .is_none()
                 .then_some(source);
         }
-        let publisher = registry.get_incarnation(meta.origin, meta.connection_id)?;
-        (publisher.materialized && publisher.scope.joined_room() == Some(source_room))
-            .then_some(source)
+        Self::bound_publisher(meta, registry)?;
+        Some(source)
     }
 
     #[cfg(test)]
@@ -1270,8 +1268,11 @@ impl TrackLifecycle {
     ) -> Vec<TrackLifecycleOutcome> {
         let topology = &self.topology;
         let retiring = endpoint
+            .zip(connection)
             .into_iter()
-            .flat_map(|endpoint| topology.sources_by_publisher(endpoint))
+            .flat_map(|(endpoint, connection)| {
+                topology.publisher_sources(endpoint.room, endpoint.participant, connection)
+            })
             .map(TrackAncestry::from_track)
             .filter(|identity| !self.ingress.contains_key(identity))
             .collect::<Vec<_>>();
@@ -1336,6 +1337,10 @@ impl TrackLifecycle {
         _now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
+        if !self.ingress.contains_key(&identity) && self.local_origin(identity, registry).is_none()
+        {
+            return stager.finish();
+        }
         let desired = self.desired_state(identity, registry);
 
         if let Some(origin) = desired.origin {
@@ -1422,10 +1427,17 @@ impl TrackLifecycle {
         }
     }
 
-    #[allow(
-        clippy::expect_used,
-        reason = "a local publication must retain its accepted publisher until withdrawal"
-    )]
+    fn bound_publisher<'a>(
+        meta: &crate::track::TrackMeta,
+        registry: &'a RoomRegistry,
+    ) -> Option<&'a super::registry::ParticipantMeta> {
+        registry
+            .get_incarnation(meta.origin, meta.connection_id)
+            .filter(|publisher| {
+                publisher.materialized && publisher.scope.joined_room() == Some(meta.room)
+            })
+    }
+
     fn local_origin(
         &self,
         identity: TrackAncestry,
@@ -1434,9 +1446,10 @@ impl TrackLifecycle {
         if self.ingress.contains_key(&identity) {
             return None;
         }
-        Some(
-            BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
-                .expect("published local track must have a bound publisher"),
+        let track = self.topology.track(identity)?;
+        BoundParticipantLocation::new(
+            identity.publisher,
+            Self::bound_publisher(track.meta(), registry)?,
         )
     }
 
@@ -2019,9 +2032,7 @@ impl TrackLifecycle {
             );
         }
 
-        if !self.ingress.contains_key(&identity)
-            && let Some(origin) =
-                BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
+        if let Some(origin) = self.local_origin(identity, registry)
             && let Some(destination) = self.placements.get(&(identity, origin.shard))
             && destination.resident
         {
@@ -2593,13 +2604,30 @@ mod tests {
         }
     }
 
+    fn local_track(
+        registry: &RoomRegistry,
+        kind: TrackKind,
+        publisher: u8,
+        room_seed: u8,
+        label: &str,
+    ) -> Track {
+        let mut track = track(kind, publisher, room_seed, label);
+        let connection = registry
+            .get_endpoint(endpoint(publisher, room_seed))
+            .unwrap()
+            .connection_id;
+        track.meta_mut().connection_id = connection;
+        track.meta_mut().id = connection.fixture_publication(kind, label);
+        track
+    }
+
     fn publish_audio(
         lifecycle: &mut TrackLifecycle,
         registry: &RoomRegistry,
         publisher: u8,
         room_seed: u8,
     ) -> (TrackAncestry, TrackLifecycleOutcome) {
-        let track = track(TrackKind::Audio, publisher, room_seed, "audio");
+        let track = local_track(registry, TrackKind::Audio, publisher, room_seed, "audio");
         let identity = TrackAncestry::from_track(&track);
         let outcome = lifecycle
             .publish(track, registry, Instant::now())
@@ -3926,6 +3954,60 @@ mod tests {
     }
 
     #[test]
+    fn superseded_publications_never_bind_to_the_successor() {
+        use super::super::controller::SignalingProtocol;
+        use crate::route::{NodeTransportAddress, TransportRoute};
+
+        let (mut lifecycle, mut registry) = setup(2, &[(1, 1, 0)]);
+        let endpoint = endpoint(1, 1);
+        let old = local_track(&registry, TrackKind::Audio, 1, 1, "audio");
+        let previous = old.meta().connection_id;
+        let old_identity = TrackAncestry::from_track(&old);
+        let now = Instant::now();
+        lifecycle.publish(old.clone(), &registry, now).unwrap();
+
+        let current = ConnectionId::new();
+        let shard = ShardId::new(1);
+        registry
+            .commit_candidate(
+                endpoint.participant,
+                endpoint.room,
+                shard,
+                0,
+                NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
+                current,
+                SignalingProtocol::State,
+            )
+            .unwrap();
+        let mut late = old;
+        late.meta_mut().id = previous.fixture_publication(TrackKind::Audio, "late");
+        assert!(lifecycle.publish(late, &registry, now).is_none());
+        assert!(
+            lifecycle
+                .reconcile(old_identity, &registry, now)
+                .operations
+                .is_empty()
+        );
+
+        let successor = local_track(&registry, TrackKind::Audio, 1, 1, "audio");
+        let successor_id = successor.meta().id;
+        lifecycle.publish(successor, &registry, now).unwrap();
+        let withdrawn = lifecycle.remove_connection(Some(endpoint), previous, &registry, now);
+        assert_eq!(withdrawn.len(), 1);
+        assert!(!effect_kinds(&withdrawn[0]).contains(&EffectKind::Unpublished));
+        assert!(
+            lifecycle
+                .source_exact(endpoint.room, old_identity.publication_id)
+                .is_none()
+        );
+        assert!(
+            lifecycle
+                .source_exact(endpoint.room, successor_id)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn publisher_is_never_its_own_candidate() {
         let (mut lifecycle, registry) = setup(1, &[(1, 1, 0)]);
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
@@ -4084,7 +4166,7 @@ mod tests {
             (TrackKind::Data, "rel:chat"),
         ] {
             let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
-            let publication = track(kind, 1, 1, label);
+            let publication = local_track(&registry, kind, 1, 1, label);
             let identity = TrackAncestry::from_track(&publication);
             let requires_reverse = publication.requires_reverse_route();
             let version_before = lifecycle.catalog_version();
@@ -4274,7 +4356,7 @@ mod tests {
     fn removing_a_publisher_retires_all_of_its_tracks_without_empty_generations() {
         let (mut lifecycle, registry) = setup(2, &[(1, 1, 0), (2, 1, 1)]);
         let audio = publish_audio(&mut lifecycle, &registry, 1, 1).0;
-        let video = track(TrackKind::Video, 1, 1, "video");
+        let video = local_track(&registry, TrackKind::Video, 1, 1, "video");
         let video_identity = TrackAncestry::from_track(&video);
         let _ = lifecycle.publish(video, &registry, Instant::now()).unwrap();
         let _ = lifecycle.subscribe(
@@ -4372,7 +4454,7 @@ mod tests {
     fn generation_advances_once_per_reconciled_track() {
         let (mut lifecycle, registry) = setup(1, &[(1, 1, 0), (2, 1, 0)]);
         let _ = publish_audio(&mut lifecycle, &registry, 1, 1);
-        let video = track(TrackKind::Video, 1, 1, "video");
+        let video = local_track(&registry, TrackKind::Video, 1, 1, "video");
         let _ = lifecycle.publish(video, &registry, Instant::now()).unwrap();
         let before = lifecycle.generation;
 

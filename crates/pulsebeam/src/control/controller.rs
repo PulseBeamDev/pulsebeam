@@ -5511,10 +5511,9 @@ impl ControllerActor {
             .scope
             .joined_room()
             .into_iter()
-            .flat_map(|room| self.lifecycle.sources_in_room(room))
-            .filter(|track| {
-                track.meta().origin == participant
-                    && track.meta().connection_id == meta.connection_id
+            .flat_map(|room| {
+                self.lifecycle
+                    .publisher_sources(room, participant, meta.connection_id)
             })
             .map(|track| track.meta().clone())
             .collect();
