@@ -1113,7 +1113,7 @@ mod tests {
 
         let plan = TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver])),
+            plan: TrackPlan::new([receiver]),
         };
         assert_eq!(core.quic_execution().apply_plan(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
@@ -1151,8 +1151,10 @@ mod tests {
         assert!(controller.fact().is_none());
 
         core.rearm_quic_fabric_reader(receiver_handle, branch, true);
-        core.quic_execution()
-            .apply_plan(&TrackPlanUpdate { plan: None, ..plan });
+        core.quic_execution().apply_plan(&TrackPlanUpdate {
+            plan: TrackPlan::withdraw([receiver]),
+            ..plan
+        });
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
         assert!(installed.subscribers.owned[&reference].branch.is_none());
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());

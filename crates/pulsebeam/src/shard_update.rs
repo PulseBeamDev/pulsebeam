@@ -70,6 +70,17 @@ impl TrackPlan {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn withdraw(receivers: impl IntoIterator<Item = ConnectionId>) -> Self {
+        Self {
+            receiver_changes: receivers
+                .into_iter()
+                .map(ReceiverChange::Withdraw)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         let mut seen = HashSet::with_capacity(self.receiver_changes.len());
         self.receiver_changes
@@ -81,7 +92,7 @@ impl TrackPlan {
 #[derive(Debug, Clone)]
 pub(crate) struct TrackPlanUpdate {
     pub publication_id: PublicationKey,
-    pub plan: Option<TrackPlan>,
+    pub plan: TrackPlan,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -806,7 +817,7 @@ mod tests {
             .fixture_publication(crate::entity::TrackKind::Audio, "audio");
         let plans = vec![TrackPlanUpdate {
             publication_id,
-            plan: Some(TrackPlan::default()),
+            plan: TrackPlan::default(),
         }];
         (publication_id, plans)
     }

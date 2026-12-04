@@ -3429,12 +3429,13 @@ impl ShardExecution {
                 self.runtime.install_track(*publication_id, origin);
             }
             crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id } => {
-                debug_assert!(
-                    self.runtime
-                        .track_handle(*publication_id)
-                        .is_none_or(|handle| !self.plans.contains_key(handle)),
-                    "track plan removal must precede runtime retirement"
-                );
+                if let Some(track) = self.runtime.track_handle(*publication_id) {
+                    debug_assert!(
+                        !self.has_planned_subscribers(track),
+                        "receiver withdrawal must precede runtime retirement"
+                    );
+                    self.plans.remove(track);
+                }
                 self.runtime.retire_track(*publication_id);
             }
         }
@@ -3724,56 +3725,47 @@ impl ShardExecution {
             // queued before the controller observes that cutoff is stale.
             return 0;
         };
-        if let Some(plan) = &operation.plan
-            && !plan.is_valid()
-        {
-            tracing::warn!("ignored a plan with conflicting receiver changes");
+        let plan = &operation.plan;
+        if !plan.is_valid() {
+            tracing::warn!("ignored conflicting receiver changes");
             return 0;
         }
         let previous = self.has_planned_subscribers(track_handle);
         self.notify_quic_fabric_change(track_handle, operation.publication_id);
-        let cost = match &operation.plan {
-            Some(plan) => {
-                use crate::shard_update::ReceiverChange;
-                let mut installed = self.plans.remove(track_handle).unwrap_or_default();
-                let withdrawn: std::collections::HashSet<_> = plan
-                    .receiver_changes
-                    .iter()
-                    .filter_map(|change| match *change {
-                        ReceiverChange::Withdraw(connection) => Some(connection),
-                        ReceiverChange::Install(_) => None,
-                    })
-                    .collect();
-                installed.local.retain(|&handle| {
-                    self.registry
-                        .connection_id(handle)
-                        .is_some_and(|connection| !withdrawn.contains(&connection))
-                });
-                let origin = self.runtime.source_origin(track_handle);
-                for change in &plan.receiver_changes {
-                    if let ReceiverChange::Install(connection) = *change
-                        && let Some(receiver) = self.registry.resolve_connection(connection)
-                        && Some(receiver) != origin
-                        && !installed.local.contains(&receiver)
-                    {
-                        installed.local.push(receiver);
-                    }
-                }
-                if let Some(enabled) = plan.remote_demand_change {
-                    self.runtime
-                        .set_remote_receiver_demand(track_handle, enabled);
-                }
-                self.plans.insert(track_handle, installed);
-                plan.receiver_changes
-                    .len()
-                    .saturating_add(usize::from(plan.remote_demand_change.is_some()))
+        use crate::shard_update::ReceiverChange;
+        let mut installed = self.plans.remove(track_handle).unwrap_or_default();
+        let withdrawn: std::collections::HashSet<_> = plan
+            .receiver_changes
+            .iter()
+            .filter_map(|change| match *change {
+                ReceiverChange::Withdraw(connection) => Some(connection),
+                ReceiverChange::Install(_) => None,
+            })
+            .collect();
+        installed.local.retain(|&handle| {
+            self.registry
+                .connection_id(handle)
+                .is_some_and(|connection| !withdrawn.contains(&connection))
+        });
+        let origin = self.runtime.source_origin(track_handle);
+        for change in &plan.receiver_changes {
+            if let ReceiverChange::Install(connection) = *change
+                && let Some(receiver) = self.registry.resolve_connection(connection)
+                && Some(receiver) != origin
+                && !installed.local.contains(&receiver)
+            {
+                installed.local.push(receiver);
             }
-            None => {
-                debug_assert!(self.plans.contains_key(track_handle));
-                self.runtime.set_remote_receiver_demand(track_handle, false);
-                usize::from(self.plans.remove(track_handle).is_some())
-            }
-        };
+        }
+        if let Some(enabled) = plan.remote_demand_change {
+            self.runtime
+                .set_remote_receiver_demand(track_handle, enabled);
+        }
+        self.plans.insert(track_handle, installed);
+        let cost = plan
+            .receiver_changes
+            .len()
+            .saturating_add(usize::from(plan.remote_demand_change.is_some()));
         let installed = self.plans.get(track_handle);
         self.runtime.reconcile_fabric_plan(track_handle, installed);
         let active = self.has_planned_subscribers(track_handle);
@@ -7300,7 +7292,7 @@ mod wrong_owner_tests {
         );
         let plans = vec![crate::shard_update::TrackPlanUpdate {
             publication_id,
-            plan: Some(crate::shard_update::TrackPlan::default()),
+            plan: crate::shard_update::TrackPlan::default(),
         }];
         writer.stage_plans(1, plans);
         assert_eq!(writer.publish(), Some(1));
@@ -7821,7 +7813,7 @@ mod wrong_owner_tests {
                 1,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([old_id])),
+                    plan: TrackPlan::new([old_id]),
                 }],
             );
             writer.publish();
@@ -7883,12 +7875,12 @@ mod wrong_owner_tests {
                 3,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan {
+                    plan: TrackPlan {
                         receiver_changes: vec![crate::shard_update::ReceiverChange::Withdraw(
                             old_id,
                         )],
                         ..TrackPlan::default()
-                    }),
+                    },
                 }],
             );
             writer.stage(
@@ -8006,7 +7998,7 @@ mod wrong_owner_tests {
                 5,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([replacement_id])),
+                    plan: TrackPlan::new([replacement_id]),
                 }],
             );
             writer.publish();
@@ -8098,10 +8090,10 @@ mod wrong_owner_tests {
         core.execution
             .apply_plan(&crate::shard_update::TrackPlanUpdate {
                 publication_id,
-                plan: Some(crate::shard_update::TrackPlan {
+                plan: crate::shard_update::TrackPlan {
                     remote_demand_change: Some(true),
                     ..Default::default()
-                }),
+                },
             });
         assert_eq!(
             core.execution.runtime.feedback_route(handle),
@@ -8114,8 +8106,8 @@ mod wrong_owner_tests {
 
     #[cfg(debug_assertions)]
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    #[should_panic(expected = "track plan removal must precede runtime retirement")]
-    async fn runtime_retirement_rejects_a_live_plan() {
+    #[should_panic(expected = "receiver withdrawal must precede runtime retirement")]
+    async fn runtime_retirement_rejects_a_live_receiver() {
         let shard = ShardId::new(0);
         let (_, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
@@ -8128,10 +8120,11 @@ mod wrong_owner_tests {
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "audio");
         core.execution.runtime.install_track(publication_id, None);
+        let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         core.execution
             .apply_plan(&crate::shard_update::TrackPlanUpdate {
                 publication_id,
-                plan: Some(crate::shard_update::TrackPlan::default()),
+                plan: crate::shard_update::TrackPlan::new([receiver]),
             });
         core.execution.apply_lifecycle_op(
             &crate::shard_update::ShardUpdateOp::RemoveTrackRuntime { publication_id },
@@ -8151,6 +8144,7 @@ mod wrong_owner_tests {
         );
         let route = crate::route::NodeRouteAddress::new(crate::route::RouteId::new(shard, 8), 1);
         let connection = crate::entity::ConnectionId::new();
+        let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let track_ids = (0..=crate::shard::worker::SHARD_PLAN_OPERATION_BUDGET)
             .map(|index| {
                 connection.fixture_publication(crate::entity::TrackKind::Audio, &index.to_string())
@@ -8169,7 +8163,7 @@ mod wrong_owner_tests {
             .iter()
             .map(|publication_id| crate::shard_update::TrackPlanUpdate {
                 publication_id: *publication_id,
-                plan: Some(crate::shard_update::TrackPlan::default()),
+                plan: crate::shard_update::TrackPlan::new([receiver]),
             })
             .collect();
 
@@ -8234,7 +8228,7 @@ mod wrong_owner_tests {
                 .iter()
                 .map(|publication_id| crate::shard_update::TrackPlanUpdate {
                     publication_id: *publication_id,
-                    plan: None,
+                    plan: crate::shard_update::TrackPlan::withdraw([receiver]),
                 })
                 .collect(),
         );
@@ -8252,7 +8246,13 @@ mod wrong_owner_tests {
         }
         assert_eq!(writer.publish(), Some(3));
         assert_eq!(core.apply_updates(1), 0);
-        assert_eq!(core.execution.plans.len(), 1);
+        let held_receivers = core
+            .execution
+            .plans
+            .values()
+            .filter(|plan| !plan.local.is_empty())
+            .count();
+        assert_eq!(held_receivers, 1);
         assert!(core.execution.runtime.routes.resolve(route).is_some());
         assert!(
             track_ids

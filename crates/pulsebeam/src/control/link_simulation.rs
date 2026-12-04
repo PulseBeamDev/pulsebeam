@@ -204,7 +204,7 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 let source = ShardId::new(0);
                 let plan = TrackPlanUpdate {
                     publication_id: track,
-                    plan: Some(TrackPlan::default()),
+                    plan: TrackPlan::default(),
                 };
                 let (mut source_writer, updates) = crate::shard_update::new_shard_update(source);
                 let mut source_core = ShardCore::new(

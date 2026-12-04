@@ -99,7 +99,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         2,
         vec![TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver])),
+            plan: TrackPlan::new([receiver]),
         }],
     );
     let mut installed = writer.stage_live_network_child(2, child, lifetime());
@@ -361,7 +361,7 @@ impl FabricRtpFixture {
             .install_track(publication_id, Some(publisher));
         execution.apply_plan(&TrackPlanUpdate {
             publication_id,
-            plan: Some(TrackPlan::new([receiver_id])),
+            plan: TrackPlan::new([receiver_id]),
         });
         let extensions = target.map(|_| ExtensionKind::DependencyDescriptor);
         let emission = Emission::new(profile, extensions.as_slice()).unwrap();
@@ -439,7 +439,7 @@ impl FabricRtpFixture {
             .unwrap();
         core.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id])),
+            plan: TrackPlan::new([receiver_id]),
         });
         let track = core.execution.runtime.track_handle(publication).unwrap();
         let branch = core
@@ -487,7 +487,7 @@ impl FabricRtpFixture {
             .unwrap();
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([connection])),
+            plan: TrackPlan::new([connection]),
         });
         let branch = self
             .execution
@@ -508,10 +508,10 @@ impl FabricRtpFixture {
         let connection = self.execution.registry.connection_id(receiver).unwrap();
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan {
+            plan: TrackPlan {
                 receiver_changes: vec![crate::shard_update::ReceiverChange::Withdraw(connection)],
                 ..TrackPlan::default()
-            }),
+            },
         });
         assert!(!self.execution.quic_rtp_branch_live(branch, receiver));
     }
@@ -652,9 +652,10 @@ impl FabricRtpFixture {
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
+        let receiver = self.receiver().connection_id;
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: old,
-            plan: None,
+            plan: TrackPlan::withdraw([receiver]),
         });
         self.execution
             .apply_lifecycle_op(&ShardUpdateOp::RemoveTrackRuntime {
@@ -665,7 +666,6 @@ impl FabricRtpFixture {
             .runtime
             .install_track(publication, Some(self.publisher));
         let publisher = self.publisher().connection_id;
-        let receiver = self.receiver().connection_id;
         assert!(self.execution.apply_participant_effect(
             publisher,
             crate::participant::ParticipantEffect::TrackPublished {
@@ -674,7 +674,7 @@ impl FabricRtpFixture {
         ));
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver])),
+            plan: TrackPlan::new([receiver]),
         });
         let source = self
             .execution
@@ -874,7 +874,7 @@ impl FabricRtpFixture {
         ));
         self.execution.apply_plan(&TrackPlanUpdate {
             publication_id: track.id(),
-            plan: Some(TrackPlan::new([connection])),
+            plan: TrackPlan::new([connection]),
         });
         assert!(self.execution.apply_participant_effect(
             connection,
@@ -1090,7 +1090,7 @@ fn packet(sequence: u32) -> OwnedPacket {
     .unwrap()
 }
 
-fn register_quic_rtp_owner(
+pub(super) fn register_quic_rtp_owner(
     execution: &mut ShardExecution,
     slot: u32,
 ) -> (ConnectionId, ParticipantHandle, std::num::NonZeroU64) {
@@ -1170,7 +1170,7 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             };
             core.execution.apply_plan(&TrackPlanUpdate {
                 publication_id: publication,
-                plan: Some(TrackPlan::new(destinations.iter().map(|&(id, _, _)| id))),
+                plan: TrackPlan::new(destinations.iter().map(|&(id, _, _)| id)),
             });
             let source = core
                 .execution
@@ -1412,7 +1412,7 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         assert!(core.execution.publisher_interests.is_empty());
         core.execution.apply_plan(&TrackPlanUpdate {
             publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id])),
+            plan: TrackPlan::new([receiver_id]),
         });
         let branch = core
             .install_quic_rtp_branch(receiver, publication, emission(rx), None)
@@ -1903,7 +1903,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
     let track = execution.runtime.install_track(publication, None);
     execution.apply_plan(&TrackPlanUpdate {
         publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id, replacement_id])),
+        plan: TrackPlan::new([receiver_id, replacement_id]),
     });
     let binding = WorkerMediaRelation {
         destination: shard,
@@ -2166,7 +2166,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
         .install_track(publication_id, Some(publisher));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
-        plan: Some(TrackPlan::new([left_id, right_id])),
+        plan: TrackPlan::new([left_id, right_id]),
     });
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
     let source = execution
@@ -2227,7 +2227,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
     ));
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
-        plan: None,
+        plan: TrackPlan::withdraw([left_id, right_id]),
     });
     assert!(!execution.runtime.request_fabric_refresh(
         left_branch,
@@ -2382,7 +2382,7 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
     );
     let install_plan = TrackPlanUpdate {
         publication_id,
-        plan: Some(TrackPlan::new([receiver_id])),
+        plan: TrackPlan::new([receiver_id]),
     };
     execution.apply_plan(&install_plan);
     assert!(
@@ -2414,7 +2414,7 @@ fn exact_installed_plan_and_endpoint_incarnations_fence_local_candidate_handoff(
     );
     execution.apply_plan(&TrackPlanUpdate {
         publication_id,
-        plan: None,
+        plan: TrackPlan::withdraw([receiver_id]),
     });
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),

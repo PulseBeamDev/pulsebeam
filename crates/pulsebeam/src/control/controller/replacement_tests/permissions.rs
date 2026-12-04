@@ -435,7 +435,6 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         forwarded.extend(update.plans.iter().filter_map(|entry| {
             entry
                 .plan
-                .as_ref()?
                 .receiver_changes
                 .contains(&crate::shard_update::ReceiverChange::Install(
                     listener_connection,

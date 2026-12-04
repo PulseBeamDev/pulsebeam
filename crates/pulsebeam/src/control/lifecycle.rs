@@ -152,7 +152,7 @@ impl TrackLifecycleStager {
             .push(TrackLifecycleOperation::LinkEndpoint(change));
     }
 
-    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: Option<TrackPlan>) {
+    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: TrackPlan) {
         self.operations.push(TrackLifecycleOperation::Plan {
             shard,
             update: TrackPlanUpdate {
@@ -1307,9 +1307,10 @@ impl TrackLifecycle {
             self.placements.entry((identity, shard)).or_default();
         }
 
+        let mut receiver_changes = self.receiver_changes(identity, &desired);
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
-        self.reconcile_remote_residency(identity, &desired, &mut stager);
-        self.stage_active_views(identity, &desired, &mut stager);
+        self.reconcile_remote_residency(identity, &desired, &mut receiver_changes, &mut stager);
+        self.stage_active_views(identity, &desired, receiver_changes, &mut stager);
         self.release_unused_destinations(identity, &desired);
 
         self.candidates.insert(identity, desired.candidates);
@@ -1575,6 +1576,7 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
+        receiver_changes: &mut HashMap<ShardId, Vec<ReceiverChange>>,
         stager: &mut TrackLifecycleStager,
     ) {
         let candidate_shards = desired.candidate_remote_shards();
@@ -1586,7 +1588,8 @@ impl TrackLifecycle {
             let should_be_resident = candidate_shards.contains(&shard);
             let active = active_shards.contains(&shard);
             if destination.resident && !should_be_resident {
-                self.stage_shard_withdrawal(identity, shard, destination, stager);
+                let changes = receiver_changes.remove(&shard).unwrap_or_default();
+                self.stage_shard_withdrawal(identity, shard, destination, changes, stager);
                 self.clear_destination_state(identity, shard);
                 continue;
             }
@@ -1689,10 +1692,10 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
+        mut receiver_changes: HashMap<ShardId, Vec<ReceiverChange>>,
         stager: &mut TrackLifecycleStager,
     ) {
         let active = desired.active_remote_shards();
-        let mut receiver_changes = self.receiver_changes(identity, desired);
         let feedback = desired.origin.and_then(|origin| {
             self.stage_origin_view(
                 identity,
@@ -1776,20 +1779,23 @@ impl TrackLifecycle {
         }
     }
 
+    fn held_receivers(&self, identity: TrackAncestry) -> BTreeSet<(ShardId, ConnectionId)> {
+        let locations = self.locations.get(&identity);
+        self.bindings
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .filter_map(|subscriber| locations?.get(subscriber))
+            .map(|location| (location.shard, location.connection))
+            .collect()
+    }
+
     fn receiver_changes(
         &self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
     ) -> HashMap<ShardId, Vec<ReceiverChange>> {
-        let previous_locations = self.locations.get(&identity);
-        let previous: BTreeSet<_> = self
-            .bindings
-            .get(&identity)
-            .into_iter()
-            .flatten()
-            .filter_map(|subscriber| previous_locations?.get(subscriber))
-            .map(|location| (location.shard, location.connection))
-            .collect();
+        let previous = self.held_receivers(identity);
         let next: BTreeSet<_> = desired
             .bindings
             .iter()
@@ -1825,7 +1831,7 @@ impl TrackLifecycle {
             receiver_changes: runtime.receiver_changes,
             remote_demand_change: runtime.remote_demand_change,
         };
-        stager.plan(runtime.shard, runtime.publication_id, Some(plan));
+        stager.plan(runtime.shard, runtime.publication_id, plan);
     }
 
     fn stage_shard_withdrawal(
@@ -1833,10 +1839,25 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         shard: ShardId,
         destination: TrackDestination,
+        receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
     ) {
         debug_assert!(destination.resident);
-        stager.plan(shard, identity.publication_id, None);
+        debug_assert!(
+            receiver_changes
+                .iter()
+                .all(|change| matches!(change, ReceiverChange::Withdraw(_)))
+        );
+        if !receiver_changes.is_empty() || destination.remote_receiver_demand {
+            stager.plan(
+                shard,
+                identity.publication_id,
+                TrackPlan {
+                    receiver_changes,
+                    remote_demand_change: destination.remote_receiver_demand.then_some(false),
+                },
+            );
+        }
         if destination.wan_transit {
             stager.update(
                 shard,
@@ -1909,6 +1930,7 @@ impl TrackLifecycle {
         registry: &RoomRegistry,
         stager: &mut TrackLifecycleStager,
     ) {
+        let held_receivers = self.held_receivers(identity);
         let locations = self.locations.remove(&identity).unwrap_or_default();
         let bindings = self.bindings.remove(&identity).unwrap_or_default();
         let candidates = self.candidates.remove(&identity).unwrap_or_default();
@@ -1981,9 +2003,17 @@ impl TrackLifecycle {
             .collect::<Vec<_>>();
         placements.sort_by_key(|(shard, _)| shard.index());
 
+        let mut receiver_changes: HashMap<_, Vec<_>> = HashMap::new();
+        for (shard, connection) in held_receivers {
+            receiver_changes
+                .entry(shard)
+                .or_default()
+                .push(ReceiverChange::Withdraw(connection));
+        }
         for (shard, destination) in placements {
             if destination.resident {
-                self.stage_shard_withdrawal(identity, shard, destination, stager);
+                let changes = receiver_changes.remove(&shard).unwrap_or_default();
+                self.stage_shard_withdrawal(identity, shard, destination, changes, stager);
             } else {
                 debug_assert!(
                     destination.link_endpoint.is_none() && destination.worker_interest.is_none(),
@@ -2155,7 +2185,7 @@ mod tests {
         InsertRuntime,
         RemoveRuntime,
         PlanSet,
-        PlanClear,
+        WithdrawReceivers,
     }
 
     fn room(seed: u8) -> ProjectRoomKey {
@@ -2257,11 +2287,7 @@ mod tests {
                     });
                 }
                 TrackLifecycleOperation::Plan { update, .. } => {
-                    kinds.push(if update.plan.is_some() {
-                        OpKind::PlanSet
-                    } else {
-                        OpKind::PlanClear
-                    })
+                    kinds.push(receiver_update_kind(&update.plan))
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
                 TrackLifecycleOperation::Update { op, .. } => match op {
@@ -2303,11 +2329,7 @@ mod tests {
                     update,
                     ..
                 } if *held == shard => {
-                    kinds.push(if update.plan.is_some() {
-                        OpKind::PlanSet
-                    } else {
-                        OpKind::PlanClear
-                    });
+                    kinds.push(receiver_update_kind(&update.plan));
                 }
                 TrackLifecycleOperation::LinkEndpoint(change) if change.shard() == shard => {
                     kinds.push(endpoint_kind(*change))
@@ -2330,10 +2352,21 @@ mod tests {
         kinds
     }
 
-    fn plan_updates_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-    ) -> Vec<(PublicationKey, bool)> {
+    fn receiver_update_kind(plan: &TrackPlan) -> OpKind {
+        if plan.remote_demand_change == Some(false)
+            || !plan.receiver_changes.is_empty()
+                && plan
+                    .receiver_changes
+                    .iter()
+                    .all(|change| matches!(change, ReceiverChange::Withdraw(_)))
+        {
+            OpKind::WithdrawReceivers
+        } else {
+            OpKind::PlanSet
+        }
+    }
+
+    fn plan_updates_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Vec<PublicationKey> {
         let shard = ShardId::new(shard);
         outcome
             .operations
@@ -2343,7 +2376,7 @@ mod tests {
                     shard: held,
                     update,
                     ..
-                } if *held == shard => Some((update.publication_id, update.plan.is_some())),
+                } if *held == shard => Some(update.publication_id),
                 _ => None,
             })
             .collect()
@@ -2712,7 +2745,7 @@ mod tests {
                 .iter()
                 .any(|operation| matches!(operation,
             TrackLifecycleOperation::Plan { update, .. }
-            if update.plan.as_ref().is_some_and(|plan| !plan.receiver_changes.is_empty())))
+            if !update.plan.receiver_changes.is_empty()))
         );
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
@@ -2751,7 +2784,7 @@ mod tests {
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert!(operations_on(&outcome, 1).contains(&OpKind::InsertRuntime));
-        assert!(plan_updates_on(&outcome, 1).contains(&(identity.publication_id, true)));
+        assert!(plan_updates_on(&outcome, 1).contains(&identity.publication_id));
         assert_eq!(lifecycle.placements.len(), 2);
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -2787,10 +2820,7 @@ mod tests {
             operations_on(&outcome, 1),
             vec![OpKind::Subscribed, OpKind::InsertRuntime, OpKind::PlanSet,]
         );
-        assert_eq!(
-            plan_updates_on(&outcome, 1),
-            vec![(identity.publication_id, true)]
-        );
+        assert_eq!(plan_updates_on(&outcome, 1), vec![identity.publication_id]);
         let demand_changes = |outcome: &TrackLifecycleOutcome| -> Vec<_> {
             outcome
                 .operations
@@ -2800,7 +2830,7 @@ mod tests {
                         if *shard == ShardId::new(0)
                             && update.publication_id == identity.publication_id =>
                     {
-                        update.plan.as_ref()?.remote_demand_change
+                        update.plan.remote_demand_change
                     }
                     _ => None,
                 })
@@ -2981,7 +3011,7 @@ mod tests {
                 OpKind::Unsubscribed,
                 OpKind::WithdrawWorkerMedia,
                 OpKind::InsertRuntime,
-                OpKind::PlanSet,
+                OpKind::WithdrawReceivers,
             ]
         );
         assert_internal_invariants(&lifecycle, &registry);
@@ -3156,7 +3186,8 @@ mod tests {
                 .contains_key(&(identity, ShardId::new(1)))
         );
         assert!(lifecycle.candidates[&identity].is_empty());
-        assert!(plan_updates_on(&outcome, 1).contains(&(remote_track_id, false)));
+        assert!(!plan_updates_on(&outcome, 1).contains(&remote_track_id));
+        assert!(operations_on(&outcome, 1).contains(&OpKind::RemoveRuntime));
         assert_internal_invariants(&lifecycle, &registry);
         assert!(
             lifecycle
@@ -3296,11 +3327,16 @@ mod tests {
             vec![
                 OpKind::Unsubscribed,
                 OpKind::CandidateRemoved,
-                OpKind::PlanClear,
+                OpKind::WithdrawReceivers,
                 OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
         );
+        let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
+        assert!(outcome.operations.iter().any(|op| matches!(op,
+            TrackLifecycleOperation::Plan { shard, update } if *shard == ShardId::new(1)
+                && update.publication_id == identity.publication_id
+                && update.plan.receiver_changes == [ReceiverChange::Withdraw(receiver)])));
         assert!(
             !lifecycle
                 .placements
@@ -4083,9 +4119,9 @@ mod tests {
             .iter()
             .position(|kind| *kind == OpKind::Unpublished)
             .unwrap();
-        let plan_clear = origin_ops
+        let withdraw = origin_ops
             .iter()
-            .position(|kind| *kind == OpKind::PlanClear)
+            .position(|kind| *kind == OpKind::WithdrawReceivers)
             .unwrap();
         let runtime_remove = origin_ops
             .iter()
@@ -4094,14 +4130,14 @@ mod tests {
 
         assert!(unsubscribed < candidate_removed);
         assert!(candidate_removed < unpublished);
-        assert!(unpublished < plan_clear);
-        assert!(plan_clear < runtime_remove);
+        assert!(unpublished < withdraw);
+        assert!(withdraw < runtime_remove);
         if origin.link_endpoint.is_some() {
             let retire = origin_ops
                 .iter()
                 .position(|kind| *kind == OpKind::RetireRoute)
                 .unwrap();
-            assert!(plan_clear < retire && retire < runtime_remove);
+            assert!(withdraw < retire && retire < runtime_remove);
         }
         assert!(!lifecycle.topology.contains(identity));
         assert!(lifecycle.placements.is_empty());
@@ -4147,7 +4183,7 @@ mod tests {
             vec![
                 OpKind::Unsubscribed,
                 OpKind::CandidateRemoved,
-                OpKind::PlanClear,
+                OpKind::WithdrawReceivers,
                 OpKind::WithdrawWorkerMedia,
                 OpKind::RemoveRuntime,
             ]
@@ -4608,7 +4644,7 @@ mod tests {
         let ops = operations_on(&outcome, 1);
         let clear = ops
             .iter()
-            .position(|kind| *kind == OpKind::PlanClear)
+            .position(|kind| *kind == OpKind::WithdrawReceivers)
             .unwrap();
         let retire = ops
             .iter()
@@ -4650,10 +4686,7 @@ mod tests {
             });
 
         assert_eq!(effect_track_id, Some(identity.publication_id));
-        assert_eq!(
-            plan_updates_on(&outcome, 1),
-            vec![(identity.publication_id, true)]
-        );
+        assert_eq!(plan_updates_on(&outcome, 1), vec![identity.publication_id]);
     }
 
     #[test]
