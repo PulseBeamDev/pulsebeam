@@ -2243,10 +2243,12 @@ impl ShardRuntime {
         publication: crate::entity::PublicationKey,
         enabled: bool,
     ) {
-        let Some(track) = self
-            .track_handle(publication)
-            .and_then(|handle| self.tracks.get_mut(handle))
-        else {
+        let handle = match self.track_handle(publication) {
+            Some(handle) => handle,
+            None if enabled => self.install_track(publication, None),
+            None => return,
+        };
+        let Some(track) = self.tracks.get_mut(handle) else {
             return;
         };
         if track.origin.is_some() || track.wan_transit == enabled {

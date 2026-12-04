@@ -1780,7 +1780,7 @@ impl TrackLifecycle {
                 active.contains(&shard)
             );
 
-            if !destination.resident {
+            if !destination.resident && desired.transit != Some(shard) {
                 stager.install_publication(
                     shard,
                     identity.publication_id,
@@ -2809,6 +2809,10 @@ mod tests {
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }
+                | TrackLifecycleOperation::Update {
+                    op: ShardUpdateOp::InsertTrackRuntime { .. },
+                    ..
+                }
         )));
         let retired = lifecycle
             .set_wan_transit(room(1), publication, upstream, None, &registry, now)
@@ -3703,7 +3707,7 @@ mod tests {
         let peer = control.reserve_network_id().unwrap();
         let now = Instant::now();
         let mut lifecycle = TrackLifecycle::new();
-        lifecycle
+        let offered = lifecycle
             .reconcile_routed_ingress(
                 track.clone(),
                 peer,
@@ -3713,6 +3717,8 @@ mod tests {
                 now,
             )
             .unwrap();
+        assert!(forward_install_on(&offered, 0).is_some());
+        assert!(!op_kinds(&offered).contains(&OpKind::InsertRuntime));
         assert!(
             lifecycle
                 .source_for_connection(room, one, publication, &registry)

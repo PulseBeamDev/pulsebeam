@@ -61,7 +61,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
 }
 
 #[test]
-fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
+fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
     use crate::shard::updates::ShardUpdateApplication;
@@ -339,6 +339,49 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(delayed.try_recv(), Ok(None));
     assert_eq!(retired.try_recv(), Ok(target.attempt));
+
+    let transit = LinkRouteSpec {
+        attempt: LinkRouteAttempt { shard, serial: 2 },
+        publication: ConnectionId::new().fixture_publication(TrackKind::Audio, "transit-only"),
+        ..target
+    };
+    writer.stage(
+        6,
+        ShardUpdateOp::SetWanTransit {
+            publication: transit.publication,
+            enabled: true,
+        },
+    );
+    let mut transit_route = writer.stage_link_route_install(6, transit);
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    let track = execution.runtime.track_handle(transit.publication).unwrap();
+    assert!(execution.runtime.source_origin(track).is_none());
+    let destination = transit_route.try_recv().unwrap().address;
+    assert!(
+        execution
+            .runtime
+            .network_fabric_source(destination)
+            .is_none()
+    );
+    assert!(execution.runtime.receivers(track).is_empty());
+
+    let (transit_binding, _) = link
+        .bind_receive(association, &[(port, DeliveryTag::from_raw(1))])
+        .unwrap();
+    let child = LiveNetworkChild {
+        destination,
+        publication: transit.publication,
+        ..child
+    };
+    let mut installed = writer.stage_live_network_child(
+        7,
+        child,
+        link.receive_port_cutoff(transit_binding, port).unwrap(),
+    );
+    writer.publish().unwrap();
+    assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(installed.try_recv(), Ok(Some(child)));
 }
 
 #[derive(Clone, Copy)]

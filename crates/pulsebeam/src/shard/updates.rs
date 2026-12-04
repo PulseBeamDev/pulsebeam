@@ -397,11 +397,12 @@ enum LifecyclePhase {
 
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
-        ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
+        ShardUpdateOp::InsertTrackRuntime { .. }
+        | ShardUpdateOp::SetWanTransit { enabled: true, .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::ExpectLocalFeedback { .. }
         | ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)
-        | ShardUpdateOp::SetWanTransit { .. }
+        | ShardUpdateOp::SetWanTransit { enabled: false, .. }
         | ShardUpdateOp::InstallOrderedWorkerReceiver(_)
         | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }

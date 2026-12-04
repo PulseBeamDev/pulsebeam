@@ -16,7 +16,7 @@ WITNESSES = (
     "shard::core::wrong_owner_tests::compiled_network_reverse_overrides_the_local_reverse_route",
     "shard::core::fabric_tests::exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff",
     "shard::core::fabric_tests::shard_data_notice_admits_only_current_exact_receivers",
-    "shard::core::fabric_tests::wan_child_receipt_requires_receiver_membership_and_exact_window",
+    "shard::core::fabric_tests::wan_child_receipt_requires_membership_or_transit_and_exact_window",
     "control::link::tests::late_installation_ack_cannot_resurrect_a_retired_destination",
     "control::link::tests::route_binding_retires_only_after_destination_cutoff_and_fences_queued_work",
     "control::link::simulation::udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries",
