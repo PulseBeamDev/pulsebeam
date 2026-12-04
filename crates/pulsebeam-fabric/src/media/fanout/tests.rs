@@ -846,38 +846,84 @@ fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
     let second = Subscriber::allocate();
     let first_branch = source.install_branch(first, data).unwrap();
     let second_branch = source.install_branch(second, data).unwrap();
-    source.install_branch(local, data).unwrap();
+    let local_branch = source.install_branch(local, data).unwrap();
     source.attach_ordered_projection(first.space());
     source.attach_ordered_projection(second.space());
     let now = Instant::now();
     let expires = now + Duration::from_millis(120);
     let unit = DataExpectation {
-        unit_seq: 6,
-        fragment_count: 1,
+        unit_seq: 3,
+        fragment_count: 2,
     };
     let incarnation = NonZeroU64::MIN;
+    let token = |byte, generation| ReceiverObligation {
+        receiver: crate::media::reliable::WireReceiverToken([byte; 16]),
+        generation,
+    };
+    let (one, two) = (token(1, incarnation), token(2, incarnation));
+    assert!(source.register_ordered_receiver(first_branch, first, one));
+    assert!(source.register_ordered_receiver(second_branch, second, two));
     assert_eq!(
         source.accept_data_expectation_until(now, Some(expires), unit, |_, receiver| {
             (local == receiver).then_some(incarnation)
         }),
         Ok(ExpectationAdmission::First)
     );
-    for selected in [first, second] {
+    for (selected, member) in [(first, one), (second, two)] {
         assert_eq!(
-            source.project_data_expectation(selected.space(), now, expires, unit, |_, receiver| {
-                assert_eq!(receiver, selected);
-                Some(incarnation)
-            }),
+            source.project_data_expectation(selected.space(), now, expires, unit, &[member]),
             Ok(ExpectationAdmission::First)
         );
     }
     let late = first.space().bind_generation(1);
-    source.install_branch(late, data).unwrap();
+    let late_branch = source.install_branch(late, data).unwrap();
+    let late_generation = NonZeroU64::MAX;
+    assert!(source.register_ordered_receiver(late_branch, late, token(3, late_generation)));
     assert_eq!(
-        source.project_data_expectation(first.space(), now, expires, unit, |_, _| panic!(
-            "replay resnapshotted"
-        )),
+        source.project_data_expectation(first.space(), now, expires, unit, &[one]),
         Ok(ExpectationAdmission::Replay)
+    );
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Data,
+            marker: true,
+            sequence: 0,
+            timestamp: 3,
+        },
+        &[],
+        Box::<[u8]>::from(R4.as_slice()),
+    )
+    .unwrap();
+    source.publish(now, now, 0, packet, None).unwrap();
+    for (branch, receiver) in [
+        (first_branch, first),
+        (second_branch, second),
+        (local_branch, local),
+    ] {
+        let handoff = source.admit_data(
+            now,
+            branch,
+            receiver,
+            Some(incarnation),
+            |_| true,
+            |_, packet, _| {
+                assert_eq!(packet.payload(), R4);
+                true
+            },
+        );
+        assert!(handoff.is_some_and(|handoff| handoff.written));
+    }
+    assert!(
+        source
+            .admit_data(
+                now,
+                late_branch,
+                late,
+                Some(late_generation),
+                |_| true,
+                |_, _, _| -> bool { panic!("late receiver got old data") }
+            )
+            .is_none()
     );
     for selected in [second, first] {
         assert_eq!(

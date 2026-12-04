@@ -469,6 +469,7 @@ struct Branch {
     destination: Subscriber,
     admissions: LiveAdmissions,
     repairs: Option<Box<Repairs>>,
+    ordered_receiver: Option<ReceiverObligation>,
     queue: Cursor<Queued>,
     live_ready_pending: bool,
     filter: Option<Box<FilteredBranch>>,
@@ -508,6 +509,7 @@ impl Branch {
             destination,
             admissions: LiveAdmissions::default(),
             repairs: None,
+            ordered_receiver: None,
             queue: Cursor::new(QUEUE_PACKETS),
             live_ready_pending: false,
             qualified_whole,
@@ -817,16 +819,43 @@ impl SourceFanout {
         self.ordered_projections.remove(&space);
     }
 
-    /// Install only the currently authorized projection of the publisher's
-    /// frozen cohort. This does not admit a new source unit.
+    pub fn register_ordered_receiver(
+        &mut self,
+        handle: FabricBranchHandle,
+        destination: Subscriber,
+        receiver: ReceiverObligation,
+    ) -> bool {
+        if !self.ordered_projections.contains_key(&destination.space())
+            || !self.authorizes(handle, destination)
+        {
+            return false;
+        }
+        let Some(branch) = self.branches.get_mut(handle) else {
+            return false;
+        };
+        if branch
+            .ordered_receiver
+            .is_some_and(|current| current != receiver && current.generation >= receiver.generation)
+        {
+            return false;
+        }
+        branch.ordered_receiver = Some(receiver);
+        true
+    }
+
+    /// Install only the currently registered projection of the publisher's
+    /// frozen cohort. Endpoint handoff still requires a current lease.
     pub fn project_data_expectation(
         &mut self,
         space: SubscriberSpace,
         now: Instant,
         expires: Instant,
         unit: DataExpectation,
-        mut eligible: impl FnMut(FabricBranchHandle, Subscriber) -> Option<NonZeroU64>,
+        receivers: &[ReceiverObligation],
     ) -> Result<ExpectationAdmission, ExpectationError> {
+        if receivers.is_empty() || receivers.len() > MAX_BRANCHES {
+            return Err(ExpectationError::Capacity);
+        }
         let projection = self
             .ordered_projections
             .get_mut(&space)
@@ -843,7 +872,10 @@ impl SourceFanout {
                     if dest.space() != space {
                         return None;
                     }
-                    Some(((key, dest), eligible(key, dest)?))
+                    let receiver = branch.ordered_receiver?;
+                    receivers
+                        .contains(&receiver)
+                        .then_some(((key, dest), receiver.generation))
                 })
             },
             Vec::new,
