@@ -2,6 +2,7 @@ import { DataEvent } from "@pulsebeam/react";
 import {
   Audio,
   Data,
+  LogLevel,
   usePublish,
   useSubscribe,
   Video,
@@ -9,6 +10,7 @@ import {
   useCapture,
   type Agent,
   type AgentConfig,
+  type ErrorCode,
   type PlaybackError,
   type VideoCaptureSettings,
 } from "@pulsebeam/react";
@@ -16,7 +18,7 @@ import {
 const config: AgentConfig = {
   endpoint: "https://pulsebeam.example",
   token: "opaque-token",
-  logLevel: "warn",
+  logLevel: LogLevel.Warn,
 };
 const agent: Agent = useAgent(config);
 const capture = useCapture("device", { video: true, audio: false });
@@ -68,7 +70,7 @@ Video({
     agent.room("selected-room").participant("alice").video("camera"),
   ),
   onPlaybackError: (failure: PlaybackError) => {
-    const code: string = failure.error.code;
+    const code: ErrorCode = failure.error.code;
     void code;
   },
 });

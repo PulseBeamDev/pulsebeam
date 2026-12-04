@@ -52,10 +52,10 @@ type Equal<A, B> =
 export type StrictBoundaries = [
   Assert<NoAny<AgentState>>,
   Assert<NoAny<AgentStatus>>,
-  Assert<"idle" extends AgentStatus ? true : false>,
-  Assert<"permission-denied" extends ErrorCode ? true : false>,
+  Assert<AgentStatus extends number ? true : false>,
   Assert<NoAny<ErrorInfo>>,
   Assert<NoAny<ErrorCode>>,
+  Assert<ErrorCode extends number ? true : false>,
   Assert<NoAny<PublicationState>>,
   Assert<Equal<PublicationState["observationRevision"], bigint>>,
   Assert<Equal<PublicationState["kind"], MediaKind>>,

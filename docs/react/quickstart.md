@@ -110,10 +110,10 @@ running. Unmount the component to release both the Agent and capture.
 Open your app in two tabs with different participant tokens for the same
 `demo` room. In both tabs, click **Join room** and **Enable camera and microphone**.
 Enter the other tab's application participant ID (the one your backend used to
-sign its token), then click **Show participant**. The connection should reach
-`joined`, capture should be `active`, and each tab should show the other's video
-and play their audio. Use headphones to avoid feedback. If your browser blocks
-audio, add a [playback retry button](/react/guides#remote-audio-and-autoplay).
+sign its token), then click **Show participant**. Both tabs should show
+**Connection: connected** and **Capture: active**, and each tab should show the
+other's video and play their audio. Use headphones to avoid feedback. If your
+browser blocks audio, add a [playback retry button](/react/guides#remote-audio-and-autoplay).
 
 ## Add a roster when you need discovery
 

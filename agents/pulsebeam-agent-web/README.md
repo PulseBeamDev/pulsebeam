@@ -6,11 +6,9 @@ React applications should use [`@pulsebeam/react`](../react/README.md), whose
 hooks own these lifetimes. Use matching SDK and server artifacts. Compatibility
 with a released package/server pair is not qualified here.
 
-The upcoming TypeScript bindings emit symbolic flat enums as kebab-case
-strings, such as `AgentStatus.Joined === "joined"` and
-`ErrorCode.NotReady === "not-ready"`. Use named constants in comparisons
-and consume status values directly rather than reverse-indexing enums. Numeric
-enums, tagged event kinds and Rust wire tags are unchanged.
+Compare status and error codes with SDK enum members such as
+`AgentStatus.Joined` and `ErrorCode.NotReady`. Use your own labels when
+showing a status to users.
 
 ## Create and connect
 

@@ -308,7 +308,7 @@ assert.match(document.body.textContent!, /admitted-alice \(you\)/);
 assert.match(document.querySelector("header")!.textContent!, /admitted-alice/);
 assert.match(
   document.querySelector("header")!.textContent!,
-  /Room admitted-room/,
+  /Room admitted-room · connected/,
 );
 await flush(() => sdk.changeAgent({ room: "selected-room" }));
 await flush(() => sdk.changeMedia());
@@ -355,7 +355,10 @@ await click("Next page");
 await flush(() => {
   activeWatch().change({
     status: WatchStatus.Failed,
-    error: { code: 0, message: "Catalog cursor expired" },
+    error: {
+      code: ErrorCode.InvalidArgument,
+      message: "Catalog cursor expired",
+    },
     participants: undefined,
     hasMore: undefined,
     nextCursor: undefined,

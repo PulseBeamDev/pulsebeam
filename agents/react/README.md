@@ -93,9 +93,8 @@ return the SDK's typed owners once committed. A null target releases ownership;
 a null publication source only withdraws input. Read revisioned `state()`
 snapshots directly in render; React observes and closes its update cursors.
 See [operation outcomes and error ownership](../../docs/react/reference.md#operation-outcomes).
-The upcoming bindings render symbolic statuses such as `joined` directly.
-Keep comparisons against constants like `AgentStatus.Joined` and avoid reverse
-indexing; see [TypeScript enum values](../../docs/react/reference.md#typescript-enum-values).
+Compare statuses with SDK members like `AgentStatus.Joined` and choose your
+own display labels. See [TypeScript enum values](../../docs/react/reference.md#typescript-enum-values).
 
 React creates Agents through `useAgent`, with no `createAgent` export or
 advanced escape hatch. Non-React applications use caller-owned `new Agent(config)`

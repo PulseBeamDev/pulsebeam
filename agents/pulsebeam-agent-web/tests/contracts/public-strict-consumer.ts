@@ -4,6 +4,8 @@ import {
   Catalog,
   DataDelivery,
   DataEvent,
+  LogLevel,
+  VideoCodec,
   VideoSource,
   WatchStatus,
   type AgentConfig,
@@ -17,11 +19,11 @@ import {
 const config: AgentConfig = {
   endpoint: "https://media.example",
   token: "opaque",
-  logLevel: "info",
+  logLevel: LogLevel.Info,
 };
 const agent = new Agent(config);
 const status: AgentStatus = agent.state().status;
-const connected = status === "joined";
+const connected = status === AgentStatus.Joined;
 const observationRevision: bigint = agent.state().observationRevision;
 const admittedParticipant: string | undefined = agent.state().participantId;
 agent.join("demo");
@@ -53,7 +55,10 @@ const cursor: Uint8Array | undefined = page.nextCursor;
 const local = agent.video("camera");
 declare const media: MediaStreamTrack;
 const source = VideoSource.fromTrack(media);
-const publication = local.publish({ enabled: true, codec: "h264" });
+const publication = local.publish({
+  enabled: true,
+  codec: VideoCodec.H264,
+});
 const input = source.pipeTo(publication);
 publication.configure({ enabled: false });
 const remote = room.participant("peer");

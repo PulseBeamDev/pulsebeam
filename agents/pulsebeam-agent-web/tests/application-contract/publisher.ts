@@ -1,6 +1,7 @@
 import {
   AgentError,
   ErrorCode,
+  VideoCodec,
   VideoSource,
   type Agent,
   type AudioSource,
@@ -20,7 +21,7 @@ export async function publishWithSwap(
 ) {
   const publication = agent
     .video("camera")
-    .publish({ enabled: true, codec: "h264" });
+    .publish({ enabled: true, codec: VideoCodec.H264 });
   try {
     const first = VideoSource.fromTrack(firstTrack);
     try {
@@ -69,7 +70,7 @@ export function rejectCodecChange(publication: VideoPublication) {
   if (!mimeType) throw new Error("expected an admitted video format");
   let rejected = false;
   try {
-    publication.configure({ enabled: false, codec: "av1" });
+    publication.configure({ enabled: false, codec: VideoCodec.Av1 });
   } catch (error) {
     if (
       !AgentError.Operation.instanceOf(error) ||

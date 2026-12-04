@@ -36,6 +36,15 @@ import { useChat } from "@/hooks/chat";
 import { reactionEmojis, useReaction } from "@/hooks/reaction";
 import { useVideoLayout } from "@/hooks/video-layout";
 
+const CONNECTION_LABEL: Record<AgentStatus, string> = {
+  [AgentStatus.Idle]: "idle",
+  [AgentStatus.Joining]: "joining",
+  [AgentStatus.Joined]: "connected",
+  [AgentStatus.Recovering]: "recovering",
+  [AgentStatus.Failed]: "failed",
+  [AgentStatus.Closed]: "closed",
+};
+
 export function Room({
   token,
   endpoint,
@@ -61,8 +70,7 @@ export function Room({
   } = displayCapture;
   const agentState = agent.state();
   const { room: admittedRoom, participantId } = agentState;
-  const connection =
-    agentState.status === AgentStatus.Joined ? "connected" : agentState.status;
+  const connected = agentState.status === AgentStatus.Joined;
   const Camera = agent.video("camera");
   const Microphone = agent.audio("microphone");
   const Screen = agent.video("screen");
@@ -232,7 +240,7 @@ export function Room({
         >
           <Chip
             size="small"
-            color={connection === "connected" ? "success" : "warning"}
+            color={connected ? "success" : "warning"}
             label={participantId ?? "Joining…"}
             className="max-w-24 sm:max-w-65"
           />
@@ -242,7 +250,7 @@ export function Room({
             sx={{ display: { xs: "none", sm: "block" } }}
           >
             {admittedRoom ? `Room ${admittedRoom} · ` : ""}
-            {connection}
+            {CONNECTION_LABEL[agentState.status]}
           </Typography>
         </Stack>
         <Stack

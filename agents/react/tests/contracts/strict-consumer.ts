@@ -1,4 +1,10 @@
-import { DataDelivery, DataEvent, VideoCodec } from "@pulsebeam/react";
+import {
+  AgentStatus,
+  DataDelivery,
+  DataEvent,
+  LogLevel,
+  VideoCodec,
+} from "@pulsebeam/react";
 import {
   Audio,
   Data,
@@ -54,7 +60,7 @@ import { useMediaDevices } from "@pulsebeam/react";
 const config: AgentConfig = {
   endpoint: "https://pulsebeam.example",
   token: "opaque-token",
-  logLevel: "info",
+  logLevel: LogLevel.Info,
 };
 const agent: Agent = useAgent(config);
 // Check identity in both directions, not just assignability to a narrowed facade.
@@ -68,7 +74,7 @@ const actualAgent: WebAgent = agent;
 actualAgent.join("explicit-room");
 actualAgent.leave();
 actualAgent.renew("replacement-token");
-const agentIsIdle: boolean = actualAgent.state().status === "idle";
+const agentIsIdle: boolean = actualAgent.state().status === AgentStatus.Idle;
 void agentIsIdle;
 type WatchIdentity = Expect<
   Equal<ReturnType<typeof useWatch>, WebCatalog | null>
@@ -82,7 +88,7 @@ const absentWatch: WebCatalog | null = useWatch(null);
 void [watch, absentWatch];
 declare const videoSource: VideoSource;
 declare const audioSource: AudioSource;
-const videoOptions = { enabled: true, codec: "h264" } as const;
+const videoOptions = { enabled: true, codec: VideoCodec.H264 };
 const videoPublication = usePublish(
   actualAgent.video("video"),
   videoSource,

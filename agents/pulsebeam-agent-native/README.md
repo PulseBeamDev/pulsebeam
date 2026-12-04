@@ -26,11 +26,9 @@ python -c 'from pulsebeam_agent import pulsebeam_agent_native as native; print(n
 
 The commands print the generated Agent class, confirming that the package and native library load. They do not establish a session. Use an application-issued session endpoint and participant token to connect; applications must keep signing secrets on their backend. The Node namespaces are `@pulsebeam/agent/core` and `@pulsebeam/agent/native`; Python uses `pulsebeam_agent.pulsebeam_agent_core` and `pulsebeam_agent.pulsebeam_agent_native`.
 
-The upcoming TypeScript bindings use kebab-case strings for symbolic flat
-enums, such as `AgentStatus.Joined` (`"joined"`) and `ErrorCode.NotReady`
-(`"not-ready"`). Compare with generated constants instead of reverse-indexing
-an enum. This preserves tagged event kinds, numeric enums, Rust wire tags and
-shared type identity: use the shared Core `VideoCodec` in Native.
+Compare status and error codes with generated enum members such as
+`AgentStatus.Joined` and `ErrorCode.NotReady`. For Native video configuration,
+use the shared Core `VideoCodec` enum.
 
 ## Configure and connect
 

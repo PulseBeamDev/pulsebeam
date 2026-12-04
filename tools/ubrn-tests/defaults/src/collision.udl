@@ -1,3 +1,0 @@
-namespace enum_defaults {};
-
-enum Collision { "FooBar", "Foo_Bar" };

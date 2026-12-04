@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   AgentError,
+  AgentStatus,
   Audio,
   Video,
   useAgent,
@@ -13,6 +14,8 @@ import {
 export function Room({ config, room }: { config: AgentConfig; room: string }) {
   const agent = useAgent(config);
   const state = agent.state();
+  const connection =
+    state.status === AgentStatus.Joined ? "connected" : "disconnected";
   const capture = useCapture("device", { video: true, audio: true });
   const [peer, setPeer] = useState<string | null>(null);
   const participant = peer === null ? null : agent.room(room).participant(peer);
@@ -39,7 +42,7 @@ export function Room({ config, room }: { config: AgentConfig; room: string }) {
       <button onClick={() => agent.join(room)}>Join room</button>
       <button onClick={() => agent.leave()}>Leave room</button>
       <button onClick={enableDevices}>Enable camera and microphone</button>
-      <p role="status">Connection: {state.status}</p>
+      <p role="status">Connection: {connection}</p>
       {state.error && <p role="alert">{state.error.message}</p>}
       <p>Capture: {capture.status}</p>
       {capture.error && <p role="alert">{capture.error.message}</p>}

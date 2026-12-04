@@ -73,7 +73,9 @@ Native Linux host networking avoids this extra VM boundary.
 
 Check in order:
 
-1. **Joined?** Both participants show `AgentStatus.Joined` (`joined` in symbolic builds), with distinct participant IDs in the same room.
+1. **Joined?** Both agents should have `state.status === AgentStatus.Joined`
+   (shown as **Connection: connected** in the quickstart), with distinct
+   participant IDs in the same room.
 2. **Published?** Sender capture is active and passed to `usePublish` with the
    intended logical handle. `{ enabled: false }` disables sending; a null source
    withdraws the input without closing publication ownership.

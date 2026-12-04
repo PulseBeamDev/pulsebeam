@@ -1,4 +1,0 @@
-namespace enum_defaults {};
-
-enum HttpID { "First" };
-enum HttpId { "Second" };

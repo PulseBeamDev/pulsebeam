@@ -1,15 +1,15 @@
-import type { AgentConfig, AgentStatus, VideoCodec } from "@pulsebeam/agent/core";
+import { AgentStatus, ErrorCode, LogLevel, VideoCodec, type AgentConfig } from "@pulsebeam/agent/core";
 import { Agent, InputFrame, NativeError, type AgentLike, type NativeAgentConfig } from "@pulsebeam/agent/native";
 
 declare const config: AgentConfig;
 declare const nativeConfig: NativeAgentConfig;
-config.logLevel = "warn";
+config.logLevel = LogLevel.Warn;
 const agent: AgentLike = new Agent(config);
 const nativeAgent: AgentLike = Agent.createWithMedia(nativeConfig);
-const codec: VideoCodec = "h264";
+const codec: VideoCodec = VideoCodec.H264;
 const camera = nativeAgent.video("camera").publish({ codec, enabled: true });
 const status: AgentStatus = nativeAgent.state().status;
-const isIdle = status === "idle";
+const isIdle = status === AgentStatus.Idle;
 void [camera, isIdle];
 // @ts-expect-error The legacy asynchronous constructor is not public.
 void Agent.create;
@@ -29,7 +29,7 @@ async function binaryInputs(agent: AgentLike) {
   try {
     await publication.send(data);
   } catch (error) {
-    if (!NativeError.Operation.instanceOf(error) || error.inner.info.code !== "not-ready") throw error;
+    if (!NativeError.Operation.instanceOf(error) || error.inner.info.code !== ErrorCode.NotReady) throw error;
   } finally {
     await publication.close();
   }

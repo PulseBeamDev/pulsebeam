@@ -1,7 +1,0 @@
-[package]
-name = "enum_fixture"
-version = "0.0.0"
-edition = "2021"
-
-[dependencies]
-enum_imported = { path = "../imported" }

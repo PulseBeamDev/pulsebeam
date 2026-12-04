@@ -1,7 +1,0 @@
-namespace enum_defaults {};
-
-enum Choice { "PacketReady", "DefaultVariant" };
-
-dictionary Record {
-    Choice choice = "DefaultVariant";
-};

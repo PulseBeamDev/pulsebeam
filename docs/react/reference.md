@@ -41,12 +41,10 @@ when starting a new session.
 
 ## TypeScript enum values
 
-The upcoming source build generates symbolic flat enums as kebab-case strings.
-For example, `AgentStatus.Joined` is `"joined"` and `ErrorCode.NotReady` is
-`"not-ready"`. Compare against SDK constants and render status values directly
-rather than indexing the enum in reverse. A build before the switch may still
-render numbers. The change does not affect Rust wire tags, tagged event kinds,
-or enums with numeric semantics.
+Flat enums such as `AgentStatus` and `ErrorCode` are numeric. Compare values
+with SDK members such as `AgentStatus.Joined` and `ErrorCode.NotReady`. Map
+the result to a label for your UI, as shown in the
+[React quickstart](./quickstart.md).
 
 ## `usePublish` and `useSubscribe`
 
