@@ -314,7 +314,8 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::InstallRoute { .. } => LifecyclePhase::Route,
-        ShardUpdateOp::UpdateNetworkReverse(_)
+        ShardUpdateOp::InstallLocalFeedback { .. }
+        | ShardUpdateOp::UpdateNetworkReverse(_)
         | ShardUpdateOp::SetOrderedWorkerReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,

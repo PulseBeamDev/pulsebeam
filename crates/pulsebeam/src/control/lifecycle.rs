@@ -101,6 +101,10 @@ pub(super) enum TrackLifecycleOperation {
         publication: PublicationKey,
     },
     LinkEndpoint(EndpointChange),
+    InstallFeedback {
+        shard: ShardId,
+        target: Endpoint,
+    },
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
@@ -108,7 +112,6 @@ pub(super) enum TrackLifecycleOperation {
     Plan {
         shard: ShardId,
         update: TrackPlanUpdate,
-        feedback: Option<Endpoint>,
     },
     ParticipantEffect {
         shard: ShardId,
@@ -147,20 +150,13 @@ impl TrackLifecycleStager {
             .push(TrackLifecycleOperation::LinkEndpoint(change));
     }
 
-    fn plan(
-        &mut self,
-        shard: ShardId,
-        publication_id: PublicationKey,
-        plan: Option<TrackPlan>,
-        feedback: Option<Endpoint>,
-    ) {
+    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: Option<TrackPlan>) {
         self.operations.push(TrackLifecycleOperation::Plan {
             shard,
             update: TrackPlanUpdate {
                 publication_id,
                 plan,
             },
-            feedback,
         });
     }
 
@@ -231,7 +227,6 @@ struct RuntimePlan {
     receiver_changes: Vec<ReceiverChange>,
     remote_interest: bool,
     wan_transit: bool,
-    feedback: Option<Endpoint>,
 }
 
 #[derive(Clone, Copy)]
@@ -1661,12 +1656,19 @@ impl TrackLifecycle {
                 receiver_changes,
                 remote_interest,
                 wan_transit: false,
-                feedback,
             },
         );
         self.set_resident(identity, origin.shard, true);
 
         if !origin_was_resident {
+            if let Some(target) = feedback {
+                stager
+                    .operations
+                    .push(TrackLifecycleOperation::InstallFeedback {
+                        shard: origin.shard,
+                        target,
+                    });
+            }
             stager.participant(
                 origin,
                 ParticipantEffect::TrackPublished {
@@ -1733,10 +1735,16 @@ impl TrackLifecycle {
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_interest: false,
                     wan_transit: desired.transit == Some(shard),
-                    feedback,
                 },
             );
             self.set_resident(identity, shard, true);
+            if !destination.resident
+                && let Some(target) = feedback
+            {
+                stager
+                    .operations
+                    .push(TrackLifecycleOperation::InstallFeedback { shard, target });
+            }
             let Some(origin) = desired.origin.filter(|_| active.contains(&shard)) else {
                 continue;
             };
@@ -1818,12 +1826,7 @@ impl TrackLifecycle {
             wan_transit: runtime.wan_transit,
             ..TrackPlan::default()
         };
-        stager.plan(
-            runtime.shard,
-            runtime.publication_id,
-            Some(plan),
-            runtime.feedback,
-        );
+        stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
 
     fn stage_shard_withdrawal(
@@ -1834,7 +1837,7 @@ impl TrackLifecycle {
         stager: &mut TrackLifecycleStager,
     ) {
         debug_assert!(destination.resident);
-        stager.plan(shard, identity.publication_id, None, None);
+        stager.plan(shard, identity.publication_id, None);
         if let Some(origin) = destination.worker_interest {
             stager
                 .operations
@@ -2244,7 +2247,8 @@ mod tests {
                 TrackLifecycleOperation::WithdrawWorkerMedia { .. } => {
                     kinds.push(OpKind::WithdrawWorkerMedia)
                 }
-                TrackLifecycleOperation::MediaRelation { .. } => {}
+                TrackLifecycleOperation::MediaRelation { .. }
+                | TrackLifecycleOperation::InstallFeedback { .. } => {}
             }
         }
         kinds

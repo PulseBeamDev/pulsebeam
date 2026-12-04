@@ -3310,28 +3310,11 @@ impl ShardExecution {
                 };
                 self.runtime.routes.install_action(*address, action);
             }
+            crate::shard_update::ShardUpdateOp::InstallLocalFeedback { publication, route } => {
+                self.runtime.install_local_feedback(*publication, route);
+            }
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(update) => {
-                use crate::shard_update::NetworkReverseChange;
-                let Some(plan) = self
-                    .runtime
-                    .track_handle(update.publication)
-                    .and_then(|track| self.plans.get_mut(track))
-                else {
-                    return;
-                };
-                match &update.change {
-                    NetworkReverseChange::Install(route)
-                        if route.tx.local_delivery_tag().is_none() =>
-                    {
-                        plan.network_reverse = Some(route.clone());
-                    }
-                    NetworkReverseChange::Withdraw(route)
-                        if plan.network_reverse.as_ref() == Some(route) =>
-                    {
-                        plan.network_reverse = None;
-                    }
-                    _ => {}
-                }
+                self.runtime.update_network_feedback(update);
             }
             crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
@@ -3734,11 +3717,9 @@ impl ShardExecution {
             return 0;
         };
         if let Some(plan) = &operation.plan
-            && (!plan.is_valid() || !plan.has_exact_compilation())
+            && !plan.is_valid()
         {
-            tracing::warn!(
-                "ignored a plan with conflicting receiver changes or compiled destinations"
-            );
+            tracing::warn!("ignored a plan with conflicting receiver changes");
             return 0;
         }
         let previous = self.has_planned_subscribers(track_handle);
@@ -3772,12 +3753,10 @@ impl ShardExecution {
                 }
                 installed.remote_interest = plan.remote_interest;
                 installed.wan_transit = plan.wan_transit;
-                installed.local_reverse = plan.compiled_reverse.clone();
                 self.plans.insert(track_handle, installed);
                 plan.receiver_changes
                     .len()
                     .saturating_add(usize::from(plan.remote_interest))
-                    .saturating_add(usize::from(plan.compiled_reverse.is_some()))
             }
             None => {
                 debug_assert!(self.plans.contains_key(track_handle));
@@ -6373,11 +6352,7 @@ impl ShardExecution {
                         stream,
                         packet,
                     } => {
-                        let Some(plan) = self.plans.get(stream) else {
-                            debug_assert!(false, "reverse packet has no owned track plan");
-                            continue;
-                        };
-                        self.runtime.route_reverse(packet, plan);
+                        self.runtime.route_reverse(stream, packet);
                     }
                 },
             }
@@ -7835,7 +7810,7 @@ mod wrong_owner_tests {
                 1,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([old_id], None)),
+                    plan: Some(TrackPlan::new([old_id])),
                 }],
             );
             writer.publish();
@@ -8020,7 +7995,7 @@ mod wrong_owner_tests {
                 5,
                 vec![TrackPlanUpdate {
                     publication_id,
-                    plan: Some(TrackPlan::new([replacement_id], None)),
+                    plan: Some(TrackPlan::new([replacement_id])),
                 }],
             );
             writer.publish();
@@ -8087,21 +8062,18 @@ mod wrong_owner_tests {
             tx,
             clock_origin: origin,
         };
-        let plan = crate::shard_update::TrackPlan {
-            remote_interest: true,
-            reverse_route: Some(local.address),
-            compiled_reverse: Some(local.clone()),
-            ..Default::default()
-        };
-        assert_eq!(
-            core.execution
-                .apply_plan(&crate::shard_update::TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(plan.clone())
-                }),
-            2
-        );
         use crate::shard_update::{NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp};
+        let install_local = |route| ShardUpdateOp::InstallLocalFeedback {
+            publication: publication_id,
+            route,
+        };
+        let mut wrong = local.clone();
+        wrong.address = crate::route::NodeRouteAddress::new(address.route, 2);
+        core.execution.apply_lifecycle_op(&install_local(wrong));
+        assert_eq!(core.execution.runtime.feedback_route(handle), None);
+        core.execution
+            .apply_lifecycle_op(&install_local(local.clone()));
+        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
         let set_reverse = |change| {
             ShardUpdateOp::UpdateNetworkReverse(NetworkReverseUpdate {
                 publication: publication_id,
@@ -8112,30 +8084,21 @@ mod wrong_owner_tests {
             .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Install(reverse.clone())));
         core.execution
             .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(local.clone())));
-
-        // The candidate has a different epoch, but kept the previous Link
-        // binding. Matching cardinality must not let it replace the live plan.
-        let mut wrong = plan;
-        let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
-        wrong.reverse_route = Some(wrong_address);
-        wrong.compiled_reverse.as_mut().unwrap().address = wrong_address;
-        assert_eq!(
-            core.execution
-                .apply_plan(&crate::shard_update::TrackPlanUpdate {
-                    publication_id,
-                    plan: Some(wrong),
+        core.execution
+            .apply_plan(&crate::shard_update::TrackPlanUpdate {
+                publication_id,
+                plan: Some(crate::shard_update::TrackPlan {
+                    remote_interest: true,
+                    ..Default::default()
                 }),
-            0
+            });
+        assert_eq!(
+            core.execution.runtime.feedback_route(handle),
+            Some(&reverse)
         );
-        let installed = core.execution.plans.get(handle).unwrap();
-        assert!(installed.remote_interest);
-        assert_eq!(installed.reverse_route(), Some(&reverse));
         core.execution
             .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(reverse)));
-        assert_eq!(
-            core.execution.plans.get(handle).unwrap().reverse_route(),
-            Some(&local)
-        );
+        assert_eq!(core.execution.runtime.feedback_route(handle), Some(&local));
     }
 
     #[cfg(debug_assertions)]

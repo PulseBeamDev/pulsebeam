@@ -540,6 +540,8 @@ struct TrackRuntime {
     media: TrackSources,
     reserved_media: TrackSources,
     origin: Option<ParticipantHandle>,
+    local_feedback: Option<crate::shard_update::CompiledRoute>,
+    network_feedback: Option<crate::shard_update::CompiledRoute>,
 }
 
 impl TrackRuntime {
@@ -561,16 +563,6 @@ pub(crate) struct InstalledTrackPlan {
     pub local: Vec<ParticipantHandle>,
     pub remote_interest: bool,
     pub wan_transit: bool,
-    pub local_reverse: Option<crate::shard_update::CompiledRoute>,
-    pub network_reverse: Option<crate::shard_update::CompiledRoute>,
-}
-
-impl InstalledTrackPlan {
-    pub(super) fn reverse_route(&self) -> Option<&crate::shard_update::CompiledRoute> {
-        self.network_reverse
-            .as_ref()
-            .or(self.local_reverse.as_ref())
-    }
 }
 
 fn admits_fabric_encoding<'a>(
@@ -4595,14 +4587,64 @@ impl ShardRuntime {
             media: TrackSources::default(),
             reserved_media: TrackSources::default(),
             origin,
+            local_feedback: None,
+            network_feedback: None,
         });
         self.track_handles.insert(publication_id, handle);
         handle
     }
 
-    pub fn route_reverse(&self, packet: ReversePacket, plan: &InstalledTrackPlan) {
-        let Some(target) = plan.reverse_route() else {
-            // Feedback can arrive before the peer provisions its reverse leg.
+    pub(super) fn install_local_feedback(
+        &mut self,
+        publication: crate::entity::PublicationKey,
+        route: &crate::shard_update::CompiledRoute,
+    ) {
+        if let Some(track) = self
+            .track_handle(publication)
+            .and_then(|handle| self.tracks.get_mut(handle))
+            && route.targets_local_route()
+        {
+            track.local_feedback.get_or_insert_with(|| route.clone());
+        }
+    }
+
+    pub(super) fn update_network_feedback(
+        &mut self,
+        update: &crate::shard_update::NetworkReverseUpdate,
+    ) {
+        use crate::shard_update::NetworkReverseChange;
+        let Some(track) = self
+            .track_handle(update.publication)
+            .and_then(|handle| self.tracks.get_mut(handle))
+        else {
+            return;
+        };
+        match &update.change {
+            NetworkReverseChange::Install(route) if route.tx.local_delivery_tag().is_none() => {
+                track.network_feedback = Some(route.clone());
+            }
+            NetworkReverseChange::Withdraw(route)
+                if track.network_feedback.as_ref() == Some(route) =>
+            {
+                track.network_feedback = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn feedback_route(
+        &self,
+        track: TrackHandle,
+    ) -> Option<&crate::shard_update::CompiledRoute> {
+        let track = self.tracks.get(track)?;
+        track
+            .network_feedback
+            .as_ref()
+            .or(track.local_feedback.as_ref())
+    }
+
+    pub fn route_reverse(&self, track: TrackHandle, packet: ReversePacket) {
+        let Some(target) = self.feedback_route(track) else {
             return;
         };
         let _ = super::worker::send_link_frame(
@@ -5166,25 +5208,29 @@ mod tests {
         let mut links =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let (port, mut rx) = links.create_port().unwrap();
+        let target =
+            crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(2), 9), 1);
         let (_, tx) = links
             .bind_send(pulsebeam_link::Destination::Local {
                 port,
-                tag: pulsebeam_link::DeliveryTag::from_raw(0),
+                tag: crate::link::delivery_tag(target),
             })
             .unwrap();
-        let target =
-            crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(2), 9), 1);
-        let plan = InstalledTrackPlan {
-            local_reverse: Some(crate::shard_update::CompiledRoute {
+        let publication = crate::entity::ConnectionId::from_bytes([6; 16])
+            .fixture_publication(crate::entity::TrackKind::Video, "feedback");
+        let mut runtime = ShardRuntime::new(ShardId::new(0));
+        let track = runtime.install_track(publication, None);
+        runtime.install_local_feedback(
+            publication,
+            &crate::shard_update::CompiledRoute {
                 address: target,
                 tx,
                 clock_origin: pulsebeam_runtime::time::Instant::now(),
-            }),
-            ..Default::default()
-        };
-        ShardRuntime::new(ShardId::new(0)).route_reverse(
+            },
+        );
+        runtime.route_reverse(
+            track,
             ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli),
-            &plan,
         );
 
         let mut frames = Vec::new();

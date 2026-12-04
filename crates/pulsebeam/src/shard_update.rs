@@ -58,31 +58,14 @@ pub(crate) struct TrackPlan {
     pub receiver_changes: Vec<ReceiverChange>,
     pub remote_interest: bool,
     pub wan_transit: bool,
-    pub reverse_route: Option<NodeRouteAddress>,
-    pub compiled_reverse: Option<CompiledRoute>,
 }
 
 impl TrackPlan {
     #[cfg(test)]
-    pub(crate) fn new(
-        receivers: impl IntoIterator<Item = ConnectionId>,
-        reverse_route: Option<NodeRouteAddress>,
-    ) -> Self {
+    pub(crate) fn new(receivers: impl IntoIterator<Item = ConnectionId>) -> Self {
         Self {
             receiver_changes: receivers.into_iter().map(ReceiverChange::Install).collect(),
-            reverse_route,
             ..Self::default()
-        }
-    }
-
-    pub(crate) fn has_exact_compilation(&self) -> bool {
-        let matches = |address, route: &CompiledRoute| {
-            address == route.address && route.targets_local_route()
-        };
-        match (self.reverse_route, &self.compiled_reverse) {
-            (None, None) => true,
-            (Some(address), Some(route)) => matches(address, route),
-            _ => false,
         }
     }
 
@@ -123,6 +106,10 @@ pub(crate) enum ShardUpdateOp {
     InstallRoute {
         address: NodeRouteAddress,
         action: TrackRouteAction,
+    },
+    InstallLocalFeedback {
+        publication: PublicationKey,
+        route: CompiledRoute,
     },
     UpdateNetworkReverse(NetworkReverseUpdate),
     SetOrderedWorkerReceiver {
@@ -798,6 +785,7 @@ impl ShardUpdateOp {
             }
             Self::InsertTrackRuntime { .. }
             | Self::RemoveTrackRuntime { .. }
+            | Self::InstallLocalFeedback { .. }
             | Self::UpdateNetworkReverse(_) => true,
         }
     }

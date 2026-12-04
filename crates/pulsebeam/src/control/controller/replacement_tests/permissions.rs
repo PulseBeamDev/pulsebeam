@@ -580,6 +580,7 @@ async fn default_subscriptions_filter_candidates_and_routes_without_destroying_b
             assert!(outcome.operations.iter().all(|operation| match operation {
                 TrackLifecycleOperation::Update { shard, .. }
                 | TrackLifecycleOperation::Plan { shard, .. }
+                | TrackLifecycleOperation::InstallFeedback { shard, .. }
                 | TrackLifecycleOperation::ParticipantEffect { shard, .. } =>
                     *shard != ShardId::new(1),
                 TrackLifecycleOperation::LinkEndpoint(change) => change.shard() != ShardId::new(1),

@@ -3349,6 +3349,7 @@ impl ControllerActor {
                     let target = match op {
                         TrackLifecycleOperation::Update { shard, .. }
                         | TrackLifecycleOperation::Plan { shard, .. }
+                        | TrackLifecycleOperation::InstallFeedback { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
                         TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
                         TrackLifecycleOperation::MediaRelation { binding, .. } => {
@@ -3819,12 +3820,24 @@ impl ControllerActor {
                 TrackLifecycleOperation::Update { shard, op } => {
                     self.stage_update_at(shard, outcome.generation, op);
                 }
-                TrackLifecycleOperation::Plan {
-                    shard,
-                    update,
-                    feedback,
-                } => {
-                    self.stage_plan_at(shard, outcome.generation, update, feedback);
+                TrackLifecycleOperation::Plan { shard, update } => {
+                    self.stage_plan_at(shard, outcome.generation, update);
+                }
+                TrackLifecycleOperation::InstallFeedback { shard, target } => {
+                    if let Some(route) = self
+                        .links
+                        .as_mut()
+                        .and_then(|links| links.local_feedback(target))
+                    {
+                        self.stage_update_at(
+                            shard,
+                            outcome.generation,
+                            crate::shard_update::ShardUpdateOp::InstallLocalFeedback {
+                                publication: target.publication,
+                                route,
+                            },
+                        );
+                    }
                 }
                 TrackLifecycleOperation::ParticipantEffect {
                     shard,
@@ -3994,18 +4007,12 @@ impl ControllerActor {
         &mut self,
         shard: ShardId,
         generation: u64,
-        mut plan: crate::shard_update::TrackPlanUpdate,
-        feedback: Option<super::link::Endpoint>,
+        plan: crate::shard_update::TrackPlanUpdate,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "plans must target a live shard");
             return;
         };
-        if let Some(view) = plan.plan.as_mut() {
-            view.compiled_reverse =
-                feedback.and_then(|target| self.links.as_mut()?.local_feedback(target));
-            view.reverse_route = view.compiled_reverse.as_ref().map(|route| route.address);
-        }
         update.stage_plans(generation, vec![plan]);
         self.mark_update_touched(shard);
     }
