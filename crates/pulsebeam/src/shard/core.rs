@@ -3864,16 +3864,20 @@ impl ShardExecution {
         &mut self,
         operation: &crate::shard_update::ReceiverUpdate,
     ) -> usize {
-        let Some(track_handle) = self.runtime.track_handle(operation.publication_id) else {
+        let source = operation.source;
+        let Some(track_handle) = self.runtime.track_handle(source.publication) else {
             // A QUIC owner can fence a lost association before queued changes arrive.
             return 0;
         };
+        if self.runtime.publication_publisher(track_handle) != Some(source.publisher) {
+            return 0;
+        }
         if !operation.is_valid() {
             tracing::warn!("ignored conflicting receiver changes");
             return 0;
         }
         let previous = self.has_receiver_demand(track_handle);
-        self.notify_quic_fabric_change(track_handle, operation.publication_id);
+        self.notify_quic_fabric_change(track_handle, source.publication);
         use crate::shard_update::ReceiverChange;
         let origin = self.runtime.source_origin(track_handle);
         let Some(receivers) = self.runtime.receivers_mut(track_handle) else {
@@ -3920,10 +3924,10 @@ impl ShardExecution {
                 .publisher_interests
                 .iter()
                 .any(|entry| entry.track == track_handle && now < entry.lease.expires);
-            meta.native_rtp_demand(operation.publication_id, active || remotely_demanded);
+            meta.native_rtp_demand(source.publication, active || remotely_demanded);
             self.dirty.mark(publisher, meta);
         }
-        self.bind_installed_fabric_rtp_receivers(track_handle, operation.publication_id);
+        self.bind_installed_fabric_rtp_receivers(track_handle, source.publication);
         cost
     }
 
@@ -7421,7 +7425,7 @@ mod wrong_owner_tests {
         let (receiver, handle, _) =
             super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let receiver_updates = vec![crate::shard_update::ReceiverUpdate::install(
-            publication_id,
+            core.execution.runtime.fixture_source(publication_id),
             [receiver],
         )];
         writer.stage_receiver_updates(1, receiver_updates);
@@ -7948,8 +7952,8 @@ mod wrong_owner_tests {
             let publication_id = crate::entity::ConnectionId::new()
                 .fixture_publication(crate::entity::TrackKind::Audio, "mic");
             core.fixture_remote_residence(publication_id);
-            writer
-                .stage_receiver_updates(1, vec![ReceiverUpdate::install(publication_id, [old_id])]);
+            let source = core.execution.runtime.fixture_source(publication_id);
+            writer.stage_receiver_updates(1, vec![ReceiverUpdate::install(source, [old_id])]);
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
             let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
@@ -7999,10 +8003,7 @@ mod wrong_owner_tests {
                 Some(old_handle)
             );
 
-            writer.stage_receiver_updates(
-                3,
-                vec![ReceiverUpdate::withdraw(publication_id, [old_id])],
-            );
+            writer.stage_receiver_updates(3, vec![ReceiverUpdate::withdraw(source, [old_id])]);
             writer.stage(
                 3,
                 ShardUpdateOp::RemoveParticipant {
@@ -8107,10 +8108,8 @@ mod wrong_owner_tests {
                 Some(new_handle)
             );
 
-            writer.stage_receiver_updates(
-                5,
-                vec![ReceiverUpdate::install(publication_id, [replacement_id])],
-            );
+            writer
+                .stage_receiver_updates(5, vec![ReceiverUpdate::install(source, [replacement_id])]);
             writer.publish();
             assert_eq!(core.apply_updates(1), 1);
             assert_eq!(core.execution.runtime.receivers(track_handle), [new_handle]);
@@ -8205,7 +8204,7 @@ mod wrong_owner_tests {
             .apply_lifecycle_op(&set_reverse(NetworkReverseChange::Withdraw(local.clone())));
         core.execution
             .apply_receiver_update(&crate::shard_update::ReceiverUpdate {
-                publication_id,
+                source: core.execution.runtime.fixture_source(publication_id),
                 receiver_changes: vec![],
                 remote_demand_change: Some(true),
             });
@@ -8237,7 +8236,7 @@ mod wrong_owner_tests {
         let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         core.execution
             .apply_receiver_update(&crate::shard_update::ReceiverUpdate::install(
-                publication_id,
+                core.execution.runtime.fixture_source(publication_id),
                 [receiver],
             ));
         core.execution.retire_publication(publication_id);
@@ -8405,7 +8404,10 @@ mod wrong_owner_tests {
         let receiver_updates = track_ids
             .iter()
             .map(|publication_id| {
-                crate::shard_update::ReceiverUpdate::install(*publication_id, [receiver])
+                crate::shard_update::ReceiverUpdate::install(
+                    core.execution.runtime.fixture_source(*publication_id),
+                    [receiver],
+                )
             })
             .collect();
 
@@ -8469,7 +8471,10 @@ mod wrong_owner_tests {
             track_ids
                 .iter()
                 .map(|publication_id| {
-                    crate::shard_update::ReceiverUpdate::withdraw(*publication_id, [receiver])
+                    crate::shard_update::ReceiverUpdate::withdraw(
+                        core.execution.runtime.fixture_source(*publication_id),
+                        [receiver],
+                    )
                 })
                 .collect(),
         );

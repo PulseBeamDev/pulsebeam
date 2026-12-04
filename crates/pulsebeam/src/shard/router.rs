@@ -691,6 +691,19 @@ impl ShardRuntime {
         Some(self.tracks.get(track)?.publisher)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_source(
+        &self,
+        publication: crate::entity::PublicationKey,
+    ) -> crate::shard_update::PublicationSource {
+        crate::shard_update::PublicationSource {
+            publication,
+            publisher: self
+                .publication_publisher(self.track_handle(publication).unwrap())
+                .unwrap(),
+        }
+    }
+
     pub(super) fn receivers(&self, track: TrackHandle) -> &[ParticipantHandle] {
         self.tracks
             .get(track)

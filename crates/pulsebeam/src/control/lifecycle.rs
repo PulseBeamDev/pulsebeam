@@ -1771,7 +1771,7 @@ impl TrackLifecycle {
         stager.receivers(
             origin.shard,
             ReceiverUpdate {
-                publication_id: identity.publication_id,
+                source: PublicationSource::from(&desired.track),
                 receiver_changes,
                 remote_demand_change: (placement.remote_receiver_demand != remote_receiver_demand)
                     .then_some(remote_receiver_demand),
@@ -1853,7 +1853,7 @@ impl TrackLifecycle {
             stager.receivers(
                 shard,
                 ReceiverUpdate {
-                    publication_id: identity.publication_id,
+                    source: PublicationSource::from(&desired.track),
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_demand_change: None,
                 },
@@ -1955,14 +1955,6 @@ impl TrackLifecycle {
                 .iter()
                 .all(|change| matches!(change, ReceiverChange::Withdraw(_)))
         );
-        stager.receivers(
-            shard,
-            ReceiverUpdate {
-                publication_id: identity.publication_id,
-                receiver_changes,
-                remote_demand_change: destination.remote_receiver_demand.then_some(false),
-            },
-        );
         let Some(track) = self.topology.track(identity) else {
             debug_assert!(
                 false,
@@ -1970,10 +1962,15 @@ impl TrackLifecycle {
             );
             return;
         };
-        let source = PublicationSource {
-            publication: identity.publication_id,
-            publisher: track.meta().connection_id,
-        };
+        let source = PublicationSource::from(track);
+        stager.receivers(
+            shard,
+            ReceiverUpdate {
+                source,
+                receiver_changes,
+                remote_demand_change: destination.remote_receiver_demand.then_some(false),
+            },
+        );
         if destination.wan_transit {
             stager.transit(shard, source, false);
         }
@@ -2452,7 +2449,7 @@ mod tests {
                     shard: held,
                     update,
                     ..
-                } if *held == shard => Some(update.publication_id),
+                } if *held == shard => Some(update.source.publication),
                 _ => None,
             })
             .collect()
@@ -2941,7 +2938,7 @@ mod tests {
                 .filter_map(|operation| match operation {
                     TrackLifecycleOperation::ReceiverUpdate { shard, update }
                         if *shard == ShardId::new(0)
-                            && update.publication_id == identity.publication_id =>
+                            && update.source.publication == identity.publication_id =>
                     {
                         update.remote_demand_change
                     }
@@ -3446,7 +3443,7 @@ mod tests {
         let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
         assert!(outcome.operations.iter().any(|op| matches!(op,
             TrackLifecycleOperation::ReceiverUpdate { shard, update } if *shard == ShardId::new(1)
-                && update.publication_id == identity.publication_id
+                && update.source.publication == identity.publication_id
                 && update.receiver_changes == [ReceiverChange::Withdraw(receiver)])));
         assert!(
             !lifecycle
@@ -4903,6 +4900,10 @@ mod tests {
         );
         assert!(!op_kinds(&outcome).contains(&OpKind::InstallForward));
         let receiver = registry.get_endpoint(endpoint(2, 1)).unwrap().connection_id;
+        let source = PublicationSource {
+            publication: identity.publication_id,
+            publisher: registry.get_endpoint(endpoint(1, 1)).unwrap().connection_id,
+        };
         let updates: Vec<_> = outcome
             .operations
             .iter()
@@ -4917,7 +4918,7 @@ mod tests {
                 (
                     ShardId::new(0),
                     &ReceiverUpdate {
-                        publication_id: identity.publication_id,
+                        source,
                         receiver_changes: vec![],
                         remote_demand_change: Some(true)
                     }
@@ -4925,7 +4926,7 @@ mod tests {
                 (
                     ShardId::new(1),
                     &ReceiverUpdate {
-                        publication_id: identity.publication_id,
+                        source,
                         receiver_changes: vec![ReceiverChange::Install(receiver)],
                         remote_demand_change: None
                     }

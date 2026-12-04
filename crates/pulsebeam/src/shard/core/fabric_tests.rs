@@ -7,7 +7,7 @@ use crate::{
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{ReceiverUpdate, ShardUpdateOp},
+    shard_update::{PublicationSource, ReceiverUpdate, ShardUpdateOp},
 };
 
 #[test]
@@ -15,7 +15,7 @@ fn local_publication_acceptance_binds_the_exact_owner_before_link_install() {
     use crate::participant::ParticipantEffect;
     use crate::route::{LinkRouteAttempt, RouteAction};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{LinkRouteSpec, PublicationSource, new_shard_update};
+    use crate::shard_update::{LinkRouteSpec, new_shard_update};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -261,7 +261,13 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(without_receiver.try_recv(), Ok(None));
 
-    writer.stage_receiver_updates(3, vec![ReceiverUpdate::install(publication, [receiver])]);
+    writer.stage_receiver_updates(
+        3,
+        vec![ReceiverUpdate::install(
+            execution.runtime.fixture_source(publication),
+            [receiver],
+        )],
+    );
     let mut installed = writer.stage_live_network_child(3, child, lifetime());
     let repair_ingress = FabricIngress {
         purpose: pulsebeam_link::FabricPurpose::RepairOnly,
@@ -588,7 +594,10 @@ impl FabricRtpFixture {
         let track = execution
             .runtime
             .install_track(publication_id, Some(publisher));
-        execution.apply_receiver_update(&ReceiverUpdate::install(publication_id, [receiver_id]));
+        execution.apply_receiver_update(&ReceiverUpdate::install(
+            execution.runtime.fixture_source(publication_id),
+            [receiver_id],
+        ));
         let extensions = target.map(|_| ExtensionKind::DependencyDescriptor);
         let emission = Emission::new(profile, extensions.as_slice()).unwrap();
         let source = execution
@@ -664,7 +673,13 @@ impl FabricRtpFixture {
             )
             .unwrap();
         core.execution
-            .apply_receiver_update(&ReceiverUpdate::install(publication, [receiver_id]));
+            .apply_receiver_update(&ReceiverUpdate::install(
+                PublicationSource {
+                    publication,
+                    publisher: publisher_id,
+                },
+                [receiver_id],
+            ));
         let track = core.execution.runtime.track_handle(publication).unwrap();
         let branch = core
             .execution
@@ -710,7 +725,10 @@ impl FabricRtpFixture {
             .publication_id(self.binding().track)
             .unwrap();
         self.execution
-            .apply_receiver_update(&ReceiverUpdate::install(publication, [connection]));
+            .apply_receiver_update(&ReceiverUpdate::install(
+                self.execution.runtime.fixture_source(publication),
+                [connection],
+            ));
         let branch = self
             .execution
             .install_quic_rtp_branch(receiver, publication, emission, None)
@@ -729,7 +747,10 @@ impl FabricRtpFixture {
             .unwrap();
         let connection = self.execution.registry.connection_id(receiver).unwrap();
         self.execution
-            .apply_receiver_update(&ReceiverUpdate::withdraw(publication, [connection]));
+            .apply_receiver_update(&ReceiverUpdate::withdraw(
+                self.execution.runtime.fixture_source(publication),
+                [connection],
+            ));
         assert!(!self.execution.quic_rtp_branch_live(branch, receiver));
     }
 
@@ -871,7 +892,10 @@ impl FabricRtpFixture {
             .unwrap();
         let receiver = self.receiver().connection_id;
         self.execution
-            .apply_receiver_update(&ReceiverUpdate::withdraw(old, [receiver]));
+            .apply_receiver_update(&ReceiverUpdate::withdraw(
+                self.execution.runtime.fixture_source(old),
+                [receiver],
+            ));
         self.execution.retire_publication(old);
         let publisher = self.publisher().connection_id;
         let track = self
@@ -886,7 +910,13 @@ impl FabricRtpFixture {
             }
         ));
         self.execution
-            .apply_receiver_update(&ReceiverUpdate::install(publication, [receiver]));
+            .apply_receiver_update(&ReceiverUpdate::install(
+                PublicationSource {
+                    publication,
+                    publisher,
+                },
+                [receiver],
+            ));
         let source = self
             .execution
             .install_fabric_source(track, self.publisher, self.emission, refresh_ssrc)
@@ -1084,7 +1114,10 @@ impl FabricRtpFixture {
             }
         ));
         self.execution
-            .apply_receiver_update(&ReceiverUpdate::install(track.id(), [connection]));
+            .apply_receiver_update(&ReceiverUpdate::install(
+                PublicationSource::from(track),
+                [connection],
+            ));
         assert!(self.execution.apply_participant_effect(
             connection,
             ParticipantEffect::TrackSubscribed {
@@ -1387,7 +1420,7 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             };
             core.execution
                 .apply_receiver_update(&ReceiverUpdate::install(
-                    publication,
+                    core.execution.runtime.fixture_source(publication),
                     destinations.iter().map(|&(id, _, _)| id),
                 ));
             let source = core
@@ -1629,7 +1662,10 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         core.execution.advance_publisher_interests(expiry);
         assert!(core.execution.publisher_interests.is_empty());
         core.execution
-            .apply_receiver_update(&ReceiverUpdate::install(publication, [receiver_id]));
+            .apply_receiver_update(&ReceiverUpdate::install(
+                core.execution.runtime.fixture_source(publication),
+                [receiver_id],
+            ));
         let branch = core
             .install_quic_rtp_branch(receiver, publication, emission(rx), None)
             .unwrap();
@@ -1751,7 +1787,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .is_none()
     );
     execution.apply_receiver_update(&ReceiverUpdate::install(
-        publication,
+        execution.runtime.fixture_source(publication),
         [subscriber_connection],
     ));
     let branch = execution
@@ -2121,7 +2157,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         .unwrap();
     let track = execution.runtime.install_track(publication, None);
     execution.apply_receiver_update(&ReceiverUpdate::install(
-        publication,
+        execution.runtime.fixture_source(publication),
         [receiver_id, replacement_id],
     ));
     let binding = WorkerMediaRelation {
@@ -2385,7 +2421,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
         .runtime
         .install_track(publication_id, Some(publisher));
     execution.apply_receiver_update(&ReceiverUpdate::install(
-        publication_id,
+        execution.runtime.fixture_source(publication_id),
         [left_id, right_id],
     ));
     let emission = Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();
@@ -2446,7 +2482,7 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
         |_, _| true
     ));
     execution.apply_receiver_update(&ReceiverUpdate::withdraw(
-        publication_id,
+        execution.runtime.fixture_source(publication_id),
         [left_id, right_id],
     ));
     assert!(!execution.runtime.request_fabric_refresh(
@@ -2582,9 +2618,18 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
     let (receiver_id, _, receiver) = participant(&mut execution, 2, "receiver");
     let now = Instant::now();
     let publication_id = publisher_id.fixture_publication(TrackKind::Audio, "audio");
+    let exact_source = PublicationSource {
+        publication: publication_id,
+        publisher: publisher_id,
+    };
+    let stale_source = PublicationSource {
+        publisher: receiver_id,
+        ..exact_source
+    };
     let track = execution
         .runtime
-        .install_track(publication_id, Some(publisher));
+        .install_local_track(publication_id, publisher, publisher_id)
+        .unwrap();
     let emission = Emission::new(Profile::Opus, &[ExtensionKind::AudioLevel]).unwrap();
     let core_only = Emission::new(Profile::Opus, &[]).unwrap();
     assert!(
@@ -2600,8 +2645,13 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
             .install_fabric_branch(track, source, receiver, emission)
             .is_none()
     );
-    let install_receiver = ReceiverUpdate::install(publication_id, [receiver_id]);
-    execution.apply_receiver_update(&install_receiver);
+    assert_eq!(
+        execution.apply_receiver_update(&ReceiverUpdate::install(stale_source, [receiver_id])),
+        0
+    );
+    assert!(execution.runtime.receivers(track).is_empty());
+    let install_receiver = ReceiverUpdate::install(exact_source, [receiver_id]);
+    assert_eq!(execution.apply_receiver_update(&install_receiver), 1);
     assert!(
         execution
             .install_fabric_branch(track, source, receiver, core_only)
@@ -2629,7 +2679,15 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
         execution.runtime.fabric_handoff_owner(original, publisher),
         None
     );
-    execution.apply_receiver_update(&ReceiverUpdate::withdraw(publication_id, [receiver_id]));
+    assert_eq!(
+        execution.apply_receiver_update(&ReceiverUpdate::withdraw(stale_source, [receiver_id])),
+        0
+    );
+    assert_eq!(execution.runtime.receivers(track), [receiver]);
+    assert_eq!(
+        execution.apply_receiver_update(&ReceiverUpdate::withdraw(exact_source, [receiver_id])),
+        1
+    );
     assert_eq!(
         execution.runtime.fabric_handoff_owner(original, receiver),
         None

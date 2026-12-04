@@ -438,7 +438,7 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
                 .contains(&crate::shard_update::ReceiverChange::Install(
                     listener_connection,
                 ))
-                .then_some(entry.publication_id)
+                .then_some(entry.source.publication)
         }));
     }
     assert_eq!(forwarded, [publications[1], publications[3]]);

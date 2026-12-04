@@ -57,7 +57,7 @@ impl ReceiverChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReceiverUpdate {
-    pub publication_id: PublicationKey,
+    pub source: PublicationSource,
     pub receiver_changes: Vec<ReceiverChange>,
     // Commit both changes before notifying the publisher so a receiver handoff
     // cannot temporarily deactivate native RTP.
@@ -67,11 +67,11 @@ pub(crate) struct ReceiverUpdate {
 impl ReceiverUpdate {
     #[cfg(test)]
     pub(crate) fn install(
-        publication_id: PublicationKey,
+        source: PublicationSource,
         receivers: impl IntoIterator<Item = ConnectionId>,
     ) -> Self {
         Self {
-            publication_id,
+            source,
             receiver_changes: receivers.into_iter().map(ReceiverChange::Install).collect(),
             remote_demand_change: None,
         }
@@ -79,11 +79,11 @@ impl ReceiverUpdate {
 
     #[cfg(test)]
     pub(crate) fn withdraw(
-        publication_id: PublicationKey,
+        source: PublicationSource,
         receivers: impl IntoIterator<Item = ConnectionId>,
     ) -> Self {
         Self {
-            publication_id,
+            source,
             receiver_changes: receivers
                 .into_iter()
                 .map(ReceiverChange::Withdraw)
@@ -313,6 +313,15 @@ impl PublicationResidence {
 pub(crate) struct PublicationSource {
     pub publication: PublicationKey,
     pub publisher: ConnectionId,
+}
+
+impl From<&crate::track::Track> for PublicationSource {
+    fn from(track: &crate::track::Track) -> Self {
+        Self {
+            publication: track.id(),
+            publisher: track.meta().connection_id,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1073,19 +1082,23 @@ impl ShardUpdateOp {
 mod tests {
     use super::*;
 
-    fn receiver_update() -> (PublicationKey, Vec<ReceiverUpdate>) {
-        let publication_id = crate::entity::ConnectionId::new()
-            .fixture_publication(crate::entity::TrackKind::Audio, "audio");
-        let update = ReceiverUpdate::install(publication_id, [ConnectionId::new()]);
-        (publication_id, vec![update])
+    fn receiver_update() -> (PublicationSource, Vec<ReceiverUpdate>) {
+        let publisher = ConnectionId::new();
+        let publication = publisher.fixture_publication(crate::entity::TrackKind::Audio, "audio");
+        let source = PublicationSource {
+            publication,
+            publisher,
+        };
+        let update = ReceiverUpdate::install(source, [ConnectionId::new()]);
+        (source, vec![update])
     }
 
     #[test]
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
-        let (publication_id, _) = receiver_update();
+        let (source, _) = receiver_update();
         let mut plan = ReceiverUpdate {
-            publication_id,
+            source,
             receiver_changes: vec![
                 ReceiverChange::Install(receiver),
                 ReceiverChange::Withdraw(receiver),
@@ -1101,15 +1114,8 @@ mod tests {
     fn transit_and_receiver_changes_share_one_ordered_generation() {
         let shard = ShardId::new(1);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, receiver_updates) = receiver_update();
-        writer.stage_wan_transit(
-            7,
-            PublicationSource {
-                publication: publication_id,
-                publisher: crate::entity::ConnectionId::new(),
-            },
-            true,
-        );
+        let (source, receiver_updates) = receiver_update();
+        writer.stage_wan_transit(7, source, true);
         writer.stage_receiver_updates(7, receiver_updates);
         assert_eq!(writer.publish(), Some(7));
 
@@ -1124,11 +1130,7 @@ mod tests {
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, _) = receiver_update();
-        let source = PublicationSource {
-            publication: publication_id,
-            publisher: crate::entity::ConnectionId::new(),
-        };
+        let (source, _) = receiver_update();
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
             writer.stage_mirror_end(generation, source);
             assert_eq!(writer.publish(), Some(generation));
@@ -1165,11 +1167,7 @@ mod tests {
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
         let (mut writer, mut rx) = new_shard_update(shard);
-        let (publication_id, _) = receiver_update();
-        let source = PublicationSource {
-            publication: publication_id,
-            publisher: crate::entity::ConnectionId::new(),
-        };
+        let (source, _) = receiver_update();
         writer.stage_wan_transit(1, source, true);
         assert_eq!(writer.enqueue(), Some(1));
         writer.stage_mirror_end(2, source);
