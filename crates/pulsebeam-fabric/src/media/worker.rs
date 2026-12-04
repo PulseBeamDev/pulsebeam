@@ -23,7 +23,9 @@ use super::{
     reliable::{ExpectationError, ExpectationWrite, NoticeWork, PortNotice, ReceiverObligation},
 };
 
+mod admission;
 mod ingress;
+pub use admission::MediaAdmission;
 pub use ingress::{
     FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, OrderedRepairImage,
     PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica,

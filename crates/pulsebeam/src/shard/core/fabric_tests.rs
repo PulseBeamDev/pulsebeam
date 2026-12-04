@@ -1931,7 +1931,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         .prepare_ordered(0, 0, binding.incarnation, None)
         .unwrap();
     let control = WorkerMediaControl {
-        cutoff: WorkerMediaCutoff::new(),
+        cutoff: WorkerMediaCutoff::default(),
         prepared: PreparedMediaControl::Ordered(port.clone()),
     };
     producer.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaSender {

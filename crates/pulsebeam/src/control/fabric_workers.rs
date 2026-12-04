@@ -8,8 +8,8 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 use crate::route::{
     NodeRouteAddress,
     fabric::{
-        ShardDataReady, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation,
-        WorkerMediaRetirement,
+        RtpSourceEncoding, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
+        WorkerMediaInstallReceipt, WorkerMediaRelation, WorkerMediaRetirement, local::Emission,
     },
 };
 
@@ -32,6 +32,8 @@ struct Binding {
     group: Option<GroupKey>,
     policy: MediaPolicy,
     control: WorkerMediaControl,
+    encoding: Option<RtpSourceEncoding>,
+    emission: Emission,
 }
 
 pub(super) struct FabricWorkers {
@@ -55,6 +57,8 @@ impl FabricWorkers {
         &mut self,
         binding: WorkerMediaRelation,
         policy: MediaPolicy,
+        encoding: Option<RtpSourceEncoding>,
+        emission: Emission,
     ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.shard().index())?;
@@ -67,8 +71,12 @@ impl FabricWorkers {
                 .group
                 .and_then(|key| self.groups.get(&key))
                 .map(|group| group.route.clone());
-            return (installed.relation == binding && installed.policy == policy)
-                .then(|| (route, installed.control.clone()));
+            return (installed.relation == binding
+                && installed.policy == policy
+                && installed.encoding == encoding
+                && installed.emission == emission
+                && installed.control.cutoff.is_live())
+            .then(|| (route, installed.control.clone()));
         }
 
         let group = (worker != origin).then_some((binding.incarnation, worker, policy));
@@ -99,7 +107,7 @@ impl FabricWorkers {
             group.bindings = group.bindings.checked_add(1)?;
         }
         let control = WorkerMediaControl {
-            cutoff: WorkerMediaCutoff::new(),
+            cutoff: WorkerMediaCutoff::default(),
             prepared,
         };
         self.bindings
@@ -112,15 +120,67 @@ impl FabricWorkers {
                     group,
                     policy,
                     control: control.clone(),
+                    encoding,
+                    emission,
                 },
             );
         Some((route, control))
     }
 
+    pub(super) fn accepts_install(&self, receipt: &WorkerMediaInstallReceipt) -> bool {
+        self.bindings
+            .get(&receipt.binding.destination)
+            .and_then(|by_source| by_source.get(&receipt.binding.incarnation))
+            .is_some_and(|binding| {
+                binding.relation == receipt.binding
+                    && binding.control.cutoff.same_lifetime(&receipt.cutoff)
+            })
+    }
+
+    pub(super) fn receiver_install(
+        &self,
+        relation: WorkerMediaRelation,
+    ) -> Option<crate::shard_update::ShardUpdateOp> {
+        let binding = self
+            .bindings
+            .get(&relation.destination)?
+            .get(&relation.incarnation)?;
+        if binding.relation != relation || !binding.control.cutoff.has_sender() {
+            return None;
+        }
+        Some(
+            crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
+                binding: relation,
+                encoding: binding.encoding,
+                emission: binding.emission,
+                replica: binding
+                    .group
+                    .and_then(|key| self.groups.get(&key))
+                    .map(|group| group.route.replica()),
+                control: binding.control.clone(),
+            },
+        )
+    }
+
+    pub(super) fn rollback_pending(
+        &mut self,
+        receipt: &WorkerMediaInstallReceipt,
+    ) -> Option<WorkerMediaRetirement> {
+        if !self.accepts_install(receipt) || !receipt.cutoff.fence_pending() {
+            return None;
+        }
+        let by_source = self.bindings.get_mut(&receipt.binding.destination)?;
+        let binding = by_source.remove(&receipt.binding.incarnation)?;
+        if by_source.is_empty() {
+            self.bindings.remove(&receipt.binding.destination);
+        }
+        Some(self.fence(binding))
+    }
+
     pub(super) fn accepts_ordered_readiness(&self, ready: ShardDataReady) -> bool {
         self.bindings.get(&ready.binding.destination).and_then(|by_source| by_source.get(&ready.binding.incarnation)).is_some_and(|installed| {
             installed.relation == ready.binding
-                && installed.control.cutoff.is_live()
+                && installed.control.cutoff.is_active()
                 && matches!(&installed.control.prepared, PreparedMediaControl::Ordered(port) if port.id() == ready.port)
         })
     }
@@ -131,25 +191,27 @@ impl FabricWorkers {
         };
         bindings
             .into_values()
-            .map(|binding| {
-                binding.control.cutoff.fence();
-                let mut replica = None;
-                if let Some(key) = binding.group
-                    && let Entry::Occupied(mut entry) = self.groups.entry(key)
-                {
-                    let group = entry.get_mut();
-                    replica = Some(group.route.replica());
-                    group.bindings = group.bindings.saturating_sub(1);
-                    if group.bindings == 0 {
-                        entry.remove();
-                    }
-                }
-                WorkerMediaRetirement {
-                    binding: binding.relation,
-                    replica,
-                    cutoff: binding.control.cutoff,
-                }
-            })
+            .map(|binding| self.fence(binding))
             .collect()
+    }
+
+    fn fence(&mut self, binding: Binding) -> WorkerMediaRetirement {
+        binding.control.cutoff.fence();
+        let mut replica = None;
+        if let Some(key) = binding.group
+            && let Entry::Occupied(mut entry) = self.groups.entry(key)
+        {
+            let group = entry.get_mut();
+            replica = Some(group.route.replica());
+            group.bindings = group.bindings.saturating_sub(1);
+            if group.bindings == 0 {
+                entry.remove();
+            }
+        }
+        WorkerMediaRetirement {
+            binding: binding.relation,
+            replica,
+            cutoff: binding.control.cutoff,
+        }
     }
 }

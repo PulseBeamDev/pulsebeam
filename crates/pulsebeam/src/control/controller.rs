@@ -2996,6 +2996,9 @@ impl ControllerActor {
                     self.publish_track_lifecycle(outcome);
                 }
             }
+            ShardEvent::WorkerMediaInstalled(receipt) => {
+                self.apply_worker_media_install(shard, receipt);
+            }
             ShardEvent::ShardDataReceiverReady(ready) => {
                 if ready.reference == 0
                     || ready.binding.destination.shard() != shard
@@ -3824,29 +3827,16 @@ impl ControllerActor {
         policy: super::fabric_workers::MediaPolicy,
     ) {
         use crate::shard_update::ShardUpdateOp;
-        let Some((group, control)) = self
-            .fabric_workers
-            .as_mut()
-            .and_then(|workers| workers.prepare(binding, policy))
-        else {
-            debug_assert!(
-                cfg!(test),
-                "media relationship must target attached workers"
-            );
+        let Some(workers) = self.fabric_workers.as_mut() else {
             return;
         };
-        self.stage_update_at(
-            binding.destination.shard(),
-            generation,
-            ShardUpdateOp::InstallWorkerMediaReceiver {
-                binding,
-                encoding,
-                emission,
-                replica: group.as_ref().map(|route| route.replica()),
-                control: control.clone(),
-            },
-            None,
-        );
+        let Some((group, control)) = workers.prepare(binding, policy, encoding, emission) else {
+            return;
+        };
+        if let Some(receiver) = workers.receiver_install(binding) {
+            self.stage_update_at(binding.destination.shard(), generation, receiver, None);
+            return;
+        }
         self.stage_update_at(
             binding.origin,
             generation,
@@ -3857,6 +3847,44 @@ impl ControllerActor {
             },
             None,
         );
+    }
+
+    fn apply_worker_media_install(
+        &mut self,
+        shard: ShardId,
+        receipt: crate::route::fabric::WorkerMediaInstallReceipt,
+    ) {
+        use crate::{route::fabric::WorkerMediaOwner, shard_update::ShardUpdateOp};
+        let Some(workers) = self.fabric_workers.as_mut() else {
+            return;
+        };
+        if receipt.shard() != shard || !workers.accepts_install(&receipt) {
+            return;
+        }
+        let (owner, operation) = if receipt.installed {
+            if !matches!(receipt.side, WorkerMediaOwner::Sender) || receipt.cutoff.is_active() {
+                return;
+            }
+            (
+                receipt.binding.destination.shard(),
+                workers.receiver_install(receipt.binding),
+            )
+        } else {
+            if matches!(receipt.side, WorkerMediaOwner::Sender) && receipt.cutoff.has_sender() {
+                return;
+            }
+            (
+                receipt.binding.origin,
+                workers
+                    .rollback_pending(&receipt)
+                    .map(ShardUpdateOp::RetireWorkerMediaSender),
+            )
+        };
+        if let Some(operation) = operation {
+            let generation = self.lifecycle.next_generation();
+            self.stage_update_at(owner, generation, operation, None);
+            self.publish_staged();
+        }
     }
 
     fn publish_track_lifecycle(&mut self, outcome: TrackLifecycleOutcome) {

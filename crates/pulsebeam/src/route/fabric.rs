@@ -1,10 +1,6 @@
-use std::{
-    num::NonZeroU64,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::num::NonZeroU64;
+
+pub(crate) use pulsebeam_fabric::media::worker::MediaAdmission as WorkerMediaCutoff;
 
 use pulsebeam_fabric::media::{
     expectation,
@@ -30,23 +26,25 @@ pub(crate) struct WorkerMediaRelation {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct WorkerMediaCutoff(Arc<AtomicBool>);
+pub(crate) struct WorkerMediaInstallReceipt {
+    pub(crate) binding: WorkerMediaRelation,
+    pub(crate) cutoff: WorkerMediaCutoff,
+    pub(crate) side: WorkerMediaOwner,
+    pub(crate) installed: bool,
+}
 
-impl WorkerMediaCutoff {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
-    }
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WorkerMediaOwner {
+    Sender,
+    Receiver,
+}
 
-    pub(crate) fn is_live(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn fence(&self) {
-        self.0.store(false, Ordering::Release);
-    }
-
-    pub(crate) fn same_lifetime(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+impl WorkerMediaInstallReceipt {
+    pub(crate) fn shard(&self) -> ShardId {
+        match self.side {
+            WorkerMediaOwner::Sender => self.binding.origin,
+            WorkerMediaOwner::Receiver => self.binding.destination.shard(),
+        }
     }
 }
 

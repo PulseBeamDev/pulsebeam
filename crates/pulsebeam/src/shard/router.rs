@@ -146,6 +146,23 @@ struct FabricSource {
     spatial_monitor: Option<Box<crate::track::FabricVideoMonitor>>,
 }
 
+impl Drop for FabricSource {
+    fn drop(&mut self) {
+        match &self.ingress {
+            FabricIngress::Shard { cutoff, .. } => cutoff.fence(),
+            FabricIngress::Publisher { worker_groups, .. } => {
+                for (cutoff, _) in worker_groups
+                    .values()
+                    .flat_map(|group| group.bindings.values())
+                {
+                    cutoff.fence();
+                }
+            }
+            FabricIngress::Network { .. } => {}
+        }
+    }
+}
+
 impl FabricSource {
     fn reliable_quic_publisher(
         &self,
@@ -359,7 +376,8 @@ impl FabricIngress {
                     .iter()
                     .any(|child| child.ingress == ingress && child.lifetime.is_live())
             }),
-            _ => ingress.is_none(),
+            Self::Shard { cutoff, .. } => ingress.is_none() && cutoff.is_active(),
+            Self::Publisher { .. } => ingress.is_none(),
         }
     }
 
@@ -1014,7 +1032,7 @@ impl ShardRuntime {
         else {
             return None;
         };
-        (cutoff.is_live()
+        (cutoff.is_active()
             && source.fanout.write().register_ordered_receiver(
                 branch.branch,
                 self.subscribers.subscriber(destination),
@@ -1039,7 +1057,7 @@ impl ShardRuntime {
         };
         let destination = destinations
             .get_mut(&ready.port)
-            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_live())?;
+            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_active())?;
         let receivers = &mut destination.ordered_receivers;
         if !enabled {
             let index = receivers
@@ -1076,7 +1094,7 @@ impl ShardRuntime {
         plan: &InstalledTrackPlan,
     ) -> Option<FabricSourceHandle> {
         let is_data = emission.profile() == pulsebeam_core::fabric::Profile::Data;
-        if !control.cutoff.is_live()
+        if !control.cutoff.has_sender()
             || replica.is_some_and(|replica| replica.source() != binding.incarnation)
         {
             return None;
@@ -1111,6 +1129,7 @@ impl ShardRuntime {
             let existing = self.fabric_sources.get_mut(source)?;
             let FabricIngress::Shard {
                 binding: installed,
+                cutoff: installed_cutoff,
                 members,
                 feedback: installed_feedback,
                 ordered: installed_ordered,
@@ -1120,6 +1139,7 @@ impl ShardRuntime {
                 return None;
             };
             if *installed != binding
+                || !installed_cutoff.same_lifetime(&control.cutoff)
                 || existing.encoding != encoding
                 || existing.fanout.read().emission() != emission
                 || installed_feedback
@@ -1207,7 +1227,7 @@ impl ShardRuntime {
             .find(|&source| {
                 self.fabric_sources
                     .get(source)
-                    .is_some_and(|source| matches!(&source.ingress, FabricIngress::Shard { binding: current, cutoff, .. } if binding == *current && cutoff.is_live()))
+                    .is_some_and(|source| matches!(&source.ingress, FabricIngress::Shard { binding: current, cutoff, .. } if binding == *current && cutoff.is_active()))
             })
     }
 
@@ -3058,14 +3078,14 @@ impl ShardRuntime {
                     continue;
                 };
                 if !group.bindings.values().any(|(cutoff, binding)| {
-                    cutoff.is_live()
+                    cutoff.is_active()
                         && match binding {
                             WorkerMediaBinding::Ordered(registration) => {
                                 ordered.is_some_and(|unit| {
                                     let port = registration.port();
                                     destinations
                                         .get(&port)
-                                        .is_some_and(|destination| destination.cutoff.is_live())
+                                        .is_some_and(|destination| destination.cutoff.is_active())
                                         && bound.fanout.read().permits_child_data(now, unit, port)
                                 })
                             }
@@ -3132,7 +3152,7 @@ impl ShardRuntime {
             FabricIngress::Publisher { .. } => true,
             FabricIngress::Shard {
                 binding, cutoff, ..
-            } => cutoff.is_live() && self.shard_fabric_track(*binding) == Some(source.track),
+            } => cutoff.is_active() && self.shard_fabric_track(*binding) == Some(source.track),
             FabricIngress::Network { children, .. } => {
                 children.iter().any(|child| child.lifetime.is_live())
             }
@@ -3554,10 +3574,9 @@ impl ShardRuntime {
             || {
                 let mut count = 0usize;
                 let mut cohort = Vec::new();
-                for (&port, destination) in destinations
-                    .iter()
-                    .filter(|(_, dest)| dest.cutoff.is_live() && !dest.ordered_receivers.is_empty())
-                {
+                for (&port, destination) in destinations.iter().filter(|(_, dest)| {
+                    dest.cutoff.is_active() && !dest.ordered_receivers.is_empty()
+                }) {
                     let remaining = MAX_BRANCHES.saturating_add(1).saturating_sub(count);
                     let receivers: Box<[_]> = destination
                         .ordered_receivers
@@ -3606,7 +3625,7 @@ impl ShardRuntime {
 
         let Some(destination) = destinations
             .get(&notice.port)
-            .filter(|dest| dest.cutoff.is_live())
+            .filter(|dest| dest.cutoff.is_active())
         else {
             return ExpectationWrite::Revoked;
         };
@@ -3687,7 +3706,10 @@ impl ShardRuntime {
             return None;
         };
         while let Some((port, event)) = bound.fanout.take_ordered_feedback() {
-            if let Some(dest) = destinations.get(&port).filter(|dest| dest.cutoff.is_live()) {
+            if let Some(dest) = destinations
+                .get(&port)
+                .filter(|dest| dest.cutoff.is_active())
+            {
                 return Some((port, dest.binding, *participant, event));
             }
         }
@@ -3727,7 +3749,7 @@ impl ShardRuntime {
         };
         let destination = destinations.get(&port).filter(|dest| {
             dest.binding == repair.binding
-                && dest.cutoff.is_live()
+                && dest.cutoff.is_active()
                 && dest.ordered_receivers.contains(&repair.receiver)
         })?;
         let count = bound.fanout.read().child_repair_window(
@@ -3789,7 +3811,7 @@ impl ShardRuntime {
         };
         let destination = destinations
             .get(&port)
-            .filter(|dest| dest.binding == receipt.binding && dest.cutoff.is_live())?;
+            .filter(|dest| dest.binding == receipt.binding && dest.cutoff.is_active())?;
         let mut candidates = destination
             .ordered_receivers
             .iter()
@@ -4646,7 +4668,7 @@ mod tests {
             },
         };
         assert_eq!(runtime.set_shard_data_ready(current, true), None);
-        let cutoff = WorkerMediaCutoff::new();
+        let cutoff = WorkerMediaCutoff::default();
         let control = WorkerMediaControl {
             cutoff: cutoff.clone(),
             prepared: PreparedMediaControl::Ordered(port),
@@ -4655,6 +4677,9 @@ mod tests {
             runtime.bind_worker_media_sender(binding, Some(&group), &control),
             Some(())
         );
+        assert!(cutoff.sender_installed());
+        assert_eq!(runtime.set_shard_data_ready(current, true), None);
+        assert!(cutoff.receiver_installed());
         let wrong_source = ShardDataReady {
             binding: WorkerMediaRelation {
                 incarnation: NonZeroU64::MAX,
@@ -4825,13 +4850,15 @@ mod tests {
             ..successor
         };
         let replacement = WorkerMediaControl {
-            cutoff: WorkerMediaCutoff::new(),
+            cutoff: WorkerMediaCutoff::default(),
             prepared: PreparedMediaControl::Ordered(replacement),
         };
         assert_eq!(
             runtime.bind_worker_media_sender(binding, Some(&group), &replacement),
             Some(())
         );
+        assert!(replacement.cutoff.sender_installed());
+        assert!(replacement.cutoff.receiver_installed());
         runtime.retire_worker_media_sender(&retirement);
         assert_eq!(runtime.set_shard_data_ready(successor, true), None);
         assert_eq!(
@@ -5079,11 +5106,12 @@ mod tests {
             };
             let replica = mesh.prepare(0, binding.incarnation).unwrap().replica();
             let control = WorkerMediaControl {
-                cutoff: WorkerMediaCutoff::new(),
+                cutoff: WorkerMediaCutoff::default(),
                 prepared: PreparedMediaControl::Rtp(
                     mesh.prepare_feedback(1, binding.incarnation).unwrap(),
                 ),
             };
+            assert!(control.cutoff.sender_installed());
             let source = runtime
                 .install_worker_media_receiver(
                     binding,
@@ -5094,6 +5122,8 @@ mod tests {
                     &plan,
                 )
                 .unwrap();
+            assert_eq!(runtime.shard_fabric_source(binding), None);
+            assert!(control.cutoff.receiver_installed());
             assert_eq!(runtime.shard_fabric_source(binding), Some(source));
             (binding, source)
         };

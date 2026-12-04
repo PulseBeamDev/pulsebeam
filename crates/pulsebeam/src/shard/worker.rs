@@ -246,6 +246,7 @@ pub(crate) enum ShardEvent {
         incarnation: std::num::NonZeroU64,
         emission: crate::route::fabric::local::Emission,
     },
+    WorkerMediaInstalled(crate::route::fabric::WorkerMediaInstallReceipt),
     ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
     PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
     NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),

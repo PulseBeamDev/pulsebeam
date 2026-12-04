@@ -3307,28 +3307,53 @@ impl ShardExecution {
                 replica,
                 control,
             } => {
-                if let Some(track) = self.runtime.track_handle(binding.publication)
-                    && let Some(plan) = self.plans.get(track)
-                    && self
-                        .runtime
-                        .install_worker_media_receiver(
-                            *binding, *encoding, *emission, *replica, control, plan,
-                        )
-                        .is_some()
-                    && (emission.profile() == Profile::Data
-                        || Self::local_rtp_profile_enabled(emission.profile()))
-                {
-                    self.wake_installed_fabric_receivers(track, binding.publication);
-                }
+                let installed = (|| {
+                    let track = self.runtime.track_handle(binding.publication)?;
+                    let plan = self.plans.get(track)?;
+                    let source = self.runtime.install_worker_media_receiver(
+                        *binding, *encoding, *emission, *replica, control, plan,
+                    )?;
+                    if !control.cutoff.receiver_installed() {
+                        self.runtime.retire_fabric_source(source);
+                        return None;
+                    }
+                    if emission.profile() == Profile::Data
+                        || Self::local_rtp_profile_enabled(emission.profile())
+                    {
+                        self.wake_installed_fabric_receivers(track, binding.publication);
+                    }
+                    Some(())
+                })()
+                .is_some();
+                self.pipeline
+                    .push_shard_event(ShardEvent::WorkerMediaInstalled(
+                        crate::route::fabric::WorkerMediaInstallReceipt {
+                            binding: *binding,
+                            cutoff: control.cutoff.clone(),
+                            side: crate::route::fabric::WorkerMediaOwner::Receiver,
+                            installed,
+                        },
+                    ));
             }
             crate::shard_update::ShardUpdateOp::InstallWorkerMediaSender {
                 binding,
                 group,
                 control,
             } => {
-                let _ = self
+                let installed = self
                     .runtime
-                    .bind_worker_media_sender(*binding, group.as_ref(), control);
+                    .bind_worker_media_sender(*binding, group.as_ref(), control)
+                    .is_some()
+                    && control.cutoff.sender_installed();
+                self.pipeline
+                    .push_shard_event(ShardEvent::WorkerMediaInstalled(
+                        crate::route::fabric::WorkerMediaInstallReceipt {
+                            binding: *binding,
+                            cutoff: control.cutoff.clone(),
+                            side: crate::route::fabric::WorkerMediaOwner::Sender,
+                            installed,
+                        },
+                    ));
             }
             crate::shard_update::ShardUpdateOp::RetireWorkerMediaSender(retirement) => {
                 self.runtime.retire_worker_media_sender(retirement);
