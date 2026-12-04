@@ -83,11 +83,80 @@ impl BoundParticipantLocation {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TrackDestination {
-    resident: bool,
     link_endpoint: Option<Endpoint>,
     worker_interest: Option<ShardId>,
     wan_transit: bool,
     remote_receiver_demand: bool,
+}
+
+#[derive(Default)]
+struct SourceDeliveries(HashMap<TrackAncestry, Vec<(ShardId, TrackDestination)>>);
+
+impl SourceDeliveries {
+    fn reserve(&mut self, identity: TrackAncestry, shard: ShardId) -> bool {
+        let deliveries = self.0.entry(identity).or_default();
+        let Err(position) = deliveries.binary_search_by_key(&shard, |&(shard, _)| shard) else {
+            return false;
+        };
+        deliveries.insert(position, (shard, TrackDestination::default()));
+        true
+    }
+
+    fn get(&self, key: &(TrackAncestry, ShardId)) -> Option<&TrackDestination> {
+        let deliveries = self.0.get(&key.0)?;
+        let position = deliveries
+            .binary_search_by_key(&key.1, |&(shard, _)| shard)
+            .ok()?;
+        deliveries.get(position).map(|(_, delivery)| delivery)
+    }
+
+    fn get_mut(&mut self, key: &(TrackAncestry, ShardId)) -> Option<&mut TrackDestination> {
+        let deliveries = self.0.get_mut(&key.0)?;
+        let position = deliveries
+            .binary_search_by_key(&key.1, |&(shard, _)| shard)
+            .ok()?;
+        deliveries.get_mut(position).map(|(_, delivery)| delivery)
+    }
+
+    fn contains_key(&self, key: &(TrackAncestry, ShardId)) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn for_source(
+        &self,
+        identity: TrackAncestry,
+    ) -> impl Iterator<Item = (ShardId, TrackDestination)> + '_ {
+        self.0.get(&identity).into_iter().flatten().copied()
+    }
+
+    fn remove(&mut self, key: &(TrackAncestry, ShardId)) {
+        let std::collections::hash_map::Entry::Occupied(mut source) = self.0.entry(key.0) else {
+            return;
+        };
+        if let Ok(position) = source
+            .get()
+            .binary_search_by_key(&key.1, |&(shard, _)| shard)
+        {
+            source.get_mut().remove(position);
+        }
+        if source.get().is_empty() {
+            source.remove();
+        }
+    }
+
+    fn remove_source(&mut self, identity: TrackAncestry) {
+        self.0.remove(&identity);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 pub(super) enum TrackLifecycleOperation {
@@ -266,7 +335,7 @@ pub(crate) struct TrackLifecycle {
         TrackAncestry,
         arrayvec::ArrayVec<LocalRtpSource, { crate::track::MAX_SIMULCAST_LAYERS }>,
     >,
-    placements: HashMap<(TrackAncestry, ShardId), TrackDestination>,
+    placements: SourceDeliveries,
     ordered_receivers: HashMap<ConnectionId, HashMap<u64, ShardDataReady>>,
     candidates: HashMap<TrackAncestry, HashSet<Subscriber>>,
     bindings: HashMap<TrackAncestry, HashSet<Subscriber>>,
@@ -283,7 +352,7 @@ impl TrackLifecycle {
             transit: HashMap::new(),
             routed_ingress: HashMap::new(),
             local_rtp_sources: HashMap::new(),
-            placements: HashMap::new(),
+            placements: SourceDeliveries::default(),
             ordered_receivers: HashMap::new(),
             candidates: HashMap::new(),
             bindings: HashMap::new(),
@@ -1334,18 +1403,23 @@ impl TrackLifecycle {
         }
         let desired = self.desired_state(identity, registry);
 
-        if let Some(origin) = desired.origin {
-            self.placements.entry((identity, origin.shard)).or_default();
-        }
-        for shard in desired.candidate_remote_shards() {
-            self.placements.entry((identity, shard)).or_default();
-        }
+        let initializing = desired
+            .candidate_remote_shards()
+            .into_iter()
+            .chain(desired.origin.map(|origin| origin.shard))
+            .filter(|&shard| self.placements.reserve(identity, shard))
+            .collect::<BTreeSet<_>>();
 
         let mut receiver_changes = self.receiver_changes(identity, &desired);
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut receiver_changes, &mut stager);
-        self.stage_active_views(identity, &desired, receiver_changes, &mut stager);
-        self.release_unused_destinations(identity, &desired);
+        self.stage_active_views(
+            identity,
+            &desired,
+            &initializing,
+            receiver_changes,
+            &mut stager,
+        );
 
         self.candidates.insert(identity, desired.candidates);
         self.bindings.insert(identity, desired.bindings);
@@ -1398,10 +1472,6 @@ impl TrackLifecycle {
                 .placements
                 .get(&(identity, shard))
                 .expect("committed candidate shard must retain its placement");
-            debug_assert!(
-                destination.resident,
-                "candidate runtime must remain resident"
-            );
             debug_assert_eq!(
                 destination.link_endpoint.is_some(),
                 if Some(shard) == origin {
@@ -1627,12 +1697,11 @@ impl TrackLifecycle {
             self.remote_destinations(identity, desired.origin.map(|origin| origin.shard));
 
         for (shard, destination) in destinations {
-            let should_be_resident = candidate_shards.contains(&shard);
             let active = active_shards.contains(&shard);
-            if destination.resident && !should_be_resident {
+            if !candidate_shards.contains(&shard) {
                 let changes = receiver_changes.remove(&shard).unwrap_or_default();
                 self.stage_shard_withdrawal(identity, shard, destination, changes, stager);
-                self.clear_destination_state(identity, shard);
+                self.placements.remove(&(identity, shard));
                 continue;
             }
             if let Some(origin) = desired.origin {
@@ -1674,17 +1743,17 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
-        origin: BoundParticipantLocation,
+        initializing: bool,
         remote_receiver_demand: bool,
         receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
     ) -> Option<Endpoint> {
+        let origin = desired.origin?;
         let placement = self
             .placements
             .get(&(identity, origin.shard))
             .copied()
             .expect("origin placement must exist before staging its track view");
-        let origin_was_resident = placement.resident;
         let feedback = desired.track.requires_reverse_route().then_some(Endpoint {
             shard: origin.shard,
             room: identity.room_id,
@@ -1702,10 +1771,10 @@ impl TrackLifecycle {
                     .then_some(remote_receiver_demand),
             },
         );
-        self.mark_resident(identity, origin.shard, false, stager)
+        self.reconcile_transit(identity, origin.shard, false, stager)
             .remote_receiver_demand = remote_receiver_demand;
 
-        if !origin_was_resident {
+        if initializing {
             if let Some(target) = feedback {
                 stager
                     .operations
@@ -1733,6 +1802,7 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
+        initializing: &BTreeSet<ShardId>,
         mut receiver_changes: HashMap<ShardId, Vec<ReceiverChange>>,
         stager: &mut TrackLifecycleStager,
     ) {
@@ -1741,7 +1811,7 @@ impl TrackLifecycle {
             self.stage_origin_view(
                 identity,
                 desired,
-                origin,
+                initializing.contains(&origin.shard),
                 !active.is_empty(),
                 receiver_changes.remove(&origin.shard).unwrap_or_default(),
                 stager,
@@ -1780,8 +1850,8 @@ impl TrackLifecycle {
                     remote_demand_change: None,
                 },
             );
-            self.mark_resident(identity, shard, desired.transit == Some(shard), stager);
-            if !destination.resident
+            self.reconcile_transit(identity, shard, desired.transit == Some(shard), stager);
+            if initializing.contains(&shard)
                 && let Some(target) = feedback
             {
                 stager
@@ -1866,7 +1936,6 @@ impl TrackLifecycle {
         receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
     ) {
-        debug_assert!(destination.resident);
         debug_assert!(
             receiver_changes
                 .iter()
@@ -2019,8 +2088,7 @@ impl TrackLifecycle {
         }
 
         if let Some(origin) = self.local_origin(identity, registry)
-            && let Some(destination) = self.placements.get(&(identity, origin.shard))
-            && destination.resident
+            && self.placements.contains_key(&(identity, origin.shard))
         {
             stager.participant(
                 origin,
@@ -2031,15 +2099,6 @@ impl TrackLifecycle {
             );
         }
 
-        let mut placements = self
-            .placements
-            .iter()
-            .filter_map(|((held, shard), destination)| {
-                (*held == identity).then_some((*shard, *destination))
-            })
-            .collect::<Vec<_>>();
-        placements.sort_by_key(|(shard, _)| shard.index());
-
         let mut receiver_changes: HashMap<_, Vec<_>> = HashMap::new();
         for (shard, connection) in held_receivers {
             receiver_changes
@@ -2047,43 +2106,15 @@ impl TrackLifecycle {
                 .or_default()
                 .push(ReceiverChange::Withdraw(connection));
         }
-        for (shard, destination) in placements {
-            if destination.resident {
-                let changes = receiver_changes.remove(&shard).unwrap_or_default();
-                self.stage_shard_withdrawal(identity, shard, destination, changes, stager);
-            } else {
-                debug_assert!(
-                    destination.link_endpoint.is_none() && destination.worker_interest.is_none(),
-                    "reserved non-resident destination must not own delivery"
-                );
-            }
-        }
-    }
-
-    fn release_unused_destinations(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-    ) {
-        let candidate_shards = desired.candidate_remote_shards();
-        let unused = self
-            .remote_destinations(identity, desired.origin.map(|origin| origin.shard))
-            .into_iter()
-            .filter(|(shard, _)| !candidate_shards.contains(shard))
-            .collect::<Vec<_>>();
-
-        for (shard, destination) in unused {
-            debug_assert!(!destination.resident);
-            debug_assert!(
-                destination.link_endpoint.is_none() && destination.worker_interest.is_none()
-            );
-            self.placements.remove(&(identity, shard));
+        for (shard, destination) in self.placements.for_source(identity) {
+            let changes = receiver_changes.remove(&shard).unwrap_or_default();
+            self.stage_shard_withdrawal(identity, shard, destination, changes, stager);
         }
     }
 
     fn release_placements(&mut self, identity: TrackAncestry) {
         debug_assert!(!self.topology.contains(identity));
-        self.placements.retain(|(held, _), _| *held != identity);
+        self.placements.remove_source(identity);
         self.candidates.remove(&identity);
         self.bindings.remove(&identity);
     }
@@ -2093,16 +2124,10 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         origin_shard: Option<ShardId>,
     ) -> Vec<(ShardId, TrackDestination)> {
-        let mut destinations = self
-            .placements
-            .iter()
-            .filter_map(|((held, shard), destination)| {
-                (*held == identity && Some(*shard) != origin_shard)
-                    .then_some((*shard, *destination))
-            })
-            .collect::<Vec<_>>();
-        destinations.sort_by_key(|(shard, _)| shard.index());
-        destinations
+        self.placements
+            .for_source(identity)
+            .filter(|(shard, _)| Some(*shard) != origin_shard)
+            .collect()
     }
 
     #[allow(
@@ -2135,7 +2160,7 @@ impl TrackLifecycle {
         clippy::expect_used,
         reason = "residency is changed only for a placement reserved by this lifecycle"
     )]
-    fn mark_resident(
+    fn reconcile_transit(
         &mut self,
         identity: TrackAncestry,
         shard: ShardId,
@@ -2146,7 +2171,6 @@ impl TrackLifecycle {
             .placements
             .get_mut(&(identity, shard))
             .expect("track destination disappeared during reconciliation");
-        destination.resident = true;
         if destination.wan_transit != transit {
             destination.wan_transit = transit;
             stager.update(
@@ -2158,18 +2182,6 @@ impl TrackLifecycle {
             );
         }
         destination
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "destination state is changed only for a placement reserved by this lifecycle"
-    )]
-    fn clear_destination_state(&mut self, identity: TrackAncestry, shard: ShardId) {
-        let destination = self
-            .placements
-            .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        *destination = TrackDestination::default();
     }
 
     #[allow(
@@ -2535,17 +2547,21 @@ mod tests {
             }
         }
 
-        for ((identity, shard), destination) in &lifecycle.placements {
+        for ((identity, shard), destination) in
+            lifecycle
+                .placements
+                .0
+                .iter()
+                .flat_map(|(identity, shards)| {
+                    shards
+                        .iter()
+                        .map(move |(shard, destination)| ((identity, shard), destination))
+                })
+        {
             assert!(
                 lifecycle.topology.contains(*identity),
                 "placements must only be retained for published tracks"
             );
-            if destination.link_endpoint.is_some() {
-                assert!(
-                    destination.resident,
-                    "installed routes must have a resident runtime"
-                );
-            }
             let origin =
                 BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
                     .expect("published track must retain a bound publisher");
@@ -2568,10 +2584,7 @@ mod tests {
                     BoundParticipantLocation::for_subscriber(registry, *participant)
                         .is_some_and(|location| location.shard == *shard)
                 });
-                assert_eq!(
-                    destination.resident, has_candidate,
-                    "remote runtime residency must exactly match candidate state"
-                );
+                assert!(has_candidate, "every remote delivery must have a candidate");
                 assert!(destination.link_endpoint.is_none());
                 assert_eq!(
                     destination.worker_interest,
@@ -2584,11 +2597,10 @@ mod tests {
             let origin =
                 BoundParticipantLocation::in_room(registry, &identity.publisher, identity.room_id)
                     .expect("published track must retain a bound publisher");
-            let destination = lifecycle
-                .placements
-                .get(&(identity, origin.shard))
-                .expect("published track must retain its origin placement");
-            assert!(destination.resident, "origin runtime must remain resident");
+            assert!(
+                lifecycle.placements.contains_key(&(identity, origin.shard)),
+                "published track must retain its origin placement"
+            );
         }
     }
 
@@ -2649,8 +2661,11 @@ mod tests {
         assert!(lifecycle.candidates[&identity].is_empty());
         assert!(lifecycle.bindings[&identity].is_empty());
 
-        let origin = destination(&lifecycle, identity, 0);
-        assert!(origin.resident);
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(0)))
+        );
         assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert!(operations_on(&outcome, 0).contains(&OpKind::Published));
         assert!(receiver_updates_on(&outcome, 0).is_empty());
@@ -2835,7 +2850,6 @@ mod tests {
 
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
         let remote = destination(&lifecycle, identity, 1);
-        assert!(remote.resident);
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert!(outcome.operations.iter().any(|operation| matches!(operation,
@@ -2873,7 +2887,6 @@ mod tests {
         );
 
         let remote = destination(&lifecycle, identity, 1);
-        assert!(remote.resident);
         assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
         assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
@@ -3064,7 +3077,6 @@ mod tests {
         );
 
         let remote = destination(&lifecycle, identity, 1);
-        assert!(remote.resident);
         assert!(remote.link_endpoint.is_none());
         assert!(remote.worker_interest.is_none());
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
@@ -3429,7 +3441,11 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        assert!(destination(&lifecycle, identity, 1).resident);
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(1)))
+        );
         assert_eq!(lifecycle.placements.len(), 2);
 
         let first_remove = lifecycle
@@ -3443,7 +3459,11 @@ mod tests {
             .pop()
             .unwrap();
         assert!(!operations_on(&first_remove, 1).contains(&OpKind::WithdrawWorkerMedia));
-        assert!(destination(&lifecycle, identity, 1).resident);
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(1)))
+        );
 
         let second_remove = lifecycle
             .unsubscribe(
@@ -3485,8 +3505,16 @@ mod tests {
             Instant::now(),
         );
 
-        assert!(destination(&lifecycle, identity, 1).resident);
-        assert!(destination(&lifecycle, identity, 2).resident);
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(1)))
+        );
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(2)))
+        );
 
         let outcome = lifecycle
             .unsubscribe(
@@ -3506,7 +3534,11 @@ mod tests {
                 .placements
                 .contains_key(&(identity, ShardId::new(1)))
         );
-        assert!(destination(&lifecycle, identity, 2).resident);
+        assert!(
+            lifecycle
+                .placements
+                .contains_key(&(identity, ShardId::new(2)))
+        );
         assert_internal_invariants(&lifecycle, &registry);
     }
 
@@ -4659,7 +4691,6 @@ mod tests {
                     candidate_shard == shard && active.contains(&participant(candidate))
                 });
                 let destination = destination(&lifecycle, identity, shard);
-                assert!(destination.resident);
                 assert!(destination.link_endpoint.is_none());
                 assert_eq!(
                     destination.worker_interest,
@@ -4693,7 +4724,11 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
-            assert!(destination(&lifecycle, identity, 1).resident);
+            assert!(
+                lifecycle
+                    .placements
+                    .contains_key(&(identity, ShardId::new(1)))
+            );
             assert_internal_invariants(&lifecycle, &registry);
 
             let deactivate = lifecycle.deactivate(
@@ -4705,7 +4740,11 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
-            assert!(destination(&lifecycle, identity, 1).resident);
+            assert!(
+                lifecycle
+                    .placements
+                    .contains_key(&(identity, ShardId::new(1)))
+            );
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
