@@ -3265,24 +3265,45 @@ impl ShardExecution {
             .install_network_repair(child, target, lifetime, Instant::now())
     }
 
+    fn link_route_action(
+        &self,
+        target: crate::shard_update::LinkRouteSpec,
+    ) -> Option<crate::route::RouteAction> {
+        let target_handle = self.runtime.track_handle(target.publication)?;
+        Some(match target.kind {
+            crate::link::ReceiveKind::Forward => crate::route::RouteAction::Forward {
+                target: target_handle,
+            },
+            crate::link::ReceiveKind::Reverse => crate::route::RouteAction::Reverse {
+                target: target_handle,
+            },
+        })
+    }
+
+    pub(super) fn install_link_route(&mut self, target: crate::shard_update::LinkRouteSpec) {
+        if let Some(action) = self.link_route_action(target) {
+            self.runtime.routes.install_action(target.address, action);
+        }
+    }
+
+    pub(super) fn link_route_installed(&self, target: crate::shard_update::LinkRouteSpec) -> bool {
+        self.link_route_action(target)
+            .is_some_and(|action| self.runtime.routes.resolve(target.address) == Some(action))
+    }
+
+    pub(super) fn retire_link_route(&mut self, address: crate::route::NodeRouteAddress) {
+        self.runtime
+            .retire_fabric_route(address, |publication, receivers| {
+                for &receiver in receivers {
+                    self.registry.quic_fabric_changed(receiver, publication);
+                }
+            });
+        let _ = self.runtime.routes.retire(address);
+    }
+
     pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
         debug_assert!(op.is_owned_by(self.shard_id));
         match op {
-            crate::shard_update::ShardUpdateOp::InstallRoute { address, action } => {
-                let Some(handle) = self.runtime.track_handle(action.publication_id()) else {
-                    debug_assert!(false, "a route must target a live shard track");
-                    return;
-                };
-                let action = match action {
-                    crate::shard_update::TrackRouteAction::Forward { .. } => {
-                        crate::route::RouteAction::Forward { target: handle }
-                    }
-                    crate::shard_update::TrackRouteAction::Reverse { .. } => {
-                        crate::route::RouteAction::Reverse { target: handle }
-                    }
-                };
-                self.runtime.routes.install_action(*address, action);
-            }
             crate::shard_update::ShardUpdateOp::InstallLocalFeedback { publication, route } => {
                 self.runtime.install_local_feedback(*publication, route);
             }
@@ -3362,15 +3383,6 @@ impl ShardExecution {
                 if let Some(track) = self.runtime.retire_worker_media_receiver(retirement) {
                     self.notify_quic_fabric_change(track, retirement.binding.publication);
                 }
-            }
-            crate::shard_update::ShardUpdateOp::RetireRoute { address } => {
-                let _ = self.runtime.routes.retire(*address);
-                self.runtime
-                    .retire_fabric_route(*address, |publication, receivers| {
-                        for &receiver in receivers {
-                            self.registry.quic_fabric_changed(receiver, publication);
-                        }
-                    });
             }
             crate::shard_update::ShardUpdateOp::RetireTransport { address } => {
                 self.registry.retire_transport(*address);
@@ -7277,11 +7289,25 @@ mod wrong_owner_tests {
                 origin: None,
             },
         );
-        writer.stage(
+        let target = crate::shard_update::LinkRouteSpec {
+            address: route,
+            publication: publication_id,
+            kind: crate::link::ReceiveKind::Forward,
+        };
+        let mut installed = writer.stage_link_route_install(1, target);
+        let mut wrong_kind = writer.stage_link_route_install(
             1,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                action: crate::shard_update::TrackRouteAction::Forward { publication_id },
+            crate::shard_update::LinkRouteSpec {
+                kind: crate::link::ReceiveKind::Reverse,
+                ..target
+            },
+        );
+        let mut wrong_publication = writer.stage_link_route_install(
+            1,
+            crate::shard_update::LinkRouteSpec {
+                publication: crate::entity::ConnectionId::new()
+                    .fixture_publication(crate::entity::TrackKind::Audio, "missing"),
+                ..target
             },
         );
         let (receiver, handle, _) =
@@ -7294,8 +7320,22 @@ mod wrong_owner_tests {
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 1);
-        assert!(core.execution.runtime.routes.resolve(route).is_some());
+        assert_eq!(installed.try_recv(), Ok(target));
+        assert_eq!(
+            wrong_kind.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            wrong_publication.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
         let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
+        assert_eq!(
+            core.execution.runtime.routes.resolve(route),
+            Some(crate::route::RouteAction::Forward {
+                target: track_handle
+            })
+        );
         assert_eq!(core.execution.runtime.receivers(track_handle), [handle]);
     }
 
@@ -8262,15 +8302,12 @@ mod wrong_owner_tests {
             })
             .collect();
 
-        writer.stage(
-            1,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                action: crate::shard_update::TrackRouteAction::Forward {
-                    publication_id: track_ids[0],
-                },
-            },
-        );
+        let target = crate::shard_update::LinkRouteSpec {
+            address: route,
+            publication: track_ids[0],
+            kind: crate::link::ReceiveKind::Forward,
+        };
+        let mut install = writer.stage_link_route_install(1, target);
         writer.stage_receiver_updates(1, receiver_updates);
         let mut retirement = writer.stage_link_route_cutoff(1, route, Vec::new());
         assert_eq!(writer.publish(), Some(1));
@@ -8297,6 +8334,10 @@ mod wrong_owner_tests {
         assert_eq!(core.apply_updates(1), 1);
         assert!(core.execution.runtime.routes.resolve(route).is_none());
         assert_eq!(retirement.try_recv(), Ok(route));
+        assert_eq!(
+            install.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
@@ -8304,15 +8345,7 @@ mod wrong_owner_tests {
         assert_eq!(core.apply_updates(1), 1);
         assert_eq!(cutoff.await, Ok(()));
 
-        writer.stage(
-            3,
-            crate::shard_update::ShardUpdateOp::InstallRoute {
-                address: route,
-                action: crate::shard_update::TrackRouteAction::Forward {
-                    publication_id: track_ids[0],
-                },
-            },
-        );
+        let _install = writer.stage_link_route_install(3, target);
         writer.stage_receiver_updates(
             3,
             track_ids
@@ -8322,10 +8355,7 @@ mod wrong_owner_tests {
                 })
                 .collect(),
         );
-        writer.stage(
-            3,
-            crate::shard_update::ShardUpdateOp::RetireRoute { address: route },
-        );
+        let _route_cutoff = writer.stage_link_route_cutoff(3, route, Vec::new());
         let residence = crate::shard_update::PublicationResidence::new(
             crate::shard_update::PublicationHolder {
                 shard,

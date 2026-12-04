@@ -15,7 +15,7 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
     use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
     use crate::route::{NodeRouteAddress, RouteId};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{TrackRouteAction, new_shard_update};
+    use crate::shard_update::{LinkRouteSpec, new_shard_update};
     use pulsebeam_link::{
         DeliveryTag, FabricIngress, LinkControl, LinkTime, NetworkClass, NetworkPeer, NodeRouteKey,
         PeerRole, SecretCredential,
@@ -81,18 +81,16 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
     };
     let (mut writer, rx) = new_shard_update(shard);
     let mut updates = ShardUpdateApplication::new(shard, rx);
-    writer.stage(
-        1,
-        ShardUpdateOp::InstallRoute {
-            address: destination,
-            action: TrackRouteAction::Forward {
-                publication_id: publication,
-            },
-        },
-    );
+    let target = LinkRouteSpec {
+        address: destination,
+        publication,
+        kind: crate::link::ReceiveKind::Forward,
+    };
+    let mut route = writer.stage_link_route_install(1, target);
     let mut without_receiver = writer.stage_live_network_child(1, child, lifetime());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
+    assert_eq!(route.try_recv(), Ok(target));
     assert_eq!(without_receiver.try_recv(), Ok(None));
 
     writer.stage_receiver_updates(2, vec![ReceiverUpdate::install(publication, [receiver])]);
@@ -282,16 +280,12 @@ fn wan_child_receipt_requires_receiver_membership_and_exact_window() {
         Err(crate::route::fabric::local::Rejection::Binding)
     );
 
-    writer.stage(
-        4,
-        ShardUpdateOp::RetireRoute {
-            address: destination,
-        },
-    );
+    let mut retired = writer.stage_link_route_cutoff(4, destination, Vec::new());
     let mut delayed = writer.stage_live_network_child(4, child, lifetime());
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert_eq!(delayed.try_recv(), Ok(None));
+    assert_eq!(retired.try_recv(), Ok(destination));
 }
 
 #[derive(Clone, Copy)]

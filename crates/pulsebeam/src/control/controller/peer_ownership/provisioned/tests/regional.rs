@@ -358,7 +358,6 @@ async fn send_data(
         incarnation: NonZeroU64::MIN,
         emission: Emission::DATA,
     };
-    let (commit, receipt) = oneshot::channel();
     receiver.register_endpoint(
         Endpoint {
             shard: ShardId::new(0),
@@ -366,9 +365,12 @@ async fn send_data(
             publication,
             role: EndpointRole::Ingress(receiver_peer),
         },
-        |_, _| receipt,
+        |target| {
+            let (commit, receipt) = oneshot::channel();
+            commit.send(target).unwrap();
+            receipt
+        },
     );
-    commit.send(()).unwrap();
     let spec = || WanLiveReceiveSpec {
         live: LiveReceiveSpec {
             peer: receiver_peer,

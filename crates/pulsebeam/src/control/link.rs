@@ -8,12 +8,13 @@ use pulsebeam_link::{BindingId, Destination, LinkControl, NetworkId, PortId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
+use crate::link::ReceiveKind;
 use crate::route::fabric::local::Emission;
 use crate::route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
-    CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp, ShardUpdateWriter,
-    TrackRouteAction,
+    CompiledRoute, LinkRouteSpec, NetworkReverseChange, NetworkReverseUpdate, ShardUpdateOp,
+    ShardUpdateWriter,
 };
 pub(super) mod wan;
 
@@ -79,7 +80,7 @@ impl EndpointChange {
 
 #[derive(Clone, Copy)]
 struct ReceiveAction {
-    route: TrackRouteAction,
+    route: LinkRouteSpec,
     scope: Option<RouteScope>,
 }
 
@@ -194,7 +195,7 @@ pub(super) struct Links {
     sends: Vec<SendBranch>,
     installed: HashSet<NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
-    installations: HashMap<NodeRouteAddress, (oneshot::Receiver<()>, Option<bool>)>,
+    installations: HashMap<NodeRouteAddress, (oneshot::Receiver<LinkRouteSpec>, Option<bool>)>,
     receives: HashMap<BindingId, ReceiveBranch>,
     retirements: Vec<PendingRetirement>,
 }
@@ -479,18 +480,14 @@ impl Links {
             .iter()
             .filter_map(|address| {
                 let action = self.route_actions.get(address)?;
-                if action.route.publication_id() != track
+                if action.route.publication != track
                     || action.scope.and_then(|scope| scope.ingress) != ingress_peer
                 {
                     return None;
                 }
-                let kind = match action.route {
-                    TrackRouteAction::Forward { .. } => crate::link::ReceiveKind::Forward,
-                    TrackRouteAction::Reverse { .. } => crate::link::ReceiveKind::Reverse,
-                };
                 Some(crate::link::ReceiveDestination {
                     address: *address,
-                    kind,
+                    kind: action.route.kind,
                 })
             })
             .collect();
@@ -508,9 +505,8 @@ impl Links {
     ) {
         match change {
             EndpointChange::Install(endpoint) => {
-                self.register_endpoint(endpoint, |address, action| {
-                    writer.stage(generation, ShardUpdateOp::InstallRoute { address, action });
-                    writer.stage_cutoff(generation)
+                self.register_endpoint(endpoint, |target| {
+                    writer.stage_link_route_install(generation, target)
                 });
             }
             EndpointChange::Withdraw(endpoint) => {
@@ -527,7 +523,7 @@ impl Links {
     pub(super) fn register_endpoint(
         &mut self,
         endpoint: Endpoint,
-        install: impl FnOnce(NodeRouteAddress, TrackRouteAction) -> oneshot::Receiver<()>,
+        install: impl FnOnce(LinkRouteSpec) -> oneshot::Receiver<LinkRouteSpec>,
     ) {
         if self.endpoints.contains_key(&endpoint) {
             return;
@@ -538,29 +534,23 @@ impl Links {
         };
         let (slot, epoch) = slots.allocate(Instant::now());
         let address = NodeRouteAddress::new(RouteId::new(endpoint.shard, slot), epoch);
-        let (action, ingress) = match endpoint.role {
-            EndpointRole::Ingress(peer) => (
-                TrackRouteAction::Forward {
-                    publication_id: endpoint.publication,
-                },
-                Some(peer),
-            ),
-            EndpointRole::Feedback => (
-                TrackRouteAction::Reverse {
-                    publication_id: endpoint.publication,
-                },
-                None,
-            ),
+        let (kind, ingress) = match endpoint.role {
+            EndpointRole::Ingress(peer) => (ReceiveKind::Forward, Some(peer)),
+            EndpointRole::Feedback => (ReceiveKind::Reverse, None),
+        };
+        let target = LinkRouteSpec {
+            address,
+            kind,
+            publication: endpoint.publication,
         };
         self.endpoints.insert(endpoint, address);
         self.install_after(
-            address,
-            action,
+            target,
             Some(RouteScope {
                 room: endpoint.room,
                 ingress,
             }),
-            install(address, action),
+            install(target),
         );
     }
 
@@ -606,22 +596,17 @@ impl Links {
 
     fn install_after(
         &mut self,
-        address: NodeRouteAddress,
-        action: TrackRouteAction,
+        route: LinkRouteSpec,
         scope: Option<RouteScope>,
-        ack: oneshot::Receiver<()>,
+        ack: oneshot::Receiver<LinkRouteSpec>,
     ) {
+        let address = route.address;
         debug_assert!(
             !self.route_actions.contains_key(&address),
             "register a fresh route identity"
         );
-        self.route_actions.insert(
-            address,
-            ReceiveAction {
-                route: action,
-                scope,
-            },
-        );
+        self.route_actions
+            .insert(address, ReceiveAction { route, scope });
         self.installations.insert(address, (ack, None));
     }
 
@@ -654,10 +639,10 @@ impl Links {
             {
                 return Err(pulsebeam_link::BindError::Closed);
             }
-            let TrackRouteAction::Reverse { publication_id } = action.route else {
+            if action.route.kind != ReceiveKind::Reverse {
                 return Err(pulsebeam_link::BindError::Closed);
-            };
-            let identity = (publication_id, action.scope);
+            }
+            let identity = (action.route.publication, action.scope);
             if expected.is_some_and(|expected| expected != identity) {
                 return Err(pulsebeam_link::BindError::Closed);
             }
@@ -700,8 +685,13 @@ impl Links {
     ) -> bool {
         self.installed.contains(&address)
             && self.route_actions.get(&address).is_some_and(|action| {
-                matches!(action.route, TrackRouteAction::Forward { publication_id } if publication_id == track)
-                    && action.scope == Some(RouteScope { room, ingress: Some(peer) })
+                action.route.kind == ReceiveKind::Forward
+                    && action.route.publication == track
+                    && action.scope
+                        == Some(RouteScope {
+                            room,
+                            ingress: Some(peer),
+                        })
             })
     }
 
@@ -783,22 +773,22 @@ impl Links {
     ) {
         self.installed.remove(&address);
         if let Some(action) = self.route_actions.remove(&address) {
-            let source = (address.shard(), action.route.publication_id());
+            let source = (address.shard(), action.route.publication);
             if self.feedback_routes.get(&source) == Some(&address) {
                 self.feedback_routes.remove(&source);
             }
             if let (
-                TrackRouteAction::Forward { publication_id },
+                ReceiveKind::Forward,
                 Some(RouteScope {
                     room,
                     ingress: Some(peer),
                 }),
-            ) = (action.route, action.scope)
+            ) = (action.route.kind, action.scope)
                 && let std::collections::hash_map::Entry::Occupied(mut routes) =
                     self.ingress_routes.entry(peer)
             {
                 if let std::collections::hash_map::Entry::Occupied(mut ingress) =
-                    routes.get_mut().entry((room, publication_id))
+                    routes.get_mut().entry((room, action.route.publication))
                 {
                     ingress.get_mut().remove(&address);
                     if ingress.get().is_empty() {
@@ -857,11 +847,15 @@ impl Links {
 
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut ready = false;
-        for (ack, outcome) in self.installations.values_mut() {
+        for (address, (ack, outcome)) in &mut self.installations {
             if outcome.is_none()
                 && let Poll::Ready(result) = Pin::new(ack).poll(cx)
             {
-                *outcome = Some(result.is_ok());
+                *outcome = Some(result.is_ok_and(|receipt| {
+                    self.route_actions
+                        .get(address)
+                        .is_some_and(|action| action.route == receipt)
+                }));
             }
             ready |= outcome.is_some();
         }
@@ -883,7 +877,11 @@ impl Links {
         self.installations.retain(|address, (ack, outcome)| {
             if outcome.is_none() {
                 *outcome = match ack.try_recv() {
-                    Ok(()) => Some(true),
+                    Ok(receipt) => Some(
+                        self.route_actions
+                            .get(address)
+                            .is_some_and(|action| action.route == receipt),
+                    ),
                     Err(oneshot::error::TryRecvError::Closed) => Some(false),
                     Err(oneshot::error::TryRecvError::Empty) => None,
                 };
@@ -892,19 +890,19 @@ impl Links {
                 self.installed.insert(*address);
                 if let Some(action) = self.route_actions.get(address) {
                     self.feedback_routes
-                        .insert((address.shard(), action.route.publication_id()), *address);
+                        .insert((address.shard(), action.route.publication), *address);
                     if let (
-                        TrackRouteAction::Forward { publication_id },
+                        ReceiveKind::Forward,
                         Some(RouteScope {
                             room,
                             ingress: Some(peer),
                         }),
-                    ) = (action.route, action.scope)
+                    ) = (action.route.kind, action.scope)
                     {
                         self.ingress_routes
                             .entry(peer)
                             .or_default()
-                            .entry((room, publication_id))
+                            .entry((room, action.route.publication))
                             .or_default()
                             .insert(*address);
                     }
@@ -1004,34 +1002,37 @@ mod tests {
         );
         let track = crate::entity::ConnectionId::from_bytes([5; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "network-source");
-        let action = TrackRouteAction::Reverse {
-            publication_id: track,
+        let target = LinkRouteSpec {
+            address,
+            publication: track,
+            kind: ReceiveKind::Reverse,
         };
         let (installed, wait) = oneshot::channel();
-        links.install_after(address, action, None, wait);
+        links.install_after(target, None, wait);
         assert!(links.destinations(track, None).is_empty());
         assert_eq!(
             links.bind_receive(replacement, vec![address]),
             Err(pulsebeam_link::BindError::Closed)
         );
-        installed.send(()).unwrap();
+        installed.send(target).unwrap();
         let receive = links.bind_receive(replacement, vec![address]).unwrap();
         assert!(links.receives.contains_key(&receive.binding));
         let other_address =
             NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(1), 2), 1);
         let other_track = crate::entity::ConnectionId::from_bytes([5; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "other-source");
-        for other_action in [
-            TrackRouteAction::Forward {
-                publication_id: track,
-            },
-            TrackRouteAction::Reverse {
-                publication_id: other_track,
-            },
+        for (publication, kind) in [
+            (track, ReceiveKind::Forward),
+            (other_track, ReceiveKind::Reverse),
         ] {
+            let target = LinkRouteSpec {
+                address: other_address,
+                publication,
+                kind,
+            };
             let (ack, wait) = oneshot::channel();
-            links.install_after(other_address, other_action, None, wait);
-            ack.send(()).unwrap();
+            links.install_after(target, None, wait);
+            ack.send(target).unwrap();
             assert_eq!(
                 links.bind_receive(replacement, vec![address, other_address]),
                 Err(pulsebeam_link::BindError::Closed)
@@ -1148,14 +1149,30 @@ mod tests {
 
         assert!(links.retirements.is_empty());
         assert!(links.destinations(track, None).is_empty());
-        let (failed, wait) = oneshot::channel();
-        links.install_after(address, action, None, wait);
-        drop(failed);
-        assert_eq!(
-            links.bind_receive(replacement, vec![address]),
-            Err(pulsebeam_link::BindError::Closed)
-        );
-        assert!(!links.installed.contains(&address));
+        for receipt in [
+            None,
+            Some(LinkRouteSpec {
+                publication: other_track,
+                ..target
+            }),
+            Some(LinkRouteSpec {
+                address: other_address,
+                ..target
+            }),
+        ] {
+            let (ack, wait) = oneshot::channel();
+            links.install_after(target, None, wait);
+            if let Some(receipt) = receipt {
+                ack.send(receipt).unwrap();
+            } else {
+                drop(ack);
+            }
+            assert_eq!(
+                links.bind_receive(replacement, vec![address]),
+                Err(pulsebeam_link::BindError::Closed)
+            );
+            assert!(!links.installed.contains(&address));
+        }
         links.close_peer(replacement);
     }
 
@@ -1180,18 +1197,23 @@ mod tests {
         let register = |links: &mut Links, endpoint: Endpoint| {
             let mut staged = stage(links, EndpointChange::Install(endpoint));
             let address = links.endpoints[&endpoint];
-            assert!(matches!(staged.lifecycle.as_slice(),
-                [ShardUpdateOp::InstallRoute { address: held, action: TrackRouteAction::Reverse { publication_id } }]
-                if *held == address && *publication_id == endpoint.publication));
-            staged.cutoff_acks.pop().unwrap().send(()).unwrap();
+            let install = staged.link_route_installs.pop().unwrap();
+            assert_eq!(
+                install.target,
+                LinkRouteSpec {
+                    address,
+                    publication: endpoint.publication,
+                    kind: ReceiveKind::Reverse
+                }
+            );
+            assert!(staged.cutoff_acks.is_empty());
+            install.applied.send(install.target).unwrap();
             links.reap();
             address
         };
         let original = endpoint("camera");
         let initial = register(&mut links, original);
         let mut staged = stage(&mut links, EndpointChange::Withdraw(original));
-        assert!(matches!(staged.lifecycle.as_slice(),
-            [ShardUpdateOp::RetireRoute { address }] if *address == initial));
         let retired = staged.link_route_cutoffs.pop().unwrap();
         assert_eq!(retired.target, initial);
         pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
@@ -1241,20 +1263,18 @@ mod tests {
         let track = crate::entity::ConnectionId::from_bytes([9; 16])
             .fixture_publication(crate::entity::TrackKind::Audio, "retired");
         let (installed, installation) = oneshot::channel();
-        links.install_after(
+        let target = LinkRouteSpec {
             address,
-            TrackRouteAction::Forward {
-                publication_id: track,
-            },
-            None,
-            installation,
-        );
+            publication: track,
+            kind: ReceiveKind::Forward,
+        };
+        links.install_after(target, None, installation);
         assert!(links.contains(address));
         let (retired, retirement) = oneshot::channel();
         links.retire_after(address, |_, _| retirement);
         // Dropping the obsolete observer cancels the old installation, even if
         // that shard's queued generation applies after retirement was staged.
-        assert!(installed.send(()).is_err());
+        assert!(installed.send(target).is_err());
         let _ = retired.send(());
         links.reap();
         assert!(!links.contains(address));

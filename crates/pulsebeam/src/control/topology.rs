@@ -183,6 +183,7 @@ impl TrackTopology {
         self.named.scan(project, selector, after, budget, visit)
     }
 
+    #[cfg(test)]
     pub(super) fn sources_in_room(&self, room_id: ProjectRoomKey) -> impl Iterator<Item = &Track> {
         self.rooms
             .get(&room_id)

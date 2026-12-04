@@ -104,18 +104,17 @@ impl ReceiverUpdate {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum TrackRouteAction {
-    Forward { publication_id: PublicationKey },
-    Reverse { publication_id: PublicationKey },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkRouteSpec {
+    pub address: NodeRouteAddress,
+    pub publication: PublicationKey,
+    pub kind: crate::link::ReceiveKind,
 }
 
-impl TrackRouteAction {
-    pub(crate) fn publication_id(self) -> PublicationKey {
-        match self {
-            Self::Forward { publication_id } | Self::Reverse { publication_id } => publication_id,
-        }
-    }
+#[derive(Debug)]
+pub(crate) struct InstallLinkRoute {
+    pub target: LinkRouteSpec,
+    pub applied: oneshot::Sender<LinkRouteSpec>,
 }
 
 #[allow(
@@ -124,10 +123,6 @@ impl TrackRouteAction {
 )]
 #[derive(Debug, Clone)]
 pub(crate) enum ShardUpdateOp {
-    InstallRoute {
-        address: NodeRouteAddress,
-        action: TrackRouteAction,
-    },
     InstallLocalFeedback {
         publication: PublicationKey,
         route: CompiledRoute,
@@ -153,9 +148,6 @@ pub(crate) enum ShardUpdateOp {
     },
     RetireWorkerMediaSender(crate::route::fabric::WorkerMediaRetirement),
     RetireWorkerMediaReceiver(crate::route::fabric::WorkerMediaRetirement),
-    RetireRoute {
-        address: NodeRouteAddress,
-    },
     RetireTransport {
         address: NodeTransportAddress,
     },
@@ -343,6 +335,7 @@ pub(crate) struct ShardUpdate {
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
+    pub link_route_installs: Vec<InstallLinkRoute>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
     pub publication_cutoffs: Vec<PublicationResidence>,
     pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
@@ -372,6 +365,7 @@ impl ShardUpdate {
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
+            link_route_installs: Vec::new(),
             link_route_cutoffs: Vec::new(),
             publication_cutoffs: Vec::new(),
             ordered_receiver_cutoffs: Vec::new(),
@@ -398,6 +392,7 @@ impl ShardUpdate {
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
+            && self.link_route_installs.is_empty()
             && self.link_route_cutoffs.is_empty()
             && self.publication_cutoffs.is_empty()
             && self.ordered_receiver_cutoffs.is_empty()
@@ -411,6 +406,10 @@ impl ShardUpdate {
                 .transport_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.transport.shard() == shard)
+            && self
+                .link_route_installs
+                .iter()
+                .all(|install| install.target.address.shard() == shard)
             && self
                 .link_route_cutoffs
                 .iter()
@@ -721,7 +720,15 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
-        self.stage_link_cutoff(generation, Vec::new())
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("a cutoff fence must have its own shard generation");
+        }
+        let (tx, rx) = oneshot::channel();
+        commit.cutoff_acks.push(tx);
+        rx
     }
 
     pub(crate) fn stage_transport_cutoff(
@@ -797,16 +804,36 @@ impl ShardUpdateWriter {
         commit.publication_cutoffs.push(residence);
     }
 
+    pub(crate) fn stage_link_route_install(
+        &mut self,
+        generation: u64,
+        target: LinkRouteSpec,
+    ) -> oneshot::Receiver<LinkRouteSpec> {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("a Link install must use the current shard generation");
+        }
+        let (applied, receipt) = oneshot::channel();
+        commit
+            .link_route_installs
+            .push(InstallLinkRoute { target, applied });
+        receipt
+    }
+
     pub(crate) fn stage_link_route_cutoff(
         &mut self,
         generation: u64,
         target: NodeRouteAddress,
         bindings: Vec<pulsebeam_link::BindingCutoff>,
     ) -> oneshot::Receiver<NodeRouteAddress> {
-        self.stage(generation, ShardUpdateOp::RetireRoute { address: target });
-        let Some(commit) = self.staged.as_mut() else {
-            pulsebeam_runtime::fatal!("route cutoff must include its withdrawal");
-        };
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation {
+            pulsebeam_runtime::fatal!("a Link cutoff must use the current shard generation");
+        }
         let (applied, receipt) = oneshot::channel();
         commit.cutoff_bindings.extend(bindings);
         commit
@@ -815,22 +842,6 @@ impl ShardUpdateWriter {
         receipt
     }
 
-    pub(crate) fn stage_link_cutoff(
-        &mut self,
-        generation: u64,
-        link: Vec<pulsebeam_link::BindingCutoff>,
-    ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a cutoff fence must have its own shard generation");
-        }
-        let (tx, rx) = pulsebeam_runtime::sync::oneshot::channel();
-        commit.cutoff_bindings.extend(link);
-        commit.cutoff_acks.push(tx);
-        rx
-    }
     pub fn stage(&mut self, generation: u64, op: ShardUpdateOp) {
         let commit = self
             .staged
@@ -978,9 +989,6 @@ impl ShardUpdateOp {
             Self::RetireWorkerMediaReceiver(retirement) => retirement.binding.destination == shard,
             Self::InstallOrderedWorkerReceiver(permit) => permit.target().binding.origin == shard,
             Self::RemoveOrderedWorkerReceiver(ready) => ready.binding.origin == shard,
-            Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
-                address.shard() == shard
-            }
             Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
                 address.shard() == shard
             }

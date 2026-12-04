@@ -9,8 +9,8 @@ use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
-    LinkRouteCutoff, OrderedReceiverCutoff, PublicationResidence, ShardUpdate, ShardUpdateOp,
-    TransportCutoff,
+    InstallLinkRoute, LinkRouteCutoff, OrderedReceiverCutoff, PublicationResidence, ShardUpdate,
+    ShardUpdateOp, TransportCutoff,
 };
 
 use super::core::ShardExecution;
@@ -118,12 +118,8 @@ impl ShardUpdateApplication {
                 {
                     self.apply_lifecycle_op(execution, op);
                 }
-                for op in delta
-                    .lifecycle
-                    .iter()
-                    .filter(|op| phase(op) == LifecyclePhase::Route)
-                {
-                    self.apply_lifecycle_op(execution, op);
+                for install in &delta.link_route_installs {
+                    execution.install_link_route(install.target);
                 }
                 self.pending_update_lifecycle = true;
             }
@@ -153,6 +149,9 @@ impl ShardUpdateApplication {
                 .filter(|op| phase(op) == LifecyclePhase::Binding)
             {
                 self.apply_lifecycle_op(execution, op);
+            }
+            for cutoff in &delta.link_route_cutoffs {
+                execution.retire_link_route(cutoff.target);
             }
             for op in delta
                 .lifecycle
@@ -228,6 +227,11 @@ impl ShardUpdateApplication {
             }
             for sample in delta.viewer_projections.drain(..) {
                 execution.sample_viewer_projection(sample);
+            }
+            for InstallLinkRoute { target, applied } in delta.link_route_installs.drain(..) {
+                if execution.link_route_installed(target) {
+                    let _ = applied.send(target);
+                }
             }
             let media = delta
                 .lifecycle
@@ -374,7 +378,6 @@ impl ShardUpdateApplication {
 #[derive(PartialEq, Eq)]
 enum LifecyclePhase {
     Runtime,
-    Route,
     Binding,
     Retire,
 }
@@ -382,7 +385,6 @@ enum LifecyclePhase {
 fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
-        ShardUpdateOp::InstallRoute { .. } => LifecyclePhase::Route,
         ShardUpdateOp::InstallLocalFeedback { .. }
         | ShardUpdateOp::UpdateNetworkReverse(_)
         | ShardUpdateOp::SetWanTransit { .. }
@@ -390,8 +392,7 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         | ShardUpdateOp::RemoveOrderedWorkerReceiver(_)
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
-        ShardUpdateOp::RetireRoute { .. }
-        | ShardUpdateOp::RetireWorkerMediaSender(_)
+        ShardUpdateOp::RetireWorkerMediaSender(_)
         | ShardUpdateOp::RetireWorkerMediaReceiver(_)
         | ShardUpdateOp::RetireTransport { .. }
         | ShardUpdateOp::RemoveParticipant { .. }

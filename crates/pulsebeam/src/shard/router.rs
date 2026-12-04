@@ -2100,26 +2100,31 @@ impl ShardRuntime {
         address: NodeRouteAddress,
         mut changed: impl FnMut(crate::entity::PublicationKey, &[ParticipantHandle]),
     ) {
-        for (_, bound) in &mut self.fabric_sources {
-            if let FabricIngress::Network {
-                children,
-                repairs,
-                media_repairs,
-                relays,
-                ..
-            } = &mut bound.ingress
-            {
-                let before = children.len();
-                children.retain(|child| child.spec.destination != address);
-                repairs.retain(|repair| repair.child.destination != address);
-                media_repairs.retain(|repair| repair.child.parent.destination != address);
-                relays.retire_input(address);
-                if before != children.len()
-                    && let Some(track) = self.tracks.get(bound.track)
-                {
-                    changed(track.id, &track.receivers);
-                }
-            }
+        let Some(bound) = self
+            .network_fabric_source(address)
+            .and_then(|source| self.fabric_sources.get_mut(source))
+        else {
+            return;
+        };
+        let FabricIngress::Network {
+            children,
+            repairs,
+            media_repairs,
+            relays,
+            ..
+        } = &mut bound.ingress
+        else {
+            return;
+        };
+        let before = children.len();
+        children.retain(|child| child.spec.destination != address);
+        repairs.retain(|repair| repair.child.destination != address);
+        media_repairs.retain(|repair| repair.child.parent.destination != address);
+        relays.retire_input(address);
+        if before != children.len()
+            && let Some(track) = self.tracks.get(bound.track)
+        {
+            changed(track.id, &track.receivers);
         }
     }
 

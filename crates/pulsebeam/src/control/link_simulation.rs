@@ -10,7 +10,7 @@ use crate::link::{HostHealth, host::Host};
 use crate::participant::reverse::ReversePacket;
 use crate::route::RouteId;
 use crate::shard::core::ShardCore;
-use crate::shard_update::{ShardUpdateOp, TrackRouteAction};
+use crate::shard_update::{LinkRouteSpec, ShardUpdateOp};
 use pulsebeam_link::{
     LinkError, LinkRx, LinkTime, NetworkClass, NetworkId, NetworkPeer, PeerRole, SecretCredential,
     SendErrorKind,
@@ -165,23 +165,12 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                             origin: None,
                         },
                     );
-                    writer.stage(
-                        1,
-                        ShardUpdateOp::InstallRoute {
-                            address,
-                            action: TrackRouteAction::Reverse {
-                                publication_id: track,
-                            },
-                        },
-                    );
-                    b.install_after(
+                    let target = LinkRouteSpec {
                         address,
-                        TrackRouteAction::Reverse {
-                            publication_id: track,
-                        },
-                        None,
-                        writer.stage_cutoff(1),
-                    );
+                        publication: track,
+                        kind: ReceiveKind::Reverse,
+                    };
+                    b.install_after(target, None, writer.stage_link_route_install(1, target));
                     assert_eq!(writer.publish(), Some(1));
                     assert_eq!(core.apply_updates(64), 1);
                     destinations.push(address);
@@ -218,17 +207,16 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     },
                 );
                 let source_address = NodeRouteAddress::new(RouteId::new(source, 1), 1);
-                let action = TrackRouteAction::Reverse {
-                    publication_id: track,
+                let target = LinkRouteSpec {
+                    address: source_address,
+                    publication: track,
+                    kind: ReceiveKind::Reverse,
                 };
-                source_writer.stage(
-                    1,
-                    ShardUpdateOp::InstallRoute {
-                        address: source_address,
-                        action,
-                    },
+                a.install_after(
+                    target,
+                    None,
+                    source_writer.stage_link_route_install(1, target),
                 );
-                a.install_after(source_address, action, None, source_writer.stage_cutoff(1));
                 assert!(matches!(
                     a.bind_reverse(source, track, aid, receive.address),
                     Err(pulsebeam_link::BindError::Closed)
@@ -294,15 +282,13 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                     .unwrap();
                 assert_eq!(received(&b, bid, 2).await.local_full, 1);
                 let (writer, core) = &mut shards[1];
-                writer.stage(
-                    2,
-                    ShardUpdateOp::RetireRoute {
-                        address: destinations[1],
-                    },
-                );
-                b.retire_after(destinations[1], |bindings, reverse| {
+                let address = destinations[1];
+                b.retire_registration(address, None, |bindings, reverse| {
                     assert!(reverse.is_none());
-                    writer.stage_link_cutoff(2, bindings)
+                    RetirementReceipt::Route(
+                        address,
+                        writer.stage_link_route_cutoff(2, address, bindings),
+                    )
                 });
                 assert_eq!(writer.publish(), Some(2));
                 assert_eq!(core.apply_updates(64), 1);
@@ -320,15 +306,13 @@ fn udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries() {
                 assert_eq!(receivers[1].try_recv_batch(&mut second, 8), 0);
 
                 let (writer, core) = &mut shards[0];
-                writer.stage(
-                    2,
-                    ShardUpdateOp::RetireRoute {
-                        address: destinations[0],
-                    },
-                );
-                b.retire_after(destinations[0], |bindings, reverse| {
+                let address = destinations[0];
+                b.retire_registration(address, None, |bindings, reverse| {
                     assert!(reverse.is_none());
-                    writer.stage_link_cutoff(2, bindings)
+                    RetirementReceipt::Route(
+                        address,
+                        writer.stage_link_route_cutoff(2, address, bindings),
+                    )
                 });
                 assert_eq!(writer.publish(), Some(2));
                 assert_eq!(core.apply_updates(64), 1);

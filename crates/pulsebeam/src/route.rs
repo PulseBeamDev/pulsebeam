@@ -495,15 +495,7 @@ impl RouteRuntime {
             debug_assert!(false, "the resize above guarantees this slot exists");
             return;
         };
-        if let Some(entry) = slot.as_mut()
-            && entry.epoch == address.epoch
-        {
-            if entry.action != action
-                && let Some(cache) = self.reverse_dedup.get_mut(idx)
-            {
-                *cache = None;
-            }
-            entry.action = action;
+        if slot.is_some() {
             return;
         }
         if let Some(cache) = self.reverse_dedup.get_mut(idx) {
@@ -770,7 +762,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn same_epoch_action_updates_dispatch() {
+    async fn a_live_route_cannot_be_retargeted() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let route = address(0, 0, 7);
         runtime.install_action(
@@ -789,7 +781,7 @@ mod tests {
         let entry = runtime.entry(route).unwrap();
         assert_eq!(
             entry.action,
-            RouteAction::Reverse {
+            RouteAction::Forward {
                 target: crate::keys::TrackHandle::default()
             }
         );
@@ -863,7 +855,7 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn a_new_epoch_hides_superseded_dispatch() {
+    async fn a_new_epoch_cannot_displace_a_live_route() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let old = address(0, 0, 7);
         runtime.install_action(
@@ -881,8 +873,8 @@ mod tests {
             },
         );
 
-        assert!(runtime.entry(replacement).is_some());
-        assert!(runtime.entry(old).is_none());
+        assert!(runtime.entry(replacement).is_none());
+        assert!(runtime.entry(old).is_some());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
