@@ -335,17 +335,21 @@ impl Links {
         match &mut update.plan {
             Some(plan) => {
                 let mut base = plan.clone();
+                #[cfg(test)]
                 base.compiled_remote.clear();
                 base.compiled_reverse = None;
                 base.compiled_network_reverse = None;
                 if self.network_enabled() {
                     self.plans.insert(source, base);
                 }
-                plan.compiled_remote = plan
-                    .remote
-                    .iter()
-                    .map(|address| self.compile(*address))
-                    .collect();
+                #[cfg(test)]
+                {
+                    plan.compiled_remote = plan
+                        .remote
+                        .iter()
+                        .map(|address| self.compile(*address))
+                        .collect();
+                }
                 plan.compiled_reverse = plan.reverse_route.map(|address| self.compile(address));
                 plan.compiled_network_reverse = self
                     .sends

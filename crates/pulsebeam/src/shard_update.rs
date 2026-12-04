@@ -44,6 +44,7 @@ pub(crate) struct TrackPlan {
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
+    #[cfg(test)]
     pub compiled_remote: Vec<CompiledRoute>,
     pub compiled_reverse: Option<CompiledRoute>,
     pub compiled_network_reverse: Option<CompiledRoute>,
@@ -60,6 +61,7 @@ impl TrackPlan {
             remote: unique(remote, "remote"),
             wan_transit: false,
             reverse_route,
+            #[cfg(test)]
             compiled_remote: Vec::new(),
             compiled_reverse: None,
             compiled_network_reverse: None,
@@ -70,22 +72,25 @@ impl TrackPlan {
         let matches = |address, route: &CompiledRoute| {
             address == route.address && route.targets_local_route()
         };
-        self.remote.len() == self.compiled_remote.len()
-            && self
+        #[cfg(test)]
+        if self.remote.len() != self.compiled_remote.len()
+            || !self
                 .remote
                 .iter()
                 .copied()
                 .zip(&self.compiled_remote)
                 .all(|(address, route)| matches(address, route))
-            && match (self.reverse_route, &self.compiled_reverse) {
-                (None, None) => true,
-                (Some(address), Some(route)) => matches(address, route),
-                _ => false,
-            }
-            && self
-                .compiled_network_reverse
-                .as_ref()
-                .is_none_or(|route| route.tx.local_delivery_tag().is_none())
+        {
+            return false;
+        }
+        (match (self.reverse_route, &self.compiled_reverse) {
+            (None, None) => true,
+            (Some(address), Some(route)) => matches(address, route),
+            _ => false,
+        }) && self
+            .compiled_network_reverse
+            .as_ref()
+            .is_none_or(|route| route.tx.local_delivery_tag().is_none())
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -180,12 +185,12 @@ pub(crate) enum ShardUpdateOp {
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
         replica: Option<pulsebeam_fabric::media::worker::Replica>,
-        control: pulsebeam_fabric::media::worker::PreparedMediaControl,
+        control: crate::route::fabric::WorkerMediaControl,
     },
     InstallWorkerMediaSender {
         binding: crate::route::fabric::ShardBinding,
         group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
-        control: pulsebeam_fabric::media::worker::PreparedMediaControl,
+        control: crate::route::fabric::WorkerMediaControl,
     },
     RetireRoute {
         address: NodeRouteAddress,

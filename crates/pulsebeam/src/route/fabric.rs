@@ -1,4 +1,10 @@
-use std::num::NonZeroU64;
+use std::{
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use pulsebeam_fabric::media::{
     expectation,
@@ -21,6 +27,29 @@ pub(crate) struct ShardBinding {
     pub publication: PublicationKey,
     pub origin: ShardId,
     pub incarnation: NonZeroU64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerMediaCutoff(Arc<AtomicBool>);
+
+impl WorkerMediaCutoff {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn fence(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerMediaControl {
+    pub(crate) cutoff: WorkerMediaCutoff,
+    pub(crate) prepared: pulsebeam_fabric::media::worker::PreparedMediaControl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

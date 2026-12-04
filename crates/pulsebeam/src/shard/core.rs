@@ -3752,7 +3752,9 @@ impl ShardExecution {
                     track_handle,
                     crate::shard::router::InstalledTrackPlan {
                         local,
-                        remote: plan.compiled_remote.clone(),
+                        remote: plan.remote.clone(),
+                        #[cfg(test)]
+                        legacy_remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
                         reverse_route: plan
                             .compiled_network_reverse
@@ -3763,7 +3765,7 @@ impl ShardExecution {
                 );
                 plan.local
                     .len()
-                    .saturating_add(plan.compiled_remote.len())
+                    .saturating_add(plan.remote.len())
                     .saturating_add(usize::from(
                         plan.compiled_network_reverse.is_some() || plan.compiled_reverse.is_some(),
                     ))
@@ -6579,7 +6581,7 @@ impl ShardExecution {
             return;
         };
         #[cfg(test)]
-        let route = _route.clone();
+        let route = _route.cloned();
         let port = port.cloned();
         if !self.fabric_publisher_authorized(publisher, source) {
             return;
@@ -6618,11 +6620,13 @@ impl ShardExecution {
             return;
         }
         #[cfg(test)]
-        crate::shard::worker::send_link_frame(
-            &route.tx,
-            route.clock_origin,
-            ShardFrame::FabricDataRepairImage(image),
-        );
+        if let Some(route) = route {
+            crate::shard::worker::send_link_frame(
+                &route.tx,
+                route.clock_origin,
+                ShardFrame::FabricDataRepairImage(image),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -8229,7 +8233,8 @@ mod wrong_owner_tests {
             0
         );
         let installed = core.execution.plans.get(handle).unwrap();
-        assert_eq!(installed.remote, vec![local]);
+        assert_eq!(installed.remote, vec![local.address]);
+        assert_eq!(installed.legacy_remote, vec![local]);
         assert_eq!(installed.reverse_route, Some(reverse));
     }
 

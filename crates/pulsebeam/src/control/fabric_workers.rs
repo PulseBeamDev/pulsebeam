@@ -5,7 +5,10 @@ use std::{
 
 use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedMediaGroup};
 
-use crate::route::{NodeRouteAddress, fabric::ShardBinding};
+use crate::route::{
+    NodeRouteAddress,
+    fabric::{ShardBinding, WorkerMediaControl, WorkerMediaCutoff},
+};
 
 type GroupKey = (NonZeroU64, usize);
 
@@ -24,7 +27,7 @@ struct Group {
 struct Binding {
     group: Option<GroupKey>,
     policy: MediaPolicy,
-    control: PreparedMediaControl,
+    control: WorkerMediaControl,
 }
 
 pub(super) struct FabricWorkers {
@@ -48,7 +51,7 @@ impl FabricWorkers {
         &mut self,
         binding: ShardBinding,
         policy: MediaPolicy,
-    ) -> Option<(Option<PreparedMediaGroup>, PreparedMediaControl)> {
+    ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.shard().index())?;
         let installed = match self
@@ -76,7 +79,7 @@ impl FabricWorkers {
                 let route = group
                     .and_then(|key| self.groups.get(&key))
                     .map(|group| &group.route);
-                let control = match policy {
+                let prepared = match policy {
                     MediaPolicy::Unsequenced => PreparedMediaControl::Unsequenced,
                     MediaPolicy::Rtp => PreparedMediaControl::Rtp(
                         self.mesh.prepare_feedback(origin, binding.incarnation)?,
@@ -89,7 +92,10 @@ impl FabricWorkers {
                 entry.insert(Binding {
                     group,
                     policy,
-                    control,
+                    control: WorkerMediaControl {
+                        cutoff: WorkerMediaCutoff::new(),
+                        prepared,
+                    },
                 })
             }
         };
@@ -104,8 +110,11 @@ impl FabricWorkers {
         let Some(bindings) = self.bindings.remove(&address) else {
             return;
         };
-        for key in bindings.into_values().filter_map(|binding| binding.group) {
-            if let Entry::Occupied(mut entry) = self.groups.entry(key) {
+        for binding in bindings.into_values() {
+            binding.control.cutoff.fence();
+            if let Some(key) = binding.group
+                && let Entry::Occupied(mut entry) = self.groups.entry(key)
+            {
                 let group = entry.get_mut();
                 group.bindings -= 1;
                 if group.bindings == 0 {
