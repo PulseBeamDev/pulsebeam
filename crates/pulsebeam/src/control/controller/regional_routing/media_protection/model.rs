@@ -15,7 +15,7 @@ use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::{
-        RouteId,
+        NodeRouteAddress, RouteId,
         fabric::{LiveNetworkChild, local::Emission, network_repair::MediaInterest},
     },
     shard::worker::ShardFrame,

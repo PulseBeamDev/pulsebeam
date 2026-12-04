@@ -369,8 +369,6 @@ async fn send_data(
         |_, _| receipt,
     );
     commit.send(()).unwrap();
-    let destinations = receiver.destinations(publication, Some(receiver_peer));
-    let address = destinations.first().unwrap().address;
     let spec = || WanLiveReceiveSpec {
         live: LiveReceiveSpec {
             peer: receiver_peer,
@@ -379,7 +377,6 @@ async fn send_data(
             incarnation: publisher.incarnation,
             sequence_anchor: 0,
             emission: publisher.emission,
-            addresses: vec![address],
         },
         canonical_ingress: receiver_peer,
         start,

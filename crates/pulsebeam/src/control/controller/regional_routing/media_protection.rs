@@ -22,7 +22,6 @@ use crate::{
         link::{Links as MediaLinks, LiveReceiveSpec, wan::WanLiveReceiveSpec},
     },
     link::wan_host::{ParentSend, PendingTx, WanTx, WarmReceive},
-    route::NodeRouteAddress,
 };
 
 use super::{
@@ -542,7 +541,6 @@ impl Input<()> {
         permit: Permit<'_>,
         hop: Hop,
         canonical: NetworkId,
-        addresses: Vec<NodeRouteAddress>,
         now: Instant,
     ) -> Option<Self> {
         let source = permit.source;
@@ -556,7 +554,6 @@ impl Input<()> {
                     incarnation: source.publisher.incarnation,
                     sequence_anchor: source.sequence_anchor,
                     emission: source.publisher.emission,
-                    addresses,
                 },
                 canonical_ingress: canonical,
                 start: source.window_start,
@@ -580,17 +577,11 @@ impl Input<()> {
         Some(Self::new(permit, hop, ack, (), now))
     }
 
-    fn refresh_routed(
-        &self,
-        links: &MediaLinks,
-        addresses: &[NodeRouteAddress],
-        expires: Instant,
-        now: Instant,
-    ) -> Option<bool> {
+    fn refresh_routed(&self, links: &MediaLinks, expires: Instant, now: Instant) -> Option<bool> {
         let peer = self.hop.upstream.network;
         let window = self.ack.window;
         links
-            .retain_routed_wan_receive(peer, window, addresses, expires, now)
+            .retain_routed_wan_receive(peer, window, expires, now)
             .then(|| links.routed_wan_ack(peer, window, now) == Some(self.ack))
     }
 
@@ -624,7 +615,6 @@ trait ReceiveEffects {
 struct RoutedReceiveEffects<'a> {
     actor: &'a mut ControllerActor,
     local: Member,
-    addresses: Vec<NodeRouteAddress>,
     now: Instant,
     updates: &'a mut Vec<Update>,
 }
@@ -635,7 +625,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
             .actor
             .links
             .as_ref()
-            .and_then(|links| leg.refresh_routed(links, &self.addresses, permit.expires, self.now))
+            .and_then(|links| leg.refresh_routed(links, permit.expires, self.now))
         {
             Some(true) => leg
                 .announce(permit, &[self.local], self.now, self.updates)
@@ -646,14 +636,7 @@ impl ReceiveEffects for RoutedReceiveEffects<'_> {
     }
 
     fn stage(&mut self, permit: Permit<'_>, hop: Hop, canonical: NetworkId) -> Option<Input<()>> {
-        Input::stage_routed(
-            self.actor,
-            permit,
-            hop,
-            canonical,
-            self.addresses.clone(),
-            self.now,
-        )
+        Input::stage_routed(self.actor, permit, hop, canonical, self.now)
     }
 
     fn retire(&mut self, leg: Input<()>) {
@@ -880,12 +863,11 @@ impl Receivers {
             let Some(links) = actor.links.as_mut() else {
                 break;
             };
-            let Some(addresses) = links
-                .relay_targets(canonical, relay::LIMIT)
-                .and_then(|mut targets| targets.remove(&key))
-            else {
+            links.reap();
+            let source = plan.route.permit.source;
+            if !links.has_wan_ingress(canonical, source.room, source.publisher.publication) {
                 continue;
-            };
+            }
             let state = ReceiveLegs::reconcile(
                 self.routes.remove(&key),
                 &plan.route,
@@ -895,7 +877,6 @@ impl Receivers {
                 &mut RoutedReceiveEffects {
                     actor,
                     local,
-                    addresses,
                     now,
                     updates: &mut updates,
                 },

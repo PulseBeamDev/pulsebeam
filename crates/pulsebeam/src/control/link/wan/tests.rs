@@ -161,7 +161,6 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             incarnation: NonZeroU64::MIN,
             sequence_anchor: 0,
             emission: Emission::DATA,
-            addresses: vec![address],
         },
         canonical_ingress: peer,
         start,
@@ -525,16 +524,15 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(!links.accept_wan_retirements(sender_peer, &retired_label));
     assert!(relay_tx.is_live());
     let renewed = deadline + Duration::from_secs(3);
-    links.retain_wan_live_receives(peer, now, renewed, |current, _, _, _| current == ack);
+    links.retain_wan_live_receives(peer, now, renewed, |current, _, _| current == ack);
     assert_eq!(
         links.wan[&peer].receives[&live_window.ssrc()].expires(),
         renewed
     );
     assert!(live_cutoff.is_live());
-    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, children, _| {
+    links.retain_wan_live_receives(peer, now, renewed, |current, ingress, _| {
         assert_eq!(current, ack);
         assert_eq!(ingress, peer);
-        assert_eq!(children, [child]);
         false
     });
     assert!(!live_cutoff.is_live());
@@ -582,6 +580,23 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     assert!(links.routed_wan_ack(peer, live_window, now).is_none());
     links.retire_routed_wan_receive(peer, live_window);
     assert!(routed_cutoff.is_live());
+    assert!(links.retain_routed_wan_receive(peer, routed_window, now + timeout, now));
+    let added = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 3), 1);
+    let (committed, receipt) = oneshot::channel();
+    links.install_after(
+        added,
+        TrackRouteAction::Forward {
+            publication_id: publication,
+        },
+        Some(RouteScope {
+            room,
+            ingress: Some(peer),
+        }),
+        receipt,
+    );
+    committed.send(()).unwrap();
+    links.reap();
+    assert!(!links.retain_routed_wan_receive(peer, routed_window, now + timeout, now));
     for _ in 0..2 {
         links.retire_routed_wan_receive(peer, routed_window);
         assert!(!routed_cutoff.is_live());
@@ -591,7 +606,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut replacement = spec();
     replacement.live.publication = receiver.fixture_publication(TrackKind::Data, "replacement");
     replacement.live.incarnation = NonZeroU64::new(2).unwrap();
-    replacement.live.addresses = vec![NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1)];
+    let replacement_address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 2), 1);
     let replacement_source = WanSourceWindow {
         publisher: PublisherAnchor {
             publication: replacement.live.publication,
@@ -602,7 +617,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     };
     let (committed, receipt) = oneshot::channel();
     links.install_after(
-        replacement.live.addresses[0],
+        replacement_address,
         TrackRouteAction::Forward {
             publication_id: replacement_source.publisher.publication,
         },

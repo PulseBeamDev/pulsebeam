@@ -612,27 +612,29 @@ fn receive(
     now: Instant,
 ) -> Option<Window> {
     let links = actor.links.as_mut()?;
-    let addresses = links
-        .relay_targets(installed.canonical, relay::LIMIT)
-        .and_then(|mut routes| routes.remove(&source.scope()))
-        .unwrap_or_default();
+    links.reap();
+    let has_ingress = links.has_wan_ingress(
+        installed.canonical,
+        source.room,
+        source.publisher.publication,
+    );
     if let Some(window) = installed.window {
         let same_source = installed.source.same_window(source);
         if same_source
             && !installed.base_only
             && installed.upstream.network == upstream.network
-            && links.retain_routed_wan_receive(upstream.network, window, &addresses, expires, now)
+            && links.retain_routed_wan_receive(upstream.network, window, expires, now)
         {
             return Some(window);
         }
-        tracing::debug!(?window, ?upstream.network, same_source, targets = addresses.len(), "regional media receive replaced");
+        tracing::debug!(?window, ?upstream.network, same_source, has_ingress, "regional media receive replaced");
         links.retire_routed_wan_receive(installed.upstream.network, window);
         installed.window = None;
     }
     installed.source = source;
     installed.upstream = upstream;
     installed.next_renew = now;
-    if installed.base_only || addresses.is_empty() {
+    if installed.base_only || !has_ingress {
         return None;
     }
     installed.window = actor.stage_peer_wan_live_receive(
@@ -645,7 +647,6 @@ fn receive(
                 incarnation: source.publisher.incarnation,
                 sequence_anchor: source.sequence_anchor,
                 emission: source.publisher.emission,
-                addresses,
             },
             canonical_ingress: installed.canonical,
             start: source.window_start,

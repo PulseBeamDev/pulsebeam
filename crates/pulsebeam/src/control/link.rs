@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -89,8 +89,10 @@ pub(super) struct LiveReceiveSpec {
     pub incarnation: std::num::NonZeroU64,
     pub sequence_anchor: u64,
     pub emission: Emission,
-    pub addresses: Vec<NodeRouteAddress>,
 }
+
+type IngressRoutes =
+    HashMap<NetworkId, HashMap<(ProjectRoomKey, PublicationKey), BTreeSet<NodeRouteAddress>>>;
 
 struct ReceiveBranch {
     peer: NetworkId,
@@ -135,6 +137,7 @@ pub(super) struct Links {
     endpoints: HashMap<Endpoint, NodeRouteAddress>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
+    ingress_routes: IngressRoutes,
     sends: Vec<SendBranch>,
     installed: HashSet<NodeRouteAddress>,
     route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
@@ -169,6 +172,7 @@ impl Links {
             endpoints: HashMap::new(),
             routes: HashMap::new(),
             feedback_routes: HashMap::new(),
+            ingress_routes: IngressRoutes::new(),
             sends: Vec::new(),
             installed: HashSet::new(),
             route_actions: HashMap::new(),
@@ -387,33 +391,29 @@ impl Links {
                 .is_some_and(|wan| wan.carriage == wan::Carriage::Ownership)
     }
 
-    pub(super) fn relay_targets(
-        &mut self,
-        peer: NetworkId,
-        limit: usize,
-    ) -> Option<BTreeMap<super::controller::peer_ownership::relay::Key, Vec<NodeRouteAddress>>>
-    {
-        use super::controller::peer_ownership::relay::Key;
-        self.reap();
-        let mut targets = BTreeMap::<_, Vec<_>>::new();
-        for address in &self.installed {
-            let Some(action) = self.route_actions.get(address) else {
-                continue;
-            };
-            let Some(scope) = action.scope else { continue };
-            let reverse = matches!(action.route, TrackRouteAction::Reverse { .. });
-            if (reverse && scope.ingress.is_none()) || (!reverse && scope.ingress == Some(peer)) {
-                let key = Key::new(scope.room, action.route.publication_id(), reverse);
-                if targets.len() >= limit && !targets.contains_key(&key) {
-                    return None;
-                }
-                targets.entry(key).or_default().push(*address);
-            }
+    pub(super) fn has_wan_ingress(
+        &self,
+        canonical: NetworkId,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+    ) -> bool {
+        Self::wan_ingress_routes(&self.ingress_routes, canonical, room, publication).is_some()
+    }
+
+    fn wan_ingress_routes(
+        routes: &IngressRoutes,
+        canonical: NetworkId,
+        room: ProjectRoomKey,
+        publication: PublicationKey,
+    ) -> Option<&BTreeSet<NodeRouteAddress>> {
+        let peer = routes.get(&canonical)?;
+        if peer.len() > super::controller::peer_ownership::relay::LIMIT {
+            return None;
         }
-        for addresses in targets.values_mut() {
-            addresses.sort_by_key(|address| (address.route.get(), address.epoch));
-        }
-        Some(targets)
+        peer.get(&(room, publication)).filter(|destinations| {
+            !destinations.is_empty()
+                && destinations.len() <= crate::route::fabric::local::MAX_BRANCHES
+        })
     }
 
     pub(super) fn destinations(
@@ -522,7 +522,10 @@ impl Links {
         scope: Option<RouteScope>,
         ack: oneshot::Receiver<()>,
     ) {
-        self.installed.remove(&address);
+        debug_assert!(
+            !self.route_actions.contains_key(&address),
+            "register a fresh route identity"
+        );
         self.route_actions.insert(
             address,
             ReceiveAction {
@@ -693,6 +696,28 @@ impl Links {
             if self.feedback_routes.get(&source) == Some(&address) {
                 self.feedback_routes.remove(&source);
             }
+            if let (
+                TrackRouteAction::Forward { publication_id },
+                Some(RouteScope {
+                    room,
+                    ingress: Some(peer),
+                }),
+            ) = (action.route, action.scope)
+                && let std::collections::hash_map::Entry::Occupied(mut routes) =
+                    self.ingress_routes.entry(peer)
+            {
+                if let std::collections::hash_map::Entry::Occupied(mut ingress) =
+                    routes.get_mut().entry((room, publication_id))
+                {
+                    ingress.get_mut().remove(&address);
+                    if ingress.get().is_empty() {
+                        ingress.remove();
+                    }
+                }
+                if routes.get().is_empty() {
+                    routes.remove();
+                }
+            }
         }
         self.installations.remove(&address);
         let mut retirements: Vec<_> = slot.into_iter().collect();
@@ -776,6 +801,21 @@ impl Links {
                 if let Some(action) = self.route_actions.get(address) {
                     self.feedback_routes
                         .insert((address.shard(), action.route.publication_id()), *address);
+                    if let (
+                        TrackRouteAction::Forward { publication_id },
+                        Some(RouteScope {
+                            room,
+                            ingress: Some(peer),
+                        }),
+                    ) = (action.route, action.scope)
+                    {
+                        self.ingress_routes
+                            .entry(peer)
+                            .or_default()
+                            .entry((room, publication_id))
+                            .or_default()
+                            .insert(*address);
+                    }
                 }
             } else if *outcome == Some(false) {
                 self.route_actions.remove(address);

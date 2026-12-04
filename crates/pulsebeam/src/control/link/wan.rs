@@ -595,20 +595,23 @@ impl Links {
         self.reap();
         let live = spec.live;
         if spec.expires <= now
-            || live.addresses.is_empty()
-            || live.addresses.len() > crate::route::fabric::local::MAX_BRANCHES
             || !self.is_wan_peer(spec.canonical_ingress)
             || (spec.protected && !(spec.routed && spec.regional.is_some()))
         {
             return Err(BindError::Closed);
         }
-        if live.addresses.iter().enumerate().any(|(i, &address)| {
+        let addresses = Self::wan_ingress_routes(
+            &self.ingress_routes,
+            spec.canonical_ingress,
+            live.room,
+            live.publication,
+        )
+        .ok_or(BindError::Closed)?
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+        if addresses.iter().any(|&address| {
             !self.allows_live_scope(spec.canonical_ingress, live.room, live.publication, address)
-                || live
-                    .addresses
-                    .iter()
-                    .take(i)
-                    .any(|earlier| *earlier == address)
         }) {
             return Err(BindError::Closed);
         }
@@ -643,9 +646,8 @@ impl Links {
             live.emission.wire_profile().1,
         )
         .map_err(|_| BindError::UnsupportedProfile)?;
-        let bindings = self.bind_wan_locals(&live.addresses)?;
-        let built = live
-            .addresses
+        let bindings = self.bind_wan_locals(&addresses)?;
+        let built = addresses
             .iter()
             .zip(&bindings)
             .map(|(&destination, (_, tx))| {
@@ -772,11 +774,25 @@ impl Links {
         changed
     }
 
+    fn receive_has_current_ingress(routes: &IngressRoutes, live: &LiveAdvertisement) -> bool {
+        Self::wan_ingress_routes(
+            routes,
+            live.canonical_ingress,
+            live.ack.room,
+            live.ack.publication,
+        )
+        .is_some_and(|expected| {
+            live.children
+                .iter()
+                .map(|child| child.destination)
+                .eq(expected.iter().copied())
+        })
+    }
+
     pub(in crate::control) fn regional_incumbent(
         &self,
         source: WanSourceWindow,
         canonical: NetworkId,
-        addresses: &[crate::route::NodeRouteAddress],
         selected: Member,
         now: Instant,
     ) -> Option<NetworkId> {
@@ -793,11 +809,7 @@ impl Links {
                         && live.canonical_ingress == canonical
                         && receive.bindings.len() == live.children.len()
                         && receive.bindings.iter().all(|(_, tx)| tx.is_live())
-                        && live
-                            .children
-                            .iter()
-                            .map(|child| child.destination)
-                            .eq(addresses.iter().copied())
+                        && Self::receive_has_current_ingress(&self.ingress_routes, live)
                         && regional.source.same_window(source)
                         && regional.source.origin == source.origin
                         && (!regional.warming || observed))
@@ -839,12 +851,7 @@ impl Links {
         peer: NetworkId,
         now: Instant,
         expires: Instant,
-        mut keep: impl FnMut(
-            WanLiveRouteAck,
-            NetworkId,
-            &[LiveNetworkChild],
-            Option<WanSourceWindow>,
-        ) -> bool,
+        mut keep: impl FnMut(WanLiveRouteAck, NetworkId, Option<WanSourceWindow>) -> bool,
     ) {
         let Some(peer) = self.wan.get_mut(&peer) else {
             return;
@@ -859,10 +866,10 @@ impl Links {
             if now < expires.min(receive.expires())
                 && receive.bindings.len() == live.children.len()
                 && receive.bindings.iter().all(|(_, tx)| tx.is_live())
+                && Self::receive_has_current_ingress(&self.ingress_routes, live)
                 && keep(
                     live.ack,
                     live.canonical_ingress,
-                    &live.children,
                     live.regional.as_ref().map(|regional| regional.source),
                 )
                 && if receive.pending.is_some() {
@@ -887,7 +894,6 @@ impl Links {
         &self,
         peer: NetworkId,
         window: Window,
-        addresses: &[NodeRouteAddress],
         expires: Instant,
         now: Instant,
     ) -> bool {
@@ -901,19 +907,7 @@ impl Links {
                     && receive.live.as_ref().is_some_and(|live| {
                         live.routed
                             && receive.bindings.len() == live.children.len()
-                            && live
-                                .children
-                                .iter()
-                                .map(|child| child.destination)
-                                .eq(addresses.iter().copied())
-                            && addresses.iter().all(|&address| {
-                                self.allows_live_scope(
-                                    live.canonical_ingress,
-                                    live.ack.room,
-                                    live.ack.publication,
-                                    address,
-                                )
-                            })
+                            && Self::receive_has_current_ingress(&self.ingress_routes, live)
                     })
                     && if receive.pending.is_some() {
                         expires >= receive.expires()
