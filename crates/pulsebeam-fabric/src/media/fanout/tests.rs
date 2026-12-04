@@ -177,7 +177,7 @@ fn reliable_expectations_settle_wholly_missing_units_without_extending_retention
     );
     for seq in 0..64 {
         assert_eq!(
-            fanout.tick_data_propagation(expires, |_, _, _, _| panic!("expired")),
+            fanout.tick_data_propagation(first.space(), expires, |_, _, _, _| panic!("expired")),
             Some(PropagationStep::Settled {
                 unit: make(seq),
                 branch,
@@ -187,7 +187,7 @@ fn reliable_expectations_settle_wholly_missing_units_without_extending_retention
         );
     }
     assert_eq!(
-        fanout.tick_data_propagation(expires, |_, _, _, _| panic!("drained")),
+        fanout.tick_data_propagation(first.space(), expires, |_, _, _, _| panic!("drained")),
         None
     );
     for seq in 0..64 {
@@ -260,7 +260,9 @@ fn repair_claims_require_exact_expectation_and_consume_only_on_successful_handof
         fanout.request_data_repair(now, target, first),
         RepairAdmission::Ineligible
     );
-    fanout.tick_data_propagation(now, |_, _, _, _| ExpectationWrite::Queued);
+    fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| {
+        ExpectationWrite::Queued
+    });
     assert!(fanout.settle_data_propagation(
         now,
         unit,
@@ -335,7 +337,9 @@ fn repair_claims_require_exact_expectation_and_consume_only_on_successful_handof
         .accept_data_expectation(expires, following_unit, |_, _| true)
         .unwrap();
     while let Some(PropagationStep::Settled { .. }) =
-        fanout.tick_data_propagation(expires, |_, _, _, _| ExpectationWrite::Queued)
+        fanout.tick_data_propagation(destination.space(), expires, |_, _, _, _| {
+            ExpectationWrite::Queued
+        })
     {}
     assert!(fanout.settle_data_propagation(
         expires,
@@ -582,7 +586,9 @@ fn live_and_repair_race_through_one_branch_queue_and_keep_original_content() {
         fanout
             .accept_data_expectation(now, unit, |_, selected| selected == destination)
             .unwrap();
-        fanout.tick_data_propagation(now, |_, _, _, _| ExpectationWrite::Queued);
+        fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| {
+            ExpectationWrite::Queued
+        });
         assert!(fanout.settle_data_propagation(
             now,
             unit,
@@ -803,10 +809,15 @@ fn local_expectation_keeps_the_source_admission_deadline() {
         Ok(ExpectationAdmission::First)
     );
     assert_eq!(
-        fanout.tick_data_propagation(now, |_, _, _, _| ExpectationWrite::Queued),
+        fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| {
+            ExpectationWrite::Queued
+        }),
         Some(PropagationStep::Attempted)
     );
-    assert_eq!(fanout.data_propagation_deadline(), Some(deadline));
+    assert_eq!(
+        fanout.data_propagation_deadline(destination.space()),
+        Some(deadline)
+    );
     assert_eq!(
         fanout.accept_data_expectation_until(deadline, Some(deadline), unit, |_, _| panic!(
             "expired retry"
@@ -814,7 +825,9 @@ fn local_expectation_keeps_the_source_admission_deadline() {
         Err(ExpectationError::Retired)
     );
     assert_eq!(
-        fanout.tick_data_propagation(deadline, |_, _, _, _| panic!("expired admission")),
+        fanout.tick_data_propagation(destination.space(), deadline, |_, _, _, _| panic!(
+            "expired admission"
+        )),
         Some(PropagationStep::Settled {
             unit,
             branch,
@@ -926,7 +939,9 @@ fn oversized_expectation_cohort_leaves_no_work_or_replay_fence() {
         ),
         Err(ExpectationError::Capacity)
     );
-    assert_eq!(expectations.deadline(), None);
+    for &((_, receiver), _) in &oversized {
+        assert_eq!(expectations.deadline(receiver.space()), None);
+    }
     assert_eq!(expectations.delivery_deadline(), None);
     assert_eq!(
         expectations.accept(
@@ -998,10 +1013,12 @@ fn repair_requires_confirmed_expectation_even_after_reporting() {
         fanout
             .accept_data_expectation(now, unit, |_, _| true)
             .unwrap();
-        fanout.tick_data_propagation(now, |_, _, _, _| ExpectationWrite::Queued);
+        fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| {
+            ExpectationWrite::Queued
+        });
         assert!(fanout.settle_data_propagation(now, unit, branch, destination, outcome));
         assert_eq!(
-            fanout.tick_data_propagation(now, |_, _, _, _| unreachable!()),
+            fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| unreachable!()),
             Some(PropagationStep::Settled {
                 unit,
                 branch,
@@ -1035,13 +1052,17 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         Ok(ExpectationAdmission::First)
     );
     assert_eq!(
-        fanout.tick_data_propagation(now, |key, dest, expected, incarnation| {
-            assert_eq!(
-                (key, dest, expected, incarnation),
-                (branch, destination, unit, NonZeroU64::MIN)
-            );
-            ExpectationWrite::Backpressured
-        }),
+        fanout.tick_data_propagation(
+            destination.space(),
+            now,
+            |key, dest, expected, incarnation| {
+                assert_eq!(
+                    (key, dest, expected, incarnation),
+                    (branch, destination, unit, NonZeroU64::MIN)
+                );
+                ExpectationWrite::Backpressured
+            }
+        ),
         Some(PropagationStep::Attempted)
     );
     assert!(!fanout.settle_data_propagation(now, unit, branch, destination, confirm));
@@ -1050,17 +1071,23 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         None
     );
     assert_eq!(
-        fanout.tick_data_propagation(now, |_, _, _, _| panic!("retry too soon")),
+        fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| panic!(
+            "retry too soon"
+        )),
         None
     );
     assert_eq!(
-        fanout.tick_data_propagation(retry, |key, dest, expected, incarnation| {
-            assert_eq!(
-                (key, dest, expected, incarnation),
-                (branch, destination, unit, NonZeroU64::MIN)
-            );
-            ExpectationWrite::Queued
-        }),
+        fanout.tick_data_propagation(
+            destination.space(),
+            retry,
+            |key, dest, expected, incarnation| {
+                assert_eq!(
+                    (key, dest, expected, incarnation),
+                    (branch, destination, unit, NonZeroU64::MIN)
+                );
+                ExpectationWrite::Queued
+            }
+        ),
         Some(PropagationStep::Attempted)
     );
     assert!(!fanout.settle_data_propagation(retry, unit, branch, wrong, confirm));
@@ -1103,7 +1130,9 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         PropagationOutcome::Failed
     ));
     assert_eq!(
-        fanout.tick_data_propagation(retry, |_, _, _, _| panic!("already settled")),
+        fanout.tick_data_propagation(destination.space(), retry, |_, _, _, _| panic!(
+            "already settled"
+        )),
         Some(PropagationStep::Settled {
             unit,
             branch,
@@ -1160,7 +1189,9 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
     );
     assert!(!fanout.settle_data_propagation(retry, revoked, replacement, destination, confirm));
     assert_eq!(
-        fanout.tick_data_propagation(retry, |_, _, _, _| panic!("revoked before handoff")),
+        fanout.tick_data_propagation(destination.space(), retry, |_, _, _, _| panic!(
+            "revoked before handoff"
+        )),
         Some(PropagationStep::Settled {
             unit: revoked,
             branch,
@@ -1169,7 +1200,7 @@ fn reliable_propagation_retries_and_settles_only_the_current_exact_child() {
         })
     );
     assert_eq!(
-        fanout.tick_data_propagation(retry, |_, _, _, _| panic!("drained")),
+        fanout.tick_data_propagation(destination.space(), retry, |_, _, _, _| panic!("drained")),
         None
     );
     assert_eq!(
@@ -1239,22 +1270,28 @@ fn check_two_child_receipts(histories: [ReceiptHistory; 2]) {
         Ok(ExpectationAdmission::First)
     );
     let mut attempted = std::collections::BTreeSet::new();
-    for _ in receivers {
+    for selected in receivers.into_iter().rev() {
         assert_eq!(
-            fanout.tick_data_propagation(now, |branch, receiver, expected, incarnation| {
-                let history = recipients()
-                    .find_map(|((binding, emitted), history)| {
-                        (binding == (receiver, branch) && emitted == incarnation).then_some(history)
-                    })
-                    .unwrap();
-                assert_eq!(expected, unit);
-                assert!(attempted.insert(incarnation));
-                if history == ReceiptHistory::Backpressured {
-                    ExpectationWrite::Backpressured
-                } else {
-                    ExpectationWrite::Queued
+            fanout.tick_data_propagation(
+                selected.space(),
+                now,
+                |branch, receiver, expected, incarnation| {
+                    assert_eq!(receiver, selected);
+                    let history = recipients()
+                        .find_map(|((binding, emitted), history)| {
+                            (binding == (receiver, branch) && emitted == incarnation)
+                                .then_some(history)
+                        })
+                        .unwrap();
+                    assert_eq!(expected, unit);
+                    assert!(attempted.insert(incarnation));
+                    if history == ReceiptHistory::Backpressured {
+                        ExpectationWrite::Backpressured
+                    } else {
+                        ExpectationWrite::Queued
+                    }
                 }
-            }),
+            ),
             Some(PropagationStep::Attempted)
         );
     }

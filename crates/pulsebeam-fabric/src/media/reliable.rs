@@ -7,28 +7,23 @@ use std::{
 
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use crate::distribution::ChildPort;
+use crate::distribution::{ChildPort, Subscriber, SubscriberSpace};
+use crate::wan::live::MAX_BRANCHES;
+use pulsebeam_proto::data_record::MAX_FRAGMENTS;
 
 use super::{
     expectation::{DataExpectation, PropagationOutcome},
+    fanout::FabricBranchHandle,
     repair::RepairFragment,
 };
-
-/// Locally admitted obligations retain the exact binding incarnation.
-pub trait Bindings {
-    type Branch: Copy + Eq;
-    type Destination: Copy + Eq;
-
-    const MAX_RECEIVERS: usize;
-    const MAX_FRAGMENTS: u16;
-}
 
 const UNIT_LIMIT: usize = 64;
 const WINDOW: u64 = 512;
 pub const LIFETIME: Duration = Duration::from_secs(2);
 pub const RETRY: Duration = Duration::from_millis(100);
 
-type Child<T> = (<T as Bindings>::Branch, <T as Bindings>::Destination);
+type Child = (FabricBranchHandle, Subscriber);
+type Schedule = BTreeSet<(Instant, u64, usize)>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExpectationAdmission {
@@ -53,12 +48,12 @@ pub enum ExpectationWrite {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PropagationStep<B, D> {
+pub enum PropagationStep {
     Attempted,
     Settled {
         unit: DataExpectation,
-        branch: B,
-        destination: D,
+        branch: FabricBranchHandle,
+        destination: Subscriber,
         outcome: PropagationOutcome,
     },
 }
@@ -97,8 +92,8 @@ enum Delivery {
     Reported(DeliveryOutcome),
 }
 
-struct ChildState<T: Bindings> {
-    binding: Child<T>,
+struct ChildState {
+    binding: Child,
     branch_incarnation: NonZeroU64,
     propagation: Propagation,
     delivery: Delivery,
@@ -147,15 +142,15 @@ enum DeliverySlot {
     Shard(usize, usize),
 }
 
-struct Open<T: Bindings> {
+struct Open {
     expires: Instant,
     fragment_count: u16,
-    children: Box<[ChildState<T>]>,
+    children: Box<[ChildState]>,
     shards: Box<[ShardState]>,
     pending_shards: usize,
 }
 
-impl<T: Bindings> Open<T> {
+impl Open {
     fn has_work(&self) -> bool {
         self.pending_shards != 0
             || self.shards.iter().any(|shard| {
@@ -171,28 +166,17 @@ impl<T: Bindings> Open<T> {
     }
 }
 
-pub struct Expectations<T: Bindings> {
+#[derive(Default)]
+pub struct Expectations {
     high: Option<u64>,
-    entries: BTreeMap<u64, Option<Open<T>>>,
-    scheduled: BTreeSet<(Instant, u64, usize)>,
+    entries: BTreeMap<u64, Option<Open>>,
+    scheduled: BTreeMap<SubscriberSpace, Schedule>,
     deliveries: BTreeSet<(Instant, u64, DeliverySlot)>,
-    notices: BTreeSet<(Instant, u64, usize)>,
+    notices: Schedule,
 }
 
-impl<T: Bindings> Default for Expectations<T> {
-    fn default() -> Self {
-        Self {
-            high: None,
-            entries: BTreeMap::new(),
-            scheduled: BTreeSet::new(),
-            deliveries: BTreeSet::new(),
-            notices: BTreeSet::new(),
-        }
-    }
-}
-
-impl<T: Bindings> Expectations<T> {
-    pub fn accept<I: IntoIterator<Item = (Child<T>, NonZeroU64)>>(
+impl Expectations {
+    pub fn accept<I: IntoIterator<Item = (Child, NonZeroU64)>>(
         &mut self,
         now: Instant,
         source_deadline: Option<Instant>,
@@ -205,7 +189,7 @@ impl<T: Bindings> Expectations<T> {
             unit_seq,
             fragment_count,
         } = expectation;
-        if !(1..=T::MAX_FRAGMENTS).contains(&fragment_count) {
+        if !(1..=MAX_FRAGMENTS).contains(&fragment_count) {
             return Err(ExpectationError::InvalidCount);
         }
         if source_deadline.is_some_and(|deadline| now >= deadline) {
@@ -256,7 +240,7 @@ impl<T: Bindings> Expectations<T> {
         }
         let children: Box<[_]> = snapshot()
             .into_iter()
-            .take(T::MAX_RECEIVERS.saturating_add(1))
+            .take(MAX_BRANCHES.saturating_add(1))
             .map(|(binding, branch_incarnation)| ChildState {
                 binding,
                 branch_incarnation,
@@ -269,7 +253,7 @@ impl<T: Bindings> Expectations<T> {
         let leaves = shards.iter().fold(children.len(), |count, shard| {
             count.saturating_add(shard.receivers.len())
         });
-        if leaves > T::MAX_RECEIVERS || shards.iter().any(|shard| shard.receivers.is_empty()) {
+        if leaves > MAX_BRANCHES || shards.iter().any(|shard| shard.receivers.is_empty()) {
             return Err(ExpectationError::Capacity);
         }
         while self
@@ -280,8 +264,11 @@ impl<T: Bindings> Expectations<T> {
             let _ = self.entries.pop_first();
         }
         self.high = Some(high);
-        for index in 0..children.len() {
-            self.scheduled.insert((now, unit_seq, index));
+        for (index, child) in children.iter().enumerate() {
+            self.scheduled
+                .entry(child.binding.1.space())
+                .or_default()
+                .insert((now, unit_seq, index));
             self.deliveries
                 .insert((expires, unit_seq, DeliverySlot::Local(index)));
         }
@@ -411,7 +398,7 @@ impl<T: Bindings> Expectations<T> {
         &self,
         now: Instant,
         unit_seq: u64,
-        child: Child<T>,
+        child: Child,
     ) -> Option<(DataExpectation, NonZeroU64)> {
         let open = self
             .entries
@@ -432,7 +419,7 @@ impl<T: Bindings> Expectations<T> {
         &self,
         now: Instant,
         fragment: RepairFragment,
-        binding: Child<T>,
+        binding: Child,
         incarnation: NonZeroU64,
     ) -> Option<Instant> {
         let open = self.entries.get(&fragment.unit_seq)?.as_ref()?;
@@ -455,20 +442,29 @@ impl<T: Bindings> Expectations<T> {
             .then_some(open.expires)
     }
 
-    pub fn deadline(&self) -> Option<Instant> {
-        self.scheduled.first().map(|&(deadline, _, _)| deadline)
+    pub fn deadline(&self, space: SubscriberSpace) -> Option<Instant> {
+        self.scheduled
+            .get(&space)?
+            .first()
+            .map(|&(deadline, _, _)| deadline)
     }
 
     pub fn tick(
         &mut self,
+        space: SubscriberSpace,
         now: Instant,
-        write: impl FnOnce(Child<T>, DataExpectation, NonZeroU64) -> ExpectationWrite,
-    ) -> Option<PropagationStep<T::Branch, T::Destination>> {
-        let &(deadline, unit_seq, index) = self.scheduled.first()?;
+        write: impl FnOnce(Child, DataExpectation, NonZeroU64) -> ExpectationWrite,
+    ) -> Option<PropagationStep> {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = self.scheduled.entry(space)
+        else {
+            return None;
+        };
+        let schedule = entry.get_mut();
+        let &(deadline, unit_seq, index) = schedule.first()?;
         if now < deadline {
             return None;
         }
-        self.scheduled.pop_first();
+        schedule.pop_first();
         let open = self.entries.get_mut(&unit_seq)?.as_mut()?;
         let unit = DataExpectation {
             unit_seq,
@@ -487,13 +483,16 @@ impl<T: Bindings> Expectations<T> {
                             .map_or(open.expires, |retry| retry.min(open.expires));
                         child.sent |= result == ExpectationWrite::Queued;
                         child.propagation = Propagation::Pending { retry_at };
-                        self.scheduled.insert((retry_at, unit_seq, index));
+                        schedule.insert((retry_at, unit_seq, index));
                         return Some(PropagationStep::Attempted);
                     }
                 }
             }
             Propagation::Reported(_) => return None,
         };
+        if schedule.is_empty() {
+            entry.remove();
+        }
         child.propagation = Propagation::Reported(outcome);
         if outcome == PropagationOutcome::Failed && matches!(child.delivery, Delivery::Awaiting) {
             let slot = DeliverySlot::Local(index);
@@ -514,7 +513,7 @@ impl<T: Bindings> Expectations<T> {
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        binding: Child<T>,
+        binding: Child,
         outcome: PropagationOutcome,
     ) -> bool {
         let Some(open) = self
@@ -538,11 +537,14 @@ impl<T: Bindings> Expectations<T> {
         let Propagation::Pending { retry_at } = child.propagation else {
             return false;
         };
-        if !child.sent || !self.scheduled.remove(&(retry_at, unit.unit_seq, index)) {
+        let Some(schedule) = self.scheduled.get_mut(&binding.1.space()) else {
+            return false;
+        };
+        if !child.sent || !schedule.remove(&(retry_at, unit.unit_seq, index)) {
             return false;
         }
         child.propagation = Propagation::Settled(outcome);
-        self.scheduled.insert((now, unit.unit_seq, index));
+        schedule.insert((now, unit.unit_seq, index));
         true
     }
 
@@ -550,7 +552,7 @@ impl<T: Bindings> Expectations<T> {
         &mut self,
         now: Instant,
         unit: DataExpectation,
-        binding: Child<T>,
+        binding: Child,
         branch_incarnation: NonZeroU64,
     ) -> Option<ReceiptAcceptance> {
         let open = self.entries.get_mut(&unit.unit_seq)?.as_mut()?;

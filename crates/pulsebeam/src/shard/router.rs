@@ -4119,7 +4119,10 @@ impl ShardRuntime {
             .iter()
             .filter_map(|(source, bound)| {
                 Some((
-                    bound.fanout.read().data_propagation_deadline()?,
+                    bound
+                        .fanout
+                        .read()
+                        .data_propagation_deadline(self.subscribers.0)?,
                     source,
                     bound.ingress.owner(),
                 ))
@@ -4184,17 +4187,21 @@ impl ShardRuntime {
             .get_mut(source)?
             .fanout
             .write()
-            .tick_data_propagation(now, |branch, subscriber, unit, incarnation| {
-                let Some(destination) = self.subscribers.participant(subscriber) else {
-                    return crate::route::fabric::local::ExpectationWrite::Revoked;
-                };
-                write(
-                    FabricLocalBranch { source, branch },
-                    destination,
-                    unit,
-                    incarnation,
-                )
-            })
+            .tick_data_propagation(
+                self.subscribers.0,
+                now,
+                |branch, subscriber, unit, incarnation| {
+                    let Some(destination) = self.subscribers.participant(subscriber) else {
+                        return crate::route::fabric::local::ExpectationWrite::Revoked;
+                    };
+                    write(
+                        FabricLocalBranch { source, branch },
+                        destination,
+                        unit,
+                        incarnation,
+                    )
+                },
+            )
     }
 
     pub(super) fn settle_fabric_data_propagation(
@@ -4326,7 +4333,10 @@ impl ShardRuntime {
                 if !matches!(bound.ingress, FabricIngress::Network { .. }) {
                     return None;
                 }
-                let (expires, target, request) = bound.fanout.read().next_data_repair_expiry()?;
+                let (expires, target, request) = bound
+                    .fanout
+                    .read()
+                    .next_data_repair_expiry(self.subscribers.0)?;
                 Some((expires, source, target, request))
             })
             .min_by_key(|(expires, _, _, request)| (*expires, request.id))
@@ -4355,7 +4365,11 @@ impl ShardRuntime {
                     FabricOwner::Shard(binding) => FabricRepairSource::Shard(binding),
                     FabricOwner::Network => return None,
                 };
-                Some((source, owner, bound.fanout.read().next_data_repair()?))
+                Some((
+                    source,
+                    owner,
+                    bound.fanout.read().next_data_repair(self.subscribers.0)?,
+                ))
             })
             .min_by_key(|(source, _, work)| (work.due, *source))
     }

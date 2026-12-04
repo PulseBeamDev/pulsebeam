@@ -36,8 +36,7 @@ use crate::wan::{
     repair::{Demand, MAX_REPAIR_LIFETIME},
 };
 
-mod reliable;
-use crate::media::reliable::{ChildCohort, PortNotice, ReceiverObligation};
+use crate::media::reliable::{self, ChildCohort, PortNotice, ReceiverObligation};
 pub use crate::media::{
     expectation::{DataExpectation, PropagationOutcome},
     reliable::{
@@ -1083,9 +1082,13 @@ impl SourceFanout {
                 .is_some_and(|repairs| repairs.handoff(now, request, sequence, write_authorized))
     }
 
-    pub fn next_data_repair_expiry(&self) -> Option<(Instant, RepairTarget, RepairRequest)> {
+    pub fn next_data_repair_expiry(
+        &self,
+        space: SubscriberSpace,
+    ) -> Option<(Instant, RepairTarget, RepairRequest)> {
         self.branches
             .iter()
+            .filter(|(_, branch)| branch.destination.space() == space)
             .filter_map(|(branch, bound)| {
                 let repairs = bound.repairs.as_ref()?;
                 let (expires, request) = repairs.next_expiry()?;
@@ -1099,9 +1102,10 @@ impl SourceFanout {
             .min_by_key(|(expires, _, request)| (*expires, request.id))
     }
 
-    pub fn next_data_repair(&self) -> Option<RepairWork> {
+    pub fn next_data_repair(&self, space: SubscriberSpace) -> Option<RepairWork> {
         self.branches
             .iter()
+            .filter(|(_, branch)| branch.destination.space() == space)
             .filter_map(|(branch, bound)| {
                 let repairs = bound.repairs.as_ref()?;
                 let (due, expires, request, queued) = repairs.next()?;
@@ -1456,12 +1460,13 @@ impl SourceFanout {
         }
     }
 
-    pub fn data_propagation_deadline(&self) -> Option<Instant> {
-        self.expectations.as_ref()?.deadline()
+    pub fn data_propagation_deadline(&self, space: SubscriberSpace) -> Option<Instant> {
+        self.expectations.as_ref()?.deadline(space)
     }
 
     pub fn tick_data_propagation(
         &mut self,
+        space: SubscriberSpace,
         now: Instant,
         write: impl FnOnce(
             FabricBranchHandle,
@@ -1474,7 +1479,7 @@ impl SourceFanout {
         let fenced = self.fenced;
         self.expectations
             .as_mut()?
-            .tick(now, |(branch, destination), unit, incarnation| {
+            .tick(space, now, |(branch, destination), unit, incarnation| {
                 if fenced
                     || branches
                         .get(branch)
