@@ -335,20 +335,10 @@ impl Links {
         match &mut update.plan {
             Some(plan) => {
                 let mut base = plan.clone();
-                #[cfg(test)]
-                base.compiled_remote.clear();
                 base.compiled_reverse = None;
                 base.compiled_network_reverse = None;
                 if self.network_enabled() {
                     self.plans.insert(source, base);
-                }
-                #[cfg(test)]
-                {
-                    plan.compiled_remote = plan
-                        .remote
-                        .iter()
-                        .map(|address| self.compile(*address))
-                        .collect();
                 }
                 plan.compiled_reverse = plan.reverse_route.map(|address| self.compile(address));
                 plan.compiled_network_reverse = self
@@ -854,7 +844,6 @@ mod tests {
         let restored = restored.plan.unwrap();
         assert!(restored.compiled_network_reverse.is_none());
         assert!(restored.compiled_reverse.is_some());
-        assert!(restored.compiled_remote.is_empty());
         let (reverse_cutoff, wait) = oneshot::channel();
         links.retire_bindings_after(vec![reverse_binding], wait);
         reverse_cutoff.send(()).unwrap();

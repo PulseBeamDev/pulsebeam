@@ -25,17 +25,6 @@ impl CompiledRoute {
     pub(crate) fn targets_local_route(&self) -> bool {
         self.tx.local_delivery_tag() == Some(crate::link::delivery_tag(self.address))
     }
-
-    #[cfg(test)]
-    pub(crate) fn offer_fabric(&self, offer: crate::route::fabric::ShardOffer) -> bool {
-        offer.binding.destination == self.address
-            && self.targets_local_route()
-            && crate::shard::worker::send_link_frame(
-                &self.tx,
-                self.clock_origin,
-                crate::shard::worker::ShardFrame::Fabric(offer),
-            )
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,8 +33,6 @@ pub(crate) struct TrackPlan {
     pub remote: Vec<NodeRouteAddress>,
     pub wan_transit: bool,
     pub reverse_route: Option<NodeRouteAddress>,
-    #[cfg(test)]
-    pub compiled_remote: Vec<CompiledRoute>,
     pub compiled_reverse: Option<CompiledRoute>,
     pub compiled_network_reverse: Option<CompiledRoute>,
 }
@@ -61,8 +48,6 @@ impl TrackPlan {
             remote: unique(remote, "remote"),
             wan_transit: false,
             reverse_route,
-            #[cfg(test)]
-            compiled_remote: Vec::new(),
             compiled_reverse: None,
             compiled_network_reverse: None,
         }
@@ -72,17 +57,6 @@ impl TrackPlan {
         let matches = |address, route: &CompiledRoute| {
             address == route.address && route.targets_local_route()
         };
-        #[cfg(test)]
-        if self.remote.len() != self.compiled_remote.len()
-            || !self
-                .remote
-                .iter()
-                .copied()
-                .zip(&self.compiled_remote)
-                .all(|(address, route)| matches(address, route))
-        {
-            return false;
-        }
         (match (self.reverse_route, &self.compiled_reverse) {
             (None, None) => true,
             (Some(address), Some(route)) => matches(address, route),
@@ -166,29 +140,19 @@ pub(crate) enum ShardUpdateOp {
         address: NodeRouteAddress,
         action: TrackRouteAction,
     },
-    #[cfg(test)]
-    InstallShardFabricSource {
-        binding: crate::route::fabric::ShardBinding,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        emission: crate::route::fabric::local::Emission,
-    },
-    #[cfg(test)]
-    BindShardFabricDestination {
-        binding: crate::route::fabric::ShardBinding,
-    },
     SetOrderedWorkerReceiver {
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
     },
     InstallWorkerMediaReceiver {
-        binding: crate::route::fabric::ShardBinding,
+        binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
         replica: Option<pulsebeam_fabric::media::worker::Replica>,
         control: crate::route::fabric::WorkerMediaControl,
     },
     InstallWorkerMediaSender {
-        binding: crate::route::fabric::ShardBinding,
+        binding: crate::route::fabric::WorkerMediaRelation,
         group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
         control: crate::route::fabric::WorkerMediaControl,
     },
@@ -835,10 +799,6 @@ pub(crate) fn new_shard_update(
 impl ShardUpdateOp {
     pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
         match self {
-            #[cfg(test)]
-            Self::InstallShardFabricSource { binding, .. } => binding.destination.shard() == shard,
-            #[cfg(test)]
-            Self::BindShardFabricDestination { binding } => binding.origin == shard,
             Self::InstallWorkerMediaReceiver { binding, .. } => {
                 binding.destination.shard() == shard
             }

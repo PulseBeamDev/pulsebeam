@@ -102,10 +102,10 @@ struct ChildState {
 
 /// An immutable wire member coordinate, materialized by the edge for notices.
 /// It is not an in-process subscriber capability.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WireReceiverToken(pub [u8; 16]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceiverObligation {
     pub receiver: WireReceiverToken,
     pub generation: NonZeroU64,
@@ -117,13 +117,6 @@ pub struct ChildCohort {
 }
 
 #[derive(Clone, Debug)]
-pub struct ShardNotice<B, M> {
-    pub binding: B,
-    pub unit: DataExpectation,
-    pub expires: Instant,
-    pub receivers: Box<[M]>,
-}
-
 pub struct PortNotice {
     pub port: ChildPort,
     pub unit: DataExpectation,

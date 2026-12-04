@@ -3815,7 +3815,7 @@ impl ControllerActor {
     fn stage_worker_media_relation(
         &mut self,
         generation: u64,
-        binding: crate::route::fabric::ShardBinding,
+        binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<crate::route::fabric::RtpSourceEncoding>,
         emission: crate::route::fabric::local::Emission,
         policy: super::fabric_workers::MediaPolicy,

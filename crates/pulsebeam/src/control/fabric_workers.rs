@@ -7,12 +7,12 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 
 use crate::route::{
     NodeRouteAddress,
-    fabric::{ShardBinding, WorkerMediaControl, WorkerMediaCutoff},
+    fabric::{WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation},
 };
 
-type GroupKey = (NonZeroU64, usize);
+type GroupKey = (NonZeroU64, usize, MediaPolicy);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum MediaPolicy {
     Unsequenced,
     Rtp,
@@ -49,7 +49,7 @@ impl FabricWorkers {
 
     pub(super) fn prepare(
         &mut self,
-        binding: ShardBinding,
+        binding: WorkerMediaRelation,
         policy: MediaPolicy,
     ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
         let &origin = self.workers.get(binding.origin.index())?;
@@ -65,7 +65,7 @@ impl FabricWorkers {
                 let group = if worker == origin {
                     None
                 } else {
-                    let key = (binding.incarnation, worker);
+                    let key = (binding.incarnation, worker, policy);
                     let group = match self.groups.entry(key) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => entry.insert(Group {

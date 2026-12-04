@@ -216,16 +216,6 @@ pub(crate) enum ShardFrame {
         target: crate::quic_routes::Routed,
         datagram: OwnedUdpDatagram,
     },
-    #[cfg(test)]
-    Fabric(crate::route::fabric::ShardOffer),
-    #[cfg(test)]
-    FabricDataExpectation(crate::route::fabric::ShardDataExpectation),
-    #[cfg(test)]
-    FabricDataReceipt(crate::route::fabric::ShardDataReceipt),
-    #[cfg(test)]
-    FabricDataRepair(crate::route::fabric::ShardDataRepair),
-    #[cfg(test)]
-    FabricDataRepairImage(crate::route::fabric::ShardDataRepairImage),
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
@@ -373,40 +363,6 @@ pub(crate) fn send_link_frame(
             let received_at = datagram.received_at();
             (received_at.monotonic, Some(received_at.wall))
         }
-        #[cfg(test)]
-        ShardFrame::Fabric(offer) => (offer.arrival, None),
-        #[cfg(test)]
-        ShardFrame::FabricDataExpectation(notice) => {
-            if tx.local_delivery_tag()
-                != Some(crate::link::delivery_tag(notice.binding.destination))
-            {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataRepair(repair) => {
-            if tx.local_delivery_tag() != Some(shard_tag(repair.binding.origin)) {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataRepairImage(image) => {
-            if tx.local_delivery_tag()
-                != Some(crate::link::delivery_tag(image.repair.binding.destination))
-            {
-                return false;
-            }
-            (Instant::now(), None)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataReceipt(receipt) => {
-            if tx.local_delivery_tag() != Some(shard_tag(receipt.binding.origin)) {
-                return false;
-            }
-            (Instant::now(), None)
-        }
         ShardFrame::FabricWanImage { .. } => return false,
         ShardFrame::Reverse { .. } => (Instant::now(), None),
     };
@@ -432,28 +388,6 @@ pub(super) fn bind_received_frame(
     let tagged_route =
         || crate::link::delivery_address(received.tag).filter(|address| address.shard() == shard);
     match &mut received.packet {
-        #[cfg(test)]
-        ShardFrame::Fabric(offer) => tagged_route() == Some(offer.binding.destination),
-        #[cfg(test)]
-        ShardFrame::FabricDataExpectation(notice) => {
-            tagged_route() == Some(notice.binding.destination)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataRepair(repair) => {
-            repair.binding.origin == shard
-                && repair.binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataRepairImage(image) => {
-            tagged_route() == Some(image.repair.binding.destination)
-        }
-        #[cfg(test)]
-        ShardFrame::FabricDataReceipt(receipt) => {
-            receipt.binding.origin == shard
-                && receipt.binding.destination.shard() != shard
-                && received.tag == shard_tag(shard)
-        }
         ShardFrame::FabricWanImage { .. } => false,
         ShardFrame::Reverse { address, .. } => {
             let Some(destination) = tagged_route() else {
@@ -1010,7 +944,7 @@ impl ShardWorker {
     fn poll_rtc(&mut self, writer: &mut net::UdpWriter<'_>) {
         if self
             .core
-            .poll_and_flush_dirty(writer, SHARD_PARTICIPANT_BUDGET, &self.router)
+            .poll_and_flush_dirty(writer, SHARD_PARTICIPANT_BUDGET)
             == SHARD_PARTICIPANT_BUDGET
         {
             self.tick_budget_hit("participants");

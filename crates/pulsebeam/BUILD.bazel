@@ -911,7 +911,7 @@ rust_test(
         "dd_free_h264_repairs_at_exact_protected_ceiling_on_participant_udp",
         "maximum_native_data_record_crosses_capped_dtls13_udp",
         "stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth",
-        "stock_av1_crosses_shard_mailbox_and_decodes_without_primary_growth",
+        "stock_av1_crosses_worker_mesh_and_decodes_without_primary_growth",
         "stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth",
         "stock_opus_decodes_across_capped_whip_and_whep_udp",
         "native_maximum_encoded_opus_reaches_authenticated_rtp",

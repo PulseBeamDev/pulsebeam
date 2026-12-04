@@ -22,7 +22,7 @@ pub(crate) mod relay;
 /// The destination installs this exact source incarnation before accepting
 /// in-process offers. No publishing or receiving shard handle crosses the lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShardBinding {
+pub(crate) struct WorkerMediaRelation {
     pub destination: NodeRouteAddress,
     pub publication: PublicationKey,
     pub origin: ShardId,
@@ -83,47 +83,23 @@ impl ShardDataReceiver {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReady {
-    pub(crate) binding: ShardBinding,
+    pub(crate) binding: WorkerMediaRelation,
     pub(crate) receiver: ShardDataReceiver,
     pub(crate) reference: u64,
 }
 
-#[cfg(any(test, feature = "sim"))]
-pub(crate) type ShardDataExpectation =
-    pulsebeam_fabric::media::reliable::ShardNotice<ShardBinding, ShardDataReceiver>;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReceipt {
-    pub(crate) binding: ShardBinding,
+    pub(crate) binding: WorkerMediaRelation,
     pub(crate) unit: local::DataExpectation,
     pub(crate) branch: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ShardDataRepair {
-    pub(crate) binding: ShardBinding,
+    pub(crate) binding: WorkerMediaRelation,
     pub(crate) receiver: ShardDataReceiver,
     pub(crate) request: local::RepairRequest,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ShardDataRepairImage {
-    pub(crate) repair: ShardDataRepair,
-    pub(crate) sequence: u64,
-    pub(crate) packet: local::OwnedPacket,
-    pub(crate) expires: pulsebeam_runtime::time::Instant,
-}
-
-impl ShardDataRepairImage {
-    pub(crate) fn into_worker(self) -> pulsebeam_fabric::media::worker::OrderedRepairImage {
-        pulsebeam_fabric::media::worker::OrderedRepairImage {
-            receiver: self.repair.receiver.obligation(),
-            request: self.repair.request,
-            sequence: self.sequence,
-            packet: self.packet,
-            expires: self.expires,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,17 +186,6 @@ impl LiveRelayChange {
             Self::Install(route) | Self::Retire(route) | Self::Demand(route, _) => route,
         }
     }
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) struct ShardOffer {
-    pub binding: ShardBinding,
-    pub arrival: Instant,
-    pub ready_at: Option<std::time::Instant>,
-    pub sequence: u64,
-    pub sender_ntp: Option<u64>,
-    pub packet: local::OwnedPacket,
 }
 
 pub use pulsebeam_fabric::wan::live::{LiveAdmissions, LiveOffer};

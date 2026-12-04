@@ -16,7 +16,6 @@ use crate::route::fabric::local::PacketView;
 use crate::route::fabric::local::{Emission, Offers, Rejection};
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{
-    id::ShardId,
     keys::ParticipantHandle,
     participant::{
         ConnectionConfig, ParticipantInput,
@@ -1648,9 +1647,8 @@ impl ShardCore {
         &mut self,
         udp: &mut net::UdpWriter<'_>,
         budget: usize,
-        router: &impl IngressTransport,
     ) -> usize {
-        self.execution.poll_and_flush_dirty(udp, budget, router)
+        self.execution.poll_and_flush_dirty(udp, budget)
     }
 }
 
@@ -3299,32 +3297,6 @@ impl ShardExecution {
                 };
                 self.runtime.routes.install_action(*address, action);
             }
-            #[cfg(test)]
-            crate::shard_update::ShardUpdateOp::InstallShardFabricSource {
-                binding,
-                encoding,
-                emission,
-            } => {
-                if let Some(track) = self.runtime.track_handle(binding.publication)
-                    && let Some(plan) = self.plans.get(track)
-                    && self
-                        .runtime
-                        .install_shard_fabric_source(*binding, *encoding, *emission, plan)
-                        .is_some()
-                    && (emission.profile() == pulsebeam_core::fabric::Profile::Data
-                        || Self::local_rtp_profile_enabled(emission.profile()))
-                {
-                    self.wake_installed_fabric_receivers(track, binding.publication);
-                }
-            }
-            #[cfg(test)]
-            crate::shard_update::ShardUpdateOp::BindShardFabricDestination { binding } => {
-                if let Some(track) = self.runtime.track_handle(binding.publication)
-                    && let Some(plan) = self.plans.get(track)
-                {
-                    let _ = self.runtime.bind_shard_fabric_destination(*binding, plan);
-                }
-            }
             crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
             }
@@ -3753,8 +3725,6 @@ impl ShardExecution {
                     crate::shard::router::InstalledTrackPlan {
                         local,
                         remote: plan.remote.clone(),
-                        #[cfg(test)]
-                        legacy_remote: plan.compiled_remote.clone(),
                         wan_transit: plan.wan_transit,
                         reverse_route: plan
                             .compiled_network_reverse
@@ -5949,7 +5919,12 @@ impl ShardExecution {
 
     fn drive_worker_fabric_feedback(&mut self, source: FabricSourceHandle, now: Instant) {
         use pulsebeam_fabric::media::worker::OrderedFeedback;
-        if let Some((binding, event)) = self.runtime.take_worker_ordered_feedback(source) {
+        if let Some((port, binding, publisher, event)) =
+            self.runtime.take_worker_ordered_feedback(source)
+        {
+            if !self.fabric_publisher_authorized(publisher, source) {
+                return;
+            }
             match event {
                 OrderedFeedback::Receipt { unit, branch } => {
                     let receipt = crate::route::fabric::ShardDataReceipt {
@@ -5960,11 +5935,14 @@ impl ShardExecution {
                     #[cfg(feature = "sim")]
                     if let Some(late) = crate::sim_metrics::expired_shard_data_receipt(receipt, now)
                     {
-                        self.on_shard_data_receipt(late, now);
+                        self.on_shard_data_receipt(source, port, late, now);
                     }
-                    self.on_shard_data_receipt(receipt, now);
+                    self.on_shard_data_receipt(source, port, receipt, now);
                 }
                 OrderedFeedback::Repair { receiver, request } => self.on_shard_data_repair(
+                    source,
+                    publisher,
+                    port,
                     crate::route::fabric::ShardDataRepair {
                         binding,
                         receiver: crate::route::fabric::ShardDataReceiver::from_obligation(
@@ -6330,7 +6308,7 @@ impl ShardExecution {
                     } => {
                         self.runtime.fence_local_fabric_source(source, publisher);
                     }
-                    crate::shard::events::ShardInternalEvent::FabricRefresh {
+                    crate::shard::events::ShardInternalEvent::FabricReaderRefresh {
                         destination,
                         branch,
                     } => {
@@ -6501,47 +6479,6 @@ impl ShardExecution {
                 crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
                 self.on_owned_udp_batch(batch, target, source_shard);
             }
-            #[cfg(test)]
-            ShardFrame::Fabric(offer) => {
-                let binding = offer.binding;
-                let data = offer.packet.header().profile == pulsebeam_core::fabric::Profile::Data;
-                if let Ok(report) = self.runtime.offer_shard_fabric(now, offer)
-                    && let Some(source) = self.runtime.shard_fabric_source(binding)
-                {
-                    if !data {
-                        self.dispatch_fabric_rtp_ready(source, now);
-                        if let Some((branch, destination)) =
-                            self.awaiting_fabric_refresh(source, &report)
-                        {
-                            self.request_fabric_refresh(destination, branch, now);
-                        }
-                    } else if report.enqueued != 0 {
-                        self.dispatch_fabric_data_ready(source, now);
-                    }
-                }
-            }
-            #[cfg(test)]
-            ShardFrame::FabricDataExpectation(notice) => {
-                let unix_now = self.fabric_unix_time();
-                let registry = &self.registry;
-                self.runtime
-                    .accept_shard_data_expectation(&notice, now, |branch, destination| {
-                        let connection = registry.connection_id(destination)?;
-                        let lease = registry.reliable_receiver(destination, branch, unix_now)?;
-                        (lease.endpoint.source == notice.binding.incarnation).then_some(
-                            crate::route::fabric::ShardDataReceiver {
-                                connection,
-                                branch: lease.endpoint.branch,
-                            },
-                        )
-                    });
-            }
-            #[cfg(test)]
-            ShardFrame::FabricDataRepair(repair) => self.on_shard_data_repair(repair, now),
-            #[cfg(test)]
-            ShardFrame::FabricDataRepairImage(image) => self.on_shard_data_repair_image(image, now),
-            #[cfg(test)]
-            ShardFrame::FabricDataReceipt(receipt) => self.on_shard_data_receipt(receipt, now),
             ShardFrame::QuicIngress { .. } | ShardFrame::FabricWanImage { .. } => {}
             ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
         }
@@ -6549,43 +6486,40 @@ impl ShardExecution {
 
     fn on_shard_data_receipt(
         &mut self,
+        source: FabricSourceHandle,
+        port: pulsebeam_fabric::distribution::ChildPort,
         receipt: crate::route::fabric::ShardDataReceipt,
         now: Instant,
     ) {
-        if let Some((source, publisher)) = self.runtime.shard_receipt_publisher(receipt)
-            && self.fabric_publisher_authorized(publisher, source)
-        {
-            let _accepted = self.runtime.record_shard_data_receipt(source, now, receipt);
-            #[cfg(feature = "sim")]
-            match _accepted {
-                Some(crate::route::fabric::local::ReceiptAcceptance::First) => {
-                    crate::sim_metrics::record_shard_data_receipt(receipt, now)
-                }
-                None => crate::sim_metrics::record_rejected_shard_data_receipt(receipt, now),
-                _ => {}
+        let _accepted = self
+            .runtime
+            .record_shard_data_receipt(source, port, now, receipt);
+        #[cfg(feature = "sim")]
+        match _accepted {
+            Some(crate::route::fabric::local::ReceiptAcceptance::First) => {
+                crate::sim_metrics::record_shard_data_receipt(receipt, now)
             }
+            None => crate::sim_metrics::record_rejected_shard_data_receipt(receipt, now),
+            _ => {}
         }
     }
 
     fn on_shard_data_repair(
         &mut self,
+        source: FabricSourceHandle,
+        publisher: ParticipantHandle,
+        child: pulsebeam_fabric::distribution::ChildPort,
         repair: crate::route::fabric::ShardDataRepair,
         now: Instant,
     ) {
-        use crate::{
-            participant::data_fabric::OriginalResolution, route::fabric::ShardDataRepairImage,
-        };
-        let Some((source, publisher, installation, _route, port, count)) =
-            self.runtime.resolve_shard_data_repair(now, repair)
+        use crate::participant::data_fabric::OriginalResolution;
+        let Some((installation, port, count)) = self
+            .runtime
+            .resolve_shard_data_repair(source, child, now, repair)
         else {
             return;
         };
-        #[cfg(test)]
-        let route = _route.cloned();
-        let port = port.cloned();
-        if !self.fabric_publisher_authorized(publisher, source) {
-            return;
-        }
+        let port = port.clone();
         let fragment = repair.request.fragment;
         let resolution = match installation {
             Some(installation) => {
@@ -6608,74 +6542,15 @@ impl ShardExecution {
         {
             return;
         }
-        let image = ShardDataRepairImage {
-            repair,
+        let image = pulsebeam_fabric::media::worker::OrderedRepairImage {
+            receiver: repair.receiver.obligation(),
+            request: repair.request,
             sequence,
             packet,
             expires: expires.min(deadline),
         };
-        if let Some(port) = port {
-            self.runtime
-                .send_worker_ordered_repair(source, &port, now, image);
-            return;
-        }
-        #[cfg(test)]
-        if let Some(route) = route {
-            crate::shard::worker::send_link_frame(
-                &route.tx,
-                route.clock_origin,
-                ShardFrame::FabricDataRepairImage(image),
-            );
-        }
-    }
-
-    #[cfg(test)]
-    fn on_shard_data_repair_image(
-        &mut self,
-        image: crate::route::fabric::ShardDataRepairImage,
-        now: Instant,
-    ) {
-        use crate::route::fabric::local::RepairQueue;
-        let repair = image.repair;
-        let Some(source) = self.runtime.shard_fabric_source(repair.binding) else {
-            return;
-        };
-        let Some(receiver) = self.registry.resolve_connection(repair.receiver.connection) else {
-            return;
-        };
-        let Some(branch) = self.runtime.remote_fabric_branch(source, receiver) else {
-            return;
-        };
-        let Some(lease) =
-            self.registry
-                .reliable_receiver(receiver, branch, self.fabric_unix_time())
-        else {
-            return;
-        };
-        if lease.endpoint.source != repair.binding.incarnation
-            || lease.endpoint.branch != repair.receiver.branch
-        {
-            return;
-        }
-        let target = branch.repair_target(
-            self.runtime.fabric_subscriber(receiver),
-            lease.endpoint.branch,
-        );
-        let Some(mut fanout) = self.runtime.repair_fanout(source) else {
-            return;
-        };
-        let outcome = fanout.enqueue_repair_image(
-            now,
-            target,
-            repair.request,
-            image.sequence,
-            image.packet,
-            None,
-        );
-        drop(fanout);
-        if matches!(outcome, RepairQueue::Queued | RepairQueue::Backpressured) {
-            self.drain_fabric_data_branch(branch, receiver, now);
-        }
+        self.runtime
+            .send_worker_ordered_repair(source, &port, repair.binding, now, image);
     }
 
     fn on_reverse_frame(
@@ -6832,7 +6707,7 @@ impl ShardExecution {
         }
     }
 
-    fn advance_fabric_repairs(&mut self, now: Instant, _send: &impl Fn(ShardId, ShardFrame)) {
+    fn advance_fabric_repairs(&mut self, now: Instant) {
         use crate::{
             participant::data_fabric::OriginalResolution, route::fabric::local::RepairQueue,
         };
@@ -6930,20 +6805,7 @@ impl ShardExecution {
                                 receiver: receiver.obligation(),
                                 request,
                             };
-                            let _sent = self.runtime.send_worker_ordered_feedback(source, event);
-                            #[cfg(test)]
-                            if _sent.is_none() {
-                                _send(
-                                    binding.origin,
-                                    ShardFrame::FabricDataRepair(
-                                        crate::route::fabric::ShardDataRepair {
-                                            binding,
-                                            receiver,
-                                            request,
-                                        },
-                                    ),
-                                );
-                            }
+                            let _ = self.runtime.send_worker_ordered_feedback(source, event);
                         }
                         continue;
                     }
@@ -7012,7 +6874,7 @@ impl ShardExecution {
         }
     }
 
-    fn advance_fabric_control(&mut self, now: Instant, send: impl Fn(ShardId, ShardFrame)) {
+    fn advance_fabric_control(&mut self, now: Instant) {
         self.advance_wan_vp9_followups(now);
         self.advance_publisher_data_expectations(now);
         for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
@@ -7028,7 +6890,7 @@ impl ShardExecution {
         }
         self.retry_publisher_lookups(now);
         self.expire_network_repairs(now);
-        self.advance_fabric_repairs(now, &send);
+        self.advance_fabric_repairs(now);
         use crate::{
             route::fabric::local::{ExpectationWrite, PropagationOutcome, PropagationStep},
             shard::router::{FabricDeliveryTarget, FabricOwner},
@@ -7051,7 +6913,7 @@ impl ShardExecution {
                                 {
                                     return ExpectationWrite::Revoked;
                                 }
-                                #[cfg(any(test, feature = "sim"))]
+                                #[cfg(feature = "sim")]
                                 let receipt = crate::route::fabric::ShardDataReceipt {
                                     binding,
                                     unit: report.unit,
@@ -7061,21 +6923,17 @@ impl ShardExecution {
                                 if crate::sim_metrics::drop_shard_data_receipt(receipt, now) {
                                     return ExpectationWrite::Backpressured;
                                 }
-                                if let Some((resident, port)) = worker {
-                                    let event =
-                                        pulsebeam_fabric::media::worker::OrderedFeedback::Receipt {
-                                            unit: report.unit,
-                                            branch: report.branch_incarnation,
-                                        };
-                                    if resident.send_ordered_feedback(port, event)
-                                        == ExpectationWrite::Revoked
-                                    {
-                                        return ExpectationWrite::Revoked;
-                                    }
-                                } else {
-                                    #[cfg(test)]
-                                    send(binding.origin, ShardFrame::FabricDataReceipt(receipt));
-                                    #[cfg(not(test))]
+                                let Some((resident, port)) = worker else {
+                                    return ExpectationWrite::Revoked;
+                                };
+                                let event =
+                                    pulsebeam_fabric::media::worker::OrderedFeedback::Receipt {
+                                        unit: report.unit,
+                                        branch: report.branch_incarnation,
+                                    };
+                                if resident.send_ordered_feedback(port, event)
+                                    == ExpectationWrite::Revoked
+                                {
                                     return ExpectationWrite::Revoked;
                                 }
                                 // Mailbox acceptance does not confirm origin processing.
@@ -7197,7 +7055,7 @@ impl ShardExecution {
         }
     }
 
-    pub(crate) fn fire_timers(&mut self, now: Instant, send: impl Fn(ShardId, ShardFrame)) {
+    pub(crate) fn fire_timers(&mut self, now: Instant) {
         if !self.publisher_interests.is_empty() {
             self.advance_publisher_interests(now);
         }
@@ -7209,22 +7067,19 @@ impl ShardExecution {
             }
         });
         self.runtime.poll_endpoints(now);
-        self.advance_fabric_control(now, send);
+        self.advance_fabric_control(now);
     }
 
     pub(crate) fn poll_and_flush_dirty(
         &mut self,
         udp: &mut net::UdpWriter<'_>,
         budget: usize,
-        router: &impl IngressTransport,
     ) -> usize {
         // Commands and update retirements can create transports after the
         // worker sampled its turn start. Advance the wheel and RTC from one
         // fresh wall-time sample at the poll boundary.
         let now = Instant::now();
-        self.fire_timers(now, |destination, frame| {
-            router.send_frame(destination, frame);
-        });
+        self.fire_timers(now);
         debug_assert!(budget > 0);
         self.drive_rtc_fabric_readers(now);
         self.flush_registered_rtc(udp);
@@ -8080,10 +7935,7 @@ mod wrong_owner_tests {
             let mut udp = net::UdpListener::new(udp);
             let wall_now = Instant::now();
             assert!(wall_now > turn_started + pulsebeam_runtime::SHARD_TIMER_QUANTUM);
-            assert_eq!(
-                core.poll_and_flush_dirty(&mut udp.writer(), 256, &router),
-                2
-            );
+            assert_eq!(core.poll_and_flush_dirty(&mut udp.writer(), 256), 2);
             let deadline = core.next_timer_deadline().unwrap();
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
@@ -8203,7 +8055,6 @@ mod wrong_owner_tests {
         let plan = crate::shard_update::TrackPlan {
             remote: vec![local.address],
             reverse_route: Some(local.address),
-            compiled_remote: vec![local.clone()],
             compiled_reverse: Some(local.clone()),
             compiled_network_reverse: Some(reverse.clone()),
             ..Default::default()
@@ -8221,8 +8072,8 @@ mod wrong_owner_tests {
         // binding. Matching cardinality must not let it replace the live plan.
         let mut wrong = plan;
         let wrong_address = crate::route::NodeRouteAddress::new(address.route, 2);
-        wrong.remote[0] = wrong_address;
-        wrong.compiled_remote[0].address = wrong_address;
+        wrong.reverse_route = Some(wrong_address);
+        wrong.compiled_reverse.as_mut().unwrap().address = wrong_address;
         wrong.compiled_network_reverse = None;
         assert_eq!(
             core.execution
@@ -8234,7 +8085,6 @@ mod wrong_owner_tests {
         );
         let installed = core.execution.plans.get(handle).unwrap();
         assert_eq!(installed.remote, vec![local.address]);
-        assert_eq!(installed.legacy_remote, vec![local]);
         assert_eq!(installed.reverse_route, Some(reverse));
     }
 

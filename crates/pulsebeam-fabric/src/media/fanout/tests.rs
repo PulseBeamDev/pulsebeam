@@ -940,6 +940,7 @@ fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
     let late = first.space().bind_generation(1);
     let late_branch = source.install_branch(late, data).unwrap();
     let late_generation = NonZeroU64::MAX;
+    assert!(!source.register_ordered_receiver(late_branch, late, one));
     assert!(source.register_ordered_receiver(late_branch, late, token(3, late_generation)));
     assert_eq!(
         source.project_data_expectation(first.space(), now, expires, unit, &[one]),
@@ -1021,6 +1022,10 @@ fn shared_data_retention_keeps_projection_replay_and_delivery_separate() {
         source.record_data_receipt(expires, unit, second_branch, second, incarnation),
         None
     );
+    assert!(source.retire_branch(first_branch));
+    let replacement = first.space().bind_generation(2);
+    let replacement_branch = source.install_branch(replacement, data).unwrap();
+    assert!(source.register_ordered_receiver(replacement_branch, replacement, one));
 }
 
 #[test]

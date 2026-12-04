@@ -310,6 +310,8 @@ pub struct SourceFanout {
     media_identity: Option<Box<MediaIdentity>>,
     expectations: Option<Box<reliable::Expectations>>,
     ordered_projections: BTreeMap<SubscriberSpace, reliable::Expectations>,
+    ordered_receivers:
+        BTreeMap<(SubscriberSpace, ReceiverObligation), (FabricBranchHandle, Subscriber)>,
 }
 
 #[derive(Default)]
@@ -540,6 +542,7 @@ impl SourceFanout {
             evidence: emission.selects_dd_encoding().then(Box::default),
             expectations: None,
             ordered_projections: BTreeMap::new(),
+            ordered_receivers: BTreeMap::new(),
         }
     }
 
@@ -817,6 +820,8 @@ impl SourceFanout {
 
     pub(super) fn detach_ordered_projection(&mut self, space: SubscriberSpace) {
         self.ordered_projections.remove(&space);
+        self.ordered_receivers
+            .retain(|&(owner, _), _| owner != space);
     }
 
     pub fn register_ordered_receiver(
@@ -825,8 +830,14 @@ impl SourceFanout {
         destination: Subscriber,
         receiver: ReceiverObligation,
     ) -> bool {
-        if !self.ordered_projections.contains_key(&destination.space())
+        let space = destination.space();
+        let key = (space, receiver);
+        if !self.ordered_projections.contains_key(&space)
             || !self.authorizes(handle, destination)
+            || self
+                .ordered_receivers
+                .get(&key)
+                .is_some_and(|current| *current != (handle, destination))
         {
             return false;
         }
@@ -839,7 +850,10 @@ impl SourceFanout {
         {
             return false;
         }
-        branch.ordered_receiver = Some(receiver);
+        if let Some(previous) = branch.ordered_receiver.replace(receiver) {
+            self.ordered_receivers.remove(&(space, previous));
+        }
+        self.ordered_receivers.insert(key, (handle, destination));
         true
     }
 
@@ -861,21 +875,15 @@ impl SourceFanout {
             .get_mut(&space)
             .filter(|_| !self.fenced)
             .ok_or(ExpectationError::Binding)?;
-        let branches = &self.branches;
+        let index = &self.ordered_receivers;
         let admission = projection.accept(
             now,
             Some(expires),
             unit,
             || {
-                branches.iter().filter_map(move |(key, branch)| {
-                    let dest = branch.destination;
-                    if dest.space() != space {
-                        return None;
-                    }
-                    let receiver = branch.ordered_receiver?;
-                    receivers
-                        .contains(&receiver)
-                        .then_some(((key, dest), receiver.generation))
+                receivers.iter().filter_map(|member| {
+                    let &branch = index.get(&(space, *member))?;
+                    Some((branch, member.generation))
                 })
             },
             Vec::new,
@@ -906,24 +914,20 @@ impl SourceFanout {
         let Some(projection) = self.ordered_projections.get(&space) else {
             return RepairQueue::Unavailable;
         };
-        let Some(target) = self.branches.iter().find_map(|(branch, state)| {
-            let destination = state.destination;
-            (destination.space() == space && state.ordered_receiver == Some(image.receiver))
-                .then(|| {
-                    projection.for_child(
-                        now,
-                        image.request.fragment.unit_seq,
-                        (branch, destination),
-                    )
-                })
-                .flatten()
-                .map(|_| RepairTarget {
-                    branch,
-                    destination,
-                    incarnation: image.receiver.generation,
-                })
-        }) else {
+        let Some(&(branch, destination)) = self.ordered_receivers.get(&(space, image.receiver))
+        else {
             return RepairQueue::Unavailable;
+        };
+        if projection
+            .for_child(now, image.request.fragment.unit_seq, (branch, destination))
+            .is_none()
+        {
+            return RepairQueue::Unavailable;
+        }
+        let target = RepairTarget {
+            branch,
+            destination,
+            incarnation: image.receiver.generation,
         };
         self.enqueue_repair_image(
             now,
@@ -1723,6 +1727,10 @@ impl SourceFanout {
             if authorized(branch.destination) {
                 return true;
             }
+            if let Some(receiver) = branch.ordered_receiver {
+                self.ordered_receivers
+                    .remove(&(branch.destination.space(), receiver));
+            }
             self.live_readiness.uninstall(branch.destination);
             false
         });
@@ -1777,6 +1785,10 @@ impl SourceFanout {
         let Some(branch) = self.branches.remove(handle) else {
             return false;
         };
+        if let Some(receiver) = branch.ordered_receiver {
+            self.ordered_receivers
+                .remove(&(branch.destination.space(), receiver));
+        }
         self.live_readiness.remove(handle, &branch);
         true
     }
@@ -1959,6 +1971,7 @@ impl SourceFanout {
         self.fenced = true;
         self.fates.clear();
         self.branches.clear();
+        self.ordered_receivers.clear();
         self.live_readiness.0.clear();
     }
 

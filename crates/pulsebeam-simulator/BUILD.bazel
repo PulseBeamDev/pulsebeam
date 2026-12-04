@@ -340,7 +340,7 @@ py_test(
     main = "//tools:run-simulations.py",
     args = [
         "$(rootpath :sim_binary)",
-        "--filter", "tests::native_runtime::provisioned::local_ordered_cross_shard_delivery_and_repair",
+        "--filter", "tests::native_runtime::provisioned::local_ordered_shared_worker_delivery_and_repair",
         "--exact",
     ] + INCIDENT_ARGS,
     data = [":sim_binary"] + INCIDENT_DATA,

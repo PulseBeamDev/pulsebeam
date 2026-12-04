@@ -1538,13 +1538,40 @@ fn authenticated_opus_observes_the_source_clock_and_fences_retired_media() {
     );
 }
 
+fn native_rtp_receiver_agreement(
+    profile: pulsebeam_core::fabric::Profile,
+) -> (
+    pulsebeam_core::fabric::packet::Agreement,
+    crate::route::fabric::local::Emission,
+) {
+    use pulsebeam_agent_quic::data_bindings::FabricOffer;
+    use pulsebeam_core::fabric::MAJOR;
+
+    let offer = FabricOffer::CURRENT;
+    let dd = profile
+        .is_video()
+        .then_some(pulsebeam_proto::state::QuicVideoDd::Accept);
+    let agreement = offer
+        .bind_rtp_receiver(offer, profile, dd)
+        .unwrap()
+        .agreement;
+    let emission = crate::route::fabric::local::Emission::from_wire_profile(
+        profile as u8,
+        agreement.extension_mask(),
+        MAJOR,
+        agreement.revision(),
+    )
+    .unwrap();
+    (agreement, emission)
+}
+
 #[test]
 fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_publisher() {
     use crate::rtp::fabric_egress::{
         CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
     };
-    use crate::shard::{core::FabricRtpFixture, worker::ShardFrame};
-    use pulsebeam_core::fabric::{Profile, wan::Window};
+    use crate::shard::core::FabricRtpFixture;
+    use pulsebeam_core::fabric::{Profile, packet::MAX_PACKET_BYTES};
     use str0m::media::{Direction, KeyframeRequestKind, MediaKind};
 
     let (mut tx, tx_config, tx_leg, tx_mid, tx_pt) =
@@ -1646,7 +1673,8 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
             same_topology: true,
         }
     ));
-    let (_mailbox_owner, mut mailbox) = shard.bind_publisher_mailbox(tx.clock.monotonic);
+    let (agreement, emission) = native_rtp_receiver_agreement(Profile::H264);
+    let native_receiver = shard.add_quic_receiver(emission);
     send(&mut tx, 100, &bytes);
     for _ in 0..200 {
         let (owner, mut sink) = shard.publisher_with_sink();
@@ -1697,38 +1725,36 @@ fn authenticated_large_primary_and_rtx_fan_out_and_receiver_refresh_reaches_the_
         .iter()
         .find(|packet| packet.payload.as_ref() == lost)
         .expect("only the authenticated RTX copy can deliver the lost payload");
+    assert_eq!(rx.received[0].header.sequence_number, 500);
+    assert_eq!(repaired.header.sequence_number, 501);
     assert!(repaired.header.marker);
 
-    let mut frames = Vec::new();
-    assert_eq!(mailbox.try_recv_batch(&mut frames, 8), 3);
-    let window =
-        Window::from_tuple([3, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8], 0).unwrap();
-    let mut large_positions = Vec::new();
-    for frame in frames {
-        let ShardFrame::Fabric(offer) = frame.packet else {
-            panic!("expected the typed shard mailbox, not a legacy image");
-        };
-        let expected = match offer.sequence {
-            100 => &bytes,
-            101 => &lost,
-            102 => continue,
-            other => panic!("unexpected source position {other}"),
-        };
-        large_positions.push(offer.sequence);
-        assert_eq!(offer.packet.payload(), expected);
-        assert_eq!(offer.packet.remaining_hops(), 7);
-        let mut image = [0; 1162];
-        assert_eq!(
-            window.write(offer.sequence, &offer.packet, &mut image),
-            Ok(1162)
-        );
-        assert_eq!(image[0..2], [0x80, 0xe6]);
-        let (position, decoded) = window.decode(&image).unwrap();
-        assert_eq!(position, offer.sequence);
-        assert!(decoded.same_content(&offer.packet.arrival_view(7).unwrap()));
-        assert_eq!(decoded.remaining_hops(), 6);
+    // The Native branch must admit the original image, including the RTX
+    // packet's restored source position and payload with no two-byte OSN.
+    let mut expected: std::collections::BTreeMap<u32, &[u8]> = [
+        (100, bytes.as_slice()),
+        (101, lost.as_slice()),
+        (102, &[0x1f, 0x10][..]),
+    ]
+    .into_iter()
+    .collect();
+    for _ in 0..3 {
+        let mut wire = [0; MAX_PACKET_BYTES];
+        let len =
+            shard.read_quic_receiver(native_receiver, tx.clock.monotonic, agreement, &mut wire);
+        let packet = agreement.decode(&wire[..len]).unwrap();
+        let sequence = packet.header().sequence;
+        let payload = expected
+            .remove(&sequence)
+            .expect("each source position once");
+        assert_eq!(len, 12 + payload.len());
+        assert_eq!(wire[..2], [Profile::H264 as u8, 1]);
+        assert_eq!(wire[2..6], sequence.to_be_bytes());
+        // Without a worker clock the source cannot export the sender's timestamp.
+        assert_eq!(wire[6..12], [0; 6]);
+        assert_eq!(wire[12..len], *payload);
     }
-    assert_eq!(large_positions, [100, 101]);
+    shard.keep_only_rtc_receiver(native_receiver);
 
     rx.peer
         .direct_api()
@@ -2034,7 +2060,7 @@ async fn stock_h264_repairs_and_refreshes_on_capped_udp_without_primary_growth()
 
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn stock_h264_crosses_shard_mailbox_and_repairs_subscriber_loss() {
+async fn stock_h264_crosses_media_mesh_and_repairs_subscriber_loss() {
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::H264, true).await;
 }
 
@@ -2044,16 +2070,182 @@ async fn stock_av1_repairs_and_refreshes_on_capped_udp_without_primary_growth() 
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::Av1, false).await;
 }
 
+// Keep the name selected by the transport_conformance Bazel target.
 #[cfg(feature = "transport-conformance")]
 #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
-async fn stock_av1_crosses_shard_mailbox_and_decodes_without_primary_growth() {
+async fn stock_av1_crosses_worker_mesh_and_decodes_without_primary_growth() {
     prove_stock_video_on_capped_udp(pulsebeam_core::fabric::Profile::Av1, true).await;
+}
+
+#[cfg(feature = "transport-conformance")]
+mod worker_media_hop {
+    use std::{
+        io,
+        num::NonZeroUsize,
+        task::{Context, Poll},
+    };
+
+    use pulsebeam_fabric::{
+        distribution::{SourceHandle, Subscriber},
+        media::{
+            fanout::{Emission, OwnedPacket, SourceFanout},
+            worker::{
+                MediaIngress, MediaMesh, PreparedMediaGroup, ReadyPort, ResidentSource, WorkerMedia,
+            },
+        },
+        wan::live::{LiveAdmissions, LiveOffer},
+    };
+    use pulsebeam_rtc::AuthenticatedRtp;
+    use pulsebeam_runtime::{
+        rt::{DataExecutor, ManagedIo, ManagedService, Service},
+        sync::{CancellationToken, mpsc},
+        time::{Duration, Instant, timeout},
+    };
+
+    use super::RtpIngressShadow;
+
+    type Image = (u64, OwnedPacket);
+
+    struct Reader {
+        replica: ResidentSource,
+        subscriber: Subscriber,
+        ready: ReadyPort,
+        output: mpsc::Sender<Image>,
+    }
+
+    impl Service for Reader {
+        fn poll_service(
+            &mut self,
+            _: &mut ManagedIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let now = Instant::now();
+            if self.ready.take(now).is_some() {
+                let mut replica = self.replica.write();
+                let (branch, subscriber) =
+                    replica.pop_live_readiness(self.subscriber.space()).unwrap();
+                assert_eq!(subscriber, self.subscriber);
+                while let Some(image) = replica.admit_with_evidence(
+                    now,
+                    branch,
+                    subscriber,
+                    |ingress| ingress.is_none(),
+                    |sequence, packet, _| Ok::<_, io::Error>((sequence, packet.into_owned())),
+                )? {
+                    self.output.try_send(image).map_err(io::Error::other)?;
+                }
+            }
+            assert!(self.ready.poll_readable(cx).is_pending());
+            Poll::Pending
+        }
+    }
+
+    pub(super) struct Hop {
+        ingress: RtpIngressShadow,
+        source: ResidentSource,
+        group: PreparedMediaGroup,
+        admissions: LiveAdmissions,
+        output: mpsc::Receiver<Image>,
+        executor: DataExecutor,
+    }
+
+    impl Hop {
+        pub(super) async fn start(mut ingress: RtpIngressShadow, emission: Emission) -> Self {
+            let mut fanout = SourceFanout::new(emission);
+            assert!(fanout.bind_media_identity(ingress.take_identity().unwrap()));
+            let source = WorkerMedia::default().insert(fanout);
+            let workers = NonZeroUsize::new(2).unwrap();
+            let capacity = NonZeroUsize::new(64).unwrap();
+            let (mesh, mut inboxes) = MediaMesh::new(workers, capacity);
+            let inbox = inboxes.pop().unwrap();
+            let worker = inbox.worker();
+            let group = mesh.prepare(worker, source.incarnation()).unwrap();
+            let (tx, output) = mpsc::channel(capacity.get());
+            let mut executor = DataExecutor::new(
+                super::super::movable_rtc_test_execution(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            executor
+                .spawn_on(0, worker, move |startup| {
+                    Ok(ManagedService::new(MediaIngress::attach(startup, inbox)?))
+                })
+                .await
+                .unwrap();
+            let replica = group.replica();
+            executor
+                .spawn_on(1, worker, move |_| {
+                    let subscriber = Subscriber::allocate();
+                    let replica = WorkerMedia::current()?
+                        .bind_remote(replica, emission, subscriber.space())
+                        .unwrap();
+                    let ready = ReadyPort::default();
+                    let alias = slotmap::SlotMap::<SourceHandle, ()>::with_key().insert(());
+                    {
+                        let mut fanout = replica.write();
+                        fanout.install_branch(subscriber, emission).unwrap();
+                        fanout.bind_ready_port(subscriber.space(), &ready, alias);
+                    }
+                    Ok(ManagedService::new(Reader {
+                        replica,
+                        subscriber,
+                        ready,
+                        output: tx,
+                    }))
+                })
+                .await
+                .unwrap();
+            Self {
+                ingress,
+                source,
+                group,
+                admissions: LiveAdmissions::default(),
+                output,
+                executor,
+            }
+        }
+
+        pub(super) fn offer(&mut self, packet: AuthenticatedRtp<'_>) -> bool {
+            let Some(mut input) = self.ingress.prepare(packet).unwrap() else {
+                return false;
+            };
+            // The stock RTC fixture steps its own clock; pinned MediaIngress uses
+            // the runtime clock for retention, so start the mesh leg in that domain.
+            let now = Instant::now();
+            input.arrival = now.into();
+            let mut source = self.source.write();
+            let Some((sequence, hops, _)) = input
+                .publish(&mut source, now, false, |_, timestamp| timestamp)
+                .unwrap()
+            else {
+                return false;
+            };
+            let frozen = source.transit(sequence, hops).unwrap();
+            assert_eq!(
+                self.group.offer(now, &mut self.admissions, &frozen),
+                LiveOffer::Enqueued
+            );
+            true
+        }
+
+        pub(super) async fn receive(&mut self) -> Image {
+            timeout(Duration::from_secs(2), self.output.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        pub(super) async fn finish(self) {
+            self.executor.finish().await.unwrap();
+        }
+    }
 }
 
 #[cfg(feature = "transport-conformance")]
 async fn prove_stock_video_on_capped_udp(
     profile: pulsebeam_core::fabric::Profile,
-    cross_shard: bool,
+    cross_worker: bool,
 ) {
     use crate::rtp::fabric_egress::{CaptureClock, EndpointHints, OutputLeg, Vad, timeline};
     use crate::stock_rtc::{
@@ -2085,15 +2277,9 @@ async fn prove_stock_video_on_capped_udp(
         _ => panic!("stock video test requires a video profile"),
     };
     let (mut publisher, config, mid, primary) = NativePublisherUdp::connect(publisher_media).await;
-    let mut endpoint = NativeParticipantUdp::connect_with_topology(
-        receiver_media,
-        Some(config),
-        1_216,
-        cross_shard,
-    )
-    .await;
+    let mut endpoint =
+        NativeParticipantUdp::connect_with_publisher(receiver_media, Some(config)).await;
     assert!(publisher.native.dd_id.is_none() && endpoint.native.dd_id.is_none());
-    publisher.ingress_shard = endpoint.shard.publisher_shard();
     let mut binding = None;
     let mut publisher_repair = None;
     let mut initialized = false;
@@ -2139,7 +2325,7 @@ async fn prove_stock_video_on_capped_udp(
                             .unwrap(),
                         );
                     }
-                    if cross_shard && !packet.is_repair && !packet.wire_payload().is_empty() {
+                    if cross_worker && !packet.is_repair && !packet.wire_payload().is_empty() {
                         probe_payloads.push(packet.wire_payload().to_vec());
                     }
                     initialized |= packet.wire_header().marker;
@@ -2168,11 +2354,18 @@ async fn prove_stock_video_on_capped_udp(
     endpoint
         .shard
         .use_negotiated_publication(publication, Some(primary));
-    assert!(endpoint.shard.attach_publisher_ingress_with_clock(
-        binding.unwrap(),
-        endpoint.now,
-        pulsebeam_clock::time::GlobalInstant::from_nanos(10_000_000_000),
-    ));
+    let ingress = binding.unwrap();
+    let mut hop = if cross_worker {
+        let emission = crate::route::fabric::local::Emission::new(profile, &[]).unwrap();
+        Some(worker_media_hop::Hop::start(ingress, emission).await)
+    } else {
+        assert!(endpoint.shard.attach_publisher_ingress_with_clock(
+            ingress,
+            endpoint.now,
+            pulsebeam_clock::time::GlobalInstant::from_nanos(10_000_000_000),
+        ));
+        None
+    };
     let fid = [endpoint.udp.primary, endpoint.udp.repair.unwrap()];
     assert!(
         endpoint.shard.bind_output(
@@ -2203,9 +2396,9 @@ async fn prove_stock_video_on_capped_udp(
     }
     let mut first_output = 500_u16;
     let mut previous_timestamp = None;
-    let cases: &[_] = if cross_shard && profile == Profile::H264 {
+    let cases: &[_] = if cross_worker && profile == Profile::H264 {
         &[Recovery::SubscriberLoss]
-    } else if cross_shard {
+    } else if cross_worker {
         &[Recovery::Direct]
     } else {
         &[
@@ -2230,29 +2423,48 @@ async fn prove_stock_video_on_capped_udp(
         let mut decoded = None;
         for _ in 0..1_000 {
             let (owner, mut sink) = endpoint.shard.publisher_with_sink();
-            publisher
-                .step(endpoint.now, owner, &mut sink, None, |bytes| {
-                    input.receive(bytes)
-                })
-                .await;
-            endpoint.shard.flush_publisher_media(endpoint.now);
-            if cross_shard {
-                endpoint.shard.deliver_shard_fabric(endpoint.now, |packet| {
+            if let Some(hop) = &mut hop {
+                let mut sent = 0;
+                publisher
+                    .step(
+                        endpoint.now,
+                        owner,
+                        &mut sink,
+                        Some(&mut |packet| {
+                            sent += usize::from(hop.offer(packet));
+                        }),
+                        |bytes| input.receive(bytes),
+                    )
+                    .await;
+                for _ in 0..sent {
+                    let (sequence, packet) = hop.receive().await;
                     let header = packet.header();
                     assert_eq!(header.profile, profile);
+                    assert_eq!(u64::from(header.sequence), sequence);
                     crossed_payloads.push((
                         header.sequence,
                         packet.payload().to_vec(),
                         packet.source_protected_bytes(),
                     ));
-                });
+                    // Only the admitted replica image reaches the protected RTC leg.
+                    endpoint
+                        .shard
+                        .offer(endpoint.now, endpoint.now, sequence, packet);
+                }
+            } else {
+                publisher
+                    .step(endpoint.now, owner, &mut sink, None, |bytes| {
+                        input.receive(bytes)
+                    })
+                    .await;
+                endpoint.shard.flush_publisher_media(endpoint.now);
             }
             endpoint.step(|native, bytes| {
                 if output.receive(bytes) {
                     native.deliver(bytes);
                 }
             });
-            if !cross_shard {
+            if !cross_worker {
                 endpoint
                     .shard
                     .flush_receiver_feedback_with_clock(|| endpoint.now);
@@ -2266,7 +2478,7 @@ async fn prove_stock_video_on_capped_udp(
             let input_rtc = endpoint.shard.publisher().transport.connection_stats();
             let output_rtc = endpoint.shard.receiver().transport.connection_stats();
             panic!(
-                "no reassembled {profile:?} after publisher/participant UDP: {recovery:?}, input={input:?}, output={output:?}, input_rtc={input_rtc:?}, output_rtc={output_rtc:?}, shard packets={}, peak feedback={}/{}",
+                "no reassembled {profile:?} after publisher/participant UDP: {recovery:?}, input={input:?}, output={output:?}, input_rtc={input_rtc:?}, output_rtc={output_rtc:?}, mesh packets={}, peak feedback={}/{}",
                 crossed_payloads.len(), publisher.feedback_peak, endpoint.feedback_peak,
             );
         });
@@ -2287,7 +2499,7 @@ async fn prove_stock_video_on_capped_udp(
             );
         }
         first_output = first_output.wrapping_add(u16::try_from(input.primary_sizes.len()).unwrap());
-        if cross_shard {
+        if cross_worker {
             assert_eq!(crossed_payloads.len(), input.primary_sizes.len());
             for ((sequence, payload, protected), expected_payload) in
                 crossed_payloads.iter().zip(&probe_payloads)
@@ -2321,6 +2533,9 @@ async fn prove_stock_video_on_capped_udp(
             }
         }
         decode(&frame);
+    }
+    if let Some(hop) = hop {
+        hop.finish().await;
     }
 }
 
@@ -2631,7 +2846,6 @@ struct NativePublisherUdp {
     local: pulsebeam_udp::UdpSocket,
     remote: pulsebeam_udp::UdpSocket,
     native: crate::stock_rtc::NativeMediaEndpoint,
-    ingress_shard: ShardId,
     feedback_sent: usize,
     feedback_peak: usize,
 }
@@ -2684,7 +2898,6 @@ impl NativePublisherUdp {
                 local,
                 remote,
                 native,
-                ingress_shard: ShardId::new(0),
                 feedback_sent: 0,
                 feedback_peak: 0,
             },
@@ -2729,7 +2942,7 @@ impl NativePublisherUdp {
                     ecn: None,
                     offset: 0,
                 },
-                self.ingress_shard,
+                ShardId::new(0),
             );
         })
         .await;
@@ -2873,15 +3086,6 @@ impl NativeParticipantUdp {
         publisher: Option<ConnectionConfig>,
         cap: u16,
     ) -> Self {
-        Self::connect_with_topology(media, publisher, cap, false).await
-    }
-
-    async fn connect_with_topology(
-        media: crate::stock_rtc::LoopbackMedia,
-        publisher: Option<ConnectionConfig>,
-        cap: u16,
-        cross_shard: bool,
-    ) -> Self {
         use crate::shard::core::FabricRtpFixture;
         use crate::stock_rtc::LoopbackMedia;
         use pulsebeam_core::{dd::evidence::DecodeTarget, fabric::Profile};
@@ -2954,18 +3158,13 @@ impl NativeParticipantUdp {
             },
             resources,
         };
-        let mut shard = if cross_shard {
-            assert!(target.is_none() && control_peer.is_none());
-            FabricRtpFixture::across_shards(publisher_config, receiver_config, profile, now)
-        } else {
-            FabricRtpFixture::with_selection(
-                publisher_config,
-                receiver_config,
-                profile,
-                None,
-                target,
-            )
-        };
+        let mut shard = FabricRtpFixture::with_selection(
+            publisher_config,
+            receiver_config,
+            profile,
+            None,
+            target,
+        );
         if let Some(mut peer) = control_peer {
             peer.connect(shard.publisher());
             now = now.max(peer.clock.monotonic);
@@ -4061,26 +4260,9 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
         pulsebeam_clock::time::GlobalInstant::from_nanos(canonical_ns),
     ));
     assert!(shard.bind_output(leg, source));
-    use pulsebeam_agent_quic::data_bindings::FabricOffer;
-    use pulsebeam_core::fabric::{MAJOR, packet::MAX_PACKET_BYTES};
-    let offer = FabricOffer::CURRENT;
-    let receiver_dd = profile
-        .is_video()
-        .then_some(pulsebeam_proto::state::QuicVideoDd::Accept);
-    let agreement = offer
-        .bind_rtp_receiver(offer, profile, receiver_dd)
-        .unwrap()
-        .agreement;
-    let emission = crate::route::fabric::local::Emission::from_wire_profile(
-        profile as u8,
-        agreement.extension_mask(),
-        MAJOR,
-        agreement.revision(),
-    )
-    .unwrap();
+    use pulsebeam_core::fabric::packet::MAX_PACKET_BYTES;
+    let (agreement, emission) = native_rtp_receiver_agreement(profile);
     let native_receiver = shard.add_quic_receiver(emission);
-    let (mailbox_control, mut mailbox) = shard.bind_publisher_mailbox(publisher.clock.monotonic);
-    let mut frames = Vec::new();
     let mut first_timestamp = None;
     // Use exact nanosecond intervals at both source clock rates.
     let step = if profile == Profile::Opus { 300 } else { 315 };
@@ -4094,42 +4276,32 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     {
         publisher.clock.monotonic = publisher.clock.monotonic.max(pair.clock.monotonic);
         send(&mut publisher, sequence, timestamp, marker);
-        for _ in 0..200 {
-            let (owner, mut sink) = shard.publisher_with_sink();
-            publisher.step_with_sink(owner, None, &mut sink);
-            shard.flush_publisher_media(publisher.clock.monotonic);
-            if mailbox.try_recv_batch(&mut frames, 2) != 0 {
-                break;
-            }
-        }
-        assert_eq!(frames.len(), 1, "one Fabric publication and no legacy copy");
-        let crate::shard::worker::ShardFrame::Fabric(offer) = frames.pop().unwrap().packet else {
-            panic!("expected authenticated Fabric publication");
-        };
-        assert_eq!(offer.sequence, u64::from(sequence));
-        assert_eq!(offer.packet.header().marker, marker);
+        // `step` stamps the protected input with this time, before advancing
+        // the publisher clock. Derive the expected canonical origin from it.
+        let arrival = publisher.clock.monotonic;
+        let (owner, mut sink) = shard.publisher_with_sink();
+        publisher.step_with_sink(owner, None, &mut sink);
+        shard.flush_publisher_media(publisher.clock.monotonic);
         let origin = *first_timestamp.get_or_insert_with(|| {
-            let elapsed = offer.arrival.duration_since(clock_origin).as_nanos();
+            let elapsed = arrival.duration_since(clock_origin).as_nanos();
             let ticks = (u128::try_from(canonical_ns).unwrap() + elapsed) * u128::from(clock_rate)
                 / 1_000_000_000;
             u32::try_from(ticks % (1u128 << 32)).unwrap()
         });
         assert!(origin > u32::MAX - 600, "trace must start before wrap");
         let expected_canonical = origin.wrapping_add(timestamp - 1000);
-        assert_eq!(offer.packet.header().timestamp, expected_canonical);
         if index == 1 {
             assert!(
                 expected_canonical < origin,
                 "trace must cross canonical wrap"
             );
         }
-        assert_eq!(offer.packet.payload(), opaque);
-        assert_eq!(offer.packet.remaining_hops(), 7);
         let now = publisher.clock.monotonic;
         let mut wire = [0; MAX_PACKET_BYTES];
         let len = shard.read_quic_receiver(native_receiver, now, agreement, &mut wire);
         let native = agreement.decode(&wire[..len]).unwrap();
         assert_eq!(native.header().profile, profile);
+        assert_eq!(native.header().sequence, sequence);
         assert_eq!(native.header().marker, marker);
         assert_eq!(native.header().timestamp, expected_canonical);
         assert_eq!(native.payload(), opaque);
@@ -4153,12 +4325,15 @@ fn prove_authenticated_rtp_timeline(profile: pulsebeam_core::fabric::Profile) {
     assert_eq!(pair.received.len(), 3);
     let mut leg = shard.receiver().media_egress.remove(&mid).unwrap().leg;
     shard.keep_only_rtc_receiver(native_receiver);
-    drop(mailbox);
-    drop(mailbox_control);
 
     for _ in 0..1100 {
         pair.step_receiver(&mut shard);
     }
+    assert_eq!(
+        pair.received.len(),
+        3,
+        "no duplicate RTP after the source trace"
+    );
     let now = pair.clock.monotonic;
     let origin = first_timestamp.unwrap();
     shard.offer(now, now, 103, packet(103, origin.wrapping_add(900), false));

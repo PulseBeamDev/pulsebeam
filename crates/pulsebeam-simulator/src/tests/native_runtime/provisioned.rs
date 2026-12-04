@@ -1397,7 +1397,7 @@ async fn decode_picture_within(
 }
 
 #[test]
-fn local_ordered_cross_shard_delivery_and_repair() -> anyhow::Result<()> {
+fn local_ordered_shared_worker_delivery_and_repair() -> anyhow::Result<()> {
     let seed = std::env::var("PULSEBEAM_SIM_SEED")
         .map(|value| value.parse::<u64>())
         .unwrap_or(Ok(NATIVE_RUNTIME_SEED))?;

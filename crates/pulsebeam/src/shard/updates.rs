@@ -314,9 +314,6 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
     match op {
         ShardUpdateOp::InsertTrackRuntime { .. } => LifecyclePhase::Runtime,
         ShardUpdateOp::InstallRoute { .. } | ShardUpdateOp::Placeholder => LifecyclePhase::Route,
-        #[cfg(test)]
-        ShardUpdateOp::InstallShardFabricSource { .. }
-        | ShardUpdateOp::BindShardFabricDestination { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::SetOrderedWorkerReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,

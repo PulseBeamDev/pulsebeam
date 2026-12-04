@@ -1,4 +1,5 @@
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
+use pulsebeam_fabric::media::worker::WorkerMedia;
 
 use super::*;
 use crate::{
@@ -29,7 +30,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
     );
-    let (receiver, _, _) = participant(&mut execution, 1, "receiver");
+    let (receiver, _, member) = participant(&mut execution, 1, "receiver");
     let publication = receiver.fixture_publication(TrackKind::Audio, "fabric-network");
     execution
         .runtime
@@ -44,7 +45,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
                 expected_peer: credential.fingerprint(),
                 credential,
                 role: PeerRole::Initiator,
-                class: NetworkClass::Lan,
+                class: NetworkClass::Wan,
             },
             crate::link::ReverseCodec,
         )
@@ -68,7 +69,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     let child = LiveNetworkChild {
         ingress: FabricIngress {
             association,
-            key: NodeRouteKey::from_bytes([1, 0, 0, 0]),
+            key: NodeRouteKey::from_bytes(window.ssrc().get().to_be_bytes()),
             purpose: pulsebeam_link::FabricPurpose::Live,
         },
         destination,
@@ -129,33 +130,46 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(installed.try_recv(), Ok(Some(child)));
     assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
-    let packet = || {
-        FabricPacket::new(
-            Header {
-                profile: Profile::Opus,
-                marker: false,
-                sequence: 0x7fff,
-                timestamp: 0,
-            },
-            &[],
-            Box::<[u8]>::from([1]),
-        )
-        .unwrap()
-    };
+    let mut payload = vec![0x65; 1188];
+    payload[1187] = 0xa5;
+    let packet = FabricPacket::new(
+        Header {
+            profile: Profile::Opus,
+            marker: false,
+            sequence: 0x7fff,
+            timestamp: 0,
+        },
+        &[],
+        payload.into_boxed_slice(),
+    )
+    .unwrap();
+    let source = execution
+        .runtime
+        .network_fabric_source(destination)
+        .unwrap();
+    let branch = execution
+        .runtime
+        .remote_fabric_branch(source, member)
+        .unwrap();
     let position = (1 << 32) | 0x7fff;
+    let mut wire = [0; 1200];
+    assert_eq!(window.write(position, &packet, &mut wire), Ok(wire.len()));
+    let (decoded, ingress_packet) = window.decode(&wire).unwrap();
+    assert_eq!(decoded, position);
+    let ingress_packet = ingress_packet.into_owned();
     let image = || NetworkPacket {
         window,
-        position,
+        position: decoded,
         omitted: None,
         capture: None,
-        packet: packet(),
+        packet: ingress_packet.clone(),
     };
     let wrong = NetworkPacket {
         window,
         position: 1,
         omitted: None,
         capture: None,
-        packet: packet(),
+        ..image()
     };
     assert_eq!(
         execution
@@ -169,10 +183,16 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
             .offer_live_network(destination, child.ingress, now, now, image())
             .is_ok()
     );
-    let source = execution
-        .runtime
-        .network_fabric_source(destination)
-        .unwrap();
+    assert_eq!(
+        execution.admit_fabric(branch, member, now, |_, sequence, view, _| {
+            assert_eq!(sequence, position);
+            assert_eq!(view.header(), packet.header());
+            assert!(view.same_content(&packet.arrival_view(7).unwrap()));
+            assert_eq!(view.remaining_hops(), packet.remaining_hops() - 1);
+            Ok::<_, ()>(())
+        }),
+        Ok(Some(()))
+    );
     assert_eq!(
         execution.runtime.fabric_sequence_anchor(source, now),
         Some(crate::shard_update::PublisherPosition {
@@ -208,7 +228,7 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
         packet: FabricPacket::new(
             Header {
                 sequence,
-                ..packet().header()
+                ..packet.header()
             },
             &[],
             Box::<[u8]>::from([2]),
@@ -282,20 +302,6 @@ fn wan_child_receipt_requires_the_installed_plan_and_exact_window() {
     assert_eq!(delayed.try_recv(), Ok(None));
 }
 
-#[cfg(feature = "transport-conformance")]
-struct CrossShardRtpFixture {
-    origin: ShardExecution,
-    clock_origin: Instant,
-    mailbox: Option<CrossShardRtpMailbox>,
-}
-
-#[cfg(feature = "transport-conformance")]
-struct CrossShardRtpMailbox {
-    binding: crate::route::fabric::ShardBinding,
-    _links: pulsebeam_link::LinkControl<ShardFrame>,
-    rx: pulsebeam_link::LinkRx<ShardFrame>,
-}
-
 #[derive(Clone, Copy)]
 struct FixtureRtpBinding {
     track: crate::keys::TrackHandle,
@@ -305,8 +311,6 @@ struct FixtureRtpBinding {
 
 pub(crate) struct FabricRtpFixture {
     execution: ShardExecution,
-    #[cfg(feature = "transport-conformance")]
-    cross_shard: Option<CrossShardRtpFixture>,
     publisher: ParticipantHandle,
     receiver: ParticipantHandle,
     emission: Emission,
@@ -332,11 +336,13 @@ impl FabricRtpFixture {
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Self {
         let now = Instant::now();
-        let mut execution = ShardExecution::new(
+        let media = WorkerMedia::default();
+        let mut execution = ShardExecution::with_media(
             ShardId::new(0),
             8,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+            media,
         );
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
@@ -372,8 +378,6 @@ impl FabricRtpFixture {
         .unwrap();
         Self {
             execution,
-            #[cfg(feature = "transport-conformance")]
-            cross_shard: None,
             publisher,
             receiver,
             emission,
@@ -395,12 +399,14 @@ impl FabricRtpFixture {
         use crate::route::fabric::RtpSourceEncoding;
         let shard = ShardId::new(0);
         let (_writer, updates) = crate::shard_update::new_shard_update(shard);
-        let mut core = ShardCore::new(
+        let media = WorkerMedia::default();
+        let mut core = ShardCore::with_media(
             shard,
             8,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
             updates,
+            media,
         );
         core.execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(
             now,
@@ -444,8 +450,6 @@ impl FabricRtpFixture {
             .unwrap();
         Self {
             execution: core.execution,
-            #[cfg(feature = "transport-conformance")]
-            cross_shard: None,
             publisher,
             receiver,
             emission,
@@ -538,176 +542,13 @@ impl FabricRtpFixture {
         global: pulsebeam_clock::time::GlobalInstant,
     ) -> bool {
         let (source, publisher) = (self.binding().source, self.publisher);
-        let execution = self.publisher_execution();
+        let execution = &mut self.execution;
         execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(at, global));
         execution.attach_fabric_ingress_at(source, publisher, ingress, at)
     }
 
     fn binding(&self) -> FixtureRtpBinding {
         self.binding.expect("fixture publication is routed")
-    }
-
-    #[cfg(feature = "transport-conformance")]
-    pub(crate) fn across_shards(
-        publisher: ConnectionConfig,
-        receiver: ConnectionConfig,
-        profile: Profile,
-        now: Instant,
-    ) -> Self {
-        let origin_id = ShardId::new(1);
-        let receiver_shard = ShardId::new(0);
-        let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
-        let mut origin = ShardExecution::new(origin_id, 8, 2, anchor);
-        let mut execution = ShardExecution::new(receiver_shard, 8, 2, anchor);
-        let publisher_id = publisher.connection_id;
-        let receiver_id = receiver.connection_id;
-        assert!(origin.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(origin_id, 1), 1),
-            publisher,
-        ));
-        assert!(execution.add_participant(
-            NodeTransportAddress::new(TransportRoute::new(receiver_shard, 1), 1),
-            receiver,
-        ));
-        let publisher = origin.registry.resolve_connection(publisher_id).unwrap();
-        let receiver = execution.registry.resolve_connection(receiver_id).unwrap();
-        Self {
-            execution,
-            cross_shard: Some(CrossShardRtpFixture {
-                origin,
-                clock_origin: now,
-                mailbox: None,
-            }),
-            publisher,
-            receiver,
-            emission: Emission::new(profile, &[]).unwrap(),
-            binding: None,
-            target: None,
-        }
-    }
-
-    #[cfg(feature = "transport-conformance")]
-    fn install_cross_shard_publication(
-        &mut self,
-        publication: crate::entity::PublicationKey,
-        refresh_ssrc: Option<std::num::NonZeroU32>,
-    ) {
-        use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
-        use crate::shard_update::CompiledRoute;
-        use pulsebeam_link::{Destination, LinkControl, LinkTime};
-
-        assert!(self.binding.is_none());
-        let publisher_id = self.publisher().connection_id;
-        let receiver_id = self.receiver().connection_id;
-        let (publisher, receiver, emission) = (self.publisher, self.receiver, self.emission);
-        let execution = &mut self.execution;
-        let cross = self.cross_shard.as_mut().unwrap();
-        let origin = &mut cross.origin;
-        let source_track = origin
-            .runtime
-            .install_track(publication, None, Some(publisher), None);
-        assert!(origin.apply_participant_effect(
-            publisher_id,
-            crate::participant::ParticipantEffect::TrackPublished {
-                publication_id: publication
-            },
-        ));
-        let source = origin
-            .install_fabric_source(source_track, publisher, emission, refresh_ssrc)
-            .unwrap();
-        let address = NodeRouteAddress::new(RouteId::new(execution.shard_id, 1), 1);
-        let binding = ShardBinding {
-            destination: address,
-            publication,
-            origin: origin.shard_id,
-            incarnation: origin.runtime.fabric_incarnation(source).unwrap(),
-        };
-        let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, mailbox) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let mut plan = TrackPlan::new([], [address], None);
-        plan.compiled_remote.push(CompiledRoute {
-            address,
-            tx,
-            clock_origin: cross.clock_origin,
-        });
-        origin.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(plan),
-        });
-        origin.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-
-        let track = execution
-            .runtime
-            .install_track(publication, None, None, None);
-        execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(TrackPlan::new([receiver_id], [], None)),
-        });
-        execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-            address,
-            action: crate::shard_update::TrackRouteAction::Forward {
-                publication_id: publication,
-            },
-        });
-        execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-            binding,
-            encoding: None,
-            emission,
-        });
-        let imported = execution.runtime.shard_fabric_source(binding).unwrap();
-        let branch = execution
-            .install_fabric_branch(track, imported, receiver, emission)
-            .unwrap();
-        cross.mailbox = Some(CrossShardRtpMailbox {
-            binding,
-            _links: links,
-            rx: mailbox,
-        });
-        self.binding = Some(FixtureRtpBinding {
-            track,
-            source,
-            branch,
-        });
-    }
-
-    fn publisher_execution(&mut self) -> &mut ShardExecution {
-        #[cfg(feature = "transport-conformance")]
-        if let Some(cross) = &mut self.cross_shard {
-            return &mut cross.origin;
-        }
-        &mut self.execution
-    }
-
-    #[cfg(feature = "transport-conformance")]
-    pub(crate) fn deliver_shard_fabric(
-        &mut self,
-        now: Instant,
-        mut inspect: impl FnMut(&OwnedPacket),
-    ) -> usize {
-        use crate::shard::worker::bind_received_frame;
-
-        let cross = self.cross_shard.as_mut().unwrap();
-        let mailbox = cross.mailbox.as_mut().unwrap();
-        let mut batch = Vec::new();
-        let received = mailbox.rx.try_recv_batch(&mut batch, 64);
-        for mut frame in batch {
-            let ShardFrame::Fabric(ref offer) = frame.packet else {
-                panic!("expected typed Fabric offer")
-            };
-            assert_eq!(offer.binding, mailbox.binding);
-            assert_eq!(offer.binding.origin, cross.origin.shard_id);
-            assert_ne!(offer.binding.origin, self.execution.shard_id);
-            inspect(&offer.packet);
-            assert!(bind_received_frame(self.execution.shard_id, &mut frame));
-            self.execution.on_shard_frames([frame.packet], now);
-        }
-        received
     }
 
     pub(crate) fn install_peer_publisher_probe(
@@ -792,17 +633,9 @@ impl FabricRtpFixture {
         receipt.try_recv().unwrap().map(|sample| sample.sequence)
     }
 
-    #[cfg(feature = "transport-conformance")]
-    pub(crate) fn publisher_shard(&mut self) -> ShardId {
-        self.publisher_execution().shard_id
-    }
-
     pub(crate) fn publisher(&mut self) -> &mut crate::participant::Connection {
         let publisher = self.publisher;
-        self.publisher_execution()
-            .registry
-            .resolve_mut(publisher)
-            .unwrap()
+        self.execution.registry.resolve_mut(publisher).unwrap()
     }
 
     pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
@@ -814,11 +647,6 @@ impl FabricRtpFixture {
         publication: crate::entity::PublicationKey,
         refresh_ssrc: Option<std::num::NonZeroU32>,
     ) {
-        #[cfg(feature = "transport-conformance")]
-        if self.cross_shard.is_some() {
-            self.install_cross_shard_publication(publication, refresh_ssrc);
-            return;
-        }
         let old = self
             .execution
             .runtime
@@ -868,7 +696,7 @@ impl FabricRtpFixture {
         ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
     ) -> bool {
         let (source, publisher) = (self.binding().source, self.publisher);
-        self.publisher_execution()
+        self.execution
             .attach_fabric_ingress(source, publisher, ingress)
     }
 
@@ -949,56 +777,6 @@ impl FabricRtpFixture {
         ));
     }
 
-    pub(crate) fn bind_publisher_mailbox(
-        &mut self,
-        now: Instant,
-    ) -> (
-        pulsebeam_link::LinkControl<ShardFrame>,
-        pulsebeam_link::LinkRx<ShardFrame>,
-    ) {
-        use crate::route::{NodeRouteAddress, RouteId, fabric::ShardBinding};
-        use crate::shard_update::CompiledRoute;
-        let track = self.binding().track;
-        let publication = self.execution.runtime.publication_id(track).unwrap();
-        let local = self.execution.plans[track]
-            .local
-            .iter()
-            .map(|&receiver| self.execution.registry.connection_id(receiver).unwrap());
-        let address = NodeRouteAddress::new(RouteId::new(ShardId::new(1), 2), 1);
-        let mut links =
-            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
-        let (port, rx) = links.create_port().unwrap();
-        let (_, tx) = links
-            .bind_send(pulsebeam_link::Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap();
-        let mut plan = TrackPlan::new(local, [address], None);
-        plan.compiled_remote.push(CompiledRoute {
-            address,
-            tx,
-            clock_origin: now,
-        });
-        self.execution.apply_plan(&TrackPlanUpdate {
-            publication_id: publication,
-            plan: Some(plan),
-        });
-        let binding = ShardBinding {
-            destination: address,
-            publication,
-            origin: self.execution.shard_id,
-            incarnation: self
-                .execution
-                .runtime
-                .fabric_incarnation(self.binding().source)
-                .unwrap(),
-        };
-        self.execution
-            .apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-        (links, rx)
-    }
-
     #[cfg(feature = "transport-conformance")]
     pub(crate) fn retry_receiver_fabric(&mut self, now: Instant) {
         self.execution.rearm_rtc_fabric_readers(self.receiver);
@@ -1006,12 +784,11 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
-        self.publisher_execution().flush_stream_buffers(now, 64)
+        self.execution.flush_stream_buffers(now, 64)
     }
 
     pub(crate) fn fire_fabric_control_timers(&mut self, now: Instant) {
-        self.execution
-            .fire_timers(now, |_, _| panic!("unexpected shard frame"));
+        self.execution.fire_timers(now);
     }
 
     pub(crate) fn has_fabric_control_work(&self) -> bool {
@@ -1028,7 +805,7 @@ impl FabricRtpFixture {
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
         let publisher = self.publisher;
-        Self::participant_with_sink(self.publisher_execution(), publisher)
+        Self::participant_with_sink(&mut self.execution, publisher)
     }
 
     pub(crate) fn receiver_with_sink(
@@ -1153,20 +930,6 @@ impl FabricRtpFixture {
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let branch = self.binding().branch;
-        #[cfg(feature = "transport-conformance")]
-        if let Some(cross) = &self.cross_shard {
-            // Controlled AV1 fixture only: bypass production codec admission,
-            // not the receiving shard's live branch and owner checks.
-            let expected = cross.mailbox.as_ref().unwrap().binding;
-            return matches!(self.execution.runtime.fabric_handoff_owner(branch, self.receiver),
-                Some(crate::shard::router::FabricOwner::Shard(binding)) if binding == expected)
-                && self
-                    .execution
-                    .registry
-                    .resolve_mut(self.receiver)
-                    .unwrap()
-                    .attach_fabric_rtp_output(branch, leg, metadata);
-        }
         self.execution
             .attach_fabric_rtp_egress(branch, self.receiver, leg, metadata)
     }
@@ -2113,29 +1876,41 @@ fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
 #[test]
 fn shard_data_notice_admits_only_current_exact_receivers() {
     use crate::route::fabric::local::{
-        DataExpectation, ExpectationAdmission, ExpectationWrite, PropagationStep,
+        DataExpectation, ExpectationWrite, PropagationOutcome, PropagationStep, ReceiptAcceptance,
     };
     use crate::route::{
         NodeRouteAddress, RouteId,
-        fabric::{ShardBinding, ShardDataExpectation, ShardDataReceiver},
+        fabric::{ShardDataReceiver, WorkerMediaControl, WorkerMediaCutoff, WorkerMediaRelation},
     };
-    use crate::shard::worker::{ShardFrame, bind_received_frame, send_link_frame};
-    use pulsebeam_link::{Destination, LinkControl, LinkTime};
-    use std::num::NonZeroU64;
+    use crate::shard::router::InstalledTrackPlan;
+    use crate::shard_update::TrackRouteAction;
+    use pulsebeam_fabric::media::{
+        reliable::PortNotice,
+        worker::{MediaMesh, OrderedFeedback, PreparedMediaControl, WorkerMedia},
+    };
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let shard = ShardId::new(0);
     let origin = ShardId::new(1);
-    let mut execution = ShardExecution::new(
-        shard,
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
+    let anchor = WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now);
+    let media = WorkerMedia::default();
+    // Distinct logical shards share one worker here. The worker ingress tests
+    // exercise projection and feedback between distinct workers.
+    let mut producer = ShardExecution::with_media(origin, 8, 2, anchor, media.clone());
+    let mut execution = ShardExecution::with_media(shard, 8, 2, anchor, media.clone());
+    let (publisher_id, _, publisher) = participant(&mut producer, 1, "publisher");
     let (receiver_id, _, receiver_handle) = participant(&mut execution, 1, "current");
     let (replacement_id, _, replacement) = participant(&mut execution, 2, "replaced");
-    let publication = receiver_id.fixture_publication(TrackKind::Data, "remote-ordered");
+    let publication = publisher_id.fixture_publication(TrackKind::Data, "remote-ordered");
+    let publisher_track = producer
+        .runtime
+        .install_track(publication, None, Some(publisher), None);
+    let emission = Emission::data(false);
+    let publisher_source = producer
+        .install_fabric_source(publisher_track, publisher, emission, None)
+        .unwrap();
     let track = execution
         .runtime
         .install_track(publication, None, None, None);
@@ -2144,97 +1919,106 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         plan: Some(TrackPlan::new([receiver_id, replacement_id], [], None)),
     });
     let address = NodeRouteAddress::new(RouteId::new(shard, 3), 1);
-    let binding = ShardBinding {
+    let binding = WorkerMediaRelation {
         destination: address,
         publication,
         origin,
-        incarnation: NonZeroU64::MIN,
+        incarnation: producer
+            .runtime
+            .fabric_incarnation(publisher_source)
+            .unwrap(),
     };
+    let (mesh, _inboxes) = MediaMesh::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+    let port = mesh
+        .prepare_ordered(0, 0, binding.incarnation, None)
+        .unwrap();
+    let control = WorkerMediaControl {
+        cutoff: WorkerMediaCutoff::new(),
+        prepared: PreparedMediaControl::Ordered(port.clone()),
+    };
+    // Set the resolved plan without using the baseline test-only route compiler.
+    producer.plans.insert(
+        publisher_track,
+        InstalledTrackPlan {
+            remote: vec![address],
+            ..Default::default()
+        },
+    );
+    producer.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaSender {
+        binding,
+        group: None,
+        control: control.clone(),
+    });
     execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
         address,
-        action: crate::shard_update::TrackRouteAction::Forward {
+        action: TrackRouteAction::Forward {
             publication_id: publication,
         },
     });
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
+    execution.apply_lifecycle_op(&ShardUpdateOp::InstallWorkerMediaReceiver {
         binding,
         encoding: None,
-        emission: Emission::data(false),
+        emission,
+        replica: None,
+        control,
     });
     let source = execution.runtime.shard_fabric_source(binding).unwrap();
     let branch = execution
-        .install_fabric_branch(track, source, receiver_handle, Emission::data(false))
+        .install_fabric_branch(track, source, receiver_handle, emission)
         .unwrap();
-    execution
-        .install_fabric_branch(track, source, replacement, Emission::data(false))
+    let replaced_branch = execution
+        .install_fabric_branch(track, source, replacement, emission)
         .unwrap();
 
-    let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, mut rx) = links.create_port().unwrap();
-    let bind = |links: &mut LinkControl<ShardFrame>, address| {
-        links
-            .bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            })
-            .unwrap()
-            .1
-    };
-    let tx = bind(&mut links, address);
-    let wrong = bind(&mut links, NodeRouteAddress::new(RouteId::new(shard, 4), 1));
     let receiver = ShardDataReceiver {
         connection: receiver_id,
         branch: NonZeroU64::MIN,
     };
-    let replaced = ShardDataReceiver {
+    let stale = ShardDataReceiver {
         connection: replacement_id,
         branch: NonZeroU64::MIN,
     };
+    let current = ShardDataReceiver {
+        branch: NonZeroU64::MAX,
+        ..stale
+    };
+    assert!(
+        execution
+            .runtime
+            .register_ordered_receiver(branch, receiver_handle, receiver)
+    );
+    assert!(
+        execution
+            .runtime
+            .register_ordered_receiver(replaced_branch, replacement, current)
+    );
     let unit = DataExpectation {
         unit_seq: 3,
         fragment_count: 2,
     };
     let expires = now + std::time::Duration::from_secs(1);
-    let notice = ShardFrame::FabricDataExpectation(ShardDataExpectation {
-        binding,
-        unit,
-        expires,
-        receivers: Box::new([receiver, replaced]),
-    });
-    assert!(!send_link_frame(&wrong, now, notice.clone()));
-    assert!(send_link_frame(&tx, now, notice));
-    let mut frames = Vec::new();
-    assert_eq!(rx.try_recv_batch(&mut frames, 4), 1);
-    let mut frame = frames.pop().unwrap();
-    assert!(!bind_received_frame(origin, &mut frame));
-    assert!(bind_received_frame(shard, &mut frame));
-    let ShardFrame::FabricDataExpectation(mut notice) = frame.packet else {
-        panic!("expected a DATA notice")
+    let project = |at, id, member: ShardDataReceiver| {
+        port.project(
+            &media,
+            at,
+            PortNotice {
+                port: id,
+                unit,
+                expires,
+                receivers: Box::new([receiver.obligation(), member.obligation()]),
+            },
+        )
     };
     assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, member| {
-                Some(if member == replacement {
-                    ShardDataReceiver {
-                        branch: NonZeroU64::MAX,
-                        ..replaced
-                    }
-                } else {
-                    receiver
-                })
-            }),
-        Some(ExpectationAdmission::First)
+        project(
+            now,
+            pulsebeam_fabric::distribution::ChildPort::allocate(),
+            stale
+        ),
+        ExpectationWrite::Revoked
     );
-    notice.receivers[1].branch = NonZeroU64::MAX;
-    assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _| panic!(
-                "replay must not widen cohort"
-            )),
-        Some(ExpectationAdmission::Replay)
-    );
+    assert_eq!(project(now, port.id(), stale), ExpectationWrite::Queued);
+    assert_eq!(project(now, port.id(), current), ExpectationWrite::Queued);
     assert_eq!(
         execution.runtime.tick_fabric_data_propagation(
             source,
@@ -2259,7 +2043,7 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         receiver_handle,
         branch,
         unit,
-        crate::route::fabric::local::PropagationOutcome::Confirmed,
+        PropagationOutcome::Confirmed,
         now
     ));
     use crate::route::fabric::local::{
@@ -2327,7 +2111,6 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
             branch: receiver.branch,
         },
     };
-    use crate::route::fabric::local::ReceiptAcceptance;
     assert_eq!(
         execution
             .runtime
@@ -2335,24 +2118,31 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
         Some(ReceiptAcceptance::First)
     );
     assert!(execution.runtime.next_fabric_delivery_report().is_some());
-    let sent = std::cell::Cell::new(0usize);
-    let send = |destination, frame| {
-        assert_eq!(destination, origin);
-        let ShardFrame::FabricDataReceipt(receipt) = frame else {
-            panic!("expected receipt")
-        };
-        assert_eq!(
-            (receipt.binding, receipt.unit, receipt.branch),
-            (binding, unit, receiver.branch)
-        );
-        sent.set(sent.get() + 1);
+    let receipt = OrderedFeedback::Receipt {
+        unit,
+        branch: receiver.branch,
     };
-    execution.advance_fabric_control(now, send);
-    execution.advance_fabric_control(now + std::time::Duration::from_millis(100), send);
-    assert_eq!(sent.get(), 2);
-    execution.advance_fabric_control(expires + std::time::Duration::from_millis(101), |_, _| {
-        panic!("expired receipt")
-    });
+    execution.advance_fabric_control(now);
+    assert_eq!(
+        producer
+            .runtime
+            .take_worker_ordered_feedback(publisher_source),
+        Some((port.id(), binding, publisher, receipt))
+    );
+    execution.advance_fabric_control(now + std::time::Duration::from_millis(100));
+    assert_eq!(
+        producer
+            .runtime
+            .take_worker_ordered_feedback(publisher_source),
+        Some((port.id(), binding, publisher, receipt))
+    );
+    execution.advance_fabric_control(expires + std::time::Duration::from_millis(101));
+    assert_eq!(
+        producer
+            .runtime
+            .take_worker_ordered_feedback(publisher_source),
+        None
+    );
     assert!(execution.runtime.next_fabric_delivery_report().is_none());
     assert_eq!(
         execution
@@ -2366,368 +2156,12 @@ fn shard_data_notice_admits_only_current_exact_receivers() {
             .record_fabric_assembly_receipt(receiver_handle, lease, unit, expires),
         None
     );
-    execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
     assert_eq!(
-        execution
-            .runtime
-            .accept_shard_data_expectation(&notice, now, |_, _| panic!("retired route")),
-        None
-    );
-}
-
-#[test]
-fn shard_mailbox_preserves_fabric_image_and_fences_rebound_sources() {
-    use crate::route::{
-        NodeRouteAddress, RouteId,
-        fabric::{ShardBinding, ShardOffer},
-    };
-    use crate::shard::worker::{ShardFrame, bind_received_frame};
-    use crate::shard_update::{CompiledRoute, TrackRouteAction};
-    use pulsebeam_link::{Destination, LinkControl, LinkTime};
-    use pulsebeam_runtime::time::Duration;
-
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
-    let now = Instant::now();
-    let shard = ShardId::new(0);
-    let mut execution = ShardExecution::new(
-        shard,
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (receiver_id, receiver_address, receiver) = participant(&mut execution, 1, "receiver");
-    let origin = ShardId::new(1);
-    let mut producer = ShardExecution::new(
-        origin,
-        8,
-        1,
-        WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
-    );
-    let (publisher_id, _, publisher) = participant(&mut producer, 1, "publisher");
-    assert_eq!(
-        publisher, receiver,
-        "the two arenas reuse the same numeric handle"
-    );
-    assert_ne!(publisher_id, receiver_id);
-    let publication = publisher_id.fixture_publication(TrackKind::Video, "remote-fabric");
-    let source_track = producer
-        .runtime
-        .install_track(publication, None, Some(publisher), None);
-    let emission = Emission::new(Profile::H264, &[]).unwrap();
-    let packet = |sequence| {
-        let payload: Box<[u8]> = if sequence == 2 {
-            let mut bytes = vec![0x65; 1188];
-            bytes[1187] = 0xa5;
-            bytes.into_boxed_slice()
-        } else {
-            Box::from(&b"opaque"[..])
-        };
-        FabricPacket::new(
-            Header {
-                profile: Profile::H264,
-                marker: sequence == 2,
-                sequence,
-                timestamp: 24,
-            },
-            &[],
-            payload,
-        )
-        .unwrap()
-    };
-    let source = producer
-        .install_fabric_source(source_track, publisher, emission, None)
-        .unwrap();
-    let track = execution
-        .runtime
-        .install_track(publication, None, None, None);
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id], [], None)),
-    });
-    assert_eq!(source_track, track);
-    let address = NodeRouteAddress::new(RouteId::new(shard, 2), 1);
-    let binding = ShardBinding {
-        destination: address,
-        publication,
-        origin,
-        incarnation: producer.runtime.fabric_incarnation(source).unwrap(),
-    };
-    let install =
-        |execution: &mut ShardExecution, binding: ShardBinding, receiver: ParticipantHandle| {
-            execution.apply_lifecycle_op(&ShardUpdateOp::InstallRoute {
-                address: binding.destination,
-                action: TrackRouteAction::Forward {
-                    publication_id: publication,
-                },
-            });
-            execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-                binding,
-                encoding: None,
-                emission,
-            });
-            let source = execution.runtime.shard_fabric_source(binding).unwrap();
-            execution
-                .install_fabric_branch(track, source, receiver, emission)
-                .unwrap()
-        };
-    let original = install(&mut execution, binding, receiver);
-    let mut links = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-    let (port, mut rx) = links.create_port().unwrap();
-    let (_, tx) = links
-        .bind_send(Destination::Local {
-            port,
-            tag: crate::link::delivery_tag(address),
-        })
-        .unwrap();
-    let route = CompiledRoute {
-        address,
-        tx,
-        clock_origin: now,
-    };
-    let mut plan = TrackPlan::new([], [address], None);
-    plan.compiled_remote.push(route.clone());
-    producer.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(plan),
-    });
-    producer.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination { binding });
-    let first = packet(1);
-    let value = first.arrival_view(0).unwrap();
-    let offer = ShardOffer {
-        binding,
-        arrival: now,
-        ready_at: None,
-        sequence: 1,
-        sender_ntp: None,
-        packet: value.clone().into_owned(),
-    };
-    let mut full = false;
-    for _ in 0..2048 {
-        if !route.offer_fabric(offer.clone()) {
-            full = true;
-            break;
-        }
-    }
-    assert!(full);
-    let blocked = producer
-        .offer_fabric(source, publisher, now, now, 1, offer.packet.clone())
-        .unwrap();
-    assert_eq!((blocked.enqueued, blocked.full), (0, 1));
-    let mut frames = Vec::new();
-    assert!(rx.try_recv_batch(&mut frames, 2048) > 0);
-    frames.clear();
-    let retry_at = now.checked_add(Duration::from_millis(1)).unwrap();
-    let enqueue = |producer: &mut ShardExecution| {
-        producer
-            .offer_fabric(
-                source,
-                publisher,
-                retry_at,
-                retry_at,
-                1,
-                offer.packet.clone(),
-            )
-            .unwrap()
-    };
-    assert_eq!(enqueue(&mut producer).enqueued, 1);
-    assert_eq!(enqueue(&mut producer).duplicates, 1);
-    assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-    let mut received = frames.pop().unwrap();
-    let ShardFrame::Fabric(ref attempt) = received.packet else {
-        unreachable!()
-    };
-    assert_eq!(attempt.arrival, now);
-    let tag = received.tag;
-    received.tag = crate::link::delivery_tag(NodeRouteAddress::new(RouteId::new(shard, 3), 1));
-    assert!(!bind_received_frame(shard, &mut received));
-    received.tag = tag;
-    assert!(bind_received_frame(shard, &mut received));
-    execution.on_shard_frames([received.packet], now);
-    assert_eq!(
-        execution.admit_fabric(original, receiver, now, |_, _, packet, _| {
-            assert!(packet.same_content(&value));
-            assert_eq!(packet.remaining_hops(), 0);
-            Ok::<_, ()>(())
-        }),
-        Ok(Some(()))
-    );
-
-    let large = packet(2);
-    assert_eq!(large.wan_plaintext_len(), 1200);
-    {
-        use crate::participant::event::{FabricPublication, ParticipantSink};
-        let owner = producer.registry.resolve_mut(publisher).unwrap();
-        let mut sink =
-            producer
-                .pipeline
-                .participant_sink(crate::shard::events::ParticipantBinding {
-                    participant_id: owner.participant_id,
-                    connection_id: owner.connection_id,
-                    handle: publisher,
-                });
-        sink.publish_fabric_packet(FabricPublication {
-            reliable: None,
-            source,
-            arrival: now,
-            sequence: 2,
-            packet: large.clone(),
-        });
-    }
-    assert_eq!(producer.flush_stream_buffers(retry_at, 8), 1);
-    // Only the lane and its owned record can cross a thread boundary.
-    // The receiving execution and its retained state stay pinned.
-    let (mut received, mut rx) = std::thread::scope(|scope| {
-        scope
-            .spawn(move || {
-                let mut batch = Vec::new();
-                assert_eq!(rx.try_recv_batch(&mut batch, 2), 1);
-                (batch.pop().unwrap(), rx)
-            })
-            .join()
-            .unwrap()
-    });
-    assert!(bind_received_frame(shard, &mut received));
-    execution.on_shard_frames([received.packet], retry_at);
-    assert_eq!(
-        execution.admit_fabric(original, receiver, retry_at, |_, seq, image, _| {
-            assert_eq!(seq, 2);
-            assert!(image.same_content(&large.arrival_view(7).unwrap()));
-            assert_eq!(image.header(), large.header());
-            assert_eq!(image.remaining_hops(), large.remaining_hops());
-            Ok::<_, ()>(())
-        }),
-        Ok(Some(()))
-    );
-
-    // Removing and re-adding the same live connection cannot grant it the
-    // entitlement of mailbox work sent before the removal.
-    assert_eq!(
-        producer
-            .offer_fabric(source, publisher, retry_at, retry_at, 3, packet(3))
-            .unwrap()
-            .enqueued,
-        1
-    );
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: None,
-    });
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([receiver_id], [], None)),
-    });
-    let old_source = execution.runtime.shard_fabric_source(binding).unwrap();
-    assert!(
-        execution
-            .install_fabric_branch(track, old_source, receiver, emission)
-            .is_none()
-    );
-    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-    let ShardFrame::Fabric(pending) = frames.pop().unwrap().packet else {
-        unreachable!()
-    };
-    assert_eq!(
-        execution.runtime.offer_shard_fabric(retry_at, pending),
-        Err(Rejection::Binding)
-    );
-
-    // A frame held in the mailbox must not alias a replacement at this slot.
-    assert_eq!(
-        producer
-            .offer_fabric(source, publisher, retry_at, retry_at, 4, packet(4))
-            .unwrap()
-            .enqueued,
-        1
+        project(expires, port.id(), stale),
+        ExpectationWrite::Revoked
     );
     execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
-    execution.apply_lifecycle_op(&ShardUpdateOp::RemoveParticipant {
-        connection: receiver_id,
-        address: receiver_address,
-    });
-    let (reconnected_id, _, reconnected) = participant(&mut execution, 2, "receiver");
-    assert_ne!(reconnected, receiver);
-    execution.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(TrackPlan::new([reconnected_id], [], None)),
-    });
-    assert!(producer.runtime.retire_fabric_source(source));
-    let new_source = producer
-        .install_fabric_source(source_track, publisher, emission, None)
-        .unwrap();
-    let new_binding = ShardBinding {
-        destination: NodeRouteAddress::new(RouteId::new(shard, 2), 2),
-        incarnation: producer.runtime.fabric_incarnation(new_source).unwrap(),
-        ..binding
-    };
-    let successor = install(&mut execution, new_binding, reconnected);
-    execution.apply_lifecycle_op(&ShardUpdateOp::RetireRoute { address });
-    execution.apply_lifecycle_op(&ShardUpdateOp::InstallShardFabricSource {
-        binding,
-        encoding: None,
-        emission,
-    });
-    assert!(execution.runtime.shard_fabric_source(binding).is_none());
-    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-    execution.on_shard_frames([frames.pop().unwrap().packet], retry_at);
-    let mut stale = offer.clone();
-    stale.binding.destination = new_binding.destination;
-    assert_eq!(
-        execution.runtime.offer_shard_fabric(now, stale),
-        Err(Rejection::Binding)
-    );
-    assert_eq!(
-        execution.runtime.fabric_handoff_owner(original, receiver),
-        None
-    );
-    assert_eq!(
-        execution.admit_fabric(
-            successor,
-            reconnected,
-            now,
-            |_, _, _, _| -> Result<(), ()> { panic!("stale image reached the successor") }
-        ),
-        Ok(None)
-    );
-
-    let address = new_binding.destination;
-    let (_, tx) = links
-        .bind_send(Destination::Local {
-            port,
-            tag: crate::link::delivery_tag(address),
-        })
-        .unwrap();
-    let mut plan = TrackPlan::new([], [address], None);
-    plan.compiled_remote.push(CompiledRoute {
-        address,
-        tx,
-        clock_origin: now,
-    });
-    producer.apply_plan(&TrackPlanUpdate {
-        publication_id: publication,
-        plan: Some(plan),
-    });
-    producer.apply_lifecycle_op(&ShardUpdateOp::BindShardFabricDestination {
-        binding: new_binding,
-    });
-    assert_eq!(
-        producer
-            .offer_fabric(new_source, publisher, retry_at, retry_at, 4, packet(4))
-            .unwrap()
-            .enqueued,
-        1
-    );
-    assert_eq!(rx.try_recv_batch(&mut frames, 1), 1);
-    let mut received = frames.pop().unwrap();
-    assert!(bind_received_frame(shard, &mut received));
-    execution.on_shard_frames([received.packet], retry_at);
-    assert_eq!(
-        execution.admit_fabric(successor, reconnected, retry_at, |_, sequence, image, _| {
-            assert_eq!(sequence, 4);
-            assert_eq!(image.payload(), b"opaque");
-            Ok::<_, ()>(())
-        }),
-        Ok(Some(()))
-    );
+    assert_eq!(project(now, port.id(), stale), ExpectationWrite::Revoked);
 }
 
 #[test]

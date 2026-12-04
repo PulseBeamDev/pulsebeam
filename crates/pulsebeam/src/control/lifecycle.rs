@@ -113,7 +113,7 @@ impl TrackDestination {
 
 pub(super) enum TrackLifecycleOperation {
     MediaRelation {
-        binding: crate::route::fabric::ShardBinding,
+        binding: crate::route::fabric::WorkerMediaRelation,
         encoding: Option<RtpSourceEncoding>,
         emission: Emission,
         policy: super::fabric_workers::MediaPolicy,
@@ -1837,7 +1837,7 @@ impl TrackLifecycle {
                 continue;
             };
             for (incarnation, encoding, emission) in data.into_iter().chain(rtp.clone()) {
-                let binding = crate::route::fabric::ShardBinding {
+                let binding = crate::route::fabric::WorkerMediaRelation {
                     destination: destination.placement.route,
                     publication: destination.placement.publication_id,
                     origin: origin.shard,
@@ -2907,7 +2907,7 @@ mod tests {
                 }
             ))
         );
-        let binding = crate::route::fabric::ShardBinding {
+        let binding = crate::route::fabric::WorkerMediaRelation {
             destination: destination(&lifecycle, identity, 1).placement.route,
             publication: identity.publication_id,
             origin: ShardId::new(0),

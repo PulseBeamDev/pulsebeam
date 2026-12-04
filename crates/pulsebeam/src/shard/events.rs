@@ -83,7 +83,7 @@ pub enum ShardInternalEvent {
         publisher: ParticipantHandle,
         source: crate::shard::router::FabricSourceHandle,
     },
-    FabricRefresh {
+    FabricReaderRefresh {
         destination: ParticipantHandle,
         branch: crate::shard::router::FabricLocalBranch,
     },
@@ -228,7 +228,7 @@ impl EventPipeline {
         if self.participant_events.len() < self.packet_capacity {
             self.participant_events
                 .push_back(ParticipantEvent::Internal(
-                    ShardInternalEvent::FabricRefresh {
+                    ShardInternalEvent::FabricReaderRefresh {
                         destination,
                         branch,
                     },
