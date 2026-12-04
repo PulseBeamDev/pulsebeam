@@ -477,6 +477,13 @@ pub(crate) fn take_expired_shard_data_receipt(
     let ShardFrame::FabricDataReceipt(fresh) = frame else {
         return None;
     };
+    expired_shard_data_receipt(*fresh, now).map(ShardFrame::FabricDataReceipt)
+}
+
+pub(crate) fn expired_shard_data_receipt(
+    fresh: crate::route::fabric::ShardDataReceipt,
+    now: Instant,
+) -> Option<crate::route::fabric::ShardDataReceipt> {
     SAMPLES.with_borrow(|s| {
         let trace = s.shard_data.as_ref().filter(|trace| {
             trace.fault == ShardDataFault::ReceiptExpiry && !trace.late_receipt_rejected
@@ -484,7 +491,7 @@ pub(crate) fn take_expired_shard_data_receipt(
         let (binding, unit, deadline) = trace.notice?;
         let (receipt, _) = trace.receipt?;
         (fresh.binding == binding && fresh.unit.unit_seq != unit && now >= deadline)
-            .then_some(ShardFrame::FabricDataReceipt(receipt))
+            .then_some(receipt)
     })
 }
 

@@ -17,9 +17,9 @@ use pulsebeam_fabric::{
         expectation::{ExpectedUnits, HopExpectations, Path},
         reliable::{ChildCohort, PortNotice},
         worker::{
-            FeedbackRegistration, OrderedPortId, PreparedFeedback, PreparedMediaControl,
-            PreparedMediaGroup, PreparedOrderedPort, ReadyPort, Replica, ResidentSource,
-            WorkerMedia,
+            FeedbackRegistration, OrderedFeedback, OrderedSourceRegistration, PreparedFeedback,
+            PreparedMediaControl, PreparedMediaGroup, PreparedOrderedPort, ReadyPort, Replica,
+            ResidentSource, WorkerMedia,
         },
     },
 };
@@ -331,7 +331,7 @@ enum FabricIngress {
         /// Only an exact binding installation can widen this entitlement.
         members: Vec<ParticipantHandle>,
         feedback: Option<(PreparedFeedback, RefreshGate)>,
-        ordered: Option<OrderedPortId>,
+        ordered: Option<Box<PreparedOrderedPort>>,
     },
     Network {
         incarnation: NonZeroU64,
@@ -428,7 +428,7 @@ struct WorkerMediaGroup {
 enum WorkerMediaBinding {
     Unsequenced,
     Rtp(FeedbackRegistration),
-    Ordered(ChildPort),
+    Ordered(OrderedSourceRegistration),
 }
 
 struct WorkerMediaSend {
@@ -907,7 +907,7 @@ impl ShardRuntime {
         if destinations.len() >= MAX_BRANCHES {
             return None;
         }
-        let port = ChildPort::allocate();
+        let port = ordered.map_or_else(ChildPort::allocate, PreparedOrderedPort::id);
         destinations.insert(
             port,
             ShardFabricDestination {
@@ -986,8 +986,8 @@ impl ShardRuntime {
                 {
                     Some(())
                 }
-                (WorkerMediaBinding::Ordered(port), PreparedMediaControl::Ordered(_))
-                    if Some(*port) == ordered =>
+                (WorkerMediaBinding::Ordered(registration), PreparedMediaControl::Ordered(_))
+                    if Some(registration.port()) == ordered =>
                 {
                     Some(())
                 }
@@ -1000,7 +1000,11 @@ impl ShardRuntime {
                     .fanout
                     .register_feedback(feedback, &self.ready_feedback, source)?,
             ),
-            PreparedMediaControl::Ordered(_) => WorkerMediaBinding::Ordered(ordered?),
+            PreparedMediaControl::Ordered(port) => WorkerMediaBinding::Ordered(
+                bound
+                    .fanout
+                    .register_ordered_source(port, &self.ready_feedback, source)?,
+            ),
             PreparedMediaControl::Unsequenced => WorkerMediaBinding::Unsequenced,
         };
         group.bindings.insert(binding.destination, registration);
@@ -1170,7 +1174,8 @@ impl ShardRuntime {
                     .as_ref()
                     .map(|(feedback, _)| feedback.id())
                     != feedback.map(PreparedFeedback::id)
-                || *installed_ordered != ordered.map(PreparedOrderedPort::id)
+                || installed_ordered.as_deref().map(PreparedOrderedPort::id)
+                    != ordered.map(PreparedOrderedPort::id)
             {
                 return None;
             }
@@ -1214,7 +1219,7 @@ impl ShardRuntime {
                 binding,
                 members: plan.local.clone(),
                 feedback: feedback.map(|route| (route.clone(), RefreshGate::default())),
-                ordered: ordered.map(PreparedOrderedPort::id),
+                ordered: ordered.cloned().map(Box::new),
             },
             fanout,
             reliable_installation: None,
@@ -3177,11 +3182,12 @@ impl ShardRuntime {
                     continue;
                 };
                 if !group.bindings.values().any(|binding| match binding {
-                    WorkerMediaBinding::Ordered(port) => ordered.is_some_and(|unit| {
+                    WorkerMediaBinding::Ordered(registration) => ordered.is_some_and(|unit| {
+                        let port = registration.port();
                         destinations
-                            .get(port)
+                            .get(&port)
                             .is_some_and(|destination| destination.route.tx.is_live())
-                            && bound.fanout.read().permits_child_data(now, unit, *port)
+                            && bound.fanout.read().permits_child_data(now, unit, port)
                     }),
                     _ => ordered.is_none(),
                 }) {
@@ -3801,6 +3807,37 @@ impl ShardRuntime {
         }
     }
 
+    pub(super) fn take_worker_ordered_feedback(
+        &self,
+        source: FabricSourceHandle,
+    ) -> Option<(ShardBinding, OrderedFeedback)> {
+        let bound = self.fabric_sources.get(source)?;
+        let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
+            return None;
+        };
+        let (port, event) = bound.fanout.take_ordered_feedback()?;
+        let dest = destinations
+            .get(&port)
+            .filter(|dest| dest.route.tx.is_live())?;
+        Some((dest.binding, event))
+    }
+
+    pub(super) fn send_worker_ordered_feedback(
+        &self,
+        source: FabricSourceHandle,
+        event: OrderedFeedback,
+    ) -> Option<crate::route::fabric::local::ExpectationWrite> {
+        let bound = self.fabric_sources.get(source)?;
+        let FabricIngress::Shard {
+            ordered: Some(port),
+            ..
+        } = &bound.ingress
+        else {
+            return None;
+        };
+        Some(bound.fanout.send_ordered_feedback(port, event))
+    }
+
     pub(super) fn shard_receipt_publisher(
         &self,
         receipt: crate::route::fabric::ShardDataReceipt,
@@ -4333,13 +4370,21 @@ impl ShardRuntime {
         now: pulsebeam_runtime::time::Instant,
         write: impl FnOnce(
             crate::route::fabric::local::DeliveryReport,
+            Option<(&ResidentSource, &PreparedOrderedPort)>,
         ) -> crate::route::fabric::local::ExpectationWrite,
     ) {
         if let Some(bound) = self.fabric_sources.get_mut(source) {
+            let worker = match &bound.ingress {
+                FabricIngress::Shard {
+                    ordered: Some(port),
+                    ..
+                } => Some((&bound.fanout, port.as_ref())),
+                _ => None,
+            };
             bound
                 .fanout
                 .write()
-                .tick_data_delivery(self.subscribers.0, now, write);
+                .tick_data_delivery(self.subscribers.0, now, |report| write(report, worker));
         }
     }
 
@@ -4866,7 +4911,7 @@ mod tests {
             runtime.record_shard_data_receipt(source, now, receipt),
             Some(ReceiptAcceptance::First)
         );
-        runtime.tick_fabric_delivery_report(source, now, |report| {
+        runtime.tick_fabric_delivery_report(source, now, |report, _| {
             assert_eq!(
                 (report.unit, report.branch_incarnation, report.outcome),
                 (unit, receipt.branch, DeliveryOutcome::Confirmed)
@@ -4913,7 +4958,7 @@ mod tests {
         );
         runtime.tick_shard_data_notice(source, expires);
         assert!(runtime.next_shard_data_notice().is_none());
-        runtime.tick_fabric_delivery_report(source, expires, |report| {
+        runtime.tick_fabric_delivery_report(source, expires, |report, _| {
             assert_eq!(
                 (report.unit, report.branch_incarnation, report.outcome),
                 (unit, silent.branch, DeliveryOutcome::Unknown)

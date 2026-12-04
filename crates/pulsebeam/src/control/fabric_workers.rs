@@ -83,7 +83,7 @@ impl FabricWorkers {
                     ),
                     MediaPolicy::Ordered => PreparedMediaControl::Ordered(
                         self.mesh
-                            .prepare_ordered(worker, binding.incarnation, route)?,
+                            .prepare_ordered(origin, worker, binding.incarnation, route)?,
                     ),
                 };
                 entry.insert(Binding {

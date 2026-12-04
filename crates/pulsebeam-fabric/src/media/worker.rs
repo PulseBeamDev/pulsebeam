@@ -1,6 +1,6 @@
 use std::{
     cell::{Ref, RefCell, RefMut},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     num::NonZeroU64,
     rc::Rc,
@@ -15,7 +15,7 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
-use crate::distribution::{Id, SourceHandle, SubscriberSpace};
+use crate::distribution::{ChildPort, Id, SourceHandle, SubscriberSpace};
 
 use super::{
     expectation::DataExpectation,
@@ -25,7 +25,7 @@ use super::{
 
 mod ingress;
 pub use ingress::{
-    FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedPortId, PreparedFeedback,
+    FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, PreparedFeedback,
     PreparedMediaGroup, PreparedOrderedPort, Replica,
 };
 
@@ -45,8 +45,37 @@ struct InstalledSource {
     emission: Emission,
     publisher: bool,
     subscribers: BTreeSet<SubscriberSpace>,
-    ordered_ports: BTreeMap<OrderedPortId, SubscriberSpace>,
+    ordered_ports: BTreeMap<ChildPort, SubscriberSpace>,
+    ordered_source: Option<Rc<RefCell<OrderedSourceState>>>,
     feedback: Option<Rc<RefCell<FeedbackState>>>,
+}
+
+const ORDERED_FEEDBACK_LIMIT: usize = 64;
+
+struct OrderedSourceState {
+    active: BTreeSet<ChildPort>,
+    pending: VecDeque<(ChildPort, OrderedFeedback)>,
+    wake: ReaderWake,
+}
+
+pub struct OrderedSourceRegistration {
+    state: Rc<RefCell<OrderedSourceState>>,
+    port: ChildPort,
+}
+
+impl OrderedSourceRegistration {
+    pub fn port(&self) -> ChildPort {
+        self.port
+    }
+}
+
+impl Drop for OrderedSourceRegistration {
+    fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.active.remove(&self.port);
+        state.pending.retain(|(port, _)| *port != self.port);
+        state.wake.update(!state.pending.is_empty());
+    }
 }
 
 struct FeedbackState {
@@ -139,7 +168,7 @@ impl WorkerMedia {
     fn project_ordered(
         &self,
         residence: Residence,
-        port: OrderedPortId,
+        port: ChildPort,
         now: Instant,
         expires: Instant,
         unit: DataExpectation,
@@ -161,6 +190,34 @@ impl WorkerMedia {
             Err(ExpectationError::Capacity) => ExpectationWrite::Backpressured,
             Err(_) => ExpectationWrite::Revoked,
         }
+    }
+
+    fn queue_ordered_feedback(
+        &self,
+        source: NonZeroU64,
+        port: ChildPort,
+        event: OrderedFeedback,
+    ) -> ExpectationWrite {
+        let sources = self.0.borrow();
+        let Some(state) = sources
+            .get(&Residence::Local(source))
+            .and_then(|s| s.ordered_source.as_ref())
+        else {
+            return ExpectationWrite::Revoked;
+        };
+        let mut state = state.borrow_mut();
+        if !state.active.contains(&port) {
+            return ExpectationWrite::Revoked;
+        }
+        if state.pending.contains(&(port, event)) {
+            return ExpectationWrite::Queued;
+        }
+        if state.pending.len() >= ORDERED_FEEDBACK_LIMIT {
+            return ExpectationWrite::Backpressured;
+        }
+        state.pending.push_back((port, event));
+        state.wake.update(true);
+        ExpectationWrite::Queued
     }
 
     fn request_refresh(&self, source: NonZeroU64, id: FeedbackId) -> bool {
@@ -215,6 +272,7 @@ impl WorkerMedia {
                 publisher: space.is_none(),
                 subscribers: space.into_iter().collect(),
                 ordered_ports: BTreeMap::new(),
+                ordered_source: None,
                 feedback: None,
             },
         );
@@ -279,6 +337,79 @@ impl ResidentSource {
             .borrow_mut()
             .attach_ordered_projection(space);
         true
+    }
+
+    pub fn register_ordered_source(
+        &self,
+        prepared: &PreparedOrderedPort,
+        ready: &ReadyPort,
+        source: SourceHandle,
+    ) -> Option<OrderedSourceRegistration> {
+        if self.space.is_some()
+            || self.residence != Residence::Local(prepared.source())
+            || pulsebeam_runtime::rt::current_worker()
+                .is_some_and(|worker| worker != prepared.origin)
+        {
+            return None;
+        }
+        let mut sources = self.owner.0.borrow_mut();
+        let installed = sources.get_mut(&self.residence)?;
+        if installed.emission.profile() != pulsebeam_core::fabric::Profile::Data {
+            return None;
+        }
+        if installed.ordered_source.is_none() {
+            installed.ordered_source = Some(Rc::new(RefCell::new(OrderedSourceState {
+                active: BTreeSet::new(),
+                pending: VecDeque::new(),
+                wake: ready.bind(source)?,
+            })));
+        }
+        let state = installed.ordered_source.as_ref()?;
+        let port = prepared.id();
+        state
+            .borrow_mut()
+            .active
+            .insert(port)
+            .then(|| OrderedSourceRegistration {
+                state: state.clone(),
+                port,
+            })
+    }
+
+    pub fn take_ordered_feedback(&self) -> Option<(ChildPort, OrderedFeedback)> {
+        if self.space.is_some() {
+            return None;
+        }
+        let sources = self.owner.0.borrow();
+        let mut state = sources
+            .get(&self.residence)?
+            .ordered_source
+            .as_ref()?
+            .borrow_mut();
+        let event = state.pending.pop_front()?;
+        state.wake.update(!state.pending.is_empty());
+        Some(event)
+    }
+
+    pub fn send_ordered_feedback(
+        &self,
+        port: &PreparedOrderedPort,
+        event: OrderedFeedback,
+    ) -> ExpectationWrite {
+        let Some(space) = self.space.filter(|_| self.residence == port.residence) else {
+            return ExpectationWrite::Revoked;
+        };
+        let active = self
+            .owner
+            .0
+            .borrow()
+            .get(&self.residence)
+            .is_some_and(|s| s.ordered_ports.get(&port.id()) == Some(&space));
+        if active {
+            port.feedback(&self.owner, event)
+        } else {
+            ExpectationWrite::Revoked
+        }
     }
 
     pub fn register_feedback(
@@ -473,6 +604,7 @@ impl Drop for ResidentSource {
             state.retain_destinations(|subscriber| subscriber.space() != space);
         } else {
             installed.publisher = false;
+            installed.ordered_source = None;
             installed.feedback = None;
             self.state.borrow_mut().fence();
         }
