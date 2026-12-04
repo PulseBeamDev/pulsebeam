@@ -1009,14 +1009,17 @@ impl ShardRuntime {
         else {
             return;
         };
-        let Some(FabricIngress::Publisher {
-            worker_groups,
-            destinations,
-            ..
-        }) = self
+        let Some((
+            FabricIngress::Publisher {
+                worker_groups,
+                destinations,
+                ..
+            },
+            fanout,
+        )) = self
             .fabric_sources
             .get_mut(source)
-            .map(|source| &mut source.ingress)
+            .map(|source| (&mut source.ingress, &source.fanout))
         else {
             return;
         };
@@ -1030,7 +1033,9 @@ impl ShardRuntime {
             return;
         }
         if let WorkerMediaBinding::Ordered(ordered) = registration {
-            destinations.remove(&ordered.port());
+            let port = ordered.port();
+            destinations.remove(&port);
+            fanout.write().withdraw_child_receivers(port, None);
         }
         group.bindings.remove(&binding.destination);
         if group.bindings.is_empty() {
@@ -1090,8 +1095,7 @@ impl ShardRuntime {
         &self,
         ready: crate::route::fabric::ShardDataReady,
     ) -> Option<FabricSourceHandle> {
-        let track = self.track_handle(ready.binding.publication)?;
-        self.tracks.get(track)?.media.fabric()
+        self.fabric_source_for_incarnation(ready.binding.publication, ready.binding.incarnation)
     }
 
     pub(super) fn holds_ordered_receiver(
@@ -1109,7 +1113,6 @@ impl ShardRuntime {
         };
         destinations.get(&ready.port).is_some_and(|entry| {
             entry.binding == ready.binding
-                && entry.cutoff.is_active()
                 && entry
                     .ordered_receivers
                     .iter()
@@ -1120,7 +1123,7 @@ impl ShardRuntime {
     fn ordered_destination_mut(
         &mut self,
         ready: ShardDataReady,
-    ) -> Option<&mut OrderedWorkerDestination> {
+    ) -> Option<(&mut OrderedWorkerDestination, &ResidentSource)> {
         let source = self.ordered_publisher_source(ready)?;
         let bound = self.fabric_sources.get_mut(source)?;
         if bound.fanout.read().emission().profile() != pulsebeam_core::fabric::Profile::Data {
@@ -1129,17 +1132,22 @@ impl ShardRuntime {
         let FabricIngress::Publisher { destinations, .. } = &mut bound.ingress else {
             return None;
         };
-        destinations
+        let destination = destinations
             .get_mut(&ready.port)
-            .filter(|entry| entry.binding == ready.binding && entry.cutoff.is_active())
+            .filter(|entry| entry.binding == ready.binding)?;
+        Some((destination, &bound.fanout))
     }
 
     pub(super) fn remove_ordered_worker_receiver(&mut self, ready: ShardDataReady) -> Option<()> {
-        let receivers = &mut self.ordered_destination_mut(ready)?.ordered_receivers;
+        let (destination, fanout) = self.ordered_destination_mut(ready)?;
+        let receivers = &mut destination.ordered_receivers;
         let index = receivers
             .iter()
             .position(|receiver| receiver.target() == ready)?;
         receivers.swap_remove(index);
+        fanout
+            .write()
+            .withdraw_child_receivers(ready.port, Some(ready.receiver.obligation()));
         Some(())
     }
 
@@ -1151,7 +1159,11 @@ impl ShardRuntime {
             return None;
         }
         let ready = permit.target();
-        let receivers = &mut self.ordered_destination_mut(ready)?.ordered_receivers;
+        let (destination, fanout) = self.ordered_destination_mut(ready)?;
+        if !destination.cutoff.is_active() {
+            return None;
+        }
+        let receivers = &mut destination.ordered_receivers;
         if let Some(current) = receivers
             .iter_mut()
             .find(|current| current.target().receiver.connection == ready.receiver.connection)
@@ -1160,6 +1172,12 @@ impl ShardRuntime {
                 > (ready.receiver.branch, permit.issued_at())
             {
                 return None;
+            }
+            let previous = current.target().receiver;
+            if previous != ready.receiver {
+                fanout
+                    .write()
+                    .withdraw_child_receivers(ready.port, Some(previous.obligation()));
             }
             *current = permit;
         } else if receivers.len() < MAX_BRANCHES {
@@ -4861,6 +4879,11 @@ mod tests {
             connection: crate::entity::ConnectionId::new(),
             branch: NonZeroU64::new(2).unwrap(),
         };
+        let silent_ready = ShardDataReady {
+            receiver: silent,
+            ..current
+        };
+        assert_eq!(runtime.set_shard_data_ready(silent_ready, true), Some(()));
         let bound = runtime.fabric_sources.get_mut(source).unwrap();
         let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
             panic!("installed publisher");
@@ -4948,10 +4971,7 @@ mod tests {
                 (notice.port, notice.unit, notice.expires),
                 (child_port, unit, expires)
             );
-            assert_eq!(
-                notice.receivers.as_ref(),
-                &[current.receiver.obligation(), silent.obligation()]
-            );
+            assert_eq!(notice.receivers.as_ref(), &[silent.obligation()]);
             retried = true;
             ShardRuntime::send_shard_data_notice(
                 &publisher.fanout,
@@ -4974,8 +4994,14 @@ mod tests {
             ),
             None
         );
-        runtime.tick_shard_data_notice(source, expires);
+        assert_eq!(runtime.set_shard_data_ready(silent_ready, false), Some(()));
         assert!(runtime.next_shard_data_notice().is_none());
+        assert!(
+            !runtime.fabric_sources[source]
+                .fanout
+                .read()
+                .permits_child_data(retry, unit, child_port)
+        );
         runtime.tick_fabric_delivery_report(source, expires, |report, _| {
             assert_eq!(
                 (report.unit, report.branch_incarnation, report.outcome),

@@ -129,10 +129,23 @@ pub(super) struct NoticeWork {
     pub(super) notice: Option<PortNotice>,
 }
 
+struct ShardMember {
+    receiver: ReceiverObligation,
+    delivery: Delivery,
+    withdrawn: bool,
+}
+
 struct ShardState {
-    cohort: ChildCohort,
-    deliveries: Box<[Delivery]>,
+    port: ChildPort,
+    members: Box<[ShardMember]>,
+    notice_at: Option<Instant>,
     projected: bool,
+}
+
+impl ShardState {
+    fn has_receiver(&self) -> bool {
+        self.members.iter().any(|member| !member.withdrawn)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,9 +167,9 @@ impl Open {
         self.pending_shards != 0
             || self.shards.iter().any(|shard| {
                 shard
-                    .deliveries
+                    .members
                     .iter()
-                    .any(|delivery| !matches!(delivery, Delivery::Reported(_)))
+                    .any(|member| !matches!(member.delivery, Delivery::Reported(_)))
             })
             || self.children.iter().any(|child| {
                 !matches!(child.propagation, Propagation::Reported(_))
@@ -280,11 +293,19 @@ impl Expectations {
                     self.deliveries
                         .insert((expires, unit_seq, DeliverySlot::Shard(index, member)));
                 }
-                let deliveries =
-                    vec![Delivery::Awaiting; cohort.receivers.len()].into_boxed_slice();
                 ShardState {
-                    cohort,
-                    deliveries,
+                    port: cohort.port,
+                    members: cohort
+                        .receivers
+                        .into_vec()
+                        .into_iter()
+                        .map(|receiver| ShardMember {
+                            receiver,
+                            delivery: Delivery::Awaiting,
+                            withdrawn: false,
+                        })
+                        .collect(),
+                    notice_at: Some(now),
                     projected: false,
                 }
             })
@@ -312,7 +333,7 @@ impl Expectations {
                     && open
                         .shards
                         .iter()
-                        .any(|shard| shard.cohort.port == port && shard.projected)
+                        .any(|shard| shard.port == port && shard.projected)
             })
     }
 
@@ -330,14 +351,48 @@ impl Expectations {
         let shard = open
             .shards
             .iter()
-            .find(|shard| shard.cohort.port == port && shard.projected)?;
-        let index = shard
-            .cohort
-            .receivers
+            .find(|shard| shard.port == port && shard.projected)?;
+        shard
+            .members
             .iter()
-            .position(|&candidate| candidate == receiver)?;
-        matches!(shard.deliveries.get(index), Some(Delivery::Awaiting))
+            .any(|member| {
+                member.receiver == receiver
+                    && !member.withdrawn
+                    && matches!(member.delivery, Delivery::Awaiting)
+            })
             .then_some(open.fragment_count)
+    }
+
+    pub(super) fn withdraw_child_receivers(
+        &mut self,
+        port: ChildPort,
+        receiver: Option<ReceiverObligation>,
+    ) {
+        for (&seq, open) in &mut self.entries {
+            let Some(open) = open else { continue };
+            let Some((index, shard)) = open
+                .shards
+                .iter_mut()
+                .enumerate()
+                .find(|(_, shard)| shard.port == port)
+            else {
+                continue;
+            };
+            for member in &mut shard.members {
+                if receiver.is_none_or(|receiver| receiver == member.receiver) {
+                    member.withdrawn = true;
+                }
+            }
+            // A queued projection may already have delivered. Keep its observation
+            // deadline, but remove this cohort's authority to write or repair.
+            if !shard.has_receiver() {
+                shard.projected = false;
+                if let Some(at) = shard.notice_at.take() {
+                    self.notices.remove(&(at, seq, index));
+                    open.pending_shards -= 1;
+                }
+            }
+        }
     }
 
     pub fn notice_deadline(&self) -> Option<Instant> {
@@ -365,13 +420,18 @@ impl Expectations {
         Some(NoticeWork {
             key,
             notice: (now < open.expires).then(|| PortNotice {
-                port: shard.cohort.port,
+                port: shard.port,
                 unit: DataExpectation {
                     unit_seq: seq,
                     fragment_count: open.fragment_count,
                 },
                 expires: open.expires,
-                receivers: shard.cohort.receivers.clone(),
+                receivers: shard
+                    .members
+                    .iter()
+                    .filter(|member| !member.withdrawn)
+                    .map(|member| member.receiver)
+                    .collect(),
             }),
         })
     }
@@ -393,12 +453,14 @@ impl Expectations {
             return;
         };
         if result == ExpectationWrite::Revoked {
-            open.pending_shards = open.pending_shards.saturating_sub(1);
+            shard.notice_at = None;
+            open.pending_shards -= 1;
         } else {
             shard.projected |= result == ExpectationWrite::Queued;
             let retry_at = now
                 .checked_add(RETRY)
                 .map_or(open.expires, |retry| retry.min(open.expires));
+            shard.notice_at = Some(retry_at);
             self.notices.insert((retry_at, seq, index));
         }
     }
@@ -596,19 +658,19 @@ impl Expectations {
             .shards
             .iter_mut()
             .enumerate()
-            .find(|(_, shard)| shard.cohort.port == port && shard.projected)?;
-        let member = shard
-            .cohort
-            .receivers
-            .iter()
-            .position(|&candidate| candidate == receiver)?;
+            .find(|(_, shard)| shard.port == port && shard.projected)?;
+        let (member_index, member) = shard
+            .members
+            .iter_mut()
+            .enumerate()
+            .find(|(_, member)| member.receiver == receiver && !member.withdrawn)?;
         Self::confirm_delivery(
             &mut self.deliveries,
             now,
             open.expires,
             unit.unit_seq,
-            DeliverySlot::Shard(index, member),
-            shard.deliveries.get_mut(member)?,
+            DeliverySlot::Shard(index, member_index),
+            &mut member.delivery,
         )
     }
 
@@ -654,11 +716,8 @@ impl Expectations {
                 (child.branch_incarnation, &mut child.delivery)
             }
             DeliverySlot::Shard(index, member) => {
-                let shard = open.shards.get_mut(index)?;
-                (
-                    shard.cohort.receivers.get(member)?.generation,
-                    shard.deliveries.get_mut(member)?,
-                )
+                let member = open.shards.get_mut(index)?.members.get_mut(member)?;
+                (member.receiver.generation, &mut member.delivery)
             }
         };
         let outcome = match *delivery {

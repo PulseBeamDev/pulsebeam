@@ -957,6 +957,16 @@ impl SourceFanout {
             .is_some_and(|expectations| expectations.permits_child_data(now, unit, port))
     }
 
+    pub fn withdraw_child_receivers(
+        &mut self,
+        port: ChildPort,
+        receiver: Option<ReceiverObligation>,
+    ) {
+        if let Some(expectations) = &mut self.expectations {
+            expectations.withdraw_child_receivers(port, receiver);
+        }
+    }
+
     pub fn record_child_receipt(
         &mut self,
         now: Instant,
