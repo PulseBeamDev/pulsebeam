@@ -1528,16 +1528,19 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             .bind_quic_data_publisher(source, publisher, installation, None)
     );
     assert!(execution.fabric_publisher_authorized(publisher, source));
+    assert!(
+        execution
+            .runtime
+            .install_fabric_branch(track, source, other, Emission::data(false), None)
+            .is_none()
+    );
+    execution.apply_plan(&TrackPlanUpdate {
+        publication_id: publication,
+        plan: TrackPlan::new([subscriber_connection]),
+    });
     let branch = execution
         .runtime
-        .install_fabric_branch(
-            track,
-            source,
-            other,
-            Emission::data(false),
-            &crate::shard::router::InstalledTrackPlan { local: vec![other] },
-            None,
-        )
+        .install_fabric_branch(track, source, other, Emission::data(false), None)
         .unwrap();
     let lease = crate::participant::data_fabric::SubscriberLease {
         owned: 1,
