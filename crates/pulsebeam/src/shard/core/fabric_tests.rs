@@ -7,9 +7,7 @@ use crate::{
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{
-        PublicationSource, ReceiverUpdate, RetireWorkerMedia, ShardUpdateOp, WorkerMediaInstall,
-    },
+    shard_update::{PublicationSource, ReceiverUpdate, RetireWorkerMedia, WorkerMediaInstall},
 };
 
 #[test]
@@ -2811,9 +2809,9 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
     execution
         .offer_fabric(source, publisher, now, now, 3, packet(3))
         .unwrap();
-    execution.apply_lifecycle_op(&ShardUpdateOp::RemoveParticipant {
+    execution.retire_participant(RtcPredecessor {
         connection: publisher_id,
-        address: publisher_address,
+        transport: publisher_address,
     });
     assert_eq!(
         execution.admit_fabric(successor, receiver, now, must_not_write),

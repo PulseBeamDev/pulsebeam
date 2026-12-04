@@ -176,19 +176,6 @@ impl RetireWorkerMedia {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum ShardUpdateOp {
-    InstallOrderedWorkerReceiver(OrderedReceiverPermit),
-    RemoveOrderedWorkerReceiver(ShardDataReady),
-    RetireTransport {
-        address: NodeTransportAddress,
-    },
-    RemoveParticipant {
-        connection: ConnectionId,
-        address: NodeTransportAddress,
-    },
-}
-
 #[derive(Debug)]
 pub(crate) struct ObserveNetworkDataExpectation {
     pub notice: NetworkDataExpectation,
@@ -334,6 +321,21 @@ pub(crate) struct LinkRouteCutoff {
 }
 
 #[derive(Debug)]
+pub(crate) enum OrderedReceiverChange {
+    Install(OrderedReceiverPermit),
+    Withdraw(OrderedReceiverCutoff),
+}
+
+impl OrderedReceiverChange {
+    fn target(&self) -> ShardDataReady {
+        match self {
+            Self::Install(permit) => permit.target(),
+            Self::Withdraw(cutoff) => cutoff.target,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct OrderedReceiverCutoff {
     pub target: ShardDataReady,
     pub tracked: Option<OrderedReceiverPermit>,
@@ -345,7 +347,9 @@ pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
-    pub lifecycle: Vec<ShardUpdateOp>,
+    pub ordered_receivers: Vec<OrderedReceiverChange>,
+    pub transport_alias_retirements: Vec<NodeTransportAddress>,
+    pub participant_retirements: Vec<RtcPredecessor>,
     pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
@@ -366,7 +370,6 @@ pub(crate) struct ShardUpdate {
     pub local_publication_ends: Vec<PublicationSource>,
     pub mirror_ends: Vec<PublicationSource>,
     pub publication_cutoffs: Vec<PublicationResidence>,
-    pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
 
 impl ShardUpdate {
@@ -375,7 +378,9 @@ impl ShardUpdate {
             shard,
             generation,
             participant_effects: Vec::new(),
-            lifecycle: Vec::new(),
+            ordered_receivers: Vec::new(),
+            transport_alias_retirements: Vec::new(),
+            participant_retirements: Vec::new(),
             worker_media_installs: Vec::new(),
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
@@ -396,13 +401,14 @@ impl ShardUpdate {
             local_publication_ends: Vec::new(),
             mirror_ends: Vec::new(),
             publication_cutoffs: Vec::new(),
-            ordered_receiver_cutoffs: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
-            && self.lifecycle.is_empty()
+            && self.ordered_receivers.is_empty()
+            && self.transport_alias_retirements.is_empty()
+            && self.participant_retirements.is_empty()
             && self.worker_media_installs.is_empty()
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
@@ -423,7 +429,6 @@ impl ShardUpdate {
             && self.local_publication_ends.is_empty()
             && self.mirror_ends.is_empty()
             && self.publication_cutoffs.is_empty()
-            && self.ordered_receiver_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
@@ -437,7 +442,18 @@ impl ShardUpdate {
                 .worker_media_retirements
                 .iter()
                 .all(|retirement| retirement.shard() == shard)
-            && self.lifecycle.iter().all(|op| op.is_owned_by(shard))
+            && self
+                .ordered_receivers
+                .iter()
+                .all(|change| change.target().binding.origin == shard)
+            && self
+                .transport_alias_retirements
+                .iter()
+                .all(|address| address.shard() == shard)
+            && self
+                .participant_retirements
+                .iter()
+                .all(|target| target.transport.shard() == shard)
             && self
                 .transport_cutoffs
                 .iter()
@@ -457,10 +473,6 @@ impl ShardUpdate {
             && self.publication_cutoffs.iter().all(|residence| {
                 residence.holder.shard == shard && residence.issued_at <= self.generation
             })
-            && self
-                .ordered_receiver_cutoffs
-                .iter()
-                .all(|cutoff| cutoff.target.binding.origin == shard)
             && self
                 .data_expectations
                 .iter()
@@ -664,6 +676,24 @@ impl ShardUpdateWriter {
         receipt
     }
 
+    pub(crate) fn stage_ordered_receiver_install(
+        &mut self,
+        generation: u64,
+        permit: OrderedReceiverPermit,
+    ) {
+        self.stage_ordered_receiver_change(generation, OrderedReceiverChange::Install(permit));
+    }
+
+    fn stage_ordered_receiver_change(&mut self, generation: u64, change: OrderedReceiverChange) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || change.target().binding.origin != self.shard {
+            pulsebeam_runtime::fatal!("ordered receiver change must target its shard generation");
+        }
+        commit.ordered_receivers.push(change);
+    }
+
     pub(crate) fn stage_ordered_receiver_cutoff(
         &mut self,
         generation: u64,
@@ -677,26 +707,20 @@ impl ShardUpdateWriter {
         {
             pulsebeam_runtime::fatal!("ordered receiver cutoff must match its issued branch");
         }
-        self.stage(
-            generation,
-            ShardUpdateOp::RemoveOrderedWorkerReceiver(target),
-        );
-        let Some(commit) = self.staged.as_mut() else {
-            pulsebeam_runtime::fatal!("ordered receiver cutoff must include its withdrawal");
-        };
         let (applied, receipt) = if require_receipt {
             let (applied, receipt) = oneshot::channel();
             (Some(applied), Some(receipt))
         } else {
             (None, None)
         };
-        if tracked.is_some() || applied.is_some() {
-            commit.ordered_receiver_cutoffs.push(OrderedReceiverCutoff {
+        self.stage_ordered_receiver_change(
+            generation,
+            OrderedReceiverChange::Withdraw(OrderedReceiverCutoff {
                 target,
                 tracked,
                 applied,
-            });
-        }
+            }),
+        );
         receipt
     }
 
@@ -821,14 +845,30 @@ impl ShardUpdateWriter {
         commit.worker_media_retirements.push(retirement);
     }
 
-    pub fn stage(&mut self, generation: u64, op: ShardUpdateOp) {
+    pub(crate) fn stage_transport_alias_retirement(
+        &mut self,
+        generation: u64,
+        address: NodeTransportAddress,
+    ) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a shard generation cannot mix lifecycle generations");
+        if commit.generation != generation || address.shard() != self.shard {
+            pulsebeam_runtime::fatal!(
+                "transport alias retirement must target its shard generation"
+            );
         }
-        commit.lifecycle.push(op);
+        commit.transport_alias_retirements.push(address);
+    }
+
+    pub(crate) fn stage_participant_retirement(&mut self, generation: u64, target: RtcPredecessor) {
+        let commit = self
+            .staged
+            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+        if commit.generation != generation || target.transport.shard() != self.shard {
+            pulsebeam_runtime::fatal!("participant retirement must target its shard generation");
+        }
+        commit.participant_retirements.push(target);
     }
 
     pub fn stage_participant_effect(
@@ -959,18 +999,6 @@ pub(crate) fn new_shard_update(
         },
         rx,
     )
-}
-
-impl ShardUpdateOp {
-    pub(crate) fn is_owned_by(&self, shard: ShardId) -> bool {
-        match self {
-            Self::InstallOrderedWorkerReceiver(permit) => permit.target().binding.origin == shard,
-            Self::RemoveOrderedWorkerReceiver(ready) => ready.binding.origin == shard,
-            Self::RetireTransport { address } | Self::RemoveParticipant { address, .. } => {
-                address.shard() == shard
-            }
-        }
-    }
 }
 
 #[cfg(test)]

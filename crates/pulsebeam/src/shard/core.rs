@@ -3499,36 +3499,28 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn apply_lifecycle_op(&mut self, op: &crate::shard_update::ShardUpdateOp) {
-        use crate::shard_update::ShardUpdateOp;
-        debug_assert!(op.is_owned_by(self.shard_id));
-        match op {
-            ShardUpdateOp::InstallOrderedWorkerReceiver(permit) => {
-                self.runtime.install_ordered_worker_receiver(permit.clone());
-            }
-            ShardUpdateOp::RemoveOrderedWorkerReceiver(ready) => {
-                self.runtime.remove_ordered_worker_receiver(*ready);
-            }
-            ShardUpdateOp::RetireTransport { address } => {
-                self.registry.retire_transport(*address);
-            }
-            ShardUpdateOp::RemoveParticipant {
-                connection,
-                address,
-            } => {
-                self.pending_replacements.retain(|pending| {
-                    pending.transport != *address || pending.config.connection_id != *connection
-                });
-                if let Some(handle) = self.registry.resolve_rtc(*connection, *address) {
-                    self.timers.cancel(handle);
-                    self.runtime.retire_fabric_participant(handle);
-                    if self.begin_registered_rtc_retirement(handle, *address) {
-                        return;
-                    }
-                }
-                self.retire_rtc_binding(*connection, *address);
+    pub(super) fn retire_transport_alias(&mut self, address: NodeTransportAddress) {
+        debug_assert_eq!(address.shard(), self.shard_id);
+        self.registry.retire_transport(address);
+    }
+
+    pub(super) fn retire_participant(&mut self, target: RtcPredecessor) {
+        let RtcPredecessor {
+            connection,
+            transport,
+        } = target;
+        debug_assert_eq!(transport.shard(), self.shard_id);
+        self.pending_replacements.retain(|pending| {
+            pending.transport != transport || pending.config.connection_id != connection
+        });
+        if let Some(handle) = self.registry.resolve_rtc(connection, transport) {
+            self.timers.cancel(handle);
+            self.runtime.retire_fabric_participant(handle);
+            if self.begin_registered_rtc_retirement(handle, transport) {
+                return;
             }
         }
+        self.retire_rtc_binding(connection, transport);
     }
 
     pub(super) fn end_local_publication(
@@ -7717,7 +7709,6 @@ mod wrong_owner_tests {
     }
 
     async fn check_registered_rtc_replacement_barriers() {
-        use crate::shard_update::ShardUpdateOp;
         use pulsebeam_runtime::{
             rt::{DataExecutor, ExecutionConfig, ManagedService, UdpIngress, UdpPump},
             sync::{CancellationToken, oneshot},
@@ -7886,12 +7877,12 @@ mod wrong_owner_tests {
             },
         );
         assert_eq!(prepared.try_recv(), Ok(true));
-        writer.stage(1, ShardUpdateOp::RetireTransport { address });
-        writer.stage(
+        writer.stage_transport_alias_retirement(1, address);
+        writer.stage_participant_retirement(
             1,
-            ShardUpdateOp::RemoveParticipant {
+            RtcPredecessor {
                 connection: previous,
-                address,
+                transport: address,
             },
         );
         let mut cutoff = writer.stage_cutoff(1);
@@ -7958,7 +7949,7 @@ mod wrong_owner_tests {
     #[test]
     fn replacement_waits_for_exact_receiver_withdrawal() {
         use crate::route::NodeTransportAddress;
-        use crate::shard_update::{ReceiverUpdate, ShardUpdateOp};
+        use crate::shard_update::ReceiverUpdate;
         use std::io::{Read, Seek};
         use std::time::Duration;
         use tracing_subscriber::fmt::format::FmtSpan;
@@ -8093,11 +8084,11 @@ mod wrong_owner_tests {
             assert_eq!(core.execution.registry.resolve_transport(new_address), None);
             assert_eq!(core.execution.runtime.receivers(track_handle), [old_handle]);
 
-            writer.stage(
+            writer.stage_participant_retirement(
                 2,
-                ShardUpdateOp::RemoveParticipant {
+                RtcPredecessor {
                     connection: old_id,
-                    address: NodeTransportAddress::new(old_address.route, 2),
+                    transport: NodeTransportAddress::new(old_address.route, 2),
                 },
             );
             writer.publish();
@@ -8109,24 +8100,19 @@ mod wrong_owner_tests {
             );
 
             writer.stage_receiver_updates(3, vec![ReceiverUpdate::withdraw(source, [old_id])]);
-            writer.stage(
+            writer.stage_participant_retirement(
                 3,
-                ShardUpdateOp::RemoveParticipant {
+                RtcPredecessor {
                     connection: rejected_id,
-                    address: rejected_address,
+                    transport: rejected_address,
                 },
             );
-            writer.stage(
+            writer.stage_transport_alias_retirement(3, old_address);
+            writer.stage_participant_retirement(
                 3,
-                ShardUpdateOp::RetireTransport {
-                    address: old_address,
-                },
-            );
-            writer.stage(
-                3,
-                ShardUpdateOp::RemoveParticipant {
+                RtcPredecessor {
                     connection: old_id,
-                    address: old_address,
+                    transport: old_address,
                 },
             );
             writer.publish();
@@ -8175,11 +8161,11 @@ mod wrong_owner_tests {
             assert!(deadline >= wall_now);
             assert!(deadline <= wall_now + Duration::from_millis(101));
 
-            writer.stage(
+            writer.stage_participant_retirement(
                 4,
-                ShardUpdateOp::RemoveParticipant {
+                RtcPredecessor {
                     connection: old_id,
-                    address: old_address,
+                    transport: old_address,
                 },
             );
             writer.publish();
@@ -8401,7 +8387,6 @@ mod wrong_owner_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn local_transport_receipt_requires_retiring_the_owner_not_just_its_alias() {
-        use crate::shard_update::ShardUpdateOp;
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard_update::new_shard_update(shard);
         let mut core = ShardCore::new(
@@ -8418,7 +8403,7 @@ mod wrong_owner_tests {
             connection,
             transport,
         };
-        writer.stage(1, ShardUpdateOp::RetireTransport { address: transport });
+        writer.stage_transport_alias_retirement(1, transport);
         let mut alias_removed = writer.stage_transport_cutoff(1, target);
         assert_eq!(writer.publish(), Some(1));
         assert_eq!(core.apply_updates(1), 1);
@@ -8432,13 +8417,7 @@ mod wrong_owner_tests {
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
         );
 
-        writer.stage(
-            2,
-            ShardUpdateOp::RemoveParticipant {
-                connection,
-                address: transport,
-            },
-        );
+        writer.stage_participant_retirement(2, target);
         let mut retired = writer.stage_transport_cutoff(2, target);
         assert_eq!(writer.publish(), Some(2));
         assert_eq!(core.apply_updates(1), 1);

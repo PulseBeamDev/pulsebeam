@@ -2788,23 +2788,17 @@ impl ControllerActor {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cleanup has no owning shard");
         };
-        update.stage(
-            generation,
-            crate::shard_update::ShardUpdateOp::RemoveParticipant {
-                connection,
-                address: transport,
-            },
-        );
+        let target = RtcPredecessor {
+            connection,
+            transport,
+        };
+        update.stage_participant_retirement(generation, target);
         self.mark_update_touched(shard);
         self.publish_staged();
         // Fence the completed removal before recycling the transport and its alias.
         let generation = self.lifecycle.next_generation();
         let Some(update) = self.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
-        };
-        let target = RtcPredecessor {
-            connection,
-            transport,
         };
         let removed = update.stage_transport_cutoff(generation, target);
         let ack = (!cutoffs.is_empty() || settle_rtc.is_some())
@@ -4114,12 +4108,14 @@ impl ControllerActor {
         generation: u64,
         ready: crate::route::fabric::ShardDataReady,
     ) {
+        let shard = ready.binding.origin;
+        let Some(writer) = self.updates.get_mut(shard.index()) else {
+            debug_assert!(false, "ordered receiver install must target its owner");
+            return;
+        };
         if let Some(permit) = self.ordered_holders.issue(ready, generation) {
-            self.stage_update_at(
-                ready.binding.origin,
-                generation,
-                crate::shard_update::ShardUpdateOp::InstallOrderedWorkerReceiver(permit),
-            );
+            writer.stage_ordered_receiver_install(generation, permit);
+            self.mark_update_touched(shard);
         }
     }
 
@@ -4155,20 +4151,6 @@ impl ControllerActor {
             writer.stage_mirror_end(generation, holder.source());
         }
         self.mark_update_touched(holder.shard);
-    }
-
-    fn stage_update_at(
-        &mut self,
-        shard: ShardId,
-        generation: u64,
-        op: crate::shard_update::ShardUpdateOp,
-    ) {
-        let Some(update) = self.updates.get_mut(shard.index()) else {
-            debug_assert!(false, "an update must target a live shard");
-            return;
-        };
-        update.stage(generation, op);
-        self.mark_update_touched(shard);
     }
 
     fn stage_link_endpoint(&mut self, generation: u64, change: super::link::EndpointChange) {
@@ -5611,17 +5593,8 @@ impl ControllerActor {
         };
         let generation = self.lifecycle.next_generation();
         if let Some(update) = self.updates.get_mut(meta.shard_id.index()) {
-            update.stage(
-                generation,
-                crate::shard_update::ShardUpdateOp::RetireTransport { address },
-            );
-            update.stage(
-                generation,
-                crate::shard_update::ShardUpdateOp::RemoveParticipant {
-                    connection: meta.connection_id,
-                    address,
-                },
-            );
+            update.stage_transport_alias_retirement(generation, address);
+            update.stage_participant_retirement(generation, target);
             if local_cutoff {
                 // This receipt belongs to the same generation as the exact removal.
                 let applied = update.stage_transport_cutoff(generation, target);
@@ -7690,21 +7663,14 @@ mod replacement_tests {
             crate::route::TransportRoute::new(ShardId::new(1), 8),
             1,
         );
-        actor.updates[1].stage(
-            old_generation,
-            crate::shard_update::ShardUpdateOp::RetireTransport {
-                address: old_address,
-            },
-        );
+        actor.updates[1].stage_transport_alias_retirement(old_generation, old_address);
         actor.mark_update_touched(ShardId::new(1));
         actor.publish_staged();
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
         assert_eq!(acks.len(), 2);
         let mut current = current_rx.try_recv().unwrap();
         let old = former_rx.try_recv().unwrap();
-        assert!(
-            matches!(old.lifecycle.as_slice(), [crate::shard_update::ShardUpdateOp::RetireTransport { address }] if *address == old_address)
-        );
+        assert_eq!(old.transport_alias_retirements, [old_address]);
         let mut former = former_rx.try_recv().unwrap();
         assert!(former.generation > old.generation);
         let (reply, mut response) = oneshot::channel();
@@ -10423,7 +10389,6 @@ mod replacement_tests {
             subscriber_core.has_publication_receiver(low_publication, subscriber_connection),
             "the exact subscription must exist before defeat"
         );
-        use crate::shard_update::ShardUpdateOp;
         for (updates, publication) in [
             (&mut left_updates, low_publication),
             (&mut right_updates, high_publication),
@@ -10485,10 +10450,7 @@ mod replacement_tests {
                 .local_publication_ends
                 .iter()
                 .any(|end| end.publication == low_publication && end.publisher == connection_id(1));
-            retired_transport |= update
-                .lifecycle
-                .iter()
-                .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }));
+            retired_transport |= !update.transport_alias_retirements.is_empty();
         }
         assert!(
             removed_track && retired_transport,
@@ -10496,12 +10458,7 @@ mod replacement_tests {
         );
         while let Ok(update) = right_updates.try_recv() {
             assert!(update.local_publication_ends.is_empty());
-            assert!(
-                !update
-                    .lifecycle
-                    .iter()
-                    .any(|op| matches!(op, ShardUpdateOp::RetireTransport { .. }))
-            );
+            assert!(update.transport_alias_retirements.is_empty());
         }
 
         left.close(from_right).await.unwrap();

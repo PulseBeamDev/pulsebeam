@@ -9,8 +9,8 @@ use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
-    InstallLinkRoute, LinkRouteCutoff, OrderedReceiverCutoff, PublicationResidence, ShardUpdate,
-    ShardUpdateOp, TransportCutoff,
+    InstallLinkRoute, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
+    PublicationResidence, ShardUpdate, TransportCutoff,
 };
 
 use super::core::ShardExecution;
@@ -21,7 +21,7 @@ pub(crate) struct ShardUpdateApplication {
     generation: u64,
     update_rx: mailbox::Receiver<Box<ShardUpdate>>,
     pending_update: Option<Box<ShardUpdate>>,
-    pending_update_lifecycle: bool,
+    pending_update_prepared: bool,
     pending_receiver_index: usize,
     pending_participant_effects: VecDeque<(ConnectionId, ParticipantEffect)>,
     pending_cutoff: Option<CutoffAcknowledgements>,
@@ -60,7 +60,7 @@ impl ShardUpdateApplication {
             generation: 0,
             update_rx,
             pending_update: None,
-            pending_update_lifecycle: false,
+            pending_update_prepared: false,
             pending_receiver_index: 0,
             pending_participant_effects: VecDeque::new(),
             pending_cutoff: None,
@@ -107,7 +107,7 @@ impl ShardUpdateApplication {
                 debug_assert!(false, "a readable view delta must be retained");
                 break;
             };
-            if !self.pending_update_lifecycle {
+            if !self.pending_update_prepared {
                 // Establish exact local origins before any candidate can acquire a mirror.
                 // A publication acceptance for an absent owner is never retried.
                 for (connection, effect) in &delta.participant_effects {
@@ -135,7 +135,7 @@ impl ShardUpdateApplication {
                 for install in &delta.link_route_installs {
                     execution.install_link_route(install.target);
                 }
-                self.pending_update_lifecycle = true;
+                self.pending_update_prepared = true;
             }
             let end = self
                 .pending_receiver_index
@@ -166,12 +166,21 @@ impl ShardUpdateApplication {
                         .push_back((*connection, effect.clone()));
                 }
             }
-            for op in delta
-                .lifecycle
-                .iter()
-                .filter(|op| phase(op) == LifecyclePhase::Binding)
-            {
-                self.apply_lifecycle_op(execution, op);
+            let mut ordered_receivers = Vec::new();
+            for change in delta.ordered_receivers.drain(..) {
+                match change {
+                    OrderedReceiverChange::Install(permit) => {
+                        execution.runtime.install_ordered_worker_receiver(permit);
+                    }
+                    OrderedReceiverChange::Withdraw(cutoff) => {
+                        execution
+                            .runtime
+                            .remove_ordered_worker_receiver(cutoff.target);
+                        if cutoff.tracked.is_some() || cutoff.applied.is_some() {
+                            ordered_receivers.push(cutoff);
+                        }
+                    }
+                }
             }
             for install in delta.worker_media_installs.drain(..) {
                 execution.install_worker_media(&install);
@@ -219,19 +228,14 @@ impl ShardUpdateApplication {
             for request in &delta.worker_media_retirements {
                 execution.retire_worker_media(request);
             }
-            for op in delta
-                .lifecycle
-                .iter()
-                .filter(|op| phase(op) == LifecyclePhase::Retire)
-            {
-                if let ShardUpdateOp::RemoveParticipant {
-                    connection,
-                    address,
-                } = op
-                {
-                    quic_update(QuicUpdate::Retire(*connection, *address));
-                }
-                self.apply_lifecycle_op(execution, op);
+            for address in delta.transport_alias_retirements.drain(..) {
+                execution.retire_transport_alias(address);
+            }
+            for target in delta.participant_retirements.drain(..) {
+                quic_update(QuicUpdate::Retire(target.connection, target.transport));
+                execution.retire_participant(target);
+                self.pending_participant_effects
+                    .retain(|(pending, _)| *pending != target.connection);
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
@@ -285,7 +289,7 @@ impl ShardUpdateApplication {
                 || !delta.transport_cutoffs.is_empty()
                 || !link_routes.is_empty()
                 || !delta.publication_cutoffs.is_empty()
-                || !delta.ordered_receiver_cutoffs.is_empty()
+                || !ordered_receivers.is_empty()
                 || !media.is_empty()
             {
                 execution.fence_udp_writes();
@@ -297,7 +301,7 @@ impl ShardUpdateApplication {
                     transports: std::mem::take(&mut delta.transport_cutoffs),
                     link_routes,
                     publications: std::mem::take(&mut delta.publication_cutoffs),
-                    ordered_receivers: std::mem::take(&mut delta.ordered_receiver_cutoffs),
+                    ordered_receivers,
                     media,
                     quic,
                 });
@@ -415,14 +419,6 @@ impl ShardUpdateApplication {
         }
     }
 
-    fn apply_lifecycle_op(&mut self, execution: &mut ShardExecution, op: &ShardUpdateOp) {
-        execution.apply_lifecycle_op(op);
-        if let ShardUpdateOp::RemoveParticipant { connection, .. } = op {
-            self.pending_participant_effects
-                .retain(|(pending, _)| *pending != *connection);
-        }
-    }
-
     fn discard_publication_effects(&mut self, publication: crate::entity::PublicationKey) {
         self.pending_participant_effects
             .retain(|(_, effect)| effect.publication_id() != publication);
@@ -430,24 +426,8 @@ impl ShardUpdateApplication {
 
     fn reset_pending(&mut self) {
         self.pending_update = None;
-        self.pending_update_lifecycle = false;
+        self.pending_update_prepared = false;
         self.pending_receiver_index = 0;
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum LifecyclePhase {
-    Binding,
-    Retire,
-}
-
-fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
-    match op {
-        ShardUpdateOp::InstallOrderedWorkerReceiver(_)
-        | ShardUpdateOp::RemoveOrderedWorkerReceiver(_) => LifecyclePhase::Binding,
-        ShardUpdateOp::RetireTransport { .. } | ShardUpdateOp::RemoveParticipant { .. } => {
-            LifecyclePhase::Retire
-        }
     }
 }
 
