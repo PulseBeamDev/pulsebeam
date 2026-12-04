@@ -17,6 +17,10 @@ use pulsebeam_runtime::{
 
 use crate::{
     distribution::Id,
+    media::{
+        expectation::DataExpectation,
+        reliable::{ExpectationWrite, PortNotice, ReceiverObligation},
+    },
     wan::{
         OwnedPacket,
         live::{LiveAdmissions, LiveOffer, Transit},
@@ -67,6 +71,27 @@ impl MediaMesh {
             worker,
             source,
             id: FeedbackId(Id::allocate()),
+        })
+    }
+
+    pub fn prepare_ordered(
+        &self,
+        worker: usize,
+        source: NonZeroU64,
+        group: Option<&PreparedMediaGroup>,
+    ) -> Option<PreparedOrderedPort> {
+        let (residence, route) = match group {
+            Some(group) if group.replica.worker() == worker && group.replica.source() == source => {
+                (Residence::Remote(group.replica), Some(group.route.clone()))
+            }
+            Some(_) => return None,
+            None => (Residence::Local(source), None),
+        };
+        Some(PreparedOrderedPort {
+            residence,
+            worker,
+            id: OrderedPortId(Id::allocate()),
+            route,
         })
     }
 
@@ -121,6 +146,81 @@ impl PreparedMediaGroup {
                 .is_ok()
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OrderedPortId(Id);
+
+/// Exact attachment for a frozen Ordered projection, distinct from its media group.
+#[derive(Clone)]
+pub struct PreparedOrderedPort {
+    pub(super) residence: Residence,
+    pub(super) worker: usize,
+    id: OrderedPortId,
+    route: Option<MeshRoute<Incoming>>,
+}
+
+impl fmt::Debug for PreparedOrderedPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedOrderedPort")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedOrderedPort {
+    pub fn id(&self) -> OrderedPortId {
+        self.id
+    }
+
+    pub fn project(
+        &self,
+        local: &WorkerMedia,
+        now: Instant,
+        notice: PortNotice<'_>,
+    ) -> ExpectationWrite {
+        if now >= notice.expires
+            || notice.receivers.is_empty()
+            || notice.receivers.len() > crate::wan::live::MAX_BRANCHES
+        {
+            return ExpectationWrite::Revoked;
+        }
+        match &self.route {
+            Some(route) => match route.try_send(Incoming::Ordered(OrderedUnit {
+                residence: self.residence,
+                port: self.id,
+                unit: notice.unit,
+                expires: notice.expires,
+                receivers: notice.receivers.into(),
+            })) {
+                Ok(()) => ExpectationWrite::Queued,
+                Err(pulsebeam_runtime::collections::TrySendError::Full(_)) => {
+                    ExpectationWrite::Backpressured
+                }
+                Err(pulsebeam_runtime::collections::TrySendError::Closed(_)) => {
+                    ExpectationWrite::Revoked
+                }
+            },
+            None if current_worker().is_none_or(|worker| worker == self.worker) => local
+                .project_ordered(
+                    self.residence,
+                    self.id,
+                    now,
+                    notice.expires,
+                    notice.unit,
+                    notice.receivers,
+                ),
+            None => ExpectationWrite::Revoked,
+        }
+    }
+}
+
+struct OrderedUnit {
+    residence: Residence,
+    port: OrderedPortId,
+    unit: DataExpectation,
+    expires: Instant,
+    receivers: Box<[ReceiverObligation]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -179,6 +279,7 @@ impl MediaInbox {
 
 enum Incoming {
     Media(Media),
+    Ordered(OrderedUnit),
     Refresh { source: NonZeroU64, id: FeedbackId },
 }
 
@@ -211,6 +312,17 @@ impl MediaIngress {
     fn receive(&self, now: Instant, input: Incoming) {
         let input = match input {
             Incoming::Media(input) => input,
+            Incoming::Ordered(input) => {
+                self.media.project_ordered(
+                    input.residence,
+                    input.port,
+                    now,
+                    input.expires,
+                    input.unit,
+                    &input.receivers,
+                );
+                return;
+            }
             Incoming::Refresh { source, id } => {
                 self.media.request_refresh(source, id);
                 return;
@@ -326,6 +438,122 @@ mod tests {
         origin.receive(now, second_input);
         assert_eq!(ready.take(now), Some(second_alias));
         assert_eq!(second.take_refresh(), Some(second_feedback.id()));
+    }
+
+    #[test]
+    fn ordered_projection_routes_to_the_exact_lease_or_stays_local() {
+        use crate::distribution::ChildPort;
+        use crate::media::reliable::WireReceiverToken;
+        use pulsebeam_runtime::time::Duration;
+
+        let (mesh, mut inboxes) = MediaMesh::new(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN);
+        let mut remote = MediaIngress {
+            inbox: inboxes.pop().unwrap().inbox,
+            media: WorkerMedia::default(),
+        };
+        let mut local_inbox = inboxes.pop().unwrap().inbox;
+        let media = WorkerMedia::default();
+        let publisher = media.insert(SourceFanout::new(Emission::DATA));
+        let group = mesh.prepare(1, publisher.incarnation()).unwrap();
+        let prepare = |group: Option<&PreparedMediaGroup>| {
+            mesh.prepare_ordered(usize::from(group.is_some()), publisher.incarnation(), group)
+                .unwrap()
+        };
+        let local_port = prepare(None);
+        let remote_port = prepare(Some(&group));
+        let local = Subscriber::allocate();
+        let other = Subscriber::allocate();
+        let shared = media
+            .install_replica(publisher.incarnation(), Emission::DATA, local.space())
+            .unwrap();
+        let replica = remote
+            .media
+            .bind_remote(group.replica(), Emission::DATA, other.space())
+            .unwrap();
+        assert!(!replica.register_ordered(&local_port));
+        assert!(!publisher.register_ordered(&local_port));
+        let member = ReceiverObligation {
+            receiver: WireReceiverToken([1; 16]),
+            generation: NonZeroU64::MIN,
+        };
+        for (resident, port, subscriber) in [
+            (&shared, &local_port, local),
+            (&replica, &remote_port, other),
+        ] {
+            assert!(resident.register_ordered(port));
+            let mut state = resident.write();
+            let branch = state.install_branch(subscriber, Emission::DATA).unwrap();
+            assert!(state.register_ordered_receiver(branch, subscriber, member));
+        }
+        let now = Instant::now();
+        let expires = now + Duration::from_millis(120);
+        let child = ChildPort::allocate();
+        let notice = |unit_seq| PortNotice {
+            port: child,
+            unit: DataExpectation {
+                unit_seq,
+                fragment_count: 1,
+            },
+            expires,
+            receivers: std::slice::from_ref(&member),
+        };
+        assert_eq!(
+            remote_port.project(&media, now, notice(1)),
+            ExpectationWrite::Queued
+        );
+        assert_eq!(
+            remote_port.project(&media, now, notice(2)),
+            ExpectationWrite::Backpressured
+        );
+        assert_eq!(
+            local_port.project(&media, now, notice(1)),
+            ExpectationWrite::Queued
+        );
+        assert_eq!(
+            shared.read().data_propagation_deadline(local.space()),
+            Some(now)
+        );
+        assert!(matches!(local_inbox.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(
+            replica.read().data_propagation_deadline(other.space()),
+            None
+        );
+        let input = remote.inbox.try_recv().unwrap();
+        remote.receive(now, input);
+        assert_eq!(
+            replica.read().data_propagation_deadline(other.space()),
+            Some(now)
+        );
+
+        assert_eq!(
+            remote_port.project(&media, now, notice(2)),
+            ExpectationWrite::Queued
+        );
+        drop(replica);
+        let successor = remote
+            .media
+            .bind_remote(group.replica(), Emission::DATA, other.space())
+            .unwrap();
+        assert!(successor.register_ordered(&prepare(Some(&group))));
+        let branch = successor
+            .write()
+            .install_branch(other, Emission::DATA)
+            .unwrap();
+        assert!(
+            successor
+                .write()
+                .register_ordered_receiver(branch, other, member)
+        );
+        let stale = remote.inbox.try_recv().unwrap();
+        remote.receive(now, stale);
+        assert_eq!(
+            successor.read().data_propagation_deadline(other.space()),
+            None
+        );
+        assert_eq!(
+            local_port.project(&media, expires, notice(2)),
+            ExpectationWrite::Revoked
+        );
     }
 
     #[test]

@@ -17,11 +17,16 @@ use pulsebeam_runtime::{
 
 use crate::distribution::{Id, SourceHandle, SubscriberSpace};
 
-use super::fanout::{Emission, SourceFanout};
+use super::{
+    expectation::DataExpectation,
+    fanout::{Emission, SourceFanout},
+    reliable::{ExpectationError, ExpectationWrite, ReceiverObligation},
+};
 
 mod ingress;
 pub use ingress::{
-    FeedbackId, MediaInbox, MediaIngress, MediaMesh, PreparedFeedback, PreparedMediaGroup, Replica,
+    FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedPortId, PreparedFeedback,
+    PreparedMediaGroup, PreparedOrderedPort, Replica,
 };
 
 const MEDIA: WorkerSlot<WorkerMedia> = WorkerSlot::FABRIC;
@@ -33,6 +38,7 @@ struct InstalledSource {
     emission: Emission,
     publisher: bool,
     subscribers: BTreeSet<SubscriberSpace>,
+    ordered_ports: BTreeMap<OrderedPortId, SubscriberSpace>,
     feedback: Option<Rc<RefCell<FeedbackState>>>,
 }
 
@@ -123,6 +129,33 @@ impl WorkerMedia {
         Some(self.install(residence, SourceFanout::new(emission), Some(space)))
     }
 
+    fn project_ordered(
+        &self,
+        residence: Residence,
+        port: OrderedPortId,
+        now: Instant,
+        expires: Instant,
+        unit: DataExpectation,
+        receivers: &[ReceiverObligation],
+    ) -> ExpectationWrite {
+        let sources = self.0.borrow();
+        let Some(installed) = sources.get(&residence) else {
+            return ExpectationWrite::Revoked;
+        };
+        let Some(&space) = installed.ordered_ports.get(&port) else {
+            return ExpectationWrite::Revoked;
+        };
+        match installed
+            .state
+            .borrow_mut()
+            .project_data_expectation(space, now, expires, unit, receivers)
+        {
+            Ok(_) => ExpectationWrite::Queued,
+            Err(ExpectationError::Capacity) => ExpectationWrite::Backpressured,
+            Err(_) => ExpectationWrite::Revoked,
+        }
+    }
+
     fn request_refresh(&self, source: NonZeroU64, id: FeedbackId) -> bool {
         let sources = self.0.borrow();
         let Some(state) = sources
@@ -181,6 +214,7 @@ impl WorkerMedia {
                 emission,
                 publisher: space.is_none(),
                 subscribers: space.into_iter().collect(),
+                ordered_ports: BTreeMap::new(),
                 feedback: None,
             },
         );
@@ -211,6 +245,36 @@ impl ResidentSource {
             Residence::Local(incarnation) => incarnation,
             Residence::Remote(replica) => replica.source(),
         }
+    }
+
+    pub fn register_ordered(&self, port: &PreparedOrderedPort) -> bool {
+        let Some(space) = self.space else {
+            return false;
+        };
+        if self.residence != port.residence
+            || pulsebeam_runtime::rt::current_worker().is_some_and(|worker| worker != port.worker)
+        {
+            return false;
+        }
+        let mut sources = self.owner.0.borrow_mut();
+        let Some(installed) = sources.get_mut(&self.residence) else {
+            return false;
+        };
+        if installed.emission.profile() != pulsebeam_core::fabric::Profile::Data {
+            return false;
+        }
+        if let Some(bound) = installed.ordered_ports.get(&port.id()) {
+            return *bound == space;
+        }
+        if installed
+            .ordered_ports
+            .values()
+            .any(|bound| *bound == space)
+        {
+            return false;
+        }
+        installed.ordered_ports.insert(port.id(), space);
+        true
     }
 
     pub fn register_feedback(
@@ -352,6 +416,7 @@ impl Drop for ResidentSource {
         };
         if let Some(space) = self.space {
             installed.subscribers.remove(&space);
+            installed.ordered_ports.retain(|_, bound| *bound != space);
             let mut state = self.state.borrow_mut();
             state.detach_ordered_projection(space);
             state.retain_destinations(|subscriber| subscriber.space() != space);

@@ -862,7 +862,7 @@ impl SourceFanout {
             .filter(|_| !self.fenced)
             .ok_or(ExpectationError::Binding)?;
         let branches = &self.branches;
-        projection.accept(
+        let admission = projection.accept(
             now,
             Some(expires),
             unit,
@@ -880,7 +880,18 @@ impl SourceFanout {
             },
             Vec::new,
             |_| {},
-        )
+        )?;
+        if admission == ExpectationAdmission::First
+            && projection.deadline(space).is_some()
+            && let Some(wake) = self
+                .live_readiness
+                .0
+                .get(&space)
+                .and_then(|lane| lane.wake.as_ref())
+        {
+            wake.update(true);
+        }
+        Ok(admission)
     }
 
     fn ordered(&self, space: SubscriberSpace) -> Option<&reliable::Expectations> {
