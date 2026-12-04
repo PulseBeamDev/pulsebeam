@@ -543,6 +543,7 @@ struct TrackRuntime {
     local_feedback: Option<crate::shard_update::CompiledRoute>,
     network_feedback: Option<crate::shard_update::CompiledRoute>,
     wan_transit: bool,
+    remote_receiver_demand: bool,
 }
 
 impl TrackRuntime {
@@ -562,7 +563,6 @@ impl TrackRuntime {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InstalledTrackPlan {
     pub local: Vec<ParticipantHandle>,
-    pub remote_interest: bool,
 }
 
 fn admits_fabric_encoding<'a>(
@@ -679,6 +679,18 @@ impl ShardRuntime {
 
     pub(crate) fn source_origin(&self, handle: TrackHandle) -> Option<ParticipantHandle> {
         self.tracks.get(handle).and_then(|runtime| runtime.origin)
+    }
+
+    pub(super) fn remote_receiver_demand(&self, track: TrackHandle) -> bool {
+        self.tracks
+            .get(track)
+            .is_some_and(|track| track.remote_receiver_demand)
+    }
+
+    pub(super) fn set_remote_receiver_demand(&mut self, track: TrackHandle, enabled: bool) {
+        if let Some(track) = self.tracks.get_mut(track) {
+            track.remote_receiver_demand = enabled;
+        }
     }
 
     pub(crate) fn retire_track(&mut self, publication_id: crate::entity::PublicationKey) {
@@ -4614,6 +4626,7 @@ impl ShardRuntime {
             local_feedback: None,
             network_feedback: None,
             wan_transit: false,
+            remote_receiver_demand: false,
         });
         self.track_handles.insert(publication_id, handle);
         handle
@@ -5148,7 +5161,6 @@ mod tests {
         let track = runtime.install_track(publication, None);
         let plan = InstalledTrackPlan {
             local: vec![receiver],
-            ..Default::default()
         };
         let emission =
             Emission::new(Profile::H264, &[ExtensionKind::DependencyDescriptor]).unwrap();

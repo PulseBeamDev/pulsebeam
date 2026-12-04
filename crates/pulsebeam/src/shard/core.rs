@@ -2686,9 +2686,11 @@ impl ShardExecution {
     }
 
     fn has_planned_subscribers(&self, track: crate::keys::TrackHandle) -> bool {
-        self.plans
-            .get(track)
-            .is_some_and(|plan| !plan.local.is_empty() || plan.remote_interest)
+        self.runtime.remote_receiver_demand(track)
+            || self
+                .plans
+                .get(track)
+                .is_some_and(|plan| !plan.local.is_empty())
     }
 
     fn has_publisher_interest(&self, track: crate::keys::TrackHandle, now: Instant) -> bool {
@@ -3757,14 +3759,18 @@ impl ShardExecution {
                         installed.local.push(receiver);
                     }
                 }
-                installed.remote_interest = plan.remote_interest;
+                if let Some(enabled) = plan.remote_demand_change {
+                    self.runtime
+                        .set_remote_receiver_demand(track_handle, enabled);
+                }
                 self.plans.insert(track_handle, installed);
                 plan.receiver_changes
                     .len()
-                    .saturating_add(usize::from(plan.remote_interest))
+                    .saturating_add(usize::from(plan.remote_demand_change.is_some()))
             }
             None => {
                 debug_assert!(self.plans.contains_key(track_handle));
+                self.runtime.set_remote_receiver_demand(track_handle, false);
                 usize::from(self.plans.remove(track_handle).is_some())
             }
         };
@@ -8093,7 +8099,7 @@ mod wrong_owner_tests {
             .apply_plan(&crate::shard_update::TrackPlanUpdate {
                 publication_id,
                 plan: Some(crate::shard_update::TrackPlan {
-                    remote_interest: true,
+                    remote_demand_change: Some(true),
                     ..Default::default()
                 }),
             });

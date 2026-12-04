@@ -1535,10 +1535,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
             source,
             other,
             Emission::data(false),
-            &crate::shard::router::InstalledTrackPlan {
-                local: vec![other],
-                ..Default::default()
-            },
+            &crate::shard::router::InstalledTrackPlan { local: vec![other] },
             None,
         )
         .unwrap();

@@ -56,7 +56,9 @@ impl ReceiverChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TrackPlan {
     pub receiver_changes: Vec<ReceiverChange>,
-    pub remote_interest: bool,
+    // Commit both changes before notifying the publisher so a receiver handoff
+    // cannot temporarily deactivate native RTP.
+    pub remote_demand_change: Option<bool>,
 }
 
 impl TrackPlan {

@@ -87,6 +87,7 @@ struct TrackDestination {
     link_endpoint: Option<Endpoint>,
     worker_interest: Option<ShardId>,
     wan_transit: bool,
+    remote_receiver_demand: bool,
 }
 
 pub(super) enum TrackLifecycleOperation {
@@ -226,7 +227,7 @@ struct RuntimePlan {
     origin: ConnectionId,
     publication_id: PublicationKey,
     receiver_changes: Vec<ReceiverChange>,
-    remote_interest: bool,
+    remote_demand_change: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1629,7 +1630,7 @@ impl TrackLifecycle {
         identity: TrackAncestry,
         desired: &DesiredTrackState,
         origin: BoundParticipantLocation,
-        remote_interest: bool,
+        remote_receiver_demand: bool,
         receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
     ) -> Option<Endpoint> {
@@ -1654,10 +1655,12 @@ impl TrackLifecycle {
                 origin: origin.connection,
                 publication_id: identity.publication_id,
                 receiver_changes,
-                remote_interest,
+                remote_demand_change: (placement.remote_receiver_demand != remote_receiver_demand)
+                    .then_some(remote_receiver_demand),
             },
         );
-        self.mark_resident(identity, origin.shard, false, stager);
+        self.mark_resident(identity, origin.shard, false, stager)
+            .remote_receiver_demand = remote_receiver_demand;
 
         if !origin_was_resident {
             if let Some(target) = feedback {
@@ -1732,7 +1735,7 @@ impl TrackLifecycle {
                     origin: desired.track.meta().connection_id,
                     publication_id: identity.publication_id,
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
-                    remote_interest: false,
+                    remote_demand_change: None,
                 },
             );
             self.mark_resident(identity, shard, desired.transit == Some(shard), stager);
@@ -1820,7 +1823,7 @@ impl TrackLifecycle {
 
         let plan = TrackPlan {
             receiver_changes: runtime.receiver_changes,
-            remote_interest: runtime.remote_interest,
+            remote_demand_change: runtime.remote_demand_change,
         };
         stager.plan(runtime.shard, runtime.publication_id, Some(plan));
     }
@@ -2071,7 +2074,7 @@ impl TrackLifecycle {
         shard: ShardId,
         transit: bool,
         stager: &mut TrackLifecycleStager,
-    ) {
+    ) -> &mut TrackDestination {
         let destination = self
             .placements
             .get_mut(&(identity, shard))
@@ -2087,6 +2090,7 @@ impl TrackLifecycle {
                 },
             );
         }
+        destination
     }
 
     #[allow(
@@ -2787,6 +2791,33 @@ mod tests {
             plan_updates_on(&outcome, 1),
             vec![(identity.publication_id, true)]
         );
+        let demand_changes = |outcome: &TrackLifecycleOutcome| -> Vec<_> {
+            outcome
+                .operations
+                .iter()
+                .filter_map(|operation| match operation {
+                    TrackLifecycleOperation::Plan { shard, update }
+                        if *shard == ShardId::new(0)
+                            && update.publication_id == identity.publication_id =>
+                    {
+                        update.plan.as_ref()?.remote_demand_change
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(demand_changes(&outcome), [true]);
+        let unchanged = lifecycle.reconcile(identity, &registry, Instant::now());
+        assert!(demand_changes(&unchanged).is_empty());
+        let inactive = lifecycle.deactivate(
+            room(1),
+            participant(1),
+            identity.publication_id,
+            endpoint(2, 1),
+            &registry,
+            Instant::now(),
+        );
+        assert_eq!(demand_changes(&inactive), [false]);
         assert_internal_invariants(&lifecycle, &registry);
     }
 
