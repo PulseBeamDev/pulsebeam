@@ -26,6 +26,7 @@ impl CompiledRoute {
         self.tx.local_delivery_tag() == Some(crate::link::delivery_tag(self.address))
     }
 
+    #[cfg(test)]
     pub(crate) fn offer_fabric(&self, offer: crate::route::fabric::ShardOffer) -> bool {
         offer.binding.destination == self.address
             && self.targets_local_route()
@@ -170,7 +171,7 @@ pub(crate) enum ShardUpdateOp {
     BindShardFabricDestination {
         binding: crate::route::fabric::ShardBinding,
     },
-    SetShardDataReceiver {
+    SetOrderedWorkerReceiver {
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
     },
@@ -837,7 +838,7 @@ impl ShardUpdateOp {
                 binding.destination.shard() == shard
             }
             Self::InstallWorkerMediaSender { binding, .. } => binding.origin == shard,
-            Self::SetShardDataReceiver { ready, .. } => ready.binding.origin == shard,
+            Self::SetOrderedWorkerReceiver { ready, .. } => ready.binding.origin == shard,
             Self::InstallRoute { address, .. } | Self::RetireRoute { address } => {
                 address.shard() == shard
             }

@@ -1,13 +1,15 @@
 use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::participant::reverse::ReversePacket;
+#[cfg(test)]
+use crate::route::fabric::ShardOffer;
 use crate::route::fabric::local::{
     Emission, FabricBranchHandle, MAX_BRANCHES, NetworkOffer, Offers, OwnedPacket, PacketView,
     Rejection, RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
-    ShardBinding, ShardOffer, network_repair::Interest, relay::LiveRelays,
+    ShardBinding, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
 use pulsebeam_fabric::{
@@ -447,6 +449,7 @@ enum IntraNodeRetention {
 struct ShardFabricDestination {
     binding: ShardBinding,
     route: crate::shard_update::CompiledRoute,
+    #[cfg(test)]
     admissions: LiveAdmissions,
     ordered: Option<PreparedOrderedPort>,
     ordered_receivers: Vec<crate::route::fabric::ShardDataReceiver>,
@@ -865,6 +868,7 @@ impl ShardRuntime {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
     pub(super) fn bind_shard_fabric_destination(
         &mut self,
         binding: ShardBinding,
@@ -913,6 +917,7 @@ impl ShardRuntime {
             ShardFabricDestination {
                 binding,
                 route: route.clone(),
+                #[cfg(test)]
                 admissions: LiveAdmissions::default(),
                 ordered: ordered.cloned(),
                 ordered_receivers: Vec::new(),
@@ -1258,6 +1263,7 @@ impl ShardRuntime {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn offer_shard_fabric(
         &mut self,
         now: pulsebeam_runtime::time::Instant,
@@ -3149,6 +3155,7 @@ impl ShardRuntime {
         if (!destinations.is_empty() || !worker_groups.is_empty() || !publisher_sends.is_empty())
             && let Some(frozen) = bound.fanout.read().transit(sequence, hops)
         {
+            #[cfg(test)]
             for (&port, destination) in destinations.iter_mut() {
                 if destination.ordered.is_some()
                     || ordered.is_some_and(|unit| {
@@ -3710,9 +3717,7 @@ impl ShardRuntime {
         notice: PortNotice,
         _initial: bool,
     ) -> crate::route::fabric::local::ExpectationWrite {
-        use crate::route::fabric::{
-            ShardDataExpectation, ShardDataReceiver, local::ExpectationWrite,
-        };
+        use crate::route::fabric::local::ExpectationWrite;
 
         let Some(destination) = destinations
             .get(&notice.port)
@@ -3740,30 +3745,31 @@ impl ShardRuntime {
             }
             return fanout.project_ordered(port, now, notice);
         }
-        let notice = ShardDataExpectation {
-            binding: destination.binding,
-            unit: notice.unit,
-            expires: notice.expires,
-            receivers: notice
-                .receivers
-                .iter()
-                .copied()
-                .map(ShardDataReceiver::from_obligation)
-                .collect(),
-        };
-        #[cfg(feature = "sim")]
-        if _initial {
-            crate::sim_metrics::record_shard_data_notice(&notice);
+        #[cfg(test)]
+        {
+            use crate::route::fabric::{ShardDataExpectation, ShardDataReceiver};
+            let notice = ShardDataExpectation {
+                binding: destination.binding,
+                unit: notice.unit,
+                expires: notice.expires,
+                receivers: notice
+                    .receivers
+                    .iter()
+                    .copied()
+                    .map(ShardDataReceiver::from_obligation)
+                    .collect(),
+            };
+            if crate::shard::worker::send_link_frame(
+                &destination.route.tx,
+                destination.route.clock_origin,
+                ShardFrame::FabricDataExpectation(notice),
+            ) {
+                return ExpectationWrite::Queued;
+            }
+            return ExpectationWrite::Backpressured;
         }
-        if crate::shard::worker::send_link_frame(
-            &destination.route.tx,
-            destination.route.clock_origin,
-            ShardFrame::FabricDataExpectation(notice),
-        ) {
-            ExpectationWrite::Queued
-        } else {
-            ExpectationWrite::Backpressured
-        }
+        #[cfg(not(test))]
+        ExpectationWrite::Revoked
     }
 
     pub(super) fn next_shard_data_notice(
@@ -3959,6 +3965,7 @@ impl ShardRuntime {
             .record_child_receipt(now, port, receipt.unit, receiver)
     }
 
+    #[cfg(test)]
     pub(super) fn accept_shard_data_expectation(
         &mut self,
         notice: &crate::route::fabric::ShardDataExpectation,

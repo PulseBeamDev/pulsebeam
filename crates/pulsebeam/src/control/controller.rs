@@ -3870,7 +3870,7 @@ impl ControllerActor {
         self.stage_update_at(
             ready.binding.origin,
             generation,
-            crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled },
+            crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled },
             None,
         );
     }

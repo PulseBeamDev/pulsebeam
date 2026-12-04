@@ -317,7 +317,7 @@ fn phase(op: &ShardUpdateOp) -> LifecyclePhase {
         #[cfg(test)]
         ShardUpdateOp::InstallShardFabricSource { .. }
         | ShardUpdateOp::BindShardFabricDestination { .. } => LifecyclePhase::Binding,
-        ShardUpdateOp::SetShardDataReceiver { .. }
+        ShardUpdateOp::SetOrderedWorkerReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaReceiver { .. }
         | ShardUpdateOp::InstallWorkerMediaSender { .. } => LifecyclePhase::Binding,
         ShardUpdateOp::RetireRoute { .. }

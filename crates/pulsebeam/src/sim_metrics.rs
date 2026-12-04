@@ -469,17 +469,6 @@ pub fn shard_data_expired() -> bool {
     })
 }
 
-pub(crate) fn take_expired_shard_data_receipt(
-    frame: &crate::shard::worker::ShardFrame,
-    now: Instant,
-) -> Option<crate::shard::worker::ShardFrame> {
-    use crate::shard::worker::ShardFrame;
-    let ShardFrame::FabricDataReceipt(fresh) = frame else {
-        return None;
-    };
-    expired_shard_data_receipt(*fresh, now).map(ShardFrame::FabricDataReceipt)
-}
-
 pub(crate) fn expired_shard_data_receipt(
     fresh: crate::route::fabric::ShardDataReceipt,
     now: Instant,
@@ -561,51 +550,6 @@ pub(crate) fn delay_worker_data_repair(image: &crate::route::fabric::ShardDataRe
             .as_mut()
             .is_some_and(|trace| hold_repair(trace, image))
     })
-}
-
-pub(crate) fn delay_shard_data_frame(frame: &crate::shard::worker::ShardFrame) -> bool {
-    use crate::shard::worker::ShardFrame;
-    SAMPLES.with_borrow_mut(|s| {
-        let Some(trace) = &mut s.shard_data else {
-            return false;
-        };
-        let Some((binding, unit, _)) = trace.notice.filter(|_| {
-            matches!(
-                trace.fault,
-                ShardDataFault::BindingCutoff | ShardDataFault::LateJoin
-            )
-        }) else {
-            return false;
-        };
-        match frame {
-            ShardFrame::FabricDataExpectation(notice)
-                if notice.binding == binding && notice.unit.unit_seq == unit =>
-            {
-                if !std::mem::replace(&mut trace.held.initial_notice_seen, true) {
-                    return false;
-                }
-                trace.held.notice.get_or_insert_with(|| notice.clone());
-                true
-            }
-            ShardFrame::FabricDataRepairImage(image) => hold_repair(trace, image),
-            _ => false,
-        }
-    })
-}
-
-pub(crate) fn take_released_shard_data(
-    frame: &crate::shard::worker::ShardFrame,
-    now: Instant,
-) -> Option<[crate::shard::worker::ShardFrame; 2]> {
-    use crate::shard::worker::ShardFrame;
-    let ShardFrame::FabricDataExpectation(fresh) = frame else {
-        return None;
-    };
-    let (notice, repair, _) = release_shard_data(fresh, now)?;
-    Some([
-        ShardFrame::FabricDataExpectation(notice),
-        ShardFrame::FabricDataRepairImage(repair),
-    ])
 }
 
 type HeldWorkerPort = (

@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 
 use pulsebeam_fabric::media::{
     expectation,
-    reliable::{ReceiverObligation, ShardNotice, WireReceiverToken},
+    reliable::{ReceiverObligation, WireReceiverToken},
 };
 pub(crate) use pulsebeam_fabric::media::{target_demand, timing::WindowTiming};
 use pulsebeam_runtime::time::Instant;
@@ -59,7 +59,9 @@ pub(crate) struct ShardDataReady {
     pub(crate) reference: u64,
 }
 
-pub(crate) type ShardDataExpectation = ShardNotice<ShardBinding, ShardDataReceiver>;
+#[cfg(any(test, feature = "sim"))]
+pub(crate) type ShardDataExpectation =
+    pulsebeam_fabric::media::reliable::ShardNotice<ShardBinding, ShardDataReceiver>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ShardDataReceipt {
@@ -181,6 +183,7 @@ impl LiveRelayChange {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct ShardOffer {
     pub binding: ShardBinding,

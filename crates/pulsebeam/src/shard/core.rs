@@ -3325,7 +3325,7 @@ impl ShardExecution {
                     let _ = self.runtime.bind_shard_fabric_destination(*binding, plan);
                 }
             }
-            crate::shard_update::ShardUpdateOp::SetShardDataReceiver { ready, enabled } => {
+            crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled } => {
                 self.runtime.set_shard_data_ready(*ready, *enabled);
             }
             crate::shard_update::ShardUpdateOp::InstallWorkerMediaReceiver {
@@ -6474,21 +6474,6 @@ impl ShardExecution {
         now: Instant,
     ) {
         for frame in frames {
-            #[cfg(feature = "sim")]
-            {
-                if crate::sim_metrics::delay_shard_data_frame(&frame) {
-                    continue;
-                }
-                if let Some(held) = crate::sim_metrics::take_released_shard_data(&frame, now) {
-                    for delayed in held {
-                        self.on_shard_frame(delayed, now);
-                    }
-                }
-                if let Some(late) = crate::sim_metrics::take_expired_shard_data_receipt(&frame, now)
-                {
-                    self.on_shard_frame(late, now);
-                }
-            }
             self.on_shard_frame(frame, now);
         }
     }
@@ -6514,6 +6499,7 @@ impl ShardExecution {
                 crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
                 self.on_owned_udp_batch(batch, target, source_shard);
             }
+            #[cfg(test)]
             ShardFrame::Fabric(offer) => {
                 let binding = offer.binding;
                 let data = offer.packet.header().profile == pulsebeam_core::fabric::Profile::Data;
@@ -6532,6 +6518,7 @@ impl ShardExecution {
                     }
                 }
             }
+            #[cfg(test)]
             ShardFrame::FabricDataExpectation(notice) => {
                 let unix_now = self.fabric_unix_time();
                 let registry = &self.registry;
@@ -6547,8 +6534,11 @@ impl ShardExecution {
                         )
                     });
             }
+            #[cfg(test)]
             ShardFrame::FabricDataRepair(repair) => self.on_shard_data_repair(repair, now),
+            #[cfg(test)]
             ShardFrame::FabricDataRepairImage(image) => self.on_shard_data_repair_image(image, now),
+            #[cfg(test)]
             ShardFrame::FabricDataReceipt(receipt) => self.on_shard_data_receipt(receipt, now),
             ShardFrame::QuicIngress { .. } | ShardFrame::FabricWanImage { .. } => {}
             ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
@@ -6583,12 +6573,13 @@ impl ShardExecution {
         use crate::{
             participant::data_fabric::OriginalResolution, route::fabric::ShardDataRepairImage,
         };
-        let Some((source, publisher, installation, route, port, count)) =
+        let Some((source, publisher, installation, _route, port, count)) =
             self.runtime.resolve_shard_data_repair(now, repair)
         else {
             return;
         };
-        let route = route.clone();
+        #[cfg(test)]
+        let route = _route.clone();
         let port = port.cloned();
         if !self.fabric_publisher_authorized(publisher, source) {
             return;
@@ -6624,15 +6615,17 @@ impl ShardExecution {
         if let Some(port) = port {
             self.runtime
                 .send_worker_ordered_repair(source, &port, now, image);
-        } else {
-            crate::shard::worker::send_link_frame(
-                &route.tx,
-                route.clock_origin,
-                ShardFrame::FabricDataRepairImage(image),
-            );
+            return;
         }
+        #[cfg(test)]
+        crate::shard::worker::send_link_frame(
+            &route.tx,
+            route.clock_origin,
+            ShardFrame::FabricDataRepairImage(image),
+        );
     }
 
+    #[cfg(test)]
     fn on_shard_data_repair_image(
         &mut self,
         image: crate::route::fabric::ShardDataRepairImage,
@@ -6835,7 +6828,7 @@ impl ShardExecution {
         }
     }
 
-    fn advance_fabric_repairs(&mut self, now: Instant, send: &impl Fn(ShardId, ShardFrame)) {
+    fn advance_fabric_repairs(&mut self, now: Instant, _send: &impl Fn(ShardId, ShardFrame)) {
         use crate::{
             participant::data_fabric::OriginalResolution, route::fabric::local::RepairQueue,
         };
@@ -6933,12 +6926,10 @@ impl ShardExecution {
                                 receiver: receiver.obligation(),
                                 request,
                             };
-                            if self
-                                .runtime
-                                .send_worker_ordered_feedback(source, event)
-                                .is_none()
-                            {
-                                send(
+                            let _sent = self.runtime.send_worker_ordered_feedback(source, event);
+                            #[cfg(test)]
+                            if _sent.is_none() {
+                                _send(
                                     binding.origin,
                                     ShardFrame::FabricDataRepair(
                                         crate::route::fabric::ShardDataRepair {
@@ -7056,6 +7047,7 @@ impl ShardExecution {
                                 {
                                     return ExpectationWrite::Revoked;
                                 }
+                                #[cfg(any(test, feature = "sim"))]
                                 let receipt = crate::route::fabric::ShardDataReceipt {
                                     binding,
                                     unit: report.unit,
@@ -7077,7 +7069,10 @@ impl ShardExecution {
                                         return ExpectationWrite::Revoked;
                                     }
                                 } else {
+                                    #[cfg(test)]
                                     send(binding.origin, ShardFrame::FabricDataReceipt(receipt));
+                                    #[cfg(not(test))]
+                                    return ExpectationWrite::Revoked;
                                 }
                                 // Mailbox acceptance does not confirm origin processing.
                                 ExpectationWrite::Backpressured
