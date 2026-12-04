@@ -6,7 +6,8 @@ use std::collections::{HashSet, VecDeque};
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::fabric::{
-    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, network_repair::RepairChild,
+    LiveNetworkChild, LiveRelayChange, NetworkDataExpectation, ShardDataReady,
+    network_repair::RepairChild,
 };
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::worker::RtcPredecessor;
@@ -268,6 +269,12 @@ pub(crate) struct TransportCutoff {
 }
 
 #[derive(Debug)]
+pub(crate) struct OrderedReceiverCutoff {
+    pub target: ShardDataReady,
+    pub applied: oneshot::Sender<ShardDataReady>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ShardUpdate {
     pub shard: ShardId,
     pub generation: u64,
@@ -291,6 +298,7 @@ pub(crate) struct ShardUpdate {
     pub cutoff_bindings: Vec<pulsebeam_link::BindingCutoff>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
+    pub ordered_receiver_cutoffs: Vec<OrderedReceiverCutoff>,
 }
 
 impl ShardUpdate {
@@ -317,6 +325,7 @@ impl ShardUpdate {
             cutoff_bindings: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
+            ordered_receiver_cutoffs: Vec::new(),
         }
     }
 
@@ -340,6 +349,7 @@ impl ShardUpdate {
             && self.cutoff_bindings.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
+            && self.ordered_receiver_cutoffs.is_empty()
     }
 
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
@@ -350,6 +360,10 @@ impl ShardUpdate {
                 .transport_cutoffs
                 .iter()
                 .all(|cutoff| cutoff.target.transport.shard() == shard)
+            && self
+                .ordered_receiver_cutoffs
+                .iter()
+                .all(|cutoff| cutoff.target.binding.origin == shard)
             && self
                 .fabric_children
                 .iter()
@@ -669,6 +683,28 @@ impl ShardUpdateWriter {
         commit
             .transport_cutoffs
             .push(TransportCutoff { target, applied });
+        receipt
+    }
+
+    pub(crate) fn stage_ordered_receiver_cutoff(
+        &mut self,
+        generation: u64,
+        target: ShardDataReady,
+    ) -> oneshot::Receiver<ShardDataReady> {
+        self.stage(
+            generation,
+            ShardUpdateOp::SetOrderedWorkerReceiver {
+                ready: target,
+                enabled: false,
+            },
+        );
+        let Some(commit) = self.staged.as_mut() else {
+            pulsebeam_runtime::fatal!("ordered receiver cutoff must include its withdrawal");
+        };
+        let (applied, receipt) = oneshot::channel();
+        commit
+            .ordered_receiver_cutoffs
+            .push(OrderedReceiverCutoff { target, applied });
         receipt
     }
 

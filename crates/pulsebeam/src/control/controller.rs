@@ -525,6 +525,14 @@ const PENDING_NATIVE_DELETE_BYTES: usize = 64 * 1024;
 const NATIVE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 type MaterializationCutoffs = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
 
+enum NativeCutoffReceipt {
+    Shard(oneshot::Receiver<()>),
+    Ordered {
+        target: crate::route::fabric::ShardDataReady,
+        applied: oneshot::Receiver<crate::route::fabric::ShardDataReady>,
+    },
+}
+
 enum NativeDeleteReply {
     Http(oneshot::Sender<Result<(), ControllerError>>),
     Publication {
@@ -3309,7 +3317,7 @@ impl ControllerActor {
             .len()
             .saturating_mul(
                 std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                    .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>())
+                    .saturating_add(std::mem::size_of::<NativeCutoffReceipt>())
                     .saturating_add(std::mem::size_of::<bool>()),
             )
             .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
@@ -3391,13 +3399,10 @@ impl ControllerActor {
             }
             self.apply_track_lifecycle(outcome);
         }
-        if let Some(ready) = ordered {
-            if let Some(touched) = affected.get_mut(ready.binding.origin.index()) {
-                *touched = true;
-            }
-            self.stage_ordered_receiver(generation, ready, false);
-        }
         if !admitted {
+            if let Some(ready) = ordered {
+                self.stage_ordered_receiver(generation, ready, false);
+            }
             // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
             self.publish_staged();
             self.release_deletion(NativeDeletionCompletion {
@@ -3417,10 +3422,19 @@ impl ControllerActor {
             *touched = true;
         }
         for (index, touched) in affected.into_iter().enumerate() {
-            if touched && let Some(writer) = self.updates.get_mut(index) {
-                acks.push(writer.stage_cutoff(generation));
-                self.mark_update_touched(ShardId::new(index));
+            let writer_shard = ShardId::new(index);
+            let Some(writer) = self.updates.get_mut(index) else {
+                continue;
+            };
+            if let Some(target) = ordered.filter(|ready| ready.binding.origin == writer_shard) {
+                let applied = writer.stage_ordered_receiver_cutoff(generation, target);
+                acks.push(NativeCutoffReceipt::Ordered { target, applied });
+            } else if touched {
+                acks.push(NativeCutoffReceipt::Shard(writer.stage_cutoff(generation)));
+            } else {
+                continue;
             }
+            self.mark_update_touched(writer_shard);
         }
         self.deletion_bytes = self.deletion_bytes.saturating_add(bytes);
         self.publish_staged();
@@ -3494,7 +3508,7 @@ impl ControllerActor {
         &mut self,
         request: DeleteNative,
         wall_now: SystemTime,
-    ) -> Result<(usize, Vec<oneshot::Receiver<()>>), ControllerError> {
+    ) -> Result<(usize, Vec<NativeCutoffReceipt>), ControllerError> {
         let verified = request.authorization;
         if verified.expiry.is_expired_at(
             wall_now
@@ -3514,15 +3528,15 @@ impl ControllerActor {
             .len()
             .saturating_mul(
                 std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                    .saturating_add(std::mem::size_of::<oneshot::Receiver<()>>()),
+                    .saturating_add(std::mem::size_of::<NativeCutoffReceipt>()),
             )
             .saturating_add(std::mem::size_of::<ControllerCommand>())
             .saturating_add(
                 pending.saturating_mul(
                     std::mem::size_of::<crate::shard_update::ShardUpdate>()
-                        .saturating_add(
-                            std::mem::size_of::<oneshot::Receiver<()>>().saturating_mul(2),
-                        )
+                        .saturating_add(std::mem::size_of::<NativeCutoffReceipt>().saturating_add(
+                            std::mem::size_of::<oneshot::Receiver<RtcPredecessor>>(),
+                        ))
                         .saturating_add(std::mem::size_of::<MaterializationCutoffs>()),
                 ),
             );
@@ -3545,7 +3559,7 @@ impl ControllerActor {
                 let (done, receipt) = oneshot::channel();
                 work.cutoffs.push(done);
                 work.superseded = true;
-                acks.push(receipt);
+                acks.push(NativeCutoffReceipt::Shard(receipt));
             }
         }
         if self
@@ -3567,7 +3581,7 @@ impl ControllerActor {
         self.publish_staged();
         let generation = self.lifecycle.next_generation();
         for (index, writer) in self.updates.iter_mut().enumerate() {
-            acks.push(writer.stage_cutoff(generation));
+            acks.push(NativeCutoffReceipt::Shard(writer.stage_cutoff(generation)));
             if let Some(touched) = self.update_touched.get_mut(index) {
                 *touched = true;
             }
@@ -5566,17 +5580,22 @@ fn describe_controller_metrics() {
     );
 }
 
-async fn drain_cutoffs(acks: &mut Vec<oneshot::Receiver<()>>) -> bool {
+async fn drain_cutoffs(acks: &mut Vec<NativeCutoffReceipt>) -> bool {
     let mut success = true;
     while let Some(ack) = acks.last_mut() {
-        success &= ack.await.is_ok();
+        success &= match ack {
+            NativeCutoffReceipt::Shard(applied) => applied.await.is_ok(),
+            NativeCutoffReceipt::Ordered { target, applied } => {
+                applied.await.is_ok_and(|retired| retired == *target)
+            }
+        };
         acks.pop();
     }
     success
 }
 
 async fn complete_native_delete(
-    mut acks: Vec<oneshot::Receiver<()>>,
+    mut acks: Vec<NativeCutoffReceipt>,
     reply: NativeDeleteReply,
     completed: pulsebeam_runtime::sync::mpsc::Sender<NativeDeletionCompletion>,
     bytes: usize,
@@ -8951,7 +8970,7 @@ mod replacement_tests {
         let (reply, response) = oneshot::channel();
         drop(ack);
         complete_native_delete(
-            vec![pending],
+            vec![NativeCutoffReceipt::Shard(pending)],
             NativeDeleteReply::Http(reply),
             done.clone(),
             7,
@@ -8966,7 +8985,7 @@ mod replacement_tests {
         let (ack, pending) = oneshot::channel();
         let (reply, response) = oneshot::channel();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
-            vec![pending],
+            vec![NativeCutoffReceipt::Shard(pending)],
             NativeDeleteReply::Http(reply),
             done,
             11,
@@ -9268,7 +9287,7 @@ mod replacement_tests {
         let (completed, mut results) = pulsebeam_runtime::sync::mpsc::channel(2);
         let participant = crate::entity::fixture_participant_id();
         let task = pulsebeam_runtime::task::spawn(complete_native_delete(
-            vec![pending],
+            vec![NativeCutoffReceipt::Shard(pending)],
             NativeDeleteReply::Publication {
                 participant,
                 connection_id: connection_id(1),

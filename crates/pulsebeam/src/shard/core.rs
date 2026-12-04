@@ -8113,7 +8113,8 @@ mod wrong_owner_tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn worker_media_withdrawal_confirms_only_its_side_after_output_drains() {
         use crate::route::fabric::{
-            WorkerMediaCutoff, WorkerMediaOwner, WorkerMediaRelation, WorkerMediaRetirement,
+            ShardDataReady, ShardDataReceiver, WorkerMediaCutoff, WorkerMediaOwner,
+            WorkerMediaRelation, WorkerMediaRetirement,
         };
         use crate::shard::updates::QuicUpdate;
         use crate::shard_update::ShardUpdateOp;
@@ -8147,6 +8148,22 @@ mod wrong_owner_tests {
                 cutoff: cutoff.clone(),
             }),
         );
+        let receiver = crate::entity::ConnectionId::new();
+        let ready = ShardDataReady {
+            binding: WorkerMediaRelation {
+                destination: origin,
+                origin: destination,
+                publication: receiver.fixture_publication(crate::entity::TrackKind::Data, "drain"),
+                incarnation: std::num::NonZeroU64::MIN,
+            },
+            port: pulsebeam_fabric::distribution::ChildPort::allocate(),
+            receiver: ShardDataReceiver {
+                connection: receiver,
+                branch: std::num::NonZeroU64::MIN,
+            },
+            reference: 1,
+        };
+        let mut ordered = writer.stage_ordered_receiver_cutoff(1, ready);
         assert_eq!(writer.publish(), Some(1));
         let (drained, receipt) = pulsebeam_runtime::sync::oneshot::channel();
         let mut receipt = Some(receipt);
@@ -8158,6 +8175,10 @@ mod wrong_owner_tests {
             1
         );
         assert!(!cutoff.owner_drained(WorkerMediaOwner::Receiver));
+        assert_eq!(
+            ordered.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        );
         assert!(
             futures_lite::future::poll_once(core.update_readable())
                 .await
@@ -8165,6 +8186,7 @@ mod wrong_owner_tests {
         );
         drained.send(()).unwrap();
         assert_eq!(core.apply_updates(1), 0);
+        assert_eq!(ordered.try_recv(), Ok(ready));
         assert!(cutoff.owner_drained(WorkerMediaOwner::Receiver));
         assert!(!cutoff.owner_drained(WorkerMediaOwner::Sender));
         assert!(!replacement.owner_drained(WorkerMediaOwner::Receiver));

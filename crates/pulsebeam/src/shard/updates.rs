@@ -8,7 +8,7 @@ use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
-use crate::shard_update::{ShardUpdate, ShardUpdateOp, TransportCutoff};
+use crate::shard_update::{OrderedReceiverCutoff, ShardUpdate, ShardUpdateOp, TransportCutoff};
 
 use super::core::ShardExecution;
 use super::worker::SHARD_RECEIVER_UPDATE_BUDGET;
@@ -34,6 +34,7 @@ struct CutoffAcknowledgements {
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
     transports: Vec<TransportCutoff>,
+    ordered_receivers: Vec<OrderedReceiverCutoff>,
     media: Vec<(WorkerMediaRetirement, WorkerMediaOwner)>,
     quic: Option<oneshot::Receiver<()>>,
 }
@@ -242,6 +243,7 @@ impl ShardUpdateApplication {
                 .collect::<Vec<_>>();
             if !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
+                || !delta.ordered_receiver_cutoffs.is_empty()
                 || !media.is_empty()
             {
                 execution.fence_udp_writes();
@@ -251,6 +253,7 @@ impl ShardUpdateApplication {
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
                     transports: std::mem::take(&mut delta.transport_cutoffs),
+                    ordered_receivers: std::mem::take(&mut delta.ordered_receiver_cutoffs),
                     media,
                     quic,
                 });
@@ -284,6 +287,11 @@ impl ShardUpdateApplication {
             }
             for reply in cutoff.replies {
                 let _ = reply.send(());
+            }
+            for OrderedReceiverCutoff { target, applied } in cutoff.ordered_receivers {
+                if !execution.runtime.holds_ordered_receiver(target) {
+                    let _ = applied.send(target);
+                }
             }
             for TransportCutoff { target, applied } in cutoff.transports {
                 if execution.transport_cutoff_applied(target) {
@@ -425,6 +433,7 @@ mod tests {
                     wake: Default::default(),
                     replies: vec![reply],
                     transports: vec![TransportCutoff { target, applied }],
+                    ordered_receivers: Vec::new(),
                     media: Vec::new(),
                     quic: None,
                 });

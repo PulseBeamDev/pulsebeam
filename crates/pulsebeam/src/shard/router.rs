@@ -1086,13 +1086,40 @@ impl ShardRuntime {
         .then_some(port.id())
     }
 
+    fn ordered_publisher_source(
+        &self,
+        ready: crate::route::fabric::ShardDataReady,
+    ) -> Option<FabricSourceHandle> {
+        let track = self.track_handle(ready.binding.publication)?;
+        self.tracks.get(track)?.media.fabric()
+    }
+
+    pub(super) fn holds_ordered_receiver(
+        &self,
+        ready: crate::route::fabric::ShardDataReady,
+    ) -> bool {
+        let Some(source) = self
+            .ordered_publisher_source(ready)
+            .and_then(|source| self.fabric_sources.get(source))
+        else {
+            return false;
+        };
+        let FabricIngress::Publisher { destinations, .. } = &source.ingress else {
+            return false;
+        };
+        destinations.get(&ready.port).is_some_and(|entry| {
+            entry.binding == ready.binding
+                && entry.cutoff.is_active()
+                && entry.ordered_receivers.contains(&ready.receiver)
+        })
+    }
+
     pub(super) fn set_shard_data_ready(
         &mut self,
         ready: crate::route::fabric::ShardDataReady,
         enabled: bool,
     ) -> Option<()> {
-        let track = self.track_handle(ready.binding.publication)?;
-        let source = self.tracks.get(track)?.media.fabric()?;
+        let source = self.ordered_publisher_source(ready)?;
         let bound = self.fabric_sources.get_mut(source)?;
         if bound.fanout.read().emission().profile() != pulsebeam_core::fabric::Profile::Data {
             return None;
@@ -4871,6 +4898,8 @@ mod tests {
         };
         assert_eq!(runtime.set_shard_data_ready(successor, true), Some(()));
         assert_eq!(runtime.set_shard_data_ready(current, false), None);
+        assert!(!runtime.holds_ordered_receiver(current));
+        assert!(runtime.holds_ordered_receiver(successor));
         assert_eq!(runtime.set_shard_data_ready(current, true), None);
         let publisher = &runtime.fabric_sources[source];
         let FabricIngress::Publisher { destinations, .. } = &publisher.ingress else {
