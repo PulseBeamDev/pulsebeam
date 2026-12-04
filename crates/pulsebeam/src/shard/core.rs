@@ -8629,12 +8629,16 @@ mod wrong_owner_tests {
         );
         writer.stage_publication_cutoff(3, residence.clone());
         for publication_id in track_ids.iter().skip(1) {
-            writer.stage_mirror_end(
+            writer.stage_publication_cutoff(
                 3,
-                crate::shard_update::PublicationSource {
-                    publication: *publication_id,
-                    publisher: connection,
-                },
+                crate::shard_update::PublicationResidence::new(
+                    crate::shard_update::PublicationHolder {
+                        shard,
+                        publication: *publication_id,
+                        publisher: connection,
+                    },
+                    1,
+                ),
             );
         }
         assert_eq!(writer.publish(), Some(3));

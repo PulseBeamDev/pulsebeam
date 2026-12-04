@@ -368,7 +368,6 @@ pub(crate) struct ShardUpdate {
     pub link_route_installs: Vec<InstallLinkRoute>,
     pub link_route_cutoffs: Vec<LinkRouteCutoff>,
     pub local_publication_ends: Vec<PublicationSource>,
-    pub mirror_ends: Vec<PublicationSource>,
     pub publication_cutoffs: Vec<PublicationResidence>,
 }
 
@@ -399,7 +398,6 @@ impl ShardUpdate {
             link_route_installs: Vec::new(),
             link_route_cutoffs: Vec::new(),
             local_publication_ends: Vec::new(),
-            mirror_ends: Vec::new(),
             publication_cutoffs: Vec::new(),
         }
     }
@@ -427,7 +425,6 @@ impl ShardUpdate {
             && self.link_route_installs.is_empty()
             && self.link_route_cutoffs.is_empty()
             && self.local_publication_ends.is_empty()
-            && self.mirror_ends.is_empty()
             && self.publication_cutoffs.is_empty()
     }
 
@@ -753,16 +750,6 @@ impl ShardUpdateWriter {
             .push(WanTransitDemand { source, enabled });
     }
 
-    pub(crate) fn stage_mirror_end(&mut self, generation: u64, source: PublicationSource) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("mirror withdrawal must use the current shard generation");
-        }
-        commit.mirror_ends.push(source);
-    }
-
     pub(crate) fn stage_publication_cutoff(
         &mut self,
         generation: u64,
@@ -1055,7 +1042,7 @@ mod tests {
         let (mut writer, mut rx) = new_shard_update(shard);
         let (source, _) = receiver_update();
         for generation in 1..=(crate::shard::worker::SHARD_UPDATE_CAPACITY + 1) as u64 {
-            writer.stage_mirror_end(generation, source);
+            writer.stage_local_publication_end(generation, source);
             assert_eq!(writer.publish(), Some(generation));
         }
         let fence_generation = (crate::shard::worker::SHARD_UPDATE_CAPACITY + 2) as u64;
@@ -1093,7 +1080,7 @@ mod tests {
         let (source, _) = receiver_update();
         writer.stage_wan_transit(1, source, true);
         assert_eq!(writer.enqueue(), Some(1));
-        writer.stage_mirror_end(2, source);
+        writer.stage_wan_transit(2, source, false);
         assert_eq!(writer.enqueue(), Some(2));
 
         assert!(writer.flush_one());

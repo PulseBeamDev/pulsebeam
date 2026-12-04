@@ -1979,16 +1979,19 @@ impl TrackLifecycle {
             return;
         }
 
-        let residence = if matches!(effect, ParticipantEffect::TrackCandidateAdded { .. }) {
-            self.local_origin(identity, registry)
-                .filter(|origin| origin.shard != location.shard)
-                .map(|origin| PublicationHolder {
+        let residence = match &effect {
+            ParticipantEffect::TrackCandidateAdded { track }
+                if self
+                    .local_origin(identity, registry)
+                    .is_none_or(|origin| origin.shard != location.shard) =>
+            {
+                Some(PublicationHolder {
                     shard: location.shard,
-                    publication: identity.publication_id,
-                    publisher: origin.connection,
+                    publication: track.id(),
+                    publisher: track.meta().connection_id,
                 })
-        } else {
-            None
+            }
+            _ => None,
         };
         stager.participant(location, effect, residence);
     }

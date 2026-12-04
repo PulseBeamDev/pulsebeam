@@ -530,8 +530,19 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publisher: ConnectionId::new(),
         ..source
     };
+    let residence = |source: PublicationSource| {
+        crate::shard_update::PublicationResidence::new(
+            crate::shard_update::PublicationHolder {
+                shard,
+                publication: source.publication,
+                publisher: source.publisher,
+            },
+            6,
+        )
+    };
+    let stale_residence = residence(stale);
     writer.stage_wan_transit(8, stale, false);
-    writer.stage_mirror_end(8, stale);
+    writer.stage_publication_cutoff(8, stale_residence.clone());
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
     assert_eq!(
@@ -545,10 +556,14 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
             .is_some()
     );
 
+    assert!(!stale_residence.is_drained());
+
+    let transit_residence = residence(source);
     writer.stage_wan_transit(9, source, false);
-    writer.stage_mirror_end(9, source);
+    writer.stage_publication_cutoff(9, transit_residence.clone());
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
+    assert!(transit_residence.is_drained());
     assert!(
         core.execution
             .runtime

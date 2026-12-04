@@ -210,12 +210,8 @@ impl ShardUpdateApplication {
                     local_publication_ended = true;
                 }
             }
-            for source in delta.mirror_ends.iter().copied().chain(
-                delta
-                    .publication_cutoffs
-                    .iter()
-                    .map(|residence| residence.holder.source()),
-            ) {
+            for residence in &delta.publication_cutoffs {
+                let source = residence.holder.source();
                 if execution.end_mirror(source) {
                     self.discard_publication_effects(source.publication);
                 } else {
@@ -284,7 +280,6 @@ impl ShardUpdateApplication {
                 })
                 .collect::<Vec<_>>();
             if local_publication_ended
-                || !delta.mirror_ends.is_empty()
                 || !delta.cutoff_acks.is_empty()
                 || !delta.transport_cutoffs.is_empty()
                 || !link_routes.is_empty()

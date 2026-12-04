@@ -3881,6 +3881,16 @@ impl ControllerActor {
                             "WAN transit demand must target its owning shard"
                         );
                     };
+                    if enabled {
+                        self.publication_holders.issue(
+                            crate::shard_update::PublicationHolder {
+                                shard,
+                                publication: source.publication,
+                                publisher: source.publisher,
+                            },
+                            outcome.generation,
+                        );
+                    }
                     writer.stage_wan_transit(outcome.generation, source, enabled);
                     self.mark_update_touched(shard);
                 }
@@ -4144,14 +4154,13 @@ impl ControllerActor {
         generation: u64,
         holder: crate::shard_update::PublicationHolder,
     ) {
+        let Some(residence) = self.publication_holders.withdrawal(holder) else {
+            return;
+        };
         let Some(writer) = self.updates.get_mut(holder.shard.index()) else {
             pulsebeam_runtime::fatal!("publication withdrawal must target its issued shard");
         };
-        if let Some(residence) = self.publication_holders.withdrawal(holder) {
-            writer.stage_publication_cutoff(generation, residence);
-        } else {
-            writer.stage_mirror_end(generation, holder.source());
-        }
+        writer.stage_publication_cutoff(generation, residence);
         self.mark_update_touched(holder.shard);
     }
 
@@ -6273,6 +6282,80 @@ mod replacement_tests {
             ControllerActor::for_peer(rng, contexts, updates)
         };
         (actor, receivers)
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn transit_only_publication_retires_through_its_issued_holder() {
+        use crate::shard_update::PublicationHolder;
+        use crate::track::{DataLane, Track, TrackMeta};
+
+        let mut actor = actor_with_shards(2);
+        let shard = ShardId::new(1);
+        let (writer, updates) = new_shard_update(shard);
+        actor.updates[shard.index()] = writer;
+        let now = Instant::now();
+        let mut core = crate::shard::core::ShardCore::new(
+            shard,
+            4,
+            1,
+            crate::clock::WallAnchor::new(UNIX_EPOCH, now),
+            updates,
+        );
+        let mut link =
+            pulsebeam_link::LinkControl::<()>::new(|| pulsebeam_link::LinkTime::from_nanos(0))
+                .unwrap();
+        let peer = link.reserve_network_id().unwrap();
+        let publisher = ConnectionId::new();
+        let publication = publisher.fixture_publication(crate::entity::TrackKind::Data, "transit");
+        let endpoint = EndpointKey {
+            room: ProjectRoomKey::fixture(RoomId::new("transit").unwrap()),
+            participant: ParticipantId::new("remote").unwrap(),
+        };
+        let track = Track::data_publication(
+            TrackMeta {
+                room: endpoint.room,
+                id: publication,
+                origin: endpoint.participant,
+                connection_id: publisher,
+                track_id: None,
+            },
+            DataLane::Latest,
+        );
+        let hold = actor
+            .lifecycle
+            .reconcile_routed_ingress(
+                track,
+                peer,
+                Default::default(),
+                Some(shard),
+                &actor.core.registry,
+                now,
+            )
+            .unwrap();
+        let issued_at = hold.generation;
+        actor.publish_track_lifecycle(hold);
+        let holder = PublicationHolder {
+            shard,
+            publisher,
+            publication,
+        };
+        let residence = actor.publication_holders.withdrawal(holder).unwrap();
+        assert_eq!(residence.issued_at, issued_at);
+        assert_eq!(core.apply_updates(1), 1);
+        assert!(!residence.is_drained());
+
+        let withdraw = actor
+            .lifecycle
+            .withdraw_routed_ingress(endpoint, publication, &actor.core.registry, now)
+            .unwrap();
+        actor.publish_track_lifecycle(withdraw);
+        assert!(actor.publication_holders.withdrawal(holder).is_some());
+        assert_eq!(core.apply_updates(1), 1);
+        assert!(residence.is_drained());
+        while let Some(event) = core.pop_shard_event() {
+            actor.handle_shard_event((shard, event));
+        }
+        assert!(actor.publication_holders.withdrawal(holder).is_none());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
