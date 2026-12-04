@@ -14,14 +14,13 @@ use crate::{
     cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
     control::{
         core::RoomPartitionPlacement,
-        link::{Links, LiveReceiveSpec, RouteScope, wan::WanLiveReceiveSpec},
+        link::{Endpoint, EndpointRole, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
     link::wan_host,
-    route::{NodeRouteAddress, RouteId, fabric::local::Emission},
+    route::fabric::local::Emission,
     shard::{ShardContext, metrics::ShardMetrics, worker::ShardFrame},
-    shard_update::TrackRouteAction,
 };
 
 use super::super::*;
@@ -353,7 +352,6 @@ async fn send_data(
     let start = fabric::wan::Window::start_for(0x1_8000);
     let connection = ConnectionId::from_bytes([7; 16]);
     let publication = connection.fixture_publication(TrackKind::Data, "regional-data");
-    let address = NodeRouteAddress::new(RouteId::new(ShardId::new(0), 1), 1);
     let publisher = PublisherAnchor {
         publication,
         connection,
@@ -361,18 +359,18 @@ async fn send_data(
         emission: Emission::DATA,
     };
     let (commit, receipt) = oneshot::channel();
-    receiver.install_after(
-        address,
-        TrackRouteAction::Forward {
-            publication_id: publication,
-        },
-        Some(RouteScope {
+    receiver.register_endpoint(
+        Endpoint {
+            shard: ShardId::new(0),
             room,
-            ingress: Some(receiver_peer),
-        }),
-        receipt,
+            publication,
+            role: EndpointRole::Ingress(receiver_peer),
+        },
+        |_, _| receipt,
     );
     commit.send(()).unwrap();
+    let destinations = receiver.destinations(publication, Some(receiver_peer));
+    let address = destinations.first().unwrap().address;
     let spec = || WanLiveReceiveSpec {
         live: LiveReceiveSpec {
             peer: receiver_peer,

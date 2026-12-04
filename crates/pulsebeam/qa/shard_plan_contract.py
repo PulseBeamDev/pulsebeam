@@ -7,7 +7,7 @@ import sys
 
 
 WITNESSES = (
-    "control::topology::tests::a_retired_destination_gets_a_fresh_track_route",
+    "control::link::tests::link_quarantines_an_endpoint_slot_only_after_its_cutoff",
     "route::tests::accounting_is_scoped_to_one_incarnation",
     "shard_update::tests::lifecycle_and_plan_are_one_ordered_generation_without_shared_interpretation",
     "shard_update::tests::queued_generations_remain_in_order",

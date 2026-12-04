@@ -4,15 +4,12 @@ use pulsebeam_fabric::{
     interest::{Declaration, Membership},
     selector::{Name, NamedSources},
 };
-use pulsebeam_runtime::time::Instant;
 
 use crate::{
     entity::{
         ConnectionId, EndpointKey, ParticipantId, ProjectId, ProjectRoomKey, PublicationKey,
         RoomId, TrackId, TrackKind,
     },
-    id::ShardId,
-    route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator},
     track::{SelectionPolicy, Track, TrackFilter},
 };
 
@@ -460,63 +457,6 @@ fn remove_indexed<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash + Copy>(
         index.remove(&key);
     }
     removed
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TrackPlacement {
-    pub publication_id: PublicationKey,
-    pub route: NodeRouteAddress,
-}
-
-#[derive(Debug)]
-pub(crate) struct TrackPlacementAllocator {
-    routes: Vec<SlotAllocator>,
-}
-
-impl TrackPlacementAllocator {
-    pub(crate) fn new(shard_count: usize) -> Self {
-        Self {
-            routes: (0..shard_count)
-                .map(|index| {
-                    SlotAllocator::with_max_slots(
-                        ShardId::new(index),
-                        PackedRoute::MAX_SLOT.saturating_add(1),
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    #[allow(
-        clippy::expect_used,
-        reason = "a track placement for an unconfigured shard is a lifecycle invariant violation"
-    )]
-    pub(crate) fn allocate(
-        &mut self,
-        shard: ShardId,
-        identity: TrackAncestry,
-        now: Instant,
-    ) -> TrackPlacement {
-        let allocator = self
-            .routes
-            .get_mut(shard.index())
-            .expect("track placement must target a configured shard");
-
-        let (slot, epoch) = allocator.allocate(now);
-
-        TrackPlacement {
-            publication_id: identity.publication_id,
-            route: NodeRouteAddress::new(RouteId::new(shard, slot), epoch),
-        }
-    }
-
-    pub(crate) fn release(&mut self, placement: TrackPlacement, now: Instant) {
-        let Some(allocator) = self.routes.get_mut(placement.route.shard().index()) else {
-            debug_assert!(false, "track release targeted an unknown shard");
-            return;
-        };
-        allocator.retire_placement(placement.route.route.slot(), placement.route.epoch, now);
-    }
 }
 
 #[cfg(test)]
@@ -999,39 +939,6 @@ mod tests {
             }
         ));
         assert_eq!(topology.active_subscribers(identity).count(), 0);
-    }
-
-    #[test]
-    fn a_retired_destination_gets_a_fresh_track_route() {
-        let mut allocator = TrackPlacementAllocator::new(2);
-        let track = TrackAncestry::from_track(&track(TrackKind::Audio, 1, 1, "audio"));
-        let now = Instant::now();
-        let after_quarantine =
-            |now: Instant| now.checked_add(crate::route::ROUTE_QUARANTINE).unwrap();
-        let shard = ShardId::new(1);
-        let first = allocator.allocate(shard, track, now);
-        let sibling = allocator.allocate(ShardId::new(0), track, now);
-        assert_eq!(first.route.route.slot(), sibling.route.route.slot());
-        assert_eq!(first.route.epoch, sibling.route.epoch);
-        assert_ne!(first.route, sibling.route);
-
-        allocator.release(first, now);
-        let now = after_quarantine(now);
-        let replacement = allocator.allocate(shard, track, now);
-        assert_eq!(first.publication_id, replacement.publication_id);
-        assert_eq!(first.route.route, replacement.route.route);
-        assert_ne!(first.route.epoch, replacement.route.epoch);
-
-        // A delayed duplicate release cannot quarantine the replacement.
-        allocator.release(first, now);
-        let now = after_quarantine(now);
-        let next = allocator.allocate(shard, track, now);
-        assert_ne!(replacement.route.route, next.route.route);
-
-        allocator.release(replacement, now);
-        let current = allocator.allocate(shard, track, after_quarantine(now));
-        assert_eq!(replacement.route.route, current.route.route);
-        assert_ne!(replacement.route.epoch, current.route.epoch);
     }
 
     #[test]

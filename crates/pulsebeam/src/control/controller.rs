@@ -1010,7 +1010,7 @@ impl ControllerActor {
             update_queued: vec![false; shard_count],
             egress_ready: false,
             updates,
-            lifecycle: TrackLifecycle::new(shard_count),
+            lifecycle: TrackLifecycle::new(),
             command_backlog: CommandBacklog::new(shard_count),
             authorization_expiries: BTreeSet::new(),
             key_registry: None,
@@ -1417,7 +1417,6 @@ impl ControllerActor {
                             command.shard,
                             generation,
                             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-                            None,
                         );
                         self.publish_staged();
                         Ok(binding)
@@ -3349,8 +3348,9 @@ impl ControllerActor {
                 for op in &outcome.operations {
                     let target = match op {
                         TrackLifecycleOperation::Update { shard, .. }
-                        | TrackLifecycleOperation::Plans { shard, .. }
+                        | TrackLifecycleOperation::Plan { shard, .. }
                         | TrackLifecycleOperation::ParticipantEffect { shard, .. } => *shard,
+                        TrackLifecycleOperation::LinkEndpoint(change) => change.shard(),
                         TrackLifecycleOperation::MediaRelation { binding, .. } => {
                             if let Some(touched) = affected.get_mut(binding.destination.index()) {
                                 *touched = true;
@@ -3813,15 +3813,18 @@ impl ControllerActor {
                 } => {
                     self.withdraw_worker_media(outcome.generation, shard, origin, publication);
                 }
-                TrackLifecycleOperation::Update {
-                    shard,
-                    op,
-                    route_scope,
-                } => {
-                    self.stage_update_at(shard, outcome.generation, op, route_scope);
+                TrackLifecycleOperation::LinkEndpoint(change) => {
+                    self.stage_link_endpoint(outcome.generation, change);
                 }
-                TrackLifecycleOperation::Plans { shard, plans } => {
-                    self.stage_plans_at(shard, outcome.generation, plans);
+                TrackLifecycleOperation::Update { shard, op } => {
+                    self.stage_update_at(shard, outcome.generation, op);
+                }
+                TrackLifecycleOperation::Plan {
+                    shard,
+                    update,
+                    feedback,
+                } => {
+                    self.stage_plan_at(shard, outcome.generation, update, feedback);
                 }
                 TrackLifecycleOperation::ParticipantEffect {
                     shard,
@@ -3849,7 +3852,7 @@ impl ControllerActor {
             return;
         };
         if let Some(receiver) = workers.receiver_install(binding) {
-            self.stage_update_at(binding.destination, generation, receiver, None);
+            self.stage_update_at(binding.destination, generation, receiver);
             return;
         }
         self.stage_update_at(
@@ -3860,7 +3863,6 @@ impl ControllerActor {
                 group,
                 control,
             },
-            None,
         );
     }
 
@@ -3897,7 +3899,7 @@ impl ControllerActor {
         };
         if let Some(operation) = operation {
             let generation = self.lifecycle.next_generation();
-            self.stage_update_at(owner, generation, operation, None);
+            self.stage_update_at(owner, generation, operation);
             self.publish_staged();
         }
     }
@@ -3918,13 +3920,11 @@ impl ControllerActor {
                 origin,
                 generation,
                 ShardUpdateOp::RetireWorkerMediaSender(retirement.clone()),
-                None,
             );
             self.stage_update_at(
                 shard,
                 generation,
                 ShardUpdateOp::RetireWorkerMediaReceiver(retirement),
-                None,
             );
         }
     }
@@ -3944,7 +3944,6 @@ impl ControllerActor {
             ready.binding.origin,
             generation,
             crate::shard_update::ShardUpdateOp::SetOrderedWorkerReceiver { ready, enabled },
-            None,
         );
     }
 
@@ -3953,65 +3952,61 @@ impl ControllerActor {
         shard: ShardId,
         generation: u64,
         op: crate::shard_update::ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "an update must target a live shard");
             return;
         };
-        let retired = match &op {
-            crate::shard_update::ShardUpdateOp::RetireRoute { address } => Some(*address),
-            _ => None,
-        };
-        let installed = match &op {
-            crate::shard_update::ShardUpdateOp::InstallRoute { address, action } => {
-                Some((*address, *action))
-            }
-            _ => None,
-        };
         update.stage(generation, op);
-        if let (Some((address, action)), Some(links)) = (installed, self.links.as_mut())
-            && links.network_enabled()
-        {
-            links.install_after(
-                address,
-                action,
-                route_scope,
-                update.stage_cutoff(generation),
-            );
-        }
-        if let (Some(address), Some(links)) = (retired, self.links.as_mut())
-            && links.contains(address)
-        {
-            links.retire_after(address, |bindings, reverse| {
-                if let Some(reverse) = reverse {
-                    update.stage(
-                        generation,
-                        crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-                    );
-                }
-                update.stage_link_cutoff(generation, bindings)
-            });
+        self.mark_update_touched(shard);
+    }
+
+    fn stage_link_endpoint(&mut self, generation: u64, change: super::link::EndpointChange) {
+        use super::link::EndpointChange;
+        use crate::shard_update::ShardUpdateOp;
+        let shard = change.shard();
+        let (Some(links), Some(update)) =
+            (self.links.as_mut(), self.updates.get_mut(shard.index()))
+        else {
+            return;
+        };
+        match change {
+            EndpointChange::Install(endpoint) => {
+                links.register_endpoint(endpoint, |address, action| {
+                    update.stage(generation, ShardUpdateOp::InstallRoute { address, action });
+                    update.stage_cutoff(generation)
+                })
+            }
+            EndpointChange::Withdraw(endpoint) => {
+                links.withdraw_endpoint(endpoint, |address, bindings, reverse| {
+                    update.stage(generation, ShardUpdateOp::RetireRoute { address });
+                    if let Some(reverse) = reverse {
+                        update.stage(generation, ShardUpdateOp::UpdateNetworkReverse(reverse));
+                    }
+                    update.stage_link_cutoff(generation, bindings)
+                })
+            }
         }
         self.mark_update_touched(shard);
     }
 
-    fn stage_plans_at(
+    fn stage_plan_at(
         &mut self,
         shard: ShardId,
         generation: u64,
-        mut plans: Vec<crate::shard_update::TrackPlanUpdate>,
+        mut plan: crate::shard_update::TrackPlanUpdate,
+        feedback: Option<super::link::Endpoint>,
     ) {
         let Some(update) = self.updates.get_mut(shard.index()) else {
             debug_assert!(false, "plans must target a live shard");
             return;
         };
-        if let Some(links) = &mut self.links {
-            for plan in plans.iter_mut().filter_map(|update| update.plan.as_mut()) {
-                plan.compiled_reverse = plan.reverse_route.map(|address| links.compile(address));
-            }
+        if let Some(view) = plan.plan.as_mut() {
+            view.compiled_reverse =
+                feedback.and_then(|target| self.links.as_mut()?.local_feedback(target));
+            view.reverse_route = view.compiled_reverse.as_ref().map(|route| route.address);
         }
-        update.stage_plans(generation, plans);
+        update.stage_plans(generation, vec![plan]);
         self.mark_update_touched(shard);
     }
 
@@ -4028,7 +4023,6 @@ impl ControllerActor {
             shard,
             generation,
             crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-            None,
         );
         if let (Some(update), Some(links)) =
             (self.updates.get_mut(shard.index()), self.links.as_mut())

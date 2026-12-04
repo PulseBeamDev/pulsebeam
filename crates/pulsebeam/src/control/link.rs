@@ -8,8 +8,8 @@ use pulsebeam_link::{BindingId, Destination, LinkControl, NetworkId, PortId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
-use crate::route::NodeRouteAddress;
 use crate::route::fabric::local::Emission;
+use crate::route::{NodeRouteAddress, PackedRoute, RouteId, SlotAllocator};
 use crate::shard::worker::ShardFrame;
 use crate::shard_update::{
     CompiledRoute, NetworkReverseChange, NetworkReverseUpdate, TrackRouteAction,
@@ -48,6 +48,34 @@ pub(super) struct RouteScope {
     pub(super) ingress: Option<NetworkId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Endpoint {
+    pub shard: ShardId,
+    pub room: ProjectRoomKey,
+    pub publication: PublicationKey,
+    pub role: EndpointRole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum EndpointRole {
+    Ingress(NetworkId),
+    Feedback,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EndpointChange {
+    Install(Endpoint),
+    Withdraw(Endpoint),
+}
+
+impl EndpointChange {
+    pub(super) fn shard(self) -> ShardId {
+        match self {
+            Self::Install(endpoint) | Self::Withdraw(endpoint) => endpoint.shard,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ReceiveAction {
     route: TrackRouteAction,
@@ -82,12 +110,14 @@ impl ReceiveBranch {
 enum Retirement {
     Binding(BindingId),
     ReceivePort(BindingId, PortId),
+    Slot(NodeRouteAddress),
 }
 
 impl Retirement {
-    fn binding(&self) -> BindingId {
+    fn binding(&self) -> Option<BindingId> {
         match *self {
-            Self::Binding(binding) | Self::ReceivePort(binding, _) => binding,
+            Self::Binding(binding) | Self::ReceivePort(binding, _) => Some(binding),
+            Self::Slot(_) => None,
         }
     }
 }
@@ -101,6 +131,8 @@ pub(super) struct Links {
     node: Option<RelayNode>,
     ports: Vec<PortId>,
     clock_origin: Instant,
+    slots: Vec<SlotAllocator>,
+    endpoints: HashMap<Endpoint, NodeRouteAddress>,
     routes: HashMap<NodeRouteAddress, (BindingId, CompiledRoute)>,
     feedback_routes: HashMap<(ShardId, PublicationKey), NodeRouteAddress>,
     sends: Vec<SendBranch>,
@@ -124,8 +156,17 @@ impl Links {
             peers: HashMap::new(),
             peer_ids: HashMap::new(),
             node: None,
+            slots: (0..ports.len())
+                .map(|index| {
+                    SlotAllocator::with_max_slots(
+                        ShardId::new(index),
+                        PackedRoute::MAX_SLOT.saturating_add(1),
+                    )
+                })
+                .collect(),
             ports,
             clock_origin,
+            endpoints: HashMap::new(),
             routes: HashMap::new(),
             feedback_routes: HashMap::new(),
             sends: Vec::new(),
@@ -338,10 +379,6 @@ impl Links {
         }
     }
 
-    pub(super) fn network_enabled(&self) -> bool {
-        self.host.is_some() || !self.wan.is_empty()
-    }
-
     pub(super) fn accepts_ownership(&self, peer: NetworkId) -> bool {
         self.peers.contains_key(&peer)
             || self
@@ -411,7 +448,74 @@ impl Links {
         destinations
     }
 
-    pub(super) fn install_after(
+    pub(super) fn register_endpoint(
+        &mut self,
+        endpoint: Endpoint,
+        install: impl FnOnce(NodeRouteAddress, TrackRouteAction) -> oneshot::Receiver<()>,
+    ) {
+        if self.endpoints.contains_key(&endpoint) {
+            return;
+        }
+        let Some(slots) = self.slots.get_mut(endpoint.shard.index()) else {
+            debug_assert!(false, "endpoint must target a Link port");
+            return;
+        };
+        let (slot, epoch) = slots.allocate(Instant::now());
+        let address = NodeRouteAddress::new(RouteId::new(endpoint.shard, slot), epoch);
+        let (action, ingress) = match endpoint.role {
+            EndpointRole::Ingress(peer) => (
+                TrackRouteAction::Forward {
+                    publication_id: endpoint.publication,
+                },
+                Some(peer),
+            ),
+            EndpointRole::Feedback => (
+                TrackRouteAction::Reverse {
+                    publication_id: endpoint.publication,
+                },
+                None,
+            ),
+        };
+        self.endpoints.insert(endpoint, address);
+        self.install_after(
+            address,
+            action,
+            Some(RouteScope {
+                room: endpoint.room,
+                ingress,
+            }),
+            install(address, action),
+        );
+    }
+
+    pub(super) fn local_feedback(&mut self, endpoint: Endpoint) -> Option<CompiledRoute> {
+        if endpoint.role != EndpointRole::Feedback {
+            return None;
+        }
+        let address = *self.endpoints.get(&endpoint)?;
+        Some(self.compile(address))
+    }
+
+    pub(super) fn withdraw_endpoint(
+        &mut self,
+        endpoint: Endpoint,
+        stage: impl FnOnce(
+            NodeRouteAddress,
+            Vec<pulsebeam_link::BindingCutoff>,
+            Option<NetworkReverseUpdate>,
+        ) -> oneshot::Receiver<()>,
+    ) {
+        let Some(address) = self.endpoints.remove(&endpoint) else {
+            return;
+        };
+        self.retire_registration(
+            address,
+            Some(Retirement::Slot(address)),
+            |bindings, reverse| stage(address, bindings, reverse),
+        );
+    }
+
+    fn install_after(
         &mut self,
         address: NodeRouteAddress,
         action: TrackRouteAction,
@@ -514,7 +618,7 @@ impl Links {
         let mut owned = removed.is_some();
         for (bindings, _, _) in &mut self.retirements {
             bindings.retain(|pending| {
-                if pending.binding() == binding {
+                if pending.binding() == Some(binding) {
                     owned = true;
                     false
                 } else {
@@ -530,7 +634,7 @@ impl Links {
         }
     }
 
-    pub(super) fn compile(&mut self, address: NodeRouteAddress) -> CompiledRoute {
+    fn compile(&mut self, address: NodeRouteAddress) -> CompiledRoute {
         if let Some((_, route)) = self.routes.get(&address) {
             return route.clone();
         }
@@ -555,15 +659,29 @@ impl Links {
         route
     }
 
-    pub(super) fn contains(&self, address: NodeRouteAddress) -> bool {
+    #[cfg(test)]
+    fn contains(&self, address: NodeRouteAddress) -> bool {
         self.routes.contains_key(&address)
             || self.installed.contains(&address)
             || self.installations.contains_key(&address)
     }
 
-    pub(super) fn retire_after(
+    #[cfg(test)]
+    fn retire_after(
         &mut self,
         address: NodeRouteAddress,
+        stage: impl FnOnce(
+            Vec<pulsebeam_link::BindingCutoff>,
+            Option<NetworkReverseUpdate>,
+        ) -> oneshot::Receiver<()>,
+    ) {
+        self.retire_registration(address, None, stage);
+    }
+
+    fn retire_registration(
+        &mut self,
+        address: NodeRouteAddress,
+        slot: Option<Retirement>,
         stage: impl FnOnce(
             Vec<pulsebeam_link::BindingCutoff>,
             Option<NetworkReverseUpdate>,
@@ -577,7 +695,7 @@ impl Links {
             }
         }
         self.installations.remove(&address);
-        let mut retirements = Vec::new();
+        let mut retirements: Vec<_> = slot.into_iter().collect();
         let withdrawn = self
             .sends
             .iter()
@@ -609,7 +727,7 @@ impl Links {
                     Retirement::ReceivePort(binding, port) => {
                         self.control.receive_port_cutoff(binding, port)
                     }
-                    Retirement::Binding(_) => None,
+                    Retirement::Binding(_) | Retirement::Slot(_) => None,
                 })
                 .collect();
             self.retirements
@@ -671,6 +789,11 @@ impl Links {
                 for action in bindings {
                     match *action {
                         Retirement::Binding(binding) => self.control.unbind(binding),
+                        Retirement::Slot(address) => {
+                            if let Some(slots) = self.slots.get_mut(address.shard().index()) {
+                                slots.retire_placement(address.route.slot(), address.epoch, now);
+                            }
+                        }
                         Retirement::ReceivePort(binding, port) => {
                             self.control.unbind_receive_port(binding, port);
                             if let Some(branch) = self.receives.get_mut(&binding) {
@@ -850,10 +973,10 @@ mod tests {
         assert!(links.retirements.iter().any(|(bindings, _, _)| {
             bindings
                 .iter()
-                .any(|action| action.binding() == next_binding)
+                .any(|action| action.binding() == Some(next_binding))
                 && bindings
                     .iter()
-                    .any(|action| action.binding() == receive.binding)
+                    .any(|action| action.binding() == Some(receive.binding))
         }));
         assert!(matches!(
             links.bind_reverse(shard, track, replacement, receive.address),
@@ -901,6 +1024,46 @@ mod tests {
         );
         assert!(!links.installed.contains(&address));
         links.close_peer(replacement);
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn link_quarantines_an_endpoint_slot_only_after_its_cutoff() {
+        let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
+        let (port, _frames) = control.create_port().unwrap();
+        let mut links = Links::new(control, vec![port], Instant::now());
+        let endpoint = |name| Endpoint {
+            shard: ShardId::new(0),
+            room: ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),
+            publication: crate::entity::ConnectionId::from_bytes([5; 16])
+                .fixture_publication(crate::entity::TrackKind::Video, name),
+            role: EndpointRole::Feedback,
+        };
+        let register = |links: &mut Links, endpoint| {
+            let (ready, ack) = oneshot::channel();
+            links.register_endpoint(endpoint, |_, _| ack);
+            ready.send(()).unwrap();
+            links.reap();
+            links.endpoints[&endpoint]
+        };
+        let original = endpoint("camera");
+        let initial = register(&mut links, original);
+        let (retired, cutoff) = oneshot::channel();
+        links.withdraw_endpoint(original, |address, _, _| {
+            assert_eq!(address, initial);
+            cutoff
+        });
+        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
+        let premature = register(&mut links, endpoint("screen"));
+        assert_ne!(premature.route.slot(), initial.route.slot());
+
+        retired.send(()).unwrap();
+        links.reap();
+        let early = register(&mut links, endpoint("desk"));
+        assert_ne!(early.route.slot(), initial.route.slot());
+        pulsebeam_runtime::time::advance(crate::route::ROUTE_QUARANTINE).await;
+        let next = register(&mut links, original);
+        assert_eq!(next.route, initial.route);
+        assert_ne!(next.epoch, initial.epoch);
     }
 
     #[test]

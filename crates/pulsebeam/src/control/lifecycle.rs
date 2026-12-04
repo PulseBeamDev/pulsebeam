@@ -9,21 +9,16 @@ use vstd::prelude::*;
 
 use crate::{
     control::{
+        link::{Endpoint, EndpointChange, EndpointRole},
         permissions::{ResourcePermissions, SubscriptionSelector},
         registry::RoomRegistry,
-        topology::{
-            NamedTrack, Subscriber, TrackAncestry, TrackPlacement, TrackPlacementAllocator,
-            TrackTopology,
-        },
+        topology::{NamedTrack, Subscriber, TrackAncestry, TrackTopology},
     },
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     id::ShardId,
     participant::ParticipantEffect,
-    route::{
-        NodeRouteAddress,
-        fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
-    },
-    shard_update::{ReceiverChange, ShardUpdateOp, TrackPlan, TrackPlanUpdate, TrackRouteAction},
+    route::fabric::{RtpSourceEncoding, ShardDataReady, local::Emission},
+    shard_update::{ReceiverChange, ShardUpdateOp, TrackPlan, TrackPlanUpdate},
     track::{Track, TrackSelector},
 };
 
@@ -86,29 +81,11 @@ impl BoundParticipantLocation {
     }
 }
 
-/// Routable placement held for one track on one shard.
-///
-/// Candidate shards reserve a placement before they become active. `resident`
-/// means the shard currently has the track runtime/plan installed.
-/// `route_installed` tracks the route table separately because an origin shard
-/// only needs a route for tracks with a reverse path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct TrackDestination {
-    placement: TrackPlacement,
     resident: bool,
-    route_installed: bool,
+    link_endpoint: Option<Endpoint>,
     worker_interest: Option<ShardId>,
-}
-
-impl TrackDestination {
-    fn reserved(placement: TrackPlacement) -> Self {
-        Self {
-            placement,
-            resident: false,
-            route_installed: false,
-            worker_interest: None,
-        }
-    }
 }
 
 pub(super) enum TrackLifecycleOperation {
@@ -123,14 +100,15 @@ pub(super) enum TrackLifecycleOperation {
         origin: ShardId,
         publication: PublicationKey,
     },
+    LinkEndpoint(EndpointChange),
     Update {
         shard: ShardId,
         op: ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
     },
-    Plans {
+    Plan {
         shard: ShardId,
-        plans: Vec<TrackPlanUpdate>,
+        update: TrackPlanUpdate,
+        feedback: Option<Endpoint>,
     },
     ParticipantEffect {
         shard: ShardId,
@@ -160,37 +138,30 @@ impl TrackLifecycleStager {
     }
 
     fn update(&mut self, shard: ShardId, op: ShardUpdateOp) {
-        self.route_update(shard, op, None);
+        self.operations
+            .push(TrackLifecycleOperation::Update { shard, op });
     }
 
-    fn route_update(
+    fn endpoint(&mut self, change: EndpointChange) {
+        self.operations
+            .push(TrackLifecycleOperation::LinkEndpoint(change));
+    }
+
+    fn plan(
         &mut self,
         shard: ShardId,
-        op: ShardUpdateOp,
-        route_scope: Option<super::link::RouteScope>,
+        publication_id: PublicationKey,
+        plan: Option<TrackPlan>,
+        feedback: Option<Endpoint>,
     ) {
-        self.operations.push(TrackLifecycleOperation::Update {
+        self.operations.push(TrackLifecycleOperation::Plan {
             shard,
-            op,
-            route_scope,
-        });
-    }
-
-    fn plans(&mut self, shard: ShardId, plans: Vec<TrackPlanUpdate>) {
-        if !plans.is_empty() {
-            self.operations
-                .push(TrackLifecycleOperation::Plans { shard, plans });
-        }
-    }
-
-    fn plan(&mut self, shard: ShardId, publication_id: PublicationKey, plan: Option<TrackPlan>) {
-        self.plans(
-            shard,
-            vec![TrackPlanUpdate {
+            update: TrackPlanUpdate {
                 publication_id,
                 plan,
-            }],
-        );
+            },
+            feedback,
+        });
     }
 
     fn participant(&mut self, location: BoundParticipantLocation, effect: ParticipantEffect) {
@@ -260,7 +231,7 @@ struct RuntimePlan {
     receiver_changes: Vec<ReceiverChange>,
     remote_interest: bool,
     wan_transit: bool,
-    reverse: Option<NodeRouteAddress>,
+    feedback: Option<Endpoint>,
 }
 
 #[derive(Clone, Copy)]
@@ -291,7 +262,6 @@ pub(super) struct AcceptedOrderedReadiness {
 
 pub(crate) struct TrackLifecycle {
     topology: TrackTopology,
-    allocator: TrackPlacementAllocator,
     ingress: HashMap<TrackAncestry, pulsebeam_link::NetworkId>,
     transit: HashMap<TrackAncestry, ShardId>,
     routed_ingress: HashMap<TrackAncestry, RoutedIngress>,
@@ -309,10 +279,9 @@ pub(crate) struct TrackLifecycle {
 }
 
 impl TrackLifecycle {
-    pub(crate) fn new(shard_count: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             topology: TrackTopology::default(),
-            allocator: TrackPlacementAllocator::new(shard_count),
             ingress: HashMap::new(),
             transit: HashMap::new(),
             routed_ingress: HashMap::new(),
@@ -660,7 +629,7 @@ impl TrackLifecycle {
         endpoint: EndpointKey,
         publication_id: PublicationKey,
         registry: &RoomRegistry,
-        now: Instant,
+        _now: Instant,
     ) -> Option<TrackLifecycleOutcome> {
         let identity = TrackAncestry {
             room_id: endpoint.room,
@@ -694,7 +663,7 @@ impl TrackLifecycle {
                 Some("unpublished"),
             );
         }
-        self.release_placements(identity, now);
+        self.release_placements(identity);
         Some(stager.finish())
     }
 
@@ -899,7 +868,15 @@ impl TrackLifecycle {
             && self
                 .placements
                 .get(&(identity, shard))
-                .is_some_and(|placement| placement.route_installed)
+                .is_some_and(|destination| {
+                    destination.link_endpoint
+                        == Some(Endpoint {
+                            shard,
+                            room,
+                            publication: track.id(),
+                            role: EndpointRole::Ingress(peer),
+                        })
+                })
     }
 
     pub(crate) fn source_by_address<'a>(
@@ -1298,7 +1275,7 @@ impl TrackLifecycle {
                     Some("connection_ended"),
                 );
             }
-            self.release_placements(identity, now);
+            self.release_placements(identity);
         }
 
         affected.retain(|identity| self.topology.contains(*identity));
@@ -1322,20 +1299,22 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         registry: &RoomRegistry,
-        now: Instant,
+        _now: Instant,
     ) -> TrackLifecycleOutcome {
         let mut stager = TrackLifecycleStager::new(self.next_generation());
         let desired = self.desired_state(identity, registry);
 
         if let Some(origin) = desired.origin {
-            self.ensure_destination(identity, origin.shard, now);
+            self.placements.entry((identity, origin.shard)).or_default();
         }
-        self.reserve_candidate_destinations(identity, &desired, now);
+        for shard in desired.candidate_remote_shards() {
+            self.placements.entry((identity, shard)).or_default();
+        }
 
         self.stage_participant_transitions(identity, &desired, registry, &mut stager);
         self.reconcile_remote_residency(identity, &desired, &mut stager);
         self.stage_active_views(identity, &desired, &mut stager);
-        self.release_unused_destinations(identity, &desired, now);
+        self.release_unused_destinations(identity, &desired);
 
         self.candidates.insert(identity, desired.candidates);
         self.bindings.insert(identity, desired.bindings);
@@ -1388,17 +1367,12 @@ impl TrackLifecycle {
                 .placements
                 .get(&(identity, shard))
                 .expect("committed candidate shard must retain its placement");
-            debug_assert_eq!(
-                destination.placement.publication_id,
-                identity.publication_id
-            );
-            debug_assert_eq!(destination.placement.route.shard(), shard);
             debug_assert!(
                 destination.resident,
                 "candidate runtime must remain resident"
             );
             debug_assert_eq!(
-                destination.route_installed,
+                destination.link_endpoint.is_some(),
                 if Some(shard) == origin {
                     track.requires_reverse_route()
                 } else {
@@ -1514,36 +1488,6 @@ impl TrackLifecycle {
         }
     }
 
-    fn ensure_destination(
-        &mut self,
-        identity: TrackAncestry,
-        shard: ShardId,
-        now: Instant,
-    ) -> TrackDestination {
-        if let Some(destination) = self.placements.get(&(identity, shard)).copied() {
-            return destination;
-        }
-
-        // Track placement is an internal capacity invariant. Supported shard
-        // capacity must be lower than the route space, so exhaustion is not
-        // a recoverable lifecycle state and is asserted inside TrackPlacementAllocator.
-        let placement = self.allocator.allocate(shard, identity, now);
-        let destination = TrackDestination::reserved(placement);
-        self.placements.insert((identity, shard), destination);
-        destination
-    }
-
-    fn reserve_candidate_destinations(
-        &mut self,
-        identity: TrackAncestry,
-        desired: &DesiredTrackState,
-        now: Instant,
-    ) {
-        for shard in desired.candidate_remote_shards() {
-            let _ = self.ensure_destination(identity, shard, now);
-        }
-    }
-
     fn stage_participant_transitions(
         &self,
         identity: TrackAncestry,
@@ -1646,12 +1590,12 @@ impl TrackLifecycle {
             let should_be_resident = candidate_shards.contains(&shard);
             let active = active_shards.contains(&shard);
             if destination.resident && !should_be_resident {
-                self.stage_shard_withdrawal(shard, destination, stager);
+                self.stage_shard_withdrawal(identity, shard, destination, stager);
                 self.clear_destination_state(identity, shard);
                 continue;
             }
             if let Some(origin) = desired.origin {
-                debug_assert!(!destination.route_installed);
+                self.reconcile_link_endpoint(identity, shard, None, stager);
                 if let Some(previous) = destination.worker_interest
                     && (!active || previous != origin.shard)
                 {
@@ -1666,30 +1610,18 @@ impl TrackLifecycle {
                 self.set_worker_interest(identity, shard, active.then_some(origin.shard));
                 continue;
             }
-            if !destination.route_installed && active {
-                stager.route_update(
-                    shard,
-                    ShardUpdateOp::InstallRoute {
-                        address: destination.placement.route,
-                        action: TrackRouteAction::Forward {
-                            publication_id: destination.placement.publication_id,
-                        },
-                    },
-                    Some(super::link::RouteScope {
-                        room: identity.room_id,
-                        ingress: self.ingress.get(&identity).copied(),
-                    }),
-                );
-                self.set_route_installed(identity, shard, true);
-            } else if destination.route_installed && !active {
-                stager.update(
-                    shard,
-                    ShardUpdateOp::RetireRoute {
-                        address: destination.placement.route,
-                    },
-                );
-                self.set_route_installed(identity, shard, false);
-            }
+            let ingress = self.ingress.get(&identity).copied();
+            debug_assert!(
+                ingress.is_some(),
+                "a remote publication has an authorized ingress"
+            );
+            let endpoint = ingress.filter(|_| active).map(|peer| Endpoint {
+                shard,
+                room: identity.room_id,
+                publication: identity.publication_id,
+                role: EndpointRole::Ingress(peer),
+            });
+            self.reconcile_link_endpoint(identity, shard, endpoint, stager);
         }
     }
 
@@ -1705,52 +1637,31 @@ impl TrackLifecycle {
         remote_interest: bool,
         receiver_changes: Vec<ReceiverChange>,
         stager: &mut TrackLifecycleStager,
-    ) -> Option<NodeRouteAddress> {
+    ) -> Option<Endpoint> {
         let placement = self
             .placements
             .get(&(identity, origin.shard))
             .copied()
             .expect("origin placement must exist before staging its track view");
         let origin_was_resident = placement.resident;
-        let reverse = desired
-            .track
-            .requires_reverse_route()
-            .then_some(placement.placement.route);
-
-        if reverse.is_some() {
-            if !placement.route_installed {
-                stager.route_update(
-                    origin.shard,
-                    ShardUpdateOp::InstallRoute {
-                        address: placement.placement.route,
-                        action: TrackRouteAction::Reverse {
-                            publication_id: placement.placement.publication_id,
-                        },
-                    },
-                    Some(super::link::RouteScope {
-                        room: identity.room_id,
-                        ingress: None,
-                    }),
-                );
-                self.set_route_installed(identity, origin.shard, true);
-            }
-        } else {
-            debug_assert!(
-                !placement.route_installed,
-                "origin route must only exist for tracks with a reverse path"
-            );
-        }
+        let feedback = desired.track.requires_reverse_route().then_some(Endpoint {
+            shard: origin.shard,
+            room: identity.room_id,
+            publication: identity.publication_id,
+            role: EndpointRole::Feedback,
+        });
+        self.reconcile_link_endpoint(identity, origin.shard, feedback, stager);
 
         self.stage_runtime_and_plan(
             stager,
             RuntimePlan {
                 shard: origin.shard,
                 origin: origin.connection,
-                publication_id: placement.placement.publication_id,
+                publication_id: identity.publication_id,
                 receiver_changes,
                 remote_interest,
                 wan_transit: false,
-                reverse,
+                feedback,
             },
         );
         self.set_resident(identity, origin.shard, true);
@@ -1763,7 +1674,7 @@ impl TrackLifecycle {
                 },
             );
         }
-        reverse
+        feedback
     }
 
     #[allow(
@@ -1778,7 +1689,7 @@ impl TrackLifecycle {
     ) {
         let active = desired.active_remote_shards();
         let mut receiver_changes = self.receiver_changes(identity, desired);
-        let reverse = desired.origin.and_then(|origin| {
+        let feedback = desired.origin.and_then(|origin| {
             self.stage_origin_view(
                 identity,
                 desired,
@@ -1809,7 +1720,7 @@ impl TrackLifecycle {
                 .copied()
                 .expect("candidate remote shard must have a reserved placement");
             debug_assert_eq!(
-                destination.route_installed || destination.worker_interest.is_some(),
+                destination.link_endpoint.is_some() || destination.worker_interest.is_some(),
                 active.contains(&shard)
             );
 
@@ -1818,11 +1729,11 @@ impl TrackLifecycle {
                 RuntimePlan {
                     shard,
                     origin: desired.track.meta().connection_id,
-                    publication_id: destination.placement.publication_id,
+                    publication_id: identity.publication_id,
                     receiver_changes: receiver_changes.remove(&shard).unwrap_or_default(),
                     remote_interest: false,
                     wan_transit: desired.transit == Some(shard),
-                    reverse,
+                    feedback,
                 },
             );
             self.set_resident(identity, shard, true);
@@ -1832,7 +1743,7 @@ impl TrackLifecycle {
             for (incarnation, encoding, emission) in data.into_iter().chain(rtp.clone()) {
                 let binding = crate::route::fabric::WorkerMediaRelation {
                     destination: shard,
-                    publication: destination.placement.publication_id,
+                    publication: identity.publication_id,
                     origin: origin.shard,
                     incarnation,
                 };
@@ -1905,43 +1816,41 @@ impl TrackLifecycle {
             receiver_changes: runtime.receiver_changes,
             remote_interest: runtime.remote_interest,
             wan_transit: runtime.wan_transit,
-            reverse_route: runtime.reverse,
             ..TrackPlan::default()
         };
-        stager.plan(runtime.shard, runtime.publication_id, Some(plan));
+        stager.plan(
+            runtime.shard,
+            runtime.publication_id,
+            Some(plan),
+            runtime.feedback,
+        );
     }
 
     fn stage_shard_withdrawal(
         &self,
+        identity: TrackAncestry,
         shard: ShardId,
         destination: TrackDestination,
         stager: &mut TrackLifecycleStager,
     ) {
         debug_assert!(destination.resident);
-
-        // Stop publishing the view before retiring anything it references.
-        stager.plan(shard, destination.placement.publication_id, None);
+        stager.plan(shard, identity.publication_id, None, None);
         if let Some(origin) = destination.worker_interest {
             stager
                 .operations
                 .push(TrackLifecycleOperation::WithdrawWorkerMedia {
                     shard,
                     origin,
-                    publication: destination.placement.publication_id,
+                    publication: identity.publication_id,
                 });
         }
-        if destination.route_installed {
-            stager.update(
-                shard,
-                ShardUpdateOp::RetireRoute {
-                    address: destination.placement.route,
-                },
-            );
+        if let Some(endpoint) = destination.link_endpoint {
+            stager.endpoint(EndpointChange::Withdraw(endpoint));
         }
         stager.update(
             shard,
             ShardUpdateOp::RemoveTrackRuntime {
-                publication_id: destination.placement.publication_id,
+                publication_id: identity.publication_id,
             },
         );
     }
@@ -2063,10 +1972,10 @@ impl TrackLifecycle {
 
         for (shard, destination) in placements {
             if destination.resident {
-                self.stage_shard_withdrawal(shard, destination, stager);
+                self.stage_shard_withdrawal(identity, shard, destination, stager);
             } else {
                 debug_assert!(
-                    !destination.route_installed && destination.worker_interest.is_none(),
+                    destination.link_endpoint.is_none() && destination.worker_interest.is_none(),
                     "reserved non-resident destination must not own delivery"
                 );
             }
@@ -2077,7 +1986,6 @@ impl TrackLifecycle {
         &mut self,
         identity: TrackAncestry,
         desired: &DesiredTrackState,
-        now: Instant,
     ) {
         let candidate_shards = desired.candidate_remote_shards();
         let unused = self
@@ -2088,28 +1996,16 @@ impl TrackLifecycle {
 
         for (shard, destination) in unused {
             debug_assert!(!destination.resident);
-            debug_assert!(!destination.route_installed && destination.worker_interest.is_none());
-            let removed = self.placements.remove(&(identity, shard));
-            debug_assert!(removed.is_some());
-            self.allocator.release(destination.placement, now);
+            debug_assert!(
+                destination.link_endpoint.is_none() && destination.worker_interest.is_none()
+            );
+            self.placements.remove(&(identity, shard));
         }
     }
 
-    fn release_placements(&mut self, identity: TrackAncestry, now: Instant) {
-        debug_assert!(
-            !self.topology.contains(identity),
-            "placement release follows committed publication removal"
-        );
-        let placements = self
-            .placements
-            .extract_if(|(held, _), _| *held == identity)
-            .map(|(_, destination)| destination.placement)
-            .collect::<Vec<_>>();
-
-        for placement in placements {
-            self.allocator.release(placement, now);
-        }
-
+    fn release_placements(&mut self, identity: TrackAncestry) {
+        debug_assert!(!self.topology.contains(identity));
+        self.placements.retain(|(held, _), _| *held != identity);
         self.candidates.remove(&identity);
         self.bindings.remove(&identity);
     }
@@ -2135,12 +2031,26 @@ impl TrackLifecycle {
         clippy::expect_used,
         reason = "route state is changed only for a placement reserved by this lifecycle"
     )]
-    fn set_route_installed(&mut self, identity: TrackAncestry, shard: ShardId, installed: bool) {
+    fn reconcile_link_endpoint(
+        &mut self,
+        identity: TrackAncestry,
+        shard: ShardId,
+        endpoint: Option<Endpoint>,
+        stager: &mut TrackLifecycleStager,
+    ) {
         let destination = self
             .placements
             .get_mut(&(identity, shard))
-            .expect("track destination disappeared during reconciliation");
-        destination.route_installed = installed;
+            .expect("the lifecycle has reserved the publication destination");
+        if destination.link_endpoint == endpoint {
+            return;
+        }
+        if let Some(previous) = std::mem::replace(&mut destination.link_endpoint, endpoint) {
+            stager.endpoint(EndpointChange::Withdraw(previous));
+        }
+        if let Some(endpoint) = endpoint {
+            stager.endpoint(EndpointChange::Install(endpoint));
+        }
     }
 
     #[allow(
@@ -2164,7 +2074,7 @@ impl TrackLifecycle {
             .placements
             .get_mut(&(identity, shard))
             .expect("track destination disappeared during reconciliation");
-        *destination = TrackDestination::reserved(destination.placement);
+        *destination = TrackDestination::default();
     }
 
     #[allow(
@@ -2272,12 +2182,12 @@ mod tests {
         }
     }
 
-    fn setup(shards: usize, participants: &[(u8, u8, usize)]) -> (TrackLifecycle, RoomRegistry) {
+    fn setup(_shards: usize, participants: &[(u8, u8, usize)]) -> (TrackLifecycle, RoomRegistry) {
         let mut registry = RoomRegistry::new();
         for (seed, room_seed, shard) in participants {
             register(&mut registry, *seed, room(*room_seed), *shard);
         }
-        (TrackLifecycle::new(shards), registry)
+        (TrackLifecycle::new(), registry)
     }
 
     fn effect_kind(effect: &ParticipantEffect) -> EffectKind {
@@ -2318,21 +2228,15 @@ mod tests {
                         EffectKind::Unpublished => OpKind::Unpublished,
                     });
                 }
-                TrackLifecycleOperation::Plans { plans, .. } => {
-                    for update in plans {
-                        kinds.push(if update.plan.is_some() {
-                            OpKind::PlanSet
-                        } else {
-                            OpKind::PlanClear
-                        });
-                    }
+                TrackLifecycleOperation::Plan { update, .. } => {
+                    kinds.push(if update.plan.is_some() {
+                        OpKind::PlanSet
+                    } else {
+                        OpKind::PlanClear
+                    })
                 }
+                TrackLifecycleOperation::LinkEndpoint(change) => kinds.push(endpoint_kind(*change)),
                 TrackLifecycleOperation::Update { op, .. } => match op {
-                    ShardUpdateOp::InstallRoute { action, .. } => match action {
-                        TrackRouteAction::Forward { .. } => kinds.push(OpKind::InstallForward),
-                        TrackRouteAction::Reverse { .. } => kinds.push(OpKind::InstallReverse),
-                    },
-                    ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
                     _ => {}
@@ -2365,14 +2269,19 @@ mod tests {
                         EffectKind::Unpublished => OpKind::Unpublished,
                     });
                 }
-                TrackLifecycleOperation::Plans { shard: held, plans } if *held == shard => {
-                    for update in plans {
-                        kinds.push(if update.plan.is_some() {
-                            OpKind::PlanSet
-                        } else {
-                            OpKind::PlanClear
-                        });
-                    }
+                TrackLifecycleOperation::Plan {
+                    shard: held,
+                    update,
+                    ..
+                } if *held == shard => {
+                    kinds.push(if update.plan.is_some() {
+                        OpKind::PlanSet
+                    } else {
+                        OpKind::PlanClear
+                    });
+                }
+                TrackLifecycleOperation::LinkEndpoint(change) if change.shard() == shard => {
+                    kinds.push(endpoint_kind(*change))
                 }
                 TrackLifecycleOperation::WithdrawWorkerMedia { shard: held, .. }
                     if *held == shard =>
@@ -2382,11 +2291,6 @@ mod tests {
                 TrackLifecycleOperation::Update {
                     shard: held, op, ..
                 } if *held == shard => match op {
-                    ShardUpdateOp::InstallRoute { action, .. } => match action {
-                        TrackRouteAction::Forward { .. } => kinds.push(OpKind::InstallForward),
-                        TrackRouteAction::Reverse { .. } => kinds.push(OpKind::InstallReverse),
-                    },
-                    ShardUpdateOp::RetireRoute { .. } => kinds.push(OpKind::RetireRoute),
                     ShardUpdateOp::InsertTrackRuntime { .. } => kinds.push(OpKind::InsertRuntime),
                     ShardUpdateOp::RemoveTrackRuntime { .. } => kinds.push(OpKind::RemoveRuntime),
                     _ => {}
@@ -2406,57 +2310,54 @@ mod tests {
             .operations
             .iter()
             .filter_map(|operation| match operation {
-                TrackLifecycleOperation::Plans { shard: held, plans } if *held == shard => Some(
-                    plans
-                        .iter()
-                        .map(|update| (update.publication_id, update.plan.is_some())),
-                ),
+                TrackLifecycleOperation::Plan {
+                    shard: held,
+                    update,
+                    ..
+                } if *held == shard => Some((update.publication_id, update.plan.is_some())),
                 _ => None,
             })
-            .flatten()
             .collect()
     }
 
-    fn forward_install_on(
-        outcome: &TrackLifecycleOutcome,
-        shard: usize,
-    ) -> Option<(NodeRouteAddress, PublicationKey)> {
-        let shard = ShardId::new(shard);
-        outcome
-            .operations
-            .iter()
-            .find_map(|operation| match operation {
-                TrackLifecycleOperation::Update {
-                    shard: held,
-                    op:
-                        ShardUpdateOp::InstallRoute {
-                            address,
-                            action: TrackRouteAction::Forward { publication_id },
-                        },
-                    ..
-                } if *held == shard => Some((*address, *publication_id)),
-                _ => None,
-            })
+    fn endpoint_kind(change: EndpointChange) -> OpKind {
+        match change {
+            EndpointChange::Install(Endpoint {
+                role: EndpointRole::Ingress(_),
+                ..
+            }) => OpKind::InstallForward,
+            EndpointChange::Install(Endpoint {
+                role: EndpointRole::Feedback,
+                ..
+            }) => OpKind::InstallReverse,
+            EndpointChange::Withdraw(_) => OpKind::RetireRoute,
+        }
     }
 
-    fn reverse_install_on(
+    fn forward_install_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Option<Endpoint> {
+        endpoint_install_on(outcome, shard, |role| {
+            matches!(role, EndpointRole::Ingress(_))
+        })
+    }
+
+    fn reverse_install_on(outcome: &TrackLifecycleOutcome, shard: usize) -> Option<Endpoint> {
+        endpoint_install_on(outcome, shard, |role| role == EndpointRole::Feedback)
+    }
+
+    fn endpoint_install_on(
         outcome: &TrackLifecycleOutcome,
         shard: usize,
-    ) -> Option<(NodeRouteAddress, PublicationKey)> {
-        let shard = ShardId::new(shard);
+        role: impl Fn(EndpointRole) -> bool,
+    ) -> Option<Endpoint> {
         outcome
             .operations
             .iter()
             .find_map(|operation| match operation {
-                TrackLifecycleOperation::Update {
-                    shard: held,
-                    op:
-                        ShardUpdateOp::InstallRoute {
-                            address,
-                            action: TrackRouteAction::Reverse { publication_id },
-                        },
-                    ..
-                } if *held == shard => Some((*address, *publication_id)),
+                TrackLifecycleOperation::LinkEndpoint(EndpointChange::Install(endpoint))
+                    if endpoint.shard == ShardId::new(shard) && role(endpoint.role) =>
+                {
+                    Some(*endpoint)
+                }
                 _ => None,
             })
     }
@@ -2539,7 +2440,7 @@ mod tests {
                 lifecycle.topology.contains(*identity),
                 "placements must only be retained for published tracks"
             );
-            if destination.route_installed {
+            if destination.link_endpoint.is_some() {
                 assert!(
                     destination.resident,
                     "installed routes must have a resident runtime"
@@ -2554,7 +2455,7 @@ mod tests {
                     .track(*identity)
                     .expect("placement identity must still resolve to its track");
                 assert_eq!(
-                    destination.route_installed,
+                    destination.link_endpoint.is_some(),
                     track.requires_reverse_route(),
                     "origin route residency must exactly match reverse-route semantics"
                 );
@@ -2571,7 +2472,7 @@ mod tests {
                     destination.resident, has_candidate,
                     "remote runtime residency must exactly match candidate state"
                 );
-                assert!(!destination.route_installed);
+                assert!(destination.link_endpoint.is_none());
                 assert_eq!(
                     destination.worker_interest,
                     has_binding.then_some(origin.shard)
@@ -2607,7 +2508,7 @@ mod tests {
 
     #[test]
     fn generations_are_strictly_monotonic() {
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         assert_eq!(lifecycle.next_generation(), 1);
         assert_eq!(lifecycle.next_generation(), 2);
         assert_eq!(lifecycle.next_generation(), 3);
@@ -2616,16 +2517,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "track lifecycle generation exhausted")]
     fn generation_exhaustion_is_fatal() {
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         lifecycle.generation = u64::MAX;
         let _ = lifecycle.next_generation();
-    }
-
-    #[test]
-    fn stager_does_not_emit_empty_plan_batches() {
-        let mut stager = TrackLifecycleStager::new(7);
-        stager.plans(ShardId::new(0), Vec::new());
-        assert!(stager.finish().operations.is_empty());
     }
 
     #[test]
@@ -2640,10 +2534,7 @@ mod tests {
 
         let origin = destination(&lifecycle, identity, 0);
         assert!(origin.resident);
-        assert_eq!(
-            published_track_id(&outcome),
-            Some(origin.placement.publication_id)
-        );
+        assert_eq!(published_track_id(&outcome), Some(identity.publication_id));
         assert!(operations_on(&outcome, 0).contains(&OpKind::InsertRuntime));
         assert!(operations_on(&outcome, 0).contains(&OpKind::PlanSet));
         assert_internal_invariants(&lifecycle, &registry);
@@ -2758,7 +2649,7 @@ mod tests {
         let upstream = links.reserve_network_id().unwrap();
         let unrelated = links.reserve_network_id().unwrap();
         let registry = RoomRegistry::new();
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         let remote = track(TrackKind::Data, 1, 1, "transit");
         let publication = remote.meta().id;
         let shard = ShardId::new(0);
@@ -2774,12 +2665,17 @@ mod tests {
         let installed = lifecycle
             .set_wan_transit(room(1), publication, upstream, Some(shard), &registry, now)
             .unwrap();
-        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Update {
-            op: ShardUpdateOp::InstallRoute { action: TrackRouteAction::Forward { publication_id }, .. },
-            route_scope: Some(super::super::link::RouteScope { ingress: Some(peer), .. }), ..
-        } if *publication_id == publication && *peer == upstream)));
-        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plans { plans, .. }
-            if plans.iter().any(|update| update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.receiver_changes.is_empty() && plan.wan_transit)))));
+        assert_eq!(
+            forward_install_on(&installed, shard.index()),
+            Some(Endpoint {
+                shard,
+                room: room(1),
+                publication,
+                role: EndpointRole::Ingress(upstream),
+            })
+        );
+        assert!(installed.operations.iter().any(|operation| matches!(operation, TrackLifecycleOperation::Plan { update, .. }
+            if update.publication_id == publication && update.plan.as_ref().is_some_and(|plan| plan.receiver_changes.is_empty() && plan.wan_transit))));
         assert!(!installed.operations.iter().any(|operation| matches!(
             operation,
             TrackLifecycleOperation::ParticipantEffect { .. }
@@ -2811,10 +2707,10 @@ mod tests {
         assert_eq!(effect_kinds(&outcome), vec![EffectKind::CandidateAdded]);
         let remote = destination(&lifecycle, identity, 1);
         assert!(remote.resident);
-        assert!(!remote.route_installed);
+        assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert!(operations_on(&outcome, 1).contains(&OpKind::InsertRuntime));
-        assert!(plan_updates_on(&outcome, 1).contains(&(remote.placement.publication_id, true)));
+        assert!(plan_updates_on(&outcome, 1).contains(&(identity.publication_id, true)));
         assert_eq!(lifecycle.placements.len(), 2);
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -2844,7 +2740,7 @@ mod tests {
         let remote = destination(&lifecycle, identity, 1);
         assert!(remote.resident);
         assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
-        assert!(!remote.route_installed);
+        assert!(remote.link_endpoint.is_none());
         assert!(forward_install_on(&outcome, 1).is_none());
         assert_eq!(
             operations_on(&outcome, 1),
@@ -2852,7 +2748,7 @@ mod tests {
         );
         assert_eq!(
             plan_updates_on(&outcome, 1),
-            vec![(remote.placement.publication_id, true)]
+            vec![(identity.publication_id, true)]
         );
         assert_internal_invariants(&lifecycle, &registry);
     }
@@ -2996,8 +2892,6 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let held = destination(&lifecycle, identity, 1).placement;
-
         let outcome = lifecycle.deactivate(
             room(1),
             participant(1),
@@ -3008,9 +2902,9 @@ mod tests {
         );
 
         let remote = destination(&lifecycle, identity, 1);
-        assert_eq!(remote.placement, held);
         assert!(remote.resident);
-        assert!(!remote.route_installed);
+        assert!(remote.link_endpoint.is_none());
+        assert!(remote.worker_interest.is_none());
         assert!(lifecycle.candidates[&identity].contains(&endpoint(2, 1).into()));
         assert!(!lifecycle.bindings[&identity].contains(&endpoint(2, 1).into()));
         assert_eq!(
@@ -3174,9 +3068,7 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let remote_track_id = destination(&lifecycle, identity, 1)
-            .placement
-            .publication_id;
+        let remote_track_id = identity.publication_id;
 
         let outcome = lifecycle
             .unsubscribe(
@@ -3362,7 +3254,6 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let first = destination(&lifecycle, identity, 1).placement;
         let _ = lifecycle.subscribe(
             room(1),
             participant(3),
@@ -3371,9 +3262,7 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let second = destination(&lifecycle, identity, 1).placement;
-
-        assert_eq!(first, second);
+        assert!(destination(&lifecycle, identity, 1).resident);
         assert_eq!(lifecycle.placements.len(), 2);
 
         let first_remove = lifecycle
@@ -3647,7 +3536,7 @@ mod tests {
         let mut control = LinkControl::<()>::new(|| LinkTime::from_nanos(0)).unwrap();
         let peer = control.reserve_network_id().unwrap();
         let now = Instant::now();
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         lifecycle
             .reconcile_routed_ingress(
                 track.clone(),
@@ -3758,7 +3647,7 @@ mod tests {
         };
         let first = publication(1);
         let second = publication(2);
-        let mut lifecycle = TrackLifecycle::new(1);
+        let mut lifecycle = TrackLifecycle::new();
         lifecycle.publish(first, &registry, Instant::now()).unwrap();
         for index in 0..65_u32 {
             let external = ParticipantId::new(&format!("other-{index}")).unwrap();
@@ -4008,7 +3897,7 @@ mod tests {
         let mut registry = RoomRegistry::new();
         register(&mut registry, 1, room(1), 0);
         registry.add_participant(participant(2), room(1).room, ShardId::new(1), None);
-        let mut lifecycle = TrackLifecycle::new(2);
+        let mut lifecycle = TrackLifecycle::new();
         let (identity, _) = publish_audio(&mut lifecycle, &registry, 1, 1);
 
         let outcome = lifecycle
@@ -4055,7 +3944,7 @@ mod tests {
                 requires_reverse,
                 "reverse-route installation must match track semantics for {kind:?}"
             );
-            assert_eq!(origin.route_installed, requires_reverse);
+            assert_eq!(origin.link_endpoint.is_some(), requires_reverse);
             let published_version = lifecycle.catalog_version();
             assert_eq!(published_version, version_before + 1);
 
@@ -4131,7 +4020,7 @@ mod tests {
         assert!(candidate_removed < unpublished);
         assert!(unpublished < plan_clear);
         assert!(plan_clear < runtime_remove);
-        if origin.route_installed {
+        if origin.link_endpoint.is_some() {
             let retire = origin_ops
                 .iter()
                 .position(|kind| *kind == OpKind::RetireRoute)
@@ -4486,10 +4375,6 @@ mod tests {
             );
         }
 
-        let placements = [
-            destination(&lifecycle, identity, 1).placement,
-            destination(&lifecycle, identity, 2).placement,
-        ];
         let mut active = HashSet::<ParticipantId>::new();
         let mut state = 0x9e37_79b9_u32;
 
@@ -4537,14 +4422,6 @@ mod tests {
                     }))
                     .collect::<HashSet<_>>()
             );
-            assert_eq!(
-                destination(&lifecycle, identity, 1).placement,
-                placements[0]
-            );
-            assert_eq!(
-                destination(&lifecycle, identity, 2).placement,
-                placements[1]
-            );
 
             for shard in [1_usize, 2] {
                 let shard_active = (2_u8..=5).any(|candidate| {
@@ -4553,7 +4430,7 @@ mod tests {
                 });
                 let destination = destination(&lifecycle, identity, shard);
                 assert!(destination.resident);
-                assert!(!destination.route_installed);
+                assert!(destination.link_endpoint.is_none());
                 assert_eq!(
                     destination.worker_interest,
                     shard_active.then_some(ShardId::new(0))
@@ -4575,7 +4452,6 @@ mod tests {
             &registry,
             Instant::now(),
         );
-        let placement = destination(&lifecycle, identity, 1).placement;
 
         for _ in 0..1_000 {
             let activate = lifecycle.activate(
@@ -4587,7 +4463,7 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(effect_kinds(&activate), vec![EffectKind::Subscribed]);
-            assert_eq!(destination(&lifecycle, identity, 1).placement, placement);
+            assert!(destination(&lifecycle, identity, 1).resident);
             assert_internal_invariants(&lifecycle, &registry);
 
             let deactivate = lifecycle.deactivate(
@@ -4599,7 +4475,7 @@ mod tests {
                 Instant::now(),
             );
             assert_eq!(effect_kinds(&deactivate), vec![EffectKind::Unsubscribed]);
-            assert_eq!(destination(&lifecycle, identity, 1).placement, placement);
+            assert!(destination(&lifecycle, identity, 1).resident);
             assert_internal_invariants(&lifecycle, &registry);
         }
     }
@@ -4624,7 +4500,7 @@ mod tests {
             let shard = usize::from(subscriber - 1);
             let remote = destination(&lifecycle, identity, shard);
             assert_eq!(remote.worker_interest, Some(ShardId::new(0)));
-            assert!(!remote.route_installed);
+            assert!(remote.link_endpoint.is_none());
             assert!(forward_install_on(&outcome, shard).is_none());
             assert_internal_invariants(&lifecycle, &registry);
         }
@@ -4685,7 +4561,6 @@ mod tests {
             )
             .pop()
             .unwrap();
-        let remote = destination(&lifecycle, identity, 1);
         let effect_track_id = outcome
             .operations
             .iter()
@@ -4698,12 +4573,10 @@ mod tests {
                 _ => None,
             });
 
-        assert_eq!(effect_track_id, Some(remote.placement.publication_id));
+        assert_eq!(effect_track_id, Some(identity.publication_id));
         assert_eq!(
-            remote.placement.publication_id,
-            destination(&lifecycle, identity, 0)
-                .placement
-                .publication_id
+            plan_updates_on(&outcome, 1),
+            vec![(identity.publication_id, true)]
         );
     }
 

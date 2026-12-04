@@ -482,7 +482,6 @@ impl ControllerActor {
                     shard,
                     generation,
                     crate::shard_update::ShardUpdateOp::UpdateNetworkReverse(reverse),
-                    None,
                 );
             }
             self.publish_staged();
