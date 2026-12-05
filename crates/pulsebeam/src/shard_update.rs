@@ -5,9 +5,8 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::NodeRouteAddress;
 use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
-use crate::shard::worker::RtcPredecessor;
+use crate::route::{NodeRouteAddress, TransportCutoffTarget};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
@@ -160,8 +159,8 @@ impl RetireWorkerMedia {
 
 #[derive(Debug)]
 pub(crate) struct TransportCutoff {
-    pub target: RtcPredecessor,
-    pub applied: oneshot::Sender<RtcPredecessor>,
+    pub target: TransportCutoffTarget,
+    pub applied: oneshot::Sender<TransportCutoffTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -262,7 +261,7 @@ pub(crate) struct ShardUpdate {
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub ordered_receivers: Vec<OrderedReceiverChange>,
-    pub participant_retirements: Vec<RtcPredecessor>,
+    pub participant_retirements: Vec<TransportCutoffTarget>,
     pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
@@ -393,8 +392,8 @@ impl ShardUpdateWriter {
     pub(crate) fn stage_transport_cutoff(
         &mut self,
         generation: u64,
-        target: RtcPredecessor,
-    ) -> oneshot::Receiver<RtcPredecessor> {
+        target: TransportCutoffTarget,
+    ) -> oneshot::Receiver<TransportCutoffTarget> {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
@@ -607,7 +606,11 @@ impl ShardUpdateWriter {
         commit.worker_media_retirements.push(retirement);
     }
 
-    pub(crate) fn stage_participant_retirement(&mut self, generation: u64, target: RtcPredecessor) {
+    pub(crate) fn stage_participant_retirement(
+        &mut self,
+        generation: u64,
+        target: TransportCutoffTarget,
+    ) {
         let commit = self
             .staged
             .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));

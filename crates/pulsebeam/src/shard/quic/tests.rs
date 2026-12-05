@@ -150,7 +150,7 @@ async fn check_exact_quic_retirement() {
     quic.connections.insert(connection, handle);
     assert!(quic.protected.is_empty());
 
-    let target = crate::shard::worker::RtcPredecessor {
+    let target = crate::route::TransportCutoffTarget {
         connection,
         transport,
     };

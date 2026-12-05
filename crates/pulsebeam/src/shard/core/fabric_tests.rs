@@ -3267,7 +3267,7 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
         .unwrap();
     assert!(
         execution
-            .retire_participant(RtcPredecessor {
+            .retire_participant(TransportCutoffTarget {
                 connection: publisher_id,
                 transport: publisher_address,
             })

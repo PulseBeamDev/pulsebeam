@@ -6,12 +6,12 @@ use slotmap::SecondaryMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 
-use crate::route::NodeTransportAddress;
 #[cfg(test)]
 use crate::route::fabric::local::OwnedPacket;
 #[cfg(test)]
 use crate::route::fabric::local::PacketView;
 use crate::route::fabric::local::{Emission, Offers, Rejection};
+use crate::route::{NodeTransportAddress, TransportCutoffTarget};
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
 use crate::{clock::WallAnchor, native_quic::fabric::ReaderGrant};
 use crate::{
@@ -36,10 +36,7 @@ use crate::{
     },
 };
 
-use super::{
-    rtc_install,
-    worker::{RtcPredecessor, ShardEvent},
-};
+use super::{rtc_install, worker::ShardEvent};
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcRegistration,
@@ -3534,8 +3531,11 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn retire_participant(&mut self, target: RtcPredecessor) -> InlineRtcRetirement {
-        let RtcPredecessor {
+    pub(super) fn retire_participant(
+        &mut self,
+        target: TransportCutoffTarget,
+    ) -> InlineRtcRetirement {
+        let TransportCutoffTarget {
             connection,
             transport,
         } = target;
@@ -3705,7 +3705,7 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn transport_cutoff_applied(&self, target: RtcPredecessor) -> bool {
+    pub(super) fn transport_cutoff_applied(&self, target: TransportCutoffTarget) -> bool {
         !self
             .registry
             .holds_transport(target.connection, target.transport)
@@ -8708,7 +8708,7 @@ mod wrong_owner_tests {
         assert_eq!(prepared.try_recv(), Ok(true));
         writer.stage_participant_retirement(
             1,
-            RtcPredecessor {
+            TransportCutoffTarget {
                 connection: previous,
                 transport: address,
             },
@@ -8967,7 +8967,7 @@ mod wrong_owner_tests {
 
             writer.stage_participant_retirement(
                 2,
-                RtcPredecessor {
+                TransportCutoffTarget {
                     connection: old_id,
                     transport: NodeTransportAddress::new(old_address.route, 2),
                 },
@@ -8983,14 +8983,14 @@ mod wrong_owner_tests {
             writer.stage_receiver_updates(3, vec![ReceiverUpdate::withdraw(source, [old_id])]);
             writer.stage_participant_retirement(
                 3,
-                RtcPredecessor {
+                TransportCutoffTarget {
                     connection: rejected_id,
                     transport: rejected_address,
                 },
             );
             writer.stage_participant_retirement(
                 3,
-                RtcPredecessor {
+                TransportCutoffTarget {
                     connection: old_id,
                     transport: old_address,
                 },
@@ -9065,7 +9065,7 @@ mod wrong_owner_tests {
 
             writer.stage_participant_retirement(
                 4,
-                RtcPredecessor {
+                TransportCutoffTarget {
                     connection: old_id,
                     transport: old_address,
                 },
@@ -9250,11 +9250,11 @@ mod wrong_owner_tests {
         let (connection, handle, _) =
             super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
-        let target = RtcPredecessor {
+        let target = TransportCutoffTarget {
             connection,
             transport,
         };
-        let wrong_owner = RtcPredecessor {
+        let wrong_owner = TransportCutoffTarget {
             connection: crate::entity::ConnectionId::new(),
             transport,
         };

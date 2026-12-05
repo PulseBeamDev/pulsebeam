@@ -483,7 +483,7 @@ mod tests {
                 let (second, stopped_second) = WriterRetirement::fixture();
                 let (reply, mut result) = oneshot::channel();
                 let (applied, mut retired) = oneshot::channel();
-                let target = super::super::worker::RtcPredecessor {
+                let target = crate::route::TransportCutoffTarget {
                     connection: ConnectionId::new(),
                     transport: crate::route::NodeTransportAddress::new(
                         crate::route::TransportRoute::new(crate::id::ShardId::new(0), 1),

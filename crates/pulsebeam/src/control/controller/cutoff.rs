@@ -7,8 +7,8 @@ use super::{
 use crate::{
     id::ShardId,
     log,
+    route::TransportCutoffTarget,
     route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff, WorkerMediaOwner},
-    shard::worker::RtcPredecessor,
     shard_update::{PublicationResidence, ShardUpdate, ShardUpdateWriter},
 };
 use ack::AckSlot;
@@ -63,8 +63,8 @@ struct ShardCutoffKey {
 
 enum OwnerReceipt {
     Transport {
-        target: RtcPredecessor,
-        applied: oneshot::Receiver<RtcPredecessor>,
+        target: TransportCutoffTarget,
+        applied: oneshot::Receiver<TransportCutoffTarget>,
     },
     DependentShard(oneshot::Receiver<()>),
 }
@@ -79,7 +79,7 @@ impl AppliedReceipt {
         let incarnation = key.stamp.incarnation;
         let generation = key.stamp.generation;
         let owner = if key.shard == incarnation.transport.shard() {
-            let target = RtcPredecessor {
+            let target = TransportCutoffTarget {
                 connection: incarnation.connection,
                 transport: incarnation.transport,
             };

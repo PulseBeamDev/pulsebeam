@@ -10,11 +10,11 @@ use pulsebeam_runtime::sync::oneshot;
 use super::cutoff::HolderProofs;
 use crate::{
     entity::{ConnectionId, EndpointKey},
-    shard::worker::RtcPredecessor,
+    route::TransportCutoffTarget,
 };
 
 pub(super) struct Submission {
-    pub(super) predecessor: Option<RtcPredecessor>,
+    pub(super) predecessor: Option<TransportCutoffTarget>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,25 +25,25 @@ pub(super) enum LocalCutoffResult {
 }
 
 struct RetiringPredecessor {
-    target: RtcPredecessor,
+    target: TransportCutoffTarget,
     failed: bool,
 }
 
 struct LocalCutoff {
     endpoint: Option<EndpointKey>,
-    target: RtcPredecessor,
-    applied: oneshot::Receiver<RtcPredecessor>,
+    target: TransportCutoffTarget,
+    applied: oneshot::Receiver<TransportCutoffTarget>,
     holders: Option<HolderProofs>,
 }
 
 struct DrainingTransport {
     endpoint: Option<EndpointKey>,
-    target: RtcPredecessor,
+    target: TransportCutoffTarget,
     holders: HolderProofs,
 }
 
 pub(super) struct RetiringTransports {
-    reserved: HashSet<RtcPredecessor>,
+    reserved: HashSet<TransportCutoffTarget>,
     // Only the withdrawn tail of an endpoint, never its logical incumbent.
     withdrawn: HashMap<EndpointKey, arrayvec::ArrayVec<RetiringPredecessor, 2>>,
     local_cutoffs: Vec<VecDeque<LocalCutoff>>,
@@ -60,7 +60,7 @@ impl RetiringTransports {
         }
     }
 
-    pub(super) fn retain(&mut self, target: RtcPredecessor) {
+    pub(super) fn retain(&mut self, target: TransportCutoffTarget) {
         self.reserved.insert(target);
     }
 
@@ -68,11 +68,11 @@ impl RetiringTransports {
         self.reserved.len()
     }
 
-    pub(super) fn release(&mut self, target: RtcPredecessor) -> bool {
+    pub(super) fn release(&mut self, target: TransportCutoffTarget) -> bool {
         self.reserved.remove(&target)
     }
 
-    pub(super) fn withdraw(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
+    pub(super) fn withdraw(&mut self, endpoint: EndpointKey, target: TransportCutoffTarget) {
         let tail = self.withdrawn.entry(endpoint).or_default();
         if !tail.iter().any(|prior| prior.target == target)
             && tail
@@ -86,7 +86,7 @@ impl RetiringTransports {
         }
     }
 
-    pub(super) fn contains(&self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+    pub(super) fn contains(&self, endpoint: EndpointKey, target: TransportCutoffTarget) -> bool {
         self.withdrawn
             .get(&endpoint)
             .is_some_and(|tail| tail.iter().any(|prior| prior.target == target))
@@ -95,7 +95,7 @@ impl RetiringTransports {
     pub(super) fn submission(
         &self,
         endpoint: EndpointKey,
-        incumbent: Option<RtcPredecessor>,
+        incumbent: Option<TransportCutoffTarget>,
     ) -> Result<Option<Submission>, super::ControllerError> {
         let tail = self
             .withdrawn
@@ -113,7 +113,7 @@ impl RetiringTransports {
         Ok(Some(Submission { predecessor }))
     }
 
-    pub(super) fn reject(&mut self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+    pub(super) fn reject(&mut self, endpoint: EndpointKey, target: TransportCutoffTarget) -> bool {
         let Some(prior) = self
             .withdrawn
             .get_mut(&endpoint)
@@ -124,7 +124,11 @@ impl RetiringTransports {
         !std::mem::replace(&mut prior.failed, true)
     }
 
-    pub(super) fn complete(&mut self, endpoint: EndpointKey, target: RtcPredecessor) -> bool {
+    pub(super) fn complete(
+        &mut self,
+        endpoint: EndpointKey,
+        target: TransportCutoffTarget,
+    ) -> bool {
         let std::collections::hash_map::Entry::Occupied(mut entry) = self.withdrawn.entry(endpoint)
         else {
             return false;
@@ -143,8 +147,8 @@ impl RetiringTransports {
     pub(super) fn expect_local_cutoff(
         &mut self,
         endpoint: Option<EndpointKey>,
-        target: RtcPredecessor,
-        applied: oneshot::Receiver<RtcPredecessor>,
+        target: TransportCutoffTarget,
+        applied: oneshot::Receiver<TransportCutoffTarget>,
         holders: Option<HolderProofs>,
     ) {
         let Some(queue) = self.local_cutoffs.get_mut(target.transport.shard().index()) else {
@@ -161,7 +165,11 @@ impl RetiringTransports {
     pub(super) fn next_local_cutoff(
         &mut self,
         mut cx: Option<&mut Context<'_>>,
-    ) -> Option<(Option<EndpointKey>, RtcPredecessor, LocalCutoffResult)> {
+    ) -> Option<(
+        Option<EndpointKey>,
+        TransportCutoffTarget,
+        LocalCutoffResult,
+    )> {
         // Lifecycle cutoffs on each writer complete in generation order.
         for queue in &mut self.local_cutoffs {
             let Some(next) = queue.front_mut() else {
@@ -208,7 +216,7 @@ impl RetiringTransports {
     pub(super) fn confirm_holders(
         &mut self,
         connection: ConnectionId,
-    ) -> Option<(Option<EndpointKey>, RtcPredecessor)> {
+    ) -> Option<(Option<EndpointKey>, TransportCutoffTarget)> {
         let std::collections::hash_map::Entry::Occupied(entry) = self.draining.entry(connection)
         else {
             return None;
@@ -238,11 +246,11 @@ mod tests {
             participant: fixture_participant_id(),
         };
         let shard = ShardId::new(0);
-        let first = RtcPredecessor {
+        let first = TransportCutoffTarget {
             connection: ConnectionId::new(),
             transport: NodeTransportAddress::new(TransportRoute::new(shard, 1), 1),
         };
-        let second = RtcPredecessor {
+        let second = TransportCutoffTarget {
             connection: ConnectionId::new(),
             transport: NodeTransportAddress::new(TransportRoute::new(shard, 2), 1),
         };
@@ -271,7 +279,7 @@ mod tests {
             Some(HolderProofs::default()),
         );
         respond
-            .send(RtcPredecessor {
+            .send(TransportCutoffTarget {
                 transport: NodeTransportAddress::new(second.transport.route, 2),
                 ..second
             })

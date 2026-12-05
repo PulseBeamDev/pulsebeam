@@ -130,12 +130,6 @@ pub(crate) enum ShardError {
     ManagerDisconnected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RtcPredecessor {
-    pub(crate) connection: crate::entity::ConnectionId,
-    pub(crate) transport: crate::route::NodeTransportAddress,
-}
-
 pub(crate) struct RenewalToken(pub(crate) String);
 
 impl std::fmt::Debug for RenewalToken {

@@ -266,6 +266,12 @@ impl std::fmt::Display for NodeTransportAddress {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TransportCutoffTarget {
+    pub(crate) connection: crate::entity::ConnectionId,
+    pub(crate) transport: NodeTransportAddress,
+}
+
 #[derive(Debug)]
 struct RouteRuntimeEntry {
     epoch: u16,

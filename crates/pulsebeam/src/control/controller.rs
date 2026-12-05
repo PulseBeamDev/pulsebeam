@@ -41,9 +41,10 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
     id::ShardId,
     log::{self, ConnectionEnd},
+    route::TransportCutoffTarget,
     shard::{
         rtc_install,
-        worker::{RtcPredecessor, ShardEvent, ShardEventMessage},
+        worker::{ShardEvent, ShardEventMessage},
     },
 };
 use pulsebeam_core::auth::{
@@ -742,7 +743,7 @@ impl RtcInstall {
 
 struct RtcPredecessorBarrier {
     endpoint: EndpointKey,
-    target: RtcPredecessor,
+    target: TransportCutoffTarget,
     drained: Option<bool>,
     phase: RtcReplacementPhase,
 }
@@ -889,7 +890,8 @@ pub struct ControllerActor<'fabric> {
     steering: Option<Box<dyn Steering>>,
     max_connections: Option<std::num::NonZeroUsize>,
     materializations: VecDeque<MaterializationWork>,
-    rtc_settlements: std::collections::HashMap<EndpointKey, oneshot::Receiver<RtcPredecessor>>,
+    rtc_settlements:
+        std::collections::HashMap<EndpointKey, oneshot::Receiver<TransportCutoffTarget>>,
     retiring_transports: transport_retirement::RetiringTransports,
     ordered_holders: ordered_retirement::OrderedReceiverHolds,
     publication_holders: publication_retirement::PublicationHolders,
@@ -2009,7 +2011,7 @@ impl<'fabric> ControllerActor<'fabric> {
         }
         let submission = if let Some(endpoint) = pending.endpoint() {
             let incumbent = self.core.registry.get_endpoint(endpoint).and_then(|meta| {
-                Some(RtcPredecessor {
+                Some(TransportCutoffTarget {
                     connection: meta.connection_id,
                     transport: meta.transport?,
                 })
@@ -2627,7 +2629,7 @@ impl<'fabric> ControllerActor<'fabric> {
         let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             pulsebeam_runtime::fatal!("materialization cleanup has no owning shard");
         };
-        let target = RtcPredecessor {
+        let target = TransportCutoffTarget {
             connection,
             transport,
         };
@@ -3036,7 +3038,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 if let Some(endpoint) = endpoint {
                     self.complete_transport_retirement(
                         endpoint,
-                        RtcPredecessor {
+                        TransportCutoffTarget {
                             connection: incarnation.connection,
                             transport: incarnation.transport,
                         },
@@ -3050,7 +3052,7 @@ impl<'fabric> ControllerActor<'fabric> {
             {
                 self.observe_local_transport_cutoff(
                     Some(endpoint),
-                    RtcPredecessor {
+                    TransportCutoffTarget {
                         connection: retiring.connection,
                         transport: retiring.transport,
                     },
@@ -3326,7 +3328,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 pending.saturating_mul(
                     std::mem::size_of::<crate::shard_update::ShardUpdate>()
                         .saturating_add(std::mem::size_of::<NativeCutoffReceipt>().saturating_add(
-                            std::mem::size_of::<oneshot::Receiver<RtcPredecessor>>(),
+                            std::mem::size_of::<oneshot::Receiver<TransportCutoffTarget>>(),
                         ))
                         .saturating_add(std::mem::size_of::<MaterializationCutoffs>()),
                 ),
@@ -4830,7 +4832,7 @@ impl ControllerActor<'_> {
                 address: transport,
                 connection: meta.connection_id,
             });
-            let target = RtcPredecessor {
+            let target = TransportCutoffTarget {
                 connection: meta.connection_id,
                 transport,
             };
@@ -4936,7 +4938,7 @@ impl ControllerActor<'_> {
             connection: meta.connection_id,
             transport: address,
         };
-        let target = RtcPredecessor {
+        let target = TransportCutoffTarget {
             connection: incarnation.connection,
             transport: address,
         };
@@ -4974,7 +4976,7 @@ impl ControllerActor<'_> {
     fn observe_local_transport_cutoff(
         &mut self,
         endpoint: Option<EndpointKey>,
-        target: RtcPredecessor,
+        target: TransportCutoffTarget,
         result: transport_retirement::LocalCutoffResult,
     ) {
         use transport_retirement::LocalCutoffResult;
@@ -4994,7 +4996,7 @@ impl ControllerActor<'_> {
     fn complete_local_transport_cutoff(
         &mut self,
         endpoint: Option<EndpointKey>,
-        target: RtcPredecessor,
+        target: TransportCutoffTarget,
     ) {
         if let Some(endpoint) = endpoint {
             self.complete_transport_retirement(endpoint, target);
@@ -5003,14 +5005,18 @@ impl ControllerActor<'_> {
         }
     }
 
-    fn complete_transport_retirement(&mut self, endpoint: EndpointKey, target: RtcPredecessor) {
+    fn complete_transport_retirement(
+        &mut self,
+        endpoint: EndpointKey,
+        target: TransportCutoffTarget,
+    ) {
         if self.retiring_transports.complete(endpoint, target) {
             self.release_retiring_transport(target);
             self.observe_rtc_predecessor(endpoint, target, true);
         }
     }
 
-    fn release_retiring_transport(&mut self, target: RtcPredecessor) {
+    fn release_retiring_transport(&mut self, target: TransportCutoffTarget) {
         if self.retiring_transports.release(target) {
             self.core
                 .release_transport(target.transport, Instant::now());
@@ -5020,7 +5026,7 @@ impl ControllerActor<'_> {
     fn observe_rtc_predecessor(
         &mut self,
         endpoint: EndpointKey,
-        target: RtcPredecessor,
+        target: TransportCutoffTarget,
         drained: bool,
     ) {
         for work in &mut self.materializations {
@@ -6204,7 +6210,7 @@ mod replacement_tests {
                 room: ProjectRoomKey::fixture(room),
                 participant,
             };
-            let retired = RtcPredecessor {
+            let retired = TransportCutoffTarget {
                 connection: old,
                 transport,
             };
@@ -6777,7 +6783,7 @@ mod replacement_tests {
             let (_, alias, mut response) = start(&mut actor, second);
             // The offer reaches the resident before it applies the old removal.
             let offer = resident.take_rtc().unwrap();
-            let retired = RtcPredecessor {
+            let retired = TransportCutoffTarget {
                 connection: first,
                 transport: first_address,
             };
@@ -7079,7 +7085,7 @@ mod replacement_tests {
             crate::route::TransportRoute::new(ShardId::new(1), 8),
             1,
         );
-        let old_target = RtcPredecessor {
+        let old_target = TransportCutoffTarget {
             connection: connection_id(2),
             transport: old_address,
         };
@@ -7327,7 +7333,7 @@ mod replacement_tests {
         cutoffs.push(done);
         actor.cleanup_materialization(incarnation, shard, cutoffs, None);
         let cutoff = updates.try_recv().unwrap();
-        let target = RtcPredecessor {
+        let target = TransportCutoffTarget {
             connection: incarnation.connection,
             transport: incarnation.transport,
         };
@@ -7338,7 +7344,7 @@ mod replacement_tests {
             assert_eq!(receipt.target, target);
             receipt
                 .applied
-                .send(RtcPredecessor {
+                .send(TransportCutoffTarget {
                     connection: incarnation.connection,
                     transport: NodeTransportAddress::new(incarnation.transport.route, 2),
                 })
@@ -7349,7 +7355,7 @@ mod replacement_tests {
             actor.retiring_transports.next_local_cutoff(None),
             Some((
                 None,
-                RtcPredecessor {
+                TransportCutoffTarget {
                     connection: incarnation.connection,
                     transport: incarnation.transport,
                 },
