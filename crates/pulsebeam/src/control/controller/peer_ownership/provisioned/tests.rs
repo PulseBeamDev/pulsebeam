@@ -8,11 +8,10 @@ use crate::{
     id::ShardId,
     link::wan_host::SendFixture,
     route::fabric::{
-        CompiledPublisherSend, LiveNextHop,
+        CompiledPublisherSend, LiveNextHop, PublisherAnchor,
         local::{Emission, RepairFragment, RepairRequest},
         relay::{PeerRepairLookup, PublisherRepairLookup},
     },
-    shard_update::PublisherAnchor,
 };
 
 use super::{fabric_data::*, *};

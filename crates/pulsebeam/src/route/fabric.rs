@@ -175,6 +175,42 @@ pub(crate) struct DataPublisher {
     pub incarnation: NonZeroU64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherAnchor {
+    pub publication: crate::entity::PublicationKey,
+    pub connection: crate::entity::ConnectionId,
+    pub incarnation: NonZeroU64,
+    pub emission: local::Emission,
+}
+
+impl PublisherAnchor {
+    pub(crate) fn data_publisher(self) -> Option<DataPublisher> {
+        (self.emission == local::Emission::DATA).then_some(DataPublisher {
+            publication: self.publication,
+            connection: self.connection,
+            incarnation: self.incarnation,
+        })
+    }
+}
+
+impl From<DataPublisher> for PublisherAnchor {
+    fn from(publisher: DataPublisher) -> Self {
+        Self {
+            publication: publisher.publication,
+            connection: publisher.connection,
+            incarnation: publisher.incarnation,
+            emission: local::Emission::DATA,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherPosition {
+    pub sequence: u64,
+    pub timing: Option<pulsebeam_clock::domain::Projection>,
+    pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
+}
+
 pub(crate) use pulsebeam_fabric::wan::NetworkPacket;
 pub(crate) type LiveNetworkChild = pulsebeam_fabric::wan::LiveNetworkChild<NodeRouteAddress>;
 
@@ -189,7 +225,7 @@ pub(crate) use pulsebeam_fabric::wan::relay::LiveNextHop;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPublisherSend {
-    pub publisher: crate::shard_update::PublisherAnchor,
+    pub publisher: PublisherAnchor,
     pub shard: crate::id::ShardId,
     pub next: LiveNextHop,
     pub tx: crate::link::wan_host::WanTx,
@@ -214,7 +250,7 @@ pub(crate) type PublisherExpectationStep = expectation::Step<CompiledPublisherSe
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublisherInterest {
     pub shard: ShardId,
-    pub publisher: crate::shard_update::PublisherAnchor,
+    pub publisher: PublisherAnchor,
     pub expires: Instant,
 }
 

@@ -602,7 +602,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
     assert_eq!(
         core.execution.runtime.fabric_sequence_anchor(source, now),
-        Some(crate::shard_update::PublisherPosition {
+        Some(crate::route::fabric::PublisherPosition {
             sequence: position,
             timing: None,
             ladder: None,
@@ -669,7 +669,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
     assert_eq!(
         core.execution.runtime.fabric_sequence_anchor(source, now),
-        Some(crate::shard_update::PublisherPosition {
+        Some(crate::route::fabric::PublisherPosition {
             sequence: next_start,
             timing: None,
             ladder: None,
@@ -2044,7 +2044,7 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         let len = tx.write(&media, &mut input).unwrap();
         let packet = tx.decode(&input[..len]).unwrap();
         let track = core.execution.runtime.track_handle(publication).unwrap();
-        let publisher_anchor = crate::shard_update::PublisherAnchor {
+        let publisher_anchor = crate::route::fabric::PublisherAnchor {
             publication,
             connection: publisher_id,
             incarnation,
@@ -2058,7 +2058,7 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
                 publisher: publisher_anchor,
                 expires: expiry,
             };
-            let stale = crate::shard_update::PublisherAnchor {
+            let stale = crate::route::fabric::PublisherAnchor {
                 incarnation: incarnation.checked_add(1).unwrap(),
                 ..publisher_anchor
             };
@@ -2513,7 +2513,7 @@ fn quic_data_ingress_fences_owner_association_and_binding_before_admission() {
 
 #[test]
 fn opus_anchor_samples_only_the_exact_live_publisher_emission() {
-    use crate::shard_update::PublisherAnchor;
+    use crate::route::fabric::PublisherAnchor;
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let now = Instant::now();
     let mut execution = ShardExecution::new(
@@ -2969,11 +2969,11 @@ fn fabric_refresh_budget_is_shared_by_live_branches_of_one_source() {
 async fn wan_vp9_publisher_refresh_shares_one_followup_on_the_live_route() {
     use std::num::NonZeroU32;
 
+    use crate::route::fabric::PublisherAnchor;
     use crate::route::fabric::{
         CompiledPublisherSend, LiveNextHop,
         relay::{MediaRepairLookup, MediaRepairParent},
     };
-    use crate::shard_update::PublisherAnchor;
     use pulsebeam_core::fabric::{ExtensionKind, wan::Window};
     use pulsebeam_link::NodeRouteKey;
     use pulsebeam_runtime::time::Duration;

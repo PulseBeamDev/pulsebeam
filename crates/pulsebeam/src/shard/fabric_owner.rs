@@ -7,13 +7,12 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use crate::{
     id::ShardId,
     route::fabric::{
-        LiveNetworkChild, LiveRelayChange, PublisherInterest, PublisherObservation,
-        PublisherSendChange,
+        LiveNetworkChild, LiveRelayChange, PublisherAnchor, PublisherInterest,
+        PublisherObservation, PublisherPosition, PublisherSendChange,
         network_repair::{MediaRepairChild, RepairChild},
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
     },
-    shard_update::{PublisherAnchor, PublisherPosition},
 };
 
 use super::{

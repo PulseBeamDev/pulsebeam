@@ -13,9 +13,8 @@ use crate::{
     entity::{
         ConnectionId, EndpointKey, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId,
     },
-    route::fabric::local::Emission,
+    route::fabric::{PublisherAnchor, local::Emission},
     rtp::monitor::MeasuredTargetLadder,
-    shard_update::PublisherAnchor,
 };
 
 use super::fabric::WanLiveRouteAck;

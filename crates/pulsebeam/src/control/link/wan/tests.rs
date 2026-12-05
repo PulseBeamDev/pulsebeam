@@ -9,11 +9,10 @@ use crate::{
     route::{
         RouteId,
         fabric::{
-            NetworkPacket,
+            NetworkPacket, PublisherAnchor,
             local::{DataExpectation, RepairFragment, RepairRequest},
         },
     },
-    shard_update::PublisherAnchor,
 };
 
 use super::*;

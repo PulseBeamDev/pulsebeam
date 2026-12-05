@@ -248,11 +248,10 @@ mod tests {
         entity::{ConnectionId, TrackKind},
         id::ShardId,
         route::fabric::{
-            CompiledPublisherSend, LiveNextHop,
+            CompiledPublisherSend, LiveNextHop, PublisherAnchor,
             local::Emission,
             relay::{MediaRepairLookup, PeerRepairLookup},
         },
-        shard_update::PublisherAnchor,
     };
     use pulsebeam_core::fabric::{Profile, wan::Window};
     use pulsebeam_link::NodeRouteKey;

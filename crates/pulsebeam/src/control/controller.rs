@@ -805,7 +805,7 @@ struct RenewalResult {
 
 type PublisherAnchorSample<T> = (
     T,
-    oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
+    oneshot::Receiver<Option<crate::route::fabric::PublisherPosition>>,
 );
 
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
@@ -4020,7 +4020,7 @@ impl ControllerActor<'_> {
     fn sample_wan_publisher_anchors(
         &mut self,
         snapshot: &ownership::observations::Snapshot,
-    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::shard_update::PublisherAnchor)>> {
+    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::route::fabric::PublisherAnchor)>> {
         let candidates = snapshot
             .iter()
             .flat_map(|(endpoint, fact)| {
@@ -4055,7 +4055,7 @@ impl ControllerActor<'_> {
         &mut self,
         candidates: Vec<(
             ShardId,
-            crate::shard_update::PublisherAnchor,
+            crate::route::fabric::PublisherAnchor,
             Option<pulsebeam_runtime::time::Instant>,
             T,
         )>,
@@ -5221,7 +5221,7 @@ mod replacement_tests {
     ) -> (
         ControllerActor<'_>,
         ProjectRoomKey,
-        crate::shard_update::PublisherAnchor,
+        crate::route::fabric::PublisherAnchor,
     ) {
         use crate::{
             entity::TrackKind,

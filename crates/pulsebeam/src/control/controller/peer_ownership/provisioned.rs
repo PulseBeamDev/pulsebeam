@@ -50,11 +50,11 @@ use crate::{
     },
     entity::ProjectRoomKey,
     route::fabric::{
-        PublisherObservation,
+        PublisherAnchor, PublisherObservation, PublisherPosition,
         network_repair::{Interest, MAX_REPAIR_LIFETIME},
         relay::LocatedRepair,
     },
-    shard_update::{PublicationSource, PublisherAnchor},
+    shard_update::PublicationSource,
 };
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -451,7 +451,7 @@ impl RepairInterest {
 
 type WanSample = (
     (crate::entity::ProjectRoomKey, PublisherAnchor),
-    oneshot::Receiver<Option<crate::shard_update::PublisherPosition>>,
+    oneshot::Receiver<Option<PublisherPosition>>,
 );
 
 struct PendingImage {

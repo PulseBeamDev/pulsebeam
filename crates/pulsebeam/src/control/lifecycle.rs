@@ -678,7 +678,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<(ShardId, crate::shard_update::PublisherAnchor)> {
+    ) -> Option<(ShardId, crate::route::fabric::PublisherAnchor)> {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let (incarnation, emission) = match track {
@@ -701,7 +701,7 @@ impl TrackLifecycle {
         };
         Some((
             shard,
-            crate::shard_update::PublisherAnchor {
+            crate::route::fabric::PublisherAnchor {
                 publication,
                 connection: track.meta().connection_id,
                 incarnation,
@@ -785,7 +785,7 @@ impl TrackLifecycle {
         Option<(
             ProjectRoomKey,
             ShardId,
-            crate::shard_update::PublisherAnchor,
+            crate::route::fabric::PublisherAnchor,
         )>,
         Option<NamedTrack>,
         bool,
@@ -1918,7 +1918,7 @@ mod tests {
             anchor(&lifecycle),
             Some((
                 ShardId::new(0),
-                crate::shard_update::PublisherAnchor {
+                crate::route::fabric::PublisherAnchor {
                     publication: identity.publication_id,
                     connection,
                     incarnation,

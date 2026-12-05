@@ -407,7 +407,8 @@ pub(in crate::control) fn fixture_checkpoint() -> Checkpoint {
 mod tests {
     use super::{encode_wan as encode, fixture_checkpoint as authority, *};
     use crate::{
-        entity::PublicationKey, route::fabric::local::Emission, shard_update::PublisherAnchor,
+        entity::PublicationKey,
+        route::fabric::{PublisherAnchor, local::Emission},
     };
     use pulsebeam_core::fabric::Profile;
     use pulsebeam_proto::state::{AudioTrack, CodecFormat, VideoTrack, track};

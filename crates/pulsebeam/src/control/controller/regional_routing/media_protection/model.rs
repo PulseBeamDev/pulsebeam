@@ -17,9 +17,10 @@ use crate::{
     link::WanDelivery,
     route::{
         NodeRouteAddress, RouteId,
-        fabric::{LiveNetworkChild, local::Emission, network_repair::MediaInterest},
+        fabric::{
+            LiveNetworkChild, PublisherAnchor, local::Emission, network_repair::MediaInterest,
+        },
     },
-    shard_update::PublisherAnchor,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

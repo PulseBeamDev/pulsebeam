@@ -6,8 +6,7 @@ use pulsebeam_proto::state::{DataDelivery, DataTrack, track::Kind};
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId},
-    route::fabric::local::Emission,
-    shard_update::PublisherAnchor,
+    route::fabric::{PublisherAnchor, local::Emission},
 };
 
 #[test]

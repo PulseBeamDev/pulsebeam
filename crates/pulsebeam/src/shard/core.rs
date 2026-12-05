@@ -1584,8 +1584,8 @@ impl ShardCore {
 
     pub(super) fn read_publisher_anchor(
         &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
-    ) -> Option<crate::shard_update::PublisherPosition> {
+        publisher: crate::route::fabric::PublisherAnchor,
+    ) -> Option<crate::route::fabric::PublisherPosition> {
         self.execution
             .sample_publisher_anchor(publisher, Instant::now())
     }
@@ -2920,11 +2920,11 @@ impl ShardExecution {
 
     pub(super) fn sample_publisher_anchor(
         &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
+        publisher: crate::route::fabric::PublisherAnchor,
         now: Instant,
-    ) -> Option<crate::shard_update::PublisherPosition> {
+    ) -> Option<crate::route::fabric::PublisherPosition> {
         if let Some(data) = publisher.data_publisher() {
-            return Some(crate::shard_update::PublisherPosition {
+            return Some(crate::route::fabric::PublisherPosition {
                 sequence: self.data_publisher_anchor(data)?,
                 timing: None,
                 ladder: None,
@@ -2950,7 +2950,7 @@ impl ShardExecution {
 
     fn rtp_publisher_source(
         &self,
-        publisher: crate::shard_update::PublisherAnchor,
+        publisher: crate::route::fabric::PublisherAnchor,
     ) -> Option<(ParticipantHandle, FabricSourceHandle)> {
         if !publisher.emission.supports_wan_rtp() {
             return None;
@@ -3169,7 +3169,7 @@ impl ShardExecution {
 
     fn authorized_rtp_publisher_source(
         &mut self,
-        publisher: crate::shard_update::PublisherAnchor,
+        publisher: crate::route::fabric::PublisherAnchor,
     ) -> Option<(ParticipantHandle, FabricSourceHandle)> {
         let (participant, source) = self.rtp_publisher_source(publisher)?;
         self.fabric_publisher_authorized(participant, source)

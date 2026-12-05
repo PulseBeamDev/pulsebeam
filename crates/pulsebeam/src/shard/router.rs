@@ -2388,7 +2388,7 @@ impl ShardRuntime {
         &self,
         source: FabricSourceHandle,
         now: pulsebeam_runtime::time::Instant,
-    ) -> Option<crate::shard_update::PublisherPosition> {
+    ) -> Option<crate::route::fabric::PublisherPosition> {
         let source = self.fabric_sources.get(source)?;
         let sequence = source.fanout.read().live_sequence_anchor(now)?;
         let timing = source.publisher_timing.and_then(|(position, at, timing)| {
@@ -2401,7 +2401,7 @@ impl ShardRuntime {
             .spatial_monitor
             .as_ref()
             .and_then(|monitor| monitor.measured_ladder());
-        Some(crate::shard_update::PublisherPosition {
+        Some(crate::route::fabric::PublisherPosition {
             sequence,
             timing,
             ladder,
