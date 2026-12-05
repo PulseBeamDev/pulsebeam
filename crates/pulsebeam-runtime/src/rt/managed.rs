@@ -55,6 +55,11 @@ impl<S: Service> Future for ManagedService<S> {
 }
 
 pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
+    #[cfg(feature = "sim")]
+    fn service_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     fn take_completion(
         self: Pin<&mut Self>,
     ) -> Option<tokio::sync::oneshot::Sender<io::Result<()>>> {

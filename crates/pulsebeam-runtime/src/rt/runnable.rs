@@ -349,6 +349,11 @@ impl<R: RunnableService> Future for RunnableTask<R> {
 }
 
 impl<R: RunnableService> Transferable for RunnableTask<R> {
+    #[cfg(feature = "sim")]
+    fn service_type(&self) -> &'static str {
+        std::any::type_name::<R>()
+    }
+
     fn take_completion(self: Pin<&mut Self>) -> Option<oneshot::Sender<io::Result<()>>> {
         self.get_mut().completed.take()
     }

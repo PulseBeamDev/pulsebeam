@@ -970,7 +970,15 @@ pub(super) async fn rtc_placement(
                         .services
                         .iter()
                         .find(|service| matches(service.id, service.generation))
-                        .map(|service| (service.id, worker.worker, service.generation))
+                        .map(|service| {
+                            assert!(
+                                service
+                                    .service_type
+                                    .ends_with("::participant::owner::RtcOwner"),
+                                "RTC admission published a non-RTC resident: {service:?}"
+                            );
+                            (service.id, worker.worker, service.generation)
+                        })
                 })
             });
             if let Some(resident) = resident {

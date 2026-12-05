@@ -1042,7 +1042,7 @@ struct ReliableOwners {
     publisher: Residence,
     subscriber: Residence,
     target: usize,
-    pinned: BTreeSet<(usize, usize)>,
+    pinned: BTreeSet<(usize, usize, &'static str)>,
 }
 
 impl ReliableOwners {
@@ -1052,6 +1052,12 @@ impl ReliableOwners {
                 if let Some(residence) = execution.with_snapshot(|snapshot| {
                     snapshot?.workers.iter().find_map(|worker| {
                         let service = worker.services.iter().find(|service| service.id == id)?;
+                        assert!(
+                            service
+                                .service_type
+                                .ends_with("::native_quic::owner::Owner"),
+                            "native admission published a non-native resident: {service:?}"
+                        );
                         Some(Residence {
                             id,
                             worker: worker.worker,
@@ -1093,11 +1099,27 @@ impl ReliableOwners {
                     .find(|worker| worker.worker != publisher.worker)?;
                 Some((
                     destination.worker,
-                    snapshot.pinned_services().collect::<BTreeSet<_>>(),
+                    snapshot.pinned_service_types().collect::<BTreeSet<_>>(),
                 ))
             })
             .context("native move destination and pinned services")?;
-        ensure!(!pinned.is_empty(), "expected pinned socket services");
+        ensure!(
+            pinned
+                .iter()
+                .any(|(_, _, kind)| kind.starts_with("pulsebeam_runtime::rt::udp_pump::UdpPump<"))
+                && pinned.iter().any(|(_, _, kind)| kind
+                    .ends_with("::native_quic::bootstrap::service::SocketService"))
+                && pinned
+                    .iter()
+                    .any(|(_, _, kind)| kind.ends_with("::MediaIngress")),
+            "native clients did not use the expected independent pinned services: {pinned:?}"
+        );
+        tracing::info!(
+            ?pinned,
+            ?publisher,
+            ?subscriber,
+            "observed native execution composition"
+        );
         Ok(Self {
             execution,
             publisher,
@@ -1133,7 +1155,7 @@ impl ReliableOwners {
         ensure!(
             self.execution.with_snapshot(|snapshot| {
                 snapshot.is_some_and(|snapshot| {
-                    snapshot.pinned_services().collect::<BTreeSet<_>>() == self.pinned
+                    snapshot.pinned_service_types().collect::<BTreeSet<_>>() == self.pinned
                 })
             }),
             "pinned services changed residence during native movement"

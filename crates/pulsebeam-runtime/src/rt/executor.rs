@@ -35,6 +35,8 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub struct ServiceSnapshot {
     pub id: usize,
+    #[cfg(feature = "sim")]
+    pub service_type: &'static str,
     pub generation: u64,
     pub at: Instant,
     /// Poll wall time accumulated by this owner, including before handoff.
@@ -49,7 +51,7 @@ pub struct WorkerSnapshot {
     pub epoch: u64,
     pub services: Vec<ServiceSnapshot>,
     #[cfg(feature = "sim")]
-    pinned: Vec<usize>,
+    pinned: Vec<(usize, &'static str)>,
     pub scheduling_wait: Duration,
 }
 
@@ -75,9 +77,18 @@ pub struct ExecutionSnapshot {
 #[cfg(feature = "sim")]
 impl ExecutionSnapshot {
     pub fn pinned_services(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.workers
-            .iter()
-            .flat_map(|worker| worker.pinned.iter().map(|&id| (id, worker.worker)))
+        self.pinned_service_types()
+            .map(|(id, worker, _)| (id, worker))
+    }
+
+    /// Concrete types of the pinned services the executor actually started.
+    pub fn pinned_service_types(&self) -> impl Iterator<Item = (usize, usize, &'static str)> + '_ {
+        self.workers.iter().flat_map(|worker| {
+            worker
+                .pinned
+                .iter()
+                .map(|&(id, kind)| (id, worker.worker, kind))
+        })
     }
 }
 
@@ -227,6 +238,7 @@ const PINNED_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 struct PinnedStart {
     id: usize,
+    service_type: &'static str,
     factory: PinnedFactory,
     slot: OwnedSemaphorePermit,
     ready: oneshot::Sender<io::Result<()>>,
@@ -347,6 +359,8 @@ async fn envelope(
                 Some(Request::Sample(reply)) => {
                     let _ = reply.send(ServiceSnapshot {
                         id,
+                        #[cfg(feature = "sim")]
+                        service_type: owner.future().as_ref().service_type(),
                         generation,
                         at: Instant::now(),
                         busy: owner.future().as_ref().busy(),
@@ -438,7 +452,7 @@ async fn worker_loop(
     let _cancel_on_exit = CancelOnExit(shutdown.clone());
     let local = WorkerLocal::new(worker);
     let mut residents = HashMap::<usize, Resident>::new();
-    let mut pinned_ids = HashSet::new();
+    let mut pinned_ids = HashMap::new();
     let mut pinned_tasks = JoinSet::new();
     let mut pinned_open = true;
     // Only one move can be outstanding. Attempt IDs are monotone across all owners.
@@ -526,14 +540,14 @@ async fn worker_loop(
                 break result.map_err(io::Error::other).and_then(|result| result);
             }
             start = pinned.recv(), if pinned_open => {
-                if let Some(PinnedStart { id, factory, slot, ready }) = start {
-                    if residents.contains_key(&id) || pinned_ids.contains(&id) {
+                if let Some(PinnedStart { id, service_type, factory, slot, ready }) = start {
+                    if residents.contains_key(&id) || pinned_ids.contains_key(&id) {
                         let _ = ready.send(Err(io::Error::other("duplicate service identity")));
                         continue;
                     }
                     match local.startup(factory) {
                         Ok(future) => {
-                            pinned_ids.insert(id);
+                            pinned_ids.insert(id, service_type);
                             pinned_tasks.spawn_local(run_pinned(future, shutdown.clone(), slot, local.clone()));
                             if events.send(Event::Started { id, worker, ready, movable: false }).await.is_err() {
                                 break coordinator_stopped(&shutdown, "execution coordinator stopped during pinned start");
@@ -547,7 +561,7 @@ async fn worker_loop(
             }
             command = commands.recv() => match command {
                 Some(Command::Start {id, factory, slot, ready}) => {
-                    if residents.contains_key(&id) || pinned_ids.contains(&id) {
+                    if residents.contains_key(&id) || pinned_ids.contains_key(&id) {
                         let _ = ready.send(Err(io::Error::other("duplicate service identity")));
                         continue;
                     }
@@ -568,7 +582,7 @@ async fn worker_loop(
                     if arrival.owner.target() != worker || returning != arrival.outbound.is_none() {
                         break Err(io::Error::other("invalid service handoff route"));
                     }
-                    if prepared.is_some() || residents.contains_key(&id) || pinned_ids.contains(&id) {
+                    if prepared.is_some() || residents.contains_key(&id) || pinned_ids.contains_key(&id) {
                         break Err(io::Error::other("duplicate service owner at destination"));
                     }
                     let attach = || local.with(|| arrival.owner.future_mut().as_mut().attach());
@@ -681,7 +695,7 @@ async fn worker_loop(
                     }
                     if !complete { continue; }
                     #[cfg(feature = "sim")]
-                    let pinned = pinned_ids.iter().copied().collect();
+                    let pinned = pinned_ids.iter().map(|(&id, &kind)| (id, kind)).collect();
                     samples.spawn(async move {
                         let mut services = Vec::with_capacity(replies.len());
                         let mut scheduling_wait = Duration::ZERO;
@@ -1131,7 +1145,7 @@ impl DataExecutor {
         worker: usize,
         launch: impl FnOnce(&mut WorkerStartup<'_>) -> io::Result<ManagedService<S>> + Send + 'static,
     ) -> io::Result<()> {
-        self.spawn_pinned(
+        self.spawn_pinned::<S>(
             id,
             worker,
             Box::new(move |startup| Ok(Box::pin(launch(startup)?))),
@@ -1146,7 +1160,7 @@ impl DataExecutor {
         worker: usize,
         launch: impl FnOnce(&mut WorkerStartup<'_>) -> io::Result<ManagedService<S>> + 'static,
     ) -> io::Result<()> {
-        self.spawn_pinned(
+        self.spawn_pinned::<S>(
             id,
             worker,
             Box::new(move |startup| Ok(Box::pin(launch(startup)?))),
@@ -1154,7 +1168,7 @@ impl DataExecutor {
         .await
     }
 
-    async fn spawn_pinned(
+    async fn spawn_pinned<S: Service>(
         &mut self,
         id: usize,
         worker: usize,
@@ -1177,6 +1191,7 @@ impl DataExecutor {
             .pinned
             .send(PinnedStart {
                 id,
+                service_type: std::any::type_name::<S>(),
                 factory,
                 slot,
                 ready,

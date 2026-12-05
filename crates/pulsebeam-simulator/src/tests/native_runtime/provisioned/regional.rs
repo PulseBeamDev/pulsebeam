@@ -21,6 +21,76 @@ mod scale;
 
 pub(super) use recovery::run_enrolled_fixture_node;
 
+pub(super) async fn run_observed_peer(node: NodeBuilder, workers: usize) -> anyhow::Result<()> {
+    let (control, mut execution) = mpsc::channel(1);
+    let (startup, mut started) = mpsc::channel(1);
+    let node = node
+        .with_runtime_control(control)
+        .with_sim_startup_notification(startup);
+    let run = node.run(tokio_util::sync::CancellationToken::new());
+    tokio::pin!(run);
+    let witness = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+        let execution = execution.recv().await.context("peer worker control")?;
+        started.recv().await.context("peer node startup")?;
+        let previous = execution.with_snapshot(|snapshot| snapshot.map(|snapshot| snapshot.epoch));
+        loop {
+            let observed = execution.with_snapshot(|snapshot| {
+                let snapshot = snapshot?;
+                if previous.is_some_and(|epoch| snapshot.epoch <= epoch) {
+                    return None;
+                }
+                let mut services = snapshot.pinned_service_types().collect::<Vec<_>>();
+                services.sort_unstable();
+                let residents = snapshot
+                    .workers
+                    .iter()
+                    .map(|worker| worker.services.len())
+                    .sum::<usize>();
+                Some((snapshot.workers.len(), services, residents))
+            });
+            if let Some((worker_count, services, residents)) = observed {
+                anyhow::ensure!(
+                    worker_count == workers && residents == 0,
+                    "peer-only node started {worker_count}/{workers} workers and {residents} endpoint residents"
+                );
+                let mut fabric_workers = services
+                    .iter()
+                    .filter_map(|&(_, worker, kind)| {
+                        kind.ends_with("::MediaIngress").then_some(worker)
+                    })
+                    .collect::<Vec<_>>();
+                fabric_workers.sort_unstable();
+                anyhow::ensure!(
+                    fabric_workers.into_iter().eq(0..workers),
+                    "peer-only Fabric port composition: {services:?}"
+                );
+                anyhow::ensure!(
+                    services.iter().all(|&(_, _, kind)| {
+                        !kind.contains("::socket_ingress::Classifier")
+                            && !kind.ends_with("::native_quic::bootstrap::service::SocketService")
+                    }),
+                    "peer-only node started an Edge client socket service: {services:?}"
+                );
+                tracing::info!(
+                    ?services,
+                    worker_count,
+                    "observed peer-only execution composition"
+                );
+                return anyhow::Ok(());
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
+    tokio::select! {
+        result = &mut run => {
+            result?;
+            anyhow::bail!("peer node stopped before its composition was observed")
+        }
+        result = witness => { result.context("peer execution composition")??; }
+    }
+    run.await
+}
+
 pub(super) struct Fixture {
     roles: Vec<SimRegionalRole>,
     costs: Vec<[SimLinkCost; 2]>,

@@ -835,6 +835,8 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         );
         let sample = |id, busy| ServiceSnapshot {
             id,
+            #[cfg(feature = "sim")]
+            service_type: "fixture",
             generation: 0,
             at: Instant::now(),
             busy,
@@ -845,6 +847,8 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
                 worker: 0,
                 epoch,
                 scheduling_wait: Duration::ZERO,
+                #[cfg(feature = "sim")]
+                pinned: Vec::new(),
                 services: vec![
                     sample(0, Duration::from_millis(100 * round)),
                     sample(1, Duration::from_millis(80 * round)),
@@ -857,6 +861,8 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
                 worker: 1,
                 epoch,
                 scheduling_wait: Duration::ZERO,
+                #[cfg(feature = "sim")]
+                pinned: Vec::new(),
                 services: vec![sample(2, Duration::from_millis(10 * round))],
             }))
             .await

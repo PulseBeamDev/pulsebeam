@@ -1665,9 +1665,12 @@ fn install_nodes(
                         }
                     });
                 }
-                node.run(tokio_util::sync::CancellationToken::new())
-                    .await
-                    .map_err(Into::into)
+                if role == NodeRole::PeerOnly {
+                    regional::run_observed_peer(node, shards).await?;
+                } else {
+                    node.run(tokio_util::sync::CancellationToken::new()).await?;
+                }
+                Ok(())
             }
         });
     }
