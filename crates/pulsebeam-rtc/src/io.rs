@@ -43,6 +43,12 @@ pub struct RejectedData {
 #[non_exhaustive]
 pub enum Output {
     Transmit(Transmit),
+    /// Carries only the message admitted by `RtcConnection::send_terminal_data`.
+    /// It must not be sent at or beyond the deadline.
+    TerminalTransmit {
+        transmit: Transmit,
+        deadline: Instant,
+    },
     /// A protected media datagram whose send must be resolved by the caller.
     Handoff {
         id: u64,

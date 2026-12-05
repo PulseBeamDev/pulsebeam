@@ -594,12 +594,13 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
         assert!(participant.native_receivers.deadline().is_none());
         assert!(sink.publish_track_calls.is_empty());
         assert!(participant.disconnect_reason.is_none());
-        let terminal = participant
+        let (terminal, closes_session) = participant
             .native_handoff
             .as_mut()
             .unwrap()
-            .output()
+            .rtc_output()
             .unwrap();
+        assert!(closes_session);
         assert!(
             codec::decode_server(&terminal.bytes)
                 .unwrap()

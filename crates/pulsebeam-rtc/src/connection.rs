@@ -161,7 +161,7 @@ impl CommitCoordinator {
             DatagramKind::Rtcp => {
                 self.counters.rtcp_bytes = self.counters.rtcp_bytes.saturating_add(bytes);
             }
-            DatagramKind::Sctp => {
+            DatagramKind::Sctp | DatagramKind::TerminalSctp { .. } => {
                 self.counters.sctp_bytes = self.counters.sctp_bytes.saturating_add(bytes);
             }
             DatagramKind::Stun | DatagramKind::Dtls => {
@@ -961,6 +961,30 @@ impl RtcConnection {
         self.send_data_on(at, channel, None, message)
     }
 
+    /// Admit one final binary message on a drained, negotiated reliable ordered
+    /// channel. Only SCTP packets exclusively carrying that message are marked
+    /// as terminal. Admission is not delivery.
+    pub fn send_terminal_data(
+        &mut self,
+        at: Instant,
+        channel: DataChannelId,
+        message: DataMessage,
+        deadline: Instant,
+    ) -> Result<(), RejectedData> {
+        let at = self.time.observe(at);
+        if let Err(reason) = self.check_writable() {
+            return Err(RejectedData { reason, message });
+        }
+        let Some(sctp) = self.sctp.as_mut() else {
+            return Err(RejectedData {
+                reason: WriteError::UnknownDataChannel(channel),
+                message,
+            });
+        };
+        sctp.send_terminal(at, channel, message, deadline)
+            .map_err(|(reason, message)| RejectedData { reason, message })
+    }
+
     /// Accept one message only on this open installation lifetime. Success is
     /// SCTP send admission, not delivery to the peer.
     pub fn send_installed_data(
@@ -1088,7 +1112,7 @@ impl RtcConnection {
 
     /// Poll with an explicit adapter handoff for protected media and Sender
     /// Reports. Resolve `Output::Handoff` before polling this connection again.
-    /// Protocol and SCTP outputs keep the `Output::Transmit` contract.
+    /// Ordinary protocol and SCTP outputs keep the `Output::Transmit` contract.
     pub fn poll_for_handoff(
         &mut self,
         at: Instant,
@@ -1280,19 +1304,7 @@ impl RtcConnection {
             Lifecycle::ClosedPending(_) | Lifecycle::Closed(_)
         ) && let Some(prepared) = self.transport.poll_prepared()
         {
-            let sctp_wire_len = (prepared.kind == DatagramKind::Sctp).then_some(prepared.wire_len);
-            return match self.commit.commit_transport(at, prepared, None) {
-                Ok(transmit) => {
-                    if let (Some(sctp), Some(wire_len)) = (self.sctp.as_mut(), sctp_wire_len) {
-                        sctp.commit_transport_bytes(wire_len);
-                    }
-                    Output::Transmit(transmit)
-                }
-                Err(_) => {
-                    self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
-                    Output::Closed(CloseReason::TransportFailure)
-                }
-            };
+            return self.commit_protocol_output(at, prepared);
         }
 
         let sctp_ready = self.transport.can_send_user_data()
@@ -1509,8 +1521,22 @@ impl RtcConnection {
         if !self.transport.can_send_user_data() {
             return None;
         }
-        let packet = self.sctp.as_mut()?.poll_packet()?;
-        if self.transport.send_sctp(&packet, at).is_err() {
+        let packet = self.sctp.as_mut()?.poll_classified_packet()?;
+        if packet
+            .terminal_deadline
+            .is_some_and(|deadline| at >= deadline)
+        {
+            return Some(Output::Idle {
+                next_wakeup: Some(at),
+            });
+        }
+        let sent = match packet.terminal_deadline {
+            Some(deadline) => self
+                .transport
+                .send_terminal_sctp(&packet.bytes, at, deadline),
+            None => self.transport.send_sctp(&packet.bytes, at),
+        };
+        if sent.is_err() {
             self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
             return Some(Output::Closed(CloseReason::TransportFailure));
         }
@@ -1518,17 +1544,34 @@ impl RtcConnection {
             self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
             return Some(Output::Closed(CloseReason::TransportFailure));
         };
+        Some(self.commit_protocol_output(at, prepared))
+    }
+
+    fn commit_protocol_output(&mut self, at: Instant, prepared: PreparedTransmit) -> Output {
+        let kind = prepared.kind;
         let wire_len = prepared.wire_len;
+        if matches!(kind, DatagramKind::TerminalSctp { deadline } if at >= deadline) {
+            return Output::Idle {
+                next_wakeup: Some(at),
+            };
+        }
         match self.commit.commit_transport(at, prepared, None) {
             Ok(transmit) => {
-                if let Some(sctp) = self.sctp.as_mut() {
+                if matches!(kind, DatagramKind::Sctp | DatagramKind::TerminalSctp { .. })
+                    && let Some(sctp) = self.sctp.as_mut()
+                {
                     sctp.commit_transport_bytes(wire_len);
                 }
-                Some(Output::Transmit(transmit))
+                match kind {
+                    DatagramKind::TerminalSctp { deadline } => {
+                        Output::TerminalTransmit { transmit, deadline }
+                    }
+                    _ => Output::Transmit(transmit),
+                }
             }
             Err(_) => {
                 self.lifecycle = Lifecycle::Closed(CloseReason::TransportFailure);
-                Some(Output::Closed(CloseReason::TransportFailure))
+                Output::Closed(CloseReason::TransportFailure)
             }
         }
     }

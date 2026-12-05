@@ -81,6 +81,7 @@ struct Pending {
     cid: ChannelId,
     message: DataMessage,
     deadline: Instant,
+    terminal: bool,
 }
 
 #[derive(Default)]
@@ -93,7 +94,11 @@ impl SignalingWriter {
         self.pending.is_some()
     }
 
-    pub(crate) fn offer(&mut self, output: SignalingOutput) -> Result<(), SignalingOutput> {
+    pub(crate) fn offer(
+        &mut self,
+        output: SignalingOutput,
+        terminal: bool,
+    ) -> Result<(), SignalingOutput> {
         if self.pending.is_some() {
             return Err(output);
         }
@@ -102,6 +107,7 @@ impl SignalingWriter {
             cid: output.cid,
             message: DataMessage::Binary(output.bytes.into()),
             deadline: output.deadline,
+            terminal,
         });
         Ok(())
     }
@@ -112,6 +118,7 @@ impl SignalingWriter {
             cid,
             message,
             deadline,
+            terminal,
         }) = self.pending.take()
         else {
             return SignalingWrite::Idle;
@@ -121,7 +128,12 @@ impl SignalingWriter {
                 .increment(1);
             return SignalingWrite::Expired;
         }
-        match rtc.send_data(at.into(), cid, message) {
+        let sent = if terminal {
+            rtc.send_terminal_data(at.into(), cid, message, deadline.into())
+        } else {
+            rtc.send_data(at.into(), cid, message)
+        };
+        match sent {
             Ok(()) => SignalingWrite::Admitted(SignalingProgress { sequence, cid, at }),
             Err(rejected) => {
                 metrics::counter!("native_signaling_handoff_pressure", "lane" => "rtc_output")
@@ -131,6 +143,7 @@ impl SignalingWriter {
                     cid,
                     message: rejected.message,
                     deadline,
+                    terminal,
                 });
                 SignalingWrite::Blocked
             }
@@ -208,7 +221,7 @@ mod tests {
         };
         let first = output(1);
         let pointer = first.bytes.as_ptr();
-        assert!(writer.offer(first).is_ok());
+        assert!(writer.offer(first, false).is_ok());
         let Some(Pending {
             message: DataMessage::Binary(bytes),
             ..
@@ -220,13 +233,13 @@ mod tests {
         let second = output(2);
         let pointer = second.bytes.as_ptr();
         let deadline = second.deadline;
-        let second = writer.offer(second).expect_err("one pending batch");
+        let second = writer.offer(second, false).expect_err("one pending batch");
         assert_eq!(second.sequence, 2);
         assert_eq!(second.bytes.as_ptr(), pointer);
         assert_eq!(second.deadline, deadline);
         writer.clear();
         assert!(!writer.has_pending());
-        assert!(writer.offer(second).is_ok());
+        assert!(writer.offer(second, false).is_ok());
         writer.clear();
         assert!(!writer.has_pending());
     }

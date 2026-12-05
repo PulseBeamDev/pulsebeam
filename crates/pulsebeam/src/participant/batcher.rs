@@ -8,8 +8,19 @@ pub(crate) enum AppendStatus {
     Full,
 }
 
+pub(crate) struct TerminalUdp {
+    pub(crate) path: pulsebeam_runtime::net::TxPath,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) deadline: pulsebeam_runtime::time::Instant,
+}
+
 pub(crate) trait NetworkEgress {
     fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus;
+
+    fn append_terminal_udp(&mut self, packet: &mut Option<TerminalUdp>) {
+        // Only the retiring resident's bound port can submit terminal UDP.
+        *packet = None;
+    }
     fn flush(&mut self) -> bool;
 }
 

@@ -59,6 +59,7 @@ pub enum DatagramKind {
     Rtp,
     Rtcp,
     Sctp,
+    TerminalSctp { deadline: Instant },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -787,7 +788,7 @@ impl Transport {
                     _ => {}
                 }
             }
-            DatagramKind::Sctp => self.drop_input(),
+            DatagramKind::Sctp | DatagramKind::TerminalSctp { .. } => self.drop_input(),
         }
         Ok(())
     }
@@ -909,13 +910,42 @@ impl Transport {
     }
 
     pub fn send_sctp(&mut self, packet: &[u8], now: Instant) -> Result<(), TransportError> {
+        self.send_sctp_as(packet, now, DatagramKind::Sctp)
+    }
+
+    pub fn send_terminal_sctp(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<(), TransportError> {
+        self.send_sctp_as(packet, now, DatagramKind::TerminalSctp { deadline })
+    }
+
+    fn send_sctp_as(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        packet_kind: DatagramKind,
+    ) -> Result<(), TransportError> {
         if !self.can_send_user_data() {
             return Err(TransportError::Protocol);
         }
-        let dtls = self.dtls.as_mut().ok_or(TransportError::InvalidInput)?;
-        dtls.send_application_data(packet, now)
+        self.dtls
+            .as_mut()
+            .ok_or(TransportError::InvalidInput)?
+            .tick(now)
             .map_err(error_to_transport)?;
-        self.drain_dtls(DatagramKind::Sctp)
+        if matches!(packet_kind, DatagramKind::TerminalSctp { .. }) {
+            // Timer work must not inherit the application datagram's class.
+            self.drain_dtls(DatagramKind::Dtls)?;
+        }
+        self.dtls
+            .as_mut()
+            .ok_or(TransportError::InvalidInput)?
+            .send_application_data(packet)
+            .map_err(error_to_transport)?;
+        self.drain_dtls(packet_kind)
     }
 
     pub fn close(&mut self, now: Instant) -> Result<(), TransportError> {

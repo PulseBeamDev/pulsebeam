@@ -2727,8 +2727,8 @@ impl Connection {
                 return Err(OutputError::InvalidObservation);
             }
             if !self.transport.signaling_pending()
-                && let Some(output) = handoff.output()
-                && self.transport.offer_signaling(output).is_err()
+                && let Some((output, terminal)) = handoff.rtc_output()
+                && self.transport.offer_signaling(output, terminal).is_err()
             {
                 return Err(OutputError::InvalidObservation);
             }

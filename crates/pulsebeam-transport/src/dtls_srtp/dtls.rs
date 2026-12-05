@@ -131,7 +131,7 @@ impl DtlsLayer {
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.next_deadline
     }
-    fn tick(&mut self, now: Instant) -> Result<(), DtlsError> {
+    pub(super) fn tick(&mut self, now: Instant) -> Result<(), DtlsError> {
         self.instance.handle_timeout(now).map_err(map_error)?;
         self.drive()
     }
@@ -174,15 +174,10 @@ impl DtlsLayer {
         self.next_deadline = None;
         self.drive()
     }
-    pub(crate) fn send_application_data(
-        &mut self,
-        data: &[u8],
-        now: Instant,
-    ) -> Result<(), DtlsError> {
+    pub(super) fn send_application_data(&mut self, data: &[u8]) -> Result<(), DtlsError> {
         if !self.connected || self.closing || self.closed {
             return Err(DtlsError::InvalidState);
         }
-        self.tick(now)?;
         self.instance
             .send_application_data(data)
             .map_err(map_error)?;
@@ -470,7 +465,7 @@ mod tests {
 
         let now = pair.now;
         pair.client
-            .send_application_data(b"data channel", now)
+            .send_application_data(b"data channel")
             .expect("send DTLS application data");
         while let Some(packet) = pair.client.poll_packet() {
             pair.server

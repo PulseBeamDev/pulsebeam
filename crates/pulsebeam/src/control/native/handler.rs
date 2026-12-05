@@ -137,8 +137,9 @@ impl StateProtocolHandler {
         }
         self.model.poll()?;
         let mut wake = false;
+        let closes_session = self.model.output_closes_session();
         if let Some(output) = self.model.take_output() {
-            match self.handoff.output(output) {
+            match self.handoff.queue_output(output, closes_session) {
                 Ok(()) => wake = true,
                 Err(output) => self.model.restore_output(output)?,
             }

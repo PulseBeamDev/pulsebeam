@@ -101,9 +101,18 @@ type Signal = std::sync::Arc<Readiness>;
 #[derive(Clone)]
 pub(crate) struct ExecutionAuthority(Signal);
 
+struct QueuedOutput {
+    output: SignalingOutput,
+    terminal: bool,
+}
+
 impl ExecutionAuthority {
     pub(crate) fn is_live(&self) -> bool {
         !self.0.execution_stopped()
+    }
+
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.0.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) == EXECUTION_STOPPED
     }
 }
 
@@ -160,7 +169,7 @@ pub(crate) struct ControllerHandoff {
     commands: mailbox::Sender<Work>,
     results: VecDeque<TransportResult>,
     reserved_results: usize,
-    output: mailbox::Sender<SignalingOutput>,
+    output: mailbox::Sender<QueuedOutput>,
     wake: mailbox::Sender<()>,
     next_input: Option<Vec<u8>>,
     next_fact: Option<Fact>,
@@ -175,7 +184,7 @@ pub(crate) struct EndpointHandoff {
     opened: mailbox::Sender<Opened>,
     progress: mailbox::Sender<SignalingProgress>,
     commands: mailbox::Receiver<Work>,
-    output: mailbox::Receiver<SignalingOutput>,
+    output: mailbox::Receiver<QueuedOutput>,
     wake: Option<mailbox::Receiver<()>>,
     first_opened: Option<ChannelId>,
     next_work: Option<Work>,
@@ -345,17 +354,27 @@ impl ControllerHandoff {
     }
 
     pub(crate) fn output(&self, output: SignalingOutput) -> Result<(), SignalingOutput> {
+        self.queue_output(output, false)
+    }
+
+    pub(super) fn queue_output(
+        &self,
+        output: SignalingOutput,
+        terminal: bool,
+    ) -> Result<(), SignalingOutput> {
         if self.failed() || output.bytes.len() > pulsebeam_proto::state::codec::MAX_FRAME_SIZE {
             return Err(output);
         }
-        self.output.try_send(output).map_err(|error| match error {
-            mailbox::TrySendError::Full(output) => {
-                metrics::counter!("native_signaling_handoff_pressure", "lane" => "output")
-                    .increment(1);
-                output
-            }
-            mailbox::TrySendError::Closed(output) => output,
-        })
+        self.output
+            .try_send(QueuedOutput { output, terminal })
+            .map_err(|error| match error {
+                mailbox::TrySendError::Full(output) => {
+                    metrics::counter!("native_signaling_handoff_pressure", "lane" => "output")
+                        .increment(1);
+                    output.output
+                }
+                mailbox::TrySendError::Closed(output) => output.output,
+            })
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -511,10 +530,17 @@ impl EndpointHandoff {
     }
 
     pub(crate) fn output(&mut self) -> Option<SignalingOutput> {
+        self.rtc_output().map(|(output, _)| output)
+    }
+
+    pub(crate) fn rtc_output(&mut self) -> Option<(SignalingOutput, bool)> {
         if self.failed() {
             return None;
         }
-        self.output.try_recv().ok()
+        self.output
+            .try_recv()
+            .ok()
+            .map(|queued| (queued.output, queued.terminal))
     }
 
     pub(crate) fn failed(&self) -> bool {

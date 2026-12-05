@@ -26,7 +26,9 @@ use crate::{
     ice_tcp::{FlowRoute, PreparedTcpWrite, TcpIngress, WriterRetirement},
     participant::{
         Connection, ConnectionTurn, OwnedRtpAdmission, ParticipantInput,
-        batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
+        batcher::{
+            AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue, TerminalUdp,
+        },
         data_fabric::{DataReceiverBinding, ReceiverStage, SubscriberLease},
         effect::ApplyEffect,
         event::ReadyRtpReceiver,
@@ -261,6 +263,12 @@ impl NetworkEgress for ResidentUdp {
         }
     }
 
+    fn append_terminal_udp(&mut self, packet: &mut Option<TerminalUdp>) {
+        if self.terminal.is_none() {
+            self.terminal = packet.take();
+        }
+    }
+
     fn flush(&mut self) -> bool {
         false
     }
@@ -289,6 +297,7 @@ struct ResidentUdp {
     port: Option<UdpWritePort<Handoff>>,
     active: SharedWrite<TrackedUdpWrite>,
     packets: OwnedPacketQueue,
+    terminal: Option<TerminalUdp>,
     arena: Option<Box<GsoSendBatch>>,
     turn: Option<PreparedUdpWrite<Handoff>>,
     receipt: Option<PendingUdpDrain<Handoff>>,
@@ -393,6 +402,7 @@ impl RtcLink {
                         port: udp_port,
                         active: active_udp.clone(),
                         packets: OwnedPacketQueue::with_capacity(1),
+                        terminal: None,
                         arena: Some(Box::new(GsoSendBatch::with_reserved_bytes(
                             net::MAX_UDP_PAYLOAD_SIZE,
                         ))),
@@ -764,7 +774,7 @@ impl RtcOwner {
             }
             return Ok(true);
         }
-        if self.udp.packets.is_empty() {
+        if self.udp.packets.is_empty() && self.udp.terminal.is_none() {
             return Ok(false);
         }
         let port = self
@@ -777,7 +787,19 @@ impl RtcOwner {
             .arena
             .take()
             .ok_or_else(|| io::Error::other("RTC UDP arena is missing"))?;
-        while !arena.is_full() && arena.append_from(&mut self.udp.packets) {}
+        // A terminal packet must never share an arena with unclassified
+        // control or protected media, even for the same path.
+        let terminal_deadline = if let Some(packet) = self.udp.terminal.take() {
+            if !arena.stage_image(packet.path, &packet.payload, Default::default()) {
+                return Err(io::Error::other(
+                    "RTC terminal UDP could not enter its arena",
+                ));
+            }
+            Some(packet.deadline)
+        } else {
+            while !arena.is_full() && arena.append_from(&mut self.udp.packets) {}
+            None
+        };
         let handoff = self
             .udp
             .handoff
@@ -794,10 +816,16 @@ impl RtcOwner {
         let authority = self.authority.clone();
         let stop = self.stop.clone();
         let expiry = Instant::now() + std::time::Duration::from_millis(100);
+        let expiry = terminal_deadline.map_or(expiry, |deadline| deadline.min(expiry));
         let (turn, receipt) = port
             .prepare_scoped(arena, Some(expiry), move |check| {
-                !stop.is_cancelled()
-                    && authority.authorizes_now()
+                if stop.is_cancelled() {
+                    return false;
+                }
+                if terminal_deadline.is_some() {
+                    return check.is_none() && authority.is_retiring();
+                }
+                authority.authorizes_now()
                     && match check {
                         None => true,
                         Some(permit) => {

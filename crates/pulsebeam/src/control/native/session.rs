@@ -2544,6 +2544,17 @@ impl NativeSession {
         }
     }
 
+    pub(super) fn output_closes_session(&self) -> bool {
+        self.closed
+            && self.rows.get(&Key::Session).is_some_and(|row| {
+                self.pending.as_ref().is_some_and(|pending| {
+                    pending.selected.iter().any(|selected| {
+                        selected.key == Key::Session && selected.version == row.version
+                    })
+                })
+            })
+    }
+
     pub(crate) fn take_output(&mut self) -> Option<SignalingOutput> {
         self.pending.as_mut()?.output.take()
     }

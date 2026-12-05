@@ -142,6 +142,12 @@ impl MediaAuthority {
         self
     }
 
+    pub(crate) fn is_retiring(&self) -> bool {
+        self.execution
+            .as_ref()
+            .is_some_and(ExecutionAuthority::is_retiring)
+    }
+
     pub(crate) fn authorizes_now(&self) -> bool {
         self.authorizes(unix_now())
     }

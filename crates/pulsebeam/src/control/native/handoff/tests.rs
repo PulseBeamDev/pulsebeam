@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn retirement_fences_execution_and_failure_revokes_retirement() {
+    let (ready, _notices) = mailbox::bounded(NonZeroUsize::MIN);
+    let (controller, endpoint) = pair(ConnectionId::new(), ready);
+    let authority = endpoint.execution_authority();
+    assert!(authority.is_live());
+    assert!(!authority.is_retiring());
+    controller.stop_execution();
+    assert!(!authority.is_live());
+    assert!(authority.is_retiring());
+    controller.stop();
+    assert!(!authority.is_live());
+    assert!(!authority.is_retiring());
+}
+
+#[test]
 fn pressure_and_terminal_failure_are_counted_once_with_bounded_labels() {
     let recorder = crate::shard::recorder::ShardRecorder::new();
     metrics::with_local_recorder(&recorder, || {

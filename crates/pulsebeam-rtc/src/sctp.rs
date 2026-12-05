@@ -62,7 +62,7 @@ const LIFECYCLE_BYTES: usize = std::mem::size_of::<(u64, BufferedMessage)>();
 const CHANNEL_BYTES: usize = std::mem::size_of::<(StreamId, Channel)>();
 const EVENT_BYTES: usize = std::mem::size_of::<QueuedEvent>();
 #[cfg(test)]
-const PACKET_BYTES: usize = std::mem::size_of::<Vec<u8>>();
+const PACKET_BYTES: usize = std::mem::size_of::<SctpPacket>();
 const CHANNEL_NOTIFICATIONS: u8 = 3;
 const RESET_BYTES: usize =
     std::mem::size_of::<(StreamId, ResetState)>() + std::mem::size_of::<StreamId>();
@@ -126,7 +126,8 @@ pub(crate) struct Association {
     channels: BTreeMap<StreamId, Channel>,
     pending_installations: BTreeMap<StreamId, Channel>,
     installation_cursor: Option<StreamId>,
-    outgoing: VecDeque<Vec<u8>>,
+    outgoing: VecDeque<SctpPacket>,
+    terminal: Option<TerminalSend>,
     events: VecDeque<QueuedEvent>,
     lifecycles: BTreeMap<u64, BufferedMessage>,
     next_lifecycle: u64,
@@ -151,6 +152,76 @@ pub(crate) struct Association {
 // and all access requires &mut self, so moving the complete ownership graph to
 // another thread cannot create concurrent access or a cross-thread drop race.
 unsafe impl Send for Association {}
+
+pub(crate) struct SctpPacket {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) terminal_deadline: Option<Instant>,
+}
+
+struct TerminalSend {
+    stream: StreamId,
+    lifecycle: u64,
+    deadline: Instant,
+    message_id: Option<(u8, u32)>,
+}
+
+impl TerminalSend {
+    fn contains_only_terminal(&mut self, packet: &[u8]) -> bool {
+        // DATA/I-DATA keep the same SSN/MID across fragments and retransmissions.
+        // The first beginning chunk on this drained, reserved stream identifies
+        // our message. Never promote a packet bundled with other SCTP work.
+        let Some(mut chunks) = packet.get(12..).filter(|chunks| !chunks.is_empty()) else {
+            return false;
+        };
+        let mut only_terminal = true;
+        while !chunks.is_empty() {
+            let Some(header) = chunks.first_chunk::<4>() else {
+                return false;
+            };
+            let [kind, flags, hi, lo] = *header;
+            let length = usize::from(u16::from_be_bytes([hi, lo]));
+            if length < 4 {
+                return false;
+            }
+            let Some(chunk) = chunks.get(..length) else {
+                return false;
+            };
+            let Some(rest) = chunks.get(length.next_multiple_of(4)..) else {
+                return false;
+            };
+            chunks = rest;
+
+            let (message_id, ppid) = match kind {
+                0 if length > 16 => (
+                    u32::from(u16::from_be_bytes([chunk[10], chunk[11]])),
+                    &chunk[12..16],
+                ),
+                64 if length > 20 => (
+                    u32::from_be_bytes(chunk[12..16].try_into().unwrap()),
+                    &chunk[16..20],
+                ),
+                _ => {
+                    only_terminal = false;
+                    continue;
+                }
+            };
+            let beginning = flags & 2 != 0;
+            if flags & 4 != 0
+                || u16::from_be_bytes([chunk[8], chunk[9]]) != self.stream.0
+                || (kind == 0 || beginning) && ppid != 53u32.to_be_bytes()
+            {
+                only_terminal = false;
+                continue;
+            }
+            let id = (kind, message_id);
+            if beginning && self.message_id.is_none() {
+                self.message_id = Some(id);
+            }
+            only_terminal &= self.message_id == Some(id);
+        }
+        only_terminal
+    }
+}
 
 struct QueuedEvent {
     lifetime: Option<Generation>,
@@ -195,6 +266,7 @@ enum ChannelState {
 }
 
 struct BufferedMessage {
+    stream: StreamId,
     lifetime: Generation,
     bytes: usize,
 }
@@ -255,6 +327,7 @@ impl Association {
             pending_installations: BTreeMap::new(),
             installation_cursor: None,
             outgoing: VecDeque::new(),
+            terminal: None,
             events: VecDeque::new(),
             lifecycles: BTreeMap::new(),
             next_lifecycle: 1,
@@ -693,6 +766,26 @@ impl Association {
         channel: DataChannelId,
         message: DataMessage,
     ) -> Result<(), (WriteError, DataMessage)> {
+        self.send_message(at, channel, message, None)
+    }
+
+    pub(crate) fn send_terminal(
+        &mut self,
+        at: Instant,
+        channel: DataChannelId,
+        message: DataMessage,
+        deadline: Instant,
+    ) -> Result<(), (WriteError, DataMessage)> {
+        self.send_message(at, channel, message, Some(deadline))
+    }
+
+    fn send_message(
+        &mut self,
+        at: Instant,
+        channel: DataChannelId,
+        message: DataMessage,
+        terminal_deadline: Option<Instant>,
+    ) -> Result<(), (WriteError, DataMessage)> {
         let admission = (|| {
             let Some(entry) = self.channel(StreamId(channel.value())) else {
                 return Err(WriteError::UnknownDataChannel(channel));
@@ -702,6 +795,35 @@ impl Association {
                 return Err(WriteError::InvalidState);
             }
             let stream = entry.stream;
+            if self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.stream == stream)
+            {
+                return Err(WriteError::InvalidState);
+            }
+            if let Some(deadline) = terminal_deadline {
+                if self.terminal.is_some()
+                    || at >= deadline
+                    || !entry.config.negotiated
+                    || !entry.config.ordered
+                    || entry.config.reliability != DataReliability::Reliable
+                    || !matches!(&message, DataMessage::Binary(bytes) if !bytes.is_empty())
+                {
+                    return Err(WriteError::InvalidState);
+                }
+                // The native socket does not attach a lifecycle ID to packets.
+                // Establish an exclusive DATA lifetime before labeling any of them.
+                if self.native_drain_exhausted
+                    || self.socket.buffered_amount(stream) != 0
+                    || self
+                        .lifecycles
+                        .values()
+                        .any(|message| message.stream == stream)
+                {
+                    return Err(WriteError::WouldBlock);
+                }
+            }
             let payload_bytes = match &message {
                 DataMessage::Text(bytes) | DataMessage::Binary(bytes) => bytes.len(),
             };
@@ -750,11 +872,20 @@ impl Association {
             Ok(admission) => admission,
             Err(reason) => return Err((reason, message)),
         };
+        if let Some(deadline) = terminal_deadline {
+            self.terminal = Some(TerminalSend {
+                stream,
+                lifecycle,
+                deadline,
+                message_id: None,
+            });
+        }
         self.next_lifecycle = self.next_lifecycle.checked_add(1).unwrap_or(0);
         self.buffered_payload_bytes += payload_bytes;
         self.lifecycles.insert(
             lifecycle,
             BufferedMessage {
+                stream,
                 lifetime,
                 bytes: payload_bytes,
             },
@@ -849,9 +980,14 @@ impl Association {
         !self.stopped && !self.outgoing.is_empty()
     }
 
-    pub(crate) fn poll_packet(&mut self) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    fn poll_packet(&mut self) -> Option<Vec<u8>> {
+        self.poll_classified_packet().map(|packet| packet.bytes)
+    }
+
+    pub(crate) fn poll_classified_packet(&mut self) -> Option<SctpPacket> {
         let packet = self.outgoing.pop_front()?;
-        self.outgoing_packet_bytes -= packet.capacity();
+        self.outgoing_packet_bytes -= packet.bytes.capacity();
         self.release_idle_packets();
         Some(packet)
     }
@@ -874,7 +1010,16 @@ impl Association {
         };
         backing.commit(&mut self.outgoing);
         self.outgoing_packet_bytes = bytes;
-        self.outgoing.push_back(packet);
+        let terminal_deadline = self.terminal.as_mut().and_then(|terminal| {
+            (self.now < terminal.deadline
+                && self.lifecycles.contains_key(&terminal.lifecycle)
+                && terminal.contains_only_terminal(&packet))
+            .then_some(terminal.deadline)
+        });
+        self.outgoing.push_back(SctpPacket {
+            bytes: packet,
+            terminal_deadline,
+        });
         Ok(())
     }
 
@@ -1113,8 +1258,12 @@ impl Association {
                         self.close_stream(stream);
                         self.discard_installation(stream, true);
                     }
+                    SocketEvent::OnConnectionRestarted() => {
+                        if let Some(terminal) = &mut self.terminal {
+                            terminal.deadline = self.now;
+                        }
+                    }
                     SocketEvent::OnConnected()
-                    | SocketEvent::OnConnectionRestarted()
                     | SocketEvent::OnError(_, _)
                     | SocketEvent::OnBufferedAmountLow(_)
                     | SocketEvent::OnTotalBufferedAmountLow()
@@ -1681,7 +1830,11 @@ impl Association {
 
     #[cfg(test)]
     fn test_packet_bytes(&self) -> usize {
-        let packets = self.outgoing.iter().map(Vec::capacity).sum::<usize>();
+        let packets = self
+            .outgoing
+            .iter()
+            .map(|packet| packet.bytes.capacity())
+            .sum::<usize>();
         assert_eq!(packets, self.outgoing_packet_bytes);
         let bytes = packets + self.outgoing.capacity() * PACKET_BYTES;
         assert!(bytes <= self.max_packet_bytes);
@@ -2068,6 +2221,83 @@ mod tests {
         (left, right, now, start)
     }
 
+    #[test]
+    fn terminal_data_marks_only_its_own_sctp_fragments() {
+        let (mut left, mut right, mut now, start) =
+            connected_pair(ConnectionLimits::default(), ConnectionLimits::default());
+        let signaling = DataChannelId::from_value(0);
+        let application = DataChannelId::from_value(2);
+        for channel in [signaling, application] {
+            let mut config = config(DataReliability::Reliable, true);
+            config.id = Some(channel);
+            config.negotiated = true;
+            left.open(now, config.clone()).unwrap();
+            right.open(now, config).unwrap();
+        }
+        let message = DataMessage::Binary(vec![0x7a; 3 * SCTP_MTU].into());
+        let ordinary = DataMessage::Binary(vec![0x41; 32].into());
+        let deadline = start + Duration::from_secs(1);
+        left.send(now, signaling, ordinary.clone()).unwrap();
+        let Err((WriteError::WouldBlock, message)) =
+            left.send_terminal(now, signaling, message, deadline)
+        else {
+            panic!("ordinary signaling must drain before the terminal admission");
+        };
+        for _ in 0..30 {
+            drive(
+                &mut left,
+                &mut right,
+                &mut now,
+                start,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            if left.lifecycles.is_empty() {
+                break;
+            }
+        }
+        assert!(left.lifecycles.is_empty());
+        left.send(now, application, ordinary.clone()).unwrap();
+        left.send_terminal(now, signaling, message.clone(), deadline)
+            .unwrap();
+        assert!(matches!(
+            left.send(now, signaling, ordinary),
+            Err((WriteError::InvalidState, _))
+        ));
+        let ordinary_packet = left.poll_classified_packet().unwrap();
+        assert_eq!(ordinary_packet.terminal_deadline, None);
+
+        let mut packets = 0;
+        let mut terminal = left.poll_classified_packet().unwrap();
+        // Exercise the classifier on a mixed datagram without mutating peer input.
+        let mut mixed = terminal.bytes.clone();
+        mixed.extend_from_slice(&ordinary_packet.bytes[12..]);
+        assert!(
+            !left
+                .terminal
+                .as_mut()
+                .unwrap()
+                .contains_only_terminal(&mixed)
+        );
+        loop {
+            assert_eq!(terminal.terminal_deadline, Some(deadline));
+            right.handle_input(now, &terminal.bytes);
+            packets += 1;
+            let Some(next) = left.poll_classified_packet() else {
+                break;
+            };
+            terminal = next;
+        }
+        assert!(packets > 1);
+        assert!(
+            std::iter::from_fn(|| right.poll_event(now)).any(|event| matches!(
+                event,
+                Event::DataChannel(DataChannelEvent::Message { channel, message: received })
+                    if channel == signaling && received == message
+            ))
+        );
+    }
+
     fn opened_channel(events: &[Event]) -> Option<DataChannelId> {
         events.iter().find_map(|event| match event {
             Event::DataChannel(DataChannelEvent::Opened { channel, .. }) => Some(*channel),
@@ -2185,7 +2415,7 @@ mod tests {
         let mut right_events = Vec::new();
         left.connect(now);
         assert_eq!(
-            left.outgoing.front().unwrap().get(20..24),
+            left.outgoing.front().unwrap().bytes.get(20..24),
             Some(u32::MAX.to_be_bytes().as_slice()),
             "native INIT advertises the exact full-width receive window without allocating its capacity"
         );

@@ -9,7 +9,8 @@ use ahash::{HashMap, HashMapExt};
 use bytes::Bytes;
 use pulsebeam_rtc::{
     AcceptedConnection, AuthenticatedPath, DataMessage, EcnCodepoint, Event, NetworkInput,
-    NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, TransmitTarget,
+    NetworkProtocol, Output, RtcConnection, RtpExtension, RtpWrite, SessionInfo, Transmit,
+    TransmitTarget,
 };
 use pulsebeam_runtime::net::{
     RecvPacketBatch, TxOffer, TxPath, TxTicket, UdpOutcome, UdpWindow,
@@ -24,7 +25,7 @@ use crate::ice_tcp::{FlowRoute, PreparedTcpWrite, TcpFlow, TcpFlowId, TcpIngress
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
-use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue};
+use crate::participant::batcher::{Handoff, NetworkEgress, OwnedPacketQueue, TerminalUdp};
 use crate::participant::signaling::{SignalingOutput, SignalingWrite, SignalingWriter};
 use crate::route::NodeTransportAddress;
 use crate::rtp::{Codec as RtpCodec, Frequency, RtpExtensions, RtpPacket};
@@ -345,6 +346,7 @@ pub(crate) struct RtcDriver {
     encodings: HashMap<Ssrc, Encoding>,
     input_observation: Option<InputObservation>,
     udp_packets: OwnedPacketQueue,
+    terminal_udp: Option<TerminalUdp>,
     scoped_media: Option<ScopedMedia>,
     pending_tcp_write: Option<(FlowRoute, Handoff)>,
     pending_udp_write: Option<UdpHandoff>,
@@ -403,6 +405,7 @@ impl RtcDriver {
             encodings: HashMap::new(),
             input_observation: None,
             udp_packets: OwnedPacketQueue::with_capacity(udp_gso_size),
+            terminal_udp: None,
             scoped_media: None,
             pending_tcp_write: None,
             pending_udp_write: None,
@@ -807,6 +810,9 @@ impl RtcDriver {
     }
 
     pub(crate) fn drain_network(&mut self, egress: &mut impl NetworkEgress) {
+        if self.terminal_udp.is_some() {
+            egress.append_terminal_udp(&mut self.terminal_udp);
+        }
         loop {
             match egress.append_udp(&mut self.udp_packets) {
                 super::batcher::AppendStatus::Drained => break,
@@ -829,7 +835,7 @@ impl RtcDriver {
         &mut self,
         observer: Option<&mut AuthenticatedIngressObserver<'_>>,
     ) -> TransportPollOutput {
-        if self.udp_packets.is_full() {
+        if self.udp_packets.is_full() || self.terminal_udp.is_some() {
             return TransportPollOutput::Pending;
         }
         let now = self.rtc_clock.into();
@@ -882,32 +888,20 @@ impl RtcDriver {
                 });
                 TransportPollOutput::Pending
             }
-            Output::Transmit(tx) => {
-                match tx.target {
-                    TransmitTarget::Udp { local, remote, .. } => {
-                        if !self.udp_packets.push_on_path(
-                            TxPath::from_tuple(local, remote),
-                            tx.payload.to_vec(),
-                            None,
-                            Default::default(),
-                        ) {
-                            metrics::counter!("participant_udp_egress_dropped_bytes", "reason" => "queue_full")
-                                .increment(tx.payload.len() as u64);
-                        }
-                    }
-                    TransmitTarget::IceTcp { local, remote, .. } => {
-                        // The I/O task owns RFC 4571 framing and all partial writes.
-                        match tcp_frame_payload(&tx.payload) {
-                            Some([]) => {}
-                            Some(payload) => {
-                                // Deferred replies belong to the original socket, even after EOF.
-                                let flow = self.tcp_flow_for(local, remote);
-                                let _ = self.send_tcp(remote, flow, payload);
-                            }
-                            None => self.rtc.abort(),
-                        }
-                    }
+            Output::TerminalTransmit { transmit, deadline } => {
+                if let TransmitTarget::Udp { local, remote, .. } = transmit.target {
+                    self.terminal_udp = Some(TerminalUdp {
+                        path: TxPath::from_tuple(local, remote),
+                        payload: transmit.payload.to_vec(),
+                        deadline: deadline.into(),
+                    });
+                } else {
+                    self.queue_transmit(transmit);
                 }
+                TransportPollOutput::Transmit
+            }
+            Output::Transmit(transmit) => {
+                self.queue_transmit(transmit);
                 TransportPollOutput::Transmit
             }
             Output::Event(event) => TransportPollOutput::Event(Box::new(event)),
@@ -915,6 +909,35 @@ impl RtcDriver {
             _ => TransportPollOutput::Pending,
         }
     }
+
+    fn queue_transmit(&mut self, tx: Transmit) {
+        match tx.target {
+            TransmitTarget::Udp { local, remote, .. } => {
+                if !self.udp_packets.push_on_path(
+                    TxPath::from_tuple(local, remote),
+                    tx.payload.to_vec(),
+                    None,
+                    Default::default(),
+                ) {
+                    metrics::counter!("participant_udp_egress_dropped_bytes", "reason" => "queue_full")
+                        .increment(tx.payload.len() as u64);
+                }
+            }
+            TransmitTarget::IceTcp { local, remote, .. } => {
+                // The I/O task owns RFC 4571 framing and all partial writes.
+                match tcp_frame_payload(&tx.payload) {
+                    Some([]) => {}
+                    Some(payload) => {
+                        // Deferred replies belong to the original socket, even after EOF.
+                        let flow = self.tcp_flow_for(local, remote);
+                        let _ = self.send_tcp(remote, flow, payload);
+                    }
+                    None => self.rtc.abort(),
+                }
+            }
+        }
+    }
+
     pub(super) fn open_native_data(
         &mut self,
         cid: ChannelId,
@@ -1105,8 +1128,9 @@ impl RtcDriver {
     pub(crate) fn offer_signaling(
         &mut self,
         output: SignalingOutput,
+        terminal: bool,
     ) -> Result<(), SignalingOutput> {
-        self.signaling.offer(output)
+        self.signaling.offer(output, terminal)
     }
 
     pub(crate) fn poll_signaling(&mut self) -> SignalingWrite {
@@ -1676,6 +1700,7 @@ impl RtcDriver {
         self.pending_mutations.clear();
         self.input_observation = None;
         self.udp_packets.discard();
+        self.terminal_udp = None;
         self.pending_tcp.clear();
         for (_, flow) in self.tcp_flows.drain() {
             Self::retire_writer(&mut self.retiring_tcp_writers, flow);
