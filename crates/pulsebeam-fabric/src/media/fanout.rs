@@ -830,7 +830,9 @@ impl SourceFanout {
                 }
                 if expected < sequence {
                     if covers_omission(frozen.omitted, expected..sequence) {
-                        staged.omitted = staged.omitted.saturating_add(sequence - expected);
+                        staged.omitted = staged
+                            .omitted
+                            .saturating_add(sequence.saturating_sub(expected));
                     } else if !self
                         .media_identity
                         .as_ref()
@@ -856,7 +858,7 @@ impl SourceFanout {
                 )?;
                 let mut report = Offers::default();
                 staged.offer(now, work, Some(ingress), Some(&dd), true, &mut report);
-                if report.enqueued + report.omitted != 1 {
+                if report.enqueued.checked_add(report.omitted) != Some(1) {
                     return None;
                 }
                 expected = sequence.checked_add(1)?;

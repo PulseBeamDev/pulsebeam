@@ -1273,7 +1273,9 @@ fn repair_requires_confirmed_expectation_even_after_reporting() {
         });
         assert!(fanout.settle_data_propagation(now, unit, branch, destination, outcome));
         assert_eq!(
-            fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| unreachable!()),
+            fanout.tick_data_propagation(destination.space(), now, |_, _, _, _| panic!(
+                "settlement must not write again"
+            )),
             Some(PropagationStep::Settled {
                 unit,
                 branch,
@@ -1891,7 +1893,13 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     assert_ne!(left, replacement);
     assert_eq!(fanout.pop_live_readiness(fast.space()), Some((right, fast)));
     assert!(fanout.pop_live_readiness(slow.space()).is_none());
-    offer(&mut fanout, expires, successor + 1, b"replacement").unwrap();
+    offer(
+        &mut fanout,
+        expires,
+        successor.checked_add(1).unwrap(),
+        b"replacement",
+    )
+    .unwrap();
     assert_eq!(slow_port.take(expires), Some(slow_alias));
     assert_eq!(
         fanout.pop_live_readiness(slow.space()),

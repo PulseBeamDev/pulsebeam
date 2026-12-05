@@ -1,3 +1,7 @@
+#[allow(
+    clippy::disallowed_types,
+    reason = "one atomic state per worker binding, shared only by the route owners"
+)]
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -48,6 +52,10 @@ pub struct MediaAdmission {
 }
 
 impl Default for MediaAdmission {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "allocate the single shared binding state"
+    )]
     fn default() -> Self {
         Self {
             id: MediaBindingId(Id::allocate()),

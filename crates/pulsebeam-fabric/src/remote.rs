@@ -446,18 +446,18 @@ pub(super) fn dispatch<P, F>(
 ) -> Result<Published, TrySendError<P>> {
     let mut outcome = Published::default();
     let position = images.next_position();
-    let mut local = 0;
+    let mut local = 0usize;
     for dest in destinations {
         let Some(binding) = bindings.get_mut(&dest.subscription) else {
-            outcome.closed += 1;
+            outcome.closed = outcome.closed.saturating_add(1);
             continue;
         };
         match position {
             Some(position) if !binding.delivery.is_full() => {
                 enqueue(binding, subscribers, dest, position);
-                local += 1;
+                local = local.saturating_add(1);
             }
-            _ => outcome.saturated += 1,
+            _ => outcome.saturated = outcome.saturated.saturating_add(1),
         }
     }
     if let Some(position) = position.filter(|_| local != 0) {
@@ -466,7 +466,7 @@ pub(super) fn dispatch<P, F>(
             outcome.record(&send_peer(peer, payload));
         }
         images.retain(position, packet, local);
-        outcome.admitted += local;
+        outcome.admitted = outcome.admitted.saturating_add(local);
         return Ok(outcome);
     }
 

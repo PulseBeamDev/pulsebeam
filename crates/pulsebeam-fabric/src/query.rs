@@ -346,6 +346,11 @@ impl<B: CatalogBody> Default for CatalogReads<B> {
     }
 }
 
+type CatalogCompletion<B> = (
+    <B as CatalogBody>::Watch,
+    Result<(), <B as CatalogBody>::Error>,
+);
+
 impl<B: CatalogBody> CatalogReads<B> {
     pub fn window(&self, order: Order<B>, now: Instant) -> Option<&CatalogWindow<B>> {
         Self::active_window(&self.windows, order, now)
@@ -439,7 +444,7 @@ impl<B: CatalogBody> CatalogReads<B> {
         reply: B::Reply,
         now: Instant,
         desired: &[Order<B>],
-    ) -> Option<(B::Watch, Result<(), B::Error>)> {
+    ) -> Option<CatalogCompletion<B>> {
         // Leave timeout settlement to prune so a late reply cannot swallow the
         // invalidation of a prior window that needed a refill.
         if self
@@ -783,7 +788,7 @@ mod tests {
         assert!(reads.window(*overflow, now).is_none());
         let (withdrawn, current) = desired.split_first().unwrap();
         reads.prune(current, now, |watch| {
-            assert_eq!(watch, withdrawn.demand.watch)
+            assert_eq!(watch, withdrawn.demand.watch);
         });
         let id = send(&mut reads, current, now, true);
         assert_eq!(

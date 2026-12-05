@@ -313,7 +313,7 @@ mod tests {
         );
         watches.observe_source(1, Name { kind: 4, ..NAME });
         watches.observe_source(1, Name { track: 3, ..NAME });
-        assert!(!watches.service_next(|_, _| unreachable!()));
+        assert!(!watches.service_next(|_, _| panic!("unmatched source woke a selector")));
         watches.observe_source(1, NAME);
         watches.observe_source(1, Name { room: 3, ..NAME });
         let mut owners = Vec::new();
@@ -353,7 +353,7 @@ mod tests {
         }));
         watches.remove_connection(1);
         watches.set_exact((3, 1), 1, Some(NAME));
-        assert!(!watches.service_next(|_, _| unreachable!()));
+        assert!(!watches.service_next(|_, _| panic!("withdrawn watch retained its pending wake")));
         assert_eq!(
             watches.owners_after(Some((2, 1))).collect::<Vec<_>>(),
             [(3, 1)]

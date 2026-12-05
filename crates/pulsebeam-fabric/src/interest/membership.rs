@@ -181,6 +181,8 @@ where
     }
 }
 
+type Declarations<N, S, D, P, K> = SlotMap<InterestId, (N, Declaration<S, D, P, K>)>;
+
 /// Desired membership for authorized namespaces. Selection does not install a
 /// binding or confer permission to send media.
 #[derive(Debug)]
@@ -188,7 +190,7 @@ pub struct Membership<N, S, D, P, K> {
     sources: HashMap<S, (N, SourceName<P, K>)>,
     source_facets: HashMap<N, Facets<P, K, S>>,
     interests: Interests<S, D, InterestId>,
-    declarations: SlotMap<InterestId, (N, Declaration<S, D, P, K>)>,
+    declarations: Declarations<N, S, D, P, K>,
     anchors: HashMap<N, Anchors<S, P, K>>,
     by_subscriber: HashMap<D, HashSet<InterestId>>,
     by_ref: HashMap<(N, D, u64), InterestId>,
@@ -541,7 +543,7 @@ where
 
 fn matching<'a, N, S, D, P, K>(
     anchors: Option<&'a Anchors<S, P, K>>,
-    declarations: &'a SlotMap<InterestId, (N, Declaration<S, D, P, K>)>,
+    declarations: &'a Declarations<N, S, D, P, K>,
     source: S,
     name: &'a SourceName<P, K>,
 ) -> impl Iterator<Item = (InterestId, &'a Declaration<S, D, P, K>)> + 'a

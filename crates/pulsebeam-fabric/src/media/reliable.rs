@@ -427,7 +427,7 @@ impl Expectations {
                 shard.projected = false;
                 if let Some(at) = shard.notice_at.take() {
                     self.notices.remove(&(at, seq, index));
-                    open.pending_shards -= 1;
+                    open.pending_shards = open.pending_shards.saturating_sub(1);
                     Self::queue_cohort_reclamation(&mut self.completed_cohorts, seq, open);
                 }
             }
@@ -493,7 +493,7 @@ impl Expectations {
         };
         if result == ExpectationWrite::Revoked {
             shard.notice_at = None;
-            open.pending_shards -= 1;
+            open.pending_shards = open.pending_shards.saturating_sub(1);
             Self::queue_cohort_reclamation(&mut self.completed_cohorts, seq, open);
         } else {
             shard.projected |= result == ExpectationWrite::Queued;
@@ -853,7 +853,7 @@ mod tests {
                 expired,
                 || [],
                 cohort,
-                |_| unreachable!(),
+                |_| panic!("new cohort must not reclaim a live entry"),
             ),
             Ok(ExpectationAdmission::First)
         );
@@ -885,7 +885,7 @@ mod tests {
                 later,
                 || [],
                 cohort,
-                |_| unreachable!(),
+                |_| panic!("new cohort must not reclaim a live entry"),
             ),
             Ok(ExpectationAdmission::First)
         );
@@ -922,7 +922,14 @@ mod tests {
             None
         );
         assert_eq!(
-            ledger.accept(grace_end, None, expired, || [], cohort, |_| unreachable!()),
+            ledger.accept(
+                grace_end,
+                None,
+                expired,
+                || [],
+                cohort,
+                |_| panic!("retired cohort must not reclaim a live entry")
+            ),
             Err(ExpectationError::Retired)
         );
         assert_eq!(

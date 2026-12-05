@@ -139,7 +139,7 @@ impl<P> Images<P> {
     fn retain(&mut self, position: u64, payload: P, readers: usize) {
         debug_assert_eq!(position, self.next);
         debug_assert!(readers > 0);
-        self.next = position + 1;
+        self.next = position.saturating_add(1);
         self.records.insert(position, Image { payload, readers });
     }
 
@@ -153,7 +153,7 @@ impl<P> Images<P> {
             return self.records.take(&position).map(|image| image.payload);
         }
         let payload = (self.copy?)(&image.payload);
-        image.readers -= 1;
+        image.readers = image.readers.saturating_sub(1);
         Some(payload)
     }
 }
