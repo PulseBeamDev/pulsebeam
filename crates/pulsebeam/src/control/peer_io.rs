@@ -157,10 +157,9 @@ impl PeerIo {
     pub(crate) fn set_links(
         &mut self,
         links: pulsebeam_link::LinkControl<crate::link::WanDelivery>,
-        ports: Vec<pulsebeam_link::PortId>,
         origin: pulsebeam_runtime::time::Instant,
     ) {
-        self.links = Some(super::link::Links::new(links, ports, origin));
+        self.links = Some(super::link::Links::new(links, origin));
     }
 
     pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
@@ -614,8 +613,9 @@ mod tests {
         let mut link =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let peer = link.reserve_network_id().unwrap();
-        let (port, _frames) = link.create_port().unwrap();
-        io.set_links(link, vec![port], now);
+        let (_, frames) = link.create_port().unwrap();
+        core.set_wan_receive(crate::link::receive::ReceivePort::new(shard, frames, now));
+        io.set_links(link, now);
         let publisher = ConnectionId::new();
         let publication = publisher.fixture_publication(crate::entity::TrackKind::Data, "transit");
         let room = ProjectRoomKey::fixture(RoomId::new("transit").unwrap());

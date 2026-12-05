@@ -107,7 +107,10 @@ fn saturation_returns_ownership_and_expiry_does_not_escape_work_budget() {
 fn closed_port_wakes_parked_receiver_and_cannot_alias_replacement() {
     let (mut links, _) = fixture();
     let (port, mut rx) = links.create_port().unwrap();
-    let (_, tx) = bind(&mut links, port, 1);
+    let tag = DeliveryTag::from_raw(1);
+    let old = rx.endpoint(tag);
+    let (_, tx) = links.bind_send(old.into()).unwrap();
+    assert_eq!(tx.local_endpoint(), Some(old));
     future::block_on(async {
         let wait = rx.readable();
         futures_lite::pin!(wait);
@@ -120,7 +123,14 @@ fn closed_port_wakes_parked_receiver_and_cannot_alias_replacement() {
     links.close_port(port);
     let error = tx.try_send(1, LinkTime::from_nanos(10)).unwrap_err();
     assert_eq!(error.kind, SendErrorKind::Closed);
-    let (_, fresh) = bind(&mut links, replacement, 2);
+    assert!(matches!(
+        links.bind_send(old.into()),
+        Err(BindError::Closed)
+    ));
+    let current = new_rx.endpoint(tag);
+    let (_, fresh) = links.bind_send(current.into()).unwrap();
+    assert_eq!(fresh.local_endpoint(), Some(current));
+    assert_ne!(fresh.local_endpoint(), tx.local_endpoint());
     fresh.try_send(2, LinkTime::from_nanos(10)).unwrap();
     let mut batch = Vec::new();
     assert_eq!(new_rx.try_recv_batch(&mut batch, 1), 1);

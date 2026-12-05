@@ -31,7 +31,7 @@ impl Links {
 async fn border_media_network_cannot_back_an_ownership_session() {
     let origin = Instant::now();
     let control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-    let mut links = Links::new(control, Vec::new(), origin);
+    let mut links = Links::new(control, origin);
     let (_host, provisioner) = wan_host::bind("[::1]:0".parse().unwrap(), origin, None)
         .await
         .unwrap();
@@ -64,8 +64,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         LinkTime::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap())
     })
     .unwrap();
-    let (port, mut mailbox) = control.create_port().unwrap();
-    let mut links = Links::new(control, vec![port], origin);
+    let (_, mut mailbox) = control.create_port().unwrap();
+    let mut links = Links::new(control, origin);
     let address = "127.0.0.1:0".parse().unwrap();
     let (sender_host, sender) = wan_host::bind(address, origin, None).await.unwrap();
     let (receiver_host, provisioner) = wan_host::bind(address, origin, None).await.unwrap();
@@ -176,7 +176,11 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         Err(BindError::Closed)
     ));
     committed
-        .send(InstalledLinkRoute { target, address })
+        .send(InstalledLinkRoute {
+            target,
+            address,
+            endpoint: mailbox.endpoint(crate::link::delivery_tag(address)),
+        })
         .unwrap();
     let mut wrong_ingress = spec();
     wrong_ingress.canonical_ingress = sender_peer;
@@ -628,6 +632,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .send(InstalledLinkRoute {
             target: added_target,
             address: added,
+            endpoint: mailbox.endpoint(crate::link::delivery_tag(added)),
         })
         .unwrap();
     links.reap();
@@ -690,6 +695,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .send(InstalledLinkRoute {
             target,
             address: replacement_address,
+            endpoint: mailbox.endpoint(crate::link::delivery_tag(replacement_address)),
         })
         .unwrap();
     let replacement_window = links

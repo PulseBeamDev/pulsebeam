@@ -63,6 +63,21 @@ pub struct BindingId {
     generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalEndpoint {
+    port: PortId,
+    tag: DeliveryTag,
+}
+
+impl From<LocalEndpoint> for Destination {
+    fn from(endpoint: LocalEndpoint) -> Self {
+        Self::Local {
+            port: endpoint.port,
+            tag: endpoint.tag,
+        }
+    }
+}
+
 pub enum Destination {
     Local {
         port: PortId,
@@ -484,8 +499,15 @@ impl<P> LinkTx<P> {
     }
 
     pub fn local_delivery_tag(&self) -> Option<DeliveryTag> {
+        self.local_endpoint().map(|endpoint| endpoint.tag)
+    }
+
+    pub fn local_endpoint(&self) -> Option<LocalEndpoint> {
         match &self.destination {
-            TxDestination::Local { tag, .. } => Some(*tag),
+            TxDestination::Local { port, tag, .. } => Some(LocalEndpoint {
+                port: *port,
+                tag: *tag,
+            }),
             TxDestination::Network(_) => None,
         }
     }
@@ -606,6 +628,13 @@ pub struct LinkRx<P> {
 }
 
 impl<P> LinkRx<P> {
+    pub fn endpoint(&self, tag: DeliveryTag) -> LocalEndpoint {
+        LocalEndpoint {
+            port: self.port,
+            tag,
+        }
+    }
+
     /// Examines at most max queued items, including discarded items. Returns the
     /// number appended, preserving the caller's work bound under stale floods.
     pub fn try_recv_batch(&mut self, out: &mut Vec<Received<P>>, max: usize) -> usize {

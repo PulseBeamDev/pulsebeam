@@ -5,7 +5,7 @@ use pulsebeam_core::fabric::{
     wan::{FEEDBACK_SSRC, Window},
 };
 use pulsebeam_fabric::media::target_demand::{Advertisement, Receipt};
-use pulsebeam_link::{BindError, BindingCutoff, BindingId, Destination, FabricIngress, LinkTx};
+use pulsebeam_link::{BindError, BindingCutoff, BindingId, FabricIngress, LinkTx};
 
 use super::*;
 use crate::{
@@ -494,12 +494,12 @@ impl Links {
                     return None;
                 }
                 live.children.iter().find_map(|child| {
-                    let tag = crate::link::delivery_tag(child.destination);
+                    let endpoint = self.installed_endpoint(child.destination)?;
                     (child.destination.shard() == shard
                         && receive
                             .bindings
                             .iter()
-                            .any(|(_, tx)| tx.is_live() && tx.local_delivery_tag() == Some(tag)))
+                            .any(|(_, tx)| tx.is_live() && tx.local_endpoint() == Some(endpoint)))
                     .then_some((*child, receive.expires()))
                 })
             })
@@ -539,12 +539,14 @@ impl Links {
         if now >= expires {
             return Err(BindError::Closed);
         }
-        let tag = crate::link::delivery_tag(input.destination);
+        let endpoint = self
+            .installed_endpoint(input.destination)
+            .ok_or(BindError::Closed)?;
         let parent = receive
             .bindings
             .iter()
             .find_map(|(_, tx)| {
-                (tx.is_live() && tx.local_delivery_tag() == Some(tag))
+                (tx.is_live() && tx.local_endpoint() == Some(endpoint))
                     .then(|| tx.local_cutoff())
                     .flatten()
             })
@@ -653,21 +655,13 @@ impl Links {
     }
 
     fn bind_wan_locals(&mut self, addresses: &[NodeRouteAddress]) -> Result<Vec<Local>, BindError> {
-        let ports = addresses
+        let endpoints = addresses
             .iter()
-            .map(|address| {
-                self.ports
-                    .get(address.shard().index())
-                    .copied()
-                    .ok_or(BindError::Closed)
-            })
+            .map(|&address| self.installed_endpoint(address).ok_or(BindError::Closed))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut bindings = Vec::with_capacity(ports.len());
-        for (&address, port) in addresses.iter().zip(ports) {
-            match self.control.bind_send(Destination::Local {
-                port,
-                tag: crate::link::delivery_tag(address),
-            }) {
+        let mut bindings = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            match self.control.bind_send(endpoint.into()) {
                 Ok(binding) => bindings.push(binding),
                 Err(error) => {
                     unbind(&mut self.control, bindings);
@@ -1445,6 +1439,7 @@ impl Links {
         now: Instant,
     ) -> Option<Instant> {
         let window = parent.window?;
+        let endpoint = self.installed_endpoint(parent.destination)?;
         let receive = self
             .wan
             .get(&parent.ingress.association)?
@@ -1460,11 +1455,10 @@ impl Links {
                 parent.publication,
                 parent.destination,
             )
-            && receive.bindings.iter().any(|(_, tx)| {
-                tx.is_live()
-                    && tx.local_delivery_tag()
-                        == Some(crate::link::delivery_tag(parent.destination))
-            }))
+            && receive
+                .bindings
+                .iter()
+                .any(|(_, tx)| tx.is_live() && tx.local_endpoint() == Some(endpoint)))
         .then_some(receive.expires())
     }
 

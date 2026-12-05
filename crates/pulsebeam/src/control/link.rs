@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use pulsebeam_core::identity::NodeId;
-use pulsebeam_link::{LinkControl, NetworkId, PortId};
+use pulsebeam_link::{LinkControl, LocalEndpoint, NetworkId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
@@ -110,7 +110,7 @@ struct PendingInstallation {
 enum InstallationOutcome {
     Pending,
     Rejected,
-    Installed(NodeRouteAddress),
+    Installed(InstalledLinkRoute),
 }
 
 impl PendingInstallation {
@@ -120,7 +120,7 @@ impl PendingInstallation {
                 if receipt.target == self.action.route
                     && receipt.address.shard() == receipt.target.attempt.shard =>
             {
-                InstallationOutcome::Installed(receipt.address)
+                InstallationOutcome::Installed(receipt)
             }
             _ => InstallationOutcome::Rejected,
         }
@@ -131,6 +131,11 @@ impl PendingInstallation {
 struct ReceiveAction {
     route: LinkRouteSpec,
     scope: RouteScope,
+}
+
+struct InstalledReceive {
+    action: ReceiveAction,
+    endpoint: LocalEndpoint,
 }
 
 pub(super) struct LiveReceiveSpec {
@@ -150,29 +155,23 @@ pub(super) struct Links {
     wan: HashMap<NetworkId, wan::WanPeer>,
     peer_ids: HashMap<NetworkId, NodeId>,
     node: Option<RelayNode>,
-    ports: Vec<PortId>,
     clock_origin: Instant,
     endpoints: HashMap<Endpoint, EndpointRegistration>,
     last_attempt: u64,
     pub(super) feedback: feedback::PublisherFeedback,
     ingress_routes: IngressRoutes,
     addresses: HashMap<LinkRouteAttempt, NodeRouteAddress>,
-    route_actions: HashMap<NodeRouteAddress, ReceiveAction>,
+    route_actions: HashMap<NodeRouteAddress, InstalledReceive>,
     installations: HashMap<LinkRouteAttempt, PendingInstallation>,
 }
 
 impl Links {
-    pub(super) fn new(
-        control: LinkControl<WanDelivery>,
-        ports: Vec<PortId>,
-        clock_origin: Instant,
-    ) -> Self {
+    pub(super) fn new(control: LinkControl<WanDelivery>, clock_origin: Instant) -> Self {
         Self {
             control,
             wan: HashMap::new(),
             peer_ids: HashMap::new(),
             node: None,
-            ports,
             clock_origin,
             endpoints: HashMap::new(),
             last_attempt: 0,
@@ -394,10 +393,6 @@ impl Links {
         if self.endpoints.contains_key(&endpoint) {
             return;
         }
-        if self.ports.get(endpoint.shard.index()).is_none() {
-            debug_assert!(false, "endpoint must target a Link port");
-            return;
-        }
         self.last_attempt = self
             .last_attempt
             .checked_add(1)
@@ -464,9 +459,9 @@ impl Links {
         track: PublicationKey,
         address: NodeRouteAddress,
     ) -> bool {
-        self.route_actions.get(&address).is_some_and(|action| {
-            action.route.publication == track
-                && action.scope
+        self.route_actions.get(&address).is_some_and(|installed| {
+            installed.action.route.publication == track
+                && installed.action.scope
                     == RouteScope {
                         room,
                         ingress: peer,
@@ -479,8 +474,12 @@ impl Links {
         self.addresses.contains_key(&attempt) || self.installations.contains_key(&attempt)
     }
 
+    fn installed_endpoint(&self, address: NodeRouteAddress) -> Option<LocalEndpoint> {
+        Some(self.route_actions.get(&address)?.endpoint)
+    }
+
     fn remove_receive_route(&mut self, address: NodeRouteAddress) {
-        if let Some(action) = self.route_actions.remove(&address) {
+        if let Some(InstalledReceive { action, .. }) = self.route_actions.remove(&address) {
             let RouteScope { room, ingress } = action.scope;
             if let std::collections::hash_map::Entry::Occupied(mut routes) =
                 self.ingress_routes.entry(ingress)
@@ -530,12 +529,14 @@ impl Links {
                     Err(oneshot::error::TryRecvError::Empty) => InstallationOutcome::Pending,
                 };
             }
-            if let InstallationOutcome::Installed(address) = pending.outcome
+            if let InstallationOutcome::Installed(InstalledLinkRoute {
+                address, endpoint, ..
+            }) = pending.outcome
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     self.route_actions.entry(address)
             {
                 let action = pending.action;
-                entry.insert(action);
+                entry.insert(InstalledReceive { action, endpoint });
                 self.addresses.insert(*attempt, address);
                 let RouteScope { room, ingress } = action.scope;
                 self.ingress_routes
@@ -558,9 +559,9 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn link_quarantines_an_endpoint_slot_only_after_its_cutoff() {
         let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _frames) = control.create_port().unwrap();
+        let (_, frames) = control.create_port().unwrap();
         let peer = control.reserve_network_id().unwrap();
-        let mut links = Links::new(control, vec![port], Instant::now());
+        let mut links = Links::new(control, Instant::now());
         let shard = ShardId::new(0);
         let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
         let publisher = crate::entity::ConnectionId::from_bytes([5; 16]);
@@ -583,6 +584,11 @@ mod tests {
             crate::clock::WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             updates,
         );
+        core.set_wan_receive(crate::link::receive::ReceivePort::new(
+            shard,
+            frames,
+            Instant::now(),
+        ));
         let camera = demand("camera", true);
         let screen = demand("screen", true);
         for publication in [camera.source.publication, screen.source.publication] {
@@ -626,9 +632,8 @@ mod tests {
     #[test]
     fn ingress_demand_keeps_the_attempt_until_the_last_reason_withdraws() {
         let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _frames) = control.create_port().unwrap();
         let peer = control.reserve_network_id().unwrap();
-        let mut links = Links::new(control, vec![port], Instant::now());
+        let mut links = Links::new(control, Instant::now());
         let shard = ShardId::new(0);
         let room = ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap());
         let publisher = crate::entity::ConnectionId::from_bytes([7; 16]);
@@ -709,8 +714,8 @@ mod tests {
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
         let mut control = LinkControl::<WanDelivery>::new(|| LinkTime::from_nanos(0)).unwrap();
-        let (port, _rx) = control.create_port().unwrap();
-        let mut links = Links::new(control, vec![port], Instant::now());
+        let (_, rx) = control.create_port().unwrap();
+        let mut links = Links::new(control, Instant::now());
         let shard = ShardId::new(0);
         let endpoint = Endpoint {
             shard,
@@ -737,6 +742,7 @@ mod tests {
                         publication: endpoint.publication,
                     },
                     address,
+                    endpoint: rx.endpoint(crate::link::delivery_tag(address)),
                 })
                 .is_err()
         );

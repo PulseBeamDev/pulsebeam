@@ -952,11 +952,9 @@ impl NodeBuilder {
             ).unwrap_or(u64::MAX))
         }).map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
         let mut frame_rxs = Vec::with_capacity(shard_count);
-        let mut frame_ports = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            let (port, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
+            let (_, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
             frame_rxs.push(rx);
-            frame_ports.push(port);
         }
 
         let mut rng = self.rng.ok_or_else(|| {
@@ -1157,7 +1155,7 @@ impl NodeBuilder {
         }
 
         let mut peer_io = crate::control::peer_io::PeerIo::new(view_writers);
-        peer_io.set_links(links, frame_ports, clock_origin);
+        peer_io.set_links(links, clock_origin);
         peer_io.set_fabric_owners(fabric_owners);
         if let Some(node) = relay_node {
             peer_io.set_link_node(node);

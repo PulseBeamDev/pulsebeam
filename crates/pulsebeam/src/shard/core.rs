@@ -1757,8 +1757,22 @@ impl ShardCore {
         activated
     }
 
-    pub(super) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceivePort) {
+    pub(crate) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceivePort) {
         self.execution.runtime.wan_receive = Some(receive);
+    }
+
+    #[cfg(test)]
+    fn set_fixture_wan_receive(&mut self) -> pulsebeam_link::LinkControl<crate::link::WanDelivery> {
+        let now = Instant::now();
+        let mut link =
+            pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
+        let (_, rx) = link.create_port().unwrap();
+        self.set_wan_receive(crate::link::receive::ReceivePort::new(
+            self.shard_id(),
+            rx,
+            now,
+        ));
+        link
     }
 
     pub(super) fn drain_wan_receive(&mut self, now: Instant) -> bool {
@@ -3368,7 +3382,7 @@ impl ShardExecution {
             return;
         };
         self.install_link_route(target);
-        if self.link_route_installed(target).is_some() {
+        if self.link_route_address(target).is_some() {
             self.runtime
                 .update_transit_route(target.attempt, source, true);
         } else {
@@ -3380,10 +3394,22 @@ impl ShardExecution {
         &self,
         target: crate::route::LinkRouteSpec,
     ) -> Option<crate::route::InstalledLinkRoute> {
+        let address = self.link_route_address(target)?;
+        let endpoint = self.runtime.wan_receive.as_ref()?.endpoint(address)?;
+        Some(crate::route::InstalledLinkRoute {
+            target,
+            address,
+            endpoint,
+        })
+    }
+
+    fn link_route_address(
+        &self,
+        target: crate::route::LinkRouteSpec,
+    ) -> Option<crate::route::NodeRouteAddress> {
         let address = self.runtime.routes.address(target.attempt)?;
         let track = self.runtime.track_handle(target.publication)?;
-        (self.runtime.routes.resolve(address) == Some(track))
-            .then_some(crate::route::InstalledLinkRoute { target, address })
+        (self.runtime.routes.resolve(address) == Some(track)).then_some(address)
     }
 
     pub(super) fn withdraw_link_route(
@@ -8213,6 +8239,7 @@ mod wrong_owner_tests {
         let publication_id = crate::entity::ConnectionId::new()
             .fixture_publication(crate::entity::TrackKind::Audio, "consistent");
 
+        let _link = core.set_fixture_wan_receive();
         core.fixture_remote_residence(publication_id);
         let target = crate::route::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
@@ -9383,6 +9410,7 @@ mod wrong_owner_tests {
             update_rx,
         );
         let connection = crate::entity::ConnectionId::new();
+        let _link = core.set_fixture_wan_receive();
         let (receiver, _, _) = super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let track_ids = (0..=crate::shard::worker::SHARD_RECEIVER_UPDATE_BUDGET)
             .map(|index| {

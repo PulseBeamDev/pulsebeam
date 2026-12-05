@@ -89,15 +89,15 @@ async fn prove_regional_lanes() {
         router_reservation.local_addr().unwrap(),
     ];
     let stop = CancellationToken::new();
-    let (port, mut mailbox, router_links) = {
+    let (mut mailbox, router_links) = {
         let mut control = link_control(origin);
-        let (port, mailbox) = control.create_port().unwrap();
-        (port, mailbox, control)
+        let (_, mailbox) = control.create_port().unwrap();
+        (mailbox, control)
     };
     let mut peers = [TestPeer::new(), TestPeer::new()];
     let [edge, router] = &mut peers;
-    edge.io.set_links(link_control(origin), vec![], origin);
-    router.io.set_links(router_links, vec![port], origin);
+    edge.io.set_links(link_control(origin), origin);
+    router.io.set_links(router_links, origin);
     let mut services = Vec::new();
     let mut admissions = Vec::new();
     let mut control_tasks = Vec::new();
@@ -217,11 +217,15 @@ async fn prove_regional_lanes() {
     let (receiver, router_control) = open_media(router);
     let edge_task = task::spawn(edge_media.run(stop.child_token()));
     let router_task = task::spawn(router_media.run(stop.child_token()));
+    let address =
+        crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 0), 0);
+    let local = mailbox.endpoint(crate::link::delivery_tag(address));
     let (packet, expected_ingress, window) = send_data(
         edge.io.links.as_mut().unwrap(),
         router.io.links.as_mut().unwrap(),
         [sender, receiver],
         room,
+        (address, local),
     )
     .await;
     assert!(
@@ -341,6 +345,10 @@ async fn send_data(
     receiver: &mut Links,
     [sender_peer, receiver_peer]: [NetworkId; 2],
     room: ProjectRoomKey,
+    (address, endpoint): (
+        crate::route::NodeRouteAddress,
+        pulsebeam_link::LocalEndpoint,
+    ),
 ) -> (FabricPacket<Box<[u8]>>, NetworkId, fabric::wan::Window) {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(5);
@@ -366,10 +374,8 @@ async fn send_data(
             commit
                 .send(crate::route::InstalledLinkRoute {
                     target,
-                    address: crate::route::NodeRouteAddress::new(
-                        crate::route::RouteId::new(target.attempt.shard, 0),
-                        0,
-                    ),
+                    address,
+                    endpoint,
                 })
                 .unwrap();
             receipt

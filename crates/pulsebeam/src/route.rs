@@ -419,6 +419,7 @@ pub(crate) struct LinkRouteSpec {
 pub(crate) struct InstalledLinkRoute {
     pub target: LinkRouteSpec,
     pub address: NodeRouteAddress,
+    pub endpoint: pulsebeam_link::LocalEndpoint,
 }
 
 #[cfg(test)]

@@ -34,6 +34,13 @@ impl ReceivePort {
         }
     }
 
+    pub(crate) fn endpoint(
+        &self,
+        address: NodeRouteAddress,
+    ) -> Option<pulsebeam_link::LocalEndpoint> {
+        (address.shard() == self.shard).then(|| self.rx.endpoint(super::delivery_tag(address)))
+    }
+
     pub(crate) async fn readable(&mut self) -> bool {
         self.rx.readable().await
     }

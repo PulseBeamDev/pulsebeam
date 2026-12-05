@@ -432,6 +432,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
         rx,
     );
+    let _link = core.set_fixture_wan_receive();
     let (owner, mut owner_requests) = crate::shard::fabric_owner::channel();
     let prepare = |after, child, lifetime| {
         let (result, receipt) = pulsebeam_runtime::sync::oneshot::channel();
