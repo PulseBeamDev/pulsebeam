@@ -94,12 +94,6 @@ impl PeerIo {
         self.links = Some(super::link::Links::new(links, ports, origin));
     }
 
-    pub(crate) fn set_feedback_ports(&mut self, ports: Vec<crate::shard::feedback::FeedbackPort>) {
-        if let Some(links) = &mut self.links {
-            links.feedback.set_ports(ports);
-        }
-    }
-
     pub(crate) fn set_link_node(&mut self, node: log::RelayNode) {
         if let Some(links) = &mut self.links {
             links.set_node(node);

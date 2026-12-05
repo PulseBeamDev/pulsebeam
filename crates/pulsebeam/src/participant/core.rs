@@ -158,11 +158,6 @@ pub(crate) enum ParticipantInput {
         revision: u64,
         expiry: Option<i64>,
     },
-    Reverse {
-        stream: TrackHandle,
-        target: FeedbackTarget,
-        packet: ReversePacket,
-    },
 }
 
 impl ConnectionConfig {
@@ -558,11 +553,6 @@ impl Connection {
             ParticipantInput::PublicationCutoff { reference, success } => {
                 self.complete_native_resource_cutoff(reference, success);
             }
-            ParticipantInput::Reverse {
-                stream,
-                target,
-                packet,
-            } => self.on_reverse(stream, target, packet),
         }
     }
 
@@ -755,15 +745,28 @@ impl Connection {
         removed
     }
 
-    fn on_reverse(&mut self, stream: TrackHandle, target: FeedbackTarget, packet: ReversePacket) {
-        // A movable RTC owner can drain this control after the shard cut off
-        // the attempt, or after the fanout binding changed.
+    pub(crate) fn owns_feedback_source(
+        &self,
+        stream: TrackHandle,
+        target: &FeedbackTarget,
+    ) -> bool {
         let source = target.id().source;
-        if target.is_live()
+        target.is_live()
             && source.publisher == self.connection_id
             && self.upstream.track_for_fanout(stream) == Some(source.publication)
-        {
-            self.enqueue_remote_keyframe((source.publication, packet.encoding), packet.kind);
+    }
+
+    pub(crate) fn on_reverse(
+        &mut self,
+        stream: TrackHandle,
+        target: &FeedbackTarget,
+        packet: ReversePacket,
+    ) {
+        if self.owns_feedback_source(stream, target) {
+            self.enqueue_remote_keyframe(
+                (target.id().source.publication, packet.encoding),
+                packet.kind,
+            );
         }
     }
 
@@ -2553,6 +2556,17 @@ impl Connection {
             }
             _ => self.disconnect(DisconnectReason::InvalidMediaDirection),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activate_sdp_sender_fixture(&mut self, mid: Mid) -> Option<PublicationKey> {
+        self.activate_sdp_sender(mid)
+            .then(|| {
+                self.upstream
+                    .slot_for_mid(mid)
+                    .map(|(_, publication)| publication)
+            })
+            .flatten()
     }
 
     fn activate_sdp_sender(&mut self, mid: Mid) -> bool {

@@ -36,10 +36,7 @@ use crate::{
     },
 };
 
-use super::{
-    feedback::FeedbackRequest,
-    worker::{RtcPredecessor, ShardCommand, ShardEvent},
-};
+use super::worker::{RtcPredecessor, ShardCommand, ShardEvent};
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage, RtcRegistration,
@@ -293,6 +290,35 @@ struct PendingRtcPublisher {
 }
 
 impl RegisteredRtc {
+    fn new(
+        who: crate::shard::events::ParticipantBinding,
+        address: NodeTransportAddress,
+        link: RtcLink,
+        authority: MediaAuthority,
+        whep: Option<WhepRoute>,
+    ) -> Self {
+        Self {
+            who,
+            address,
+            link,
+            authority,
+            whep,
+            joined: false,
+            retiring: false,
+            dependent_writers: Vec::new(),
+            managed_rtp: HashMap::new(),
+            staged_wan: HashMap::new(),
+            pending_rtp: None,
+            ready_rtp: VecDeque::new(),
+            blocked_rtp: BTreeSet::new(),
+            pending_data_publishers: Vec::new(),
+            pending_data_receivers: HashMap::new(),
+            data_delivery: HashMap::new(),
+            pending_data: None,
+            ready_data: VecDeque::new(),
+        }
+    }
+
     fn is_live(&self) -> bool {
         !self.retiring && !self.joined && !self.link.is_stopped()
     }
@@ -1619,10 +1645,6 @@ impl ShardCore {
         self.updates
             .apply_pending_participant_effects(&mut self.execution);
         result
-    }
-
-    pub(crate) fn on_publisher_feedback(&mut self, request: FeedbackRequest, now: Instant) {
-        self.execution.on_publisher_feedback(request, now);
     }
 
     pub(super) fn on_network_fabric(
@@ -7412,18 +7434,38 @@ impl ShardExecution {
             .send_worker_ordered_repair(source, &port, repair.binding, now, image);
     }
 
-    fn on_publisher_feedback(&mut self, request: FeedbackRequest, now: Instant) {
-        let Some((origin, stream, target)) = self.runtime.accept_feedback(&request, now) else {
-            return;
-        };
-        self.dispatch_rtc_control_to_handle(
-            origin,
-            ParticipantInput::Reverse {
-                stream,
-                target,
-                packet: request.packet,
-            },
-        );
+    pub(super) fn update_local_feedback(
+        &mut self,
+        update: crate::shard_update::LocalFeedbackUpdate,
+        now: Instant,
+    ) {
+        use crate::shard_update::LocalFeedbackUpdate;
+        match update {
+            LocalFeedbackUpdate::Install { target, applied } => {
+                let Some((track, handle)) = self.runtime.feedback_origin(&target) else {
+                    return;
+                };
+                let Some(owner) = self
+                    .registered_rtc_path
+                    .as_ref()
+                    .and_then(|path| path.owners.get(handle))
+                    .filter(|owner| {
+                        let publisher = target.id().source.publisher;
+                        owner.who.connection_id == publisher
+                            && self.registry.resolve_rtc(publisher, owner.address) == Some(handle)
+                            && self.registry.resolve_transport(owner.address) == Some(handle)
+                            && owner.authorizes_io()
+                    })
+                else {
+                    return;
+                };
+                if self.runtime.hold_feedback_origin(track, target.clone()) {
+                    owner.link.install_feedback(track, target, applied);
+                }
+            }
+            LocalFeedbackUpdate::Await(target) => self.runtime.await_feedback(target),
+            LocalFeedbackUpdate::Bind(sender) => self.runtime.bind_feedback(sender, now),
+        }
     }
 
     fn install_rtc(&mut self, pending: PendingRtcInstall, deferred: bool) -> bool {
@@ -7509,26 +7551,7 @@ impl ShardExecution {
             .grant_rtc_data_io(who.handle, authority.clone());
         path.owners.insert(
             who.handle,
-            RegisteredRtc {
-                who,
-                address: transport,
-                link,
-                joined: false,
-                retiring: false,
-                dependent_writers: Vec::new(),
-                authority,
-                whep,
-                managed_rtp: HashMap::new(),
-                staged_wan: HashMap::new(),
-                pending_rtp: None,
-                ready_rtp: VecDeque::new(),
-                blocked_rtp: BTreeSet::new(),
-                pending_data_publishers: Vec::new(),
-                pending_data_receivers: HashMap::new(),
-                pending_data: None,
-                ready_data: VecDeque::new(),
-                data_delivery: HashMap::new(),
-            },
+            RegisteredRtc::new(who, transport, link, authority, whep),
         );
         path.track_start(who, start, profile, installed);
         true
@@ -8620,26 +8643,7 @@ mod wrong_owner_tests {
         link.track_udp_fixture(handoff, observer.clone());
         path.owners.insert(
             handle,
-            RegisteredRtc {
-                who,
-                address,
-                link,
-                authority,
-                joined: false,
-                retiring: false,
-                dependent_writers: Vec::new(),
-                whep: None,
-                managed_rtp: HashMap::new(),
-                staged_wan: HashMap::new(),
-                pending_rtp: None,
-                ready_rtp: VecDeque::new(),
-                blocked_rtp: BTreeSet::new(),
-                pending_data_publishers: Vec::new(),
-                pending_data_receivers: HashMap::new(),
-                pending_data: None,
-                ready_data: VecDeque::new(),
-                data_delivery: HashMap::new(),
-            },
+            RegisteredRtc::new(who, address, link, authority, None),
         );
 
         let next = crate::entity::ConnectionId::new();
@@ -9034,7 +9038,6 @@ mod wrong_owner_tests {
     async fn stale_feedback_cannot_poison_the_replacement_origin() {
         use crate::participant::reverse::ReversePacket;
         use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget, channel};
-        use crate::shard_update::LocalFeedbackUpdate;
 
         let shard = ShardId::new(0);
         let now = Instant::now();
@@ -9048,7 +9051,7 @@ mod wrong_owner_tests {
         );
         let publication = crate::entity::ConnectionId::from_bytes([6; 16])
             .fixture_publication(crate::entity::TrackKind::Video, "feedback");
-        let (port, mut rx) = channel(shard);
+        let (port, mut inbox) = channel();
         let mut owners = slotmap::SlotMap::<ParticipantHandle, ()>::with_key();
         let first = owners.insert(());
         let replacement = owners.insert(());
@@ -9062,24 +9065,20 @@ mod wrong_owner_tests {
                 shard,
                 serial,
             });
-            let (applied, mut receipt) = pulsebeam_runtime::sync::oneshot::channel();
-            runtime.update_local_feedback(
-                LocalFeedbackUpdate::Install {
-                    target: target.clone(),
-                    applied,
-                },
-                now,
-            );
-            receipt.try_recv().unwrap();
-            (track, port.bind(target).unwrap())
+            assert_eq!(runtime.feedback_origin(&target), Some((track, owner)));
+            assert!(runtime.hold_feedback_origin(track, target.clone()));
+            (track, port.bind(track, target))
         };
         let (old_track, old) = install(runtime, first, 1);
+        assert!(inbox.install(&old));
         assert!(old.try_send(packet));
         assert!(old.try_send(packet));
-        let (owner, stream, in_flight) = runtime
-            .accept_feedback(&rx.try_recv().unwrap(), now)
-            .unwrap();
-        assert_eq!((owner, stream), (first, old_track));
+        let mut in_flight = None;
+        inbox.drain(1, now, |stream, target, received| {
+            assert_eq!((stream, received), (old_track, packet));
+            in_flight = Some(target.clone());
+        });
+        let in_flight = in_flight.unwrap();
 
         // Same publication and publisher, but a different origin attempt.
         runtime.retire_track(publication);
@@ -9090,32 +9089,17 @@ mod wrong_owner_tests {
         );
         let (track, new) = install(runtime, replacement, 2);
         assert_ne!(track, old_track);
+        assert!(inbox.install(&new));
+        assert!(!inbox.install(&old));
         assert!(new.try_send(packet));
         assert!(new.try_send(packet));
-        assert!(
-            runtime
-                .accept_feedback(&rx.try_recv().unwrap(), now)
-                .is_none()
-        );
-        assert_eq!(
-            runtime
-                .accept_feedback(&rx.try_recv().unwrap(), now)
-                .map(|(owner, stream, _)| (owner, stream)),
-            Some((replacement, track))
-        );
-        assert!(
-            runtime
-                .accept_feedback(&rx.try_recv().unwrap(), now)
-                .is_none()
-        );
+        let mut received = Vec::new();
+        inbox.drain(3, now, |stream, target, packet| {
+            received.push((stream, target.id(), packet));
+        });
+        assert_eq!(received, [(track, new.target().id(), packet)]);
         pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE).await;
         assert!(new.try_send(packet));
-        assert_eq!(
-            runtime
-                .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
-                .map(|(owner, stream, _)| (owner, stream)),
-            Some((replacement, track))
-        );
         for distinct in [
             ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir),
             ReversePacket::keyframe(
@@ -9124,21 +9108,29 @@ mod wrong_owner_tests {
             ),
         ] {
             assert!(new.try_send(distinct));
-            assert_eq!(
-                runtime
-                    .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
-                    .map(|(owner, stream, _)| (owner, stream)),
-                Some((replacement, track))
-            );
         }
+        let mut received = Vec::new();
+        inbox.drain(3, Instant::now(), |stream, target, request| {
+            assert_eq!((stream, target.id()), (track, new.target().id()));
+            received.push(request);
+        });
+        assert_eq!(
+            received,
+            [
+                packet,
+                ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir),
+                ReversePacket::keyframe(
+                    crate::track::SourceEncoding::Ssrc(u32::MAX.into()),
+                    packet.kind,
+                ),
+            ]
+        );
         pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE).await;
         assert!(new.try_send(packet));
         new.target().revoke();
-        assert!(
-            runtime
-                .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
-                .is_none()
-        );
+        inbox.drain(1, Instant::now(), |_, _, _| {
+            panic!("revoked queued feedback")
+        });
     }
 
     #[cfg(debug_assertions)]

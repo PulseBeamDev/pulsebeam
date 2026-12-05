@@ -11,7 +11,7 @@ use crate::route::fabric::{
     WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
-use crate::shard::feedback::{FeedbackInput, FeedbackRequest, FeedbackSender, FeedbackTarget};
+use crate::shard::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use pulsebeam_fabric::{
     distribution::{ChildPort, Subscriber, SubscriberSpace},
     media::{
@@ -601,7 +601,7 @@ struct TrackRuntime {
     publisher: crate::entity::ConnectionId,
     origin: Option<ParticipantHandle>,
     local_feedback: Option<Box<LocalFeedback>>,
-    feedback_input: Option<Box<FeedbackInput>>,
+    feedback_lease: Option<FeedbackLease>,
     wan_transit: Option<NodeRouteAddress>,
     edge_mirror: bool,
     remote_receiver_demand: bool,
@@ -5112,7 +5112,7 @@ impl ShardRuntime {
             publisher,
             origin,
             local_feedback: None,
-            feedback_input: None,
+            feedback_lease: None,
             wan_transit: None,
             edge_mirror: false,
             remote_receiver_demand: false,
@@ -5122,71 +5122,76 @@ impl ShardRuntime {
         Some(handle)
     }
 
-    pub(super) fn update_local_feedback(
-        &mut self,
-        update: crate::shard_update::LocalFeedbackUpdate,
-        now: Instant,
-    ) {
-        use crate::shard_update::LocalFeedbackUpdate;
-        let target = match &update {
-            LocalFeedbackUpdate::Install { target, .. } | LocalFeedbackUpdate::Await(target) => {
-                target
-            }
-            LocalFeedbackUpdate::Bind(sender) => sender.target(),
-        };
-        if !target.is_live() {
-            return;
+    fn feedback_track(&self, target: &FeedbackTarget) -> Option<TrackHandle> {
+        let source = target.id().source;
+        let handle = self.track_handle(source.publication)?;
+        (target.is_live() && self.publication_publisher(handle) == Some(source.publisher))
+            .then_some(handle)
+    }
+
+    pub(super) fn feedback_origin(
+        &self,
+        target: &FeedbackTarget,
+    ) -> Option<(TrackHandle, ParticipantHandle)> {
+        if target.id().shard != self.shard_id {
+            return None;
         }
-        let id = target.id();
-        let Some(track) = self
-            .track_handle(id.source.publication)
-            .and_then(|handle| self.tracks.get_mut(handle))
-            .filter(|track| track.publisher == id.source.publisher)
+        let track = self.feedback_track(target)?;
+        Some((track, self.source_origin(track)?))
+    }
+
+    pub(super) fn hold_feedback_origin(
+        &mut self,
+        track: TrackHandle,
+        target: FeedbackTarget,
+    ) -> bool {
+        let Some(track) = self.tracks.get_mut(track) else {
+            return false;
+        };
+        if track
+            .feedback_lease
+            .as_ref()
+            .is_some_and(|held| held.0.id().serial >= target.id().serial)
+        {
+            return false;
+        }
+        track.feedback_lease = Some(FeedbackLease(target));
+        true
+    }
+
+    pub(super) fn await_feedback(&mut self, target: FeedbackTarget) {
+        if let Some(handle) = self.feedback_track(&target)
+            && let Some(track) = self.tracks.get_mut(handle)
+            && track
+                .local_feedback
+                .as_ref()
+                .is_none_or(|held| held.target.id().serial < target.id().serial)
+        {
+            track.local_feedback = Some(Box::new(LocalFeedback {
+                target,
+                sender: None,
+                pending: Vec::new(),
+            }));
+        }
+    }
+
+    pub(super) fn bind_feedback(&mut self, sender: FeedbackSender, now: Instant) {
+        let Some(feedback) = self
+            .feedback_track(sender.target())
+            .and_then(|track| self.tracks.get_mut(track))
+            .and_then(|track| track.local_feedback.as_mut())
         else {
             return;
         };
-        match update {
-            LocalFeedbackUpdate::Install { target, applied } => {
-                if id.shard != self.shard_id || track.origin.is_none() {
-                    return;
-                }
-                if track
-                    .feedback_input
-                    .as_ref()
-                    .is_none_or(|held| held.target().id().serial < id.serial)
-                {
-                    track.feedback_input = Some(Box::new(FeedbackInput::new(target)));
-                    let _ = applied.send(());
-                }
-            }
-            LocalFeedbackUpdate::Await(target) => {
-                if track
-                    .local_feedback
-                    .as_ref()
-                    .is_none_or(|held| held.target.id().serial < id.serial)
-                {
-                    track.local_feedback = Some(Box::new(LocalFeedback {
-                        target,
-                        sender: None,
-                        pending: Vec::new(),
-                    }));
-                }
-            }
-            LocalFeedbackUpdate::Bind(sender) => {
-                let Some(feedback) = &mut track.local_feedback else {
-                    return;
-                };
-                if feedback.target.id() != id || feedback.sender.is_some() {
-                    return;
-                }
-                for (expires, packet) in std::mem::take(&mut feedback.pending) {
-                    if now < expires {
-                        sender.try_send(packet);
-                    }
-                }
-                feedback.sender = Some(sender);
+        if feedback.target.id() != sender.target().id() || feedback.sender.is_some() {
+            return;
+        }
+        for (expires, packet) in std::mem::take(&mut feedback.pending) {
+            if now < expires {
+                sender.try_send(packet);
             }
         }
+        feedback.sender = Some(sender);
     }
 
     pub fn route_reverse(&mut self, track: TrackHandle, packet: ReversePacket, now: Instant) {
@@ -5212,20 +5217,6 @@ impl ShardRuntime {
                 local.pending.push((expires, packet));
             }
         }
-    }
-
-    pub(super) fn accept_feedback(
-        &mut self,
-        request: &FeedbackRequest,
-        now: Instant,
-    ) -> Option<(ParticipantHandle, TrackHandle, FeedbackTarget)> {
-        let handle = self.track_handle(request.origin.source.publication)?;
-        let track = self.tracks.get_mut(handle)?;
-        let origin = track.origin?;
-        let input = track.feedback_input.as_mut()?;
-        input
-            .accept(request, now)
-            .then(|| (origin, handle, input.target().clone()))
     }
 }
 
@@ -5779,9 +5770,9 @@ mod tests {
     #[test]
     fn pending_feedback_waits_for_its_exact_origin_and_coalesces_requests() {
         use crate::shard::feedback::{FeedbackOriginId, channel};
-        use crate::shard_update::{LocalFeedbackUpdate, PublicationSource};
+        use crate::shard_update::PublicationSource;
         let shard = ShardId::new(2);
-        let (port, mut rx) = channel(shard);
+        let (port, mut rx) = channel();
         let publication = publication_id(crate::entity::TrackKind::Video, "feedback");
         let mut runtime = ShardRuntime::new(ShardId::new(0));
         let track = runtime.install_track(publication, None);
@@ -5803,37 +5794,38 @@ mod tests {
                 ..source
             },
         );
-        runtime.update_local_feedback(LocalFeedbackUpdate::Await(stale.clone()), now);
+        runtime.await_feedback(stale.clone());
         let fir = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Fir);
         runtime.route_reverse(track, fir, now);
-        runtime.update_local_feedback(LocalFeedbackUpdate::Await(attempt.clone()), now);
+        runtime.await_feedback(attempt.clone());
         let pli = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
         runtime.route_reverse(track, pli, now);
         runtime.route_reverse(track, pli, now);
 
-        runtime.update_local_feedback(LocalFeedbackUpdate::Await(stale.clone()), now);
-        runtime.update_local_feedback(LocalFeedbackUpdate::Await(replaced.clone()), now);
-        runtime.update_local_feedback(LocalFeedbackUpdate::Bind(port.bind(stale).unwrap()), now);
-        runtime.update_local_feedback(LocalFeedbackUpdate::Bind(port.bind(replaced).unwrap()), now);
-        assert!(rx.try_recv().is_err());
-        runtime.update_local_feedback(
-            LocalFeedbackUpdate::Bind(port.bind(attempt.clone()).unwrap()),
-            now,
-        );
-        let request = rx.try_recv().unwrap();
-        assert_eq!(request.origin, attempt.id());
-        assert_eq!(request.packet, pli);
-        assert!(rx.try_recv().is_err());
+        runtime.await_feedback(stale.clone());
+        runtime.await_feedback(replaced.clone());
+        runtime.bind_feedback(port.bind(track, stale), now);
+        runtime.bind_feedback(port.bind(track, replaced), now);
+        assert!(rx.try_take_fixture().is_none());
+        let sender = port.bind(track, attempt.clone());
+        assert!(rx.install(&sender));
+        runtime.bind_feedback(sender, now);
+        let mut received = Vec::new();
+        rx.drain(2, now, |track, target, packet| {
+            received.push((track, target.id(), packet));
+        });
+        assert_eq!(received, [(track, attempt.id(), pli)]);
+        assert!(rx.try_take_fixture().is_none());
 
         let next = target(4, source);
-        runtime.update_local_feedback(LocalFeedbackUpdate::Await(next.clone()), now);
+        runtime.await_feedback(next.clone());
         runtime.route_reverse(track, fir, now);
-        runtime.update_local_feedback(
-            LocalFeedbackUpdate::Bind(port.bind(next).unwrap()),
+        runtime.bind_feedback(
+            port.bind(track, next),
             now + crate::track::KEYFRAME_DEBOUNCE,
         );
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_take_fixture().is_none(),
             "pending requests expire while awaiting installation"
         );
     }

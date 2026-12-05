@@ -13,32 +13,132 @@ use crate::{
 
 #[test]
 fn local_publication_acceptance_binds_the_exact_feedback_owner() {
-    use crate::participant::{ParticipantEffect, reverse::ReversePacket};
-    use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget, channel};
-    use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{LocalFeedbackUpdate, new_shard_update};
+    let mut sim = turmoil::Builder::new().build();
+    sim.client("feedback", async {
+        check_local_publication_feedback_owner().await;
+        Ok(())
+    });
+    sim.run().unwrap();
+}
 
-    let _rng = pulsebeam_runtime::rand::seeded_rng(1);
+async fn check_local_publication_feedback_owner() {
+    use crate::participant::{ParticipantEffect, reverse::ReversePacket};
+    use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget};
+    use crate::shard_update::{LocalFeedbackUpdate, new_shard_update};
+    use pulsebeam_runtime::{
+        rt::{DataExecutor, ExecutionConfig},
+        sync::{CancellationToken, oneshot},
+        time::{Duration, sleep, timeout},
+    };
+
     let shard = ShardId::new(0);
-    let mut execution = ShardExecution::new(
+    let executor = DataExecutor::new(
+        ExecutionConfig::on_current_runtime(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let (mut writer, rx) = new_shard_update(shard);
+    let mut core = ShardCore::new(
         shard,
         8,
         1,
         WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
+        rx,
     );
-    let (publisher, transport, owner) = participant(&mut execution, 1, "publisher");
-    let (replacement, _, _) = participant(&mut execution, 2, "replacement");
-    let publication = publisher.fixture_publication(TrackKind::Audio, "local");
+    let clock = crate::clock::reference::ShardClock::fixture(
+        Instant::now(),
+        pulsebeam_clock::time::GlobalInstant::from_nanos(1_700_000_000_000_000),
+    );
+    let (_clock_tx, clock_rx) = pulsebeam_runtime::sync::watch::channel(clock.snapshot().clone());
+    core.enable_registered_rtc(executor.runnable_registrar(), 0, None, clock_rx);
+    let (replacement, _, _) = participant(&mut core.execution, 2, "replacement");
+    let publisher = ConnectionId::new();
+    let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
+    let mut peer = str0m::RtcConfig::new().build(std::time::Instant::now());
+    let mut changes = peer.sdp_api();
+    changes.add_media(
+        str0m::media::MediaKind::Video,
+        str0m::media::Direction::SendOnly,
+        None,
+        None,
+        None,
+    );
+    let offer = changes.apply().unwrap().0.to_sdp_string();
+    let (rtc, _, mut resources) =
+        crate::control::Negotiator::new(vec![pulsebeam_rtc::LocalCandidate::Udp(
+            "127.0.0.1:6000".parse().unwrap(),
+        )])
+        .create_answer(
+            offer,
+            crate::control::ufrag::test_credentials(),
+            net::ReceiveTime::now(),
+            None,
+        )
+        .unwrap();
+    resources
+        .name_whip_tracks(&rtc.session, &Default::default())
+        .unwrap();
+    let mid = resources.media_sections()[0].mid;
+    let config = ConnectionConfig {
+        residence: None,
+        participant_id: ParticipantId::new("publisher").unwrap(),
+        scope: ProjectRoomKey::fixture(RoomId::new("feedback").unwrap()).into(),
+        connection_id: publisher,
+        profile: SignalingProtocol::Whip,
+        authorization_expiry: None,
+        rtc,
+        resources,
+    };
+    let who = core
+        .execution
+        .registry
+        .reserve_rtc(&config, transport)
+        .unwrap();
+    let owner = who.handle;
+    let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+    let mut publication = None;
+    let (link, start, authority) = RtcLink::register(
+        &path.registrar,
+        path.worker,
+        &mut None,
+        RtcRegistration {
+            who,
+            ingress: crate::ice_aliases::Addressed {
+                target: crate::ice_aliases::Target {
+                    address: transport,
+                    connection: publisher,
+                },
+                port: crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap(),
+            },
+            clock: path.clock.clone(),
+            output: path.to_shard.clone(),
+            udp_port: None,
+        },
+        || {
+            let mut connection = crate::participant::Connection::new(config, transport, 1);
+            publication = connection.activate_sdp_sender_fixture(mid);
+            let authority = connection.acquire_rtc_authority()?;
+            Some((connection, authority))
+        },
+    )
+    .unwrap();
+    let resident = link.resident_id;
+    let (mut join, started) = start.confirm().await;
+    started.unwrap();
+    path.owners.insert(
+        owner,
+        RegisteredRtc::new(who, transport, link, authority, None),
+    );
+    let publication = publication.unwrap();
     let effect = ParticipantEffect::TrackPublished {
         publication_id: publication,
     };
-    let (mut writer, rx) = new_shard_update(shard);
-    let mut updates = ShardUpdateApplication::new(shard, rx);
 
     writer.stage_participant_effect(1, publisher, effect.clone());
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert!(execution.runtime.track_handle(publication).is_none());
+    assert_eq!(core.apply_updates(1), 1);
+    assert!(core.execution.runtime.track_handle(publication).is_none());
 
     writer.stage_local_publication_install(
         2,
@@ -58,7 +158,6 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
         serial: 1,
     };
     let target = FeedbackTarget::new(id);
-    let (port, mut rx) = channel(shard);
     let wrong = [
         FeedbackOriginId {
             source: PublicationSource {
@@ -92,33 +191,54 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
         },
     );
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    let track = execution.runtime.track_handle(publication).unwrap();
+    assert_eq!(core.apply_updates(1), 1);
+    let track = core.execution.runtime.track_handle(publication).unwrap();
     for mut receipt in wrong {
-        assert_eq!(
+        assert!(matches!(
             receipt.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
-        );
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
     }
-    installed.try_recv().unwrap();
-    assert!(!execution.apply_participant_effect(replacement, effect));
-    assert!(!execution.apply_participant_effect(
+    assert!(matches!(
+        installed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let sender = timeout(Duration::from_secs(1), installed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sender.track(), track);
+    assert_eq!(sender.target().id(), target.id());
+    assert!(!core.execution.apply_participant_effect(replacement, effect));
+    assert!(!core.execution.apply_participant_effect(
         replacement,
         ParticipantEffect::TrackUnpublished {
             publication_id: publication
         },
     ));
-    assert_eq!(execution.runtime.source_origin(track), Some(owner));
-    let sender = port.bind(target).unwrap();
+    assert_eq!(core.execution.runtime.source_origin(track), Some(owner));
     let packet = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
-    assert!(sender.try_send(packet));
-    assert_eq!(
-        execution
-            .runtime
-            .accept_feedback(&rx.try_recv().unwrap(), Instant::now())
-            .map(|(origin, stream, _)| (origin, stream)),
-        Some((owner, track))
-    );
+    let fill = || (0..1024).take_while(|_| sender.try_send(packet)).count();
+    let wait_for_capacity = || async {
+        timeout(Duration::from_secs(1), async {
+            while !sender.try_send(packet) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    assert!((1..1024).contains(&fill()));
+    // No shard poll delivers the queued traffic, either before or after the move.
+    wait_for_capacity().await;
+    executor
+        .migration_handle()
+        .unwrap()
+        .move_service(resident, 1)
+        .await
+        .unwrap();
+    assert!(fill() < 1024);
+    wait_for_capacity().await;
 
     writer.stage_local_publication_end(
         3,
@@ -128,10 +248,18 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
         },
     );
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert_eq!(execution.runtime.track_handle(publication), Some(track));
+    assert_eq!(core.apply_updates(1), 1);
+    assert_eq!(
+        core.execution.runtime.track_handle(publication),
+        Some(track)
+    );
 
-    assert!(execution.registry.remove(publisher, transport).is_some());
+    assert!(
+        core.execution
+            .registry
+            .remove(publisher, transport)
+            .is_some()
+    );
     writer.stage_local_publication_end(
         4,
         PublicationSource {
@@ -140,9 +268,13 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
         },
     );
     writer.publish().unwrap();
-    assert_eq!(updates.apply(&mut execution, 1), 1);
-    assert!(execution.runtime.track_handle(publication).is_none());
+    assert_eq!(core.apply_updates(1), 1);
+    assert!(core.execution.runtime.track_handle(publication).is_none());
     assert!(!sender.try_send(packet));
+    core.execution.registered_rtc_path.as_ref().unwrap().owners[owner]
+        .link
+        .stop();
+    join.wait().await.unwrap();
 }
 
 #[test]

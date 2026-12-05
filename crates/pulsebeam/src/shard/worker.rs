@@ -270,7 +270,6 @@ pub(crate) struct ShardWorker {
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
-    feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
     frame_batch: Vec<pulsebeam_link::Received<crate::link::WanDelivery>>,
     shard_id: ShardId,
     clock_origin: Instant,
@@ -371,7 +370,6 @@ impl ShardWorker {
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
         frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
-        feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
         shard_count: usize,
         clock_origin: Instant,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
@@ -404,7 +402,6 @@ impl ShardWorker {
             event_tx,
             shard_event_backlog: VecDeque::new(),
             frame_rx,
-            feedback_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             shard_id,
             clock_origin,
@@ -501,7 +498,6 @@ impl ShardWorker {
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
             true = self.frame_rx.readable() => {}
-            true = self.feedback_rx.readable() => {}
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
@@ -631,15 +627,6 @@ impl ShardWorker {
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
-        }
-        for index in 1..=SHARD_FRAME_BUDGET {
-            let Ok(request) = self.feedback_rx.try_recv() else {
-                break;
-            };
-            self.core.on_publisher_feedback(request, now);
-            if index == SHARD_FRAME_BUDGET {
-                self.tick_budget_hit("publisher_feedback");
-            }
         }
         self.core.drain_worker_fabric_readiness(now);
         self.core.poll_registered_rtc();

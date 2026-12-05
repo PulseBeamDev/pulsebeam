@@ -1,7 +1,7 @@
 //! Bounded, node-local delivery to one publication origin attempt.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -12,9 +12,12 @@ use std::{
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::time::Instant;
 
-use crate::{id::ShardId, participant::reverse::ReversePacket, shard_update::PublicationSource};
+use crate::{
+    id::ShardId, keys::TrackHandle, participant::reverse::ReversePacket,
+    shard_update::PublicationSource,
+};
 
-const CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+const CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEDUP_CAPACITY: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,63 +28,144 @@ pub(crate) struct FeedbackOriginId {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FeedbackTarget {
+pub(crate) struct FeedbackTarget(Arc<FeedbackAttempt>);
+
+#[derive(Debug)]
+struct FeedbackAttempt {
     id: FeedbackOriginId,
     #[allow(
         clippy::disallowed_types,
         reason = "one revocation flag per publication attempt; only cutoff writes it, and queued requests carry the ID by value"
     )]
-    live: Arc<AtomicBool>,
+    live: AtomicBool,
 }
 
 impl FeedbackTarget {
     pub(crate) fn new(id: FeedbackOriginId) -> Self {
-        Self {
+        Self(Arc::new(FeedbackAttempt {
             id,
-            live: Arc::new(AtomicBool::new(true)),
-        }
+            live: AtomicBool::new(true),
+        }))
     }
 
     pub(crate) fn id(&self) -> FeedbackOriginId {
-        self.id
+        self.0.id
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.0.live.load(Ordering::Acquire)
     }
 
     pub(crate) fn revoke(&self) {
-        self.live.store(false, Ordering::Release);
+        self.0.live.store(false, Ordering::Release);
     }
 }
 
-pub(crate) struct FeedbackRequest {
-    pub(super) origin: FeedbackOriginId,
-    pub(super) packet: ReversePacket,
+pub(crate) struct FeedbackLease(pub FeedbackTarget);
+
+impl Drop for FeedbackLease {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
 }
 
-pub(crate) struct FeedbackPort {
-    shard: ShardId,
-    tx: mailbox::Sender<FeedbackRequest>,
+struct FeedbackRequest {
+    origin: FeedbackOriginId,
+    track: TrackHandle,
+    packet: ReversePacket,
 }
 
-pub(crate) fn channel(shard: ShardId) -> (FeedbackPort, mailbox::Receiver<FeedbackRequest>) {
+pub(crate) struct FeedbackPort(mailbox::Sender<FeedbackRequest>);
+
+pub(crate) struct FeedbackInbox {
+    rx: mailbox::Receiver<FeedbackRequest>,
+    installed: HashMap<TrackHandle, FeedbackInput>,
+}
+
+pub(crate) fn channel() -> (FeedbackPort, FeedbackInbox) {
     let (tx, rx) = mailbox::bounded(CAPACITY);
-    (FeedbackPort { shard, tx }, rx)
+    (
+        FeedbackPort(tx),
+        FeedbackInbox {
+            rx,
+            installed: HashMap::new(),
+        },
+    )
 }
 
 impl FeedbackPort {
-    pub(crate) fn bind(&self, target: FeedbackTarget) -> Option<FeedbackSender> {
-        (self.shard == target.id.shard).then(|| FeedbackSender {
+    // Only the exact transport link binds the publication to its resident inbox.
+    pub(crate) fn bind(&self, track: TrackHandle, target: FeedbackTarget) -> FeedbackSender {
+        FeedbackSender {
             target,
-            tx: self.tx.clone(),
-        })
+            track,
+            tx: self.0.clone(),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+}
+
+impl FeedbackInbox {
+    pub(crate) fn install(&mut self, sender: &FeedbackSender) -> bool {
+        let id = sender.target.id();
+        if !sender.target.is_live()
+            || self
+                .installed
+                .get(&sender.track)
+                .is_some_and(|held| held.lease.0.id().serial >= id.serial)
+        {
+            return false;
+        }
+        self.installed.retain(|_, held| held.lease.0.is_live());
+        self.installed.insert(
+            sender.track,
+            FeedbackInput {
+                lease: FeedbackLease(sender.target.clone()),
+                seen: VecDeque::new(),
+            },
+        );
+        true
+    }
+
+    pub(crate) fn retire(&mut self, track: TrackHandle) {
+        self.installed.remove(&track);
+    }
+
+    pub(crate) async fn readable(&mut self) -> bool {
+        self.rx.readable().await
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        budget: usize,
+        now: Instant,
+        mut accept: impl FnMut(TrackHandle, &FeedbackTarget, ReversePacket),
+    ) {
+        for _ in 0..budget {
+            let Ok(request) = self.rx.try_recv() else {
+                break;
+            };
+            if let Some(input) = self.installed.get_mut(&request.track)
+                && input.accept(&request, now)
+            {
+                accept(request.track, &input.lease.0, request.packet);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_take_fixture(&mut self) -> Option<ReversePacket> {
+        self.rx.try_recv().ok().map(|request| request.packet)
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct FeedbackSender {
     target: FeedbackTarget,
+    track: TrackHandle,
     tx: mailbox::Sender<FeedbackRequest>,
 }
 
@@ -96,39 +180,33 @@ impl FeedbackSender {
         &self.target
     }
 
+    pub(crate) fn track(&self) -> TrackHandle {
+        self.track
+    }
+
     pub(crate) fn try_send(&self, packet: ReversePacket) -> bool {
         self.target.is_live()
             && self
                 .tx
                 .try_send(FeedbackRequest {
-                    origin: self.target.id,
+                    origin: self.target.id(),
+                    track: self.track,
                     packet,
                 })
                 .is_ok()
     }
 }
 
-pub(super) struct FeedbackInput {
-    target: FeedbackTarget,
+struct FeedbackInput {
+    lease: FeedbackLease,
     seen: VecDeque<(Instant, ReversePacket)>,
 }
 
 impl FeedbackInput {
-    pub(super) fn new(target: FeedbackTarget) -> Self {
-        Self {
-            target,
-            seen: VecDeque::new(),
-        }
-    }
-
-    pub(super) fn target(&self) -> &FeedbackTarget {
-        &self.target
-    }
-
-    pub(super) fn accept(&mut self, request: &FeedbackRequest, now: Instant) -> bool {
+    fn accept(&mut self, request: &FeedbackRequest, now: Instant) -> bool {
         // A send racing cutoff can still be queued. Reject it before touching
         // deduplication, especially when the publication key has been reused.
-        if request.origin != self.target.id || !self.target.is_live() {
+        if request.origin != self.lease.0.id() || !self.lease.0.is_live() {
             return false;
         }
         self.seen.retain(|(expires, _)| now < *expires);
@@ -147,11 +225,5 @@ impl FeedbackInput {
             .unwrap_or(now);
         self.seen.push_back((expires, request.packet));
         true
-    }
-}
-
-impl Drop for FeedbackInput {
-    fn drop(&mut self) {
-        self.target.revoke();
     }
 }

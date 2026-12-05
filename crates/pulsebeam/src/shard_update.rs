@@ -20,7 +20,7 @@ pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress, Option<
 pub(crate) enum LocalFeedbackUpdate {
     Install {
         target: FeedbackTarget,
-        applied: oneshot::Sender<()>,
+        applied: oneshot::Sender<FeedbackSender>,
     },
     Await(FeedbackTarget),
     Bind(FeedbackSender),

@@ -207,9 +207,7 @@ impl ShardUpdateApplication {
                 execution.install_worker_media(&install);
             }
             for feedback in delta.local_feedback.drain(..) {
-                execution
-                    .runtime
-                    .update_local_feedback(feedback, pulsebeam_runtime::time::Instant::now());
+                execution.update_local_feedback(feedback, pulsebeam_runtime::time::Instant::now());
             }
             let mut link_installs = Vec::new();
             let mut link_cutoffs = Vec::new();
