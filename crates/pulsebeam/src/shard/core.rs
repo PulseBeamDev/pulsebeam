@@ -7645,7 +7645,7 @@ impl ShardExecution {
             )
             .chain(
                 self.runtime
-                    .next_shard_data_notice()
+                    .next_shard_data_work()
                     .map(|(deadline, _, _)| deadline),
             )
             .chain(
@@ -7876,14 +7876,14 @@ impl ShardExecution {
         self.advance_wan_vp9_followups(now);
         self.advance_publisher_data_expectations(now);
         for _ in 0..FABRIC_CONTROL_TURN_BUDGET {
-            let Some((deadline, source, publisher)) = self.runtime.next_shard_data_notice() else {
+            let Some((deadline, source, publisher)) = self.runtime.next_shard_data_work() else {
                 break;
             };
             if now < deadline {
                 break;
             }
             if self.fabric_publisher_authorized(publisher, source) {
-                self.runtime.tick_shard_data_notice(source, now);
+                self.runtime.tick_shard_data_work(source, now);
             }
         }
         self.retry_publisher_lookups(now);

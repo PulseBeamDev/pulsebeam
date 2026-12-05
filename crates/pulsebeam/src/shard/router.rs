@@ -3891,9 +3891,12 @@ impl ShardRuntime {
                 }
                 cohort
             },
-            |_sequence| {
+            |_cohort| {
                 #[cfg(feature = "sim")]
-                crate::sim_metrics::record_expired_shard_data_reclaimed(_sequence);
+                crate::sim_metrics::record_expired_shard_data_reclaimed(
+                    bound.fanout.incarnation(),
+                    _cohort,
+                );
             },
         ) else {
             return false;
@@ -3949,7 +3952,7 @@ impl ShardRuntime {
         fanout.project_ordered(port, now, notice)
     }
 
-    pub(super) fn next_shard_data_notice(
+    pub(super) fn next_shard_data_work(
         &self,
     ) -> Option<(
         pulsebeam_runtime::time::Instant,
@@ -3962,16 +3965,18 @@ impl ShardRuntime {
                 let FabricOwner::Local(publisher) = bound.ingress.owner() else {
                     return None;
                 };
-                Some((
-                    bound.fanout.read().child_notice_deadline()?,
-                    source,
-                    publisher,
-                ))
+                let fanout = bound.fanout.read();
+                let deadline = fanout
+                    .child_notice_deadline()
+                    .into_iter()
+                    .chain(fanout.data_cohort_reclaim_deadline())
+                    .min()?;
+                Some((deadline, source, publisher))
             })
             .min()
     }
 
-    pub(super) fn tick_shard_data_notice(
+    pub(super) fn tick_shard_data_work(
         &mut self,
         source: FabricSourceHandle,
         now: pulsebeam_runtime::time::Instant,
@@ -3980,6 +3985,15 @@ impl ShardRuntime {
             let FabricIngress::Publisher { destinations, .. } = &bound.ingress else {
                 return;
             };
+            let reclaimed = bound.fanout.write().reclaim_data_cohort(now);
+            if let Some(_cohort) = reclaimed {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_expired_shard_data_reclaimed(
+                    bound.fanout.incarnation(),
+                    _cohort,
+                );
+                return;
+            }
             bound.fanout.tick_child_notice(now, |notice| {
                 Self::send_shard_data_notice(&bound.fanout, destinations, now, notice, false)
             });
@@ -5287,7 +5301,7 @@ mod tests {
             None
         );
         drop(fanout);
-        runtime.tick_shard_data_notice(source, now);
+        runtime.tick_shard_data_work(source, now);
         let receipt = ShardDataReceipt {
             binding,
             unit,
@@ -5370,7 +5384,7 @@ mod tests {
             None
         );
         assert_eq!(runtime.set_shard_data_ready(silent_ready, false), Some(()));
-        assert!(runtime.next_shard_data_notice().is_none());
+        assert!(runtime.next_shard_data_work().is_none());
         assert!(
             !runtime.fabric_sources[source]
                 .fanout

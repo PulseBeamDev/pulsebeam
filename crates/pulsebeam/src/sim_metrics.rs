@@ -324,7 +324,7 @@ pub enum ShardDataFault {
 }
 
 use pulsebeam_fabric::media::{
-    reliable::{PortNotice, ReceiverObligation},
+    reliable::{PortNotice, ReceiverObligation, ReclaimedCohort},
     worker::{OrderedRepairImage, PreparedOrderedPort},
 };
 
@@ -496,11 +496,18 @@ pub(crate) fn record_rejected_shard_data_receipt(
     });
 }
 
-pub(crate) fn record_expired_shard_data_reclaimed(unit_seq: u64) {
+pub(crate) fn record_expired_shard_data_reclaimed(
+    source: std::num::NonZeroU64,
+    reclaimed: ReclaimedCohort,
+) {
     SAMPLES.with_borrow_mut(|s| {
         if let Some(trace) = s.shard_data.as_mut()
             && trace.fault == ShardDataFault::ReceiptExpiry
-            && trace.notice.is_some_and(|(_, unit, _)| unit == unit_seq)
+            && trace.receipt.is_some_and(|(held, _)| {
+                held.binding.incarnation == source
+                    && held.unit == reclaimed.unit
+                    && trace.notice == Some((held.binding, held.unit.unit_seq, reclaimed.expires))
+            })
         {
             trace.expired_unit_reclaimed = true;
         }

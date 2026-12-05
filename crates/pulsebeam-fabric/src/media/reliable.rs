@@ -124,6 +124,12 @@ pub struct PortNotice {
     pub receivers: Box<[ReceiverObligation]>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReclaimedCohort {
+    pub unit: DataExpectation,
+    pub expires: Instant,
+}
+
 pub(super) struct NoticeWork {
     key: (Instant, u64, usize),
     pub(super) notice: Option<PortNotice>,
@@ -185,9 +191,39 @@ pub struct Expectations {
     scheduled: BTreeMap<SubscriberSpace, Schedule>,
     deliveries: BTreeSet<(Instant, u64, DeliverySlot)>,
     notices: Schedule,
+    // Source cohorts become reclaimable only after their last control obligation.
+    completed_cohorts: BTreeSet<(Instant, u64)>,
 }
 
 impl Expectations {
+    fn queue_cohort_reclamation(completed: &mut BTreeSet<(Instant, u64)>, seq: u64, open: &Open) {
+        if !open.shards.is_empty() && !open.has_work() {
+            completed.insert((open.expires, seq));
+        }
+    }
+
+    pub(super) fn cohort_reclaim_deadline(&self) -> Option<Instant> {
+        self.completed_cohorts.first().map(|&(expires, _)| expires)
+    }
+
+    pub(super) fn reclaim_cohort(&mut self, now: Instant) -> Option<ReclaimedCohort> {
+        let &(expires, seq) = self.completed_cohorts.first()?;
+        if now < expires {
+            return None;
+        }
+        self.completed_cohorts.pop_first();
+        // Keep the window tombstone, not the cohort. A replay cannot reopen it.
+        let open = self.entries.get_mut(&seq)?.take()?;
+        debug_assert!(open.expires == expires && !open.has_work());
+        Some(ReclaimedCohort {
+            unit: DataExpectation {
+                unit_seq: seq,
+                fragment_count: open.fragment_count,
+            },
+            expires,
+        })
+    }
+
     pub fn accept<I: IntoIterator<Item = (Child, NonZeroU64)>>(
         &mut self,
         now: Instant,
@@ -195,7 +231,7 @@ impl Expectations {
         expectation: DataExpectation,
         snapshot: impl FnOnce() -> I,
         shards: impl FnOnce() -> Vec<ChildCohort>,
-        mut observe_reclaimed: impl FnMut(u64),
+        mut observe_reclaimed: impl FnMut(ReclaimedCohort),
     ) -> Result<ExpectationAdmission, ExpectationError> {
         let DataExpectation {
             unit_seq,
@@ -234,13 +270,13 @@ impl Expectations {
         {
             return Err(ExpectationError::Capacity);
         }
+        while let Some(reclaimed) = self.reclaim_cohort(now) {
+            observe_reclaimed(reclaimed);
+        }
         let mut live = 0_usize;
-        for (&seq, entry) in self.entries.range_mut(floor..) {
+        for (_, entry) in self.entries.range_mut(floor..) {
             if let Some(open) = entry {
-                if now >= open.expires && !open.has_work() {
-                    if !open.shards.is_empty() {
-                        observe_reclaimed(seq);
-                    }
+                if open.shards.is_empty() && now >= open.expires && !open.has_work() {
                     *entry = None;
                 } else {
                     live = live.saturating_add(1);
@@ -273,7 +309,9 @@ impl Expectations {
             .first_key_value()
             .is_some_and(|(&seq, _)| seq < floor)
         {
-            let _ = self.entries.pop_first();
+            if let Some((seq, Some(open))) = self.entries.pop_first() {
+                self.completed_cohorts.remove(&(open.expires, seq));
+            }
         }
         self.high = Some(high);
         for (index, child) in children.iter().enumerate() {
@@ -390,6 +428,7 @@ impl Expectations {
                 if let Some(at) = shard.notice_at.take() {
                     self.notices.remove(&(at, seq, index));
                     open.pending_shards -= 1;
+                    Self::queue_cohort_reclamation(&mut self.completed_cohorts, seq, open);
                 }
             }
         }
@@ -455,6 +494,7 @@ impl Expectations {
         if result == ExpectationWrite::Revoked {
             shard.notice_at = None;
             open.pending_shards -= 1;
+            Self::queue_cohort_reclamation(&mut self.completed_cohorts, seq, open);
         } else {
             shard.projected |= result == ExpectationWrite::Queued;
             let retry_at = now
@@ -572,6 +612,7 @@ impl Expectations {
             self.deliveries.insert((now, unit_seq, slot));
         }
         let (branch, destination) = child.binding;
+        Self::queue_cohort_reclamation(&mut self.completed_cohorts, unit_seq, open);
         Some(PropagationStep::Settled {
             unit,
             branch,
@@ -771,7 +812,122 @@ impl Expectations {
             self.deliveries.insert((retry_at, unit_seq, slot));
         } else {
             *delivery = Delivery::Reported(outcome);
+            Self::queue_cohort_reclamation(&mut self.completed_cohorts, unit_seq, open);
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_cohort_reclaims_after_its_last_report_without_another_admission() {
+        let mut ledger = Expectations::default();
+        let now = Instant::now();
+        let expires = now + RETRY;
+        let port = ChildPort::allocate();
+        let receiver = ReceiverObligation {
+            receiver: WireReceiverToken([1; 16]),
+            generation: NonZeroU64::MIN,
+        };
+        let cohort = || {
+            vec![ChildCohort {
+                port,
+                receivers: Box::new([receiver]),
+            }]
+        };
+        let expired = DataExpectation {
+            unit_seq: 3,
+            fragment_count: 2,
+        };
+        let later = DataExpectation {
+            unit_seq: 4,
+            fragment_count: 2,
+        };
+        assert_eq!(
+            ledger.accept(
+                now,
+                Some(expires),
+                expired,
+                || [],
+                cohort,
+                |_| unreachable!(),
+            ),
+            Ok(ExpectationAdmission::First)
+        );
+        let notice = ledger.next_notice(now).unwrap();
+        ledger.settle_notice(now, notice, ExpectationWrite::Queued);
+        assert!(ledger.permits_child_data(now, expired, port));
+
+        let notice = ledger.next_notice(expires).unwrap();
+        assert!(notice.notice.is_none());
+        ledger.settle_notice(expires, notice, ExpectationWrite::Revoked);
+        let blocked = |report: DeliveryReport| {
+            assert_eq!(report.unit, expired);
+            assert_eq!(report.branch_incarnation, receiver.generation);
+            assert_eq!(report.outcome, DeliveryOutcome::Unknown);
+            ExpectationWrite::Backpressured
+        };
+        assert_eq!(ledger.tick_delivery(expires, blocked), Some(()));
+        let grace_end = expires + RETRY;
+        assert_eq!(ledger.delivery_deadline(), Some(grace_end));
+        assert_eq!(ledger.cohort_reclaim_deadline(), None);
+        assert_eq!(
+            ledger.record_child_port_receipt(expires, port, expired, receiver),
+            None
+        );
+        assert_eq!(
+            ledger.accept(
+                expires,
+                Some(grace_end + RETRY),
+                later,
+                || [],
+                cohort,
+                |_| unreachable!(),
+            ),
+            Ok(ExpectationAdmission::First)
+        );
+        let notice = ledger.next_notice(expires).unwrap();
+        ledger.settle_notice(expires, notice, ExpectationWrite::Queued);
+        assert_eq!(ledger.reclaim_cohort(expires), None);
+        assert!(ledger.entries[&expired.unit_seq].is_some());
+
+        assert_eq!(ledger.tick_delivery(grace_end, blocked), Some(()));
+        assert_eq!(ledger.cohort_reclaim_deadline(), Some(expires));
+        assert_eq!(
+            ledger.reclaim_cohort(grace_end),
+            Some(ReclaimedCohort {
+                unit: expired,
+                expires,
+            })
+        );
+        assert!(ledger.entries[&expired.unit_seq].is_none());
+        assert!(
+            ledger
+                .notices
+                .iter()
+                .all(|&(_, seq, _)| seq != expired.unit_seq)
+        );
+        assert!(
+            ledger
+                .deliveries
+                .iter()
+                .all(|&(_, seq, _)| seq != expired.unit_seq)
+        );
+        assert_eq!(ledger.cohort_reclaim_deadline(), None);
+        assert_eq!(
+            ledger.record_child_port_receipt(grace_end, port, expired, receiver),
+            None
+        );
+        assert_eq!(
+            ledger.accept(grace_end, None, expired, || [], cohort, |_| unreachable!()),
+            Err(ExpectationError::Retired)
+        );
+        assert_eq!(
+            ledger.record_child_port_receipt(grace_end, port, later, receiver),
+            Some(ReceiptAcceptance::First)
+        );
     }
 }

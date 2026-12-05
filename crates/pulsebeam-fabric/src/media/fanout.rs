@@ -39,7 +39,7 @@ use crate::wan::{
     repair::{Demand, MAX_REPAIR_LIFETIME},
 };
 
-use crate::media::reliable::{self, ChildCohort, NoticeWork, ReceiverObligation};
+use crate::media::reliable::{self, ChildCohort, NoticeWork, ReceiverObligation, ReclaimedCohort};
 pub use crate::media::{
     expectation::{DataExpectation, PropagationOutcome},
     reliable::{
@@ -968,7 +968,7 @@ impl SourceFanout {
         expectation: DataExpectation,
         mut eligible: impl FnMut(FabricBranchHandle, Subscriber) -> Option<NonZeroU64>,
         shards: impl FnOnce() -> Vec<ChildCohort>,
-        observe_reclaimed: impl FnMut(u64),
+        observe_reclaimed: impl FnMut(ReclaimedCohort),
     ) -> Result<ExpectationAdmission, ExpectationError> {
         if self.fenced || self.emission.profile() != Profile::Data {
             return Err(ExpectationError::Binding);
@@ -1186,6 +1186,14 @@ impl SourceFanout {
 
     pub fn child_notice_deadline(&self) -> Option<Instant> {
         self.expectations.as_ref()?.notice_deadline()
+    }
+
+    pub fn data_cohort_reclaim_deadline(&self) -> Option<Instant> {
+        self.expectations.as_ref()?.cohort_reclaim_deadline()
+    }
+
+    pub fn reclaim_data_cohort(&mut self, now: Instant) -> Option<ReclaimedCohort> {
+        self.expectations.as_mut()?.reclaim_cohort(now)
     }
 
     pub(super) fn next_child_notice(&self, now: Instant) -> Option<NoticeWork> {
