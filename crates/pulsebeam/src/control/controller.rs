@@ -714,8 +714,8 @@ enum RequiredAction {
 
 struct RtcInstall {
     activation: Option<rtc_install::Activation>,
-    receipt: oneshot::Receiver<crate::shard_update::RtcInstallReceipt>,
-    applied: Option<Option<crate::shard_update::RtcInstallReceipt>>,
+    receipt: oneshot::Receiver<rtc_install::Receipt>,
+    applied: Option<Option<rtc_install::Receipt>>,
 }
 
 impl RtcInstall {
@@ -2643,13 +2643,6 @@ impl<'fabric> ControllerActor<'fabric> {
         };
         self.retiring_transports.retain(target);
         update.stage_participant_retirement(generation, target);
-        self.mark_update_touched(shard);
-        self.publish_staged();
-        // Fence the completed removal before recycling the transport and its alias.
-        let generation = self.lifecycle.next_generation();
-        let Some(update) = self.peer.updates.get_mut(shard.index()) else {
-            pulsebeam_runtime::fatal!("materialization cutoff has no owning shard");
-        };
         let removed = update.stage_transport_cutoff(generation, target);
         let ack = (!cutoffs.is_empty() || settle_rtc.is_some())
             .then(|| update.stage_transport_cutoff(generation, target));
@@ -5006,7 +4999,6 @@ impl ControllerActor<'_> {
         };
         let generation = self.lifecycle.next_generation();
         if let Some(update) = self.peer.updates.get_mut(meta.shard_id.index()) {
-            update.stage_transport_alias_retirement(generation, address);
             update.stage_participant_retirement(generation, target);
             if local_cutoff {
                 // This receipt belongs to the same generation as the exact removal.
@@ -7134,14 +7126,18 @@ mod replacement_tests {
             crate::route::TransportRoute::new(ShardId::new(1), 8),
             1,
         );
-        actor.peer.updates[1].stage_transport_alias_retirement(old_generation, old_address);
+        let old_target = RtcPredecessor {
+            connection: connection_id(2),
+            transport: old_address,
+        };
+        actor.peer.updates[1].stage_participant_retirement(old_generation, old_target);
         actor.mark_update_touched(ShardId::new(1));
         actor.publish_staged();
         let (bytes, acks) = actor.begin_native_delete(request(), UNIX_EPOCH).unwrap();
         assert_eq!(acks.len(), 2);
         let mut current = current_rx.try_recv().unwrap();
         let old = former_rx.try_recv().unwrap();
-        assert_eq!(old.transport_alias_retirements, [old_address]);
+        assert_eq!(old.participant_retirements, [old_target]);
         let mut former = former_rx.try_recv().unwrap();
         assert!(former.generation > old.generation);
         let (reply, mut response) = oneshot::channel();
@@ -9996,7 +9992,10 @@ mod replacement_tests {
                 removed_track |= update.local_publication_ends.iter().any(|end| {
                     end.publication == low_publication && end.publisher == connection_id(1)
                 });
-                retired_transport |= !update.transport_alias_retirements.is_empty();
+                retired_transport |= update
+                    .participant_retirements
+                    .iter()
+                    .any(|target| target.connection == connection_id(1));
             }
             assert!(
                 removed_track && retired_transport,
@@ -10004,7 +10003,7 @@ mod replacement_tests {
             );
             while let Ok(update) = right_updates.try_recv() {
                 assert!(update.local_publication_ends.is_empty());
-                assert!(update.transport_alias_retirements.is_empty());
+                assert!(update.participant_retirements.is_empty());
             }
 
             left.close(from_right).await.unwrap();

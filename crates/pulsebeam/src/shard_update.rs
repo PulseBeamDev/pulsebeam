@@ -5,16 +5,14 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
+use crate::route::NodeRouteAddress;
 use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
-use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::{
     feedback::{FeedbackSender, FeedbackTarget},
     worker::RtcPredecessor,
 };
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
-
-pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress, Option<usize>);
 
 #[derive(Debug)]
 pub(crate) enum LocalFeedbackUpdate {
@@ -324,7 +322,6 @@ pub(crate) struct ShardUpdate {
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub ordered_receivers: Vec<OrderedReceiverChange>,
-    pub transport_alias_retirements: Vec<NodeTransportAddress>,
     pub participant_retirements: Vec<RtcPredecessor>,
     pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
@@ -348,7 +345,6 @@ impl ShardUpdate {
             generation,
             participant_effects: Vec::new(),
             ordered_receivers: Vec::new(),
-            transport_alias_retirements: Vec::new(),
             participant_retirements: Vec::new(),
             worker_media_installs: Vec::new(),
             worker_media_retirements: Vec::new(),
@@ -369,7 +365,6 @@ impl ShardUpdate {
     fn is_empty(&self) -> bool {
         self.participant_effects.is_empty()
             && self.ordered_receivers.is_empty()
-            && self.transport_alias_retirements.is_empty()
             && self.participant_retirements.is_empty()
             && self.worker_media_installs.is_empty()
             && self.worker_media_retirements.is_empty()
@@ -401,10 +396,6 @@ impl ShardUpdate {
                 .ordered_receivers
                 .iter()
                 .all(|change| change.target().binding.origin == shard)
-            && self
-                .transport_alias_retirements
-                .iter()
-                .all(|address| address.shard() == shard)
             && self
                 .participant_retirements
                 .iter()
@@ -721,22 +712,6 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("worker-media retirement must target its shard generation");
         }
         commit.worker_media_retirements.push(retirement);
-    }
-
-    pub(crate) fn stage_transport_alias_retirement(
-        &mut self,
-        generation: u64,
-        address: NodeTransportAddress,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || address.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "transport alias retirement must target its shard generation"
-            );
-        }
-        commit.transport_alias_retirements.push(address);
     }
 
     pub(crate) fn stage_participant_retirement(&mut self, generation: u64, target: RtcPredecessor) {

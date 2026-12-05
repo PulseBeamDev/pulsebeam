@@ -257,9 +257,6 @@ impl ShardUpdateApplication {
             for request in &delta.worker_media_retirements {
                 execution.retire_worker_media(request);
             }
-            for address in delta.transport_alias_retirements.drain(..) {
-                execution.retire_transport_alias(address);
-            }
             let mut retiring_writers = Vec::new();
             let mut residences = Vec::new();
             let mut quic_cutoffs = Vec::new();

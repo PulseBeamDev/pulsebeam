@@ -3462,11 +3462,6 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn retire_transport_alias(&mut self, address: NodeTransportAddress) {
-        debug_assert_eq!(address.shard(), self.shard_id);
-        self.registry.retire_transport(address);
-    }
-
     pub(super) fn retire_participant(&mut self, target: RtcPredecessor) -> InlineRtcRetirement {
         let RtcPredecessor {
             connection,
@@ -8642,7 +8637,6 @@ mod wrong_owner_tests {
         assert!(resident.readable().await);
         assert_eq!(resident.drain_rtc(&mut core), 1);
         assert_eq!(prepared.try_recv(), Ok(true));
-        writer.stage_transport_alias_retirement(1, address);
         writer.stage_participant_retirement(
             1,
             RtcPredecessor {
@@ -8925,7 +8919,6 @@ mod wrong_owner_tests {
                     transport: rejected_address,
                 },
             );
-            writer.stage_transport_alias_retirement(3, old_address);
             writer.stage_participant_retirement(
                 3,
                 RtcPredecessor {
@@ -9192,9 +9185,26 @@ mod wrong_owner_tests {
             connection,
             transport,
         };
-        writer.stage_transport_alias_retirement(1, transport);
-        let mut alias_removed = writer.stage_transport_cutoff(1, target);
+        let wrong_owner = RtcPredecessor {
+            connection: crate::entity::ConnectionId::new(),
+            transport,
+        };
+        writer.stage_participant_retirement(1, wrong_owner);
+        let mut wrong_cutoff = writer.stage_transport_cutoff(1, wrong_owner);
         assert_eq!(writer.publish(), Some(1));
+        assert_eq!(core.apply_updates(1), 1);
+        assert_eq!(
+            core.execution.registry.resolve_transport(transport),
+            Some(handle)
+        );
+        assert_eq!(
+            wrong_cutoff.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
+        );
+
+        core.execution.registry.retire_transport(transport);
+        let mut alias_removed = writer.stage_transport_cutoff(2, target);
+        assert_eq!(writer.publish(), Some(2));
         assert_eq!(core.apply_updates(1), 1);
         assert_eq!(core.execution.registry.resolve_transport(transport), None);
         assert_eq!(
@@ -9206,9 +9216,9 @@ mod wrong_owner_tests {
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
         );
 
-        writer.stage_participant_retirement(2, target);
-        let mut retired = writer.stage_transport_cutoff(2, target);
-        assert_eq!(writer.publish(), Some(2));
+        writer.stage_participant_retirement(3, target);
+        let mut retired = writer.stage_transport_cutoff(3, target);
+        assert_eq!(writer.publish(), Some(3));
         assert_eq!(core.apply_updates(1), 1);
         assert_eq!(core.execution.registry.resolve_connection(connection), None);
         assert_eq!(retired.try_recv(), Ok(target));

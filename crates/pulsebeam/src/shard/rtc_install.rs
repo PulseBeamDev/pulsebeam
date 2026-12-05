@@ -4,7 +4,7 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
 use crate::{
-    participant::ConnectionConfig, route::NodeTransportAddress, shard_update::RtcInstallReceipt,
+    entity::ConnectionId, participant::ConnectionConfig, route::NodeTransportAddress,
     socket_ingress::SocketAddress,
 };
 
@@ -13,6 +13,8 @@ use super::core::ShardCore;
 // Every offer owns one of the controller's pending materialization slots. Even
 // if every slot selects the same residence, the offers fit without a backlog.
 pub(crate) const PENDING_LIMIT: usize = 16;
+
+pub(crate) type Receipt = (ConnectionId, NodeTransportAddress, Option<usize>);
 
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -24,7 +26,7 @@ pub(crate) struct Request {
 
 pub(crate) struct Offer {
     pub(crate) request: Request,
-    pub(crate) installed: oneshot::Sender<RtcInstallReceipt>,
+    pub(crate) installed: oneshot::Sender<Receipt>,
     pub(crate) activation: Option<oneshot::Receiver<()>>,
 }
 
@@ -68,7 +70,7 @@ impl Port {
     pub(super) fn offer(
         &self,
         request: Request,
-        installed: oneshot::Sender<RtcInstallReceipt>,
+        installed: oneshot::Sender<Receipt>,
         deferred: bool,
     ) -> Option<Activation> {
         let (activation, release) = if deferred {

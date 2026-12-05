@@ -91,7 +91,7 @@ impl FabricOwnerSender {
     pub(crate) fn install_rtc(
         &self,
         request: rtc_install::Request,
-        installed: oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+        installed: oneshot::Sender<rtc_install::Receipt>,
         deferred: bool,
     ) -> Option<rtc_install::Activation> {
         self.1.offer(request, installed, deferred)
