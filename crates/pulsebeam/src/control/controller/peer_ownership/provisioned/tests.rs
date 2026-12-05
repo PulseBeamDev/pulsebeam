@@ -4,7 +4,8 @@ use pulsebeam_core::fabric::{Profile, wan::Window};
 use pulsebeam_link::NodeRouteKey;
 
 use crate::{
-    entity::{ConnectionId, TrackKind},
+    control::{controller::ownership::ClaimRank, native::fixture::audio_track},
+    entity::{ConnectionId, EndpointKey, ParticipantId, RoomId, TrackId, TrackKind},
     id::ShardId,
     link::wan_host::SendFixture,
     route::fabric::{
@@ -18,6 +19,68 @@ use super::{fabric_data::*, *};
 
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
 mod regional;
+
+#[test]
+fn local_claim_withdrawal_and_successor_publication_queue_bounded_image_refresh() {
+    use ownership::observations::{EndpointFact, PublicationFact};
+
+    let now = Instant::now();
+    let mut refresh = WanRefresh::new(now);
+    let endpoint = EndpointKey {
+        room: ProjectRoomKey::fixture(RoomId::new("stage").unwrap()),
+        participant: ParticipantId::new("owner").unwrap(),
+    };
+    let connection = |suffix| {
+        ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, suffix])
+    };
+    let snapshot = |connection, publications| {
+        let facts: Snapshot = Box::new([(
+            endpoint,
+            EndpointFact {
+                claim: ClaimRank::root(connection),
+                publications,
+            },
+        )]);
+        Arc::new(facts)
+    };
+    let send = |frame: Box<[u8]>| {
+        assert!(matches!(
+            Frame::decode(&frame),
+            Some(Frame::WanImageChanged)
+        ));
+        true
+    };
+    let quiet = |_| panic!("unexpected ownership-image notification");
+
+    // The canonical view still contains the predecessor until cutoff settles.
+    assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
+    assert!(!refresh.observe_local_endpoints(&snapshot(connection(1), Box::new([]))));
+    refresh.flush_announcement(now, quiet);
+    assert!(refresh.observe_local_endpoints(&Arc::new(Box::new([]))));
+    refresh.flush_announcement(now, send);
+    refresh.flush_announcement(now, quiet);
+
+    let successor = connection(2);
+    assert!(!refresh.observe_local_endpoints(&snapshot(successor, Box::new([]))));
+    let due = now + WAN_REFRESH_MIN_INTERVAL;
+    refresh.flush_announcement(due, send);
+    let publication = PublicationFact::from_track(&audio_track(crate::track::TrackMeta {
+        room: endpoint.room,
+        id: successor.fixture_publication(TrackKind::Audio, "microphone"),
+        origin: endpoint.participant,
+        connection_id: successor,
+        track_id: Some(TrackId::new("microphone").unwrap()),
+    }))
+    .unwrap();
+    let published = snapshot(successor, Box::new([publication]));
+    assert!(!refresh.observe_local_endpoints(&published));
+    let due = due + WAN_REFRESH_MIN_INTERVAL;
+    refresh.flush_announcement(due - Duration::from_millis(1), quiet);
+    refresh.flush_announcement(due, |frame| !send(frame));
+    refresh.flush_announcement(due + transfer::RETRY, send);
+    assert!(!refresh.observe_local_endpoints(&published));
+    refresh.flush_announcement(due + REFRESH, quiet);
+}
 
 #[test]
 fn lookup_accepts_reordered_fragments_but_keeps_replay_and_cancel_fences() {

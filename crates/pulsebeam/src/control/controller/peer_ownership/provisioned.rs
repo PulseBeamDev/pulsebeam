@@ -4,6 +4,7 @@
 use std::{
     collections::HashSet,
     num::{NonZeroU16, NonZeroU64},
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -24,6 +25,7 @@ use super::super::publisher_handoffs::Frame as HandoffFrame;
 use super::{
     ControllerActor, Session, fabric_data, media_repair,
     ownership::{
+        observations::Snapshot,
         receipt::{
             Authority, Issuer, PeerTrust, epoch::Trust, standby::wire::Frame as StandbyFrame,
         },
@@ -503,6 +505,8 @@ struct WanRefresh {
     pull: bool,
     pull_after: Instant,
     retired: Vec<[u8; 4]>,
+    local_check_after: Instant,
+    local_endpoints: Option<Arc<Snapshot>>,
 }
 
 impl WanRefresh {
@@ -513,6 +517,46 @@ impl WanRefresh {
             pull: false,
             pull_after: now,
             retired: Vec::new(),
+            local_check_after: now,
+            local_endpoints: None,
+        }
+    }
+
+    /// Report whether buffered bytes can still contain a withdrawn local fact.
+    fn observe_local_endpoints(&mut self, current: &Arc<Snapshot>) -> bool {
+        let Some(previous) = self.local_endpoints.replace(Arc::clone(current)) else {
+            return false;
+        };
+        if previous == *current {
+            return false;
+        }
+        self.announce = true;
+        previous.iter().any(|(key, old)| {
+            current
+                .binary_search_by_key(key, |(key, _)| *key)
+                .ok()
+                .is_none_or(|index| {
+                    let new = &current[index].1;
+                    new.claim != old.claim
+                        || old.publications.iter().any(|publication| {
+                            new.publications
+                                .binary_search_by(|other| {
+                                    other
+                                        .descriptor
+                                        .publication_id
+                                        .cmp(&publication.descriptor.publication_id)
+                                })
+                                .ok()
+                                .is_none_or(|index| new.publications[index] != *publication)
+                        })
+                })
+        })
+    }
+
+    fn flush_announcement(&mut self, now: Instant, send: impl FnOnce(Box<[u8]>) -> bool) {
+        if self.announce && now >= self.announce_after && send(transfer::WAN_IMAGE_CHANGED.into()) {
+            self.announce = false;
+            self.announce_after = now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
         }
     }
 }
@@ -2065,18 +2109,9 @@ impl Association {
                 self.wan_refresh.announce |= !retired.is_empty();
                 self.wan_refresh.retired = retired;
             }
-            if self.wan_refresh.announce
-                && now >= self.wan_refresh.announce_after
-                && self
-                    .lane
-                    .try_send(transfer::WAN_IMAGE_CHANGED.into(), expires_at)
-                    .is_ok()
-            {
-                self.wan_refresh.announce = false;
-                self.wan_refresh.announce_after =
-                    now.checked_add(WAN_REFRESH_MIN_INTERVAL).unwrap_or(now);
-            }
         }
+        self.wan_refresh
+            .flush_announcement(now, |frame| self.lane.try_send(frame, expires_at).is_ok());
         self.flush_repair_lookups(now, expires_at);
         self.flush_publisher_observations(turn.io(), now);
         self.flush_data_expectations(turn.io(), now, expires_at);
@@ -2376,6 +2411,28 @@ impl super::super::PeerTurn<'_, '_> {
             }
         }
         let mut peers = std::mem::take(&mut self.parts().0.provisioned_peers);
+        if peers
+            .iter()
+            .filter_map(|peer| peer.association.as_ref())
+            .any(|assoc| assoc.lane.is_ready() && now >= assoc.wan_refresh.local_check_after)
+            && let Some(actor) = self.edge()
+        {
+            // The canonical image keeps retiring claims through shard cutoff.
+            // Inspect it once for all peers, independently of receive and media wakeups.
+            let current = actor.local_endpoint_snapshot().ok().map(Arc::new);
+            let next_check = now.checked_add(transfer::RETRY).unwrap_or(now);
+            for assoc in peers
+                .iter_mut()
+                .filter_map(|peer| peer.association.as_mut())
+            {
+                assoc.wan_refresh.local_check_after = next_check;
+                if let Some(current) = &current
+                    && assoc.wan_refresh.observe_local_endpoints(current)
+                {
+                    assoc.sender.invalidate();
+                }
+            }
+        }
         for peer in &mut peers {
             peer.step(self, now);
         }
