@@ -18,7 +18,7 @@ use crate::{
 use pulsebeam_fabric::media::target_demand::Observation;
 
 use super::{
-    core::{ShardCore, ShardExecution},
+    core::RoutingState,
     feedback::{FeedbackSender, FeedbackTarget},
 };
 
@@ -444,11 +444,7 @@ impl FabricOwnerReceiver {
         self.withdrawal_waiting.is_some()
     }
 
-    pub(super) fn begin_withdrawals(
-        &mut self,
-        execution: &mut ShardExecution,
-        through: u64,
-    ) -> bool {
+    pub(super) fn begin_withdrawals(&mut self, execution: &mut RoutingState, through: u64) -> bool {
         debug_assert!(self.settling.is_empty());
         let waiting = self.poll_withdrawals();
         self.withdrawal_needs_turn = false;
@@ -474,7 +470,7 @@ impl FabricOwnerReceiver {
         !self.settling.is_empty()
     }
 
-    pub(super) fn finish_withdrawals(&mut self, execution: &mut ShardExecution) {
+    pub(super) fn finish_withdrawals(&mut self, execution: &mut RoutingState) {
         for request in self.settling.drain(..) {
             execution.confirm_worker_media_drain(request.retirement, request.owner);
         }
@@ -506,12 +502,12 @@ impl FabricOwnerReceiver {
     }
 
     #[cfg(test)]
-    pub(super) fn drain(&mut self, core: &mut ShardCore) -> bool {
+    pub(super) fn drain(&mut self, core: &mut super::core::RoutingFixture) -> bool {
         let generation = core.applied_update_generation();
         self.drain_through(core, generation)
     }
 
-    pub(super) fn drain_through(&mut self, core: &mut ShardCore, generation: u64) -> bool {
+    pub(super) fn drain_through(&mut self, core: &mut RoutingState, generation: u64) -> bool {
         for _ in 0..BUDGET {
             let Some(request) = self.waiting.take().or_else(|| self.mailbox.try_recv().ok()) else {
                 return false;
@@ -591,6 +587,7 @@ impl FabricOwnerReceiver {
 
 #[cfg(test)]
 mod tests {
+    use super::super::core::RoutingFixture;
     use super::*;
     use crate::{
         clock::WallAnchor,
@@ -616,7 +613,7 @@ mod tests {
         let shard = ShardId::new(0);
         let (mut writer, updates) = revision_channel(shard);
         let now = Instant::now();
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             1,
             1,

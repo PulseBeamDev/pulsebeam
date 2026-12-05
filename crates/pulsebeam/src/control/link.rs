@@ -577,7 +577,7 @@ mod tests {
             },
         };
         let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = crate::shard::core::ShardCore::new(
+        let mut core = crate::shard::core::RoutingFixture::new(
             shard,
             4,
             1,

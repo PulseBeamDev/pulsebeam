@@ -5324,7 +5324,7 @@ mod replacement_tests {
         let shard = ShardId::new(0);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
-        let mut execution = crate::shard::core::ShardCore::new(
+        let mut execution = crate::shard::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -6170,7 +6170,7 @@ mod replacement_tests {
             );
             let (writer, updates) = revision_channel(shard);
             actor.peer.updates[0] = writer;
-            let mut execution = crate::shard::core::ShardCore::new(
+            let mut execution = crate::shard::core::RoutingFixture::new(
                 shard,
                 4,
                 1,
@@ -6521,7 +6521,7 @@ mod replacement_tests {
         let shard = ShardId::new(1);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[shard.index()] = writer;
-        let mut execution = crate::shard::core::ShardCore::new(
+        let mut execution = crate::shard::core::RoutingFixture::new(
             shard,
             4,
             2,
@@ -6652,7 +6652,7 @@ mod replacement_tests {
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let now = Instant::now();
-        let mut execution = crate::shard::core::ShardCore::new(
+        let mut execution = crate::shard::core::RoutingFixture::new(
             shard,
             4,
             1,
@@ -6716,7 +6716,7 @@ mod replacement_tests {
             let remote = ShardId::new(1);
             let (writer, updates) = revision_channel(remote);
             actor.peer.updates[1] = writer;
-            let mut remote_execution = crate::shard::core::ShardCore::new(
+            let mut remote_execution = crate::shard::core::RoutingFixture::new(
                 remote,
                 4,
                 1,
@@ -7449,7 +7449,7 @@ mod replacement_tests {
             let shard = ShardId::new(index);
             let (writer, updates) = revision_channel(shard);
             actor.peer.updates.push(writer);
-            shards.push(crate::shard::core::ShardCore::new(
+            shards.push(crate::shard::core::RoutingFixture::new(
                 shard,
                 4,
                 2,
@@ -9845,7 +9845,7 @@ mod replacement_tests {
         .unwrap();
         let (writer, reader) = revision_channel(subscriber_shard);
         left.peer.updates[1] = writer;
-        let mut subscriber_core = crate::shard::core::ShardCore::new(
+        let mut subscriber_core = crate::shard::core::RoutingFixture::new(
             subscriber_shard,
             4,
             2,
@@ -10152,7 +10152,7 @@ mod replacement_tests {
         let shard = ShardId::new(0);
         let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
-        let mut execution = crate::shard::core::ShardCore::new(
+        let mut execution = crate::shard::core::RoutingFixture::new(
             shard,
             4,
             1,

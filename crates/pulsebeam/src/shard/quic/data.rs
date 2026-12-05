@@ -38,7 +38,7 @@ use crate::{
     },
     rtp::fabric_ingress::QuicRtpIngress,
     shard::{
-        core::ShardCore,
+        core::RoutingState,
         router::{FabricLocalBranch, FabricSourceHandle},
     },
     track::{Track, TrackMeta},
@@ -206,7 +206,7 @@ impl Default for Publishers {
 impl FabricInput {
     pub(super) fn admit(
         self,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
         owner: crate::shard::participants::ParticipantHandle,
         association: NonZeroU64,
         now: Instant,
@@ -267,7 +267,7 @@ impl Installed {
         &mut self,
         association: NonZeroU64,
         action: ExecutionAction,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> bool {
         let fact = match action {
             ExecutionAction::Prepare { work, resource } => {
@@ -350,7 +350,7 @@ impl Installed {
         association: NonZeroU64,
         work: Preparation,
         plan: DataPublication,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         let room = self
             .scope
@@ -458,7 +458,7 @@ impl Installed {
         association: NonZeroU64,
         work: Preparation,
         plan: QuicRtpPublication,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         use crate::{
             entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding,
@@ -592,7 +592,7 @@ impl Installed {
     pub(super) fn stage_publisher_refresh(
         &mut self,
         association: NonZeroU64,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
         now: Instant,
         output: &mut ApplicationOutput,
     ) -> bool {
@@ -805,7 +805,7 @@ impl Installed {
         &self,
         association: NonZeroU64,
         frame: pulsebeam_proto::state::OwnedDataControl,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
         now: Instant,
     ) {
         use pulsebeam_proto::data_control::PublisherBinding;
@@ -861,7 +861,7 @@ impl Installed {
         }
     }
 
-    pub(super) fn retire_publishers(&self, core: &mut ShardCore) {
+    pub(super) fn retire_publishers(&self, core: &mut RoutingState) {
         for publisher in self.publishers.owned.values() {
             publisher.wire_generation.fence();
             core.retire_quic_publication(publisher.execution.track.id());

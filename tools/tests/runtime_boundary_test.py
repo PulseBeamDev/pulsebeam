@@ -137,8 +137,11 @@ class RuntimeBoundaryTests(unittest.TestCase):
         routing = (app / "shard/routing_port.rs").read_text()
         ingress = (CRATES / "pulsebeam-fabric" / "src/media/worker/ingress.rs").read_text()
         self.assertNotIn("ShardWorker", node + routing)
+        self.assertNotIn("RoutingFixture", routing)
         self.assertIn("ingress.with_routing(routes)", node)
         self.assertIn("impl RoutingProjection for RoutingPorts", routing)
+        self.assertIn("topology: RevisionApplication", routing)
+        self.assertIn("self.topology.apply_with_retirement(", routing)
         self.assertNotIn("impl Service", routing)
         self.assertIn("routing.drive(io, cx)", ingress)
 

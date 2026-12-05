@@ -45,7 +45,7 @@ use crate::{
     },
     rtp::fabric_egress::timeline,
     shard::{
-        core::{QuicDataReceipt, QuicRead, ShardCore},
+        core::{QuicDataReceipt, QuicRead, RoutingState},
         participants::{ParticipantHandle, QuicFabricChanges},
         router::{FabricLocalBranch, FabricRtpReceipt},
     },
@@ -100,7 +100,7 @@ impl Subscriber {
         &mut self,
         by_branch: &mut BTreeMap<FabricLocalBranch, u64>,
         receiver: Option<ParticipantHandle>,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) {
         self.wire_generation.fence();
         self.reset = true;
@@ -119,7 +119,7 @@ impl Subscriber {
         reference: u64,
         by_branch: &mut BTreeMap<FabricLocalBranch, u64>,
         receiver: ParticipantHandle,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) {
         if let Some(branch) = self.branch() {
             if self.execution.enabled && core.quic_rtp_branch_live(branch, receiver) {
@@ -868,7 +868,7 @@ impl Installed {
         &mut self,
         work: Preparation,
         plan: ReceiverPreparation,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> Result<ResourceExecution, ExecutionFailure> {
         let reference = work.reference;
         let sequence = work.scope().sequence;
@@ -1071,7 +1071,7 @@ impl Installed {
     pub(super) fn retire_receiver(
         &mut self,
         scope: crate::participant::policy::ExecutionScope,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> Option<ReceiverRetirement> {
         let subscriber = self.subscribers.owned.get(&scope.binding)?;
         if subscriber.sequence > scope.sequence {
@@ -1098,7 +1098,7 @@ impl Installed {
         Some(ReceiverRetirement::Removed)
     }
 
-    pub(super) fn retire_receivers(&self, core: &mut ShardCore) {
+    pub(super) fn retire_receivers(&self, core: &mut RoutingState) {
         if let Some(receiver) = core.quic_owner_handle(self.transport) {
             for branch in self
                 .subscribers
@@ -1177,7 +1177,7 @@ impl Installed {
     pub(super) fn apply_fabric_receiver_changes(
         &mut self,
         association: NonZeroU64,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
     ) -> bool {
         let Some(receiver) = core.quic_owner_handle(self.transport) else {
             return false;
@@ -1215,7 +1215,7 @@ impl Installed {
     pub(super) fn settle_receiver_write(
         &mut self,
         write: ReceiverWrite,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
         now: Instant,
     ) -> bool {
         let OutputResource::Subscriber {
@@ -1254,7 +1254,7 @@ impl Installed {
             (ReceiverRead::Rtp { read, .. }, SubscriberPayload::Rtp(media)) => {
                 if result.is_ok() {
                     media.await_whole_entry = false;
-                    core.quic_execution().settle_quic_rtp(read);
+                    core.settle_quic_rtp(read);
                 } else {
                     core.reject_quic_rtp(read, receiver, now);
                 }
@@ -1278,7 +1278,7 @@ impl Installed {
     pub(super) fn stage_receiver_output(
         &mut self,
         association: NonZeroU64,
-        core: &mut ShardCore,
+        core: &mut RoutingState,
         now: Instant,
         outgoing: &mut ApplicationOutput,
     ) -> bool {
@@ -1325,7 +1325,6 @@ impl Installed {
             };
             let read = match subscriber.payload {
                 SubscriberPayload::Rtp(_) => core
-                    .quic_execution()
                     .prepare_quic_rtp(grant, receiver, now, |offer| {
                         (offer.sequence, offer.into_owned())
                     })
@@ -1382,6 +1381,7 @@ impl Installed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shard::core::RoutingFixture;
     use crate::{
         clock::WallAnchor,
         control::native::handoff,
@@ -1404,7 +1404,7 @@ mod tests {
         let shard = ShardId::new(0);
         let now = Instant::now();
         let (_updates, reader) = revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             8,
             1,

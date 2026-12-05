@@ -11,7 +11,7 @@ use pulsebeam_agent_quic::{
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use super::{
-    core::ShardCore,
+    core::RoutingState,
     participants::QuicGrant,
     routing_port::{RenewalToken, ShardEvent},
 };
@@ -187,7 +187,7 @@ impl Installed {
     fn stage_stream(
         &mut self,
         serial: NonZeroU64,
-        core: &mut super::core::ShardCore,
+        core: &mut super::core::RoutingState,
     ) -> Result<Option<(stream::Record, OutputAuthority)>, ()> {
         let revision = self.output_revision(serial, core).ok_or(())?;
         let authority = OutputAuthority {
@@ -232,7 +232,7 @@ impl Installed {
     fn next_data_control(
         &mut self,
         association: NonZeroU64,
-        core: &mut super::core::ShardCore,
+        core: &mut super::core::RoutingState,
     ) -> Option<(Vec<u8>, OutputAuthority)> {
         let Some(revision) = self.output_revision(association, core) else {
             self.admissions.clear();
@@ -264,7 +264,7 @@ impl Installed {
         None
     }
 
-    fn output_revision(&self, serial: NonZeroU64, core: &super::core::ShardCore) -> Option<u64> {
+    fn output_revision(&self, serial: NonZeroU64, core: &super::core::RoutingState) -> Option<u64> {
         if self.failed || self.handoff.execution_stopped() {
             return None;
         }
@@ -278,7 +278,7 @@ impl Installed {
         serial: NonZeroU64,
         authority: OutputAuthority,
         now: Instant,
-        execution: &mut super::core::ShardExecution,
+        execution: &mut super::core::RoutingState,
     ) -> bool {
         let Some(now_unix) = execution.fabric_unix_time() else {
             return false;
@@ -292,7 +292,7 @@ impl Installed {
         serial: NonZeroU64,
         authority: OutputAuthority,
         now: Instant,
-        execution: &mut super::core::ShardExecution,
+        execution: &mut super::core::RoutingState,
     ) -> Option<WireAuthority> {
         if self.failed
             || self.handoff.execution_stopped()
@@ -371,7 +371,7 @@ impl QuicShard {
         }
     }
 
-    fn install(&mut self, core: &mut super::core::ShardCore, request: owner::Install) {
+    fn install(&mut self, core: &mut super::core::RoutingState, request: owner::Install) {
         let owner::Install {
             association,
             bootstrap,
@@ -443,7 +443,7 @@ impl QuicShard {
     /// Wait only for offers that could still hold revoked application bytes.
     pub fn fence_output(
         &mut self,
-        execution: &mut super::core::ShardExecution,
+        execution: &mut super::core::RoutingState,
     ) -> Option<oneshot::Receiver<()>> {
         debug_assert!(self.cutoff.is_none());
         let now = Instant::now();
@@ -527,7 +527,11 @@ impl QuicShard {
         }
     }
 
-    pub fn poll(&mut self, now: Instant, core: &mut super::core::ShardCore) -> std::io::Result<()> {
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        core: &mut super::core::RoutingState,
+    ) -> std::io::Result<()> {
         self.collect_starts();
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -560,7 +564,7 @@ impl QuicShard {
     fn service_fabric(
         &mut self,
         now: Instant,
-        core: &mut super::core::ShardCore,
+        core: &mut super::core::RoutingState,
         owner::FabricWork {
             handle,
             response,
@@ -645,7 +649,7 @@ impl QuicShard {
         let mut grants = Vec::new();
         let mut remember = |tag| {
             if !grants.iter().any(|(existing, _)| *existing == tag)
-                && let Some(grant) = installed.bind_output(handle, tag, now, core.quic_execution())
+                && let Some(grant) = installed.bind_output(handle, tag, now, core)
             {
                 grants.push((tag, grant));
             }
@@ -700,7 +704,7 @@ impl QuicShard {
         }
     }
 
-    fn closed(&mut self, handle: ConnectionHandle, core: &mut super::core::ShardCore) {
+    fn closed(&mut self, handle: ConnectionHandle, core: &mut super::core::RoutingState) {
         let Some(link) = self.links.get_mut(&handle) else {
             return;
         };
@@ -733,7 +737,7 @@ impl Installed {
         serial: NonZeroU64,
         datagrams: impl IntoIterator<Item = data::FabricInput>,
         now: Instant,
-        core: &mut super::core::ShardCore,
+        core: &mut super::core::RoutingState,
     ) {
         let Some(revision) = self.output_revision(serial, core) else {
             return;
@@ -758,7 +762,7 @@ impl Installed {
 }
 
 impl Installed {
-    fn apply_transport_results(&mut self, association: ConnectionHandle, core: &mut ShardCore) {
+    fn apply_transport_results(&mut self, association: ConnectionHandle, core: &mut RoutingState) {
         for _ in 0..POLL_BUDGET {
             match self.handoff.result() {
                 Some(TransportResult::Authorization {
@@ -854,7 +858,7 @@ impl Installed {
             response,
             stream: input,
         }: ApplicationInput<'_>,
-        core: &mut super::core::ShardCore,
+        core: &mut super::core::RoutingState,
         output: &mut ApplicationOutput,
     ) -> Result<bool, ()> {
         if self.failed

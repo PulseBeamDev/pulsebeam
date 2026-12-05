@@ -91,11 +91,10 @@ enum PublisherLookupResult {
     RetryAt(Instant),
 }
 
-pub(crate) struct ShardCore {
-    pub(super) execution: ShardExecution,
-    #[cfg(test)]
-    updates: Option<RevisionApplication>,
-}
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+pub(crate) use fixture::RoutingFixture;
 
 pub(super) struct QuicRead<R> {
     pub(super) route: FabricOutputAuthority,
@@ -616,7 +615,7 @@ impl RegisteredRtcPath {
     }
 }
 
-pub(crate) struct ShardExecution {
+pub(crate) struct RoutingState {
     pub(crate) shard_id: crate::id::ShardId,
     registry: ParticipantRegistry,
     prepared_rtc: Vec<PreparedRtc>,
@@ -639,64 +638,18 @@ pub(crate) struct ShardExecution {
     global_clock: Option<crate::clock::reference::ShardClock>,
 }
 
-impl ShardCore {
-    #[cfg(test)]
-    pub(crate) fn new(
-        shard_id: impl Into<crate::id::ShardId>,
-        max_gso_segments: usize,
-        shard_count: usize,
-        wall: WallAnchor,
-        update_rx: super::fabric_owner::revision::RevisionInbox,
-    ) -> Self {
-        debug_assert!(shard_count > 0);
-        Self::fixture_with_media(
-            shard_id.into(),
-            max_gso_segments,
-            wall,
-            update_rx,
-            Default::default(),
-        )
-    }
-
-    #[cfg(test)]
-    fn fixture_with_media(
-        shard_id: crate::id::ShardId,
-        max_gso_segments: usize,
-        wall: WallAnchor,
-        update_rx: super::fabric_owner::revision::RevisionInbox,
-        media: pulsebeam_fabric::media::worker::WorkerMedia,
-    ) -> Self {
-        let mut execution = ShardExecution::with_media(shard_id, wall, media);
-        execution.registry.fixture_gso_segments = max_gso_segments;
-        Self {
-            execution,
-            updates: Some(RevisionApplication::new(shard_id, update_rx)),
-        }
-    }
-
-    pub(super) fn for_routing(
-        shard_id: crate::id::ShardId,
-        wall: WallAnchor,
-        media: pulsebeam_fabric::media::worker::WorkerMedia,
-    ) -> Self {
-        Self {
-            execution: ShardExecution::with_media(shard_id, wall, media),
-            #[cfg(test)]
-            updates: None,
-        }
-    }
-
+impl RoutingState {
     #[cfg(test)]
     pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
-        self.execution.registry.set_ice_aliases(aliases);
+        self.registry.set_ice_aliases(aliases);
     }
 
     pub(super) fn media_ready_port(&self) -> &pulsebeam_fabric::media::worker::ReadyPort {
-        &self.execution.runtime.ready_sources
+        &self.runtime.ready_sources
     }
 
     pub(super) fn media_feedback_port(&self) -> &pulsebeam_fabric::media::worker::ReadyPort {
-        &self.execution.runtime.ready_feedback
+        &self.runtime.ready_feedback
     }
 
     pub(super) fn drain_worker_fabric_readiness(&mut self, now: Instant) {
@@ -704,21 +657,14 @@ impl ShardCore {
             let Some(source) = self.media_ready_port().take(now) else {
                 break;
             };
-            match self
-                .execution
-                .runtime
-                .fabric_emission(source)
-                .map(Emission::profile)
-            {
-                Some(Profile::Data) => self.execution.dispatch_fabric_data_ready(source, now),
+            match self.runtime.fabric_emission(source).map(Emission::profile) {
+                Some(Profile::Data) => self.dispatch_fabric_data_ready(source, now),
                 Some(_) => {
-                    self.execution.dispatch_fabric_rtp_ready(source, now);
-                    if self.execution.runtime.take_worker_refresh_needed(source)
-                        && let Some((branch, destination)) =
-                            self.execution.fabric_refresh_candidate(source)
+                    self.dispatch_fabric_rtp_ready(source, now);
+                    if self.runtime.take_worker_refresh_needed(source)
+                        && let Some((branch, destination)) = self.fabric_refresh_candidate(source)
                     {
-                        self.execution
-                            .request_fabric_refresh(destination, branch, now);
+                        self.request_fabric_refresh(destination, branch, now);
                     }
                 }
                 None => (),
@@ -728,7 +674,7 @@ impl ShardCore {
             let Some(source) = self.media_feedback_port().take(now) else {
                 break;
             };
-            self.execution.drive_worker_fabric_feedback(source, now);
+            self.drive_worker_fabric_feedback(source, now);
         }
     }
 
@@ -736,7 +682,7 @@ impl ShardCore {
         &mut self,
         residence: crate::participant::lifetimes::Residence,
     ) {
-        self.execution.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
+        self.registered_rtc_path = Some(Box::new(RegisteredRtcPath {
             residence,
             lost_owner: None,
             owners: SecondaryMap::new(),
@@ -746,14 +692,14 @@ impl ShardCore {
     }
 
     pub(crate) fn set_global_clock(&mut self, snapshot: crate::clock::reference::Snapshot) {
-        match &mut self.execution.global_clock {
+        match &mut self.global_clock {
             Some(clock) => clock.update(snapshot),
             clock @ None => *clock = Some(crate::clock::reference::ShardClock::new(snapshot)),
         }
     }
 
     pub(super) fn shard_id(&self) -> crate::id::ShardId {
-        self.execution.shard_id
+        self.shard_id
     }
 
     pub(super) fn register_quic_owner(
@@ -763,8 +709,7 @@ impl ShardCore {
         association: std::num::NonZeroU64,
         grant: super::participants::QuicGrant,
     ) -> bool {
-        self.execution
-            .registry
+        self.registry
             .insert_quic(connection, transport, association, grant)
     }
 
@@ -775,8 +720,7 @@ impl ShardCore {
         association: std::num::NonZeroU64,
         grant: super::participants::QuicGrant,
     ) -> bool {
-        self.execution
-            .registry
+        self.registry
             .update_quic_grant(connection, transport, association, grant)
     }
 
@@ -786,8 +730,7 @@ impl ShardCore {
         transport: crate::route::NodeTransportAddress,
         association: std::num::NonZeroU64,
     ) {
-        self.execution
-            .registry
+        self.registry
             .retire_quic(connection, transport, association);
     }
 
@@ -797,12 +740,11 @@ impl ShardCore {
         transport: crate::route::NodeTransportAddress,
         association: std::num::NonZeroU64,
     ) {
-        if let Some(handle) =
-            self.execution
-                .registry
-                .resolve_quic(connection, transport, association)
+        if let Some(handle) = self
+            .registry
+            .resolve_quic(connection, transport, association)
         {
-            self.execution.runtime.retire_fabric_participant(handle);
+            self.runtime.retire_fabric_participant(handle);
         }
     }
 
@@ -810,14 +752,14 @@ impl ShardCore {
         &self,
         transport: crate::route::NodeTransportAddress,
     ) -> Option<ParticipantHandle> {
-        self.execution.registry.resolve_transport(transport)
+        self.registry.resolve_transport(transport)
     }
 
     pub(super) fn take_quic_fabric_changes(
         &mut self,
         receiver: ParticipantHandle,
     ) -> super::participants::QuicFabricChanges {
-        self.execution.registry.take_quic_fabric_changes(receiver)
+        self.registry.take_quic_fabric_changes(receiver)
     }
 
     pub(super) fn quic_receiver_interest_changed(
@@ -825,9 +767,7 @@ impl ShardCore {
         receiver: ParticipantHandle,
         publication: crate::entity::PublicationKey,
     ) {
-        self.execution
-            .registry
-            .quic_fabric_changed(receiver, publication);
+        self.registry.quic_fabric_changed(receiver, publication);
     }
 
     pub(super) fn install_quic_data_source(
@@ -838,8 +778,8 @@ impl ShardCore {
         clock: Option<pulsebeam_proto::data_record::Clock<'_>>,
         emission: Emission,
     ) -> Option<(FabricSourceHandle, std::num::NonZeroU64)> {
-        let connection = self.execution.registry.connection_id(publisher)?;
-        let runtime = &mut self.execution.runtime;
+        let connection = self.registry.connection_id(publisher)?;
+        let runtime = &mut self.runtime;
         if runtime.track_handle(publication).is_some() {
             return None;
         }
@@ -854,7 +794,7 @@ impl ShardCore {
         if result.is_none() {
             runtime.retire_track(publication);
         } else {
-            self.execution.notify_quic_fabric_change(track, publication);
+            self.notify_quic_fabric_change(track, publication);
         }
         result
     }
@@ -880,14 +820,13 @@ impl ShardCore {
         )?;
         let now = Instant::now();
         let reference = self
-            .execution
             .global_clock
             .as_mut()
             .and_then(|clock| clock.now(now))
             .map(|estimate| (now, estimate));
         let primary = *encoding.primary;
-        let connection = self.execution.registry.connection_id(publisher)?;
-        let runtime = &mut self.execution.runtime;
+        let connection = self.registry.connection_id(publisher)?;
+        let runtime = &mut self.runtime;
         if runtime.track_handle(publication).is_some() {
             return None;
         }
@@ -922,7 +861,7 @@ impl ShardCore {
         if result.is_none() {
             runtime.retire_track(publication);
         } else {
-            self.execution.notify_quic_fabric_change(track, publication);
+            self.notify_quic_fabric_change(track, publication);
         }
         result
     }
@@ -932,9 +871,7 @@ impl ShardCore {
         source: FabricSourceHandle,
         track: &crate::track::Track,
     ) {
-        self.execution
-            .runtime
-            .attach_quic_spatial_monitor(source, track);
+        self.runtime.attach_quic_spatial_monitor(source, track);
     }
 
     pub(super) fn set_quic_media_enabled(
@@ -943,7 +880,7 @@ impl ShardCore {
         association: std::num::NonZeroU64,
         enabled: bool,
     ) -> bool {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         if !execution
             .runtime
             .set_quic_media_binding(source, association, enabled)
@@ -965,12 +902,9 @@ impl ShardCore {
         report: pulsebeam_agent_quic::records::RtcpSenderReport,
         now: Instant,
     ) {
-        if self
-            .execution
-            .fabric_publisher_authorized(publisher, source)
-        {
+        if self.fabric_publisher_authorized(publisher, source) {
             let [a, b, c, d, e, f, g, h] = report.ntp.to_be_bytes();
-            self.execution.runtime.observe_fabric_sender_report(
+            self.runtime.observe_fabric_sender_report(
                 source,
                 publisher,
                 now,
@@ -985,20 +919,8 @@ impl ShardCore {
         }
     }
 
-    pub(super) fn ingest_quic_media_packet(
-        &mut self,
-        source: FabricSourceHandle,
-        publisher: ParticipantHandle,
-        ingress: crate::rtp::fabric_ingress::QuicRtpIngress,
-        packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
-        now: Instant,
-    ) {
-        self.execution
-            .ingest_quic_media_packet(source, publisher, ingress, packet, now);
-    }
-
     pub(super) fn retire_quic_publication(&mut self, publication: crate::entity::PublicationKey) {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         if let Some(track) = execution.runtime.track_handle(publication) {
             execution.notify_quic_fabric_change(track, publication);
             execution.runtime.retire_track(publication);
@@ -1013,7 +935,7 @@ impl ShardCore {
         input: crate::participant::data_fabric::QuicDataInput<'_>,
         now: Instant,
     ) -> Option<u64> {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         if !execution.fabric_publisher_authorized(publisher, source) {
             return None;
         }
@@ -1063,16 +985,14 @@ impl ShardCore {
     }
 
     pub(super) fn pop_ready_quic(&mut self) -> Option<std::num::NonZeroU64> {
-        self.execution.registry.pop_ready_quic()
+        self.registry.pop_ready_quic()
     }
 
     pub(super) fn pop_quic_publisher_refresh(
         &mut self,
         publisher: ParticipantHandle,
     ) -> Option<(FabricSourceHandle, u32, Instant)> {
-        self.execution
-            .registry
-            .pop_quic_publisher_refresh(publisher)
+        self.registry.pop_quic_publisher_refresh(publisher)
     }
 
     pub(super) fn pop_quic_publisher_control(
@@ -1082,7 +1002,7 @@ impl ShardCore {
         FabricSourceHandle,
         pulsebeam_proto::data_control::publisher_observation::Record,
     )> {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         while let Some((source, record)) = execution.registry.pop_quic_publisher_control(publisher)
         {
             if execution.fabric_publisher_authorized(publisher, source) {
@@ -1099,7 +1019,7 @@ impl ShardCore {
         demand: pulsebeam_proto::data_control::OriginalDemand,
         now: Instant,
     ) {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         if execution.fabric_publisher_authorized(publisher, source) {
             execution
                 .runtime
@@ -1113,7 +1033,7 @@ impl ShardCore {
     ) -> Option<(crate::participant::data_fabric::SubscriberLease, Vec<u8>)> {
         use crate::shard::router::FabricOwner;
         use pulsebeam_proto::state::codec;
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let unix_now = execution.fabric_unix_time();
         while let Some((lease, record)) = execution.registry.pop_quic_subscriber_control(receiver) {
             if execution
@@ -1143,33 +1063,12 @@ impl ShardCore {
         None
     }
 
-    pub(super) fn install_quic_rtp_branch(
-        &mut self,
-        receiver: ParticipantHandle,
-        publication: crate::entity::PublicationKey,
-        emission: Emission,
-        target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
-    ) -> Option<FabricLocalBranch> {
-        self.execution
-            .install_quic_rtp_branch(receiver, publication, emission, target)
-    }
-
     pub(super) fn request_quic_receiver_refresh(
         &mut self,
         receiver: ParticipantHandle,
         branch: FabricLocalBranch,
     ) {
-        self.execution
-            .pipeline
-            .request_fabric_refresh(receiver, branch);
-    }
-
-    pub(super) fn quic_rtp_branch_live(
-        &mut self,
-        branch: FabricLocalBranch,
-        receiver: ParticipantHandle,
-    ) -> bool {
-        self.execution.quic_rtp_branch_live(branch, receiver)
+        self.pipeline.request_fabric_refresh(receiver, branch);
     }
 
     pub(super) fn reject_quic_rtp(
@@ -1179,11 +1078,7 @@ impl ShardCore {
         now: Instant,
     ) {
         let branch = read.route.key().0;
-        if !self
-            .execution
-            .runtime
-            .discard_whole_fabric_rtp(read.receipt)
-        {
+        if !self.runtime.discard_whole_fabric_rtp(read.receipt) {
             self.reject_filtered_quic_rtp(branch, receiver, now);
         }
     }
@@ -1194,8 +1089,8 @@ impl ShardCore {
         receiver: ParticipantHandle,
         now: Instant,
     ) {
-        self.execution.reset_fabric_output(receiver, branch);
-        self.execution.request_fabric_refresh(receiver, branch, now);
+        self.reset_fabric_output(receiver, branch);
+        self.request_fabric_refresh(receiver, branch, now);
     }
 
     pub(super) fn install_quic_data_branch(
@@ -1206,7 +1101,7 @@ impl ShardCore {
         reliable_receiver: Option<(u64, u64)>,
         emission: Emission,
     ) -> Option<FabricLocalBranch> {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let track = execution.runtime.track_handle(publication)?;
         let source = execution.runtime.fabric_source_for_track(track)?;
         let authorized = match execution.runtime.source_origin(track) {
@@ -1241,7 +1136,7 @@ impl ShardCore {
         receiver: ParticipantHandle,
         branch: FabricLocalBranch,
     ) -> Option<ReaderGrant> {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let port = execution.runtime.fabric_read_port(branch, receiver)?;
         execution
             .registry
@@ -1262,10 +1157,7 @@ impl ShardCore {
         receiver: ParticipantHandle,
         now: Instant,
     ) -> Option<FabricLocalBranch> {
-        let ready = self
-            .execution
-            .registry
-            .pop_quic_fabric_reader(receiver, now);
+        let ready = self.registry.pop_quic_fabric_reader(receiver, now);
         #[cfg(feature = "sim")]
         if ready.is_some() {
             crate::sim_metrics::record_routing_counter("fabric_quic_reader_probe");
@@ -1279,7 +1171,7 @@ impl ShardCore {
         branch: FabricLocalBranch,
         has_protocol_work: bool,
     ) {
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         if has_protocol_work
             || execution
                 .runtime
@@ -1296,15 +1188,9 @@ impl ShardCore {
         branch: FabricLocalBranch,
         receiver: ParticipantHandle,
     ) {
-        self.execution
-            .registry
-            .retire_quic_fabric_reader(receiver, branch);
-        self.execution
-            .registry
-            .unbind_quic_data_receiver(receiver, branch);
-        self.execution
-            .runtime
-            .retire_fabric_branch(branch, receiver);
+        self.registry.retire_quic_fabric_reader(receiver, branch);
+        self.registry.unbind_quic_data_receiver(receiver, branch);
+        self.runtime.retire_fabric_branch(branch, receiver);
     }
 
     pub(super) fn prepare_quic_data<T>(
@@ -1317,7 +1203,7 @@ impl ShardCore {
     ) -> Option<(Option<T>, QuicRead<QuicDataReceipt>)> {
         use crate::shard::router::FabricOwner;
         let branch = grant.branch;
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let owner = execution.runtime.fabric_handoff_owner(branch, receiver);
         let publication = match owner {
             Some(FabricOwner::Local(publisher))
@@ -1399,7 +1285,7 @@ impl ShardCore {
             #[cfg(feature = "sim")]
             repaired,
         } = read.receipt;
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let Some(handoff) = execution.runtime.settle_fabric_data(fabric, at, result) else {
             return false;
         };
@@ -1420,20 +1306,6 @@ impl ShardCore {
         handoff.written || !had_repair
     }
 
-    pub(super) fn current_quic_grant(
-        &self,
-        connection: crate::entity::ConnectionId,
-        transport: crate::route::NodeTransportAddress,
-        association: std::num::NonZeroU64,
-    ) -> Option<(super::participants::QuicGrant, u64)> {
-        self.execution
-            .current_quic_grant(connection, transport, association)
-    }
-
-    pub(super) fn quic_execution(&mut self) -> &mut ShardExecution {
-        &mut self.execution
-    }
-
     pub(super) fn receive_quic_data_control(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -1448,7 +1320,7 @@ impl ShardCore {
         {
             return;
         }
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let Some(key) = execution.registry.resolve_transport(transport) else {
             return;
         };
@@ -1468,37 +1340,7 @@ impl ShardCore {
     }
 
     pub(crate) fn observe_execution_time(&mut self, at: net::ReceiveTime) -> net::ReceiveTime {
-        self.execution.wall.observe_execution(at)
-    }
-
-    #[cfg(test)]
-    pub(super) fn apply_updates_with_retirement(
-        &mut self,
-        budget: usize,
-        owner: Option<&mut super::fabric_owner::FabricOwnerReceiver>,
-        quic_update: impl FnMut(
-            super::updates::QuicUpdate,
-            &mut ShardExecution,
-        ) -> Option<pulsebeam_runtime::sync::oneshot::Receiver<()>>,
-    ) -> usize {
-        self.updates.as_mut().unwrap().apply_with_retirement(
-            &mut self.execution,
-            budget,
-            owner,
-            quic_update,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn applied_update_generation(&self) -> u64 {
-        self.updates.as_ref().unwrap().generation()
-    }
-
-    pub(super) fn install_worker_media(
-        &mut self,
-        install: &crate::shard::fabric_owner::worker_media::WorkerMediaInstall,
-    ) {
-        self.execution.install_worker_media(install);
+        self.wall.observe_execution(at)
     }
 
     pub(super) fn receive_local_feedback(
@@ -1509,24 +1351,19 @@ impl ShardCore {
         use super::fabric_owner::LocalFeedback;
         match feedback {
             LocalFeedback::Install { target, applied } => {
-                self.execution.install_local_feedback(target, applied);
+                self.install_local_feedback(target, applied);
             }
             LocalFeedback::Await(target) => {
-                if self
-                    .execution
-                    .runtime
-                    .holds_feedback_residence(&target, after)
-                {
-                    self.execution.runtime.await_feedback(target);
+                if self.runtime.holds_feedback_residence(&target, after) {
+                    self.runtime.await_feedback(target);
                 }
             }
             LocalFeedback::Bind(sender) => {
                 if self
-                    .execution
                     .runtime
                     .holds_feedback_residence(sender.target(), after)
                 {
-                    self.execution.runtime.bind_feedback(sender, Instant::now());
+                    self.runtime.bind_feedback(sender, Instant::now());
                 }
             }
         }
@@ -1536,16 +1373,16 @@ impl ShardCore {
         &mut self,
         notice: crate::link::routing::NetworkDataExpectation,
     ) -> bool {
-        notice.parent.destination.shard() == self.execution.shard_id
-            && self.execution.accept_network_data_expectation(notice)
+        notice.parent.destination.shard() == self.shard_id
+            && self.accept_network_expectation_inner(notice)
     }
 
     pub(super) fn settle_unavailable_network_repair(
         &mut self,
         interest: crate::link::routing::repair::Interest,
     ) {
-        if interest.parent.destination.shard() == self.execution.shard_id {
-            self.execution.settle_unavailable_network_repair(interest);
+        if interest.parent.destination.shard() == self.shard_id {
+            self.settle_unavailable_repair_inner(interest);
         }
     }
 
@@ -1553,9 +1390,8 @@ impl ShardCore {
         &mut self,
         lease: crate::link::routing::PublisherInterest,
     ) {
-        if lease.shard == self.execution.shard_id {
-            self.execution
-                .renew_publisher_interest(lease, Instant::now());
+        if lease.shard == self.shard_id {
+            self.renew_publisher_interest_at(lease, Instant::now());
         }
     }
 
@@ -1564,9 +1400,8 @@ impl ShardCore {
         observation: &crate::link::routing::PublisherObservation,
     ) {
         let now = Instant::now();
-        if observation.route.shard == self.execution.shard_id && now < observation.expires {
-            self.execution
-                .observe_publisher_data_expectation(observation, now);
+        if observation.route.shard == self.shard_id && now < observation.expires {
+            self.observe_publisher_data_at(observation, now);
         }
     }
 
@@ -1574,8 +1409,7 @@ impl ShardCore {
         &mut self,
         publisher: crate::route::publication::PublisherAnchor,
     ) -> Option<crate::route::publication::PublisherPosition> {
-        self.execution
-            .sample_publisher_anchor(publisher, Instant::now())
+        self.sample_publisher_anchor(publisher, Instant::now())
     }
 
     pub(super) fn read_viewer_projection(
@@ -1583,23 +1417,21 @@ impl ShardCore {
         child: crate::link::routing::LiveNetworkChild,
         expires: Instant,
     ) -> Option<pulsebeam_fabric::media::target_demand::Observation> {
-        self.execution.sample_viewer_projection(child, expires)
+        self.sample_viewer_projection(child, expires)
     }
 
     pub(super) fn apply_live_relay(
         &mut self,
         change: crate::link::routing::LiveRelayChange,
     ) -> bool {
-        change.route().input.destination.shard() == self.execution.shard_id
-            && self.execution.update_live_relay(change)
+        change.route().input.destination.shard() == self.shard_id && self.update_live_relay(change)
     }
 
     pub(super) fn apply_publisher_send(
         &mut self,
         change: crate::link::routing::PublisherSendChange,
     ) -> bool {
-        change.route().shard == self.execution.shard_id
-            && self.execution.update_publisher_send(change)
+        change.route().shard == self.shard_id && self.update_publisher_send(change)
     }
 
     pub(super) fn prepare_live_child(
@@ -1607,10 +1439,10 @@ impl ShardCore {
         child: crate::link::routing::LiveNetworkChild,
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<crate::link::routing::LiveNetworkChild> {
-        if child.destination.shard() != self.execution.shard_id {
+        if child.destination.shard() != self.shard_id {
             return None;
         }
-        self.execution.install_live_network_child(child, lifetime)
+        self.install_live_network_child(child, lifetime)
     }
 
     pub(super) fn prepare_data_repair(
@@ -1618,10 +1450,10 @@ impl ShardCore {
         child: crate::link::routing::repair::RepairChild,
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<crate::link::routing::repair::RepairChild> {
-        if child.destination.shard() != self.execution.shard_id {
+        if child.destination.shard() != self.shard_id {
             return None;
         }
-        self.execution.install_repair_network_child(child, lifetime)
+        self.install_repair_network_child(child, lifetime)
     }
 
     pub(super) fn prepare_media_repair(
@@ -1629,10 +1461,10 @@ impl ShardCore {
         child: crate::link::routing::repair::MediaRepairChild,
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<crate::link::routing::repair::MediaRepairChild> {
-        if child.parent.destination.shard() != self.execution.shard_id {
+        if child.parent.destination.shard() != self.shard_id {
             return None;
         }
-        self.execution.install_media_repair_child(child, lifetime)
+        self.install_media_repair_child(child, lifetime)
     }
 
     pub(super) fn locate_peer_repair(
@@ -1642,8 +1474,8 @@ impl ShardCore {
             Option<crate::link::routing::relay::LocatedRepair>,
         >,
     ) {
-        if lookup.shard() == self.execution.shard_id {
-            self.execution.begin_peer_repair_lookup(lookup, result);
+        if lookup.shard() == self.shard_id {
+            self.begin_peer_repair_lookup(lookup, result);
         }
     }
 
@@ -1651,9 +1483,8 @@ impl ShardCore {
         &mut self,
         lookup: crate::link::routing::relay::MediaRepairLookup,
     ) {
-        if lookup.parent.shard() == self.execution.shard_id {
-            self.execution
-                .forward_peer_media_refresh(lookup, Instant::now());
+        if lookup.parent.shard() == self.shard_id {
+            self.forward_peer_media_refresh(lookup, Instant::now());
         }
     }
 
@@ -1661,22 +1492,13 @@ impl ShardCore {
         &mut self,
         handoff: crate::link::routing::relay::PeerRepairHandoff,
     ) {
-        if handoff.located.lookup.shard() == self.execution.shard_id {
-            self.execution.send_peer_repair(handoff);
+        if handoff.located.lookup.shard() == self.shard_id {
+            self.send_peer_repair(handoff);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_updates(&mut self, budget: usize) -> usize {
-        self.updates
-            .as_mut()
-            .unwrap()
-            .apply(&mut self.execution, budget)
     }
 
     pub(super) fn rtc_owner_health(&self) -> std::io::Result<()> {
         if let Some(connection) = self
-            .execution
             .registered_rtc_path
             .as_ref()
             .and_then(|path| path.lost_owner)
@@ -1688,17 +1510,8 @@ impl ShardCore {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) async fn update_readable(&mut self) -> bool {
-        Self::wait_for_update(
-            self.updates.as_mut().unwrap(),
-            self.execution.registered_rtc_path.as_deref_mut(),
-        )
-        .await
-    }
-
     pub(super) async fn topology_readable(&mut self, revisions: &mut RevisionApplication) -> bool {
-        Self::wait_for_update(revisions, self.execution.registered_rtc_path.as_deref_mut()).await
+        Self::wait_for_update(revisions, self.registered_rtc_path.as_deref_mut()).await
     }
 
     async fn wait_for_update(
@@ -1718,13 +1531,12 @@ impl ShardCore {
     }
 
     pub(super) fn apply_rtc_bindings(&mut self) -> usize {
-        let Some(path) = self.execution.registered_rtc_path.as_deref_mut() else {
+        let Some(path) = self.registered_rtc_path.as_deref_mut() else {
             return 0;
         };
         let released = path.residence.activation_released();
         self.drain_rtc_bindings(released, |core| {
-            core.execution
-                .registered_rtc_path
+            core.registered_rtc_path
                 .as_deref_mut()?
                 .residence
                 .take_install()
@@ -1756,20 +1568,20 @@ impl ShardCore {
     }
 
     pub(crate) fn prepare_rtc(&mut self, offer: rtc_install::Offer) {
-        self.execution.prepare_rtc(offer);
-        self.execution.retry_participant_effects();
+        self.prepare_rtc_install(offer);
+        self.retry_participant_effects();
     }
 
     pub(crate) fn activate_released_rtc(&mut self) -> usize {
-        let activated = self.execution.activate_released_rtc();
+        let activated = self.activate_prepared_rtc();
         if activated != 0 {
-            self.execution.retry_participant_effects();
+            self.retry_participant_effects();
         }
         activated
     }
 
     pub(crate) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceiveAddress) {
-        self.execution.runtime.wan_receive = Some(receive);
+        self.runtime.wan_receive = Some(receive);
     }
 
     #[cfg(test)]
@@ -1791,7 +1603,7 @@ impl ShardCore {
 
     pub(super) fn receive_wan(&mut self, arrival: crate::link::receive::Arrival, now: Instant) {
         use super::router::WanReady;
-        let execution = &mut self.execution;
+        let execution = &mut *self;
         let registry = &mut execution.registry;
         let ready = execution.runtime.receive_wan(
             arrival,
@@ -1845,7 +1657,6 @@ impl ShardCore {
         match event {
             TcpIngress::Adopt { ref first_stun, .. }
                 if !self
-                    .execution
                     .registry
                     .accepts_tcp_bootstrap(route, &first_stun.packet) =>
             {
@@ -1856,7 +1667,7 @@ impl ShardCore {
             TcpIngress::Frame(_)
                 if !route.connection.zip(route.recipient).is_some_and(
                     |(connection, recipient)| {
-                        self.execution.registry.resolves_addressed_rtc(
+                        self.registry.resolves_addressed_rtc(
                             crate::ice_aliases::Target {
                                 address: route.address,
                                 connection,
@@ -1866,59 +1677,35 @@ impl ShardCore {
                     },
                 ) => {}
             TcpIngress::WriteCompleted { completion, .. } => {
-                if self.execution.finish_tcp_write(route, completion.ticket) {
-                    self.execution
-                        .dispatch_rtc_ingress(RtcIngress::Write(RtcWriteResult::Tcp {
-                            route,
-                            completion,
-                        }));
+                if self.finish_tcp_write(route, completion.ticket) {
+                    self.dispatch_rtc_ingress(RtcIngress::Write(RtcWriteResult::Tcp {
+                        route,
+                        completion,
+                    }));
                 }
             }
             TcpIngress::Closed {
                 mut completions, ..
             } => {
-                completions
-                    .retain(|completion| self.execution.finish_tcp_write(route, completion.ticket));
-                self.execution
-                    .dispatch_rtc_ingress(RtcIngress::TcpClosed { route, completions });
+                completions.retain(|completion| self.finish_tcp_write(route, completion.ticket));
+                self.dispatch_rtc_ingress(RtcIngress::TcpClosed { route, completions });
             }
-            _ => self.execution.dispatch_rtc_ingress(event.into()),
+            _ => self.dispatch_rtc_ingress(event.into()),
         }
     }
 
-    pub(crate) fn flush_stream_buffers(&mut self, now: Instant, budget: usize) -> usize {
-        self.execution.flush_stream_buffers(now, budget)
-    }
-
-    pub(crate) fn flush_participant_events(&mut self, budget: usize) -> usize {
-        self.execution.flush_participant_events(budget)
-    }
-
-    pub(crate) fn has_pending_events(&self) -> bool {
-        self.execution.has_pending_events()
-    }
-
     pub(super) fn emit_topology(&mut self, event: ShardEvent) {
-        self.execution.pipeline.push_shard_event(event);
-    }
-
-    pub(crate) fn pop_shard_event(&mut self) -> Option<ShardEvent> {
-        self.execution.pop_shard_event()
-    }
-
-    pub(crate) fn participant_count(&self) -> usize {
-        self.execution.participant_count()
+        self.pipeline.push_shard_event(event);
     }
 
     #[cfg(test)]
     pub(crate) fn fixture_remote_residence(&mut self, publication: crate::entity::PublicationKey) {
-        self.execution.runtime.install_track(publication, None);
+        self.runtime.install_track(publication, None);
     }
 
     #[cfg(test)]
     pub(crate) fn fixture_mirror(&mut self, source: crate::route::publication::PublicationSource) {
-        self.execution
-            .runtime
+        self.runtime
             .install_remote_track(source.publication, source.publisher, 0)
             .unwrap();
     }
@@ -1929,32 +1716,31 @@ impl ShardCore {
         publication: crate::entity::PublicationKey,
         connection: crate::entity::ConnectionId,
     ) -> bool {
-        let Some(track) = self.execution.runtime.track_handle(publication) else {
+        let Some(track) = self.runtime.track_handle(publication) else {
             return false;
         };
-        let Some(receiver) = self.execution.registry.resolve_connection(connection) else {
+        let Some(receiver) = self.registry.resolve_connection(connection) else {
             return false;
         };
-        self.execution.runtime.receivers(track).contains(&receiver)
+        self.runtime.receivers(track).contains(&receiver)
     }
 
     pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
-        self.execution
-            .next_timer_deadline()
+        self.next_retained_deadline()
             .into_iter()
-            .chain(self.execution.ready_rtc_fabric.next_action(Instant::now()))
+            .chain(self.ready_rtc_fabric.next_action(Instant::now()))
             .min()
     }
 
     pub(super) fn poll_registered_rtc(&mut self) {
         let now = Instant::now();
-        self.execution.fire_timers(now);
-        self.execution.poll_registered_rtc();
-        self.execution.drive_rtc_fabric_readers(now);
+        self.fire_timers(now);
+        self.apply_rtc_notices();
+        self.drive_rtc_fabric_readers(now);
     }
 }
 
-impl ShardExecution {
+impl RoutingState {
     pub(super) fn prepare_quic_rtp<T>(
         &mut self,
         grant: &ReaderGrant,
@@ -2024,7 +1810,7 @@ impl ShardExecution {
         Ok(Some(()))
     }
 
-    fn install_quic_rtp_branch(
+    pub(super) fn install_quic_rtp_branch(
         &mut self,
         receiver: ParticipantHandle,
         publication: crate::entity::PublicationKey,
@@ -2098,7 +1884,7 @@ impl ShardExecution {
         }
     }
 
-    fn ingest_quic_media_packet(
+    pub(super) fn ingest_quic_media_packet(
         &mut self,
         source: FabricSourceHandle,
         publisher: ParticipantHandle,
@@ -2144,7 +1930,7 @@ impl ShardExecution {
         execution
     }
 
-    fn with_media(
+    pub(super) fn with_media(
         shard_id: crate::id::ShardId,
         wall: WallAnchor,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
@@ -2174,7 +1960,7 @@ impl ShardExecution {
         }
     }
 
-    fn poll_registered_rtc(&mut self) {
+    fn apply_rtc_notices(&mut self) {
         let Some(path) = &mut self.registered_rtc_path else {
             return;
         };
@@ -2730,7 +2516,7 @@ impl ShardExecution {
         Some((participant, source))
     }
 
-    fn observe_publisher_data_expectation(
+    fn observe_publisher_data_at(
         &mut self,
         observation: &crate::link::routing::PublisherObservation,
         now: Instant,
@@ -2770,7 +2556,7 @@ impl ShardExecution {
             .any(|entry| entry.track == track && now < entry.lease.expires)
     }
 
-    fn renew_publisher_interest(
+    fn renew_publisher_interest_at(
         &mut self,
         lease: crate::link::routing::PublisherInterest,
         now: Instant,
@@ -2989,7 +2775,7 @@ impl ShardExecution {
         }
     }
 
-    fn accept_network_data_expectation(
+    fn accept_network_expectation_inner(
         &mut self,
         notice: crate::link::routing::NetworkDataExpectation,
     ) -> bool {
@@ -3293,7 +3079,7 @@ impl ShardExecution {
             .send_peer_repair(now, handoff, publisher_source, original);
     }
 
-    fn settle_unavailable_network_repair(
+    fn settle_unavailable_repair_inner(
         &mut self,
         interest: crate::link::routing::repair::Interest,
     ) {
@@ -7196,7 +6982,7 @@ impl ShardExecution {
         self.pipeline.pop_shard_event()
     }
 
-    fn prepare_rtc(&mut self, offer: rtc_install::Offer) {
+    fn prepare_rtc_install(&mut self, offer: rtc_install::Offer) {
         let rtc_install::Offer {
             request:
                 rtc_install::Request {
@@ -7251,7 +7037,7 @@ impl ShardExecution {
         let _ = ack.send(prepared);
     }
 
-    fn activate_released_rtc(&mut self) -> usize {
+    fn activate_prepared_rtc(&mut self) -> usize {
         let mut activated = 0usize;
         let mut index = 0usize;
         while let Some(prepared) = self.prepared_rtc.get_mut(index) {
@@ -7457,7 +7243,7 @@ impl ShardExecution {
         self.registry.len()
     }
 
-    pub(crate) fn next_timer_deadline(&mut self) -> Option<Instant> {
+    pub(crate) fn next_retained_deadline(&mut self) -> Option<Instant> {
         #[cfg(test)]
         let fixture_deadline = self.timers.next_deadline();
         #[cfg(not(test))]
@@ -8066,7 +7852,7 @@ mod wrong_owner_tests {
     fn tcp_write_retirement_requires_the_exact_flow_and_ticket() {
         let shard = ShardId::new(0);
         let (_updates, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -8105,7 +7891,7 @@ mod wrong_owner_tests {
     async fn a_view_delta_is_applied_as_one_consistent_state_transition() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -8173,7 +7959,7 @@ mod wrong_owner_tests {
             let owner = ShardId::new(2);
             let (_writer, update_rx) =
                 crate::shard::fabric_owner::revision::revision_channel(owner);
-            let mut core = ShardCore::new(
+            let mut core = RoutingFixture::new(
                 owner,
                 4,
                 1,
@@ -8186,7 +7972,7 @@ mod wrong_owner_tests {
             let address = NodeTransportAddress::new(TransportRoute::new(owner, 51), 7);
             let handoffs = std::cell::RefCell::new(Vec::new());
             let (port, mut resident) = rtc_install::rendezvous();
-            let mut materialize = |core: &mut ShardCore| {
+            let mut materialize = |core: &mut RoutingFixture| {
                 let mut resources = crate::control::NegotiatedResources::empty_for_test();
                 handoffs
                     .borrow_mut()
@@ -8273,7 +8059,7 @@ mod wrong_owner_tests {
 
         let shard = ShardId::new(0);
         let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -8331,7 +8117,7 @@ mod wrong_owner_tests {
         use std::task::{Context, Poll};
 
         async fn wait_installed(
-            core: &mut ShardCore,
+            core: &mut RoutingFixture,
             mut installed: oneshot::Receiver<rtc_install::Receipt>,
         ) -> rtc_install::Receipt {
             pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(5), async {
@@ -8377,7 +8163,7 @@ mod wrong_owner_tests {
         .await
         .unwrap();
         let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -8682,7 +8468,7 @@ mod wrong_owner_tests {
             let shard = ShardId::new(0);
             let (mut writer, update_rx) =
                 crate::shard::fabric_owner::revision::revision_channel(shard);
-            let mut core = ShardCore::new(
+            let mut core = RoutingFixture::new(
                 shard,
                 4,
                 1,
@@ -8718,7 +8504,7 @@ mod wrong_owner_tests {
             };
             let (port, mut resident) = rtc_install::rendezvous();
             let materialize = |resident: &mut rtc_install::Resident,
-                               core: &mut ShardCore,
+                               core: &mut RoutingFixture,
                                address,
                                config,
                                defer_install| {
@@ -8956,7 +8742,7 @@ mod wrong_owner_tests {
         let shard = ShardId::new(0);
         let now = Instant::now();
         let (_, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -9053,7 +8839,7 @@ mod wrong_owner_tests {
     async fn runtime_retirement_rejects_a_live_receiver() {
         let shard = ShardId::new(0);
         let (_, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -9077,7 +8863,7 @@ mod wrong_owner_tests {
     async fn local_transport_receipt_requires_retiring_the_owner_not_just_its_alias() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,
@@ -9176,7 +8962,7 @@ mod wrong_owner_tests {
         let destination = ShardId::new(1);
         let (mut writer, update_rx) =
             crate::shard::fabric_owner::revision::revision_channel(destination);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             destination,
             4,
             1,
@@ -9314,7 +9100,7 @@ mod wrong_owner_tests {
     async fn route_retirement_waits_for_all_receiver_withdrawals() {
         let shard = ShardId::new(0);
         let (mut writer, update_rx) = crate::shard::fabric_owner::revision::revision_channel(shard);
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,

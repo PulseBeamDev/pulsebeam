@@ -23,7 +23,7 @@ use crate::{
     track::Track,
 };
 
-use super::{core::ShardCore, updates::RevisionApplication};
+use super::{core::RoutingState, updates::RevisionApplication};
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -185,7 +185,7 @@ pub(crate) enum ShardEvent {
 }
 
 struct RoutingPort {
-    core: ShardCore,
+    core: RoutingState,
     topology: RevisionApplication,
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
@@ -349,7 +349,7 @@ impl RoutingPort {
         wall: WallAnchor,
         media: WorkerMedia,
     ) -> Self {
-        let mut core = ShardCore::for_routing(shard_id, wall, media);
+        let mut core = RoutingState::with_media(shard_id, wall, media);
         let topology = RevisionApplication::new(shard_id, revisions);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
         if let Some(rtc) = rtc {
@@ -471,7 +471,7 @@ impl RoutingPort {
         self.core.apply_rtc_bindings();
         let quic = &mut self.quic;
         if self.topology.apply_with_retirement(
-            &mut self.core.execution,
+            &mut self.core,
             SHARD_UPDATE_OP_BUDGET,
             Some(&mut self.fabric_owner),
             |update, execution| {

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ice_tcp::{self, FlowRoute, TcpIngress, fixture_ingress::Inbox},
     route::NodeTransportAddress,
-    shard::core::ShardCore,
+    shard::core::RoutingFixture,
 };
 use pulsebeam_runtime::net::tcp;
 use std::num::NonZeroUsize;
@@ -84,7 +84,7 @@ struct HeldWriter {
 }
 
 async fn hold_writer(
-    original: &mut ShardCore,
+    original: &mut RoutingFixture,
     address: NodeTransportAddress,
     alias: &crate::control::ufrag::IceUfrag,
     listener: std::net::SocketAddr,
@@ -143,7 +143,11 @@ async fn hold_writer(
     }
 }
 
-async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut Inbox) -> FlowRoute {
+async fn settle_writer(
+    held: HeldWriter,
+    original: &mut RoutingFixture,
+    inbox: &mut Inbox,
+) -> FlowRoute {
     assert!(!held.retirement.is_retired());
     assert!(
         held.stale.submit().is_none(),
@@ -165,7 +169,7 @@ async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut I
 fn drive(
     actor: &mut ControllerActor<'_>,
     residents: &mut [rtc_install::Resident],
-    cores: &mut [ShardCore; 2],
+    cores: &mut [RoutingFixture; 2],
 ) -> usize {
     let mut rtc_steps = 0;
     for _ in 0..8 {
@@ -195,7 +199,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 let shard = ShardId::new(index);
                 let (writer, updates) = revision_channel(shard);
                 actor.peer.updates[index] = writer;
-                ShardCore::new(
+                RoutingFixture::new(
                     shard,
                     4,
                     2,

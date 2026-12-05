@@ -10,7 +10,7 @@ use crate::{
     id::ShardId,
     route::TransportRoute,
     shard::fabric_owner::revision::revision_channel,
-    shard::{core::ShardCore, participants::QuicGrant},
+    shard::{core::RoutingFixture, participants::QuicGrant},
 };
 
 fn lifecycle() -> (
@@ -32,7 +32,7 @@ fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
     let shard = ShardId::new(0);
     let now = Instant::now();
     let (_writer, updates) = revision_channel(shard);
-    let mut core = ShardCore::new(
+    let mut core = RoutingFixture::new(
         shard,
         8,
         1,
@@ -183,7 +183,7 @@ async fn check_exact_quic_retirement() {
 
     let shard = ShardId::new(0);
     let (mut writer, updates) = revision_channel(shard);
-    let mut core = ShardCore::new(
+    let mut core = RoutingFixture::new(
         shard,
         8,
         1,
@@ -225,7 +225,7 @@ async fn check_exact_quic_retirement() {
     writer.stage_participant_retirement(1, target);
     let mut cutoff = writer.stage_transport_cutoff(1, target);
     assert_eq!(writer.publish(), Some(1));
-    let apply = |core: &mut ShardCore, quic: &mut QuicShard| {
+    let apply = |core: &mut RoutingFixture, quic: &mut QuicShard| {
         core.apply_updates_with_retirement(1, None, |update, execution| match update {
             super::super::updates::QuicUpdate::Retire(connection, transport) => {
                 quic.retire(connection, transport)
@@ -314,7 +314,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let shard = ShardId::new(0);
     let now = Instant::now();
     let (_writer, updates) = revision_channel(shard);
-    let mut core = ShardCore::new(
+    let mut core = RoutingFixture::new(
         shard,
         8,
         1,
@@ -396,7 +396,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
             resident,
         )
     };
-    let install = |quic: &mut QuicShard, core: &mut ShardCore, offered_bootstrap| {
+    let install = |quic: &mut QuicShard, core: &mut RoutingFixture, offered_bootstrap| {
         let (control, endpoint) = handoff::pair(live_connection, ready.clone());
         let (ack, mut receipt) = oneshot::channel();
         assert!(

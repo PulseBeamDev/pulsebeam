@@ -597,7 +597,7 @@ mod tests {
         control::link::{TransitIngress, TransitKind},
         entity::{ConnectionId, ProjectRoomKey, RoomId},
         route::publication::PublicationSource,
-        shard::{core::ShardCore, fabric_owner::revision::revision_channel},
+        shard::{core::RoutingFixture, fabric_owner::revision::revision_channel},
     };
 
     #[test]
@@ -616,7 +616,7 @@ mod tests {
         let (writer, updates) = revision_channel(shard);
         let mut io = PeerIo::new(vec![writer]);
         let now = Instant::now();
-        let mut core = ShardCore::new(
+        let mut core = RoutingFixture::new(
             shard,
             4,
             1,

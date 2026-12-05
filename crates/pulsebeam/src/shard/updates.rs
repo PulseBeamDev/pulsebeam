@@ -12,7 +12,7 @@ use crate::shard::fabric_owner::revision::{
 };
 
 use super::{
-    core::ShardExecution, fabric_owner::FabricOwnerReceiver,
+    core::RoutingState, fabric_owner::FabricOwnerReceiver,
     routing_port::SHARD_RECEIVER_UPDATE_BUDGET,
 };
 
@@ -72,16 +72,16 @@ impl RevisionApplication {
     }
 
     #[cfg(test)]
-    pub(crate) fn apply(&mut self, execution: &mut ShardExecution, budget: usize) -> usize {
+    pub(crate) fn apply(&mut self, execution: &mut RoutingState, budget: usize) -> usize {
         self.apply_with_retirement(execution, budget, None, |_, _| None)
     }
 
     pub(super) fn apply_with_retirement(
         &mut self,
-        execution: &mut ShardExecution,
+        execution: &mut RoutingState,
         budget: usize,
         mut owner: Option<&mut FabricOwnerReceiver>,
-        mut quic_update: impl FnMut(QuicUpdate, &mut ShardExecution) -> Option<oneshot::Receiver<()>>,
+        mut quic_update: impl FnMut(QuicUpdate, &mut RoutingState) -> Option<oneshot::Receiver<()>>,
     ) -> usize {
         debug_assert!(budget > 0);
         let mut applied = 0;
@@ -327,9 +327,9 @@ impl RevisionApplication {
 
     fn start_cutoff(
         &mut self,
-        execution: &mut ShardExecution,
+        execution: &mut RoutingState,
         mut cutoff: CutoffAcknowledgements,
-        quic_update: &mut impl FnMut(QuicUpdate, &mut ShardExecution) -> Option<oneshot::Receiver<()>>,
+        quic_update: &mut impl FnMut(QuicUpdate, &mut RoutingState) -> Option<oneshot::Receiver<()>>,
     ) {
         execution.fence_udp_writes();
         cutoff.writers.extend(execution.fence_tcp_writes());
@@ -341,7 +341,7 @@ impl RevisionApplication {
 
     fn try_finish_cutoff(
         &mut self,
-        execution: &mut ShardExecution,
+        execution: &mut RoutingState,
         owner: Option<&mut FabricOwnerReceiver>,
     ) {
         if execution.finish_registered_udp_cutoff() && execution.finish_registered_rtc_retirement()
@@ -352,7 +352,7 @@ impl RevisionApplication {
 
     fn finish_cutoff(
         &mut self,
-        execution: &mut ShardExecution,
+        execution: &mut RoutingState,
         owner: Option<&mut FabricOwnerReceiver>,
     ) -> bool {
         if let Some(cutoff) = &mut self.pending_cutoff {
@@ -480,7 +480,7 @@ mod tests {
                 let (_tx, rx) = mailbox::bounded(NonZeroUsize::MIN);
                 let shard = crate::id::ShardId::new(0);
                 let mut updates = RevisionApplication::new(shard, rx);
-                let mut execution = ShardExecution::new(
+                let mut execution = RoutingState::new(
                     shard,
                     1,
                     1,
