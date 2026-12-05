@@ -3,9 +3,12 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use crate::entity::{ConnectionId, PublicationKey};
+use crate::entity::ConnectionId;
 use crate::id::ShardId;
-use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
+use crate::route::fabric::{
+    OrderedReceiverPermit, PublicationHolder, PublicationResidence, PublicationSource,
+    ShardDataReady,
+};
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, TransportCutoffTarget};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
@@ -147,70 +150,6 @@ impl RetireWorkerMedia {
 pub(crate) struct TransportCutoff {
     pub target: TransportCutoffTarget,
     pub applied: oneshot::Sender<TransportCutoffTarget>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PublicationHolder {
-    pub shard: ShardId,
-    pub publication: PublicationKey,
-    pub publisher: ConnectionId,
-}
-
-impl PublicationHolder {
-    pub(crate) fn source(self) -> PublicationSource {
-        PublicationSource {
-            publication: self.publication,
-            publisher: self.publisher,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-#[allow(
-    clippy::disallowed_types,
-    reason = "share one monotonic physical drain counter across generations of an issued publication holder"
-)]
-pub(crate) struct PublicationResidence {
-    pub holder: PublicationHolder,
-    pub issued_at: u64,
-    drained_through: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-
-impl PublicationResidence {
-    pub(crate) fn new(holder: PublicationHolder, issued_at: u64) -> Self {
-        Self {
-            holder,
-            issued_at,
-            drained_through: Default::default(),
-        }
-    }
-
-    pub(crate) fn is_drained(&self) -> bool {
-        self.drained_through
-            .load(std::sync::atomic::Ordering::Acquire)
-            >= self.issued_at
-    }
-
-    pub(super) fn confirm_drained(&self, generation: u64) {
-        debug_assert!(generation >= self.issued_at);
-        self.drained_through
-            .fetch_max(generation, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct PublicationSource {
-    pub publication: PublicationKey,
-    pub publisher: ConnectionId,
-}
-
-impl From<&crate::track::Track> for PublicationSource {
-    fn from(track: &crate::track::Track) -> Self {
-        Self {
-            publication: track.id(),
-            publisher: track.meta().connection_id,
-        }
-    }
 }
 
 #[derive(Debug)]

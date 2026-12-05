@@ -14,9 +14,10 @@ use crate::{
     control::controller::peer_ownership::relay::fabric::WanLiveRouteAck,
     id::ShardId,
     log,
+    route::fabric::PublicationSource,
     route::fabric::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
     shard::fabric_owner::FabricOwnerSender,
-    shard_update::{PublicationSource, ShardUpdateWriter},
+    shard_update::ShardUpdateWriter,
 };
 
 verus! {
@@ -424,8 +425,9 @@ mod tests {
     use crate::{
         control::link::{TransitIngress, TransitKind},
         entity::{ConnectionId, ProjectRoomKey, RoomId},
+        route::fabric::PublicationSource,
         shard::core::ShardCore,
-        shard_update::{PublicationSource, new_shard_update},
+        shard_update::new_shard_update,
     };
 
     #[test]

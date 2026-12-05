@@ -211,6 +211,70 @@ pub(crate) struct PublisherPosition {
     pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PublicationHolder {
+    pub shard: ShardId,
+    pub publication: crate::entity::PublicationKey,
+    pub publisher: crate::entity::ConnectionId,
+}
+
+impl PublicationHolder {
+    pub(crate) fn source(self) -> PublicationSource {
+        PublicationSource {
+            publication: self.publication,
+            publisher: self.publisher,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "share one monotonic physical drain counter across generations of an issued publication holder"
+)]
+pub(crate) struct PublicationResidence {
+    pub holder: PublicationHolder,
+    pub issued_at: u64,
+    drained_through: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl PublicationResidence {
+    pub(crate) fn new(holder: PublicationHolder, issued_at: u64) -> Self {
+        Self {
+            holder,
+            issued_at,
+            drained_through: Default::default(),
+        }
+    }
+
+    pub(crate) fn is_drained(&self) -> bool {
+        self.drained_through
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= self.issued_at
+    }
+
+    pub(crate) fn confirm_drained(&self, generation: u64) {
+        debug_assert!(generation >= self.issued_at);
+        self.drained_through
+            .fetch_max(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PublicationSource {
+    pub publication: crate::entity::PublicationKey,
+    pub publisher: crate::entity::ConnectionId,
+}
+
+impl From<&crate::track::Track> for PublicationSource {
+    fn from(track: &crate::track::Track) -> Self {
+        Self {
+            publication: track.id(),
+            publisher: track.meta().connection_id,
+        }
+    }
+}
+
 pub(crate) use pulsebeam_fabric::wan::NetworkPacket;
 pub(crate) type LiveNetworkChild = pulsebeam_fabric::wan::LiveNetworkChild<NodeRouteAddress>;
 

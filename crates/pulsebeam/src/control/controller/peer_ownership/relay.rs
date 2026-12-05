@@ -10,7 +10,7 @@ use crate::{
         peer_io::{PeerIo, SelectedIngress},
     },
     entity::{ProjectRoomKey, PublicationId, PublicationKey, TrackKind},
-    shard_update::PublicationSource,
+    route::fabric::PublicationSource,
 };
 
 pub(in crate::control) mod fabric;

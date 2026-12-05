@@ -1484,7 +1484,7 @@ mod tests {
         installed.subscribers.owned.insert(reference, resource);
 
         let plan = ReceiverUpdate::install(
-            crate::shard_update::PublicationSource {
+            crate::route::fabric::PublicationSource {
                 publication,
                 publisher,
             },

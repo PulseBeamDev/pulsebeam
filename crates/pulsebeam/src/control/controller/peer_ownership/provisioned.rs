@@ -51,12 +51,12 @@ use crate::{
         peer_io::PeerIo,
     },
     entity::ProjectRoomKey,
+    route::fabric::PublicationSource,
     route::fabric::{
         PublisherAnchor, PublisherObservation, PublisherPosition,
         network_repair::{Interest, MAX_REPAIR_LIFETIME},
         relay::LocatedRepair,
     },
-    shard_update::PublicationSource,
 };
 
 const REFRESH: Duration = Duration::from_secs(3);

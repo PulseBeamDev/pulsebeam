@@ -3744,7 +3744,7 @@ impl ControllerActor<'_> {
         let origin = owner.shard_id;
         let mut generation = None;
         for publication in deferred {
-            let source = crate::shard_update::PublicationSource {
+            let source = crate::route::fabric::PublicationSource {
                 publication,
                 publisher,
             };
@@ -3960,7 +3960,7 @@ impl ControllerActor<'_> {
     fn stage_mirror_withdrawal(
         &mut self,
         generation: u64,
-        holder: crate::shard_update::PublicationHolder,
+        holder: crate::route::fabric::PublicationHolder,
     ) {
         let Some(residence) = self.publication_holders.withdrawal(holder) else {
             return;
@@ -6755,12 +6755,12 @@ mod replacement_tests {
             let publication_id =
                 first.fixture_publication(crate::entity::TrackKind::Audio, "remote-holder");
             let generation = actor.lifecycle.next_generation();
-            remote_execution.fixture_mirror(crate::shard_update::PublicationSource {
+            remote_execution.fixture_mirror(crate::route::fabric::PublicationSource {
                 publication: publication_id,
                 publisher: first,
             });
             actor.publication_holders.issue(
-                crate::shard_update::PublicationHolder {
+                crate::route::fabric::PublicationHolder {
                     shard: remote,
                     publication: publication_id,
                     publisher: first,
@@ -6770,7 +6770,7 @@ mod replacement_tests {
             let generation = actor.lifecycle.next_generation();
             actor.stage_mirror_withdrawal(
                 generation,
-                crate::shard_update::PublicationHolder {
+                crate::route::fabric::PublicationHolder {
                     shard: remote,
                     publication: publication_id,
                     publisher: first,
@@ -7236,7 +7236,7 @@ mod replacement_tests {
                 .retire(
                     destination,
                     origin,
-                    crate::shard_update::PublicationSource {
+                    crate::route::fabric::PublicationSource {
                         publication: previous,
                         publisher: publisher_connection,
                     },
@@ -7852,12 +7852,12 @@ mod replacement_tests {
         let publication_id =
             connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
         let generation = actor.lifecycle.next_generation();
-        shards[1].fixture_mirror(crate::shard_update::PublicationSource {
+        shards[1].fixture_mirror(crate::route::fabric::PublicationSource {
             publication: publication_id,
             publisher: connection,
         });
         actor.publication_holders.issue(
-            crate::shard_update::PublicationHolder {
+            crate::route::fabric::PublicationHolder {
                 shard: remote,
                 publication: publication_id,
                 publisher: connection,
@@ -7956,7 +7956,7 @@ mod replacement_tests {
         let generation = actor.lifecycle.next_generation();
         actor.stage_mirror_withdrawal(
             generation,
-            crate::shard_update::PublicationHolder {
+            crate::route::fabric::PublicationHolder {
                 shard: remote,
                 publication: publication_id,
                 publisher: connection,

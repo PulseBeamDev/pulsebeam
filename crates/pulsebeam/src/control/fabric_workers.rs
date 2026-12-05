@@ -8,12 +8,13 @@ use pulsebeam_fabric::media::worker::{MediaMesh, PreparedMediaControl, PreparedM
 use crate::{
     entity::{ConnectionId, PublicationKey},
     id::ShardId,
+    route::fabric::PublicationSource,
     route::fabric::{
         RtpSourceEncoding, ShardDataReady, WorkerMediaBindingId, WorkerMediaControl,
         WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaOwner, WorkerMediaRelation,
         WorkerMediaRetirement, local::Emission,
     },
-    shard_update::{PublicationSource, WorkerMediaInstall},
+    shard_update::WorkerMediaInstall,
 };
 
 #[derive(Default)]

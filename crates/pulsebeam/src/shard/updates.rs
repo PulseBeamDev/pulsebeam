@@ -5,10 +5,11 @@ use pulsebeam_queue as mailbox;
 use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
+use crate::route::fabric::PublicationResidence;
 use crate::route::fabric::{WorkerMediaOwner, WorkerMediaRetirement};
 use crate::shard_update::{
-    LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
-    PublicationResidence, ShardUpdate, TransportCutoff,
+    LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff, ShardUpdate,
+    TransportCutoff,
 };
 
 use super::core::ShardExecution;

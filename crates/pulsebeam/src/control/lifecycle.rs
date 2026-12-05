@@ -20,8 +20,8 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     id::ShardId,
     participant::ParticipantEffect,
+    route::fabric::PublicationSource,
     route::fabric::{RtpSourceEncoding, local::Emission},
-    shard_update::PublicationSource,
     track::{Track, TrackFilter, TrackSelector},
 };
 

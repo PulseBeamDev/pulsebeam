@@ -8,7 +8,8 @@ use crate::{
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
     route::TransportRoute,
-    shard_update::{PublicationSource, ReceiverUpdate, RetireWorkerMedia, WorkerMediaInstall},
+    route::fabric::PublicationSource,
+    shard_update::{ReceiverUpdate, RetireWorkerMedia, WorkerMediaInstall},
 };
 
 #[test]
@@ -321,8 +322,9 @@ async fn check_local_publication_feedback_owner() {
 #[test]
 fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
     use crate::participant::ParticipantEffect;
+    use crate::route::fabric::{PublicationHolder, PublicationResidence};
     use crate::shard::updates::ShardUpdateApplication;
-    use crate::shard_update::{PublicationHolder, PublicationResidence, new_shard_update};
+    use crate::shard_update::new_shard_update;
 
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
@@ -709,7 +711,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         publication: publisher.fixture_publication(TrackKind::Audio, "transit-only"),
         ..target
     };
-    let source = crate::shard_update::PublicationSource {
+    let source = crate::route::fabric::PublicationSource {
         publication: transit.publication,
         publisher,
     };
@@ -755,13 +757,13 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     assert_eq!(rejected.try_recv(), Ok(None));
     assert_eq!(installed.try_recv(), Ok(Some(child)));
 
-    let stale = crate::shard_update::PublicationSource {
+    let stale = crate::route::fabric::PublicationSource {
         publisher: ConnectionId::new(),
         ..source
     };
     let residence = |source: PublicationSource| {
-        crate::shard_update::PublicationResidence::new(
-            crate::shard_update::PublicationHolder {
+        crate::route::fabric::PublicationResidence::new(
+            crate::route::fabric::PublicationHolder {
                 shard,
                 publication: source.publication,
                 publisher: source.publisher,

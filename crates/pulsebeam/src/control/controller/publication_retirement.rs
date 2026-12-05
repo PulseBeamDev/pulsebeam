@@ -3,7 +3,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use crate::{
     entity::{ConnectionId, PublicationKey},
     id::ShardId,
-    shard_update::{PublicationHolder, PublicationResidence},
+    route::fabric::{PublicationHolder, PublicationResidence},
 };
 
 pub(super) type Residences = HashMap<(ShardId, PublicationKey), PublicationResidence>;

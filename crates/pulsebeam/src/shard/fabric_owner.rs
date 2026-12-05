@@ -450,8 +450,9 @@ mod tests {
         entity::{ConnectionId, TrackKind},
         id::ShardId,
         route::fabric::DataPublisher,
+        route::fabric::PublicationSource,
         shard::worker::SHARD_RECEIVER_UPDATE_BUDGET,
-        shard_update::{PublicationSource, ReceiverChange, ReceiverUpdate, new_shard_update},
+        shard_update::{ReceiverChange, ReceiverUpdate, new_shard_update},
     };
     use std::{num::NonZeroU64, time::SystemTime};
 

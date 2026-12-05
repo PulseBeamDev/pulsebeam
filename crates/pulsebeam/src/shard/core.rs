@@ -1935,7 +1935,7 @@ impl ShardCore {
     }
 
     #[cfg(test)]
-    pub(crate) fn fixture_mirror(&mut self, source: crate::shard_update::PublicationSource) {
+    pub(crate) fn fixture_mirror(&mut self, source: crate::route::fabric::PublicationSource) {
         self.execution
             .runtime
             .install_remote_track(source.publication, source.publisher, 0)
@@ -3409,7 +3409,7 @@ impl ShardExecution {
     pub(super) fn install_transit_route(
         &mut self,
         target: crate::route::LinkRouteSpec,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
     ) {
         if target.publication != source.publication
             || self.registry.resolve_connection(source.publisher).is_some()
@@ -3566,7 +3566,7 @@ impl ShardExecution {
 
     pub(super) fn end_local_publication(
         &mut self,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
     ) -> bool {
         let Some(track) = self.runtime.track_handle(source.publication) else {
             return false;
@@ -3580,7 +3580,7 @@ impl ShardExecution {
         true
     }
 
-    pub(super) fn end_mirror(&mut self, source: crate::shard_update::PublicationSource) -> bool {
+    pub(super) fn end_mirror(&mut self, source: crate::route::fabric::PublicationSource) -> bool {
         if let Some(track) = self.runtime.track_handle(source.publication) {
             if self.runtime.publication_publisher(track) != Some(source.publisher)
                 || self.runtime.source_origin(track).is_some()
@@ -3674,7 +3674,7 @@ impl ShardExecution {
 
     pub(super) fn confirm_publication_drain(
         &mut self,
-        residence: crate::shard_update::PublicationResidence,
+        residence: crate::route::fabric::PublicationResidence,
         generation: u64,
     ) {
         if self.runtime.edge_mirror_drained(residence.holder.source()) {
@@ -3732,7 +3732,7 @@ impl ShardExecution {
 
     pub(super) fn install_publication_origin(
         &mut self,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
     ) {
         let Some(owner) = self.registry.resolve_connection(source.publisher) else {
             return;
@@ -3745,7 +3745,7 @@ impl ShardExecution {
 
     pub(super) fn install_publication_mirror(
         &mut self,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
         generation: u64,
     ) {
         if self.registry.resolve_connection(source.publisher).is_none() {
@@ -9409,7 +9409,7 @@ mod wrong_owner_tests {
             })
             .collect::<Vec<_>>();
         for publication_id in &track_ids {
-            core.fixture_mirror(crate::shard_update::PublicationSource {
+            core.fixture_mirror(crate::route::fabric::PublicationSource {
                 publication: *publication_id,
                 publisher: connection,
             });
@@ -9492,8 +9492,8 @@ mod wrong_owner_tests {
                 .collect(),
         );
         let mut next_cutoff = writer.stage_link_route_cutoff(3, next.attempt);
-        let residence = crate::shard_update::PublicationResidence::new(
-            crate::shard_update::PublicationHolder {
+        let residence = crate::route::fabric::PublicationResidence::new(
+            crate::route::fabric::PublicationHolder {
                 shard,
                 publication: track_ids[0],
                 publisher: connection,
@@ -9504,8 +9504,8 @@ mod wrong_owner_tests {
         for publication_id in track_ids.iter().skip(1) {
             writer.stage_publication_cutoff(
                 3,
-                crate::shard_update::PublicationResidence::new(
-                    crate::shard_update::PublicationHolder {
+                crate::route::fabric::PublicationResidence::new(
+                    crate::route::fabric::PublicationHolder {
                         shard,
                         publication: *publication_id,
                         publisher: connection,

@@ -8,8 +8,9 @@ use crate::{
     id::ShardId,
     log,
     route::TransportCutoffTarget,
+    route::fabric::PublicationResidence,
     route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff, WorkerMediaOwner},
-    shard_update::{PublicationResidence, ShardUpdate, ShardUpdateWriter},
+    shard_update::{ShardUpdate, ShardUpdateWriter},
 };
 use ack::AckSlot;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};

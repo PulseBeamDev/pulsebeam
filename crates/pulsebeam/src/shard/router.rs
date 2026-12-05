@@ -749,8 +749,8 @@ impl ShardRuntime {
     pub(crate) fn fixture_source(
         &self,
         publication: crate::entity::PublicationKey,
-    ) -> crate::shard_update::PublicationSource {
-        crate::shard_update::PublicationSource {
+    ) -> crate::route::fabric::PublicationSource {
+        crate::route::fabric::PublicationSource {
             publication,
             publisher: self
                 .publication_publisher(self.track_handle(publication).unwrap())
@@ -2325,7 +2325,7 @@ impl ShardRuntime {
     pub(super) fn update_transit_route(
         &mut self,
         attempt: crate::route::LinkRouteAttempt,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
         enabled: bool,
     ) {
         let Some(address) = self.routes.address(attempt) else {
@@ -5063,14 +5063,14 @@ impl ShardRuntime {
 
     pub(super) fn prepare_transit_track(
         &mut self,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
     ) -> Option<TrackHandle> {
         self.install_track_for(source.publication, source.publisher, None)
     }
 
     pub(super) fn edge_mirror_drained(
         &self,
-        source: crate::shard_update::PublicationSource,
+        source: crate::route::fabric::PublicationSource,
     ) -> bool {
         self.track_handle(source.publication)
             .and_then(|handle| self.tracks.get(handle))
@@ -5805,8 +5805,8 @@ mod tests {
 
     #[test]
     fn pending_feedback_waits_for_its_exact_origin_and_coalesces_requests() {
+        use crate::route::fabric::PublicationSource;
         use crate::shard::feedback::{FeedbackOriginId, channel};
-        use crate::shard_update::PublicationSource;
         let shard = ShardId::new(2);
         let (port, mut rx) = channel();
         let publication = publication_id(crate::entity::TrackKind::Video, "feedback");

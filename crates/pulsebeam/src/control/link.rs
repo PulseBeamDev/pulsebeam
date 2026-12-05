@@ -9,9 +9,10 @@ use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::link::WanDelivery;
+use crate::route::fabric::PublicationSource;
 use crate::route::fabric::local::Emission;
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NodeRouteAddress};
-use crate::shard_update::{PublicationSource, ShardUpdateWriter};
+use crate::shard_update::ShardUpdateWriter;
 mod feedback;
 pub(super) mod wan;
 

@@ -154,7 +154,7 @@ pub(crate) enum ShardEvent {
     WorkerMediaDrained(crate::route::fabric::WorkerMediaRetirement),
     ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
     OrderedReceiverDrained(crate::route::fabric::OrderedReceiverPermit),
-    PublicationResidenceDrained(crate::shard_update::PublicationResidence),
+    PublicationResidenceDrained(crate::route::fabric::PublicationResidence),
     PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
     NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),
     NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),
