@@ -1706,7 +1706,14 @@ impl MediaEgress {
                     },
                 );
             }
-            PendingTransmit::Padding { sender, .. } => self.consume_repair_index(sender),
+            PendingTransmit::Padding { sender, .. } => {
+                self.consume_repair_index(sender);
+                // End the unserviceable request at this instant so a retry
+                // cannot starve a later scope update. This records no send.
+                self.controller
+                    .process_idle(at.saturating_duration_since(self.controller_origin));
+                self.controller.padding_unavailable();
+            }
             PendingTransmit::Control { .. } => {
                 self.next_rtcp = at.checked_add(Duration::from_secs(1)).unwrap_or(at);
             }
@@ -4359,6 +4366,42 @@ mod tests {
             u64::try_from(u128::try_from(egress.queued_transport_bytes).unwrap() * 8_000 / 6)
                 .unwrap();
         assert_eq!(egress.controller.snapshot().pacing_transport_rate, required);
+    }
+
+    #[test]
+    fn refused_padding_cannot_retry_at_the_same_instant() {
+        let start = Instant::now();
+        let mut egress = repair_egress(start, 4096);
+        egress.set_desired_bitrate(Some(MediaPayloadBitrate::from_bps(2_000_000)));
+        egress
+            .update_controller(start, Some((1, true)), &[], Duration::ZERO, false, 0)
+            .unwrap();
+        let elapsed = Duration::from_millis(10);
+        let at = start + elapsed;
+        assert!(egress.controller.prepare_padding(elapsed).is_some());
+        let state = &egress.senders[&1];
+        let rtx = state.next_rtx_sequence;
+        let twcc = egress.next_twcc;
+        egress.pending = Some(PendingTransmit::Padding {
+            sender: 1,
+            ssrc: state.rtx_ssrc,
+            sequence: wire_u16(rtx),
+            twcc: Some(wire_u16(twcc)),
+        });
+
+        egress.reject_protected(at);
+        assert!(egress.pending.is_none());
+        assert_eq!(egress.senders[&1].next_rtx_sequence, rtx + 1);
+        assert_eq!(egress.next_twcc, twcc);
+        assert_eq!(egress.rtp_bytes_in_flight, 0);
+        assert_eq!(egress.controller.diagnostics().charged_bytes, 0);
+        assert!(egress.controller.prepare_padding(elapsed).is_none());
+        let next = egress
+            .controller
+            .next_deadline(elapsed, None, Some((0, 200)))
+            .unwrap();
+        assert!(next > elapsed);
+        assert!(egress.controller.prepare_padding(next).is_some());
     }
 
     #[test]
