@@ -36,6 +36,10 @@ impl Future for AttachFault {
 }
 
 impl Transferable for AttachFault {
+    fn take_completion(self: Pin<&mut Self>) -> Option<oneshot::Sender<io::Result<()>>> {
+        Pin::new(&mut self.get_mut().task).take_completion()
+    }
+
     fn detach(mut self: Pin<&mut Self>) -> io::Result<()> {
         if std::mem::take(&mut self.fail_detach) {
             return Err(io::Error::other("injected detach failure"));
@@ -101,8 +105,22 @@ impl RunnableService for Probe {
     }
 }
 
+struct FencedProbe {
+    probe: Probe,
+    ports: Option<oneshot::Sender<super::super::RunnablePorts>>,
+}
+
+impl RunnableService for FencedProbe {
+    fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(ports) = self.ports.take() {
+            let _ = ports.send(io.ports(NonZeroUsize::new(2).unwrap()));
+        }
+        self.probe.poll_runnable(io, cx)
+    }
+}
+
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn same_runnable_observes_bounded_input_and_timer_after_transit() {
+async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after_transit() {
     let shutdown = CancellationToken::new();
     let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(64).unwrap());
     let (source, source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
@@ -117,18 +135,23 @@ async fn same_runnable_observes_bounded_input_and_timer_after_transit() {
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(1);
     let (ready, started) = oneshot::channel();
+    let (ports, ports_ready) = oneshot::channel();
     source
         .send(Command::Start {
             id: 7,
             slot: source_slots.clone().try_acquire_owned().unwrap(),
             ready,
             factory: Box::new(move || {
-                let (task, _) = RunnableTask::new(Probe {
+                let probe = Probe {
                     inbox,
                     observed,
                     dropped: drop_counter,
                     deadline,
                     timer_fired: false,
+                };
+                let (task, _) = RunnableTask::new(FencedProbe {
+                    probe,
+                    ports: Some(ports),
                 });
                 Ok(Box::pin(task))
             }),
@@ -144,43 +167,41 @@ async fn same_runnable_observes_bounded_input_and_timer_after_transit() {
     blocked.try_send(Command::Snapshot(0)).unwrap();
     let commands = [source.clone(), blocked.clone()];
     let slots = [source_slots.clone(), dest_slots.clone()];
-    assert!(request_move(7, 0, 1, 1, &commands, &slots).is_err());
+    let stamp = MoveStamp {
+        id: 7,
+        source: 0,
+        destination: 1,
+        previous: 0,
+        generation: 1,
+        attempt: 1,
+    };
+    assert!(request_move(stamp, &commands, &slots).is_err());
     drop(blocked_receiver);
-    assert!(request_move(7, 0, 1, 1, &commands, &slots).is_err());
+    assert!(request_move(stamp, &commands, &slots).is_err());
     send.send(8).await.unwrap();
     assert_eq!(reports.recv().await.unwrap(), (address, 8));
     assert_eq!(dest_slots.available_permits(), 2);
     // Request an idle source, then leave input queued while ownership is in transit.
-    let delivery = destination.clone().try_reserve_owned().unwrap();
-    let rollback = source.clone().try_reserve_owned().unwrap();
-    source
-        .send(Command::Move(MoveRequest {
-            stamp: MoveStamp {
-                id: 7,
-                source: 0,
-                destination: 1,
-                generation: 1,
-            },
-            slot: dest_slots.clone().try_acquire_owned().unwrap(),
-            delivery,
-            rollback,
-        }))
-        .await
-        .unwrap();
-    source
-        .send(Command::Move(MoveRequest {
-            stamp: MoveStamp {
-                id: 7,
-                source: 0,
-                destination: 1,
-                generation: 1,
-            },
-            slot: dest_slots.clone().try_acquire_owned().unwrap(),
-            delivery: destination.clone().try_reserve_owned().unwrap(),
-            rollback: source.clone().try_reserve_owned().unwrap(),
-        }))
-        .await
-        .unwrap();
+    let ports = ports_ready.await.unwrap();
+    let mut producer = ports.register(NonZeroUsize::new(3).unwrap()).unwrap();
+    let first = producer.admit().unwrap();
+    let second = producer.admit().unwrap();
+    assert_eq!((first.sequence(), second.sequence()), (1, 2));
+    let commands = [source.clone(), destination.clone()];
+    request_move(stamp, &commands, &slots).unwrap();
+    request_move(stamp, &commands, &slots).unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(ports.register(NonZeroUsize::MIN).is_err());
+    assert_eq!(
+        producer.admit().err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(producer);
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(destination_rx.try_recv().is_err());
+    assert_eq!(source_slots.available_permits(), 1);
+    drop(first);
     let handoff = destination_rx.recv().await.unwrap();
     assert!(matches!(handoff, Command::Arrive(_)));
     send.try_send(2).unwrap();
@@ -193,34 +214,31 @@ async fn same_runnable_observes_bounded_input_and_timer_after_transit() {
     destination.send(handoff).await.unwrap();
     let destination_task =
         tokio::task::spawn_local(test_worker(1, destination_rx, events, shutdown.clone()));
-    match completed.recv().await.unwrap() {
-        Event::Moved(MoveStamp {
-            id,
-            source,
-            destination,
-            generation,
-        }) => assert_eq!((id, source, destination, generation), (7, 0, 1, 1)),
-        _ => panic!("missing completed migration"),
-    }
+    let Some(Event::Prepared(prepared, 1, commit)) = completed.recv().await else {
+        panic!("missing prepared migration");
+    };
+    assert!(matches_move(stamp, prepared));
+    assert!(reports.try_recv().is_err());
+    assert!(ports.register(NonZeroUsize::MIN).is_err());
+    commit.send(Command::Commit(prepared)).unwrap();
+    assert!(
+        matches!(completed.recv().await, Some(Event::Moved(moved, 1)) if matches_move(moved, stamp))
+    );
+    assert!(ports.register(NonZeroUsize::MIN).is_ok());
     assert_eq!(reports.recv().await.unwrap(), (address, 2));
     assert_eq!(reports.recv().await.unwrap(), (address, 99));
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     assert_eq!(source_slots.available_permits(), 2);
-    destination
-        .send(Command::Move(MoveRequest {
-            stamp: MoveStamp {
-                id: 7,
-                source: 1,
-                destination: 0,
-                generation: 1,
-            },
-            slot: source_slots.clone().try_acquire_owned().unwrap(),
-            delivery: source.clone().try_reserve_owned().unwrap(),
-            rollback: destination.clone().try_reserve_owned().unwrap(),
-        }))
-        .await
-        .unwrap();
-    assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
+    let stale = MoveStamp {
+        source: 1,
+        destination: 0,
+        attempt: 2,
+        ..stamp
+    };
+    request_move(stale, &commands, &slots).unwrap();
+    assert!(
+        matches!(completed.recv().await, Some(Event::Rejected(rejected, 1)) if matches_move(rejected, stale))
+    );
     send.send(3).await.unwrap();
     assert_eq!(reports.recv().await.unwrap(), (address, 3));
     assert_eq!(source_slots.available_permits(), 2);
@@ -250,24 +268,24 @@ async fn closed_and_stale_requests_leave_exclusive_source_ownership() {
     let (source, receiver) = reserved_lane(NonZeroUsize::new(8).unwrap());
     let worker = tokio::task::spawn_local(test_worker(0, receiver, events, shutdown.clone()));
     let slots = Arc::new(Semaphore::new(2));
-    let (dest, dest_receiver) = reserved_lane(NonZeroUsize::new(1).unwrap());
-    let delivery = dest.clone().try_reserve_owned().unwrap();
-    let rollback = source.clone().try_reserve_owned().unwrap();
-    source
-        .send(Command::Move(MoveRequest {
-            stamp: MoveStamp {
-                id: 100,
-                source: 0,
-                destination: 1,
-                generation: 2,
-            },
-            slot: slots.clone().try_acquire_owned().unwrap(),
-            delivery,
-            rollback,
-        }))
-        .await
-        .unwrap();
-    assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
+    let (dest, dest_receiver) = reserved_lane(NonZeroUsize::new(2).unwrap());
+    let stamp = MoveStamp {
+        id: 100,
+        source: 0,
+        destination: 1,
+        previous: 1,
+        generation: 2,
+        attempt: 1,
+    };
+    request_move(
+        stamp,
+        &[source, dest.clone()],
+        &[slots.clone(), slots.clone()],
+    )
+    .unwrap();
+    assert!(
+        matches!(completed.recv().await, Some(Event::Rejected(rejected, 0)) if matches_move(rejected, stamp))
+    );
     drop(dest_receiver);
     assert!(dest.try_reserve_owned().is_err());
     assert_eq!(slots.available_permits(), 2);
@@ -296,19 +314,21 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         let drop_counter = dropped.clone();
         let deadline = Instant::now() + Duration::from_secs(3600);
         let (ready, started) = oneshot::channel();
+        let (join_tx, join_rx) = oneshot::channel();
         source
             .send(Command::Start {
                 id: 0,
                 ready,
                 slot: source_slots.clone().try_acquire_owned().unwrap(),
                 factory: Box::new(move || {
-                    let (task, _) = RunnableTask::new(Probe {
+                    let (task, join) = RunnableTask::new(Probe {
                         inbox,
                         observed,
                         dropped: drop_counter,
                         deadline,
                         timer_fired: false,
                     });
+                    let _ = join_tx.send(join);
                     Ok(Box::pin(AttachFault {
                         task,
                         fail_detach,
@@ -322,24 +342,38 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         started.await.unwrap().unwrap();
         send.send(1).await.unwrap();
         let (address, _) = reports.recv().await.unwrap();
-        source
-            .send(Command::Move(MoveRequest {
-                stamp: MoveStamp {
-                    id: 0,
-                    source: 0,
-                    destination: 1,
-                    generation: 1,
-                },
-                slot: dest_slots.clone().try_acquire_owned().unwrap(),
-                delivery: destination.clone().try_reserve_owned().unwrap(),
-                rollback: source.clone().try_reserve_owned().unwrap(),
-            }))
-            .await
-            .unwrap();
+        let stamp = MoveStamp {
+            id: 0,
+            source: 0,
+            destination: 1,
+            previous: 0,
+            generation: 1,
+            attempt: 1,
+        };
+        request_move(
+            stamp,
+            &[source.clone(), destination.clone()],
+            &[source_slots.clone(), dest_slots.clone()],
+        )
+        .unwrap();
         if fatal {
+            let error = join_rx.await.unwrap().join().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("registration and rollback failed")
+            );
+            assert_eq!(dropped.load(Ordering::SeqCst), 1);
             shutdown.cancelled().await;
         } else {
-            assert!(matches!(completed.recv().await, Some(Event::Rejected(_))));
+            assert!(
+                matches!(completed.recv().await, Some(Event::Rejected(rejected, 0)) if matches_move(rejected, stamp))
+            );
+            source.send(Command::Snapshot(1)).await.unwrap();
+            let Some(Event::Snapshot(snapshot)) = completed.recv().await else {
+                panic!("missing restored residence")
+            };
+            assert_eq!(snapshot.services[0].generation, stamp.previous);
             assert!(!shutdown.is_cancelled());
             send.send(2).await.unwrap();
             assert_eq!(reports.recv().await.unwrap(), (address, 2));
@@ -391,20 +425,20 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     started.await.unwrap().unwrap();
     send.send(1).await.unwrap();
     reports.recv().await.unwrap();
-    source
-        .send(Command::Move(MoveRequest {
-            stamp: MoveStamp {
-                id: 0,
-                source: 0,
-                destination: 1,
-                generation: 1,
-            },
-            slot: slots.clone().try_acquire_owned().unwrap(),
-            delivery: destination.clone().try_reserve_owned().unwrap(),
-            rollback: source.clone().try_reserve_owned().unwrap(),
-        }))
-        .await
-        .unwrap();
+    let stamp = MoveStamp {
+        id: 0,
+        source: 0,
+        destination: 1,
+        previous: 0,
+        generation: 1,
+        attempt: 1,
+    };
+    request_move(
+        stamp,
+        &[source, destination.clone()],
+        &[slots.clone(), slots.clone()],
+    )
+    .unwrap();
     let arrival = destination_rx.recv().await.unwrap();
     assert!(matches!(arrival, Command::Arrive(_)));
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
@@ -525,7 +559,7 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
     let (requests, relocations) = mpsc::channel(1);
     let handle = MigrationHandle { requests, observed };
     let control = tokio::spawn(coordinate_execution(
-        vec![source, destination],
+        vec![source, destination.clone()],
         vec![Arc::new(Semaphore::new(4)), Arc::new(Semaphore::new(4))],
         receiver,
         relocations,
@@ -608,19 +642,63 @@ async fn observations_do_not_move_services_without_an_explicit_request() {
         (1, 0, 1, 1)
     );
     assert!(handle.with_snapshot(|snapshot| snapshot.is_none()));
-    published.borrow_and_update();
-    events
-        .send(Event::Rejected(MoveStamp {
-            generation: 0,
+    drop(request);
+    events.send(Event::Rejected(stamp, 0)).await.unwrap();
+    assert!(migration.completed.await.unwrap().is_err());
+
+    let mut retry = handle.try_move_service(1, 1).unwrap();
+    let Some(Command::Move(request)) = source_rx.recv().await else {
+        panic!("missing immediate retry");
+    };
+    let proposed = request.stamp;
+    assert!(proposed.attempt > stamp.attempt);
+    assert!(matches_move(
+        MoveStamp {
+            attempt: proposed.attempt,
             ..stamp
-        }))
+        },
+        proposed
+    ));
+    for (ack, worker) in [(stamp, 1), (proposed, 0)] {
+        events
+            .send(Event::Prepared(
+                ack,
+                worker,
+                destination.try_reserve_owned().unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+    events
+        .send(Event::Prepared(proposed, 1, request.outbound.commit))
         .await
         .unwrap();
-    events.send(Event::Moved(stamp)).await.unwrap();
-    published.changed().await.unwrap();
-    assert!(migration.try_complete().unwrap());
+    assert!(
+        matches!(destination_rx.recv().await, Some(Command::Commit(commit)) if matches_move(commit, proposed))
+    );
+    assert!(destination_rx.try_recv().is_err());
+    events.send(Event::Moved(stamp, 1)).await.unwrap();
+    events.send(Event::Moved(proposed, 0)).await.unwrap();
+    let (ready, installed) = oneshot::channel();
+    events
+        .send(Event::Started {
+            id: 3,
+            worker: 0,
+            ready,
+            movable: false,
+        })
+        .await
+        .unwrap();
+    installed.await.unwrap().unwrap();
+    assert!(!retry.try_complete().unwrap());
+    events.send(Event::Moved(proposed, 1)).await.unwrap();
+    retry.completed.await.unwrap().unwrap();
     assert!(handle.with_snapshot(|snapshot| snapshot.is_none()));
-    drop(request);
+    assert_eq!(
+        handle.move_service(3, 1).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    drop(request.outbound.rollback);
     shutdown.cancel();
     control.await.unwrap().unwrap();
 }
@@ -672,7 +750,7 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
             commands,
             slots: slots.clone(),
         }]),
-        next_id: Arc::new(AtomicUsize::new(usize::MAX - 2)),
+        next_id: Arc::new(AtomicUsize::new(usize::MAX - 3)),
         shutdown: CancellationToken::new(),
     };
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -684,6 +762,7 @@ async fn runnable_admission_bounds_queue_and_slots_and_never_reuses_an_id() {
         timer_fired: false,
     };
     let mut first = registrar.try_register_on(0, probe()).unwrap();
+    assert_eq!(first.id(), usize::MAX - 3);
     let mut started = Box::pin(first.wait_started());
     assert!(futures::poll!(&mut started).is_pending());
     drop(started);

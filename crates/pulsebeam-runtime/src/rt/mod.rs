@@ -14,6 +14,7 @@ mod migration_ownership {
 }
 mod monitor;
 pub use monitor::monitor;
+mod port_fence;
 mod process;
 pub mod readiness;
 mod reserved_lane;
@@ -35,6 +36,7 @@ pub use executor::{
 };
 pub use ingress::{IngressKey, PreparedIngress};
 pub use managed::{ManagedIo, ManagedService, Service};
+pub use port_fence::{PortProducer, PortTicket, RunnablePorts};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
 pub use udp_pump::{UdpIngress, UdpPort, UdpPump};
 pub use udp_submit::{PendingUdpDrain, PinnedUdpWriter, RemoteUdpPort, UdpDrainReceipt};

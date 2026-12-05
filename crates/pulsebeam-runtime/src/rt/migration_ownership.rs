@@ -6,7 +6,9 @@ pub struct MoveStamp {
     pub id: usize,
     pub source: usize,
     pub destination: usize,
+    pub previous: u64,
     pub generation: u64,
+    pub attempt: u64,
 }
 
 pub fn next_generation(previous: u64) -> (next: Option<u64>)
@@ -21,14 +23,17 @@ pub fn matches_move(expected: MoveStamp, observed: MoveStamp) -> (matches: bool)
     ensures matches == (expected == observed),
 {
     expected.id == observed.id && expected.source == observed.source
-        && expected.destination == observed.destination && expected.generation == observed.generation
+        && expected.destination == observed.destination && expected.previous == observed.previous
+        && expected.generation == observed.generation && expected.attempt == observed.attempt
 }
 
 pub fn accepts_move(id: usize, worker: usize, previous: u64, route: MoveStamp) -> (accepted: bool)
     ensures accepted == (route.id == id && route.source == worker && route.destination != worker
+        && route.previous == previous && route.attempt != 0
         && route.generation as int == previous as int + 1),
 {
     route.id == id && route.source == worker && route.destination != worker
+        && route.previous == previous && route.attempt != 0
         && next_generation(previous) == Some(route.generation)
 }
 
@@ -71,13 +76,13 @@ impl<F, P> Runnable<F, P> {
     pub fn depart(self, route: MoveStamp, destination: P) -> (transit: Option<Transit<F, P>>)
         ensures
             (transit is Some) == (route.id == self.identity().0 && route.source == self.identity().1
-                && route.source != route.destination && route.generation > self.identity().2),
+                && route.source != route.destination && route.previous == self.identity().2
+                && route.attempt != 0 && route.generation as int == self.identity().2 as int + 1),
             transit is Some ==> transit->Some_0.route_spec() == route
                 && transit->Some_0.payload() == self.payload()
                 && transit->Some_0.legs() == (Leg::Outbound { source: self.permit(), destination }),
     {
-        if self.id != route.id || self.worker != route.source || route.source == route.destination
-            || route.generation <= self.generation {
+        if !accepts_move(self.id, self.worker, self.generation, route) {
             return None;
         }
         Some(Transit {
@@ -157,27 +162,31 @@ impl<F, P> Transit<F, P> {
         }
     }
 
+    pub open spec fn installed_generation(&self) -> u64 {
+        if self.legs() is Outbound { self.route_spec().generation } else { self.route_spec().previous }
+    }
+
     pub fn install(self, worker: usize, registered: bool) -> (runnable: Option<Runnable<F, P>>)
         ensures
             (runnable is Some) == (registered && worker == self.expected_worker()),
             runnable is Some ==> runnable->Some_0.identity()
-                == (self.route_spec().id, worker, self.route_spec().generation),
+                == (self.route_spec().id, worker, self.installed_generation()),
             runnable is Some ==> runnable->Some_0.payload() == self.payload(),
             runnable is Some ==> runnable->Some_0.permit() == match self.legs() {
                 Leg::Outbound { destination, .. } => destination,
                 Leg::Returning { source } => source,
             },
     {
-        let (target, slot) = match self.leg {
-            Leg::Outbound { destination, .. } => (self.route.destination, destination),
-            Leg::Returning { source } => (self.route.source, source),
+        let (target, generation, slot) = match self.leg {
+            Leg::Outbound { destination, .. } => (self.route.destination, self.route.generation, destination),
+            Leg::Returning { source } => (self.route.source, self.route.previous, source),
         };
         if worker != target || !registered {
             return None;
         }
         Some(Runnable {
             id: self.route.id,
-            generation: self.route.generation,
+            generation,
             worker,
             future: self.future,
             slot,

@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-use super::RunnableIo;
+use super::{RunnableIo, migration_ownership::MoveStamp};
 
 /// Budgeted application logic. A poll may complete a tick but must not block.
 /// Runtime-affine waits live in `ManagedIo`, not in suspended application state.
@@ -60,8 +60,14 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     ) -> Option<tokio::sync::oneshot::Sender<io::Result<()>>> {
         None
     }
+    fn poll_move(self: Pin<&mut Self>, _: MoveStamp, _: &Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
     fn detach(self: Pin<&mut Self>) -> io::Result<()>;
     fn attach(self: Pin<&mut Self>) -> io::Result<()>;
+    fn resume_move(self: Pin<&mut Self>, _: MoveStamp) -> io::Result<()> {
+        Ok(())
+    }
     fn scheduling_wait(&self) -> std::time::Duration;
 }
 

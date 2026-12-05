@@ -2,6 +2,7 @@ use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::{
     future::Future,
     io,
+    num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -11,7 +12,7 @@ use tokio::{
     time::{Instant, Sleep},
 };
 
-use super::managed::Transferable;
+use super::{RunnablePorts, managed::Transferable, migration_ownership::MoveStamp};
 
 #[cfg(test)]
 mod tests;
@@ -30,9 +31,19 @@ pub struct RunnableIo {
     deadline: Option<Instant>,
     runnable_since: Option<Instant>,
     scheduling_wait: Duration,
+    ports: Option<RunnablePorts>,
 }
 
 impl RunnableIo {
+    /// Publish the runnable's registration handle. The first call establishes
+    /// the maximum number of producer lifetimes, including withdrawn producers
+    /// with unsettled tickets.
+    pub fn ports(&mut self, capacity: NonZeroUsize) -> RunnablePorts {
+        self.ports
+            .get_or_insert_with(|| RunnablePorts::new(capacity))
+            .clone()
+    }
+
     pub fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
         if self.deadline != deadline {
             self.timer = None;
@@ -68,6 +79,14 @@ impl RunnableIo {
 
     pub(super) fn scheduling_wait(&self) -> Duration {
         self.scheduling_wait
+    }
+}
+
+impl Drop for RunnableIo {
+    fn drop(&mut self) {
+        if let Some(ports) = &self.ports {
+            ports.close();
+        }
     }
 }
 
@@ -254,12 +273,27 @@ impl<R: RunnableService> Transferable for RunnableTask<R> {
         self.get_mut().completed.take()
     }
 
+    fn poll_move(self: Pin<&mut Self>, stamp: MoveStamp, cx: &Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .io
+            .ports
+            .as_ref()
+            .map_or(Poll::Ready(Ok(())), |ports| ports.poll_freeze(stamp, cx))
+    }
+
     fn detach(self: Pin<&mut Self>) -> io::Result<()> {
         self.get_mut().io.detach();
         Ok(())
     }
 
     fn attach(self: Pin<&mut Self>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn resume_move(self: Pin<&mut Self>, stamp: MoveStamp) -> io::Result<()> {
+        if let Some(ports) = &self.get_mut().io.ports {
+            ports.resume(stamp)?;
+        }
         Ok(())
     }
 
