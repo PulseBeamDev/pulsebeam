@@ -283,9 +283,6 @@ impl ShardUpdateApplication {
             for observation in delta.publisher_observations.drain(..) {
                 execution.observe_publisher_data_expectation(observation);
             }
-            for interest in delta.repair_unavailable.drain(..) {
-                execution.settle_unavailable_network_repair(interest);
-            }
             for (target, applied) in link_installs {
                 if let Some(receipt) = execution.link_route_installed(target) {
                     let _ = applied.send(receipt);

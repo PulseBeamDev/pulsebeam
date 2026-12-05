@@ -70,6 +70,7 @@ enum Operation {
         crate::route::fabric::NetworkDataExpectation,
         oneshot::Sender<bool>,
     ),
+    RepairUnavailable(crate::route::fabric::network_repair::Interest),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
@@ -123,16 +124,21 @@ impl FabricOwnerSender {
         operation: impl FnOnce(oneshot::Sender<T>) -> Operation,
     ) -> Result<oneshot::Receiver<T>, mailbox::TrySendError<()>> {
         let (result, receipt) = oneshot::channel();
+        self.try_enqueue(after, operation(result))?;
+        Ok(receipt)
+    }
+
+    fn try_enqueue(
+        &self,
+        after: u64,
+        operation: Operation,
+    ) -> Result<(), mailbox::TrySendError<()>> {
         self.0
-            .try_send(Request {
-                after,
-                operation: operation(result),
-            })
+            .try_send(Request { after, operation })
             .map_err(|error| match error {
                 mailbox::TrySendError::Full(_) => mailbox::TrySendError::Full(()),
                 mailbox::TrySendError::Closed(_) => mailbox::TrySendError::Closed(()),
-            })?;
-        Ok(receipt)
+            })
     }
 
     fn ask<T>(
@@ -175,6 +181,14 @@ impl FabricOwnerSender {
         notice: crate::route::fabric::NetworkDataExpectation,
     ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
         self.try_ask(after, |result| Operation::DataExpectation(notice, result))
+    }
+
+    pub(crate) fn try_repair_unavailable(
+        &self,
+        after: u64,
+        interest: crate::route::fabric::network_repair::Interest,
+    ) -> Result<(), mailbox::TrySendError<()>> {
+        self.try_enqueue(after, Operation::RepairUnavailable(interest))
     }
 
     pub(crate) fn try_handoff_repair(
@@ -325,6 +339,9 @@ impl FabricOwnerReceiver {
                     if !result.is_closed() {
                         let _ = result.send(core.accept_network_data_expectation(notice));
                     }
+                }
+                Operation::RepairUnavailable(interest) => {
+                    core.settle_unavailable_network_repair(interest);
                 }
             }
         }

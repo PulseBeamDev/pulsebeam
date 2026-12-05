@@ -1519,6 +1519,15 @@ impl ShardCore {
             && self.execution.accept_network_data_expectation(notice)
     }
 
+    pub(super) fn settle_unavailable_network_repair(
+        &mut self,
+        interest: crate::route::fabric::network_repair::Interest,
+    ) {
+        if interest.parent.destination.shard() == self.execution.shard_id {
+            self.execution.settle_unavailable_network_repair(interest);
+        }
+    }
+
     pub(super) fn read_publisher_anchor(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -3233,7 +3242,7 @@ impl ShardExecution {
             .send_peer_repair(now, handoff, publisher_source, original);
     }
 
-    pub(super) fn settle_unavailable_network_repair(
+    fn settle_unavailable_network_repair(
         &mut self,
         interest: crate::route::fabric::network_repair::Interest,
     ) {

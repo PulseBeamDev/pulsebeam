@@ -422,6 +422,7 @@ struct RepairInterest {
 enum RepairInterestState {
     Lookup { sent: bool },
     WanRepair(crate::route::fabric::network_repair::RepairChild),
+    Unavailable,
     Cancelled,
 }
 
@@ -1241,13 +1242,12 @@ impl Association {
                 }
             }
             RepairAction::Unavailable => {
-                if let Some(index) = self
+                if let Some(pending) = self
                     .repair_interests
-                    .iter()
-                    .position(|pending| pending.accepts_lookup_reply(frame, now))
+                    .iter_mut()
+                    .find(|pending| pending.accepts_lookup_reply(frame, now))
                 {
-                    let pending = self.repair_interests.swap_remove(index);
-                    io.stage_unavailable_network_repair(pending.interest, now);
+                    pending.state = RepairInterestState::Unavailable;
                 }
             }
         }
@@ -1387,6 +1387,12 @@ impl Association {
             ));
             let action = match &pending.state {
                 RepairInterestState::Lookup { .. } => RepairAction::Lookup,
+                RepairInterestState::Unavailable => {
+                    return matches!(
+                        io.try_settle_unavailable_network_repair(pending.interest, now),
+                        Err(pulsebeam_queue::TrySendError::Full(_))
+                    );
+                }
                 RepairInterestState::Cancelled => {
                     io.cancel_peer_repair_receive(pending.interest);
                     RepairAction::Cancel

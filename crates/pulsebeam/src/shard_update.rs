@@ -332,7 +332,6 @@ pub(crate) struct ShardUpdate {
     pub local_feedback: Vec<LocalFeedbackUpdate>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
-    pub repair_unavailable: Vec<crate::route::fabric::network_repair::Interest>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_routes: Vec<LinkRouteChange>,
@@ -357,7 +356,6 @@ impl ShardUpdate {
             local_feedback: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
-            repair_unavailable: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
             link_routes: Vec::new(),
@@ -379,7 +377,6 @@ impl ShardUpdate {
             && self.local_feedback.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
-            && self.repair_unavailable.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
             && self.link_routes.is_empty()
@@ -431,10 +428,6 @@ impl ShardUpdate {
                 .publisher_observations
                 .iter()
                 .all(|observation| observation.route.shard == shard)
-            && self
-                .repair_unavailable
-                .iter()
-                .all(|interest| interest.parent.destination.shard() == shard)
     }
 }
 
@@ -478,22 +471,6 @@ impl ShardUpdateWriter {
 
     pub(crate) fn published_through(&self) -> u64 {
         self.published_through
-    }
-
-    pub(crate) fn stage_unavailable_network_repair(
-        &mut self,
-        generation: u64,
-        interest: crate::route::fabric::network_repair::Interest,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || interest.parent.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a network DATA repair outcome must target its shard generation"
-            );
-        }
-        commit.repair_unavailable.push(interest);
     }
 
     pub(crate) fn stage_publisher_data_observation(

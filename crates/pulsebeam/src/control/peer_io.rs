@@ -233,29 +233,23 @@ impl PeerIo {
         );
     }
 
-    pub(super) fn stage_unavailable_network_repair(
+    pub(super) fn try_settle_unavailable_network_repair(
         &mut self,
         interest: crate::route::fabric::network_repair::Interest,
         now: pulsebeam_runtime::time::Instant,
-    ) {
+    ) -> Result<(), pulsebeam_queue::TrySendError<()>> {
         if !self
             .links
             .as_ref()
             .is_some_and(|links| links.allows_wan_repair_interest(interest, now))
         {
-            return;
+            return Err(pulsebeam_queue::TrySendError::Closed(()));
         }
-        let shard = interest.parent.destination.shard();
-        let Some(writer) = self
-            .updates
-            .get_mut(shard.index())
-            .filter(|writer| !writer.is_closed())
-        else {
-            return;
-        };
-        writer.stage_unavailable_network_repair(self.sequence.next(), interest);
-        self.mark_update_touched(shard);
         self.publish_staged();
+        let (owner, after) = self
+            .fabric_owner_at(interest.parent.destination.shard())
+            .ok_or(pulsebeam_queue::TrySendError::Closed(()))?;
+        owner.try_repair_unavailable(after, interest)
     }
 
     pub(super) fn prepare_peer_data_expectation(
