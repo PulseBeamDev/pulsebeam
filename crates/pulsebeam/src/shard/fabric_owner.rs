@@ -1,10 +1,11 @@
-use std::num::NonZeroUsize;
+use std::{future::Future, num::NonZeroUsize, pin::Pin};
 
 use pulsebeam_link::BindingCutoff;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
+    id::ShardId,
     route::fabric::{
         LiveNetworkChild, LiveRelayChange, PublisherSendChange,
         network_repair::{MediaRepairChild, RepairChild},
@@ -14,7 +15,11 @@ use crate::{
     shard_update::{PublisherAnchor, PublisherPosition},
 };
 
-use super::{core::ShardCore, rtc_install};
+use super::{
+    core::ShardCore,
+    feedback::{FeedbackSender, FeedbackTarget},
+    rtc_install,
+};
 
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
 const BUDGET: usize = 32;
@@ -26,6 +31,17 @@ pub(crate) struct FabricOwnerReceiver {
     waiting: Option<Request>,
     rtc: rtc_install::Resident,
 }
+
+pub(crate) enum LocalFeedback {
+    Install {
+        target: FeedbackTarget,
+        applied: oneshot::Sender<FeedbackSender>,
+    },
+    Await(FeedbackTarget),
+    Bind(FeedbackSender),
+}
+
+pub(crate) type FeedbackAdmission = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 struct Request {
     after: u64,
@@ -72,6 +88,7 @@ enum Operation {
         oneshot::Sender<bool>,
     ),
     RepairUnavailable(crate::route::fabric::network_repair::Interest),
+    Feedback(ShardId, LocalFeedback),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
@@ -95,6 +112,24 @@ impl FabricOwnerSender {
         deferred: bool,
     ) -> Option<rtc_install::Activation> {
         self.1.offer(request, installed, deferred)
+    }
+
+    pub(crate) fn send_feedback(
+        &self,
+        resident: ShardId,
+        after: u64,
+        feedback: LocalFeedback,
+    ) -> FeedbackAdmission {
+        let mailbox = self.0.clone();
+        Box::pin(async move {
+            mailbox
+                .send(Request {
+                    after,
+                    operation: Operation::Feedback(resident, feedback),
+                })
+                .await
+                .is_ok()
+        })
     }
 
     // The input child already has a Fabric install receipt. The owner checks
@@ -314,11 +349,24 @@ impl FabricOwnerReceiver {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_feedback(&mut self) -> Option<(ShardId, u64, LocalFeedback)> {
+        let request = self.mailbox.try_recv().ok()?;
+        let Operation::Feedback(resident, feedback) = request.operation else {
+            panic!("expected feedback request");
+        };
+        Some((resident, request.after, feedback))
+    }
+
     pub(super) fn drain(&mut self, core: &mut ShardCore) -> bool {
         for _ in 0..BUDGET {
             let Some(request) = self.waiting.take().or_else(|| self.mailbox.try_recv().ok()) else {
                 return false;
             };
+            if matches!(&request.operation, Operation::Feedback(resident, _) if core.shard_id() != *resident)
+            {
+                continue;
+            }
             if core.applied_update_generation() < request.after {
                 self.waiting = Some(request);
                 return false;
@@ -363,6 +411,9 @@ impl FabricOwnerReceiver {
                 }
                 Operation::RepairUnavailable(interest) => {
                     core.settle_unavailable_network_repair(interest);
+                }
+                Operation::Feedback(_, feedback) => {
+                    core.receive_local_feedback(feedback, request.after);
                 }
             }
         }

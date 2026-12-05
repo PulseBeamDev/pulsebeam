@@ -7,22 +7,9 @@ use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
 use crate::route::NodeRouteAddress;
 use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
-use crate::shard::{
-    feedback::{FeedbackSender, FeedbackTarget},
-    worker::RtcPredecessor,
-};
+use crate::shard::worker::RtcPredecessor;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
-
-#[derive(Debug)]
-pub(crate) enum LocalFeedbackUpdate {
-    Install {
-        target: FeedbackTarget,
-        applied: oneshot::Sender<FeedbackSender>,
-    },
-    Await(FeedbackTarget),
-    Bind(FeedbackSender),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiverChange {
@@ -326,7 +313,6 @@ pub(crate) struct ShardUpdate {
     pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
-    pub local_feedback: Vec<LocalFeedbackUpdate>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
@@ -349,7 +335,6 @@ impl ShardUpdate {
             worker_media_installs: Vec::new(),
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
-            local_feedback: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
             cutoff_acks: Vec::new(),
@@ -369,7 +354,6 @@ impl ShardUpdate {
             && self.worker_media_installs.is_empty()
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
-            && self.local_feedback.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
             && self.cutoff_acks.is_empty()
@@ -436,14 +420,12 @@ impl ShardUpdateWriter {
         self.closed
     }
 
-    pub(crate) fn stage_local_feedback(&mut self, generation: u64, feedback: LocalFeedbackUpdate) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("local feedback must target its shard generation");
-        }
-        commit.local_feedback.push(feedback);
+    // A causal frontier includes queued updates, but must not invent a generation
+    // for an owner whose demand did not produce an update.
+    pub(crate) fn staged_through(&self) -> u64 {
+        self.staged
+            .as_ref()
+            .map_or(self.published_through, |commit| commit.generation)
     }
 
     pub(crate) fn stage_publisher_interest(

@@ -138,13 +138,18 @@ class RuntimeBoundaryTests(unittest.TestCase):
         ):
             self.assertNotIn(retired, (app / path).read_text())
 
-    def test_local_publisher_feedback_has_no_shard_ingress_lane(self):
+    def test_local_publisher_feedback_uses_the_resident_not_shard_updates(self):
         app = CRATES / "pulsebeam" / "src"
         worker = (app / "shard/worker.rs").read_text()
         node = (app / "node.rs").read_text()
+        owner = (app / "shard/fabric_owner.rs").read_text()
+        updates = (app / "shard_update.rs").read_text() + (app / "shard/updates.rs").read_text()
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
         self.assertNotIn("feedback::channel()", node)
+        for feedback in ("LocalFeedback", "local_feedback"):
+            self.assertNotIn(feedback, updates)
+        self.assertIn("core.receive_local_feedback(feedback, request.after)", owner)
 
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
         source = CRATES / "pulsebeam" / "src" / "shard"

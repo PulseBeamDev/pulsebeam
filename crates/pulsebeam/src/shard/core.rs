@@ -140,7 +140,7 @@ struct PendingRtcInstall {
     transport: NodeTransportAddress,
     ingress: Option<crate::socket_ingress::SocketAddress>,
     config: ConnectionConfig,
-    installed: pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+    installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
 }
 
 struct PreparedRtc {
@@ -395,7 +395,7 @@ struct RegisteredRtcPath {
 struct StartedRtc {
     who: crate::shard::events::ParticipantBinding,
     profile: crate::control::controller::SignalingProtocol,
-    installed: pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+    installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
     join: pulsebeam_runtime::rt::RunnableJoin,
     outcome: std::io::Result<()>,
 }
@@ -489,7 +489,7 @@ impl RegisteredRtcPath {
         who: crate::shard::events::ParticipantBinding,
         start: RtcStart,
         profile: crate::control::controller::SignalingProtocol,
-        installed: pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>,
+        installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
     ) {
         self.starts.spawn_local(async move {
             let (join, outcome) = start.confirm().await;
@@ -1513,6 +1513,37 @@ impl ShardCore {
         self.updates.generation()
     }
 
+    pub(super) fn receive_local_feedback(
+        &mut self,
+        feedback: super::fabric_owner::LocalFeedback,
+        after: u64,
+    ) {
+        use super::fabric_owner::LocalFeedback;
+        match feedback {
+            LocalFeedback::Install { target, applied } => {
+                self.execution.install_local_feedback(target, applied);
+            }
+            LocalFeedback::Await(target) => {
+                if self
+                    .execution
+                    .runtime
+                    .holds_feedback_residence(&target, after)
+                {
+                    self.execution.runtime.await_feedback(target);
+                }
+            }
+            LocalFeedback::Bind(sender) => {
+                if self
+                    .execution
+                    .runtime
+                    .holds_feedback_residence(sender.target(), after)
+                {
+                    self.execution.runtime.bind_feedback(sender, Instant::now());
+                }
+            }
+        }
+    }
+
     pub(super) fn accept_network_data_expectation(
         &mut self,
         notice: crate::route::fabric::NetworkDataExpectation,
@@ -1890,7 +1921,7 @@ impl ShardCore {
     pub(crate) fn fixture_mirror(&mut self, source: crate::shard_update::PublicationSource) {
         self.execution
             .runtime
-            .install_remote_track(source.publication, source.publisher)
+            .install_remote_track(source.publication, source.publisher, 0)
             .unwrap();
     }
 
@@ -3674,10 +3705,11 @@ impl ShardExecution {
     pub(super) fn install_publication_mirror(
         &mut self,
         source: crate::shard_update::PublicationSource,
+        generation: u64,
     ) {
         if self.registry.resolve_connection(source.publisher).is_none() {
             self.runtime
-                .install_remote_track(source.publication, source.publisher);
+                .install_remote_track(source.publication, source.publisher, generation);
         }
     }
 
@@ -7413,37 +7445,33 @@ impl ShardExecution {
             .send_worker_ordered_repair(source, &port, repair.binding, now, image);
     }
 
-    pub(super) fn update_local_feedback(
+    fn install_local_feedback(
         &mut self,
-        update: crate::shard_update::LocalFeedbackUpdate,
-        now: Instant,
+        target: super::feedback::FeedbackTarget,
+        applied: pulsebeam_runtime::sync::oneshot::Sender<super::feedback::FeedbackSender>,
     ) {
-        use crate::shard_update::LocalFeedbackUpdate;
-        match update {
-            LocalFeedbackUpdate::Install { target, applied } => {
-                let Some((track, handle)) = self.runtime.feedback_origin(&target) else {
-                    return;
-                };
-                let Some(owner) = self
-                    .registered_rtc_path
-                    .as_ref()
-                    .and_then(|path| path.owners.get(handle))
-                    .filter(|owner| {
-                        let publisher = target.id().source.publisher;
-                        owner.who.connection_id == publisher
-                            && self.registry.resolve_rtc(publisher, owner.address) == Some(handle)
-                            && self.registry.resolve_transport(owner.address) == Some(handle)
-                            && owner.authorizes_io()
-                    })
-                else {
-                    return;
-                };
-                if self.runtime.hold_feedback_origin(track, target.clone()) {
-                    owner.link.install_feedback(track, target, applied);
-                }
-            }
-            LocalFeedbackUpdate::Await(target) => self.runtime.await_feedback(target),
-            LocalFeedbackUpdate::Bind(sender) => self.runtime.bind_feedback(sender, now),
+        if applied.is_closed() {
+            return;
+        }
+        let Some((track, handle)) = self.runtime.feedback_origin(&target) else {
+            return;
+        };
+        let Some(owner) = self
+            .registered_rtc_path
+            .as_ref()
+            .and_then(|path| path.owners.get(handle))
+            .filter(|owner| {
+                let publisher = target.id().source.publisher;
+                owner.who.connection_id == publisher
+                    && self.registry.resolve_rtc(publisher, owner.address) == Some(handle)
+                    && self.registry.resolve_transport(owner.address) == Some(handle)
+                    && owner.authorizes_io()
+            })
+        else {
+            return;
+        };
+        if self.runtime.hold_feedback_origin(track, target.clone()) {
+            owner.link.install_feedback(track, target, applied);
         }
     }
 

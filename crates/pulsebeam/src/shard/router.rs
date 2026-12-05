@@ -603,7 +603,7 @@ struct TrackRuntime {
     local_feedback: Option<Box<LocalFeedback>>,
     feedback_lease: Option<FeedbackLease>,
     wan_transit: Option<NodeRouteAddress>,
-    edge_mirror: bool,
+    edge_mirror: Option<u64>,
     remote_receiver_demand: bool,
     receivers: Vec<ParticipantHandle>,
 }
@@ -5036,9 +5036,10 @@ impl ShardRuntime {
         &mut self,
         publication: crate::entity::PublicationKey,
         publisher: crate::entity::ConnectionId,
+        generation: u64,
     ) -> Option<TrackHandle> {
         let handle = self.install_track_for(publication, publisher, None)?;
-        self.tracks.get_mut(handle)?.edge_mirror = true;
+        self.tracks.get_mut(handle)?.edge_mirror = Some(generation);
         Some(handle)
     }
 
@@ -5056,13 +5057,16 @@ impl ShardRuntime {
         self.track_handle(source.publication)
             .and_then(|handle| self.tracks.get(handle))
             .is_none_or(|track| {
-                track.publisher == source.publisher && track.origin.is_none() && !track.edge_mirror
+                track.publisher == source.publisher
+                    && track.origin.is_none()
+                    && track.edge_mirror.is_none()
             })
     }
 
     pub(super) fn withdraw_edge_mirror(&mut self, target: TrackHandle) {
         if let Some(track) = self.tracks.get_mut(target) {
-            track.edge_mirror = false;
+            track.edge_mirror = None;
+            track.local_feedback = None;
         }
         self.release_unheld_remote_track(target);
     }
@@ -5070,7 +5074,7 @@ impl ShardRuntime {
     pub(super) fn release_unheld_remote_track(&mut self, target: TrackHandle) {
         if let Some(track) = self.tracks.get(target)
             && track.origin.is_none()
-            && !track.edge_mirror
+            && track.edge_mirror.is_none()
             && track.wan_transit.is_none()
         {
             debug_assert!(
@@ -5114,7 +5118,7 @@ impl ShardRuntime {
             local_feedback: None,
             feedback_lease: None,
             wan_transit: None,
-            edge_mirror: false,
+            edge_mirror: None,
             remote_receiver_demand: false,
             receivers: Vec::new(),
         });
@@ -5127,6 +5131,20 @@ impl ShardRuntime {
         let handle = self.track_handle(source.publication)?;
         (target.is_live() && self.publication_publisher(handle) == Some(source.publisher))
             .then_some(handle)
+    }
+
+    pub(super) fn holds_feedback_residence(&self, target: &FeedbackTarget, after: u64) -> bool {
+        self.feedback_track(target)
+            .and_then(|handle| self.tracks.get(handle))
+            .is_some_and(|track| {
+                if target.id().shard == self.shard_id {
+                    track.origin.is_some()
+                } else {
+                    // An old await/bind must not attach to a reissued mirror or
+                    // to a transit track that outlived the mirror.
+                    track.edge_mirror.is_some_and(|issued| issued <= after)
+                }
+            })
     }
 
     pub(super) fn feedback_origin(
@@ -5786,6 +5804,12 @@ mod tests {
             })
         };
         let attempt = target(2, source);
+        assert!(!runtime.holds_feedback_residence(&attempt, 2));
+        runtime
+            .install_remote_track(publication, source.publisher, 2)
+            .unwrap();
+        assert!(!runtime.holds_feedback_residence(&attempt, 1));
+        assert!(runtime.holds_feedback_residence(&attempt, 2));
         let stale = target(1, source);
         let replaced = target(
             3,
@@ -5828,5 +5852,13 @@ mod tests {
             rx.try_take_fixture().is_none(),
             "pending requests expire while awaiting installation"
         );
+
+        runtime.withdraw_edge_mirror(track);
+        assert!(!runtime.holds_feedback_residence(&attempt, 2));
+        runtime
+            .install_remote_track(publication, source.publisher, 3)
+            .unwrap();
+        assert!(!runtime.holds_feedback_residence(&attempt, 2));
+        assert!(runtime.holds_feedback_residence(&attempt, 3));
     }
 }

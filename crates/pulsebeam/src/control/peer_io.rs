@@ -314,23 +314,32 @@ impl PeerIo {
         self.publish_staged();
     }
 
-    pub(super) fn reap_feedback(&mut self) {
-        let Some(links) = &mut self.links else {
-            return;
-        };
-        links.reap();
-        let feedback = links.feedback.take_ready();
-        if feedback.is_empty() {
-            return;
+    pub(super) fn demand_feedback(&mut self, demand: super::fabric_bindings::FeedbackDemand) {
+        let index = demand.consumer.index();
+        if let (Some(links), Some(writer), Some(owner)) = (
+            &mut self.links,
+            self.updates.get(index),
+            self.fabric_owners.get(index),
+        ) {
+            links.feedback.demand(
+                demand.publisher,
+                demand.consumer,
+                writer.staged_through(),
+                owner,
+            );
         }
-        let generation = self.sequence.next();
-        for (shard, update) in feedback {
-            if let Some(writer) = self.updates.get_mut(shard.index()) {
-                writer.stage_local_feedback(generation, update);
-                self.mark_update_touched(shard);
-            }
+    }
+
+    pub(super) fn poll_feedback(&mut self, cx: &mut std::task::Context<'_>) {
+        if let Some(links) = &mut self.links {
+            links.feedback.poll(&self.fabric_owners, cx);
         }
-        self.publish_staged();
+    }
+
+    pub(super) fn reap_links(&mut self) {
+        if let Some(links) = &mut self.links {
+            links.reap();
+        }
     }
 
     pub(super) fn publish_staged(&mut self) {

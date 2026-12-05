@@ -23,8 +23,12 @@ fn local_publication_acceptance_binds_the_exact_feedback_owner() {
 
 async fn check_local_publication_feedback_owner() {
     use crate::participant::{ParticipantEffect, reverse::ReversePacket};
-    use crate::shard::feedback::{FeedbackOriginId, FeedbackTarget};
-    use crate::shard_update::{LocalFeedbackUpdate, new_shard_update};
+    use crate::shard::{
+        fabric_owner::{self, LocalFeedback},
+        feedback::{FeedbackOriginId, FeedbackTarget},
+        worker::SHARD_RECEIVER_UPDATE_BUDGET,
+    };
+    use crate::shard_update::{ReceiverChange, new_shard_update};
     use pulsebeam_runtime::{
         rt::{DataExecutor, ExecutionConfig},
         sync::{CancellationToken, oneshot},
@@ -158,40 +162,80 @@ async fn check_local_publication_feedback_owner() {
         serial: 1,
     };
     let target = FeedbackTarget::new(id);
-    let wrong = [
-        FeedbackOriginId {
-            source: PublicationSource {
-                publisher: replacement,
-                ..source
-            },
-            ..id
-        },
-        FeedbackOriginId {
-            shard: ShardId::new(1),
-            ..id
-        },
-    ]
-    .map(|id| {
-        let (applied, receipt) = pulsebeam_runtime::sync::oneshot::channel();
-        writer.stage_local_feedback(
-            2,
-            LocalFeedbackUpdate::Install {
-                target: FeedbackTarget::new(id),
-                applied,
-            },
-        );
-        receipt
-    });
-    let (applied, mut installed) = pulsebeam_runtime::sync::oneshot::channel();
-    writer.stage_local_feedback(
+    writer.stage_receiver_updates(
         2,
-        LocalFeedbackUpdate::Install {
-            target: target.clone(),
-            applied,
-        },
+        (0..=SHARD_RECEIVER_UPDATE_BUDGET)
+            .map(|_| ReceiverUpdate {
+                source,
+                receiver_changes: vec![ReceiverChange::Withdraw(replacement)],
+                remote_demand_change: None,
+            })
+            .collect(),
     );
+    let (fabric, mut fabric_resident) = fabric_owner::channel();
+    let mut wrong = Vec::new();
+    for (destination, id) in [
+        (
+            shard,
+            FeedbackOriginId {
+                source: PublicationSource {
+                    publisher: replacement,
+                    ..source
+                },
+                ..id
+            },
+        ),
+        (
+            shard,
+            FeedbackOriginId {
+                shard: ShardId::new(1),
+                ..id
+            },
+        ),
+        (ShardId::new(1), id),
+    ] {
+        let (applied, receipt) = oneshot::channel();
+        assert!(
+            fabric
+                .send_feedback(
+                    destination,
+                    writer.staged_through(),
+                    LocalFeedback::Install {
+                        target: FeedbackTarget::new(id),
+                        applied,
+                    }
+                )
+                .await
+        );
+        wrong.push(receipt);
+    }
+    let (applied, mut installed) = oneshot::channel();
+    assert!(
+        fabric
+            .send_feedback(
+                shard,
+                writer.staged_through(),
+                LocalFeedback::Install {
+                    target: target.clone(),
+                    applied,
+                }
+            )
+            .await
+    );
+    fabric_resident.drain(&mut core);
+    assert!(matches!(
+        wrong[0].try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     writer.publish().unwrap();
+    assert_eq!(core.apply_updates(1), 0);
+    fabric_resident.drain(&mut core);
+    assert!(matches!(
+        wrong[0].try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
     assert_eq!(core.apply_updates(1), 1);
+    fabric_resident.drain(&mut core);
     let track = core.execution.runtime.track_handle(publication).unwrap();
     for mut receipt in wrong {
         assert!(matches!(
@@ -1346,7 +1390,7 @@ impl FabricRtpFixture {
             if connection_id == connection && request.reference == reference && request.track == track.id()
                 && request.source_room == track.meta().room && request.subscriber == subscriber && request.enabled)));
         self.execution
-            .install_publication_mirror(PublicationSource::from(track));
+            .install_publication_mirror(PublicationSource::from(track), 0);
         assert!(self.execution.apply_participant_effect(
             connection,
             ParticipantEffect::TrackCandidateAdded {

@@ -502,7 +502,7 @@ impl Links {
     }
 
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let mut ready = self.feedback.poll_ready(cx);
+        let mut ready = false;
         for pending in self.installations.values_mut() {
             if pending.outcome == InstallationOutcome::Pending
                 && let Poll::Ready(result) = Pin::new(&mut pending.receipt).poll(cx)

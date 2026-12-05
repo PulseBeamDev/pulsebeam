@@ -113,7 +113,7 @@ impl ShardUpdateApplication {
                     execution.install_publication_origin(source);
                 }
                 for holder in delta.publication_mirrors.drain(..) {
-                    execution.install_publication_mirror(holder.source());
+                    execution.install_publication_mirror(holder.source(), delta.generation);
                 }
                 for (connection, effect) in &delta.participant_effects {
                     if matches!(effect, ParticipantEffect::TrackPublished { .. }) {
@@ -205,9 +205,6 @@ impl ShardUpdateApplication {
             }
             for install in delta.worker_media_installs.drain(..) {
                 execution.install_worker_media(&install);
-            }
-            for feedback in delta.local_feedback.drain(..) {
-                execution.update_local_feedback(feedback, pulsebeam_runtime::time::Instant::now());
             }
             let mut link_installs = Vec::new();
             let mut link_cutoffs = Vec::new();

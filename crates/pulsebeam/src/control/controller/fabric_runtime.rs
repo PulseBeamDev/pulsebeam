@@ -122,6 +122,7 @@ impl PeerNetwork {
         now: Instant,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<()> {
+        io.poll_feedback(cx);
         let links = &mut io.links;
         if links
             .as_mut()
@@ -577,6 +578,11 @@ impl FabricRuntime {
             }
 
             edge.tick(commands.as_mut(), shard_event_rx, maintenance_due);
+            poll_fn(|cx| {
+                edge.peer.poll_feedback(cx);
+                Poll::Ready(())
+            })
+            .await;
         }
     }
 
@@ -610,7 +616,7 @@ impl FabricRuntime {
             }
             let now = Instant::now();
             PeerTurn::Transit(&mut self).advance(now);
-            self.io.reap_feedback();
+            self.io.reap_links();
             for _ in 0..SHARD_EVENT_BUDGET {
                 let Ok(event) = shard_event_rx.try_recv() else {
                     break;
@@ -625,6 +631,11 @@ impl FabricRuntime {
             }
             self.io.publish_staged();
             ready = self.io.flush_update_backlogs(SHARD_UPDATE_EGRESS_BUDGET).1;
+            poll_fn(|cx| {
+                self.io.poll_feedback(cx);
+                Poll::Ready(())
+            })
+            .await;
         }
         reject_commands(command_rx).await;
     }

@@ -1090,7 +1090,7 @@ impl<'fabric> ControllerActor<'fabric> {
         self.expire_authorizations(started, SystemTime::now());
         PeerTurn::Edge(self).advance(started);
         self.advance_materializations();
-        self.peer.reap_feedback();
+        self.peer.reap_links();
         let mut shard_events: usize = 0;
         for _ in 0..SHARD_EVENT_BUDGET {
             let Ok(event) = shard_event_rx.try_recv() else {
@@ -3713,17 +3713,6 @@ impl ControllerActor<'_> {
         for (shard, update) in demand.receiver_demand {
             self.stage_receiver_update_at(shard, generation, update);
         }
-        for feedback in demand.feedback {
-            if let (Some(links), Some(writer)) = (
-                self.peer.links.as_mut(),
-                self.peer.updates.get_mut(feedback.consumer.index()),
-            ) {
-                links
-                    .feedback
-                    .stage(feedback.publisher, feedback.consumer, generation, writer);
-                self.mark_update_touched(feedback.consumer);
-            }
-        }
         for end in demand.local_ends {
             let Some(writer) = self.peer.updates.get_mut(end.origin.index()) else {
                 pulsebeam_runtime::fatal!("publication end must target its source shard");
@@ -3738,6 +3727,9 @@ impl ControllerActor<'_> {
             self.stage_mirror_withdrawal(generation, holder);
         }
         self.stage_worker_media_changes(generation, worker_changes, affected);
+        for feedback in demand.feedback {
+            self.peer.demand_feedback(feedback);
+        }
     }
 
     fn retry_worker_media(&mut self, publisher: ConnectionId, deferred: Vec<PublicationKey>) {
