@@ -31,6 +31,7 @@ pub(super) struct RtcBinding {
     pub(super) connection: ConnectionId,
     pub(super) participant_id: ParticipantId,
     pub(super) ingress: NodeTransportAddress,
+    #[cfg(test)]
     ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
 }
 
@@ -232,6 +233,7 @@ pub(crate) struct ParticipantRegistry {
     /// shard's real-time media thread.
     participants: SlotMap<ParticipantHandle, Box<ShardOwner>>,
     index: ParticipantIndex,
+    #[cfg(test)]
     ice_aliases: Option<crate::ice_aliases::IceAliases>,
     ready_quic: BTreeSet<NonZeroU64>,
 }
@@ -247,6 +249,7 @@ impl ParticipantRegistry {
             max_gso_segments,
             participants: SlotMap::with_key(),
             index: ParticipantIndex::default(),
+            #[cfg(test)]
             ice_aliases: None,
             ready_quic: BTreeSet::new(),
         }
@@ -256,7 +259,6 @@ impl ParticipantRegistry {
         &mut self,
         cfg: &ConnectionConfig,
         ingress: NodeTransportAddress,
-        ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
     ) -> Option<crate::shard::events::ParticipantBinding> {
         if !self.can_install(cfg.connection_id, ingress) {
             return None;
@@ -265,7 +267,8 @@ impl ParticipantRegistry {
             connection: cfg.connection_id,
             participant_id: cfg.participant_id,
             ingress,
-            ingress_key,
+            #[cfg(test)]
+            ingress_key: None,
         };
         let handle = self
             .participants
@@ -865,6 +868,7 @@ impl ParticipantRegistry {
                 .is_some_and(|owner| owner.ingress() == address)
     }
 
+    #[cfg(test)]
     pub(super) fn resolves_addressed_rtc(
         &self,
         target: crate::ice_aliases::Target,
@@ -895,17 +899,19 @@ impl ParticipantRegistry {
         self.index.retire_transport(address);
     }
 
+    #[cfg(test)]
     pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
         self.ice_aliases = Some(aliases);
     }
 
+    #[cfg(test)]
     pub(super) fn accepts_tcp_bootstrap(
         &self,
         route: crate::ice_tcp::FlowRoute,
         packet: &[u8],
     ) -> bool {
         let Some(aliases) = &self.ice_aliases else {
-            return cfg!(test) && route.connection.is_none();
+            return route.connection.is_none();
         };
         aliases
             .resolve_addressed(0, 0, packet)

@@ -42,12 +42,9 @@ struct Binding {
 
 impl Binding {
     fn new(target: Target) -> Option<Self> {
-        let capacity = const {
-            std::num::NonZeroUsize::new(crate::socket_ingress::UDP_INPUT_CAPACITY).unwrap()
-        };
         Some(Self {
             target,
-            ingress: SocketAddress::prepare(capacity).ok()?,
+            ingress: SocketAddress::prepare(crate::participant::owner::INPUT_CAPACITY).ok()?,
         })
     }
 

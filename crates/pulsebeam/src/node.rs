@@ -895,13 +895,10 @@ impl NodeBuilder {
         if self.tcp_only {
             candidates.clear();
         }
-        let (mut tcp_items, mut tcp_capacity) = (0, 0);
         tcp_service = match tcp_config {
             IceTcpConfig::Disabled => None,
             IceTcpConfig::Passive { bind, limits } => {
                 limits.validate(shard_count)?;
-                tcp_items = (usize::from(u16::MAX) / limits.max_frame_bytes).min(8);
-                tcp_capacity = limits.inbox_capacity;
                 let (service, bound) = crate::ice_tcp::Service::start(
                     bind,
                     advertised_addrs.clone(),
@@ -1013,7 +1010,6 @@ impl NodeBuilder {
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
-            let shard_ice_aliases = ice_aliases.clone();
             let quic = if let Some(tls) = &quic_tls {
                 let capacity = const { NonZeroUsize::new(crate::socket_ingress::UDP_INPUT_CAPACITY).unwrap() };
                 let address = crate::socket_ingress::SocketAddress::prepare(capacity)?;
@@ -1094,14 +1090,13 @@ impl NodeBuilder {
             };
 
             let launch =
-                move |startup: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
+                move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let worker = pulsebeam_runtime::rt::current_worker()
                         .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
                     let media = WorkerMedia::current()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
                         max_gso_segments,
-                        tcp_items,
                         shard_command_rx,
                         update_reader,
                         fabric_owner_rx,
@@ -1115,7 +1110,6 @@ impl NodeBuilder {
                         clock_rx,
                         media,
                     );
-                    shard.set_ice_aliases(shard_ice_aliases);
                     if let Some(native) = native {
                         shard.enable_quic(native);
                     }
@@ -1125,7 +1119,6 @@ impl NodeBuilder {
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
                     if let Some(output) = socket_output {
-                        shard.attach_socket_scope(startup, tcp_capacity)?;
                         shard.attach_socket(output, rtc_registrar, worker);
                     }
                     let _ = publish_worker.send(worker);

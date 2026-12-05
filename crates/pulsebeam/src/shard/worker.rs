@@ -58,7 +58,6 @@ pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
 pub(crate) const SHARD_PIPELINE_BUDGET: usize = 512;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
-pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
 
 /// How often a shard hands its metrics to the control plane.
 ///
@@ -331,8 +330,6 @@ pub(crate) struct ShardWorker {
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
-    socket_scope: Option<pulsebeam_runtime::rt::IngressScope<crate::socket_ingress::SocketInput>>,
-    tcp_items: usize,
     command_rx: mailbox::Receiver<ShardCommand>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
     clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
@@ -434,7 +431,6 @@ impl ShardWorker {
     pub(crate) fn new(
         shard_id: ShardId,
         max_gso_segments: usize,
-        tcp_items: usize,
         command_rx: mailbox::Receiver<ShardCommand>,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
@@ -466,8 +462,6 @@ impl ShardWorker {
             media_feedback: core.media_feedback_port().clone(),
             core,
             quic: None,
-            socket_scope: None,
-            tcp_items,
             command_rx,
             fabric_owner,
             clock_rx,
@@ -485,24 +479,6 @@ impl ShardWorker {
                 .unwrap_or_else(Instant::now),
             last_busy: Duration::ZERO,
         }
-    }
-
-    pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
-        self.core.set_ice_aliases(aliases);
-    }
-
-    pub(crate) fn attach_socket_scope(
-        &mut self,
-        startup: &mut pulsebeam_runtime::rt::WorkerStartup<'_>,
-        tcp_capacity: usize,
-    ) -> std::io::Result<()> {
-        let capacity = SHARD_UDP_BATCH_BUDGET
-            .checked_add(tcp_capacity)
-            .and_then(std::num::NonZeroUsize::new)
-            .ok_or_else(|| std::io::Error::other("socket ingress capacity overflow"))?;
-        let scope = pulsebeam_runtime::rt::IngressScope::attach(startup, capacity)?;
-        self.socket_scope = Some(scope);
-        Ok(())
     }
 
     pub(crate) fn attach_socket(
@@ -586,12 +562,6 @@ impl ShardWorker {
                 if let Some(quic) = &mut self.quic { quic.ready().await; }
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
-            true = async {
-                match &mut self.socket_scope {
-                    Some(scope) => scope.readable().await,
-                    None => false,
-                }
-            }, if self.socket_scope.is_some() => {}
             true = self.frame_rx.readable() => {}
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
@@ -682,20 +652,6 @@ impl ShardWorker {
                         .as_mut()
                         .is_some_and(|quic| quic.native_ready(connection_id)) => {}
                 cmd => {
-                    if let ShardCommand::MaterializeParticipant {
-                        ingress: Some(ingress),
-                        ..
-                    } = &cmd
-                        && self
-                            .socket_scope
-                            .as_ref()
-                            .is_none_or(|scope| scope.install(ingress).is_err())
-                    {
-                        if let ShardCommand::MaterializeParticipant { ack, .. } = cmd {
-                            let _ = ack.send(false);
-                        }
-                        continue;
-                    }
                     let _ = self.core.on_command(cmd);
                 }
             }
@@ -755,43 +711,6 @@ impl ShardWorker {
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
         }
-        if let Some(scope) = &mut self.socket_scope {
-            use crate::socket_ingress::SocketInput;
-            use pulsebeam_runtime::rt::IngressRead;
-            let mut processed = 0;
-            let mut tcp_items = 0;
-            for _ in 0..SHARD_UDP_BATCH_BUDGET {
-                match scope.try_take() {
-                    IngressRead::Empty => break,
-                    IngressRead::Revoked => {}
-                    IngressRead::Ready(recipient, SocketInput::Tcp(event)) => {
-                        if event.route().recipient == Some(recipient) {
-                            self.core.on_tcp_ingress(event);
-                        }
-                        tcp_items += 1;
-                    }
-                    IngressRead::Ready(
-                        recipient,
-                        SocketInput::Rtc {
-                            target,
-                            batch,
-                            socket,
-                        },
-                    ) => {
-                        self.core.on_socket_rtc(recipient, target, batch, socket);
-                    }
-                    IngressRead::Ready(_, SocketInput::Native { .. }) => {}
-                }
-                processed += 1;
-                if tcp_items > 0 && tcp_items >= self.tcp_items {
-                    break;
-                }
-            }
-            if processed == SHARD_UDP_BATCH_BUDGET || tcp_items > 0 && tcp_items >= self.tcp_items {
-                self.tick_budget_hit("socket_ingress");
-            }
-        }
-
         self.core.drain_worker_fabric_readiness(now);
         self.core.poll_registered_rtc();
         if self

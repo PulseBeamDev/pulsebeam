@@ -12,9 +12,9 @@ use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net,
     rt::{
-        PendingUdpDrain, PreparedUdpWrite, ResidentReceiver, ResidentSender, RunnableIo,
-        RunnableJoin, RunnablePorts, RunnableRegistrar, RunnableRegistration, RunnableService,
-        UdpDrainObserver, UdpWritePort,
+        IngressInbox, IngressRead, PendingUdpDrain, PreparedUdpWrite, Recipient, ResidentReceiver,
+        ResidentSender, RunnableIo, RunnableJoin, RunnablePorts, RunnableRegistrar,
+        RunnableRegistration, RunnableService, UdpDrainObserver, UdpWritePort,
     },
     sync::{CancellationToken, oneshot},
     time::Instant,
@@ -22,7 +22,8 @@ use pulsebeam_runtime::{
 
 use crate::{
     clock::reference::{ShardClock, Snapshot},
-    ice_tcp::{FlowRoute, PreparedTcpWrite, WriterRetirement},
+    ice_aliases::{Addressed, Target},
+    ice_tcp::{FlowRoute, PreparedTcpWrite, TcpIngress, WriterRetirement},
     participant::{
         Connection, ConnectionTurn, OwnedRtpAdmission, ParticipantInput,
         batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
@@ -32,6 +33,7 @@ use crate::{
         media_authority::{MediaAuthority, RtpWritePermission},
         transport::{PreparedHandoff, RtcIngress, RtcWriteResult, UdpHandoff},
     },
+    socket_ingress::{SocketAddress, SocketInput},
 };
 
 pub(crate) mod sources;
@@ -241,6 +243,7 @@ pub(crate) struct RtcNotice {
     pub(crate) downshifts: Vec<WanDownshiftResult>,
     pub(crate) data: Vec<RtcDataResult>,
     pub(crate) retry_media: bool,
+    pub(crate) tcp_write_completed: bool,
     pub(crate) terminal: bool,
 }
 
@@ -291,13 +294,12 @@ struct ResidentUdp {
 
 pub(crate) struct RtcLink {
     pub(crate) resident_id: usize,
-    ingress: ResidentSender<RtcIngress>,
+    ingress: SocketAddress,
     control: ResidentSender<RtcControl>,
-    writes: mailbox::Sender<RtcWriteResult>,
     active_tcp: SharedWrite<TrackedTcpWrite>,
     active_udp: SharedWrite<TrackedUdpWrite>,
     stop: CancellationToken,
-    writers: Vec<WriterRetirement>,
+    writers: SharedWrite<Vec<WriterRetirement>>,
 }
 
 pub(crate) struct RtcStart {
@@ -321,6 +323,7 @@ impl RtcStart {
 
 pub(crate) struct RtcRegistration {
     pub(crate) who: ParticipantBinding,
+    pub(crate) ingress: Addressed,
     pub(crate) clock: Option<Snapshot>,
     pub(crate) output: mailbox::Sender<RtcMessage>,
     pub(crate) udp_port: Option<UdpWritePort<Handoff>>,
@@ -333,18 +336,19 @@ impl RtcLink {
         reserved: &mut Option<pulsebeam_runtime::rt::ResidentReservation>,
         RtcRegistration {
             who,
+            ingress: Addressed { target, port },
             clock,
             output,
             udp_port,
         }: RtcRegistration,
         take: impl FnOnce() -> Option<(Connection, MediaAuthority)>,
     ) -> io::Result<(Self, RtcStart, MediaAuthority)> {
+        debug_assert_eq!(target.connection, who.connection_id);
         let (activate, activation) = oneshot::channel();
-        let ports = RunnablePorts::new(NonZeroUsize::new(3).unwrap());
-        let (ingress, inbox) = ports.mailbox(INPUT_CAPACITY)?;
+        // One registered producer for control and one for the movable UDP writer.
+        let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
         let (control, commands) = ports.mailbox(INPUT_CAPACITY)?;
-        // RTC offers at most one protected handoff at a time.
-        let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
+        let writers = SharedWrite::default();
         let stop = CancellationToken::new();
         let active_tcp = SharedWrite::default();
         let active_udp = SharedWrite::default();
@@ -359,55 +363,55 @@ impl RtcLink {
         if reserved.is_none() {
             *reserved = Some(registrar.reserve(worker)?);
         }
-        let (registration, (authority, writers)) =
-            registrar.try_register_reserved(reserved, || {
-                let (connection, authority) = take()
-                    .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
-                let writers = connection.tcp_writers();
-                Ok((
-                    RtcOwner {
-                        connection,
-                        activation: Some(activation),
-                        ports,
-                        inbox,
-                        commands,
-                        write_results,
-                        active_tcp: active_tcp.clone(),
-                        output,
-                        sending: None,
-                        media_deferred: false,
-                        media_unblocked: false,
-                        who,
-                        udp: ResidentUdp {
-                            port: udp_port,
-                            active: active_udp.clone(),
-                            packets: OwnedPacketQueue::with_capacity(1),
-                            arena: Some(Box::new(GsoSendBatch::with_reserved_bytes(
-                                net::MAX_UDP_PAYLOAD_SIZE,
-                            ))),
-                            turn: None,
-                            receipt: None,
-                            handoff: None,
-                            #[cfg(feature = "sim")]
-                            held_receipt: None,
-                        },
-                        authority: authority.clone(),
-                        stop: stop.clone(),
-                        permissions: HashMap::new(),
-
-                        clock: clock.map(ShardClock::new),
-                        stopped: Box::pin(stop.clone().cancelled_owned()),
-                        wake: Some(Instant::now()),
-                        exited: false,
+        let (registration, authority) = registrar.try_register_reserved(reserved, || {
+            let inbox = port.install_inbox()?;
+            let (connection, authority) = take()
+                .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
+            writers.store(Some(connection.tcp_writers().into()));
+            Ok((
+                RtcOwner {
+                    connection,
+                    activation: Some(activation),
+                    ports,
+                    inbox,
+                    target,
+                    commands,
+                    writers: writers.clone(),
+                    active_tcp: active_tcp.clone(),
+                    output,
+                    sending: None,
+                    media_deferred: false,
+                    media_unblocked: false,
+                    who,
+                    udp: ResidentUdp {
+                        port: udp_port,
+                        active: active_udp.clone(),
+                        packets: OwnedPacketQueue::with_capacity(1),
+                        arena: Some(Box::new(GsoSendBatch::with_reserved_bytes(
+                            net::MAX_UDP_PAYLOAD_SIZE,
+                        ))),
+                        turn: None,
+                        receipt: None,
+                        handoff: None,
+                        #[cfg(feature = "sim")]
+                        held_receipt: None,
                     },
-                    (authority, writers),
-                ))
-            })?;
+                    authority: authority.clone(),
+                    stop: stop.clone(),
+                    permissions: HashMap::new(),
+
+                    clock: clock.map(ShardClock::new),
+                    stopped: Box::pin(stop.clone().cancelled_owned()),
+                    wake: Some(Instant::now()),
+                    exited: false,
+                },
+                authority,
+            ))
+        })?;
         Ok((
             Self {
-                ingress,
+                ingress: port,
                 control,
-                writes,
                 active_tcp,
                 active_udp,
                 stop,
@@ -420,33 +424,6 @@ impl RtcLink {
             },
             authority,
         ))
-    }
-
-    pub(crate) fn ingress(&mut self, input: RtcIngress) -> bool {
-        if let RtcIngress::Write(result) = input {
-            let accepted = self.writes.try_send(result).is_ok();
-            if !accepted {
-                self.stop();
-            }
-            return accepted;
-        }
-        let discardable = matches!(&input, RtcIngress::Udp { .. } | RtcIngress::AdoptTcp { .. });
-        let retirement = match &input {
-            RtcIngress::AdoptTcp { flow, .. } => Some(flow.retirement()),
-            _ => None,
-        };
-        if self.ingress.try_send(input).is_ok() {
-            if let Some(retirement) = retirement {
-                self.writers.retain(|writer| !writer.is_retired());
-                self.writers.push(retirement);
-            }
-            true
-        } else {
-            if !discardable {
-                self.stop();
-            }
-            false
-        }
     }
 
     pub(crate) fn send(&self, control: RtcControl) -> bool {
@@ -496,16 +473,22 @@ impl RtcLink {
         if let Some(write) = self.active_udp() {
             write.drain.request_cutoff();
         }
-        self.ingress.close();
+        self.ingress.withdraw();
         self.control.close();
-        self.writes.close();
-        for writer in &self.writers {
-            writer.cancel();
+        if let Some(writers) = self.writers.load().as_deref() {
+            for writer in writers {
+                writer.cancel();
+            }
         }
     }
 
-    pub(crate) fn writer(&self) -> Option<&WriterRetirement> {
-        self.writers.iter().find(|writer| !writer.is_retired())
+    pub(crate) fn writer(&self) -> Option<WriterRetirement> {
+        self.writers
+            .load()
+            .as_deref()?
+            .iter()
+            .find(|writer| !writer.is_retired())
+            .cloned()
     }
 }
 
@@ -513,9 +496,10 @@ struct RtcOwner {
     connection: Connection,
     activation: Option<oneshot::Receiver<()>>,
     ports: RunnablePorts,
-    inbox: ResidentReceiver<RtcIngress>,
+    inbox: IngressInbox<SocketInput>,
+    target: Target,
     commands: ResidentReceiver<RtcControl>,
-    write_results: mailbox::Receiver<RtcWriteResult>,
+    writers: SharedWrite<Vec<WriterRetirement>>,
     active_tcp: SharedWrite<TrackedTcpWrite>,
     output: mailbox::Sender<RtcMessage>,
     sending: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
@@ -844,10 +828,11 @@ impl RtcOwner {
             }))
     }
 
-    fn settle_tcp(&mut self, result: RtcWriteResult) -> bool {
-        let RtcWriteResult::Tcp { route, completion } = result else {
-            return false;
-        };
+    fn settle_tcp(
+        &mut self,
+        route: FlowRoute,
+        completion: net::tcp::WriteCompletion<Handoff>,
+    ) -> bool {
         if !self
             .active_tcp
             .load()
@@ -859,6 +844,84 @@ impl RtcOwner {
         self.active_tcp.store(None);
         self.connection
             .accept_ingress(RtcIngress::Write(RtcWriteResult::Tcp { route, completion }))
+    }
+
+    fn accept_socket(&mut self, recipient: Recipient, input: SocketInput) -> bool {
+        match input {
+            SocketInput::Rtc {
+                target,
+                batch,
+                socket,
+            } if target == self.target => {
+                if socket != target.address.shard() {
+                    metrics::counter!("shard_ingress_forwarded").increment(1);
+                    #[cfg(feature = "sim")]
+                    crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
+                }
+                self.connection.accept_ingress(RtcIngress::Udp {
+                    destination: target.address,
+                    batch,
+                    source_shard: socket,
+                });
+            }
+            SocketInput::Tcp(event) => {
+                let route = event.route();
+                if route.address != self.target.address
+                    || route.connection != Some(self.target.connection)
+                    || route.recipient != Some(recipient)
+                {
+                    if let TcpIngress::Adopt { reply, .. } = event {
+                        let _ = reply.send(false);
+                    }
+                    return false;
+                }
+                match event {
+                    TcpIngress::Adopt {
+                        ref first_stun,
+                        reply,
+                        ..
+                    } if first_stun.route != route => {
+                        let _ = reply.send(false);
+                    }
+                    TcpIngress::Adopt { ref flow, .. } => {
+                        let mut writers: Vec<_> = self
+                            .writers
+                            .load()
+                            .iter()
+                            .flat_map(|writers| writers.iter())
+                            .filter(|writer| !writer.is_retired())
+                            .cloned()
+                            .collect();
+                        writers.push(flow.retirement());
+                        // Publish before checking stop: a concurrent cutoff either sees this
+                        // writer, or adoption sees the cutoff and drops the flow without an ack.
+                        self.writers.store(Some(writers.into()));
+                        if !self.stop.is_cancelled() {
+                            self.connection.accept_ingress(event.into());
+                        }
+                    }
+                    TcpIngress::Frame(_) => {
+                        self.connection.accept_ingress(event.into());
+                    }
+                    TcpIngress::WriteCompleted { completion, .. } => {
+                        return self.settle_tcp(route, completion);
+                    }
+                    TcpIngress::Closed { completions, .. } => {
+                        let mut settled = false;
+                        for completion in completions {
+                            settled |= self.settle_tcp(route, completion);
+                        }
+                        self.connection.accept_ingress(RtcIngress::TcpClosed {
+                            route,
+                            completions: Vec::new(),
+                        });
+                        return settled;
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
     }
 }
 
@@ -888,26 +951,17 @@ impl RunnableService for RtcOwner {
             }
             self.sending = None;
         }
-        let write_ready = std::pin::pin!(self.write_results.readable()).poll(cx);
-        let completed_write = self
-            .write_results
-            .try_recv()
-            .ok()
-            .is_some_and(|result| self.settle_tcp(result));
         let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
+        // Withdrawing the socket alias does not stop the resident; cutoff does.
         let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
         if !completed_udp
-            && !completed_write
             && control_ready.is_pending()
-            && network_ready.is_pending()
+            && !matches!(network_ready, Poll::Ready(true))
             && io.poll_deadline(cx, self.wake).is_pending()
         {
             return Poll::Pending;
         }
-        if matches!(control_ready, Poll::Ready(false))
-            || matches!(network_ready, Poll::Ready(false))
-            || matches!(write_ready, Poll::Ready(false))
-        {
+        if matches!(control_ready, Poll::Ready(false)) {
             return Poll::Ready(Ok(()));
         }
         let mut batch = RtcNotice {
@@ -919,6 +973,7 @@ impl RunnableService for RtcOwner {
             downshifts: Vec::new(),
             data: Vec::new(),
             retry_media: false,
+            tcp_write_completed: false,
             terminal: false,
         };
         for _ in 0..INPUT_BUDGET {
@@ -1152,11 +1207,13 @@ impl RunnableService for RtcOwner {
             }
         }
         for _ in 0..INPUT_BUDGET {
-            let Ok(entry) = self.inbox.try_recv() else {
-                break;
-            };
-            let (input, _admission) = entry.into_parts();
-            self.connection.accept_ingress(input);
+            match self.inbox.try_take() {
+                IngressRead::Empty => break,
+                IngressRead::Revoked => {}
+                IngressRead::Ready(recipient, input) => {
+                    batch.tcp_write_completed |= self.accept_socket(recipient, input);
+                }
+            }
         }
         let now = Instant::now();
         let mut sink = batch.events.participant_sink(batch.who);
@@ -1190,13 +1247,14 @@ impl RunnableService for RtcOwner {
         {
             self.wake = Some(Instant::now());
         }
-        self.media_unblocked |= completed_write && self.media_deferred;
+        self.media_unblocked |= batch.tcp_write_completed && self.media_deferred;
         batch.retry_media = std::mem::take(&mut self.media_unblocked) && self.media_deferred;
         if batch.retry_media {
             self.media_deferred = false;
         }
         if self.exited
             || batch.retry_media
+            || batch.tcp_write_completed
             || batch.admission.is_some()
             || !batch.rtp.is_empty()
             || !batch.bindings.is_empty()

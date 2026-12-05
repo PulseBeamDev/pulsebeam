@@ -282,6 +282,17 @@ pub struct IngressInbox<T: Send + 'static> {
 }
 
 impl<T: Send + 'static> IngressInbox<T> {
+    pub async fn readable(&mut self) -> bool {
+        self.inbox.readable().await
+    }
+
+    /// Consume one envelope, applying the same projection fence as `recv`.
+    pub fn try_take(&mut self) -> IngressRead<T> {
+        self.inbox
+            .try_recv()
+            .map_or(IngressRead::Empty, |entry| entry.read(self.address.key()))
+    }
+
     pub async fn recv(&mut self) -> Option<IngressRead<T>> {
         self.inbox
             .recv()
@@ -452,25 +463,30 @@ mod tests {
         let next = WorkerLocal::new(1);
         let address = IngressAddress::prepare(NonZeroUsize::MIN).unwrap();
         let mut inbox = first.with(|| address.install_inbox()).unwrap();
-        let read = |inbox: &mut IngressInbox<_>| {
-            pin!(inbox.recv()).poll(&mut Context::from_waker(Waker::noop()))
+        let readable = |inbox: &mut IngressInbox<_>| {
+            pin!(inbox.readable()).poll(&mut Context::from_waker(Waker::noop()))
         };
+        assert_eq!(first.with(|| readable(&mut inbox)), Poll::Pending);
 
         first.with(|| address.offer(1)).unwrap();
         assert!(matches!(
             next.with(|| address.offer(2)),
             Err(OfferError::Full(2))
         ));
+        assert_eq!(next.with(|| readable(&mut inbox)), Poll::Ready(true));
         assert_eq!(
-            next.with(|| read(&mut inbox)),
-            Poll::Ready(Some(IngressRead::Ready(address.key(), 1)))
+            next.with(|| inbox.try_take()),
+            IngressRead::Ready(address.key(), 1)
         );
         assert!(next.with(|| address.install_inbox()).is_err());
+        let terminal = address.terminal().unwrap();
         next.with(|| address.offer(3)).unwrap();
         address.withdraw();
+        assert_eq!(next.with(|| inbox.try_take()), IngressRead::Revoked);
+        terminal.try_progress(5).unwrap();
         assert_eq!(
-            next.with(|| read(&mut inbox)),
-            Poll::Ready(Some(IngressRead::Revoked))
+            next.with(|| inbox.try_take()),
+            IngressRead::Ready(address.key(), 5)
         );
         assert!(matches!(
             first.with(|| address.offer(4)),

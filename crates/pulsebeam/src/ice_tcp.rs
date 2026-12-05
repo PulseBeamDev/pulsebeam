@@ -250,6 +250,11 @@ impl WriterRetirementWake {
 }
 
 impl TcpFlow {
+    #[cfg(test)]
+    pub(crate) fn fixture_retired(&self) -> CancellationToken {
+        self.retired.clone()
+    }
+
     pub(crate) fn retirement(&self) -> WriterRetirement {
         WriterRetirement {
             cancel: self.cancel.clone(),

@@ -22,7 +22,7 @@ use crate::{
         data_fabric::{self, PublisherCommit, PublisherPreparation, PublisherSettlement},
         event::ReadyRtpReceiver,
         media_authority::{MediaAuthority, PublisherOutputAuthority, RtpWritePermission},
-        transport::{RtcIngress, RtcWriteResult, UdpHandoff},
+        transport::UdpHandoff,
     },
     shard::{
         dirty::DirtyTracker,
@@ -48,7 +48,13 @@ use crate::participant::owner::{
     },
 };
 #[cfg(test)]
-use crate::{participant::batcher::GsoSendBatch, shard::timer::TimerWheel};
+use crate::{
+    participant::{
+        batcher::GsoSendBatch,
+        transport::{RtcIngress, RtcWriteResult},
+    },
+    shard::timer::TimerWheel,
+};
 
 const PARTICIPANT_CAPACITY_HINT: usize = 64;
 const RTC_NOTICE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
@@ -129,7 +135,7 @@ pub(super) struct InlineRtcRetirement {
 
 struct PendingRtcInstall {
     transport: NodeTransportAddress,
-    ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
+    ingress: Option<crate::socket_ingress::SocketAddress>,
     config: ConnectionConfig,
     installed:
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
@@ -309,11 +315,12 @@ impl RegisteredRtc {
                 .is_some_and(MediaAuthority::authorizes_now)
     }
 
-    fn active_writer(&self) -> Option<&crate::ice_tcp::WriterRetirement> {
+    fn active_writer(&self) -> Option<crate::ice_tcp::WriterRetirement> {
         self.link.writer().or_else(|| {
             self.dependent_writers
                 .iter()
                 .find(|writer| !writer.is_retired())
+                .cloned()
         })
     }
 }
@@ -365,6 +372,7 @@ struct RtcNotices {
     downshifts: Vec<(ParticipantHandle, WanDownshiftResult)>,
     data: Vec<(ParticipantHandle, RtcDataResult)>,
     retry_media: Vec<ParticipantHandle>,
+    tcp_write_completed: Vec<ParticipantHandle>,
 }
 
 impl RegisteredRtcPath {
@@ -419,6 +427,9 @@ impl RegisteredRtcPath {
                     }
                     if batch.retry_media {
                         ready.retry_media.push(who.handle);
+                    }
+                    if batch.tcp_write_completed {
+                        ready.tcp_write_completed.push(who.handle);
                     }
                 }
                 RtcMessage::Notice(_) => {}
@@ -589,7 +600,7 @@ impl RegisteredRtcPath {
             }), if retiring_udp.is_some() => true,
             ready = self.output.readable() => ready,
             () = std::future::poll_fn(|cx| {
-                self.writer_wake.poll(cx, retiring_writer)
+                self.writer_wake.poll(cx, retiring_writer.as_ref())
             }), if retiring_writer.is_some() => true,
         }
     }
@@ -656,6 +667,7 @@ impl ShardCore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
         self.execution.registry.set_ice_aliases(aliases);
     }
@@ -1731,17 +1743,6 @@ impl ShardCore {
         }
     }
 
-    pub(super) fn on_socket_rtc(
-        &mut self,
-        recipient: pulsebeam_runtime::rt::Recipient,
-        target: crate::ice_aliases::Target,
-        batch: net::RecvPacketBatch,
-        socket: crate::id::ShardId,
-    ) {
-        self.execution
-            .on_owned_udp_batch(batch, target, recipient, socket);
-    }
-
     fn record_wan_capture_age(
         clock: Option<&crate::clock::reference::ShardClock>,
         capture: pulsebeam_clock::deadline::Timing,
@@ -1771,6 +1772,7 @@ impl ShardCore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
         use crate::ice_tcp::TcpIngress;
         let route = event.route();
@@ -1809,28 +1811,8 @@ impl ShardCore {
             TcpIngress::Closed {
                 mut completions, ..
             } => {
-                let registered = self
-                    .execution
-                    .registry
-                    .resolve_transport(route.address)
-                    .is_some_and(|handle| {
-                        self.execution
-                            .registered_rtc_path
-                            .as_ref()
-                            .is_some_and(|path| path.owners.contains_key(handle))
-                    });
-                completions.retain(|completion| {
-                    let exact = self.execution.finish_tcp_write(route, completion.ticket);
-                    if exact && registered {
-                        self.execution.dispatch_rtc_ingress(RtcIngress::Write(
-                            RtcWriteResult::Tcp {
-                                route,
-                                completion: *completion,
-                            },
-                        ));
-                    }
-                    exact && !registered
-                });
+                completions
+                    .retain(|completion| self.execution.finish_tcp_write(route, completion.ticket));
                 self.execution
                     .dispatch_rtc_ingress(RtcIngress::TcpClosed { route, completions });
             }
@@ -2163,6 +2145,14 @@ impl ShardExecution {
         for (destination, admission) in ready.admissions {
             self.settle_registered_rtp_admission(destination, admission);
         }
+        for destination in ready.tcp_write_completed {
+            if let Some(branch) = self
+                .registered_whep(destination)
+                .and_then(|whep| whep.branch)
+            {
+                self.queue_registered_rtp_offer(destination, branch, Instant::now());
+            }
+        }
         for destination in ready.retry_media {
             if let Some(owner) = self
                 .registered_rtc_path
@@ -2330,35 +2320,16 @@ impl ShardExecution {
         }
     }
 
+    #[cfg(test)]
     fn finish_tcp_write(&mut self, route: crate::ice_tcp::FlowRoute, ticket: Handoff) -> bool {
-        if route.address != ticket.destination {
-            return false;
+        let exact = self
+            .tcp_writes
+            .get(&ticket.destination)
+            .is_some_and(|active| active.route == route && active.ticket == ticket);
+        if exact {
+            self.tcp_writes.remove(&ticket.destination);
         }
-        if let Some(owner) = self
-            .registry
-            .resolve_transport(route.address)
-            .and_then(|handle| self.registered_rtc_path.as_ref()?.owners.get(handle))
-        {
-            return owner
-                .link
-                .active_tcp()
-                .is_some_and(|active| active.route == route && active.ticket == ticket);
-        }
-        #[cfg(test)]
-        {
-            let exact = self
-                .tcp_writes
-                .get(&ticket.destination)
-                .is_some_and(|active| active.route == route && active.ticket == ticket);
-            if exact {
-                self.tcp_writes.remove(&ticket.destination);
-            }
-            exact
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        exact
     }
 
     pub(super) fn fence_udp_writes(&mut self) {
@@ -6990,46 +6961,14 @@ impl ShardExecution {
             .is_some_and(|p| p.fabric_io_authorized())
     }
 
-    fn on_owned_udp_batch(
-        &mut self,
-        batch: net::RecvPacketBatch,
-        target: crate::ice_aliases::Target,
-        recipient: pulsebeam_runtime::rt::Recipient,
-        source_shard: crate::id::ShardId,
-    ) {
-        if !self.registry.resolves_addressed_rtc(target, recipient) {
-            return;
-        }
-        if source_shard != self.shard_id {
-            metrics::counter!("shard_ingress_forwarded").increment(1);
-            #[cfg(feature = "sim")]
-            crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
-        }
-        self.dispatch_rtc_ingress(RtcIngress::Udp {
-            destination: target.address,
-            batch,
-            source_shard,
-        });
-    }
-
+    #[cfg(test)]
     fn dispatch_rtc_ingress(&mut self, input: RtcIngress) {
         let during_submission = matches!(&input, RtcIngress::Write(RtcWriteResult::Udp { .. }));
-        let write_completed = matches!(&input, RtcIngress::Write(_));
         let destination = input.destination();
         debug_assert_eq!(destination.shard(), self.shard_id);
         let Some(key) = self.registry.resolve_transport(destination) else {
             return;
         };
-        if let Some(owner) = self.registered_rtc(key) {
-            if !owner.ingress(input) {
-                record_routing_drop("transport", "rtc_owner", "local");
-            } else if write_completed
-                && let Some(branch) = self.registered_whep(key).and_then(|whep| whep.branch)
-            {
-                self.queue_registered_rtp_offer(key, branch, Instant::now());
-            }
-            return;
-        }
         let Some(participant) = self.registry.resolve_mut(key) else {
             record_routing_drop("transport", "runtime", "local");
             return;
@@ -7355,7 +7294,7 @@ impl ShardExecution {
                 }
                 let pending = PendingRtcInstall {
                     transport,
-                    ingress_key: ingress.map(|ingress| ingress.key()),
+                    ingress,
                     config: *config,
                     installed,
                 };
@@ -7509,11 +7448,7 @@ impl ShardExecution {
         packet: crate::participant::reverse::ReversePacket,
         now: Instant,
     ) {
-        if !self
-            .runtime
-            .routes
-            .accept_reverse(address, packet, now)
-        {
+        if !self.runtime.routes.accept_reverse(address, packet, now) {
             return;
         }
         let Some(action) = self.runtime.routes.resolve(address) else {
@@ -7548,23 +7483,24 @@ impl ShardExecution {
     fn admit_rtc(&mut self, pending: PendingRtcInstall) -> bool {
         let PendingRtcInstall {
             transport,
-            ingress_key,
+            ingress,
             mut config,
             installed,
         } = pending;
         #[cfg(test)]
         if self.registered_rtc_path.is_none() {
             let candidate = config.connection_id;
-            let accepted = self.add_bound_participant(transport, config, ingress_key);
+            let accepted =
+                self.add_bound_participant(transport, config, ingress.map(|port| port.key()));
             if accepted && let Some(installed) = installed {
                 let _ = installed.send((candidate, transport, None));
             }
             return accepted;
         }
-        let Some(path) = &mut self.registered_rtc_path else {
+        let (Some(path), Some(port)) = (&mut self.registered_rtc_path, ingress) else {
             return false;
         };
-        let Some(who) = self.registry.reserve_rtc(&config, transport, ingress_key) else {
+        let Some(who) = self.registry.reserve_rtc(&config, transport) else {
             return false;
         };
         let mut slot = config.residence.take();
@@ -7581,6 +7517,13 @@ impl ShardExecution {
             &mut slot,
             RtcRegistration {
                 who,
+                ingress: crate::ice_aliases::Addressed {
+                    target: crate::ice_aliases::Target {
+                        address: transport,
+                        connection: who.connection_id,
+                    },
+                    port,
+                },
                 clock,
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
@@ -8613,12 +8556,21 @@ mod wrong_owner_tests {
             handle,
         };
         let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
+        use crate::socket_ingress::{SocketAddress, SocketInput};
+        let ingress = SocketAddress::prepare(NonZeroUsize::MIN).unwrap();
         let (link, start, authority) = RtcLink::register(
             &path.registrar,
             path.worker,
             &mut None,
             RtcRegistration {
                 who,
+                ingress: crate::ice_aliases::Addressed {
+                    target: crate::ice_aliases::Target {
+                        address,
+                        connection: previous,
+                    },
+                    port: ingress.clone(),
+                },
                 clock: None,
                 output: path.to_shard.clone(),
                 udp_port: path.udp_port.clone(),
@@ -8632,6 +8584,31 @@ mod wrong_owner_tests {
         let (join, started) = start.confirm().await;
         started.unwrap();
         path.joins.track(who, join);
+
+        // The RTC service acknowledges adoption directly, while this shard is not polled.
+        use crate::ice_tcp::{TcpIngress, TcpPacket, fixture};
+        let (mut flow, _outbound) = fixture(address, source, "127.0.0.1:5001".parse().unwrap(), 1);
+        let tcp_retired = flow.fixture_retired();
+        let tcp_writer = flow.retirement();
+        flow.route.connection = Some(previous);
+        flow.route.recipient = Some(ingress.key());
+        let route = flow.route;
+        let (reply, adopted) = oneshot::channel();
+        assert!(
+            ingress
+                .offer(SocketInput::Tcp(TcpIngress::Adopt {
+                    flow,
+                    first_stun: TcpPacket::fixture(route, &[]),
+                    reply,
+                }))
+                .is_ok()
+        );
+        assert_eq!(
+            pulsebeam_runtime::time::timeout(std::time::Duration::from_secs(1), adopted)
+                .await
+                .unwrap(),
+            Ok(true),
+        );
         let permit = Handoff {
             destination: address,
             branch: crate::shard::router::FabricLocalBranch::for_repair(
@@ -8709,7 +8686,9 @@ mod wrong_owner_tests {
         let (applied, mut installed) = oneshot::channel();
         core.on_command(ShardCommand::MaterializeParticipant {
             transport: next_address,
-            ingress: None,
+            ingress: Some(
+                crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap(),
+            ),
             config: Box::new(config(next)),
             defer_install: true,
             ack,
@@ -8727,6 +8706,14 @@ mod wrong_owner_tests {
         let mut cutoff = writer.stage_cutoff(1);
         writer.publish();
         assert_eq!(core.apply_updates(1), 1);
+        assert!(ingress.is_retired());
+        assert!(matches!(
+            ingress.offer(SocketInput::Tcp(TcpIngress::Frame(TcpPacket::fixture(
+                route,
+                &[]
+            ),))),
+            Err(pulsebeam_runtime::rt::OfferError::Closed(_))
+        ));
         use oneshot::error::TryRecvError;
         assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
@@ -8772,6 +8759,18 @@ mod wrong_owner_tests {
         assert_eq!(drain.submission.accepted, 0);
         assert!(matches!(drain.submission.completions.as_slice(), [done]
             if done.ticket == Some(ticket) && done.outcome == net::UdpOutcome::Cutoff));
+        assert_eq!(core.apply_updates(1), 0);
+        assert!(matches!(cutoff.try_recv(), Err(TryRecvError::Empty)));
+        tcp_retired.cancel();
+        assert!(tcp_writer.is_retired());
+        assert!(
+            pulsebeam_runtime::time::timeout(
+                std::time::Duration::from_secs(5),
+                core.update_readable(),
+            )
+            .await
+            .unwrap()
+        );
         assert_eq!(core.apply_updates(1), 0);
         assert_eq!(cutoff.try_recv(), Ok(()));
         assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
