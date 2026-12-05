@@ -140,7 +140,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         ):
             self.assertNotIn(retired, (app / path).read_text())
 
-    def test_local_publisher_feedback_uses_the_resident_not_shard_updates(self):
+    def test_fabric_owner_work_uses_the_resident_not_shard_updates(self):
         app = CRATES / "pulsebeam" / "src"
         worker = (app / "shard/worker.rs").read_text()
         node = (app / "node.rs").read_text()
@@ -149,9 +149,10 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
         self.assertNotIn("feedback::channel()", node)
-        for feedback in ("LocalFeedback", "local_feedback"):
-            self.assertNotIn(feedback, updates)
+        for owner_work in ("LocalFeedback", "local_feedback", "WorkerMediaInstall", "worker_media_install", "install_worker_media"):
+            self.assertNotIn(owner_work, updates)
         self.assertIn("core.receive_local_feedback(feedback, request.after)", owner)
+        self.assertIn("Operation::WorkerMedia(install) => core.install_worker_media(&install)", owner)
 
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):
         source = CRATES / "pulsebeam" / "src" / "shard"

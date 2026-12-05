@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use indexmap::IndexMap;
 use pulsebeam_fabric::media::target_demand::Advertisement;
 use pulsebeam_runtime::sync::oneshot;
 use vstd::prelude::*;
@@ -15,7 +16,10 @@ use crate::{
     id::ShardId,
     log,
     route::fabric::PublicationSource,
-    route::fabric::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
+    route::fabric::{
+        NetworkDataExpectation, PublisherInterest, PublisherObservation, WorkerMediaBindingId,
+        WorkerMediaInstall, WorkerMediaRetirement,
+    },
     shard::fabric_owner::FabricOwnerSender,
     shard_update::ShardUpdateWriter,
 };
@@ -71,6 +75,11 @@ pub(crate) struct PeerIo {
     pub(super) update_touched: Vec<bool>,
     pending_updates: VecDeque<ShardId>,
     pub(super) update_queued: Vec<bool>,
+    // One pending offer per reserved lifetime per owner. Further demand changes
+    // coalesce here; withdrawal removes the offer before the credit is released.
+    worker_media: Vec<IndexMap<WorkerMediaBindingId, (u64, WorkerMediaInstall)>>,
+    worker_media_owner_lost: Vec<bool>,
+    pub(super) worker_media_ready: bool,
 }
 
 impl PeerIo {
@@ -84,6 +93,9 @@ impl PeerIo {
             update_touched: vec![false; shards],
             pending_updates: VecDeque::new(),
             update_queued: vec![false; shards],
+            worker_media: (0..shards).map(|_| IndexMap::new()).collect(),
+            worker_media_owner_lost: vec![false; shards],
+            worker_media_ready: false,
         }
     }
 
@@ -104,6 +116,63 @@ impl PeerIo {
 
     pub(crate) fn set_fabric_owners(&mut self, owners: Vec<FabricOwnerSender>) {
         self.fabric_owners = owners;
+    }
+
+    pub(super) fn stage_worker_media(&mut self, install: WorkerMediaInstall) {
+        let index = install.shard().index();
+        let Some(writer) = self.updates.get(index) else {
+            pulsebeam_runtime::fatal!("worker-media install must target its exact owner");
+        };
+        self.worker_media[index].insert(install.cutoff().id(), (writer.staged_through(), install));
+    }
+
+    pub(super) fn cancel_worker_media(&mut self, retirement: &WorkerMediaRetirement) {
+        let id = retirement.cutoff.id();
+        for shard in [retirement.binding.origin, retirement.binding.destination] {
+            self.worker_media[shard.index()].swap_remove(&id);
+        }
+    }
+
+    pub(super) fn worker_media_owner_losses(&mut self) -> Vec<ShardId> {
+        let mut lost = Vec::new();
+        for (index, observed) in self.worker_media_owner_lost.iter_mut().enumerate() {
+            if !*observed
+                && (self.updates[index].is_closed()
+                    || self
+                        .fabric_owners
+                        .get(index)
+                        .is_none_or(FabricOwnerSender::is_closed))
+            {
+                *observed = true;
+                lost.push(ShardId::new(index));
+            }
+        }
+        lost
+    }
+
+    pub(super) fn flush_worker_media(&mut self, budget: usize) {
+        self.worker_media_ready = false;
+        for (index, pending) in self.worker_media.iter_mut().enumerate() {
+            let Some(owner) = self.fabric_owners.get(index) else {
+                continue;
+            };
+            if self.worker_media_owner_lost[index] {
+                continue;
+            }
+            let mut consumed = 0;
+            for (after, install) in pending.values().take(budget) {
+                if install.cutoff().is_live()
+                    && owner.try_install_worker_media(*after, install).is_err()
+                {
+                    // Only this owner is backpressured. A closed lane is
+                    // observed separately; it never stands in for a receipt.
+                    break;
+                }
+                consumed += 1;
+            }
+            pending.drain(..consumed);
+            self.worker_media_ready |= consumed == budget && !pending.is_empty();
+        }
     }
 
     pub(super) fn set_transit(

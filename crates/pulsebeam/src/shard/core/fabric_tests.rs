@@ -9,7 +9,8 @@ use crate::{
     id::ShardId,
     route::TransportRoute,
     route::fabric::PublicationSource,
-    shard_update::{ReceiverUpdate, RetireWorkerMedia, WorkerMediaInstall},
+    route::fabric::WorkerMediaInstall,
+    shard_update::{ReceiverUpdate, RetireWorkerMedia},
 };
 
 #[test]

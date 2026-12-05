@@ -8,7 +8,7 @@ use crate::{
     id::ShardId,
     route::fabric::{
         LiveNetworkChild, LiveRelayChange, PublisherAnchor, PublisherInterest,
-        PublisherObservation, PublisherPosition, PublisherSendChange,
+        PublisherObservation, PublisherPosition, PublisherSendChange, WorkerMediaInstall,
         network_repair::{MediaRepairChild, RepairChild},
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
@@ -24,12 +24,17 @@ use super::{
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
 const BUDGET: usize = 32;
 
-pub(crate) struct FabricOwnerSender(mailbox::Sender<Request>, rtc_install::Port);
+pub(crate) struct FabricOwnerSender {
+    mailbox: mailbox::Sender<Request>,
+    rtc: rtc_install::Port,
+    resident: oneshot::Sender<()>,
+}
 
 pub(crate) struct FabricOwnerReceiver {
     mailbox: mailbox::Receiver<Request>,
     waiting: Option<Request>,
     rtc: rtc_install::Resident,
+    _resident: oneshot::Receiver<()>,
 }
 
 pub(crate) enum LocalFeedback {
@@ -91,29 +96,48 @@ enum Operation {
     ),
     RepairUnavailable(crate::route::fabric::network_repair::Interest),
     Feedback(ShardId, LocalFeedback),
+    WorkerMedia(Box<WorkerMediaInstall>),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
     let (sender, mailbox) = mailbox::bounded(CAPACITY);
     let (install, rtc) = rtc_install::rendezvous();
+    let (resident, lifetime) = oneshot::channel();
     (
-        FabricOwnerSender(sender, install),
+        FabricOwnerSender {
+            mailbox: sender,
+            rtc: install,
+            resident,
+        },
         FabricOwnerReceiver {
             mailbox,
             waiting: None,
             rtc,
+            _resident: lifetime,
         },
     )
 }
 
 impl FabricOwnerSender {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.resident.is_closed()
+    }
+
+    pub(crate) fn try_install_worker_media(
+        &self,
+        after: u64,
+        install: &WorkerMediaInstall,
+    ) -> Result<(), mailbox::TrySendError<()>> {
+        self.try_enqueue(after, Operation::WorkerMedia(Box::new(install.clone())))
+    }
+
     pub(crate) fn install_rtc(
         &self,
         request: rtc_install::Request,
         installed: oneshot::Sender<rtc_install::Receipt>,
         deferred: bool,
     ) -> Option<rtc_install::Activation> {
-        self.1.offer(request, installed, deferred)
+        self.rtc.offer(request, installed, deferred)
     }
 
     pub(crate) fn send_feedback(
@@ -122,7 +146,7 @@ impl FabricOwnerSender {
         after: u64,
         feedback: LocalFeedback,
     ) -> FeedbackAdmission {
-        let mailbox = self.0.clone();
+        let mailbox = self.mailbox.clone();
         Box::pin(async move {
             mailbox
                 .send(Request {
@@ -182,7 +206,7 @@ impl FabricOwnerSender {
         after: u64,
         operation: Operation,
     ) -> Result<(), mailbox::TrySendError<()>> {
-        self.0
+        self.mailbox
             .try_send(Request { after, operation })
             .map_err(|error| match error {
                 mailbox::TrySendError::Full(_) => mailbox::TrySendError::Full(()),
@@ -201,7 +225,7 @@ impl FabricOwnerSender {
     }
 
     fn enqueue(&self, after: u64, operation: Operation) -> bool {
-        self.0.try_send(Request { after, operation }).is_ok()
+        self.mailbox.try_send(Request { after, operation }).is_ok()
     }
 
     pub(crate) fn locate_repair(
@@ -264,7 +288,7 @@ impl FabricOwnerSender {
             after,
             operation: Operation::Handoff(handoff),
         };
-        match self.0.try_send(request) {
+        match self.mailbox.try_send(request) {
             Ok(()) => Ok(()),
             Err(mailbox::TrySendError::Full(Request {
                 operation: Operation::Handoff(handoff),
@@ -367,6 +391,15 @@ impl FabricOwnerReceiver {
     }
 
     #[cfg(test)]
+    pub(crate) fn take_worker_media(&mut self) -> Option<(u64, Box<WorkerMediaInstall>)> {
+        let request = self.mailbox.try_recv().ok()?;
+        let Operation::WorkerMedia(install) = request.operation else {
+            panic!("expected worker-media install");
+        };
+        Some((request.after, install))
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_feedback(&mut self) -> Option<(ShardId, u64, LocalFeedback)> {
         let request = self.mailbox.try_recv().ok()?;
         let Operation::Feedback(resident, feedback) = request.operation else {
@@ -381,6 +414,11 @@ impl FabricOwnerReceiver {
                 return false;
             };
             if matches!(&request.operation, Operation::Feedback(resident, _) if core.shard_id() != *resident)
+            {
+                continue;
+            }
+            if matches!(&request.operation, Operation::WorkerMedia(install)
+                if install.shard() != core.shard_id() || !install.cutoff().is_live())
             {
                 continue;
             }
@@ -436,6 +474,7 @@ impl FabricOwnerReceiver {
                 Operation::Feedback(_, feedback) => {
                     core.receive_local_feedback(feedback, request.after);
                 }
+                Operation::WorkerMedia(install) => core.install_worker_media(&install),
             }
         }
         true
@@ -449,9 +488,11 @@ mod tests {
         clock::WallAnchor,
         entity::{ConnectionId, TrackKind},
         id::ShardId,
-        route::fabric::DataPublisher,
-        route::fabric::PublicationSource,
-        shard::worker::SHARD_RECEIVER_UPDATE_BUDGET,
+        route::fabric::{
+            DataPublisher, PublicationSource, WorkerMediaControl, WorkerMediaCutoff,
+            WorkerMediaOwner, WorkerMediaRelation,
+        },
+        shard::worker::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
         shard_update::{ReceiverChange, ReceiverUpdate, new_shard_update},
     };
     use std::{num::NonZeroU64, time::SystemTime};
@@ -490,13 +531,48 @@ mod tests {
                 .collect(),
         );
         writer.publish().unwrap();
-        let mut receipt = sender.publisher_anchor(writer.published_through(), publisher.into());
+        let after = writer.published_through();
+        let binding = WorkerMediaRelation {
+            origin: shard,
+            destination: ShardId::new(1),
+            publication,
+            incarnation: publisher.incarnation,
+        };
+        let install = |cutoff| WorkerMediaInstall::Sender {
+            binding,
+            group: None,
+            control: WorkerMediaControl {
+                cutoff,
+                prepared: pulsebeam_fabric::media::worker::PreparedMediaControl::Unsequenced,
+            },
+        };
+        let live = WorkerMediaCutoff::default();
+        sender
+            .try_install_worker_media(after, &install(live.clone()))
+            .unwrap();
+        let mut receipt = sender.publisher_anchor(after, publisher.into());
+        let withdrawn = WorkerMediaCutoff::default();
+        sender
+            .try_install_worker_media(after, &install(withdrawn.clone()))
+            .unwrap();
 
         assert_eq!(core.apply_updates(1), 0);
         reads.drain(&mut core);
         assert!(receipt.try_recv().is_err());
+        assert!(core.pop_shard_event().is_none());
+
+        withdrawn.fence();
         assert_eq!(core.apply_updates(1), 1);
         reads.drain(&mut core);
         assert!(receipt.try_recv().unwrap().is_none());
+        assert!(matches!(
+            core.pop_shard_event(),
+            Some(ShardEvent::WorkerMediaInstalled(receipt))
+                if receipt.binding == binding
+                    && receipt.cutoff.same_lifetime(&live)
+                    && receipt.side == WorkerMediaOwner::Sender
+                    && !receipt.installed // This fixture has no installed publication.
+        ));
+        assert!(core.pop_shard_event().is_none());
     }
 }

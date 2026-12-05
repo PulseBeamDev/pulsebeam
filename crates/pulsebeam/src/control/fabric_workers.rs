@@ -11,10 +11,9 @@ use crate::{
     route::fabric::PublicationSource,
     route::fabric::{
         RtpSourceEncoding, ShardDataReady, WorkerMediaBindingId, WorkerMediaControl,
-        WorkerMediaCutoff, WorkerMediaInstallReceipt, WorkerMediaOwner, WorkerMediaRelation,
-        WorkerMediaRetirement, local::Emission,
+        WorkerMediaCutoff, WorkerMediaInstall, WorkerMediaInstallReceipt, WorkerMediaOwner,
+        WorkerMediaRelation, WorkerMediaRetirement, local::Emission,
     },
-    shard_update::WorkerMediaInstall,
 };
 
 #[derive(Default)]
@@ -107,6 +106,7 @@ pub(super) struct FabricWorkers {
     demand: HashMap<PublicationSource, WorkerDemand>,
     mesh: MediaMesh,
     workers: Vec<usize>,
+    lost_owners: HashSet<ShardId>,
     groups: BTreeMap<GroupKey, Group>,
     bindings: HashMap<WorkerInterestKey, BTreeMap<NonZeroU64, Binding>>,
     holders: HashMap<ConnectionId, PublisherHolders>,
@@ -122,6 +122,7 @@ impl FabricWorkers {
         Self {
             mesh,
             workers,
+            lost_owners: HashSet::new(),
             groups: BTreeMap::new(),
             bindings: HashMap::new(),
             demand: HashMap::new(),
@@ -224,6 +225,11 @@ impl FabricWorkers {
         encoding: Option<RtpSourceEncoding>,
         emission: Emission,
     ) -> Option<(Option<PreparedMediaGroup>, WorkerMediaControl)> {
+        if self.lost_owners.contains(&binding.origin)
+            || self.lost_owners.contains(&binding.destination)
+        {
+            return None;
+        }
         let &origin = self.workers.get(binding.origin.index())?;
         let &worker = self.workers.get(binding.destination.index())?;
         if let Some(installed) = self
@@ -483,6 +489,19 @@ impl FabricWorkers {
         if bindings.is_empty() {
             self.bindings.remove(&key);
         }
+        withdrawn
+            .into_iter()
+            .map(|binding| self.fence(binding))
+            .collect()
+    }
+
+    pub(super) fn lose_owner(&mut self, shard: ShardId) -> Vec<WorkerMediaRetirement> {
+        self.lost_owners.insert(shard);
+        let withdrawn: Vec<_> = self
+            .bindings
+            .extract_if(|(destination, _, origin), _| *origin == shard || *destination == shard)
+            .flat_map(|(_, by_source)| by_source.into_values())
+            .collect();
         withdrawn
             .into_iter()
             .map(|binding| self.fence(binding))

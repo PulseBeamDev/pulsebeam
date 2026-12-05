@@ -204,9 +204,6 @@ impl ShardUpdateApplication {
                     }
                 }
             }
-            for install in delta.worker_media_installs.drain(..) {
-                execution.install_worker_media(&install);
-            }
             let mut link_installs = Vec::new();
             let mut link_cutoffs = Vec::new();
             for change in delta.link_routes.drain(..) {

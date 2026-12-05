@@ -28,6 +28,41 @@ pub(crate) struct WorkerMediaRelation {
     pub incarnation: NonZeroU64,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "control-plane requests are boxed on the Fabric owner lane"
+)]
+#[derive(Debug, Clone)]
+pub(crate) enum WorkerMediaInstall {
+    Receiver {
+        binding: WorkerMediaRelation,
+        encoding: Option<RtpSourceEncoding>,
+        emission: local::Emission,
+        replica: Option<pulsebeam_fabric::media::worker::Replica>,
+        control: WorkerMediaControl,
+    },
+    Sender {
+        binding: WorkerMediaRelation,
+        group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
+        control: WorkerMediaControl,
+    },
+}
+
+impl WorkerMediaInstall {
+    pub(crate) fn cutoff(&self) -> &WorkerMediaCutoff {
+        match self {
+            Self::Sender { control, .. } | Self::Receiver { control, .. } => &control.cutoff,
+        }
+    }
+
+    pub(crate) fn shard(&self) -> ShardId {
+        match self {
+            Self::Receiver { binding, .. } => binding.destination,
+            Self::Sender { binding, .. } => binding.origin,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerMediaInstallReceipt {
     pub(crate) binding: WorkerMediaRelation,

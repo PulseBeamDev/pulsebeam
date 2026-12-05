@@ -101,35 +101,6 @@ impl LinkRouteChange {
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "shard updates are control-plane messages and runtime state stays inline"
-)]
-#[derive(Debug, Clone)]
-pub(crate) enum WorkerMediaInstall {
-    Receiver {
-        binding: crate::route::fabric::WorkerMediaRelation,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
-        emission: crate::route::fabric::local::Emission,
-        replica: Option<pulsebeam_fabric::media::worker::Replica>,
-        control: crate::route::fabric::WorkerMediaControl,
-    },
-    Sender {
-        binding: crate::route::fabric::WorkerMediaRelation,
-        group: Option<pulsebeam_fabric::media::worker::PreparedMediaGroup>,
-        control: crate::route::fabric::WorkerMediaControl,
-    },
-}
-
-impl WorkerMediaInstall {
-    pub(crate) fn shard(&self) -> ShardId {
-        match self {
-            Self::Receiver { binding, .. } => binding.destination,
-            Self::Sender { binding, .. } => binding.origin,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct RetireWorkerMedia {
     pub retirement: crate::route::fabric::WorkerMediaRetirement,
@@ -187,7 +158,6 @@ pub(crate) struct ShardUpdate {
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
     pub ordered_receivers: Vec<OrderedReceiverChange>,
     pub participant_retirements: Vec<TransportCutoffTarget>,
-    pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
@@ -207,7 +177,6 @@ impl ShardUpdate {
             participant_effects: Vec::new(),
             ordered_receivers: Vec::new(),
             participant_retirements: Vec::new(),
-            worker_media_installs: Vec::new(),
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
             cutoff_acks: Vec::new(),
@@ -224,7 +193,6 @@ impl ShardUpdate {
         self.participant_effects.is_empty()
             && self.ordered_receivers.is_empty()
             && self.participant_retirements.is_empty()
-            && self.worker_media_installs.is_empty()
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
             && self.cutoff_acks.is_empty()
@@ -239,10 +207,6 @@ impl ShardUpdate {
     pub(crate) fn validate_for(&self, shard: ShardId, current_revision: u64) -> bool {
         self.shard == shard
             && self.generation > current_revision
-            && self
-                .worker_media_installs
-                .iter()
-                .all(|install| install.shard() == shard)
             && self
                 .worker_media_retirements
                 .iter()
@@ -501,20 +465,6 @@ impl ShardUpdateWriter {
             .link_routes
             .push(LinkRouteChange::Cutoff(LinkRouteCutoff { target, applied }));
         receipt
-    }
-
-    pub(crate) fn stage_worker_media_install(
-        &mut self,
-        generation: u64,
-        install: WorkerMediaInstall,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || install.shard() != self.shard {
-            pulsebeam_runtime::fatal!("worker-media install must target its shard generation");
-        }
-        commit.worker_media_installs.push(install);
     }
 
     pub(crate) fn stage_worker_media_retirement(

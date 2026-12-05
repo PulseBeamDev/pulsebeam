@@ -1511,6 +1511,13 @@ impl ShardCore {
         self.updates.generation()
     }
 
+    pub(super) fn install_worker_media(
+        &mut self,
+        install: &crate::route::fabric::WorkerMediaInstall,
+    ) {
+        self.execution.install_worker_media(install);
+    }
+
     pub(super) fn receive_local_feedback(
         &mut self,
         feedback: super::fabric_owner::LocalFeedback,
@@ -3455,10 +3462,12 @@ impl ShardExecution {
 
     pub(super) fn install_worker_media(
         &mut self,
-        install: &crate::shard_update::WorkerMediaInstall,
+        install: &crate::route::fabric::WorkerMediaInstall,
     ) {
-        use crate::shard_update::WorkerMediaInstall;
-        debug_assert_eq!(install.shard(), self.shard_id);
+        use crate::route::fabric::WorkerMediaInstall;
+        if install.shard() != self.shard_id || !install.cutoff().is_live() {
+            return;
+        }
         match install {
             WorkerMediaInstall::Receiver {
                 binding,
