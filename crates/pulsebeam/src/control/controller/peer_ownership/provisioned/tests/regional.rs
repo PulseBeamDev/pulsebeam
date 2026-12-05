@@ -18,10 +18,9 @@ use crate::{
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
-    link::WanDelivery,
-    link::wan_host,
-    route::fabric::local::Emission,
+    link::{WanDelivery, wan_host},
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 use super::super::*;
 
@@ -283,7 +282,8 @@ struct TestPeer {
 
 impl TestPeer {
     fn new() -> Self {
-        let (update, _updates) = crate::shard_update::new_shard_update(ShardId::new(0));
+        let (update, _updates) =
+            crate::shard::fabric_owner::revision::revision_channel(ShardId::new(0));
         Self {
             network: PeerNetwork::new(),
             io: PeerIo::new(vec![update]),

@@ -192,12 +192,52 @@ impl Residence {
             .is_ok()
     }
 
-    pub(crate) fn watch_drain(
+    /// The caller must have observed the owner's join before retiring its writers.
+    pub(crate) fn watch_joined_owner_drain(
+        &self,
+        who: ParticipantBinding,
+        link: &RtcLink,
+        mut tcp: Vec<WriterRetirement>,
+    ) -> Result<bool, ConnectionId> {
+        let udp = link
+            .active_udp()
+            .into_iter()
+            .map(|write| (who.connection_id, write.drain))
+            .collect::<Vec<_>>();
+        link.extend_retiring_writers(&mut tcp);
+        self.watch_drain(DrainTarget::Owner(who), udp, tcp)
+    }
+
+    pub(crate) fn watch_output_drain(
+        &self,
+        udp: Vec<(ConnectionId, UdpDrainObserver)>,
+    ) -> Result<bool, ConnectionId> {
+        self.watch_drain(DrainTarget::Output, udp, Vec::new())
+    }
+
+    fn watch_drain(
         &self,
         target: DrainTarget,
         udp: Vec<(ConnectionId, UdpDrainObserver)>,
         tcp: Vec<WriterRetirement>,
-    ) -> bool {
+    ) -> Result<bool, ConnectionId> {
+        let connection = match target {
+            DrainTarget::Owner(who) => {
+                if udp.is_empty() && tcp.iter().all(WriterRetirement::is_retired) {
+                    return Ok(false);
+                }
+                who.connection_id
+            }
+            DrainTarget::Output => {
+                let Some(&(connection, _)) = udp.first() else {
+                    return Ok(false);
+                };
+                connection
+            }
+        };
+        for (_, writer) in &udp {
+            writer.request_cutoff();
+        }
         self.drains
             .try_send(Drain {
                 target,
@@ -205,7 +245,8 @@ impl Residence {
                 tcp,
                 wake: Default::default(),
             })
-            .is_ok()
+            .map(|()| true)
+            .map_err(|_| connection)
     }
 
     pub(crate) async fn readable(&mut self) -> bool {

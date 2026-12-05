@@ -347,8 +347,15 @@ struct HeldShardData {
 #[derive(Debug, Default, Clone)]
 pub struct ShardDataTrace {
     fault: ShardDataFault,
-    receipt: Option<(crate::route::fabric::ShardDataReceipt, Instant)>,
-    notice: Option<(crate::route::fabric::WorkerMediaRelation, u64, Instant)>,
+    receipt: Option<(
+        crate::shard::fabric_owner::worker_media::ShardDataReceipt,
+        Instant,
+    )>,
+    notice: Option<(
+        crate::shard::fabric_owner::worker_media::WorkerMediaRelation,
+        u64,
+        Instant,
+    )>,
     held: HeldShardData,
     pub replayed_before_cutoff_deadline: bool,
     pub stale_writes: usize,
@@ -418,7 +425,7 @@ pub(crate) fn record_shard_data_repair(fragment: ShardFragment) {
 }
 
 pub(crate) fn drop_shard_data_receipt(
-    receipt: crate::route::fabric::ShardDataReceipt,
+    receipt: crate::shard::fabric_owner::worker_media::ShardDataReceipt,
     now: Instant,
 ) -> bool {
     SAMPLES.with_borrow_mut(|s| {
@@ -442,7 +449,7 @@ pub(crate) fn drop_shard_data_receipt(
 }
 
 pub(crate) fn record_shard_data_receipt(
-    receipt: crate::route::fabric::ShardDataReceipt,
+    receipt: crate::shard::fabric_owner::worker_media::ShardDataReceipt,
     now: Instant,
 ) {
     SAMPLES.with_borrow_mut(|s| {
@@ -474,9 +481,9 @@ pub fn shard_data_expired() -> bool {
 }
 
 pub(crate) fn expired_shard_data_receipt(
-    fresh: crate::route::fabric::ShardDataReceipt,
+    fresh: crate::shard::fabric_owner::worker_media::ShardDataReceipt,
     now: Instant,
-) -> Option<crate::route::fabric::ShardDataReceipt> {
+) -> Option<crate::shard::fabric_owner::worker_media::ShardDataReceipt> {
     SAMPLES.with_borrow(|s| {
         let trace = s.shard_data.as_ref().filter(|trace| {
             trace.fault == ShardDataFault::ReceiptExpiry && !trace.late_receipt_rejected
@@ -489,7 +496,7 @@ pub(crate) fn expired_shard_data_receipt(
 }
 
 pub(crate) fn record_rejected_shard_data_receipt(
-    receipt: crate::route::fabric::ShardDataReceipt,
+    receipt: crate::shard::fabric_owner::worker_media::ShardDataReceipt,
     now: Instant,
 ) {
     SAMPLES.with_borrow_mut(|s| {
@@ -538,7 +545,7 @@ pub fn release_shard_data_cutoff() {
 }
 
 pub(crate) fn delay_worker_data_repair(
-    binding: crate::route::fabric::WorkerMediaRelation,
+    binding: crate::shard::fabric_owner::worker_media::WorkerMediaRelation,
     image: &OrderedRepairImage,
 ) -> bool {
     SAMPLES.with_borrow_mut(|s| {
@@ -565,7 +572,7 @@ pub(crate) struct WorkerProjectionFault {
 }
 
 pub(crate) fn stage_worker_data_projection(
-    binding: crate::route::fabric::WorkerMediaRelation,
+    binding: crate::shard::fabric_owner::worker_media::WorkerMediaRelation,
     port: &PreparedOrderedPort,
     notice: &PortNotice,
     now: Instant,
@@ -610,7 +617,7 @@ pub(crate) fn stage_worker_data_projection(
 
 fn release_worker_data(
     trace: &mut ShardDataTrace,
-    fresh_binding: crate::route::fabric::WorkerMediaRelation,
+    fresh_binding: crate::shard::fabric_owner::worker_media::WorkerMediaRelation,
     fresh: &PortNotice,
     now: Instant,
 ) -> Option<(PreparedOrderedPort, PortNotice, OrderedRepairImage)> {

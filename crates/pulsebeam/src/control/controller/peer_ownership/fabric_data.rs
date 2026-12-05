@@ -6,10 +6,9 @@ use pulsebeam_core::fabric::{
 };
 use pulsebeam_link::NodeRouteKey;
 
-use crate::route::fabric::{
-    LiveNetworkChild,
-    local::{DataExpectation, PropagationOutcome, RepairFragment, RepairRequest},
-    network_repair::RepairChild,
+use crate::link::routing::{LiveNetworkChild, repair::RepairChild};
+use pulsebeam_fabric::media::fanout::{
+    DataExpectation, PropagationOutcome, RepairFragment, RepairRequest,
 };
 
 const VERSION: u8 = 1;

@@ -13,7 +13,7 @@ use arrayvec::ArrayVec;
 use pulsebeam_core::dd::output::{self, Mode, OutputMapper, Retention};
 use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Profile};
 
-use crate::route::fabric::local::OutputEvidence;
+use pulsebeam_fabric::media::fanout::OutputEvidence;
 
 use super::fabric_ingress::{ExtensionForm, extension_kind};
 

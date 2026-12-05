@@ -738,7 +738,7 @@ struct VideoStatsSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WanLadderLease {
-    publisher: crate::route::fabric::PublisherAnchor,
+    publisher: crate::route::publication::PublisherAnchor,
     ladder: crate::rtp::monitor::MeasuredTargetLadder,
     expires: Instant,
 }
@@ -801,7 +801,7 @@ impl VideoTrack {
 
     pub(crate) fn refresh_wan_ladder(
         &self,
-        publisher: crate::route::fabric::PublisherAnchor,
+        publisher: crate::route::publication::PublisherAnchor,
         ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
         expires: Instant,
         now: Instant,
@@ -971,7 +971,11 @@ impl FabricVideoMonitor {
         Some(monitor)
     }
 
-    pub(crate) fn observe(&mut self, now: Instant, report: &crate::route::fabric::local::Offers) {
+    pub(crate) fn observe(
+        &mut self,
+        now: Instant,
+        report: &pulsebeam_fabric::media::fanout::Offers,
+    ) {
         if let Some((seq, len)) = report.admitted_endpoint {
             self.monitor.observe_primary(now, seq, len);
             if self.due.is_none() {
@@ -1043,16 +1047,14 @@ impl FabricVideoMonitor {
 #[cfg(test)]
 mod fabric_video_monitor_tests {
     use super::*;
-    use crate::route::fabric::local::Offers;
     use pulsebeam_fabric::media::dependency::{DecodeTargetRateContext, DecodeTargetSample};
+    use pulsebeam_fabric::media::fanout::Offers;
 
     #[test]
     fn wan_ladder_refresh_is_shared_and_lease_bounded() {
-        use crate::{
-            route::fabric::{PublisherAnchor, local::Emission},
-            rtp::monitor::MeasuredTargetLadder,
-        };
+        use crate::{route::publication::PublisherAnchor, rtp::monitor::MeasuredTargetLadder};
         use pulsebeam_core::fabric::{ExtensionKind, Profile};
+        use pulsebeam_fabric::media::fanout::Emission;
         let (_, mut track) = test_utils::make_video_track(
             crate::entity::fixture_participant_id(),
             crate::entity::ConnectionId::new(),

@@ -43,9 +43,6 @@ use crate::{
             ResourceObservation,
         },
     },
-    route::fabric::local::{
-        DataWrite, Emission, OutputEvidence, OwnedPacket, OwnedRtpOffer, PacketView, RepairRequest,
-    },
     rtp::fabric_egress::timeline,
     shard::{
         core::{QuicDataReceipt, QuicRead, ShardCore},
@@ -53,6 +50,9 @@ use crate::{
         router::{FabricLocalBranch, FabricRtpReceipt},
     },
     track::Track,
+};
+use pulsebeam_fabric::media::fanout::{
+    DataWrite, Emission, OutputEvidence, OwnedPacket, OwnedRtpOffer, PacketView, RepairRequest,
 };
 
 const MAX_SUBSCRIBERS: usize = 64;
@@ -1388,10 +1388,11 @@ mod tests {
         entity::{ConnectionId, ParticipantId, TrackKind as PublicationKind},
         id::ShardId,
         participant::data_fabric::{QuicInstallation, SubscriberLease},
-        route::fabric::membership::ReceiverUpdate,
         route::{NodeTransportAddress, TransportRoute},
-        shard::participants::QuicGrant,
-        shard_update::new_shard_update,
+        shard::{
+            fabric_owner::{membership::ReceiverUpdate, revision::revision_channel},
+            participants::QuicGrant,
+        },
     };
     use pulsebeam_core::{auth::AuthorizationExpiry, identity::RoomId};
     use pulsebeam_proto::data_endpoint::{DATA_V1, Format};
@@ -1402,7 +1403,7 @@ mod tests {
     fn data_subscription_follows_plan_lifecycle_without_polling_output() {
         let shard = ShardId::new(0);
         let now = Instant::now();
-        let (_updates, reader) = new_shard_update(shard);
+        let (_updates, reader) = revision_channel(shard);
         let mut core = ShardCore::new(
             shard,
             8,
@@ -1489,7 +1490,7 @@ mod tests {
         installed.subscribers.owned.insert(reference, resource);
 
         let plan = ReceiverUpdate::install(
-            crate::route::fabric::PublicationSource {
+            crate::route::publication::PublicationSource {
                 publication,
                 publisher,
             },

@@ -7,12 +7,16 @@ use super::{
 use crate::{
     id::ShardId,
     log,
-    route::TransportCutoffTarget,
-    route::fabric::PublicationResidence,
-    route::fabric::{OrderedReceiverPermit, WorkerMediaCutoff, WorkerMediaOwner},
-    shard_update::{ShardUpdate, ShardUpdateWriter},
+    route::{TransportCutoffTarget, publication::PublicationResidence},
+    shard::fabric_owner::{
+        revision::{TopologyRevision, TopologyWriter},
+        worker_media::OrderedReceiverPermit,
+    },
 };
 use ack::AckSlot;
+use pulsebeam_fabric::media::worker::{
+    MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
+};
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +80,7 @@ struct AppliedReceipt {
 }
 
 impl AppliedReceipt {
-    fn stage(key: ShardCutoffKey, writer: &mut ShardUpdateWriter) -> Self {
+    fn stage(key: ShardCutoffKey, writer: &mut TopologyWriter) -> Self {
         let incarnation = key.stamp.incarnation;
         let generation = key.stamp.generation;
         let owner = if key.shard == incarnation.transport.shard() {
@@ -267,7 +271,7 @@ impl ControllerActor<'_> {
             let bytes = shards
                 .len()
                 .saturating_mul(
-                    std::mem::size_of::<ShardUpdate>()
+                    std::mem::size_of::<TopologyRevision>()
                         .saturating_add(std::mem::size_of::<IssuedCutoff>()),
                 )
                 .saturating_add(std::mem::size_of::<NativeDeletionCompletion>().saturating_mul(2))
@@ -284,7 +288,7 @@ impl ControllerActor<'_> {
                     self.peer
                         .updates
                         .get(shard.index())
-                        .is_none_or(ShardUpdateWriter::is_closed)
+                        .is_none_or(TopologyWriter::is_closed)
                 })
                 || issued.try_reserve_exact(shards.len()).is_err()
             {

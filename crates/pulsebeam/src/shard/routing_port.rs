@@ -23,7 +23,7 @@ use crate::{
     track::Track,
 };
 
-use super::core::ShardCore;
+use super::{core::ShardCore, updates::RevisionApplication};
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -31,16 +31,6 @@ use super::core::ShardCore;
 /// (publish, subscribe, teardown, participant lifecycle) — control-rate events,
 /// not per-packet — so a healthy node never comes close.
 pub(crate) const SHARD_EVENT_CAPACITY: usize = 65_536;
-
-/// Depth of the shard -> shard media queue, one per receiving shard.
-///
-/// This lane is lossy on purpose: it carries forwarded media, and a receiver
-/// that has fallen this far behind is better off dropping than accumulating
-/// latency it can never pay back. So the depth is a jitter buffer, not a
-/// backlog — deep enough to absorb one scheduling hiccup on the receiving
-/// core, shallow enough that a stalled shard sheds load promptly instead of
-/// holding a second of stale video.
-pub(crate) const SHARD_UPDATE_CAPACITY: usize = 1024;
 
 pub(crate) const SHARD_UPDATE_OP_BUDGET: usize = 256;
 pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
@@ -129,19 +119,19 @@ pub(crate) type ShardEventMessage = (ShardId, ShardEvent);
 pub(crate) enum ShardEvent {
     LocalFabricRtpSourceReady {
         meta: crate::track::TrackMeta,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
         incarnation: std::num::NonZeroU64,
-        emission: crate::route::fabric::local::Emission,
+        emission: pulsebeam_fabric::media::fanout::Emission,
     },
-    WorkerMediaInstalled(crate::route::fabric::WorkerMediaInstallReceipt),
-    WorkerMediaDrained(crate::route::fabric::WorkerMediaRetirement),
-    ShardDataReceiverReady(crate::route::fabric::ShardDataReady),
-    OrderedReceiverDrained(crate::route::fabric::OrderedReceiverPermit),
-    PublicationResidenceDrained(crate::route::fabric::PublicationResidence),
-    PublisherDataExpectation(crate::route::fabric::PublisherExpectation),
-    NetworkDataRepair(Box<crate::route::fabric::network_repair::InterestEvent>),
-    NetworkMediaRepair(Box<crate::route::fabric::network_repair::MediaInterest>),
-    NetworkMediaRefresh(Box<crate::route::fabric::network_repair::MediaInterest>),
+    WorkerMediaInstalled(crate::shard::fabric_owner::worker_media::WorkerMediaInstallReceipt),
+    WorkerMediaDrained(crate::shard::fabric_owner::worker_media::WorkerMediaRetirement),
+    ShardDataReceiverReady(crate::shard::fabric_owner::worker_media::ShardDataReady),
+    OrderedReceiverDrained(crate::shard::fabric_owner::worker_media::OrderedReceiverPermit),
+    PublicationResidenceDrained(crate::route::publication::PublicationResidence),
+    PublisherDataExpectation(crate::link::routing::PublisherExpectation),
+    NetworkDataRepair(Box<crate::link::routing::repair::InterestEvent>),
+    NetworkMediaRepair(Box<crate::link::routing::repair::MediaInterest>),
+    NetworkMediaRefresh(Box<crate::link::routing::repair::MediaInterest>),
     TransportAuthenticated {
         source: std::net::SocketAddr,
         destination: std::net::SocketAddr,
@@ -196,6 +186,7 @@ pub(crate) enum ShardEvent {
 
 struct RoutingPort {
     core: ShardCore,
+    topology: RevisionApplication,
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
@@ -243,8 +234,7 @@ impl ShardHealthMetrics {
 
 pub(crate) struct Binding {
     pub(crate) id: ShardId,
-    pub(crate) updates: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
-    pub(crate) owner: super::fabric_owner::FabricOwnerReceiver,
+    pub(crate) owner: super::fabric_owner::ResidentInbox,
     pub(crate) events: mailbox::Sender<ShardEventMessage>,
     pub(crate) wan: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
     pub(crate) stats: Option<mailbox::Sender<Box<ShardStatsReport>>>,
@@ -343,8 +333,11 @@ impl RoutingPort {
     fn attach(
         Binding {
             id: shard_id,
-            updates,
-            owner: fabric_owner,
+            owner:
+                super::fabric_owner::ResidentInbox {
+                    revisions,
+                    requests: fabric_owner,
+                },
             events: event_tx,
             wan: wan_rx,
             stats: stats_tx,
@@ -356,7 +349,8 @@ impl RoutingPort {
         wall: WallAnchor,
         media: WorkerMedia,
     ) -> Self {
-        let mut core = ShardCore::with_media(shard_id, wall, updates, media);
+        let mut core = ShardCore::for_routing(shard_id, wall, media);
+        let topology = RevisionApplication::new(shard_id, revisions);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
         if let Some(rtc) = rtc {
             core.enable_registered_rtc(rtc);
@@ -371,6 +365,7 @@ impl RoutingPort {
             media_ready: core.media_ready_port().clone(),
             media_feedback: core.media_feedback_port().clone(),
             core,
+            topology,
             quic: native,
             fabric_owner,
             wan_receive,
@@ -446,7 +441,7 @@ impl RoutingPort {
         let clock_changed = {
             pulsebeam_runtime::select! {
                 biased;
-                true = self.core.update_readable() => false,
+                true = self.core.topology_readable(&mut self.topology) => false,
                 true = self.fabric_owner.readable() => false,
                 Ok(()) = self.clock_rx.changed() => true,
                 () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => false,
@@ -475,7 +470,8 @@ impl RoutingPort {
         // phase 1: input
         self.core.apply_rtc_bindings();
         let quic = &mut self.quic;
-        if self.core.apply_updates_with_retirement(
+        if self.topology.apply_with_retirement(
+            &mut self.core.execution,
             SHARD_UPDATE_OP_BUDGET,
             Some(&mut self.fabric_owner),
             |update, execution| {
@@ -491,7 +487,10 @@ impl RoutingPort {
         {
             self.tick_budget_hit("shard_update");
         }
-        if self.fabric_owner.drain(&mut self.core) {
+        if self
+            .fabric_owner
+            .drain_through(&mut self.core, self.topology.generation())
+        {
             self.tick_budget_hit("fabric_owner");
         }
         if self

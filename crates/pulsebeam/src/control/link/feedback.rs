@@ -238,7 +238,7 @@ mod tests {
         entity::{ConnectionId, RoomId, TrackKind},
         media::KeyframeRequestKind,
         participant::reverse::ReversePacket,
-        route::fabric::PublicationSource,
+        route::publication::PublicationSource,
         shard::{
             fabric_owner::{self, FabricOwnerReceiver},
             feedback::channel,

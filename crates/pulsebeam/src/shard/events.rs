@@ -204,7 +204,7 @@ impl EventPipeline {
 
     pub(super) fn push_publisher_data_expectation(
         &mut self,
-        expectation: crate::route::fabric::PublisherExpectation,
+        expectation: crate::link::routing::PublisherExpectation,
     ) {
         if self.shard_events.len() < self.packet_capacity {
             self.push_shard_event(ShardEvent::PublisherDataExpectation(expectation));
@@ -213,7 +213,7 @@ impl EventPipeline {
 
     pub(super) fn push_network_data_repair(
         &mut self,
-        event: crate::route::fabric::network_repair::InterestEvent,
+        event: crate::link::routing::repair::InterestEvent,
     ) {
         if self.shard_events.len() < self.packet_capacity {
             self.push_shard_event(ShardEvent::NetworkDataRepair(Box::new(event)));
@@ -222,7 +222,7 @@ impl EventPipeline {
 
     pub(super) fn push_network_media_repair(
         &mut self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
     ) {
         if self.shard_events.len() < self.packet_capacity {
             self.push_shard_event(ShardEvent::NetworkMediaRepair(Box::new(interest)));

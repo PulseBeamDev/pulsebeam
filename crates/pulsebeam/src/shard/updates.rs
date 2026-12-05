@@ -5,10 +5,10 @@ use pulsebeam_queue as mailbox;
 use crate::entity::ConnectionId;
 use crate::ice_tcp::{WriterRetirement, WriterRetirementWake};
 use crate::participant::ParticipantEffect;
-use crate::route::fabric::PublicationResidence;
-use crate::shard_update::{
-    LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff, ShardUpdate,
-    TransportCutoff,
+use crate::route::publication::PublicationResidence;
+use crate::shard::fabric_owner::revision::{
+    LinkRouteChange, LinkRouteCutoff, OrderedReceiverChange, OrderedReceiverCutoff,
+    TopologyRevision, TransportCutoff,
 };
 
 use super::{
@@ -16,11 +16,11 @@ use super::{
     routing_port::SHARD_RECEIVER_UPDATE_BUDGET,
 };
 
-pub(crate) struct ShardUpdateApplication {
+pub(crate) struct RevisionApplication {
     shard_id: crate::id::ShardId,
     generation: u64,
-    update_rx: mailbox::Receiver<Box<ShardUpdate>>,
-    pending_update: Option<Box<ShardUpdate>>,
+    update_rx: mailbox::Receiver<Box<TopologyRevision>>,
+    pending_update: Option<Box<TopologyRevision>>,
     pending_update_prepared: bool,
     pending_receiver_index: usize,
     pending_cutoff: Option<CutoffAcknowledgements>,
@@ -51,10 +51,10 @@ impl CutoffAcknowledgements {
     }
 }
 
-impl ShardUpdateApplication {
+impl RevisionApplication {
     pub(crate) fn new(
         shard_id: crate::id::ShardId,
-        update_rx: mailbox::Receiver<Box<ShardUpdate>>,
+        update_rx: mailbox::Receiver<Box<TopologyRevision>>,
     ) -> Self {
         Self {
             shard_id,
@@ -465,11 +465,13 @@ mod tests {
         reason = "record a wake without polling the shard again"
     )]
     fn cutoff_receipt_waits_for_physical_writer_retirement() {
-        use crate::route::fabric::{
-            WorkerMediaCutoff, WorkerMediaOwner, WorkerMediaRelation, WorkerMediaRetirement,
-            WorkerMediaWithdrawal,
+        use crate::shard::fabric_owner::worker_media::{
+            WorkerMediaRelation, WorkerMediaRetirement, WorkerMediaWithdrawal,
         };
         use crate::shard::fabric_owner::{self, WithdrawalBatch};
+        use pulsebeam_fabric::media::worker::{
+            MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
+        };
         use std::num::NonZeroU64;
 
         pulsebeam_runtime::testing::run_local(
@@ -477,7 +479,7 @@ mod tests {
             async {
                 let (_tx, rx) = mailbox::bounded(NonZeroUsize::MIN);
                 let shard = crate::id::ShardId::new(0);
-                let mut updates = ShardUpdateApplication::new(shard, rx);
+                let mut updates = RevisionApplication::new(shard, rx);
                 let mut execution = ShardExecution::new(
                     shard,
                     1,

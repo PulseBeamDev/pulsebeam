@@ -995,8 +995,7 @@ impl NodeBuilder {
             None => (None, None),
         };
 
-        let mut view_writers = Vec::with_capacity(shard_count);
-        let mut fabric_owners = Vec::with_capacity(shard_count);
+        let mut resident_ports = Vec::with_capacity(shard_count);
         let mut rtc_installs = Vec::new();
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
@@ -1012,10 +1011,8 @@ impl NodeBuilder {
         for (shard_idx, (udp_sock, frame_rx)) in udp_sockets.zip(frame_rxs).enumerate()
         {
             let shard_id = ShardId::new(shard_idx);
-            let (update_writer, update_reader) = crate::shard_update::new_shard_update(shard_id);
-            view_writers.push(update_writer);
-            let (fabric_owner, fabric_owner_rx) = crate::shard::fabric_owner::channel();
-            fabric_owners.push(fabric_owner);
+            let (port, resident) = crate::shard::fabric_owner::attach(shard_id);
+            resident_ports.push(port);
             let shard_event_tx = shard_event_tx.clone();
             let shard_stats_tx = stats_tx.clone();
             let clock_rx = global_clock.subscribe();
@@ -1107,8 +1104,7 @@ impl NodeBuilder {
             });
             routing.get_mut(worker).context("missing Fabric worker routing slot")?.push(routing_port::Binding {
                 id: shard_id,
-                updates: update_reader,
-                owner: fabric_owner_rx,
+                owner: resident,
                 events: shard_event_tx,
                 wan: frame_rx,
                 stats: shard_stats_tx,
@@ -1156,9 +1152,8 @@ impl NodeBuilder {
             tune_current_control_thread();
         }
 
-        let mut peer_io = crate::control::peer_io::PeerIo::new(view_writers);
+        let mut peer_io = crate::control::peer_io::PeerIo::attach(resident_ports);
         peer_io.set_links(links, clock_origin);
-        peer_io.set_fabric_owners(fabric_owners);
         if let Some(node) = relay_node {
             peer_io.set_link_node(node);
         }

@@ -1,16 +1,20 @@
 #![deny(clippy::arithmetic_side_effects)]
 #![deny(clippy::manual_find, clippy::manual_flatten)]
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, num::NonZeroUsize};
+
+// Separate from ordinary requests: those may wait for this revision to apply.
+const CAPACITY: usize = 1024;
+pub(crate) type RevisionInbox = mailbox::Receiver<Box<TopologyRevision>>;
 
 use crate::entity::ConnectionId;
 use crate::id::ShardId;
-use crate::route::fabric::membership::ReceiverUpdate;
-use crate::route::fabric::{
-    OrderedReceiverPermit, PublicationHolder, PublicationResidence, PublicationSource,
-    ShardDataReady,
-};
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, TransportCutoffTarget};
+use crate::shard::fabric_owner::membership::ReceiverUpdate;
+use crate::{
+    route::publication::{PublicationHolder, PublicationResidence, PublicationSource},
+    shard::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
+};
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
@@ -74,7 +78,7 @@ pub(crate) struct OrderedReceiverCutoff {
 }
 
 #[derive(Debug)]
-pub(crate) struct ShardUpdate {
+pub(crate) struct TopologyRevision {
     pub shard: ShardId,
     pub generation: u64,
     pub participant_effects: Vec<(ConnectionId, crate::participant::ParticipantEffect)>,
@@ -90,7 +94,7 @@ pub(crate) struct ShardUpdate {
     pub publication_cutoffs: Vec<PublicationResidence>,
 }
 
-impl ShardUpdate {
+impl TopologyRevision {
     fn new(shard: ShardId, generation: u64) -> Self {
         Self {
             shard,
@@ -152,16 +156,16 @@ impl ShardUpdate {
     }
 }
 
-pub(crate) struct ShardUpdateWriter {
+pub(crate) struct TopologyWriter {
     shard: ShardId,
-    tx: mailbox::Sender<Box<ShardUpdate>>,
-    staged: Option<Box<ShardUpdate>>,
+    tx: mailbox::Sender<Box<TopologyRevision>>,
+    staged: Option<Box<TopologyRevision>>,
     published_through: u64,
-    backlog: VecDeque<Box<ShardUpdate>>,
+    backlog: VecDeque<Box<TopologyRevision>>,
     closed: bool,
 }
 
-impl ShardUpdateWriter {
+impl TopologyWriter {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed
     }
@@ -184,7 +188,7 @@ impl ShardUpdateWriter {
     ) -> pulsebeam_runtime::sync::oneshot::Receiver<()> {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a cutoff fence must have its own shard generation");
         }
@@ -200,7 +204,7 @@ impl ShardUpdateWriter {
     ) -> oneshot::Receiver<TransportCutoffTarget> {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation || target.transport.shard() != self.shard {
             pulsebeam_runtime::fatal!(
                 "transport cutoff must target the generation and transport owner"
@@ -224,7 +228,7 @@ impl ShardUpdateWriter {
     fn stage_ordered_receiver_change(&mut self, generation: u64, change: OrderedReceiverChange) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation || change.target().binding.origin != self.shard {
             pulsebeam_runtime::fatal!("ordered receiver change must target its shard generation");
         }
@@ -268,7 +272,7 @@ impl ShardUpdateWriter {
     ) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("publication install must use the current shard generation");
         }
@@ -278,7 +282,7 @@ impl ShardUpdateWriter {
     pub(crate) fn stage_publication_mirror(&mut self, generation: u64, holder: PublicationHolder) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation || holder.shard != self.shard {
             pulsebeam_runtime::fatal!(
                 "publication mirror install must target its owner and generation"
@@ -290,7 +294,7 @@ impl ShardUpdateWriter {
     pub(crate) fn stage_local_publication_end(&mut self, generation: u64, end: PublicationSource) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!(
                 "local publication end must use the current shard generation"
@@ -308,7 +312,7 @@ impl ShardUpdateWriter {
     ) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation || attempt.shard != self.shard {
             pulsebeam_runtime::fatal!("WAN transit must target the ordered route owner");
         }
@@ -326,7 +330,7 @@ impl ShardUpdateWriter {
     ) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!(
                 "publication withdrawal must use the current shard generation"
@@ -351,7 +355,7 @@ impl ShardUpdateWriter {
     ) -> oneshot::Receiver<InstalledLinkRoute> {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a Link install must use the current shard generation");
         }
@@ -371,7 +375,7 @@ impl ShardUpdateWriter {
     ) -> oneshot::Receiver<LinkRouteAttempt> {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a Link cutoff must use the current shard generation");
         }
@@ -389,7 +393,7 @@ impl ShardUpdateWriter {
     ) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation || target.transport.shard() != self.shard {
             pulsebeam_runtime::fatal!("participant retirement must target its shard generation");
         }
@@ -404,7 +408,7 @@ impl ShardUpdateWriter {
     ) {
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a shard generation cannot mix participant effects");
         }
@@ -423,7 +427,7 @@ impl ShardUpdateWriter {
         }
         let commit = self
             .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
+            .get_or_insert_with(|| Box::new(TopologyRevision::new(self.shard, generation)));
         if commit.generation != generation {
             pulsebeam_runtime::fatal!("a shard generation cannot mix receiver update generations");
         }
@@ -537,16 +541,10 @@ impl ShardUpdateWriter {
     }
 }
 
-pub(crate) fn new_shard_update(
-    shard: ShardId,
-) -> (ShardUpdateWriter, mailbox::Receiver<Box<ShardUpdate>>) {
-    let (tx, rx) = mailbox::bounded(
-        const {
-            core::num::NonZeroUsize::new(crate::shard::routing_port::SHARD_UPDATE_CAPACITY).unwrap()
-        },
-    );
+pub(crate) fn revision_channel(shard: ShardId) -> (TopologyWriter, RevisionInbox) {
+    let (tx, rx) = mailbox::bounded(const { NonZeroUsize::new(CAPACITY).unwrap() });
     (
-        ShardUpdateWriter {
+        TopologyWriter {
             shard,
             tx,
             staged: None,
@@ -577,7 +575,7 @@ mod tests {
     fn one_track_has_at_most_one_entry_per_local_connection() {
         let receiver = crate::entity::ConnectionId::new();
         let (source, _) = receiver_update();
-        use crate::route::fabric::membership::ReceiverChange;
+        use crate::shard::fabric_owner::membership::ReceiverChange;
 
         let mut plan = ReceiverUpdate {
             source,
@@ -595,7 +593,7 @@ mod tests {
     #[test]
     fn transit_and_receiver_changes_share_one_ordered_generation() {
         let shard = ShardId::new(1);
-        let (mut writer, mut rx) = new_shard_update(shard);
+        let (mut writer, mut rx) = revision_channel(shard);
         let (source, receiver_updates) = receiver_update();
         writer.stage_link_transit(7, LinkRouteAttempt { shard, serial: 1 }, source, true);
         writer.stage_receiver_updates(7, receiver_updates);
@@ -611,27 +609,24 @@ mod tests {
     #[test]
     fn queued_generations_remain_in_order() {
         let shard = ShardId::new(0);
-        let (mut writer, mut rx) = new_shard_update(shard);
+        let (mut writer, mut rx) = revision_channel(shard);
         let (source, _) = receiver_update();
-        for generation in 1..=(crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 1) as u64 {
+        for generation in 1..=(CAPACITY + 1) as u64 {
             writer.stage_local_publication_end(generation, source);
             assert_eq!(writer.publish(), Some(generation));
         }
-        let fence_generation = (crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 2) as u64;
+        let fence_generation = (CAPACITY + 2) as u64;
         let mut cutoff = writer.stage_cutoff(fence_generation);
         assert_eq!(writer.publish(), None);
         assert!(matches!(
             cutoff.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
         ));
-        for expected in 1..=crate::shard::routing_port::SHARD_UPDATE_CAPACITY as u64 {
+        for expected in 1..=CAPACITY as u64 {
             assert_eq!(rx.try_recv().unwrap().generation, expected);
         }
         assert!(writer.flush_one());
-        assert_eq!(
-            rx.try_recv().unwrap().generation,
-            (crate::shard::routing_port::SHARD_UPDATE_CAPACITY + 1) as u64
-        );
+        assert_eq!(rx.try_recv().unwrap().generation, (CAPACITY + 1) as u64);
         assert!(writer.flush_one());
         let mut fence = rx.try_recv().unwrap();
         assert_eq!(fence.generation, fence_generation);
@@ -648,7 +643,7 @@ mod tests {
     #[test]
     fn one_flush_attempt_never_drains_multiple_generations() {
         let shard = ShardId::new(0);
-        let (mut writer, mut rx) = new_shard_update(shard);
+        let (mut writer, mut rx) = revision_channel(shard);
         let (source, _) = receiver_update();
         writer.stage_local_publication_end(1, source);
         assert_eq!(writer.enqueue(), Some(1));
@@ -668,7 +663,7 @@ mod tests {
     #[test]
     fn shard_update_validation_requires_new_owned_revision() {
         let shard = ShardId::new(2);
-        let valid = ShardUpdate::new(shard, 4);
+        let valid = TopologyRevision::new(shard, 4);
         assert!(valid.validate_for(shard, 3));
         assert!(!valid.validate_for(shard, 4));
         assert!(!valid.validate_for(ShardId::new(3), 3));

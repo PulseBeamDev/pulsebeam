@@ -11,7 +11,7 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     id::ShardId, keys::TrackHandle, participant::reverse::ReversePacket,
-    route::fabric::PublicationSource,
+    route::publication::PublicationSource,
 };
 
 const CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();

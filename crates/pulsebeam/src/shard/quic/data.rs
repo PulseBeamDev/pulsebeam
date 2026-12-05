@@ -36,7 +36,6 @@ use crate::{
             ExecutionFailure, ExecutionFailureKind, PublicationExecution, ResourceObservation,
         },
     },
-    route::fabric::local::Emission,
     rtp::fabric_ingress::QuicRtpIngress,
     shard::{
         core::ShardCore,
@@ -44,6 +43,7 @@ use crate::{
     },
     track::{Track, TrackMeta},
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 const MAX_PUBLISHERS: usize = 64;
 
@@ -460,7 +460,10 @@ impl Installed {
         plan: QuicRtpPublication,
         core: &mut ShardCore,
     ) -> Result<ResourceExecution, ExecutionFailure> {
-        use crate::{entity::TrackKind, route::fabric::RtpSourceEncoding, track::AudioTrack};
+        use crate::{
+            entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding,
+            track::AudioTrack,
+        };
         let kind = match plan.kind {
             TrackKind::Audio => wire::TrackKind::Audio,
             TrackKind::Video => wire::TrackKind::Video,

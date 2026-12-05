@@ -193,7 +193,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             actor.set_ice_aliases(aliases.clone());
             let mut cores = std::array::from_fn(|index| {
                 let shard = ShardId::new(index);
-                let (writer, updates) = new_shard_update(shard);
+                let (writer, updates) = revision_channel(shard);
                 actor.peer.updates[index] = writer;
                 ShardCore::new(
                     shard,

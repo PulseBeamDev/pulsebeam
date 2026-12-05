@@ -13,12 +13,14 @@ use crate::{
     control::controller::peer_ownership::relay::{
         fabric::WanLiveRouteAck, wan_source::WanSourceWindow,
     },
-    link::wan_host::{self, ChildInstall, Commands, ReceiveCommand},
-    route::fabric::{
-        LiveNetworkChild,
-        network_repair::{
-            Demand, Interest, MAX_REPAIR_LIFETIME, MediaRepairChild, RepairChild, RepairRoute,
+    link::{
+        routing::{
+            LiveNetworkChild,
+            repair::{
+                Demand, Interest, MAX_REPAIR_LIFETIME, MediaRepairChild, RepairChild, RepairRoute,
+            },
         },
+        wan_host::{self, ChildInstall, Commands, ReceiveCommand},
     },
     shard::fabric_owner::FabricOwnerSender,
 };
@@ -40,20 +42,20 @@ pub(in crate::control) struct WanLiveReceiveSpec {
     pub routed: bool,
     pub protected: bool,
     pub expires: Instant,
-    pub timing: Option<crate::route::fabric::WindowTiming>,
+    pub timing: Option<pulsebeam_fabric::media::timing::WindowTiming>,
 }
 
 pub(in crate::control) struct WanIngress<'a> {
     links: &'a mut Links,
     owners: &'a [FabricOwnerSender],
-    updates: &'a [ShardUpdateWriter],
+    updates: &'a [TopologyWriter],
 }
 
 impl<'a> WanIngress<'a> {
     pub(in crate::control) fn new(
         links: &'a mut Links,
         owners: &'a [FabricOwnerSender],
-        updates: &'a [ShardUpdateWriter],
+        updates: &'a [TopologyWriter],
     ) -> Self {
         Self {
             links,
@@ -126,7 +128,7 @@ impl<'a> WanIngress<'a> {
 
     fn owner_at(
         owners: &'a [FabricOwnerSender],
-        updates: &[ShardUpdateWriter],
+        updates: &[TopologyWriter],
         shard: ShardId,
     ) -> Option<(&'a FabricOwnerSender, u64)> {
         let index = shard.index();
@@ -1152,13 +1154,13 @@ impl Links {
         peer: NetworkId,
         frame: crate::control::controller::peer_ownership::fabric_data::Frame,
         now: Instant,
-    ) -> Option<Vec<crate::route::fabric::NetworkDataExpectation>> {
+    ) -> Option<Vec<crate::link::routing::NetworkDataExpectation>> {
         let (receive, live) = self.wan_data_receive(peer, frame.scope, now)?;
         let expires = now.checked_add(frame.lease()?)?.min(receive.expires());
         Some(
             live.children
                 .iter()
-                .map(|&parent| crate::route::fabric::NetworkDataExpectation {
+                .map(|&parent| crate::link::routing::NetworkDataExpectation {
                     parent,
                     expires,
                     unit: frame.unit,

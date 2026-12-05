@@ -101,7 +101,7 @@ pub(crate) fn record_wan_capture_age(
         };
         deadline::capture_age(capture, now).ok().flatten()
     });
-    let limit = crate::route::fabric::network_repair::MAX_REPAIR_LIFETIME;
+    let limit = crate::link::routing::repair::MAX_REPAIR_LIFETIME;
     if let Some(age) = age
         && let Ok(latest) = u64::try_from(age.latest.as_nanos())
         && std::time::Duration::from_nanos(latest) < limit

@@ -193,44 +193,19 @@ Reverse messages are best-effort and idempotent. A consumer repeats a request
 while it still needs the result. One reverse route can therefore be shared by
 all destination shards instead of allocating one per sender.
 
-## Publishing plans to shards
+## Applying topology at a Fabric resident
 
-Routing plans are not shared-memory snapshots. The controller sends owned
-`ShardUpdate` values through a bounded mailbox. Each update has a strictly
-increasing generation and contains three kinds of work:
+The controller sends owned topology revisions to the Fabric resident. The
+resident prepares publication and route installs, applies participant effects,
+and applies receiver membership in bounded chunks before retiring old routes
+and resources. Changes can become visible incrementally, not as a snapshot swap.
+An applied revision is not a physical drain receipt. Cutoff acknowledgements
+wait for the affected owners and writers to settle.
 
-```text
-ShardUpdate {
-    participant_effects
-    lifecycle
-    plans
-}
-```
-
-Application is ordered for safety:
-
-1. insert participants and install new transports, track runtimes and routes;
-2. apply participant effects;
-3. replace or remove track plans in bounded chunks;
-4. retire old routes, transports, participants and track runtimes;
-5. advance the shard generation.
-
-This is an ordered generation transaction, not an atomic whole-shard swap.
-Plan entries may become visible incrementally. Installs happen before any plan
-can reference them, and retirements happen only after the plan phase, so a
-partially applied generation can drop a racing packet but cannot reinterpret it
-as another participant or route incarnation.
-
-The controller never waits for the packet path. If the update mailbox is full,
-the writer retains ordered generations in its own backlog and retries. The
-shard applies only a bounded amount of plan work per tick. Forwarding never
-takes a control-plane lock, waits for a generation or helps compile topology.
-
-Large lifecycle batches must remain exceptional. Plan replacement is chunked,
-but lifecycle operations in one update are currently applied as a batch; a
-change that can generate an unbounded lifecycle vector must split it before
-publication or extend the shard's lifecycle cursor. This is a forwarding-tail
-requirement, not merely a control-plane throughput concern.
+The bounded revision mailbox is separate from ordinary Fabric requests. A
+request can wait for a revision without occupying the lane that delivers it.
+If that lane is full, the controller retains the ordered backlog and retries.
+Forwarding neither takes a control-plane lock nor waits for a revision.
 
 ## Complexity contracts
 
@@ -364,7 +339,7 @@ tests pass:
 
 - `control/topology.rs` owns track identities, selectors and indexed matching.
 - `control/controller.rs` reconciles a track and compiles per-shard plans.
-- `shard_update.rs` defines the unified plan and ordered update message.
+- `shard/fabric_owner/revision.rs` defines the resident's ordered topology revision lane.
 - `shard/core.rs` applies updates and owns the packet loop.
 - `shard/router.rs` executes local, remote and reverse track forwarding.
 - `route.rs` defines packed routes, epochs, actions and the envelope.

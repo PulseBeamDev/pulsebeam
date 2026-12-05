@@ -322,9 +322,9 @@ impl Routing {
     pub(super) fn independent_media_repair(
         &self,
         actor: &ControllerActor<'_>,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
-    ) -> Option<crate::route::fabric::network_repair::MediaInterest> {
+    ) -> Option<crate::link::routing::repair::MediaInterest> {
         let links = actor.peer.links.as_ref()?;
         let source = links.protected_wan_source(interest.parent, now)?;
         let plan = self.protection_plan(actor, source.room, source.publisher.publication, now)?;
@@ -340,7 +340,7 @@ impl Routing {
             parent.ingress.association,
             interest.position,
         );
-        Some(crate::route::fabric::network_repair::MediaInterest { parent, ..interest })
+        Some(crate::link::routing::repair::MediaInterest { parent, ..interest })
     }
 
     pub(super) fn media_repair_grants(
@@ -374,7 +374,7 @@ impl Routing {
 
     pub(super) fn request_border_media_refresh(
         &self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
     ) {
         if let Some((_, lane)) = self

@@ -6,20 +6,50 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use crate::{
     id::ShardId,
-    route::fabric::{
-        LiveNetworkChild, LiveRelayChange, PublisherAnchor, PublisherInterest,
-        PublisherObservation, PublisherPosition, PublisherSendChange, WorkerMediaInstall,
-        WorkerMediaWithdrawal,
-        network_repair::{MediaRepairChild, RepairChild},
+    link::routing::{
+        LiveNetworkChild, LiveRelayChange, PublisherInterest, PublisherObservation,
+        PublisherSendChange,
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
-        target_demand::Observation,
+        repair::{MediaRepairChild, RepairChild},
     },
+    route::publication::{PublisherAnchor, PublisherPosition},
+    shard::fabric_owner::worker_media::{WorkerMediaInstall, WorkerMediaWithdrawal},
 };
+use pulsebeam_fabric::media::target_demand::Observation;
 
 use super::{
     core::{ShardCore, ShardExecution},
     feedback::{FeedbackSender, FeedbackTarget},
 };
+
+pub(crate) mod membership;
+pub(crate) mod revision;
+pub(crate) mod worker_media;
+
+pub(crate) struct ResidentPort {
+    pub(crate) topology: revision::TopologyWriter,
+    pub(crate) requests: FabricOwnerSender,
+}
+
+pub(crate) struct ResidentInbox {
+    pub(crate) revisions: revision::RevisionInbox,
+    pub(crate) requests: FabricOwnerReceiver,
+}
+
+pub(crate) fn attach(shard: ShardId) -> (ResidentPort, ResidentInbox) {
+    let (topology, revisions) = revision::revision_channel(shard);
+    let (send, recv) = channel();
+    (
+        ResidentPort {
+            topology,
+            requests: send,
+        },
+        ResidentInbox {
+            revisions,
+            requests: recv,
+        },
+    )
+}
 
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
 const BUDGET: usize = 32;
@@ -101,10 +131,10 @@ enum Operation {
     Refresh(Box<MediaRepairLookup>),
     Handoff(Box<PeerRepairHandoff>),
     DataExpectation(
-        crate::route::fabric::NetworkDataExpectation,
+        crate::link::routing::NetworkDataExpectation,
         oneshot::Sender<bool>,
     ),
-    RepairUnavailable(crate::route::fabric::network_repair::Interest),
+    RepairUnavailable(crate::link::routing::repair::Interest),
     Feedback(ShardId, LocalFeedback),
     WorkerMedia(Box<WorkerMediaInstall>),
 }
@@ -277,7 +307,7 @@ impl FabricOwnerSender {
     pub(crate) fn try_data_expectation(
         &self,
         after: u64,
-        notice: crate::route::fabric::NetworkDataExpectation,
+        notice: crate::link::routing::NetworkDataExpectation,
     ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
         self.try_ask(after, |result| Operation::DataExpectation(notice, result))
     }
@@ -285,7 +315,7 @@ impl FabricOwnerSender {
     pub(crate) fn try_repair_unavailable(
         &self,
         after: u64,
-        interest: crate::route::fabric::network_repair::Interest,
+        interest: crate::link::routing::repair::Interest,
     ) -> Result<(), mailbox::TrySendError<()>> {
         self.try_enqueue(after, Operation::RepairUnavailable(interest))
     }
@@ -475,7 +505,13 @@ impl FabricOwnerReceiver {
         Some((resident, request.after, feedback))
     }
 
+    #[cfg(test)]
     pub(super) fn drain(&mut self, core: &mut ShardCore) -> bool {
+        let generation = core.applied_update_generation();
+        self.drain_through(core, generation)
+    }
+
+    pub(super) fn drain_through(&mut self, core: &mut ShardCore, generation: u64) -> bool {
         for _ in 0..BUDGET {
             let Some(request) = self.waiting.take().or_else(|| self.mailbox.try_recv().ok()) else {
                 return false;
@@ -493,7 +529,7 @@ impl FabricOwnerReceiver {
             // may have published a withdrawal since the update turn checked it.
             if (matches!(request.operation, Operation::WorkerMedia(_))
                 && (!self.settling.is_empty() || self.poll_withdrawals()))
-                || core.applied_update_generation() < request.after
+                || generation < request.after
             {
                 self.waiting = Some(request);
                 return false;
@@ -560,20 +596,25 @@ mod tests {
         clock::WallAnchor,
         entity::{ConnectionId, TrackKind},
         id::ShardId,
-        route::fabric::membership::{ReceiverChange, ReceiverUpdate},
-        route::fabric::{
-            DataPublisher, PublicationSource, WorkerMediaControl, WorkerMediaCutoff,
-            WorkerMediaOwner, WorkerMediaRelation,
+        route::publication::{DataPublisher, PublicationSource},
+        shard::{
+            fabric_owner::{
+                membership::{ReceiverChange, ReceiverUpdate},
+                revision::revision_channel,
+                worker_media::{WorkerMediaControl, WorkerMediaRelation},
+            },
+            routing_port::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
         },
-        shard::routing_port::{SHARD_RECEIVER_UPDATE_BUDGET, ShardEvent},
-        shard_update::new_shard_update,
+    };
+    use pulsebeam_fabric::media::worker::{
+        MediaAdmission as WorkerMediaCutoff, MediaOwner as WorkerMediaOwner,
     };
     use std::{num::NonZeroU64, time::SystemTime};
 
     #[test]
     fn owner_reads_do_not_overtake_partially_applied_updates() {
         let shard = ShardId::new(0);
-        let (mut writer, updates) = new_shard_update(shard);
+        let (mut writer, updates) = revision_channel(shard);
         let now = Instant::now();
         let mut core = ShardCore::new(
             shard,

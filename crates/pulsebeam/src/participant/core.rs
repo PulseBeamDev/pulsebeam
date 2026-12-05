@@ -1106,7 +1106,7 @@ impl Connection {
     ) -> bool {
         let output = leg.output();
         if !self.fabric_io_authorized()
-            || self.media_egress.len() >= crate::route::fabric::local::MAX_BRANCHES
+            || self.media_egress.len() >= pulsebeam_fabric::media::fanout::MAX_BRANCHES
             || self.media_egress.contains_key(&output.mid)
             || self.has_fabric_rtp_output(branch)
             || !self.transport.fabric_rtp_sender_is_fresh(output)
@@ -1136,7 +1136,7 @@ impl Connection {
         &self,
         branch: FabricLocalBranch,
         track: TrackHandle,
-        encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+        encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
         target: u8,
     ) -> bool {
         self.media_egress.iter().any(|(&mid, output)| {
@@ -1266,7 +1266,7 @@ impl Connection {
         branch: FabricLocalBranch,
         mid: Mid,
         primary: u32,
-        emission: crate::route::fabric::local::Emission,
+        emission: pulsebeam_fabric::media::fanout::Emission,
         requires_dd: bool,
     ) -> bool {
         use crate::rtp::fabric_egress::{
@@ -1370,8 +1370,11 @@ impl Connection {
     pub(crate) fn accept_fabric_rtp(
         &mut self,
         branch: FabricLocalBranch,
-        offer: crate::route::fabric::local::RtpOffer<'_>,
-        video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
+        offer: pulsebeam_fabric::media::fanout::RtpOffer<'_>,
+        video_source: Option<(
+            TrackHandle,
+            Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        )>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
         self.admit_fabric_rtp(branch, (&offer.packet, offer.evidence), video_source, now)
@@ -1384,7 +1387,7 @@ impl Connection {
     pub(crate) fn accept_owned_fabric_rtp(
         &mut self,
         branch: FabricLocalBranch,
-        offer: crate::route::fabric::local::OwnedRtpOffer,
+        offer: pulsebeam_fabric::media::fanout::OwnedRtpOffer,
         video: Option<super::owner::RtpVideoSelection>,
         now: Instant,
     ) -> Result<OwnedRtpAdmission, AdmissionError> {
@@ -1418,7 +1421,10 @@ impl Connection {
         &mut self,
         branch: FabricLocalBranch,
         (packet, evidence): crate::rtp::fabric_egress::CandidatePacket<'_, P, E>,
-        video_source: Option<(TrackHandle, Option<crate::route::fabric::RtpSourceEncoding>)>,
+        video_source: Option<(
+            TrackHandle,
+            Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
+        )>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
         use pulsebeam_core::dd::output::Mode;
@@ -1483,8 +1489,8 @@ impl Connection {
     pub(crate) fn matches_network_repair(
         &self,
         branch: crate::shard::router::FabricLocalBranch,
-        child: crate::route::fabric::network_repair::RepairChild,
-        packet: &crate::route::fabric::local::OwnedPacket,
+        child: crate::link::routing::repair::RepairChild,
+        packet: &pulsebeam_fabric::media::fanout::OwnedPacket,
     ) -> bool {
         self.connection_id == child.receiver
             && self
@@ -1502,8 +1508,8 @@ impl Connection {
     pub(crate) fn accept_fabric_data(
         &mut self,
         branch: FabricLocalBranch,
-        offer: crate::route::fabric::local::DataOffer<'_>,
-    ) -> crate::route::fabric::local::DataWrite {
+        offer: pulsebeam_fabric::media::fanout::DataOffer<'_>,
+    ) -> pulsebeam_fabric::media::fanout::DataWrite {
         self.write_fabric_data(
             branch,
             offer.packet,
@@ -1517,9 +1523,9 @@ impl Connection {
         &mut self,
         branch: FabricLocalBranch,
         stage: data_fabric::ReceiverStage,
-        packet: crate::route::fabric::local::PacketView<'_>,
-        repair: Option<crate::route::fabric::local::RepairFragment>,
-    ) -> crate::route::fabric::local::DataWrite {
+        packet: pulsebeam_fabric::media::fanout::PacketView<'_>,
+        repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
+    ) -> pulsebeam_fabric::media::fanout::DataWrite {
         let installed = self
             .fabric_data
             .output(branch)
@@ -1530,8 +1536,8 @@ impl Connection {
     fn write_fabric_data(
         &mut self,
         branch: crate::shard::router::FabricLocalBranch,
-        packet: crate::route::fabric::local::PacketView<'_>,
-        repair: Option<crate::route::fabric::local::RepairFragment>,
+        packet: pulsebeam_fabric::media::fanout::PacketView<'_>,
+        repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
     ) -> Result<(), data_fabric::WriteError> {
         let output = self
             .fabric_data
@@ -1786,9 +1792,9 @@ impl Connection {
         &mut self,
         source: FabricSourceHandle,
         installation: pulsebeam_rtc::DataChannelInstallation,
-        report: crate::route::fabric::local::DeliveryReport,
-    ) -> crate::route::fabric::local::ExpectationWrite {
-        use crate::route::fabric::local::ExpectationWrite;
+        report: pulsebeam_fabric::media::fanout::DeliveryReport,
+    ) -> pulsebeam_fabric::media::fanout::ExpectationWrite {
+        use pulsebeam_fabric::media::fanout::ExpectationWrite;
         self.observe_native_terminal();
         let Some((owned, endpoint)) = self.reliable_publisher_lease(source, installation) else {
             return ExpectationWrite::Revoked;
@@ -1807,10 +1813,10 @@ impl Connection {
     pub(crate) fn write_fabric_expectation(
         &mut self,
         branch: crate::shard::router::FabricLocalBranch,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
         incarnation: std::num::NonZeroU64,
-    ) -> crate::route::fabric::local::ExpectationWrite {
-        use crate::route::fabric::local::ExpectationWrite;
+    ) -> pulsebeam_fabric::media::fanout::ExpectationWrite {
+        use pulsebeam_fabric::media::fanout::ExpectationWrite;
         use pulsebeam_proto::data_control::subscriber_observation::Record;
 
         self.observe_native_terminal();
@@ -1830,7 +1836,7 @@ impl Connection {
     pub(crate) fn write_fabric_receipt_ack(
         &mut self,
         lease: data_fabric::SubscriberLease,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
     ) -> bool {
         self.observe_native_terminal();
         self.reliable_subscriber_lease(lease.owned) == Some(lease)
@@ -1844,7 +1850,7 @@ impl Connection {
     fn write_fabric_subscriber_control(
         &mut self,
         lease: data_fabric::SubscriberLease,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
         observation: impl FnOnce(
             pulsebeam_proto::data_control::Expectation,
         )
@@ -1856,7 +1862,7 @@ impl Connection {
     pub(crate) fn write_fabric_repair_outcome(
         &mut self,
         lease: data_fabric::SubscriberLease,
-        request: crate::route::fabric::local::RepairRequest,
+        request: pulsebeam_fabric::media::fanout::RepairRequest,
         status: pulsebeam_proto::data_control::RepairStatus,
     ) -> bool {
         self.observe_native_terminal();
@@ -2140,7 +2146,7 @@ impl Connection {
     pub(crate) fn measured_fabric_ladder(
         &mut self,
         source: FabricSourceHandle,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
     ) -> Option<crate::rtp::monitor::MeasuredTargetLadder> {
         let primary = *encoding.primary;
         if self.media_ingress.get(&primary)?.publisher_source != Some(source) {
@@ -2156,7 +2162,7 @@ impl Connection {
     pub(crate) fn measure_fabric_dd(
         &mut self,
         source: FabricSourceHandle,
-        encoding: crate::route::fabric::RtpSourceEncoding,
+        encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
         now: Instant,
         facts: Option<crate::rtp::normalize::StreamFacts>,
         sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,

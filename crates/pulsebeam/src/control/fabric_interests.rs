@@ -11,7 +11,7 @@ use crate::{
         ConnectionId, EndpointKey, ParticipantId, ProjectId, ProjectRoomKey, PublicationKey,
         RoomId, TrackId, TrackKind,
     },
-    route::fabric::ShardDataReady,
+    shard::fabric_owner::worker_media::ShardDataReady,
     track::{SelectionPolicy, Track, TrackFilter},
 };
 

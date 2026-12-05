@@ -6,12 +6,12 @@ use std::{
 use pulsebeam_link::BindingCutoff;
 use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
-use crate::{
-    link::wan_host::{ParentSend, WarmFence, WarmRepairPacket},
-    route::fabric::{
-        network_repair::MAX_REPAIR_LIFETIME,
+use crate::link::{
+    routing::{
         relay::{LocatedRepair, MediaRepairLookup, MediaRepairParent},
+        repair::MAX_REPAIR_LIFETIME,
     },
+    wan_host::{ParentSend, WarmFence, WarmRepairPacket},
 };
 
 use super::{Demand, Ready};
@@ -89,10 +89,10 @@ impl Grant {
         demand: super::super::target_demand::Demand,
         now: Instant,
     ) {
-        use crate::route::fabric::{
+        use crate::link::routing::{
             LiveRelayChange, PublisherSendChange, relay::MediaRepairParent,
-            target_demand::VersionedUpdate,
         };
+        use pulsebeam_fabric::media::target_demand::VersionedUpdate;
         if self.parent.window.profile() != pulsebeam_core::fabric::Profile::Vp9 {
             return;
         }
@@ -129,7 +129,7 @@ impl Grant {
         let Source::Shard(parent) = self.path else {
             return None;
         };
-        crate::route::fabric::network_repair::supports_media_refresh(self.parent.window.profile())
+        crate::link::routing::repair::supports_media_refresh(self.parent.window.profile())
             .then_some(MediaRepairLookup {
                 parent: *parent,
                 position: demand.position,
@@ -247,13 +247,14 @@ mod tests {
     use crate::{
         entity::{ConnectionId, TrackKind},
         id::ShardId,
-        route::fabric::{
-            CompiledPublisherSend, LiveNextHop, PublisherAnchor,
-            local::Emission,
+        link::routing::{
+            CompiledPublisherSend,
             relay::{MediaRepairLookup, PeerRepairLookup},
         },
+        route::publication::PublisherAnchor,
     };
     use pulsebeam_core::fabric::{Profile, wan::Window};
+    use pulsebeam_fabric::{media::fanout::Emission, wan::relay::LiveNextHop};
     use pulsebeam_link::NodeRouteKey;
     use pulsebeam_runtime::time::Duration;
 

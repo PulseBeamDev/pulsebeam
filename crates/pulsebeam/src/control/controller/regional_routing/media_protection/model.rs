@@ -14,14 +14,13 @@ use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
-    link::WanDelivery,
-    route::{
-        NodeRouteAddress, RouteId,
-        fabric::{
-            LiveNetworkChild, PublisherAnchor, local::Emission, network_repair::MediaInterest,
-        },
+    link::{
+        WanDelivery,
+        routing::{LiveNetworkChild, repair::MediaInterest},
     },
+    route::{NodeRouteAddress, RouteId, publication::PublisherAnchor},
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Observation {

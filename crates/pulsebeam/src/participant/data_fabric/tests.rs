@@ -16,7 +16,7 @@ impl Fixture {
         Self {
             ledger: Source::new(clock),
             fanout: SourceFanout::new(
-                crate::route::fabric::local::Emission::new(
+                pulsebeam_fabric::media::fanout::Emission::new(
                     Profile::Data,
                     &[
                         ExtensionKind::DependencyDescriptor,
@@ -324,8 +324,8 @@ fn data_admission_uses_only_current_qualified_capture_calibration() {
 
 #[test]
 fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
-    use crate::route::fabric::local::RepairFragment;
     use pulsebeam_core::fabric::wan::Window;
+    use pulsebeam_fabric::media::fanout::RepairFragment;
 
     const BARE: [u8; 22] = [
         0x50, 0x44, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
@@ -398,7 +398,7 @@ fn optional_descriptor_round_trips_through_bound_wan_live_and_repair() {
 }
 
 pub(crate) fn maximum_dd_bytes(
-    fragment: crate::route::fabric::local::RepairFragment,
+    fragment: pulsebeam_fabric::media::fanout::RepairFragment,
 ) -> [u8; data_record::MAX_ENDPOINT_RECORD_BYTES] {
     let count = fragment.index + 1;
     let dd = [0x80; data_record::MAX_DESCRIPTOR_BYTES];
@@ -436,7 +436,7 @@ pub(crate) fn admit_dd_fixture(bytes: &[u8], sequence: u64, now: Instant) -> Own
 
 pub(crate) fn reconstruct_dd_fixture(
     packet: &FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
-    repair: Option<crate::route::fabric::local::RepairFragment>,
+    repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
 ) -> [u8; data_record::MAX_ENDPOINT_RECORD_BYTES] {
     let projected = project_record(packet, Some(CLOCK), repair).unwrap();
     let mut output = [0; data_record::MAX_ENDPOINT_RECORD_BYTES];
@@ -446,9 +446,9 @@ pub(crate) fn reconstruct_dd_fixture(
 
 #[test]
 fn maximum_dd_record_keeps_its_budget_across_wan_relay_and_repair() {
-    use crate::route::fabric::local::RepairFragment;
     use core::num::NonZeroU32;
     use pulsebeam_core::fabric::{MAX_WAN_RTP_BYTES, wan::Window};
+    use pulsebeam_fabric::media::fanout::RepairFragment;
 
     let fragment = RepairFragment {
         unit_seq: 17,

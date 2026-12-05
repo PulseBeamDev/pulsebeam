@@ -358,7 +358,7 @@ impl PeerNetwork {
         &mut self,
         io: &PeerIo,
         (shard, event): ShardEventMessage,
-        alternate: Option<crate::route::fabric::network_repair::MediaInterest>,
+        alternate: Option<crate::link::routing::repair::MediaInterest>,
     ) {
         match event {
             ShardEvent::NetworkMediaRefresh(interest) => {
@@ -393,7 +393,7 @@ impl PeerNetwork {
                 }
             }
             ShardEvent::NetworkDataRepair(event) => {
-                use crate::route::fabric::network_repair::InterestEvent;
+                use crate::link::routing::repair::InterestEvent;
                 let network = match &*event {
                     InterestEvent::Request(interest) | InterestEvent::Cancel(interest) => {
                         interest.parent.ingress.association

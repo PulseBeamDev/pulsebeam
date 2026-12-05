@@ -729,7 +729,7 @@ impl ReceiveLegs {
     fn alternate_repair_leg(
         &self,
         plan: &RoutePlan<'_>,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
         fresh: impl Fn(&Input<()>) -> bool,
     ) -> Option<&Input<()>> {
@@ -802,9 +802,9 @@ impl Receivers {
         &self,
         links: &MediaLinks,
         plan: &ReceiverPlan<'_>,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
-    ) -> Option<crate::route::fabric::LiveNetworkChild> {
+    ) -> Option<crate::link::routing::LiveNetworkChild> {
         let state = self.routes.get(&plan.route.permit.source.scope())?;
         let other = state.alternate_repair_leg(&plan.route, interest, now, |leg| {
             leg.fresh_media(links, now)

@@ -75,7 +75,7 @@ impl Demand {
     pub(in crate::control::controller) fn send_refresh(
         lane: &pulsebeam_link::PeerControl,
         epoch: pulsebeam_runtime::time::Instant,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
         let Some(window) = interest

@@ -10,7 +10,7 @@ use crate::{
     entity::{
         ConnectionId, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId, TrackKind,
     },
-    route::fabric::PublisherInterest,
+    link::routing::PublisherInterest,
 };
 
 const TAG: &[u8] = &[1, 0x17, 0];

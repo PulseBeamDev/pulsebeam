@@ -6,8 +6,10 @@ use pulsebeam_runtime::time::Instant;
 
 use crate::{
     control::{link::wan::RepairSendPermit, peer_io::PeerIo},
-    link::wan_host::{ParentSend, PendingTx},
-    route::fabric::relay::PeerRepairHandoff,
+    link::{
+        routing::relay::PeerRepairHandoff,
+        wan_host::{ParentSend, PendingTx},
+    },
 };
 
 use super::super::media_repair::Packet;

@@ -45,12 +45,8 @@ use crate::shard::{
     feedback::{self, FeedbackInbox, FeedbackPort, FeedbackSender, FeedbackTarget},
     router::{FabricLocalBranch, FabricSourceHandle},
 };
-use crate::{
-    entity::PublicationKey,
-    keys::TrackHandle,
-    media::Mid,
-    route::fabric::local::{Emission, OwnedRtpOffer},
-};
+use crate::{entity::PublicationKey, keys::TrackHandle, media::Mid};
+use pulsebeam_fabric::media::fanout::{Emission, OwnedRtpOffer};
 use sources::{RtpOwnerEvent, RtpPublicationInstall, RtpSourceHandles};
 
 pub(crate) const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
@@ -114,7 +110,7 @@ pub(crate) enum RtcMessage {
 
 pub(crate) struct DdObservation {
     pub(crate) source: FabricSourceHandle,
-    pub(crate) encoding: crate::route::fabric::RtpSourceEncoding,
+    pub(crate) encoding: crate::shard::fabric_owner::worker_media::RtpSourceEncoding,
     pub(crate) at: Instant,
     pub(crate) facts: Option<crate::rtp::normalize::StreamFacts>,
     pub(crate) sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
@@ -138,12 +134,12 @@ pub(crate) enum RtcDataControl {
     RetirePublisher(FabricSourceHandle, pulsebeam_rtc::DataChannelInstallation),
     Expectation(
         SubscriberLease,
-        crate::route::fabric::local::DataExpectation,
+        pulsebeam_fabric::media::fanout::DataExpectation,
     ),
     Delivery(
         FabricSourceHandle,
         pulsebeam_rtc::DataChannelInstallation,
-        crate::route::fabric::local::DeliveryReport,
+        pulsebeam_fabric::media::fanout::DeliveryReport,
     ),
     Original(
         FabricSourceHandle,
@@ -152,11 +148,11 @@ pub(crate) enum RtcDataControl {
     ),
     ReceiptAck(
         SubscriberLease,
-        crate::route::fabric::local::DataExpectation,
+        pulsebeam_fabric::media::fanout::DataExpectation,
     ),
     RepairOutcome(
         SubscriberLease,
-        crate::route::fabric::local::RepairRequest,
+        pulsebeam_fabric::media::fanout::RepairRequest,
         pulsebeam_proto::data_control::RepairStatus,
     ),
 }
@@ -165,8 +161,8 @@ pub(crate) struct RtcDataOffer {
     pub(crate) branch: FabricLocalBranch,
     pub(crate) stage: ReceiverStage,
     pub(crate) sequence: u64,
-    pub(crate) packet: crate::route::fabric::local::OwnedPacket,
-    pub(crate) repair: Option<crate::route::fabric::local::RepairRequest>,
+    pub(crate) packet: pulsebeam_fabric::media::fanout::OwnedPacket,
+    pub(crate) repair: Option<pulsebeam_fabric::media::fanout::RepairRequest>,
     pub(crate) expires: Instant,
     pub(crate) permission: RtpWritePermission,
 }
@@ -174,13 +170,13 @@ pub(crate) struct RtcDataOffer {
 pub(crate) enum RtcDataResult {
     Expectation {
         lease: SubscriberLease,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
         at: Instant,
     },
     Delivery {
         source: FabricSourceHandle,
-        report: crate::route::fabric::local::DeliveryReport,
-        written: crate::route::fabric::local::ExpectationWrite,
+        report: pulsebeam_fabric::media::fanout::DeliveryReport,
+        written: pulsebeam_fabric::media::fanout::ExpectationWrite,
     },
     Install {
         stage: ReceiverStage,
@@ -192,7 +188,7 @@ pub(crate) enum RtcDataResult {
         branch: FabricLocalBranch,
         sequence: u64,
         accepted_at: Instant,
-        result: crate::route::fabric::local::DataWrite,
+        result: pulsebeam_fabric::media::fanout::DataWrite,
     },
 }
 
@@ -204,7 +200,7 @@ pub(crate) struct DataPublisherInstall {
 #[derive(Clone, Copy)]
 pub(crate) struct RtpVideoSelection {
     pub(crate) track: TrackHandle,
-    pub(crate) encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    pub(crate) encoding: Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding>,
     pub(crate) target: u8,
 }
 
@@ -624,7 +620,7 @@ struct RtcOwner {
 
 impl RtcOwner {
     fn handle_data_control(&mut self, control: RtcDataControl, notice: &mut RtcNotice) {
-        use crate::route::fabric::local::DataWrite;
+        use pulsebeam_fabric::media::fanout::DataWrite;
         match control {
             RtcDataControl::Install { stage, binding } => {
                 let mut sink = notice.events.participant_sink(notice.who);
@@ -687,7 +683,7 @@ impl RtcOwner {
                         lease.branch,
                         unit,
                         lease.endpoint.branch,
-                    ) == crate::route::fabric::local::ExpectationWrite::Queued
+                    ) == pulsebeam_fabric::media::fanout::ExpectationWrite::Queued
                 {
                     notice.data.push(RtcDataResult::Expectation {
                         lease,

@@ -8,14 +8,17 @@ use vstd::prelude::*;
 use crate::{
     control::controller::peer_ownership::relay::fabric::WanLiveRouteAck,
     id::ShardId,
+    link::routing::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
     log,
-    route::fabric::PublicationSource,
-    route::fabric::{
-        NetworkDataExpectation, PublisherInterest, PublisherObservation, WorkerMediaBindingId,
-        WorkerMediaInstall, WorkerMediaOwner, WorkerMediaRetirement, WorkerMediaWithdrawal,
+    route::publication::PublicationSource,
+    shard::fabric_owner::{
+        FabricOwnerSender, ResidentPort, WithdrawalBatch,
+        revision::TopologyWriter,
+        worker_media::{WorkerMediaInstall, WorkerMediaRetirement, WorkerMediaWithdrawal},
     },
-    shard::fabric_owner::{FabricOwnerSender, WithdrawalBatch},
-    shard_update::ShardUpdateWriter,
+};
+use pulsebeam_fabric::media::worker::{
+    MediaBindingId as WorkerMediaBindingId, MediaOwner as WorkerMediaOwner,
 };
 
 verus! {
@@ -79,7 +82,7 @@ struct WorkerMediaEgress {
 }
 
 impl WorkerMediaEgress {
-    fn publish(&mut self, writer: &ShardUpdateWriter) {
+    fn publish(&mut self, writer: &TopologyWriter) {
         if !self.staged.is_empty() {
             self.withdrawals.push_back(PendingWithdrawals {
                 previous: writer.published_through(),
@@ -94,7 +97,7 @@ impl WorkerMediaEgress {
     fn flush_withdrawals(
         &mut self,
         owner: Option<&FabricOwnerSender>,
-        writer: &mut ShardUpdateWriter,
+        writer: &mut TopologyWriter,
     ) -> bool {
         let Some(PendingWithdrawals { previous, batch }) = self.withdrawals.pop_front() else {
             return false;
@@ -121,7 +124,7 @@ impl WorkerMediaEgress {
             .map_or(u64::MAX, |pending| pending.previous)
     }
 
-    fn has_output(&self, writer: &ShardUpdateWriter) -> bool {
+    fn has_output(&self, writer: &TopologyWriter) -> bool {
         !self.withdrawals.is_empty() || writer.has_backlog()
     }
 }
@@ -130,7 +133,7 @@ pub(crate) struct PeerIo {
     pub(super) sequence: UpdateSequence,
     pub(super) links: Option<super::link::Links>,
     pub(super) fabric_owners: Vec<FabricOwnerSender>,
-    pub(super) updates: Vec<ShardUpdateWriter>,
+    pub(super) updates: Vec<TopologyWriter>,
     pub(super) update_touched: Vec<bool>,
     pending_updates: VecDeque<ShardId>,
     pub(super) update_queued: Vec<bool>,
@@ -139,7 +142,17 @@ pub(crate) struct PeerIo {
 }
 
 impl PeerIo {
-    pub(crate) fn new(updates: Vec<ShardUpdateWriter>) -> Self {
+    pub(crate) fn attach(ports: Vec<ResidentPort>) -> Self {
+        let (updates, owners) = ports
+            .into_iter()
+            .map(|port| (port.topology, port.requests))
+            .unzip();
+        let mut io = Self::new(updates);
+        io.fabric_owners = owners;
+        io
+    }
+
+    pub(super) fn new(updates: Vec<TopologyWriter>) -> Self {
         let shards = updates.len();
         Self {
             sequence: UpdateSequence::default(),
@@ -168,7 +181,8 @@ impl PeerIo {
         }
     }
 
-    pub(crate) fn set_fabric_owners(&mut self, owners: Vec<FabricOwnerSender>) {
+    #[cfg(test)]
+    pub(super) fn set_fabric_owners(&mut self, owners: Vec<FabricOwnerSender>) {
         self.fabric_owners = owners;
     }
 
@@ -291,7 +305,7 @@ impl PeerIo {
 
     pub(super) fn cancel_peer_repair_receive(
         &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
+        interest: crate::link::routing::repair::Interest,
     ) {
         if let Some(links) = &mut self.links {
             links.cancel_wan_repair(interest);
@@ -300,10 +314,10 @@ impl PeerIo {
 
     pub(super) fn try_handoff_peer_repair(
         &mut self,
-        handoff: Box<crate::route::fabric::relay::PeerRepairHandoff>,
+        handoff: Box<crate::link::routing::relay::PeerRepairHandoff>,
     ) -> Result<
         (),
-        pulsebeam_queue::TrySendError<Box<crate::route::fabric::relay::PeerRepairHandoff>>,
+        pulsebeam_queue::TrySendError<Box<crate::link::routing::relay::PeerRepairHandoff>>,
     > {
         self.publish_staged();
         let Some((owner, after)) = self.fabric_owner_at(handoff.located.lookup.shard()) else {
@@ -314,8 +328,8 @@ impl PeerIo {
 
     pub(super) fn locate_peer_repair(
         &mut self,
-        lookup: crate::route::fabric::relay::PeerRepairLookup,
-    ) -> Option<oneshot::Receiver<Option<crate::route::fabric::relay::LocatedRepair>>> {
+        lookup: crate::link::routing::relay::PeerRepairLookup,
+    ) -> Option<oneshot::Receiver<Option<crate::link::routing::relay::LocatedRepair>>> {
         self.publish_staged();
         let (owner, after) = self.fabric_owner_at(lookup.shard())?;
         owner.locate_repair(after, lookup)
@@ -323,7 +337,7 @@ impl PeerIo {
 
     pub(super) fn refresh_peer_media(
         &mut self,
-        lookups: impl IntoIterator<Item = crate::route::fabric::relay::MediaRepairLookup>,
+        lookups: impl IntoIterator<Item = crate::link::routing::relay::MediaRepairLookup>,
     ) {
         let mut lookups = lookups.into_iter().peekable();
         if lookups.peek().is_none() {
@@ -382,7 +396,7 @@ impl PeerIo {
 
     pub(super) fn try_settle_unavailable_network_repair(
         &mut self,
-        interest: crate::route::fabric::network_repair::Interest,
+        interest: crate::link::routing::repair::Interest,
         now: pulsebeam_runtime::time::Instant,
     ) -> Result<(), pulsebeam_queue::TrySendError<()>> {
         if !self
@@ -582,9 +596,8 @@ mod tests {
     use crate::{
         control::link::{TransitIngress, TransitKind},
         entity::{ConnectionId, ProjectRoomKey, RoomId},
-        route::fabric::PublicationSource,
-        shard::core::ShardCore,
-        shard_update::new_shard_update,
+        route::publication::PublicationSource,
+        shard::{core::ShardCore, fabric_owner::revision::revision_channel},
     };
 
     #[test]
@@ -600,7 +613,7 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn regional_transit_installs_and_retires_without_an_edge_holder() {
         let shard = ShardId::new(0);
-        let (writer, updates) = new_shard_update(shard);
+        let (writer, updates) = revision_channel(shard);
         let mut io = PeerIo::new(vec![writer]);
         let now = Instant::now();
         let mut core = ShardCore::new(

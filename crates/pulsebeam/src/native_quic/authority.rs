@@ -3,9 +3,9 @@ use crate::{
     participant::media_authority::{
         MediaAuthority, MediaGrant, PublisherOutputAuthority, RtpWritePermission, unix_now,
     },
-    route::fabric::local::BranchAuthority,
     shard::quic::OutputAuthority,
 };
+use pulsebeam_fabric::media::fanout::BranchAuthority;
 
 pub(crate) struct ResourceGeneration {
     issuer: MediaGrant,

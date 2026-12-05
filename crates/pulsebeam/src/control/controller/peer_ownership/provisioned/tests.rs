@@ -7,12 +7,18 @@ use crate::{
     control::{controller::ownership::ClaimRank, native::fixture::audio_track},
     entity::{ConnectionId, EndpointKey, ParticipantId, RoomId, TrackId, TrackKind},
     id::ShardId,
-    link::wan_host::SendFixture,
-    route::fabric::{
-        CompiledPublisherSend, LiveNextHop, PublisherAnchor,
-        local::{Emission, RepairFragment, RepairRequest},
-        relay::{PeerRepairLookup, PublisherRepairLookup},
+    link::{
+        routing::{
+            CompiledPublisherSend,
+            relay::{PeerRepairLookup, PublisherRepairLookup},
+        },
+        wan_host::SendFixture,
     },
+    route::publication::PublisherAnchor,
+};
+use pulsebeam_fabric::{
+    media::fanout::{Emission, RepairFragment, RepairRequest},
+    wan::relay::LiveNextHop,
 };
 
 use super::{fabric_data::*, *};

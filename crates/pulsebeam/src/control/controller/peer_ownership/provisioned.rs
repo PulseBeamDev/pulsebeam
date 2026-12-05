@@ -50,12 +50,12 @@ use crate::{
         peer_io::PeerIo,
     },
     entity::ProjectRoomKey,
-    route::fabric::PublicationSource,
-    route::fabric::{
-        PublisherAnchor, PublisherObservation, PublisherPosition,
-        network_repair::{Interest, MAX_REPAIR_LIFETIME},
+    link::routing::{
+        PublisherObservation,
         relay::LocatedRepair,
+        repair::{Interest, MAX_REPAIR_LIFETIME},
     },
+    route::publication::{PublicationSource, PublisherAnchor, PublisherPosition},
 };
 
 const REFRESH: Duration = Duration::from_secs(3);
@@ -170,7 +170,7 @@ impl Transport {
 struct PendingExpectation {
     frame: fabric_data::Frame,
     expires: Instant,
-    notices: Vec<(crate::route::fabric::NetworkDataExpectation, u64)>,
+    notices: Vec<(crate::link::routing::NetworkDataExpectation, u64)>,
     receipts: Vec<oneshot::Receiver<bool>>,
     failed: bool,
 }
@@ -425,7 +425,7 @@ struct RepairInterest {
 
 enum RepairInterestState {
     Lookup { sent: bool },
-    WanRepair(crate::route::fabric::network_repair::RepairChild),
+    WanRepair(crate::link::routing::repair::RepairChild),
     Unavailable,
     Cancelled,
 }
@@ -654,7 +654,7 @@ impl Peer {
 
     pub(in crate::control) fn allows_wan_data_expectation(
         &self,
-        expectation: &crate::route::fabric::PublisherExpectation,
+        expectation: &crate::link::routing::PublisherExpectation,
         now: Instant,
     ) -> bool {
         self.association.as_ref().is_some_and(|association| {
@@ -667,7 +667,7 @@ impl Peer {
 
     pub(in crate::control) fn send_publisher_data_expectation(
         &self,
-        expectation: crate::route::fabric::PublisherExpectation,
+        expectation: crate::link::routing::PublisherExpectation,
         now: Instant,
     ) {
         self.send_data_expectation(
@@ -681,9 +681,9 @@ impl Peer {
 
     fn send_data_expectation(
         &self,
-        next: crate::route::fabric::LiveNextHop,
+        next: pulsebeam_fabric::wan::relay::LiveNextHop,
         source: NonZeroU64,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
         expires: Instant,
         now: Instant,
     ) {
@@ -725,7 +725,7 @@ impl Peer {
 
     pub(in crate::control) fn request_media_refresh(
         &self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
     ) {
         let Some(association) = self.association.as_ref().filter(|association| {
@@ -739,7 +739,7 @@ impl Peer {
 
     pub(in crate::control) fn request_media_repair(
         &mut self,
-        interest: crate::route::fabric::network_repair::MediaInterest,
+        interest: crate::link::routing::repair::MediaInterest,
         now: Instant,
     ) -> bool {
         if let Some(assoc) = &mut self.association
@@ -1369,7 +1369,7 @@ impl Association {
         refresh: bool,
         now: Instant,
     ) {
-        use crate::route::fabric::relay::{MediaRepairLookup, PeerRepairLookup};
+        use crate::link::routing::relay::{MediaRepairLookup, PeerRepairLookup};
         let publisher = self
             .wan_publishers
             .media_repair_grant(self.network, demand, now);
@@ -1415,7 +1415,7 @@ impl Association {
     ) {
         use pulsebeam_fabric::media::expectation::Path;
 
-        use crate::route::fabric::relay::PeerRepairLookup;
+        use crate::link::routing::relay::PeerRepairLookup;
         let Some((route, parent)) = self.wan_publishers.repair_parent(self.network, scope, now)
         else {
             return;
@@ -1597,7 +1597,7 @@ impl Association {
     }
 
     fn flush_data_expectations(&mut self, io: &PeerIo, now: Instant, expires_at: LinkTime) {
-        use crate::route::fabric::local::PropagationOutcome;
+        use pulsebeam_fabric::media::fanout::PropagationOutcome;
         let lane = &self.lane;
         self.data_expectations.retain_mut(|pending| {
             if now >= pending.expires {

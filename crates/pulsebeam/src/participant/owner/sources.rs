@@ -6,9 +6,10 @@ use crate::{
         Connection,
         effect::{AttachRtpIngress, AttachedRtpIngress, RtpPublicationOffers},
     },
-    route::fabric::{RtpSourceEncoding, local::Emission},
+    shard::fabric_owner::worker_media::RtpSourceEncoding,
     track::{MAX_SIMULCAST_LAYERS, TrackMeta},
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 use crate::shard::router::FabricSourceHandle;
 

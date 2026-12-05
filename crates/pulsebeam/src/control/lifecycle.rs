@@ -20,10 +20,11 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey},
     id::ShardId,
     participant::ParticipantEffect,
-    route::fabric::PublicationSource,
-    route::fabric::{RtpSourceEncoding, local::Emission},
+    route::publication::PublicationSource,
+    shard::fabric_owner::worker_media::RtpSourceEncoding,
     track::{Track, TrackFilter, TrackSelector},
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 const SELECTOR_SCAN_BUDGET: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
@@ -678,7 +679,7 @@ impl TrackLifecycle {
         room: ProjectRoomKey,
         publication: PublicationKey,
         registry: &RoomRegistry,
-    ) -> Option<(ShardId, crate::route::fabric::PublisherAnchor)> {
+    ) -> Option<(ShardId, crate::route::publication::PublisherAnchor)> {
         let shard = self.network_source(room, publication, registry)?;
         let track = self.source_exact(room, publication)?;
         let (incarnation, emission) = match track {
@@ -701,7 +702,7 @@ impl TrackLifecycle {
         };
         Some((
             shard,
-            crate::route::fabric::PublisherAnchor {
+            crate::route::publication::PublisherAnchor {
                 publication,
                 connection: track.meta().connection_id,
                 incarnation,
@@ -785,7 +786,7 @@ impl TrackLifecycle {
         Option<(
             ProjectRoomKey,
             ShardId,
-            crate::route::fabric::PublisherAnchor,
+            crate::route::publication::PublisherAnchor,
         )>,
         Option<NamedTrack>,
         bool,
@@ -1383,7 +1384,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::{RoomId, TrackKind},
-        route::fabric::membership::{ReceiverChange, ReceiverUpdate},
+        shard::fabric_owner::membership::{ReceiverChange, ReceiverUpdate},
         track::{DataLane, SelectionPolicy, Topic, TrackMeta},
     };
 
@@ -1879,7 +1880,8 @@ mod tests {
             rid: None,
             payload_type: 96_u8.into(),
         };
-        let emission = |profile| crate::route::fabric::local::Emission::new(profile, &[]).unwrap();
+        let emission =
+            |profile| pulsebeam_fabric::media::fanout::Emission::new(profile, &[]).unwrap();
         assert!(
             lifecycle
                 .set_local_rtp_source(
@@ -1906,7 +1908,7 @@ mod tests {
             anchor(&lifecycle),
             Some((
                 ShardId::new(0),
-                crate::route::fabric::PublisherAnchor {
+                crate::route::publication::PublisherAnchor {
                     publication: identity.publication_id,
                     connection,
                     incarnation,

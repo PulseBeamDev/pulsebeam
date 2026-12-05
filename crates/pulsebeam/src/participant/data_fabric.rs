@@ -27,10 +27,8 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use crate::{
-    media::ChannelId,
-    route::fabric::local::{OwnedPacket, SourceFanout},
-};
+use crate::media::ChannelId;
+use pulsebeam_fabric::media::fanout::{OwnedPacket, SourceFanout};
 
 const WINDOW: usize = 512;
 const WINDOW_MASK: u64 = 511;
@@ -80,7 +78,7 @@ pub(crate) struct SubscriberLease {
 impl SubscriberLease {
     pub(crate) fn expectation(
         self,
-        unit: crate::route::fabric::local::DataExpectation,
+        unit: pulsebeam_fabric::media::fanout::DataExpectation,
     ) -> pulsebeam_proto::data_control::Expectation {
         use pulsebeam_proto::data_control::{BranchUnit, Expectation, SourceUnit};
         Expectation {
@@ -97,7 +95,7 @@ impl SubscriberLease {
 
     pub(crate) fn repair_outcome(
         self,
-        request: crate::route::fabric::local::RepairRequest,
+        request: pulsebeam_fabric::media::fanout::RepairRequest,
         status: pulsebeam_proto::data_control::RepairStatus,
     ) -> pulsebeam_proto::data_control::subscriber_observation::Record {
         use pulsebeam_proto::data_control::{
@@ -181,9 +179,9 @@ pub(crate) fn publisher_observation(
 
 pub(crate) fn publisher_delivery_record(
     endpoint: PublisherBinding,
-    report: crate::route::fabric::local::DeliveryReport,
+    report: pulsebeam_fabric::media::fanout::DeliveryReport,
 ) -> pulsebeam_proto::data_control::publisher_observation::Record {
-    use crate::route::fabric::local::DeliveryOutcome;
+    use pulsebeam_fabric::media::fanout::DeliveryOutcome;
     use pulsebeam_proto::data_control::{
         self, BranchUnit, ControlOutcome, Expectation, SourceUnit, publisher_observation::Record,
     };
@@ -328,7 +326,7 @@ impl Output {
     pub(super) fn matches_repair(
         &self,
         packet: &OwnedPacket,
-        repair: crate::route::fabric::local::RepairFragment,
+        repair: pulsebeam_fabric::media::fanout::RepairFragment,
     ) -> bool {
         let clock = self
             .clock
@@ -340,8 +338,8 @@ impl Output {
     pub(super) fn write(
         &self,
         transport: &mut super::transport::RtcDriver,
-        packet: crate::route::fabric::local::PacketView<'_>,
-        repair: Option<crate::route::fabric::local::RepairFragment>,
+        packet: pulsebeam_fabric::media::fanout::PacketView<'_>,
+        repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
     ) -> Result<(), WriteError> {
         if !transport.supports_fabric_data(self.installation) {
             return Err(WriteError::Binding);
@@ -480,7 +478,7 @@ impl Leases {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReliableAdmission<I = pulsebeam_rtc::DataChannelInstallation> {
-    pub(crate) unit: crate::route::fabric::local::DataExpectation,
+    pub(crate) unit: pulsebeam_fabric::media::fanout::DataExpectation,
     pub(crate) expires: Instant,
     pub(crate) acknowledge: bool,
     pub(crate) fragment_index: u16,
@@ -664,7 +662,7 @@ impl<I: Copy + Eq> PublisherSource<I> {
             arrival: now,
             sequence: admission.sequence,
             reliable: self.reliable_endpoint.map(|_| ReliableAdmission {
-                unit: crate::route::fabric::local::DataExpectation {
+                unit: pulsebeam_fabric::media::fanout::DataExpectation {
                     unit_seq: admission.unit.unit_seq,
                     fragment_count: admission.unit.fragment_count,
                 },
@@ -1420,7 +1418,7 @@ fn packet_descriptor<P: AsRef<[u8]>, E: AsRef<[u8]>>(packet: &FabricPacket<P, E>
 pub(crate) fn project_sctp_record<'data, 'clock>(
     packet: &'data FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
     clock: Option<Clock<'clock>>,
-    repair: Option<crate::route::fabric::local::RepairFragment>,
+    repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
 ) -> Result<Record<'data, 'clock>, Error> {
     let record = project_record(packet, clock, repair)?;
     if record.dependency_descriptor().is_some() {
@@ -1432,7 +1430,7 @@ pub(crate) fn project_sctp_record<'data, 'clock>(
 pub(crate) fn project_record<'data, 'clock>(
     packet: &'data FabricPacket<impl AsRef<[u8]>, impl AsRef<[u8]>>,
     clock: Option<Clock<'clock>>,
-    repair: Option<crate::route::fabric::local::RepairFragment>,
+    repair: Option<pulsebeam_fabric::media::fanout::RepairFragment>,
 ) -> Result<Record<'data, 'clock>, Error> {
     let header = packet.header();
     if header.profile != Profile::Data {

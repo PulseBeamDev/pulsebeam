@@ -44,9 +44,12 @@ class RuntimeBoundaryTests(unittest.TestCase):
         owner = CRATES / "pulsebeam-fabric" / "src"
         local = (owner / "lib.rs").read_text()
         remote = (owner / "remote.rs").read_text()
-        edge = (CRATES / "pulsebeam" / "src/route/fabric.rs").read_text()
-        self.assertIn("pulsebeam_fabric::media::fanout", edge)
-        self.assertNotIn("mod local;", edge)
+        app = CRATES / "pulsebeam" / "src"
+        worker = (app / "shard/fabric_owner/worker_media.rs").read_text()
+        route = (app / "route.rs").read_text()
+        self.assertIn("fanout as local", worker)
+        self.assertNotIn("mod fabric;", route)
+        self.assertNotIn("mod local;", worker)
         self.assertIn("Retained<Image<P>>", local)
         self.assertNotIn("LocalBuffer", local + remote)
         self.assertNotIn("PreparedTx", local + remote)
@@ -141,7 +144,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
 
     def test_owner_delivery_does_not_use_retired_view_updates(self):
         app = CRATES / "pulsebeam" / "src"
-        delta = (app / "shard_update.rs").read_text()
+        delta = (app / "shard/fabric_owner/revision.rs").read_text()
         for retired in (
             "stage_transport_alias_retirement",
             "transport_alias_retirements",
@@ -162,17 +165,19 @@ class RuntimeBoundaryTests(unittest.TestCase):
         ):
             self.assertNotIn(retired, (app / path).read_text())
 
-    def test_fabric_owner_work_uses_the_resident_not_shard_updates(self):
+    def test_fabric_owner_work_uses_the_resident_not_topology_revisions(self):
         app = CRATES / "pulsebeam" / "src"
         worker = (app / "shard/routing_port.rs").read_text()
         node = (app / "node.rs").read_text()
         owner = (app / "shard/fabric_owner.rs").read_text()
-        updates = (app / "shard_update.rs").read_text() + (
+        updates = (app / "shard/fabric_owner/revision.rs").read_text() + (
             (app / "shard/updates.rs").read_text().split("\n#[cfg(test)]\nmod tests", 1)[0]
         )
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
         self.assertNotIn("feedback::channel()", node)
+        self.assertNotIn("revision_channel(", node)
+        self.assertIn("fabric_owner::attach(shard_id)", node)
         self.assertNotIn("rtc_install", owner)
         for owner_work in (
             "LocalFeedback", "local_feedback", "WorkerMediaInstall", "worker_media_install",

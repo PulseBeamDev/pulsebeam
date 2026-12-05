@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     control::{controller::ControllerActor, topology::NamedTrack},
     entity::{ProjectId, ProjectRoomKey},
-    route::fabric::{PublisherAnchor, PublisherPosition},
+    route::publication::{PublisherAnchor, PublisherPosition},
 };
 
 use super::{

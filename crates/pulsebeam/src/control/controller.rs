@@ -508,8 +508,8 @@ type MaterializationCutoffs = arrayvec::ArrayVec<oneshot::Sender<()>, 4>;
 enum NativeCutoffReceipt {
     Shard(oneshot::Receiver<()>),
     Ordered {
-        target: crate::route::fabric::ShardDataReady,
-        applied: oneshot::Receiver<crate::route::fabric::ShardDataReady>,
+        target: crate::shard::fabric_owner::worker_media::ShardDataReady,
+        applied: oneshot::Receiver<crate::shard::fabric_owner::worker_media::ShardDataReady>,
     },
 }
 
@@ -804,7 +804,7 @@ struct RenewalResult {
 
 type PublisherAnchorSample<T> = (
     T,
-    oneshot::Receiver<Option<crate::route::fabric::PublisherPosition>>,
+    oneshot::Receiver<Option<crate::route::publication::PublisherPosition>>,
 );
 
 type OwnedReply = oneshot::Sender<Result<creation::Delivery, super::api::ProblemResponse>>;
@@ -3113,7 +3113,7 @@ impl<'fabric> ControllerActor<'fabric> {
             .updates
             .len()
             .saturating_mul(
-                std::mem::size_of::<crate::shard_update::ShardUpdate>()
+                std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
                     .saturating_add(std::mem::size_of::<NativeCutoffReceipt>())
                     .saturating_add(std::mem::size_of::<bool>()),
             )
@@ -3137,7 +3137,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 .peer
                 .updates
                 .iter()
-                .any(crate::shard_update::ShardUpdateWriter::is_closed)
+                .any(crate::shard::fabric_owner::revision::TopologyWriter::is_closed)
             && acks.try_reserve_exact(self.peer.updates.len()).is_ok()
             && affected.try_reserve_exact(self.peer.updates.len()).is_ok();
         if admitted {
@@ -3318,13 +3318,13 @@ impl<'fabric> ControllerActor<'fabric> {
             .updates
             .len()
             .saturating_mul(
-                std::mem::size_of::<crate::shard_update::ShardUpdate>()
+                std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
                     .saturating_add(std::mem::size_of::<NativeCutoffReceipt>()),
             )
             .saturating_add(std::mem::size_of::<ControllerCommand>())
             .saturating_add(
                 pending.saturating_mul(
-                    std::mem::size_of::<crate::shard_update::ShardUpdate>()
+                    std::mem::size_of::<crate::shard::fabric_owner::revision::TopologyRevision>()
                         .saturating_add(std::mem::size_of::<NativeCutoffReceipt>().saturating_add(
                             std::mem::size_of::<oneshot::Receiver<TransportCutoffTarget>>(),
                         ))
@@ -3339,7 +3339,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 .peer
                 .updates
                 .iter()
-                .any(crate::shard_update::ShardUpdateWriter::is_closed)
+                .any(crate::shard::fabric_owner::revision::TopologyWriter::is_closed)
         {
             return Err(ControllerError::ServiceUnavailable);
         }
@@ -3742,7 +3742,7 @@ impl ControllerActor<'_> {
         let origin = owner.shard_id;
         let mut changed = false;
         for publication in deferred {
-            let source = crate::route::fabric::PublicationSource {
+            let source = crate::route::publication::PublicationSource {
                 publication,
                 publisher,
             };
@@ -3780,7 +3780,7 @@ impl ControllerActor<'_> {
     fn apply_worker_media_install(
         &mut self,
         shard: ShardId,
-        receipt: crate::route::fabric::WorkerMediaInstallReceipt,
+        receipt: crate::shard::fabric_owner::worker_media::WorkerMediaInstallReceipt,
     ) {
         use super::fabric_workers::WorkerMediaProgress;
         let Some(progress) = self
@@ -3836,7 +3836,7 @@ impl ControllerActor<'_> {
     fn ordered_source_room(
         &self,
         shard: ShardId,
-        ready: crate::route::fabric::ShardDataReady,
+        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
     ) -> Option<ProjectRoomKey> {
         if ready.reference == 0
             || ready.binding.destination != shard
@@ -3885,7 +3885,7 @@ impl ControllerActor<'_> {
     fn stage_ordered_grant(
         &mut self,
         generation: u64,
-        ready: crate::route::fabric::ShardDataReady,
+        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
     ) {
         let shard = ready.binding.origin;
         let Some(writer) = self.peer.updates.get_mut(shard.index()) else {
@@ -3901,9 +3901,9 @@ impl ControllerActor<'_> {
     fn stage_ordered_withdrawal(
         &mut self,
         generation: u64,
-        ready: crate::route::fabric::ShardDataReady,
+        ready: crate::shard::fabric_owner::worker_media::ShardDataReady,
         require_receipt: bool,
-    ) -> Option<oneshot::Receiver<crate::route::fabric::ShardDataReady>> {
+    ) -> Option<oneshot::Receiver<crate::shard::fabric_owner::worker_media::ShardDataReady>> {
         let proof = self.ordered_holders.withdraw(ready);
         if proof.is_none() && !require_receipt {
             return None;
@@ -3919,7 +3919,7 @@ impl ControllerActor<'_> {
     fn stage_mirror_withdrawal(
         &mut self,
         generation: u64,
-        holder: crate::route::fabric::PublicationHolder,
+        holder: crate::route::publication::PublicationHolder,
     ) {
         let Some(residence) = self.publication_holders.withdrawal(holder) else {
             return;
@@ -3935,7 +3935,7 @@ impl ControllerActor<'_> {
         &mut self,
         shard: ShardId,
         generation: u64,
-        receiver_update: crate::route::fabric::membership::ReceiverUpdate,
+        receiver_update: crate::shard::fabric_owner::membership::ReceiverUpdate,
     ) {
         let Some(update) = self.peer.updates.get_mut(shard.index()) else {
             debug_assert!(false, "receiver updates must target a live shard");
@@ -3981,7 +3981,8 @@ impl ControllerActor<'_> {
     fn sample_wan_publisher_anchors(
         &mut self,
         snapshot: &ownership::observations::Snapshot,
-    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::route::fabric::PublisherAnchor)>> {
+    ) -> Vec<PublisherAnchorSample<(ProjectRoomKey, crate::route::publication::PublisherAnchor)>>
+    {
         let candidates = snapshot
             .iter()
             .flat_map(|(endpoint, fact)| {
@@ -4016,7 +4017,7 @@ impl ControllerActor<'_> {
         &mut self,
         candidates: Vec<(
             ShardId,
-            crate::route::fabric::PublisherAnchor,
+            crate::route::publication::PublisherAnchor,
             Option<pulsebeam_runtime::time::Instant>,
             T,
         )>,
@@ -4029,7 +4030,7 @@ impl ControllerActor<'_> {
                 if let Some(expires) = expires.filter(|_| anchor.emission.supports_wan_rtp()) {
                     owner.offer_publisher_interest(
                         after,
-                        crate::route::fabric::PublisherInterest {
+                        crate::link::routing::PublisherInterest {
                             shard,
                             publisher: anchor,
                             expires,
@@ -5147,7 +5148,8 @@ pub type ControllerSender = mailbox::Sender<ControllerCommand>;
 mod replacement_tests {
     use super::*;
     use crate::{
-        control::registry::CommitCandidateError, entity::RoomId, shard_update::new_shard_update,
+        control::registry::CommitCandidateError, entity::RoomId,
+        shard::fabric_owner::revision::revision_channel,
     };
 
     mod catalog_tests;
@@ -5186,7 +5188,7 @@ mod replacement_tests {
 
     pub(super) fn fixture_fabric(shard_count: usize) -> FabricRuntime {
         let updates = (0..shard_count)
-            .map(|index| new_shard_update(ShardId::new(index)).0)
+            .map(|index| revision_channel(ShardId::new(index)).0)
             .collect();
         FabricRuntime::new(
             PeerNetwork::new(),
@@ -5206,12 +5208,10 @@ mod replacement_tests {
     ) -> (
         ControllerActor<'_>,
         ProjectRoomKey,
-        crate::route::fabric::PublisherAnchor,
+        crate::route::publication::PublisherAnchor,
     ) {
-        use crate::{
-            entity::TrackKind,
-            route::fabric::{RtpSourceEncoding, local::Emission},
-        };
+        use crate::{entity::TrackKind, shard::fabric_owner::worker_media::RtpSourceEncoding};
+        use pulsebeam_fabric::media::fanout::Emission;
 
         let mut actor = actor_with_shards(fabric, 1);
         let room = RoomId::new("stage").unwrap();
@@ -5322,7 +5322,7 @@ mod replacement_tests {
         ));
         actor.set_ownership_mode(OwnershipMode::Standalone);
         let shard = ShardId::new(0);
-        let (writer, updates) = new_shard_update(shard);
+        let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
@@ -6168,7 +6168,7 @@ mod replacement_tests {
                     .count(),
                 1
             );
-            let (writer, updates) = new_shard_update(shard);
+            let (writer, updates) = revision_channel(shard);
             actor.peer.updates[0] = writer;
             let mut execution = crate::shard::core::ShardCore::new(
                 shard,
@@ -6519,7 +6519,7 @@ mod replacement_tests {
         let mut actor_fabric = fixture_fabric(2);
         let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
         let shard = ShardId::new(1);
-        let (writer, updates) = new_shard_update(shard);
+        let (writer, updates) = revision_channel(shard);
         actor.peer.updates[shard.index()] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,
@@ -6649,7 +6649,7 @@ mod replacement_tests {
         let mut actor_fabric = fixture_fabric(2);
         let (mut actor, mut residents) = actor_with_receivers(&mut actor_fabric, 2);
         let resident = &mut residents[shard.index()];
-        let (writer, updates) = new_shard_update(shard);
+        let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let now = Instant::now();
         let mut execution = crate::shard::core::ShardCore::new(
@@ -6714,7 +6714,7 @@ mod replacement_tests {
 
         if matches!(mode, UnownedReplacement::DeleteBeforeRejoin) {
             let remote = ShardId::new(1);
-            let (writer, updates) = new_shard_update(remote);
+            let (writer, updates) = revision_channel(remote);
             actor.peer.updates[1] = writer;
             let mut remote_execution = crate::shard::core::ShardCore::new(
                 remote,
@@ -6726,12 +6726,12 @@ mod replacement_tests {
             let publication_id =
                 first.fixture_publication(crate::entity::TrackKind::Audio, "remote-holder");
             let generation = actor.lifecycle.next_generation();
-            remote_execution.fixture_mirror(crate::route::fabric::PublicationSource {
+            remote_execution.fixture_mirror(crate::route::publication::PublicationSource {
                 publication: publication_id,
                 publisher: first,
             });
             actor.publication_holders.issue(
-                crate::route::fabric::PublicationHolder {
+                crate::route::publication::PublicationHolder {
                     shard: remote,
                     publication: publication_id,
                     publisher: first,
@@ -6741,7 +6741,7 @@ mod replacement_tests {
             let generation = actor.lifecycle.next_generation();
             actor.stage_mirror_withdrawal(
                 generation,
-                crate::route::fabric::PublicationHolder {
+                crate::route::publication::PublicationHolder {
                     shard: remote,
                     publication: publication_id,
                     publisher: first,
@@ -6998,8 +6998,8 @@ mod replacement_tests {
     async fn native_delete_fences_former_owners_without_touching_the_replacement() {
         let mut actor_fabric = fixture_fabric(2);
         let mut actor = actor_with_shards(&mut actor_fabric, 2);
-        let (writer, mut current_rx) = new_shard_update(ShardId::new(0));
-        let (former_writer, mut former_rx) = new_shard_update(ShardId::new(1));
+        let (writer, mut current_rx) = revision_channel(ShardId::new(0));
+        let (former_writer, mut former_rx) = revision_channel(ShardId::new(1));
         actor.peer.updates = vec![writer, former_writer];
         let room_id = RoomId::new("delete").unwrap();
         let participant_id = crate::entity::fixture_participant_id();
@@ -7142,14 +7142,14 @@ mod replacement_tests {
                 topology::{OwnedSubscription, Subscriber},
             },
             entity::TrackKind,
-            route::fabric::{
-                WorkerMediaControl, WorkerMediaInstall, WorkerMediaOwner, WorkerMediaRelation,
-                local::Emission,
+            shard::fabric_owner::{
+                self, WithdrawalBatch,
+                worker_media::{WorkerMediaControl, WorkerMediaInstall, WorkerMediaRelation},
             },
-            shard::fabric_owner::{self, WithdrawalBatch},
             track::{DataLane, Track},
         };
         use pulsebeam_fabric::media::worker::MediaMesh;
+        use pulsebeam_fabric::media::{fanout::Emission, worker::MediaOwner as WorkerMediaOwner};
         use std::num::{NonZeroU64, NonZeroUsize};
 
         for desired in [true, false] {
@@ -7157,8 +7157,8 @@ mod replacement_tests {
             let mut actor = actor_with_shards(&mut actor_fabric, 2);
             let origin = ShardId::new(0);
             let destination = ShardId::new(1);
-            let (sender, mut sender_updates) = new_shard_update(origin);
-            let (receiver, _receiver_updates) = new_shard_update(destination);
+            let (sender, mut sender_updates) = revision_channel(origin);
+            let (receiver, _receiver_updates) = revision_channel(destination);
             actor.peer.updates = vec![sender, receiver];
             let (sender, mut sender_owner) = fabric_owner::channel();
             let (receiver, mut receiver_owner) = fabric_owner::channel();
@@ -7211,7 +7211,7 @@ mod replacement_tests {
                 .retire(
                     destination,
                     origin,
-                    crate::route::fabric::PublicationSource {
+                    crate::route::publication::PublicationSource {
                         publication: previous,
                         publisher: publisher_connection,
                     },
@@ -7391,7 +7391,7 @@ mod replacement_tests {
         let mut actor_fabric = fixture_fabric(1);
         let mut actor = actor(&mut actor_fabric);
         let shard = ShardId::new(0);
-        let (writer, mut updates) = new_shard_update(shard);
+        let (writer, mut updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let incarnation = ownership::Incarnation {
             participant: crate::entity::fixture_participant_id(),
@@ -7447,7 +7447,7 @@ mod replacement_tests {
         let mut shards = Vec::new();
         for index in 0..3 {
             let shard = ShardId::new(index);
-            let (writer, updates) = new_shard_update(shard);
+            let (writer, updates) = revision_channel(shard);
             actor.peer.updates.push(writer);
             shards.push(crate::shard::core::ShardCore::new(
                 shard,
@@ -7922,12 +7922,12 @@ mod replacement_tests {
         let publication_id =
             connection.fixture_publication(crate::entity::TrackKind::Audio, "remote-residence");
         let generation = actor.lifecycle.next_generation();
-        shards[1].fixture_mirror(crate::route::fabric::PublicationSource {
+        shards[1].fixture_mirror(crate::route::publication::PublicationSource {
             publication: publication_id,
             publisher: connection,
         });
         actor.publication_holders.issue(
-            crate::route::fabric::PublicationHolder {
+            crate::route::publication::PublicationHolder {
                 shard: remote,
                 publication: publication_id,
                 publisher: connection,
@@ -8026,7 +8026,7 @@ mod replacement_tests {
         let generation = actor.lifecycle.next_generation();
         actor.stage_mirror_withdrawal(
             generation,
-            crate::route::fabric::PublicationHolder {
+            crate::route::publication::PublicationHolder {
                 shard: remote,
                 publication: publication_id,
                 publisher: connection,
@@ -8741,7 +8741,7 @@ mod replacement_tests {
         actor.peer.updates.clear();
         let mut receivers = Vec::new();
         for index in 0..3 {
-            let (writer, receiver) = new_shard_update(ShardId::new(index));
+            let (writer, receiver) = revision_channel(ShardId::new(index));
             actor.peer.updates.push(writer);
             receivers.push(receiver);
         }
@@ -9843,7 +9843,7 @@ mod replacement_tests {
             wall_now,
         )
         .unwrap();
-        let (writer, reader) = new_shard_update(subscriber_shard);
+        let (writer, reader) = revision_channel(subscriber_shard);
         left.peer.updates[1] = writer;
         let mut subscriber_core = crate::shard::core::ShardCore::new(
             subscriber_shard,
@@ -9881,7 +9881,7 @@ mod replacement_tests {
         let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
         let shard = ShardId::new(0);
         let channels = |peer: &mut crate::control::peer_io::PeerIo| {
-            let (update_writer, updates) = new_shard_update(shard);
+            let (update_writer, updates) = revision_channel(shard);
             peer.updates[0] = update_writer;
             let (command_tx, command_rx) = mailbox::bounded(NonZeroUsize::MIN);
             let (event_tx, event_rx) = mailbox::bounded(NonZeroUsize::new(4).unwrap());
@@ -10150,7 +10150,7 @@ mod replacement_tests {
         let participant_id = crate::entity::fixture_participant_id();
         let runtime_now = pulsebeam_runtime::time::Instant::now();
         let shard = ShardId::new(0);
-        let (writer, updates) = new_shard_update(shard);
+        let (writer, updates) = revision_channel(shard);
         actor.peer.updates[0] = writer;
         let mut execution = crate::shard::core::ShardCore::new(
             shard,

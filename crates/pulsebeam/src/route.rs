@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 use crate::id::ShardId;
 
-pub mod fabric;
+pub(crate) mod publication;
 
 /// How long a retired slot waits before it can be handed out again.
 ///

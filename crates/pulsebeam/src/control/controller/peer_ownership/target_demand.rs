@@ -7,7 +7,7 @@ use pulsebeam_core::{
 use pulsebeam_link::{LinkTime, PeerControl};
 use pulsebeam_runtime::time::{Duration, Instant};
 
-use crate::route::fabric::target_demand::{Advertisement, MAX_LEASE, Projection, Update};
+use pulsebeam_fabric::media::target_demand::{Advertisement, MAX_LEASE, Projection, Update};
 
 // A separate control record, never an ownership claim or a repair request.
 const TAG: [u8; 2] = [1, 0x19];

@@ -19,14 +19,16 @@ use crate::{
         link::Links,
     },
     id::ShardId,
-    link::wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
-    route::fabric::{
-        CompiledPublisherSend, LiveNextHop, PublisherExpectation, PublisherObservation,
-        PublisherSendChange,
-        relay::{PeerRepairLookup, RepairLookup},
+    link::{
+        routing::{
+            CompiledPublisherSend, PublisherExpectation, PublisherObservation, PublisherSendChange,
+            relay::{PeerRepairLookup, RepairLookup},
+        },
+        wan_host::{MAX_EPOCH_WINDOWS, ParentSend, PendingTx},
     },
     shard::fabric_owner::FabricOwnerSender,
 };
+use pulsebeam_fabric::wan::relay::LiveNextHop;
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
 
@@ -112,7 +114,7 @@ impl PublisherSends {
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
         use super::super::media_repair::{Grant, Source};
-        use crate::route::fabric::relay::MediaRepairParent;
+        use crate::link::routing::relay::MediaRepairParent;
         let entry = self.entries.get(&label)?;
         let Phase::Installed(route) = &entry.phase else {
             return None;

@@ -20,14 +20,15 @@ pub(crate) type WanHost = fabric::fixture::SocketFixture<ShardDelivery>;
 use crate::{
     entity::{ConnectionId, TrackKind},
     id::ShardId,
-    route::{
-        NodeRouteAddress, RouteId,
-        fabric::{
-            LiveNetworkChild, NetworkPacket,
-            local::{Emission, RepairFragment, RepairRequest},
-            network_repair::{Demand, MediaRepairChild, RepairChild, RepairRoute},
-        },
+    link::routing::{
+        LiveNetworkChild,
+        repair::{Demand, MediaRepairChild, RepairChild, RepairRoute},
     },
+    route::{NodeRouteAddress, RouteId},
+};
+use pulsebeam_fabric::{
+    media::fanout::{Emission, RepairFragment, RepairRequest},
+    wan::NetworkPacket,
 };
 
 #[cfg(feature = "transport-conformance")]

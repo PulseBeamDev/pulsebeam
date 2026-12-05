@@ -10,10 +10,13 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use crate::{
     control::{controller::ownership::observations::EndpointFact, link::Links},
     entity::EndpointKey,
-    link::wan_host::{MAX_EPOCH_WINDOWS, PendingTx},
-    route::fabric::{CompiledLiveRelay, LiveNetworkChild, LiveNextHop, LiveRelayChange},
+    link::{
+        routing::{CompiledLiveRelay, LiveNetworkChild, LiveRelayChange},
+        wan_host::{MAX_EPOCH_WINDOWS, PendingTx},
+    },
     shard::fabric_owner::FabricOwnerSender,
 };
+use pulsebeam_fabric::wan::relay::LiveNextHop;
 
 use super::{fabric::WanLiveRouteAck, wan_source::WanSourceWindow};
 
@@ -116,7 +119,7 @@ impl Sends {
         now: Instant,
     ) -> Option<super::super::media_repair::Grant> {
         use super::super::media_repair::{Grant, Source};
-        use crate::{link::wan_host::ParentSend, route::fabric::relay::MediaRepairParent};
+        use crate::link::{routing::relay::MediaRepairParent, wan_host::ParentSend};
         let entry = self.entries.get(&label)?;
         let Phase::Active(route) = &entry.phase else {
             return None;

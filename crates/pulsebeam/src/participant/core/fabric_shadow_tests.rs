@@ -631,21 +631,21 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         track.fabric_data_source().map(NonZeroU64::get),
         live.data_v1_source
     );
-    let anchor = crate::route::fabric::DataPublisher {
+    let anchor = crate::route::publication::DataPublisher {
         publication: id,
         connection: track.meta().connection_id,
         incarnation: track.fabric_data_source().unwrap(),
     };
     assert_eq!(shard.sample_data_publisher_anchor(anchor), Some(0));
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::route::fabric::DataPublisher {
+        shard.sample_data_publisher_anchor(crate::route::publication::DataPublisher {
             incarnation: NonZeroU64::MAX,
             ..anchor
         }),
         None
     );
     assert_eq!(
-        shard.sample_data_publisher_anchor(crate::route::fabric::DataPublisher {
+        shard.sample_data_publisher_anchor(crate::route::publication::DataPublisher {
             connection: crate::entity::ConnectionId::new(),
             ..anchor
         }),
@@ -721,8 +721,8 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
             request_id: 1,
         };
         let (_probe_link, route) = publisher_probe.unwrap();
-        let peer_request = crate::route::fabric::local::RepairRequest {
-            fragment: crate::route::fabric::local::RepairFragment {
+        let peer_request = pulsebeam_fabric::media::fanout::RepairRequest {
+            fragment: pulsebeam_fabric::media::fanout::RepairFragment {
                 unit_seq: 3,
                 index: 0,
             },
@@ -730,7 +730,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         };
         let mut peer_lookup = shard.probe_peer_publisher_lookup(
             route,
-            crate::route::fabric::local::DataExpectation {
+            pulsebeam_fabric::media::fanout::DataExpectation {
                 unit_seq: 3,
                 fragment_count: 2,
             },
@@ -875,7 +875,7 @@ fn exercise_native_data_v1(delivery: pulsebeam_proto::state::DataV1Delivery) {
         let located = peer_lookup.try_recv().unwrap().unwrap();
         assert_eq!(located.sequence, 1);
         assert!(
-            matches!(located.lookup.as_ref(), crate::route::fabric::relay::PeerRepairLookup::Publisher(lookup) if lookup.request == peer_request)
+            matches!(located.lookup.as_ref(), crate::link::routing::relay::PeerRepairLookup::Publisher(lookup) if lookup.request == peer_request)
         );
     }
 }
@@ -1544,7 +1544,7 @@ fn native_rtp_receiver_agreement(
     profile: pulsebeam_core::fabric::Profile,
 ) -> (
     pulsebeam_core::fabric::packet::Agreement,
-    crate::route::fabric::local::Emission,
+    pulsebeam_fabric::media::fanout::Emission,
 ) {
     use pulsebeam_agent_quic::data_bindings::FabricOffer;
     use pulsebeam_core::fabric::MAJOR;
@@ -1557,7 +1557,7 @@ fn native_rtp_receiver_agreement(
         .bind_rtp_receiver(offer, profile, dd)
         .unwrap()
         .agreement;
-    let emission = crate::route::fabric::local::Emission::from_wire_profile(
+    let emission = pulsebeam_fabric::media::fanout::Emission::from_wire_profile(
         profile as u8,
         agreement.extension_mask(),
         MAJOR,
@@ -2449,7 +2449,7 @@ async fn prove_stock_video_on_capped_udp(
         .use_negotiated_publication(publication, Some(primary));
     let ingress = binding.unwrap();
     let mut hop = if cross_worker {
-        let emission = crate::route::fabric::local::Emission::new(profile, &[]).unwrap();
+        let emission = pulsebeam_fabric::media::fanout::Emission::new(profile, &[]).unwrap();
         Some(worker_media_hop::Hop::start(ingress, emission).await)
     } else {
         assert!(endpoint.shard.attach_publisher_ingress_with_clock(
@@ -3865,7 +3865,6 @@ fn prove_filtered_dd_switch(
 #[test]
 fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
     use crate::{
-        route::fabric::local::Emission,
         rtp::{
             fabric_egress::{
                 CaptureClock, EndpointHints, OutputLeg, SenderLeg, SourceMetadata, Vad, timeline,
@@ -3876,6 +3875,7 @@ fn native_video_reaches_a_protected_rtc_receiver_on_one_timeline() {
     };
     use pulsebeam_agent_quic::data_bindings::FabricOffer;
     use pulsebeam_core::fabric::{FabricPacket, Header, MAJOR, Profile, packet::MAX_PACKET_BYTES};
+    use pulsebeam_fabric::media::fanout::Emission;
     use pulsebeam_proto::state::{self as wire, validation::QuicRtpBinding};
     use str0m::media::{Direction, MediaKind};
 
@@ -3994,13 +3994,13 @@ fn registered_rtc_retains_protected_udp_receipt_across_a_move() {
             batcher::{GsoSendBatch, Handoff},
             transport::RtcWriteResult,
         },
-        route::fabric::local::OutputEvidence,
         rtp::fabric_egress::{CaptureClock, EndpointHints, OutputLeg, Vad, timeline},
     };
     use pulsebeam_core::{
         dd::output::Mode,
         fabric::{FabricPacket, Header, Profile},
     };
+    use pulsebeam_fabric::media::fanout::OutputEvidence;
     use pulsebeam_runtime::{
         rt::{DataExecutor, RunnableIo, RunnablePorts, RunnableService, current_worker},
         sync::CancellationToken,

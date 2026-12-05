@@ -228,7 +228,7 @@ fn whole_opus_ingress_uses_the_committed_owner_and_fanout_before_first_packet() 
     assert_eq!(ingress.primary_ssrc(), 1234);
     assert_eq!(
         ingress.emission(),
-        crate::route::fabric::local::Emission::new(
+        pulsebeam_fabric::media::fanout::Emission::new(
             pulsebeam_core::fabric::Profile::Opus,
             &[pulsebeam_core::fabric::ExtensionKind::AudioLevel],
         ),

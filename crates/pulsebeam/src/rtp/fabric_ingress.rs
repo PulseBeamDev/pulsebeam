@@ -25,7 +25,7 @@ use pulsebeam_rtc::{
 };
 use pulsebeam_runtime::time::Instant as FabricInstant;
 
-use crate::route::fabric::local::{Offers, Rejection, SourceFanout};
+use pulsebeam_fabric::media::fanout::{Offers, Rejection, SourceFanout};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExtensionForm {
@@ -326,23 +326,27 @@ impl RtpIngressShadow {
         })
     }
 
-    pub(crate) fn emission(&self) -> Option<crate::route::fabric::local::Emission> {
+    pub(crate) fn emission(&self) -> Option<pulsebeam_fabric::media::fanout::Emission> {
         let extensions: ArrayVec<_, 8> = self.selected.iter().map(|(_, kind)| *kind).collect();
-        crate::route::fabric::local::Emission::new(self.profile, &extensions)
+        pulsebeam_fabric::media::fanout::Emission::new(self.profile, &extensions)
     }
 
-    pub(crate) fn source_encoding(&self) -> Option<crate::route::fabric::RtpSourceEncoding> {
-        Some(crate::route::fabric::RtpSourceEncoding {
-            primary: self.binding.primary_ssrc.into(),
-            rid: self
-                .binding
-                .rid
-                .as_deref()
-                .map(crate::media::Rid::new)
-                .transpose()
-                .ok()?,
-            payload_type: self.binding.codec.payload_type.into(),
-        })
+    pub(crate) fn source_encoding(
+        &self,
+    ) -> Option<crate::shard::fabric_owner::worker_media::RtpSourceEncoding> {
+        Some(
+            crate::shard::fabric_owner::worker_media::RtpSourceEncoding {
+                primary: self.binding.primary_ssrc.into(),
+                rid: self
+                    .binding
+                    .rid
+                    .as_deref()
+                    .map(crate::media::Rid::new)
+                    .transpose()
+                    .ok()?,
+                payload_type: self.binding.codec.payload_type.into(),
+            },
+        )
     }
 
     pub(crate) fn mid(&self) -> Option<crate::media::Mid> {

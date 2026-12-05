@@ -9,10 +9,10 @@ use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::link::WanDelivery;
-use crate::route::fabric::PublicationSource;
-use crate::route::fabric::local::Emission;
+use crate::route::publication::PublicationSource;
 use crate::route::{InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, NodeRouteAddress};
-use crate::shard_update::ShardUpdateWriter;
+use crate::shard::fabric_owner::revision::TopologyWriter;
+use pulsebeam_fabric::media::fanout::Emission;
 mod feedback;
 pub(super) mod wan;
 
@@ -230,7 +230,7 @@ impl Links {
         }
         peer.get(&(room, publication)).filter(|destinations| {
             !destinations.is_empty()
-                && destinations.len() <= crate::route::fabric::local::MAX_BRANCHES
+                && destinations.len() <= pulsebeam_fabric::media::fanout::MAX_BRANCHES
         })
     }
 
@@ -238,7 +238,7 @@ impl Links {
         &mut self,
         demand: WanIngressDemand,
         generation: u64,
-        writer: &mut ShardUpdateWriter,
+        writer: &mut TopologyWriter,
     ) -> bool {
         let endpoint = Endpoint {
             shard: demand.shard,
@@ -306,7 +306,7 @@ impl Links {
         ingress: TransitIngress,
         enabled: bool,
         generation: u64,
-        writer: &mut ShardUpdateWriter,
+        writer: &mut TopologyWriter,
     ) -> bool {
         let endpoint = ingress.endpoint();
         let current = self
@@ -342,7 +342,7 @@ impl Links {
         grant: EndpointAdmission,
         admitted: bool,
         generation: u64,
-        writer: &mut ShardUpdateWriter,
+        writer: &mut TopologyWriter,
     ) -> bool {
         if let Some(registration) = self.endpoints.get_mut(&endpoint)
             && let Some(previous) = &mut registration.admission
@@ -576,7 +576,7 @@ mod tests {
                 publisher,
             },
         };
-        let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
+        let (mut writer, updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
         let mut core = crate::shard::core::ShardCore::new(
             shard,
             4,
@@ -644,7 +644,7 @@ mod tests {
             publication,
             peer,
         };
-        let (mut writer, _updates) = crate::shard_update::new_shard_update(shard);
+        let (mut writer, _updates) = crate::shard::fabric_owner::revision::revision_channel(shard);
         let viewer = WanIngressDemand {
             shard,
             room,

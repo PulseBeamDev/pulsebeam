@@ -29,7 +29,7 @@ use crate::{
         peer_io::PeerIo,
     },
     entity::{ConnectionId, EndpointKey, PublicationId, PublicationKey, TrackKind},
-    route::fabric::PublicationSource,
+    route::publication::PublicationSource,
 };
 
 use super::{

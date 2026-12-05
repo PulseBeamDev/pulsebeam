@@ -27,7 +27,7 @@ impl PublicationFact {
     /// The authenticated descriptor carries the codec, not an ingress SSRC.
     pub(in crate::control::controller) fn routed_track(
         endpoint: EndpointKey,
-        publisher: crate::route::fabric::PublisherAnchor,
+        publisher: crate::route::publication::PublisherAnchor,
         descriptor: &Track,
     ) -> Option<MediaTrack> {
         let layers: Box<[_]> = match descriptor.kind.as_ref()? {
@@ -66,11 +66,11 @@ impl PublicationFact {
     pub(in crate::control) fn data_publisher(
         &self,
         connection: ConnectionId,
-    ) -> Option<crate::route::fabric::DataPublisher> {
+    ) -> Option<crate::route::publication::DataPublisher> {
         if !matches!(self.descriptor.kind, Some(track::Kind::Data(_))) {
             return None;
         }
-        Some(crate::route::fabric::DataPublisher {
+        Some(crate::route::publication::DataPublisher {
             publication: PublicationKey::Data(self.descriptor.publication_id.parse().ok()?),
             connection,
             incarnation: self.fabric_data_source?,

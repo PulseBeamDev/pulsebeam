@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::{
     entity::ConnectionId,
     id::ShardId,
-    route::fabric::{OrderedReceiverPermit, ShardDataReady},
+    shard::fabric_owner::worker_media::{OrderedReceiverPermit, ShardDataReady},
 };
 
 const MAX_ISSUED_PER_RECEIVER: usize = 128;
@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::{
         entity::TrackKind,
-        route::fabric::{ShardDataReceiver, WorkerMediaRelation},
+        shard::fabric_owner::worker_media::{ShardDataReceiver, WorkerMediaRelation},
     };
     use std::num::NonZeroU64;
 

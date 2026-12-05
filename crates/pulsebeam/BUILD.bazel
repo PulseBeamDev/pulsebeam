@@ -16,7 +16,7 @@ exports_files(
         "src/link/mod.rs",
         "src/link/wan_host.rs",
         "src/node.rs",
-        "src/route/fabric.rs",
+        "src/shard/fabric_owner/worker_media.rs",
         "src/shard/core.rs",
         "src/shard/quic/receivers.rs",
         "src/shard/router.rs",
@@ -792,7 +792,7 @@ py_test(
     size = "small",
     args = [
         "$(rootpath :unit_tests)",
-        "route::fabric::relay::tests::sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement",
+        "link::routing::relay::tests::sibling_demand_changes_one_shared_egress_and_cannot_cross_attachment_replacement",
         "track::wan_budget::tests::budget_filters_measured_cost_but_retains_base_by_geometry",
     ],
     data = [":unit_tests"],

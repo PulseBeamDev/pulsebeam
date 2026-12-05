@@ -9,8 +9,8 @@ use crate::{
     entity::ProjectRoomKey,
     id::ShardId,
     route::TransportRoute,
+    shard::fabric_owner::revision::revision_channel,
     shard::{core::ShardCore, participants::QuicGrant},
-    shard_update::new_shard_update,
 };
 
 fn lifecycle() -> (
@@ -31,7 +31,7 @@ fn lifecycle() -> (
 fn cutoff_waits_for_the_revoked_offer_not_other_live_offers() {
     let shard = ShardId::new(0);
     let now = Instant::now();
-    let (_writer, updates) = new_shard_update(shard);
+    let (_writer, updates) = revision_channel(shard);
     let mut core = ShardCore::new(
         shard,
         8,
@@ -182,7 +182,7 @@ async fn check_exact_quic_retirement() {
     let observer = udp_receipt.observer();
 
     let shard = ShardId::new(0);
-    let (mut writer, updates) = new_shard_update(shard);
+    let (mut writer, updates) = revision_channel(shard);
     let mut core = ShardCore::new(
         shard,
         8,
@@ -313,7 +313,7 @@ async fn check_exact_quic_retirement() {
 fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     let shard = ShardId::new(0);
     let now = Instant::now();
-    let (_writer, updates) = new_shard_update(shard);
+    let (_writer, updates) = revision_channel(shard);
     let mut core = ShardCore::new(
         shard,
         8,

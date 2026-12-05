@@ -535,7 +535,7 @@ fn endpoint_identity_uses_one_original_across_retry_wrap_and_cutoff() {
 }
 
 fn prove_endpoint_identity(peer_repair: bool) {
-    use crate::route::fabric::local::{Emission, Rejection, SourceFanout};
+    use pulsebeam_fabric::media::fanout::{Emission, Rejection, SourceFanout};
     use pulsebeam_runtime::time::{Duration, Instant as ShardInstant};
 
     let mut fanout = SourceFanout::new(Emission::new(Profile::H264, &[]).unwrap());

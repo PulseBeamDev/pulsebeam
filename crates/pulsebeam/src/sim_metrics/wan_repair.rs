@@ -3,7 +3,7 @@ use std::{cell::RefCell, net::SocketAddr, num::NonZeroU32};
 use pulsebeam_core::fabric::{Profile, wan::Window};
 use pulsebeam_link::{NetworkId, wan::Ecn};
 
-use crate::route::fabric::local::OwnedPacket;
+use pulsebeam_fabric::media::fanout::OwnedPacket;
 
 thread_local! {
     static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };

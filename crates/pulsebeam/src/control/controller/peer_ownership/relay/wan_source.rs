@@ -13,9 +13,10 @@ use crate::{
     entity::{
         ConnectionId, EndpointKey, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId,
     },
-    route::fabric::{PublisherAnchor, local::Emission},
+    route::publication::PublisherAnchor,
     rtp::monitor::MeasuredTargetLadder,
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 use super::fabric::WanLiveRouteAck;
 
@@ -216,7 +217,9 @@ impl WanSourceWindow {
         }
     }
 
-    pub(in crate::control) fn window_timing(self) -> Option<crate::route::fabric::WindowTiming> {
+    pub(in crate::control) fn window_timing(
+        self,
+    ) -> Option<pulsebeam_fabric::media::timing::WindowTiming> {
         let point = self.timing?;
         let quality = match point.quality {
             0 => Quality::Acquiring,
@@ -226,7 +229,7 @@ impl WanSourceWindow {
             4 => Quality::Recovering,
             _ => return None,
         };
-        Some(crate::route::fabric::WindowTiming {
+        Some(pulsebeam_fabric::media::timing::WindowTiming {
             position: self.sequence_anchor,
             capture: pulsebeam_clock::deadline::Timing {
                 instant: pulsebeam_clock::time::GlobalInstant::from_nanos(point.global_ns),

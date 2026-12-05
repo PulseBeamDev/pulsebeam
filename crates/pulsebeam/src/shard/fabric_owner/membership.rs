@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::entity::ConnectionId;
 
-use super::PublicationSource;
+use crate::route::publication::PublicationSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiverChange {

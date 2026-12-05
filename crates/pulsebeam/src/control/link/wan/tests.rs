@@ -6,13 +6,11 @@ use pulsebeam_link::{LinkTime, NetworkClass, NetworkPeer, PeerRole, SecretCreden
 use crate::{
     control::controller::peer_ownership::fabric_data::{self, RepairFrame, WanRepairReady},
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
-    route::{
-        RouteId,
-        fabric::{
-            NetworkPacket, PublisherAnchor,
-            local::{DataExpectation, RepairFragment, RepairRequest},
-        },
-    },
+    route::{RouteId, publication::PublisherAnchor},
+};
+use pulsebeam_fabric::{
+    media::fanout::{DataExpectation, RepairFragment, RepairRequest},
+    wan::NetworkPacket,
 };
 
 use super::*;

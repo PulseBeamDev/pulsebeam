@@ -4,7 +4,7 @@ use pulsebeam_runtime::time::Instant;
 
 use super::CompiledLiveRelay;
 #[cfg(test)]
-use super::{LiveNetworkChild, LiveNextHop, local::Offers};
+use super::{LiveNetworkChild, LiveNextHop};
 use crate::{link::wan_host::WanTx, route::NodeRouteAddress};
 
 pub(crate) use pulsebeam_fabric::wan::relay::{BaseProjection, SendProjection};
@@ -90,13 +90,11 @@ mod tests {
         entity::{ConnectionId, TrackKind},
         id::ShardId,
         link::wan_host::SendFixture,
-        route::{
-            RouteId,
-            fabric::{
-                local::{Emission, SourceFanout, ViewerDemand},
-                target_demand::{MAX_LEASE, Projection, Update, VersionedUpdate},
-            },
-        },
+        route::RouteId,
+    };
+    use pulsebeam_fabric::media::{
+        fanout::{Emission, Offers, SourceFanout, ViewerDemand},
+        target_demand::{MAX_LEASE, Projection, Update, VersionedUpdate},
     };
 
     #[test]

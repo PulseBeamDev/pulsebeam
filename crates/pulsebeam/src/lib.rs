@@ -50,7 +50,6 @@ pub(crate) mod quic_routes;
 pub mod route;
 pub mod rtp;
 pub mod shard;
-pub(crate) mod shard_update;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
 pub(crate) mod socket_ingress;

@@ -7,7 +7,7 @@ pub(crate) struct FabricPublication {
     pub source: crate::shard::router::FabricSourceHandle,
     pub arrival: pulsebeam_runtime::time::Instant,
     pub sequence: u64,
-    pub packet: crate::route::fabric::local::OwnedPacket,
+    pub packet: pulsebeam_fabric::media::fanout::OwnedPacket,
     pub reliable: Option<super::data_fabric::ReliableAdmission>,
 }
 
@@ -62,17 +62,17 @@ pub(crate) struct FabricSubscriberFeedback {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FabricFeedbackKind {
     Propagation(
-        crate::route::fabric::local::DataExpectation,
-        crate::route::fabric::local::PropagationOutcome,
+        pulsebeam_fabric::media::fanout::DataExpectation,
+        pulsebeam_fabric::media::fanout::PropagationOutcome,
     ),
-    Assembled(crate::route::fabric::local::DataExpectation),
-    Repair(crate::route::fabric::local::RepairRequest),
-    CancelRepair(crate::route::fabric::local::RepairRequest),
+    Assembled(pulsebeam_fabric::media::fanout::DataExpectation),
+    Repair(pulsebeam_fabric::media::fanout::RepairRequest),
+    CancelRepair(pulsebeam_fabric::media::fanout::RepairRequest),
 }
 
 impl FabricSubscriberFeedback {
     pub(crate) fn decode(lease: super::data_fabric::SubscriberLease, bytes: &[u8]) -> Option<Self> {
-        use crate::route::fabric::local::{
+        use pulsebeam_fabric::media::fanout::{
             DataExpectation, PropagationOutcome, RepairFragment, RepairRequest,
         };
         use pulsebeam_proto::data_control::{

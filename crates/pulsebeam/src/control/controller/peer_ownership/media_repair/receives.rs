@@ -5,7 +5,7 @@ use pulsebeam_runtime::time::{Duration, Instant};
 
 use crate::{
     control::peer_io::PeerIo,
-    route::fabric::network_repair::{MediaInterest, MediaRepairChild},
+    link::routing::repair::{MediaInterest, MediaRepairChild},
 };
 
 use super::{Demand, Ready};

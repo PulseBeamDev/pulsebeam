@@ -6,8 +6,9 @@ use pulsebeam_proto::state::{DataDelivery, DataTrack, track::Kind};
 use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId},
-    route::fabric::{PublisherAnchor, local::Emission},
+    route::publication::PublisherAnchor,
 };
+use pulsebeam_fabric::media::fanout::Emission;
 
 #[test]
 fn media_permit_pins_origin_incarnation_scope_window_descriptor_and_expiry() {
