@@ -43,7 +43,7 @@ struct Binding {
 impl Binding {
     fn new(target: Target) -> Option<Self> {
         let capacity = const {
-            std::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
+            std::num::NonZeroUsize::new(crate::socket_ingress::UDP_INPUT_CAPACITY).unwrap()
         };
         Some(Self {
             target,

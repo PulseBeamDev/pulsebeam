@@ -4,6 +4,7 @@ use pulsebeam_queue as mailbox;
 
 use crate::{
     native_quic::{
+        bootstrap::Admission,
         output::OutputFrontier,
         owner::{Channels, FabricCompletion, Redemption},
     },
@@ -19,7 +20,7 @@ pub(super) struct Link {
     completion: mailbox::Sender<FabricCompletion>,
     pub binding: AssociationBinding,
     pub output: OutputFrontier,
-    pub pre_admission: bool,
+    pub admission: Admission,
     redeeming: Redemption,
     pub identity: Option<InstallIdentity>,
     activation: mailbox::Sender<()>,
@@ -28,7 +29,7 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub(super) fn from_channels(channels: Channels) -> Self {
+    pub(super) fn from_channels(channels: Channels, admission: Admission) -> Self {
         let Channels {
             ready,
             completion,
@@ -37,25 +38,14 @@ impl Link {
             redeeming,
             activation,
         } = channels;
-        Self::new(ready, completion, binding, frontier, redeeming, activation)
-    }
-
-    fn new(
-        ready: mailbox::Sender<()>,
-        completion: mailbox::Sender<FabricCompletion>,
-        binding: AssociationBinding,
-        output: OutputFrontier,
-        redeeming: Redemption,
-        activation: mailbox::Sender<()>,
-    ) -> Self {
         Self {
             #[cfg(feature = "sim")]
             resident: None,
             ready,
             completion,
             binding,
-            output,
-            pre_admission: true,
+            output: frontier,
+            admission,
             redeeming,
             identity: None,
             activation,
@@ -68,20 +58,22 @@ impl Link {
     pub(super) fn attached_for_test(identity: InstallIdentity) -> Self {
         use std::num::NonZeroUsize;
 
-        let mut link = Self::new(
-            mailbox::bounded(NonZeroUsize::MIN).0,
-            mailbox::bounded(NonZeroUsize::MIN).0,
-            AssociationBinding::new(
-                std::num::NonZeroU64::MIN,
-                crate::quic_routes::BootstrapId::new(std::num::NonZeroU64::MIN),
-            )
-            .unwrap(),
-            OutputFrontier::default(),
-            Redemption::default(),
-            mailbox::bounded(NonZeroUsize::MIN).0,
+        let mut link = Self::from_channels(
+            Channels {
+                ready: mailbox::bounded(NonZeroUsize::MIN).0,
+                completion: mailbox::bounded(NonZeroUsize::MIN).0,
+                binding: AssociationBinding::new(
+                    std::num::NonZeroU64::MIN,
+                    crate::quic_routes::BootstrapId::new(std::num::NonZeroU64::MIN),
+                )
+                .unwrap(),
+                frontier: OutputFrontier::default(),
+                redeeming: Redemption::default(),
+                activation: mailbox::bounded(NonZeroUsize::MIN).0,
+            },
+            Admission::fixture(),
         );
         link.identity = Some(identity);
-        link.pre_admission = false;
         link
     }
 

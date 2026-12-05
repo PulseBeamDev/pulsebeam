@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64},
     task::Poll,
 };
 
@@ -10,7 +10,7 @@ use pulsebeam_agent_quic::{
     transport::DatagramAdmission,
 };
 use pulsebeam_runtime::{
-    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement, UdpPort, UdpWritePort},
+    rt::{RunnableJoins, RunnableRetirement},
     sync::oneshot,
     time::Instant,
 };
@@ -19,7 +19,6 @@ use super::worker::{RenewalToken, ShardEvent};
 use crate::{
     control::{
         api::creation::Delivery,
-        controller::ControllerCommand,
         native::{
             ExecutionAction, ExecutionCompletion, ExecutionDeferral,
             handoff::{EndpointHandoff, Fact, Opened},
@@ -30,7 +29,7 @@ use crate::{
     media::ChannelId,
     native_quic::{
         authority::{ResourceGeneration, WireAuthority},
-        bootstrap::{self, Bootstrap, ConnectionHandle},
+        bootstrap::{self, ConnectionHandle, NativeStart},
         owner, stream,
     },
     participant::signaling::{SignalingOutput, SignalingProgress},
@@ -116,12 +115,7 @@ enum OutputResource {
 
 pub(super) struct QuicShard {
     home: ShardId,
-    ingress: Bootstrap,
-    socket: Option<UdpPort>,
-    writer: Option<UdpWritePort<crate::participant::batcher::Handoff>>,
-    controller: mailbox::Sender<ControllerCommand>,
-    registration: Option<(RunnableRegistrar, usize)>,
-    to_shard: mailbox::Sender<owner::FabricWork>,
+    starts: mailbox::Receiver<NativeStart>,
     work: mailbox::Receiver<owner::FabricWork>,
     joins: RunnableJoins<ConnectionHandle>,
     links: HashMap<ConnectionHandle, Link>,
@@ -129,7 +123,6 @@ pub(super) struct QuicShard {
     protected: BTreeSet<ConnectionHandle>,
     draining: BTreeSet<ConnectionHandle>,
     cutoff: Option<(HashMap<ConnectionHandle, u64>, oneshot::Sender<()>)>,
-    pre_admission: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -375,21 +368,12 @@ impl Installed {
 impl QuicShard {
     pub fn new(
         home: ShardId,
-        ingress: Bootstrap,
-        controller: mailbox::Sender<ControllerCommand>,
-        registration: Option<(RunnableRegistrar, usize)>,
+        starts: mailbox::Receiver<NativeStart>,
+        work: mailbox::Receiver<owner::FabricWork>,
     ) -> Self {
-        let (to_shard, work) = mailbox::bounded(
-            NonZeroUsize::new(bootstrap::MAX_CONNECTIONS).unwrap_or(NonZeroUsize::MIN),
-        );
         Self {
             home,
-            ingress,
-            socket: None,
-            writer: None,
-            controller,
-            registration,
-            to_shard,
+            starts,
             work,
             joins: RunnableJoins::default(),
             links: HashMap::new(),
@@ -397,7 +381,6 @@ impl QuicShard {
             protected: BTreeSet::new(),
             draining: BTreeSet::new(),
             cutoff: None,
-            pre_admission: 0,
         }
     }
 
@@ -553,27 +536,11 @@ impl QuicShard {
         }
     }
 
-    pub fn deadline(&self) -> Option<Instant> {
-        self.ingress.deadline()
-    }
-
-    pub fn bind_socket(
-        &mut self,
-        socket: UdpPort,
-        writer: Option<UdpWritePort<crate::participant::batcher::Handoff>>,
-    ) {
-        self.socket = Some(socket);
-        self.writer = writer;
-    }
-
-    pub fn write_interest(&self) -> Option<UdpPort> {
-        self.socket.filter(|_| self.ingress.wants_write())
-    }
-
     pub async fn ready(&mut self) {
         let draining = &self.draining;
         let links = &self.links;
         pulsebeam_runtime::select! {
+            true = self.starts.readable() => {},
             _ = self.work.readable() => {},
             () = self.joins.readable() => {},
             () = std::future::poll_fn(|cx| {
@@ -589,54 +556,29 @@ impl QuicShard {
         }
     }
 
-    pub fn receive(
-        &mut self,
-        recipient: pulsebeam_runtime::rt::Recipient,
-        target: crate::quic_routes::Target,
-        datagram: pulsebeam_udp::ReceivedDatagram<'_>,
-        now: Instant,
-    ) {
-        let accept = self.registration.is_some()
-            && self.writer.is_some()
-            && self.links.len() < bootstrap::MAX_CONNECTIONS
-            && self.pre_admission < bootstrap::MAX_PRE_ADMISSION;
-        let Some(started) = self
-            .ingress
-            .receive(recipient, target, datagram, now, accept)
-        else {
-            return;
-        };
-        let (Some((registrar, worker)), Some(writer)) = (&self.registration, &self.writer) else {
-            return;
-        };
-        let bootstrap::Started(handle, ref aliases, _) = started;
-        let Ok(inbox) = aliases.binding().ingress().install_inbox() else {
-            return;
-        };
-        if !aliases.publish_initial(now) {
-            return;
+    pub fn collect_starts(&mut self) {
+        // The listener is pinned to this worker and cannot enqueue another
+        // start until we yield. Adopt every queued start before Edge commands.
+        for _ in 0..bootstrap::MAX_PRE_ADMISSION {
+            let Ok(NativeStart {
+                handle,
+                channels,
+                registered,
+                admission,
+            }) = self.starts.try_recv()
+            else {
+                break;
+            };
+            let link = Link::from_channels(channels, admission);
+            #[cfg(feature = "sim")]
+            let link = {
+                let mut link = link;
+                link.resident = Some(registered.id());
+                link
+            };
+            self.joins.track(handle, registered.into_join());
+            self.links.insert(handle, link);
         }
-        let (channels, runnable) = owner::Owner::pair(
-            started,
-            self.to_shard.clone(),
-            inbox,
-            writer.clone(),
-            self.home,
-            self.controller.clone(),
-        );
-        let Ok(registered) = registrar.try_register_on(*worker, runnable) else {
-            return;
-        };
-        let link = Link::from_channels(channels);
-        #[cfg(feature = "sim")]
-        let link = {
-            let mut link = link;
-            link.resident = Some(registered.id());
-            link
-        };
-        self.joins.track(handle, registered.into_join());
-        self.links.insert(handle, link);
-        self.pre_admission = self.pre_admission.saturating_add(1);
     }
 
     pub fn poll(
@@ -645,15 +587,9 @@ impl QuicShard {
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) -> std::io::Result<()> {
-        let Some(socket) = self.socket else {
-            return Ok(());
-        };
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
         }
-        self.ingress.flush_reply(now, |source, peer, payload| {
-            socket.submit_bootstrap(source, peer, payload)
-        })?;
         for _ in 0..POLL_BUDGET {
             let Some((handle, retirement)) = self.joins.try_recv() else {
                 break;
@@ -732,8 +668,8 @@ impl QuicShard {
             self.unlink(handle);
             return Ok(());
         }
-        if status.admitted && std::mem::take(&mut link.pre_admission) {
-            self.pre_admission = self.pre_admission.saturating_sub(1);
+        if status.admitted {
+            link.admission.admit();
         }
         if let Some(attempt) = status.applied {
             self.fenced(handle, Some(attempt));
@@ -845,9 +781,6 @@ impl QuicShard {
 
     fn unlink(&mut self, handle: ConnectionHandle) {
         if let Some(link) = self.links.remove(&handle) {
-            self.pre_admission = self
-                .pre_admission
-                .saturating_sub(usize::from(link.pre_admission));
             link.binding.withdraw();
         }
         self.protected.remove(&handle);

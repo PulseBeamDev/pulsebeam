@@ -866,6 +866,8 @@ impl NodeBuilder {
         let mut admission_placement = self.admission_placement;
         let result: Result<()> = async {
         let media_service_base = shard_count.checked_mul(3).context("media service identity exhausted")?;
+        let bootstrap_service_base = media_service_base.checked_add(shard_executor.worker_count())
+            .context("bootstrap service identity exhausted")?;
         for inbox in media_inboxes {
             let worker = inbox.worker();
             let id = media_service_base.checked_add(worker).context("media service identity exhausted")?;
@@ -1026,15 +1028,14 @@ impl NodeBuilder {
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
             let shard_ice_aliases = ice_aliases.clone();
-            let (quic, bootstrap) = if let Some(tls) = &quic_tls {
-                let capacity = const { NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap() };
-                let bootstrap = crate::socket_ingress::SocketAddress::prepare(capacity)?;
-                let quic = crate::native_quic::bootstrap::Bootstrap::new(tls, bootstrap.key(), quic_routes.clone())
+            let quic = if let Some(tls) = &quic_tls {
+                let capacity = const { NonZeroUsize::new(crate::socket_ingress::UDP_INPUT_CAPACITY).unwrap() };
+                let address = crate::socket_ingress::SocketAddress::prepare(capacity)?;
+                let bootstrap = crate::native_quic::bootstrap::Bootstrap::new(tls, address.key(), quic_routes.clone())
                     .context("configuring QUIC bootstrap endpoint")?;
-                quic_bootstraps.push(bootstrap.clone());
-                (Some(quic), Some(bootstrap))
+                Some((bootstrap, address))
             } else {
-                (None, None)
+                None
             };
             let controller = controller_command_tx.clone();
             let worker = shard_idx
@@ -1070,6 +1071,32 @@ impl NodeBuilder {
             } else {
                 (None, 1)
             };
+            let native = if let Some((bootstrap, address)) = quic {
+                use crate::native_quic::bootstrap::{MAX_CONNECTIONS, Residents, SocketService};
+                let socket = socket_output.as_ref().context("QUIC bootstrap requires UDP")?;
+                let writer = socket.protected_udp.clone().context("QUIC bootstrap requires an addressed writer")?;
+                let id = bootstrap_service_base.checked_add(shard_idx)
+                    .context("bootstrap service identity exhausted")?;
+                let (fabric, work) = mailbox::bounded(
+                    const { NonZeroUsize::new(MAX_CONNECTIONS).unwrap() },
+                );
+                let residents = Residents {
+                    home: shard_id,
+                    worker,
+                    registrar: rtc_registrar.clone(),
+                    writer,
+                    controller,
+                    fabric,
+                };
+                let (service, starts) = SocketService::attach(bootstrap, socket.port, &address, residents)?;
+                shard_executor.spawn_on(id, worker, move |_| {
+                    Ok(pulsebeam_runtime::rt::ManagedService::new(service))
+                }).await?;
+                quic_bootstraps.push(address);
+                Some(crate::shard::quic::QuicShard::new(shard_id, starts, work))
+            } else {
+                None
+            };
             let rtc_registrar = rtc_registrar.clone();
             let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1104,8 +1131,8 @@ impl NodeBuilder {
                         media,
                     );
                     shard.set_ice_aliases(shard_ice_aliases);
-                    if let Some(ingress) = quic {
-                        shard.enable_quic(ingress, controller, rtc_registrar.clone(), worker);
+                    if let Some(native) = native {
+                        shard.enable_quic(native);
                     }
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     if let Some(record) = record {
@@ -1113,7 +1140,7 @@ impl NodeBuilder {
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
                     if let Some(output) = socket_output {
-                        shard.attach_socket_scope(startup, bootstrap.as_ref(), tcp_capacity)?;
+                        shard.attach_socket_scope(startup, tcp_capacity)?;
                         shard.attach_socket(output, rtc_registrar, worker);
                     }
                     let _ = publish_worker.send(worker);
@@ -1895,7 +1922,6 @@ mod internal {
 #[cfg(all(test, feature = "transport-conformance"))]
 #[path = "node/transport_conformance.rs"]
 mod transport_conformance;
-
 
 #[cfg(test)]
 mod tests {

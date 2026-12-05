@@ -542,7 +542,6 @@ impl ShardWorker {
     pub(crate) fn attach_socket_scope(
         &mut self,
         startup: &mut pulsebeam_runtime::rt::WorkerStartup<'_>,
-        bootstrap: Option<&crate::socket_ingress::SocketAddress>,
         tcp_capacity: usize,
     ) -> std::io::Result<()> {
         let capacity = SHARD_UDP_BATCH_BUDGET
@@ -550,9 +549,6 @@ impl ShardWorker {
             .and_then(std::num::NonZeroUsize::new)
             .ok_or_else(|| std::io::Error::other("socket ingress capacity overflow"))?;
         let scope = pulsebeam_runtime::rt::IngressScope::attach(startup, capacity)?;
-        if let Some(bootstrap) = bootstrap {
-            scope.install(bootstrap)?;
-        }
         self.socket_scope = Some(scope);
         Ok(())
     }
@@ -563,26 +559,12 @@ impl ShardWorker {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
-        if let Some(quic) = &mut self.quic {
-            quic.bind_socket(output.port, output.protected_udp.clone());
-        }
         self.core
             .enable_registered_rtc(registrar, worker, output.protected_udp);
     }
 
-    pub(crate) fn enable_quic(
-        &mut self,
-        ingress: crate::native_quic::bootstrap::Bootstrap,
-        controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
-        registrar: pulsebeam_runtime::rt::RunnableRegistrar,
-        worker: usize,
-    ) {
-        self.quic = Some(super::quic::QuicShard::new(
-            self.shard_id,
-            ingress,
-            controller,
-            Some((registrar, worker)),
-        ));
+    pub(crate) fn enable_quic(&mut self, quic: super::quic::QuicShard) {
+        self.quic = Some(quic);
     }
 
     /// What every shard reports whether or not it is carrying traffic.
@@ -642,15 +624,8 @@ impl ShardWorker {
         if !self.shard_event_backlog.is_empty() || self.core.has_pending_events() {
             return Ok(());
         }
-        let mut deadline = self.next_wait_deadline();
+        let deadline = self.next_wait_deadline();
         let quic_enabled = self.quic.is_some();
-        if let Some(quic) = &self.quic {
-            deadline = deadline.into_iter().chain(quic.deadline()).min();
-        }
-        let write_interest = self
-            .quic
-            .as_ref()
-            .and_then(super::quic::QuicShard::write_interest);
 
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
@@ -664,9 +639,6 @@ impl ShardWorker {
                 if let Some(quic) = &mut self.quic { quic.ready().await; }
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
-            ready = std::future::poll_fn(|cx| {
-                write_interest.map_or(Poll::Pending, |port| port.poll_writable(cx))
-            }), if write_interest.is_some() => { ready?; }
             true = async {
                 match &mut self.socket_scope {
                     Some(scope) => scope.readable().await,
@@ -685,6 +657,9 @@ impl ShardWorker {
         let now = self.core.observe_execution_time(at).monotonic;
         if let Ok(snapshot) = self.clock_rx.try_recv() {
             self.core.set_global_clock(snapshot);
+        }
+        if let Some(quic) = &mut self.quic {
+            quic.collect_starts();
         }
         // phase 1: input
         let mut commands: usize = 0;
@@ -858,25 +833,7 @@ impl ShardWorker {
                     ) => {
                         self.core.on_socket_rtc(recipient, target, batch, socket);
                     }
-                    IngressRead::Ready(
-                        recipient,
-                        SocketInput::Native {
-                            target,
-                            datagram,
-                            #[cfg(feature = "sim")]
-                            socket,
-                        },
-                    ) => {
-                        if let Some(quic) = &mut self.quic {
-                            #[cfg(feature = "sim")]
-                            if socket != self.shard_id {
-                                crate::sim_metrics::record_routing_counter(
-                                    "quic_wrong_ingress_received",
-                                );
-                            }
-                            quic.receive(recipient, target, datagram.as_received(), now);
-                        }
-                    }
+                    IngressRead::Ready(_, SocketInput::Native { .. }) => {}
                 }
                 processed += 1;
                 if tcp_items > 0 && tcp_items >= self.tcp_items {

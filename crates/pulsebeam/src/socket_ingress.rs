@@ -10,6 +10,8 @@ use crate::{
     quic_routes::{QuicRoutes, Routed},
 };
 
+pub(crate) const UDP_INPUT_CAPACITY: usize = 256;
+
 pub(crate) enum SocketInput {
     Tcp(crate::ice_tcp::TcpIngress),
     Rtc {
@@ -71,12 +73,10 @@ impl Classifier {
 
 impl UdpIngress for Classifier {
     fn receive(&mut self, batch: ListenerReceive<'_>) {
-        use crate::shard::worker::SHARD_UDP_BATCH_BUDGET;
-
         let now = Instant::now();
         let mode = batch.mode();
-        let mut rtc_remaining = SHARD_UDP_BATCH_BUDGET;
-        let mut native_remaining = SHARD_UDP_BATCH_BUDGET;
+        let mut rtc_remaining = UDP_INPUT_CAPACITY;
+        let mut native_remaining = UDP_INPUT_CAPACITY;
         let mut buffered = None;
         for datagram in batch.datagrams() {
             let rtc_available = self.rtc.len() < rtc_remaining;

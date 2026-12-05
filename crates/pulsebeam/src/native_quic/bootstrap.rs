@@ -18,6 +18,9 @@ use pulsebeam_udp::ReceivedDatagram;
 
 use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
 
+mod service;
+pub(crate) use service::{Admission, NativeStart, Residents, SocketService};
+
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
 // Each ServerEdge owns its path table; bootstrap and live recipients are checked before entry.
 const PATH_DOMAIN: u64 = 0;
