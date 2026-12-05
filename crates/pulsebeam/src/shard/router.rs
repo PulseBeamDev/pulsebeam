@@ -4271,7 +4271,7 @@ impl ShardRuntime {
     pub(super) fn observe_publisher_data_expectation(
         &mut self,
         source: FabricSourceHandle,
-        observation: crate::route::fabric::PublisherObservation,
+        observation: &crate::route::fabric::PublisherObservation,
         now: pulsebeam_runtime::time::Instant,
     ) -> bool {
         let Some(bound) = self.fabric_sources.get_mut(source) else {
@@ -4296,12 +4296,12 @@ impl ShardRuntime {
             })
     }
 
-    pub(super) fn publisher_repair_window(
+    fn publisher_repair_expectations(
         &self,
         source: FabricSourceHandle,
-        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
+        route: &CompiledPublisherSend,
         now: pulsebeam_runtime::time::Instant,
-    ) -> Option<(pulsebeam_runtime::time::Instant, u16)> {
+    ) -> Option<&HopExpectations<(), CompiledPublisherSend>> {
         let FabricIngress::Publisher {
             data_expectations,
             publisher_sends,
@@ -4310,11 +4310,29 @@ impl ShardRuntime {
         else {
             return None;
         };
-        if !Self::publisher_path_live(publisher_sends, &lookup.route, now) {
+        if !Self::publisher_path_live(publisher_sends, route, now) {
             return None;
         }
-        data_expectations
-            .as_deref()?
+        data_expectations.as_deref()
+    }
+
+    pub(super) fn pending_publisher_observation_deadline(
+        &self,
+        source: FabricSourceHandle,
+        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
+        now: pulsebeam_runtime::time::Instant,
+    ) -> Option<pulsebeam_runtime::time::Instant> {
+        self.publisher_repair_expectations(source, &lookup.route, now)?
+            .pending_observation_deadline(&lookup.route, lookup.request.fragment, now)
+    }
+
+    pub(super) fn publisher_repair_window(
+        &self,
+        source: FabricSourceHandle,
+        lookup: &crate::route::fabric::relay::PublisherRepairLookup,
+        now: pulsebeam_runtime::time::Instant,
+    ) -> Option<(pulsebeam_runtime::time::Instant, u16)> {
+        self.publisher_repair_expectations(source, &lookup.route, now)?
             .confirmed_window(&lookup.route, lookup.request.fragment, now)
     }
 

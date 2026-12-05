@@ -7,7 +7,8 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 use crate::{
     id::ShardId,
     route::fabric::{
-        LiveNetworkChild, LiveRelayChange, PublisherSendChange,
+        LiveNetworkChild, LiveRelayChange, PublisherInterest, PublisherObservation,
+        PublisherSendChange,
         network_repair::{MediaRepairChild, RepairChild},
         relay::{LocatedRepair, MediaRepairLookup, PeerRepairHandoff, PeerRepairLookup},
         target_demand::Observation,
@@ -75,6 +76,8 @@ enum Operation {
     Live(Box<Prepare<LiveNetworkChild>>),
     Relay(Box<LiveRelayChange>, oneshot::Sender<bool>),
     PublisherSend(Box<PublisherSendChange>, oneshot::Sender<bool>),
+    PublisherInterest(PublisherInterest),
+    PublisherObservation(Box<PublisherObservation>),
     Repair(Box<Prepare<RepairChild>>),
     MediaRepair(Box<Prepare<MediaRepairChild>>),
     LocateRepair {
@@ -220,6 +223,21 @@ impl FabricOwnerSender {
 
     pub(crate) fn refresh_media(&self, after: u64, lookup: MediaRepairLookup) {
         self.enqueue(after, Operation::Refresh(Box::new(lookup)));
+    }
+
+    pub(crate) fn offer_publisher_interest(&self, after: u64, lease: PublisherInterest) {
+        self.enqueue(after, Operation::PublisherInterest(lease));
+    }
+
+    pub(crate) fn try_publisher_observation(
+        &self,
+        after: u64,
+        observation: &PublisherObservation,
+    ) -> Result<(), mailbox::TrySendError<()>> {
+        self.try_enqueue(
+            after,
+            Operation::PublisherObservation(Box::new(observation.clone())),
+        )
     }
 
     pub(crate) fn try_data_expectation(
@@ -392,6 +410,10 @@ impl FabricOwnerReceiver {
                 }
                 Operation::PublisherSend(change, result) => {
                     let _ = result.send(core.apply_publisher_send(*change));
+                }
+                Operation::PublisherInterest(lease) => core.renew_publisher_interest(lease),
+                Operation::PublisherObservation(observation) => {
+                    core.observe_publisher_data_expectation(&observation);
                 }
                 Operation::Repair(prepare) => {
                     prepare.apply(|child, lifetime| core.prepare_data_repair(child, lifetime));

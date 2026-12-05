@@ -10,6 +10,7 @@ use std::{
 
 use pulsebeam_core::identity::NodeId;
 use pulsebeam_fabric::{
+    media::expectation::Path,
     query::DispatchBudget,
     regional::{AssociationLease, ControlEpoch},
 };
@@ -49,6 +50,7 @@ use crate::{
     },
     entity::ProjectRoomKey,
     route::fabric::{
+        PublisherObservation,
         network_repair::{Interest, MAX_REPAIR_LIFETIME},
         relay::LocatedRepair,
     },
@@ -62,6 +64,7 @@ const FRAME_TTL: Duration = Duration::from_millis(450);
 const WAN_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(450);
 const RECEIVE_BUDGET: usize = 16;
 const EXPECTATION_BUDGET: usize = 32;
+const PUBLISHER_OBSERVATION_BUDGET: usize = 32;
 pub(super) const REPAIR_LOOKUP_BUDGET: usize = 32;
 
 pub(in crate::control) struct Peer {
@@ -473,6 +476,7 @@ struct Association {
     pending_image: Option<PendingImage>,
     standby_cursor: usize,
     data_expectations: Vec<PendingExpectation>,
+    publisher_observations: Vec<(PublisherObservation, u64)>,
     repair_lookups: RepairLookups,
     repair_interests: Vec<RepairInterest>,
     local_wan_receipts: Box<[super::relay::fabric::WanLiveRouteAck]>,
@@ -558,7 +562,9 @@ impl Peer {
     pub(in crate::control) fn poll_control(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.association
             .as_mut()
-            .filter(|association| association.session.is_some())
+            .filter(|association| {
+                association.session.is_some() && association.has_observation_space()
+            })
             .map_or(Poll::Pending, |association| {
                 association.lane.poll_readable(cx)
             })
@@ -866,6 +872,7 @@ impl Association {
             pending_image: None,
             standby_cursor: 0,
             data_expectations: Vec::new(),
+            publisher_observations: Vec::new(),
             repair_lookups: RepairLookups::default(),
             repair_interests: Vec::new(),
             local_wan_receipts: Box::default(),
@@ -1444,6 +1451,52 @@ impl Association {
         });
     }
 
+    fn has_observation_space(&self) -> bool {
+        self.publisher_observations.len() < PUBLISHER_OBSERVATION_BUDGET
+    }
+
+    fn receive_publisher_observation(
+        &mut self,
+        io: &mut PeerIo,
+        frame: fabric_data::Frame,
+        now: Instant,
+    ) {
+        let Some(observation) = self
+            .wan_publishers
+            .data_observation(self.network, frame, now)
+        else {
+            return;
+        };
+        io.publish_staged();
+        let Some((_, after)) = io.fabric_owner_at(observation.route.shard) else {
+            return;
+        };
+        if self.publisher_observations.iter().any(|(pending, _)| {
+            now < pending.expires
+                && pending.unit == observation.unit
+                && pending.route.matches(&observation.route)
+        }) {
+            return;
+        }
+        if matches!(
+            io.try_publisher_observation(&observation, after),
+            Err(pulsebeam_queue::TrySendError::Full(()))
+        ) {
+            self.publisher_observations.push((observation, after));
+        }
+    }
+
+    fn flush_publisher_observations(&mut self, io: &PeerIo, now: Instant) {
+        self.publisher_observations.retain(|(observation, after)| {
+            self.wan_publishers
+                .allows_data_observation(observation, now)
+                && matches!(
+                    io.try_publisher_observation(observation, *after),
+                    Err(pulsebeam_queue::TrySendError::Full(()))
+                )
+        });
+    }
+
     fn receive_data_expectation(
         &mut self,
         io: &mut PeerIo,
@@ -1641,6 +1694,11 @@ impl Association {
         let mut sampled = false;
         let mut catalog_budget = DispatchBudget::catalog();
         for _ in 0..RECEIVE_BUDGET {
+            // Stop before consuming a receipt we have no room to retry. The
+            // periodic peer step services these independently of lane reads.
+            if !self.has_observation_space() {
+                break;
+            }
             let Some(bytes) = self.lane.try_recv() else {
                 break;
             };
@@ -1765,14 +1823,7 @@ impl Association {
                         self.receive_data_expectation(turn.parts().1, frame, now);
                     }
                     fabric_data::Action::Observed(_) => {
-                        if let Some(observation) =
-                            self.wan_publishers
-                                .data_observation(self.network, frame, now)
-                        {
-                            turn.parts()
-                                .1
-                                .stage_publisher_data_observations(vec![observation]);
-                        }
+                        self.receive_publisher_observation(turn.parts().1, frame, now);
                     }
                 }
                 continue;
@@ -1838,10 +1889,12 @@ impl Association {
                 None => {}
             }
         }
-        if !interests.is_empty()
-            && let Some(actor) = turn.edge()
-        {
-            actor.stage_publisher_interests(interests);
+        if !interests.is_empty() {
+            let io = turn.parts().1;
+            io.publish_staged();
+            for interest in interests {
+                io.offer_publisher_interest(interest);
+            }
         }
     }
 
@@ -2025,6 +2078,7 @@ impl Association {
             }
         }
         self.flush_repair_lookups(now, expires_at);
+        self.flush_publisher_observations(turn.io(), now);
         self.flush_data_expectations(turn.io(), now, expires_at);
         self.flush_repair_interests(turn.parts().1, now, expires_at);
         self.flush_ownership_image(turn, now);

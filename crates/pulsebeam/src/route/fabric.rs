@@ -211,11 +211,19 @@ impl expectation::Path for CompiledPublisherSend {
 pub(crate) type PublisherExpectation = expectation::Notice<CompiledPublisherSend>;
 pub(crate) type PublisherExpectationStep = expectation::Step<CompiledPublisherSend>;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublisherInterest {
+    pub shard: ShardId,
+    pub publisher: crate::shard_update::PublisherAnchor,
+    pub expires: Instant,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PublisherObservation {
     pub route: CompiledPublisherSend,
     pub unit: local::DataExpectation,
     pub outcome: local::PropagationOutcome,
+    pub expires: Instant,
 }
 
 #[derive(Debug)]

@@ -833,7 +833,7 @@ struct FixtureRtpBinding {
 }
 
 pub(crate) struct FabricRtpFixture {
-    execution: ShardExecution,
+    core: ShardCore,
     publisher: ParticipantHandle,
     receiver: ParticipantHandle,
     emission: Emission,
@@ -859,14 +859,18 @@ impl FabricRtpFixture {
         target: Option<pulsebeam_core::dd::evidence::DecodeTarget>,
     ) -> Self {
         let now = Instant::now();
+        let shard = ShardId::new(0);
+        let (_, updates) = crate::shard_update::new_shard_update(shard);
         let media = WorkerMedia::default();
-        let mut execution = ShardExecution::with_media(
-            ShardId::new(0),
+        let mut core = ShardCore::with_media(
+            shard,
             8,
             1,
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, now),
+            updates,
             media,
         );
+        let execution = &mut core.execution;
         let publisher_id = publisher.connection_id;
         let receiver_id = receiver.connection_id;
         let address =
@@ -900,7 +904,7 @@ impl FabricRtpFixture {
         }
         .unwrap();
         Self {
-            execution,
+            core,
             publisher,
             receiver,
             emission,
@@ -976,7 +980,7 @@ impl FabricRtpFixture {
             .install_fabric_branch(track, source, receiver, emission)
             .unwrap();
         Self {
-            execution: core.execution,
+            core,
             publisher,
             receiver,
             emission,
@@ -995,7 +999,7 @@ impl FabricRtpFixture {
         packet: &pulsebeam_core::fabric::BorrowedPacket<'_>,
         now: Instant,
     ) {
-        self.execution.ingest_quic_media_packet(
+        self.core.execution.ingest_quic_media_packet(
             self.binding().source,
             self.publisher,
             ingress,
@@ -1008,18 +1012,21 @@ impl FabricRtpFixture {
         &mut self,
         emission: Emission,
     ) -> (FabricLocalBranch, ParticipantHandle) {
-        let (connection, receiver, _) = register_quic_rtp_owner(&mut self.execution, 8);
+        let (connection, receiver, _) = register_quic_rtp_owner(&mut self.core.execution, 8);
         let publication = self
+            .core
             .execution
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        self.execution
+        self.core
+            .execution
             .apply_receiver_update(&ReceiverUpdate::install(
-                self.execution.runtime.fixture_source(publication),
+                self.core.execution.runtime.fixture_source(publication),
                 [connection],
             ));
         let branch = self
+            .core
             .execution
             .install_quic_rtp_branch(receiver, publication, emission, None)
             .unwrap();
@@ -1031,17 +1038,24 @@ impl FabricRtpFixture {
         (branch, receiver): (FabricLocalBranch, ParticipantHandle),
     ) {
         let publication = self
+            .core
             .execution
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
-        let connection = self.execution.registry.connection_id(receiver).unwrap();
-        self.execution
+        let connection = self
+            .core
+            .execution
+            .registry
+            .connection_id(receiver)
+            .unwrap();
+        self.core
+            .execution
             .apply_receiver_update(&ReceiverUpdate::withdraw(
-                self.execution.runtime.fixture_source(publication),
+                self.core.execution.runtime.fixture_source(publication),
                 [connection],
             ));
-        assert!(!self.execution.quic_rtp_branch_live(branch, receiver));
+        assert!(!self.core.execution.quic_rtp_branch_live(branch, receiver));
     }
 
     pub(crate) fn read_quic_receiver(
@@ -1053,7 +1067,8 @@ impl FabricRtpFixture {
     ) -> usize {
         let mut size = 0;
         assert_eq!(
-            self.execution
+            self.core
+                .execution
                 .admit_quic_rtp(branch, receiver, now, |_, packet, _| {
                     size = agreement.write(&packet, output).map_err(|_| ())?;
                     Ok(())
@@ -1070,7 +1085,7 @@ impl FabricRtpFixture {
         global: pulsebeam_clock::time::GlobalInstant,
     ) -> bool {
         let (source, publisher) = (self.binding().source, self.publisher);
-        let execution = &mut self.execution;
+        let execution = &mut self.core.execution;
         execution.global_clock = Some(crate::clock::reference::ShardClock::fixture(at, global));
         execution.attach_fabric_ingress_at(source, publisher, ingress, at)
     }
@@ -1096,7 +1111,7 @@ impl FabricRtpFixture {
         let lifetime = tx.cutoff();
         let route = CompiledPublisherSend {
             publisher: publisher.into(),
-            shard: self.execution.shard_id,
+            shard: self.core.execution.shard_id,
             next: LiveNextHop {
                 peer,
                 key: pulsebeam_link::NodeRouteKey::from_bytes(ssrc.get().to_be_bytes()),
@@ -1104,7 +1119,8 @@ impl FabricRtpFixture {
             tx,
         };
         assert!(
-            self.execution
+            self.core
+                .execution
                 .update_publisher_send(PublisherSendChange::Install {
                     route: route.clone(),
                     lifetime
@@ -1126,21 +1142,50 @@ impl FabricRtpFixture {
             local::PropagationOutcome,
             relay::{PeerRepairLookup, PublisherRepairLookup},
         };
-        self.execution
-            .observe_publisher_data_expectation(PublisherObservation {
-                route: route.clone(),
-                unit,
-                outcome: PropagationOutcome::Confirmed,
-            });
-        let (result, reply) = pulsebeam_runtime::sync::oneshot::channel();
-        self.execution.begin_peer_repair_lookup(
-            PeerRepairLookup::Publisher(PublisherRepairLookup {
-                route,
-                request,
-                branch: std::num::NonZeroU64::MIN,
-            }),
-            result,
-        );
+        let (owner, mut resident) = crate::shard::fabric_owner::channel();
+        let observation = PublisherObservation {
+            route: route.clone(),
+            unit,
+            outcome: PropagationOutcome::Confirmed,
+            expires: route.tx.expires(),
+        };
+        // A receipt for the wrong owner or branch cannot settle this expectation.
+        let mut wrong_owner = observation.clone();
+        wrong_owner.route.shard = ShardId::new(route.shard.index() + 1);
+        wrong_owner.outcome = PropagationOutcome::Failed;
+        let mut wrong_branch = wrong_owner.clone();
+        wrong_branch.route.shard = route.shard;
+        wrong_branch.route.next.key = pulsebeam_link::NodeRouteKey::from_bytes(2u32.to_be_bytes());
+        let expired = PublisherObservation {
+            outcome: PropagationOutcome::Failed,
+            expires: Instant::now(),
+            ..observation.clone()
+        };
+        owner.try_publisher_observation(0, &expired).unwrap();
+        owner.try_publisher_observation(0, &wrong_branch).unwrap();
+        while owner.try_publisher_observation(0, &wrong_owner).is_ok() {}
+        assert!(matches!(
+            owner.try_publisher_observation(0, &observation),
+            Err(pulsebeam_queue::TrySendError::Full(()))
+        ));
+        assert!(resident.drain(&mut self.core));
+        let mut reply = owner
+            .locate_repair(
+                0,
+                PeerRepairLookup::Publisher(PublisherRepairLookup {
+                    route,
+                    request,
+                    branch: std::num::NonZeroU64::MIN,
+                }),
+            )
+            .unwrap();
+        while resident.drain(&mut self.core) {}
+        assert!(matches!(
+            reply.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        owner.try_publisher_observation(0, &observation).unwrap();
+        resident.drain(&mut self.core);
         reply
     }
 
@@ -1148,18 +1193,23 @@ impl FabricRtpFixture {
         &mut self,
         publisher: crate::route::fabric::DataPublisher,
     ) -> Option<u64> {
-        self.execution
+        self.core
+            .execution
             .sample_publisher_anchor(publisher.into(), Instant::now())
             .map(|sample| sample.sequence)
     }
 
     pub(crate) fn publisher(&mut self) -> &mut crate::participant::Connection {
         let publisher = self.publisher;
-        self.execution.registry.resolve_mut(publisher).unwrap()
+        self.core.execution.registry.resolve_mut(publisher).unwrap()
     }
 
     pub(crate) fn receiver(&mut self) -> &mut crate::participant::Connection {
-        self.execution.registry.resolve_mut(self.receiver).unwrap()
+        self.core
+            .execution
+            .registry
+            .resolve_mut(self.receiver)
+            .unwrap()
     }
 
     pub(crate) fn use_negotiated_publication(
@@ -1168,30 +1218,34 @@ impl FabricRtpFixture {
         refresh_ssrc: Option<std::num::NonZeroU32>,
     ) {
         let old = self
+            .core
             .execution
             .runtime
             .publication_id(self.binding().track)
             .unwrap();
         let receiver = self.receiver().connection_id;
-        self.execution
+        self.core
+            .execution
             .apply_receiver_update(&ReceiverUpdate::withdraw(
-                self.execution.runtime.fixture_source(old),
+                self.core.execution.runtime.fixture_source(old),
                 [receiver],
             ));
-        self.execution.retire_publication(old);
+        self.core.execution.retire_publication(old);
         let publisher = self.publisher().connection_id;
         let track = self
+            .core
             .execution
             .runtime
             .install_local_track(publication, self.publisher, publisher)
             .unwrap();
-        assert!(self.execution.apply_participant_effect(
+        assert!(self.core.execution.apply_participant_effect(
             publisher,
             crate::participant::ParticipantEffect::TrackPublished {
                 publication_id: publication
             }
         ));
-        self.execution
+        self.core
+            .execution
             .apply_receiver_update(&ReceiverUpdate::install(
                 PublicationSource {
                     publication,
@@ -1200,10 +1254,12 @@ impl FabricRtpFixture {
                 [receiver],
             ));
         let source = self
+            .core
             .execution
             .install_fabric_source(track, self.publisher, self.emission, refresh_ssrc)
             .unwrap();
         let branch = self
+            .core
             .execution
             .install_fabric_branch(track, source, self.receiver, self.emission)
             .unwrap();
@@ -1219,7 +1275,8 @@ impl FabricRtpFixture {
         ingress: crate::rtp::fabric_ingress::RtpIngressShadow,
     ) -> bool {
         let (source, publisher) = (self.binding().source, self.publisher);
-        self.execution
+        self.core
+            .execution
             .attach_fabric_ingress(source, publisher, ingress)
     }
 
@@ -1240,40 +1297,50 @@ impl FabricRtpFixture {
             source: old_source,
             ..
         } = self.binding();
-        assert!(self.execution.runtime.retire_fabric_source(old_source));
+        assert!(self.core.execution.runtime.retire_fabric_source(old_source));
         let (stale, binding) = self
+            .core
             .execution
             .reserve_fabric_data_publisher(track, self.publisher, prepared(subscribe), None)
             .unwrap();
         assert!(
-            self.execution
+            self.core
+                .execution
                 .registry
                 .resolve_mut(self.publisher)
                 .unwrap()
                 .attach_fabric_data_source(stale, binding)
                 .is_none()
         );
-        assert!(self.execution.runtime.retire_fabric_source(stale));
+        assert!(self.core.execution.runtime.retire_fabric_source(stale));
         let (handle, binding) = self
+            .core
             .execution
             .reserve_fabric_data_publisher(track, self.publisher, prepared(publish), None)
             .unwrap();
-        assert_eq!(self.execution.runtime.fabric_source_for_track(track), None);
+        assert_eq!(
+            self.core.execution.runtime.fabric_source_for_track(track),
+            None
+        );
         let attached = self
+            .core
             .execution
             .registry
             .resolve_mut(self.publisher)
             .unwrap()
             .attach_fabric_data_source(handle, binding)
             .unwrap();
-        assert_eq!(self.execution.runtime.fabric_source_for_track(track), None);
-        assert!(self.execution.runtime.publish_reserved_data_source(
+        assert_eq!(
+            self.core.execution.runtime.fabric_source_for_track(track),
+            None
+        );
+        assert!(self.core.execution.runtime.publish_reserved_data_source(
             track,
             self.publisher,
             attached
         ));
         assert_eq!(
-            self.execution.runtime.fabric_source_for_track(track),
+            self.core.execution.runtime.fabric_source_for_track(track),
             Some(handle)
         );
         let Endpoint::Publisher(publisher) = binding.endpoint else {
@@ -1281,6 +1348,7 @@ impl FabricRtpFixture {
         };
         let source = publisher.source;
         let branch = self
+            .core
             .execution
             .install_fabric_branch(track, handle, self.receiver, self.emission)
             .unwrap();
@@ -1289,7 +1357,7 @@ impl FabricRtpFixture {
             source: handle,
             branch,
         });
-        assert!(self.execution.attach_fabric_data_egress(
+        assert!(self.core.execution.attach_fabric_data_egress(
             branch,
             self.receiver,
             prepared(subscribe).bind(Endpoint::Subscriber(SubscriberBinding {
@@ -1302,20 +1370,21 @@ impl FabricRtpFixture {
 
     #[cfg(feature = "transport-conformance")]
     pub(crate) fn retry_receiver_fabric(&mut self, now: Instant) {
-        self.execution.rearm_rtc_fabric_readers(self.receiver);
-        self.execution.drive_rtc_fabric_readers(now);
+        self.core.execution.rearm_rtc_fabric_readers(self.receiver);
+        self.core.execution.drive_rtc_fabric_readers(now);
     }
 
     pub(crate) fn flush_publisher_media(&mut self, now: Instant) -> usize {
-        self.execution.flush_stream_buffers(now, 64)
+        self.core.execution.flush_stream_buffers(now, 64)
     }
 
     pub(crate) fn fire_fabric_control_timers(&mut self, now: Instant) {
-        self.execution.fire_timers(now);
+        self.core.execution.fire_timers(now);
     }
 
     pub(crate) fn has_fabric_control_work(&self) -> bool {
-        self.execution
+        self.core
+            .execution
             .runtime
             .next_fabric_data_propagation()
             .is_some()
@@ -1328,7 +1397,7 @@ impl FabricRtpFixture {
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
         let publisher = self.publisher;
-        Self::participant_with_sink(&mut self.execution, publisher)
+        Self::participant_with_sink(&mut self.core.execution, publisher)
     }
 
     pub(crate) fn receiver_with_sink(
@@ -1337,7 +1406,7 @@ impl FabricRtpFixture {
         &mut crate::participant::Connection,
         crate::shard::events::PipelineSinkRef<'_>,
     ) {
-        Self::participant_with_sink(&mut self.execution, self.receiver)
+        Self::participant_with_sink(&mut self.core.execution, self.receiver)
     }
 
     fn participant_with_sink(
@@ -1367,7 +1436,7 @@ impl FabricRtpFixture {
         &mut self,
         publication: crate::entity::PublicationKey,
     ) -> Option<crate::track::Track> {
-        while let Some(event) = self.execution.pipeline.pop_shard_event() {
+        while let Some(event) = self.core.execution.pipeline.pop_shard_event() {
             if let ShardEvent::TrackPublished(track) = event
                 && track.id() == publication
             {
@@ -1385,19 +1454,21 @@ impl FabricRtpFixture {
         use crate::participant::ParticipantEffect;
         let connection = self.receiver().connection_id;
         let subscriber = self.receiver().participant_id;
-        assert!(std::iter::from_fn(|| self.execution.pipeline.pop_shard_event()).any(|event| matches!(event,
+        assert!(std::iter::from_fn(|| self.core.execution.pipeline.pop_shard_event()).any(|event| matches!(event,
             ShardEvent::OwnedSubscriptionSet { connection_id, request }
             if connection_id == connection && request.reference == reference && request.track == track.id()
                 && request.source_room == track.meta().room && request.subscriber == subscriber && request.enabled)));
-        self.execution
+        self.core
+            .execution
             .install_publication_mirror(PublicationSource::from(track), 0);
-        assert!(self.execution.apply_participant_effect(
+        assert!(self.core.execution.apply_participant_effect(
             connection,
             ParticipantEffect::TrackCandidateAdded {
                 track: Box::new(track.clone()),
             }
         ));
-        self.execution
+        self.core
+            .execution
             .apply_receiver_update(&ReceiverUpdate::install(
                 PublicationSource::from(track),
                 [connection],
@@ -1409,7 +1480,9 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn flush_receiver_feedback_with_clock(&mut self, now: impl Fn() -> Instant) {
-        self.execution.flush_participant_events_with_clock(64, now);
+        self.core
+            .execution
+            .flush_participant_events_with_clock(64, now);
     }
 
     pub(crate) fn offer(
@@ -1432,7 +1505,8 @@ impl FabricRtpFixture {
         sequence: u64,
         packet: OwnedPacket,
     ) -> Offers {
-        self.execution
+        self.core
+            .execution
             .offer_fabric(
                 self.binding().source,
                 self.publisher,
@@ -1453,8 +1527,14 @@ impl FabricRtpFixture {
         crate::route::fabric::local::OwnedRtpOffer,
     ) {
         let FixtureRtpBinding { track, branch, .. } = self.binding();
-        let target = self.execution.runtime.fabric_branch_target(branch).unwrap();
+        let target = self
+            .core
+            .execution
+            .runtime
+            .fabric_branch_target(branch)
+            .unwrap();
         let (offer, _) = self
+            .core
             .execution
             .runtime
             .with_fabric_rtp(branch, self.receiver, now, None, |offer, _| {
@@ -1478,7 +1558,8 @@ impl FabricRtpFixture {
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> bool {
         let branch = self.binding().branch;
-        self.execution
+        self.core
+            .execution
             .attach_fabric_rtp_egress(branch, self.receiver, leg, metadata)
     }
 
@@ -1497,12 +1578,18 @@ impl FabricRtpFixture {
         leg: &mut crate::rtp::fabric_egress::SenderLeg<FabricLocalBranch>,
         metadata: crate::rtp::fabric_egress::SourceMetadata,
     ) -> Result<Option<()>, crate::rtp::fabric_egress::AdmissionError> {
-        self.execution
-            .write_fabric_rtp(self.binding().branch, self.receiver, now, leg, metadata)
+        self.core.execution.write_fabric_rtp(
+            self.binding().branch,
+            self.receiver,
+            now,
+            leg,
+            metadata,
+        )
     }
 
     pub(crate) fn staged_receiver_handoff(&mut self) -> Option<Handoff> {
-        self.execution
+        self.core
+            .execution
             .registry
             .resolve_mut(self.receiver)?
             .staged_handoff()
@@ -1510,7 +1597,7 @@ impl FabricRtpFixture {
 
     pub(crate) fn queue_receiver_datagrams(&mut self) {
         let ticket = self.staged_receiver_handoff();
-        let execution = &mut self.execution;
+        let execution = &mut self.core.execution;
         if let Some(ticket) = ticket {
             execution.dispatch_protected_write(self.receiver, ticket);
         }
@@ -1526,7 +1613,8 @@ impl FabricRtpFixture {
         now: Instant,
     ) -> bool {
         self.queue_receiver_datagrams();
-        self.execution
+        self.core
+            .execution
             .flush_udp(
                 &mut |batch, now, authorize| {
                     Ok(batch.flush_checked(&mut listener.writer(), now, authorize))
@@ -1541,7 +1629,7 @@ impl FabricRtpFixture {
         send: impl FnOnce(&[pulsebeam_udp::SendDatagram<'_>]) -> usize,
     ) {
         self.queue_receiver_datagrams();
-        let execution = &mut self.execution;
+        let execution = &mut self.core.execution;
         let unix_now = execution.fabric_unix_time();
         let submission = execution.udp_send_batch.submit(
             Instant::now(),
@@ -1563,7 +1651,8 @@ impl FabricRtpFixture {
     }
 
     pub(crate) fn reset_output(&mut self) {
-        self.execution
+        self.core
+            .execution
             .reset_fabric_output(self.receiver, self.binding().branch);
     }
 
@@ -1573,13 +1662,14 @@ impl FabricRtpFixture {
             source: old_source,
             ..
         } = self.binding();
-        assert!(self.execution.runtime.retire_fabric_source(old_source));
+        assert!(self.core.execution.runtime.retire_fabric_source(old_source));
         let source = self
+            .core
             .execution
             .install_fabric_source(track, self.publisher, self.emission, None)
             .unwrap();
         let branch = match self.target {
-            Some(target) => self.execution.install_fabric_filtered_branch(
+            Some(target) => self.core.execution.install_fabric_filtered_branch(
                 track,
                 source,
                 self.receiver,
@@ -1587,10 +1677,12 @@ impl FabricRtpFixture {
                 target,
                 Instant::now(),
             ),
-            None => {
-                self.execution
-                    .install_fabric_branch(track, source, self.receiver, self.emission)
-            }
+            None => self.core.execution.install_fabric_branch(
+                track,
+                source,
+                self.receiver,
+                self.emission,
+            ),
         }
         .unwrap();
         self.binding = Some(FixtureRtpBinding {
@@ -1861,7 +1953,8 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
     let _rng = pulsebeam_runtime::rand::seeded_rng(1);
     let shard = ShardId::new(0);
     let now = Instant::now();
-    let (_writer, updates) = crate::shard_update::new_shard_update(shard);
+    let (mut writer, updates) = crate::shard_update::new_shard_update(shard);
+    let (owner, mut resident) = crate::shard::fabric_owner::channel();
     let mut core = ShardCore::new(
         shard,
         8,
@@ -1959,25 +2052,48 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         };
         let expiry = now + std::time::Duration::from_millis(100);
         if publisher_anchor.emission.supports_wan_rtp() {
-            use crate::shard_update::PublisherInterest;
+            use crate::route::fabric::PublisherInterest;
+            let lease = PublisherInterest {
+                shard,
+                publisher: publisher_anchor,
+                expires: expiry,
+            };
             let stale = crate::shard_update::PublisherAnchor {
                 incarnation: incarnation.checked_add(1).unwrap(),
                 ..publisher_anchor
             };
-            core.execution.renew_publisher_interest(
+            owner.offer_publisher_interest(
+                0,
                 PublisherInterest {
                     publisher: stale,
-                    expires: expiry,
+                    ..lease
                 },
-                now,
             );
+            owner.offer_publisher_interest(
+                0,
+                PublisherInterest {
+                    shard: ShardId::new(shard.index() + 1),
+                    ..lease
+                },
+            );
+            resident.drain(&mut core);
             assert!(!core.execution.has_publisher_interest(track, now));
-            let lease = PublisherInterest {
-                publisher: publisher_anchor,
-                expires: expiry,
-            };
-            core.execution.renew_publisher_interest(lease, now);
-            core.execution.renew_publisher_interest(lease, now);
+
+            let generation = writer.published_through() + 1;
+            writer.stage_receiver_updates(
+                generation,
+                vec![ReceiverUpdate::withdraw(
+                    core.execution.runtime.fixture_source(publication),
+                    [receiver_id],
+                )],
+            );
+            assert_eq!(writer.publish(), Some(generation));
+            owner.offer_publisher_interest(generation, lease);
+            owner.offer_publisher_interest(generation, lease);
+            resident.drain(&mut core);
+            assert!(!core.execution.has_publisher_interest(track, now));
+            assert_eq!(core.apply_updates(1), 1);
+            resident.drain(&mut core);
             assert_eq!(core.execution.publisher_interests.len(), 1);
             assert!(core.execution.has_publisher_interest(track, now));
         }

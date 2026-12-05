@@ -14,7 +14,7 @@ use crate::{
     control::controller::peer_ownership::relay::fabric::WanLiveRouteAck,
     id::ShardId,
     log,
-    route::fabric::NetworkDataExpectation,
+    route::fabric::{NetworkDataExpectation, PublisherInterest, PublisherObservation},
     shard::fabric_owner::FabricOwnerSender,
     shard_update::{PublicationSource, ShardUpdateWriter},
 };
@@ -292,26 +292,21 @@ impl PeerIo {
         }
     }
 
-    pub(super) fn stage_publisher_data_observations(
-        &mut self,
-        publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
-    ) {
-        if publisher_observations.is_empty() {
-            return;
+    pub(super) fn offer_publisher_interest(&self, interest: PublisherInterest) {
+        if let Some((owner, after)) = self.fabric_owner_at(interest.shard) {
+            owner.offer_publisher_interest(after, interest);
         }
-        let generation = self.sequence.next();
-        for observation in publisher_observations {
-            let shard = observation.route.shard;
-            if let Some(writer) = self
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                writer.stage_publisher_data_observation(generation, observation);
-                self.mark_update_touched(shard);
-            }
-        }
-        self.publish_staged();
+    }
+
+    pub(super) fn try_publisher_observation(
+        &self,
+        observation: &PublisherObservation,
+        after: u64,
+    ) -> Result<(), pulsebeam_queue::TrySendError<()>> {
+        let (owner, _) = self
+            .fabric_owner_at(observation.route.shard)
+            .ok_or(pulsebeam_queue::TrySendError::Closed(()))?;
+        owner.try_publisher_observation(after, observation)
     }
 
     pub(super) fn demand_feedback(&mut self, demand: super::fabric_bindings::FeedbackDemand) {

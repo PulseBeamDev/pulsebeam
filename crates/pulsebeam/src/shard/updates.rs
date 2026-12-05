@@ -270,13 +270,6 @@ impl ShardUpdateApplication {
             }
             self.generation = delta.generation;
             self.apply_pending_participant_effects(execution);
-            let now = pulsebeam_runtime::time::Instant::now();
-            for interest in delta.publisher_interests.drain(..) {
-                execution.renew_publisher_interest(interest, now);
-            }
-            for observation in delta.publisher_observations.drain(..) {
-                execution.observe_publisher_data_expectation(observation);
-            }
             for (target, applied) in link_installs {
                 if let Some(receipt) = execution.link_route_installed(target) {
                     let _ = applied.send(receipt);

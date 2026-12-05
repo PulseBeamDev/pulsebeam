@@ -4051,25 +4051,6 @@ impl ControllerActor<'_> {
         self.read_publisher_anchors(candidates)
     }
 
-    fn stage_publisher_interests(
-        &mut self,
-        interests: impl IntoIterator<Item = (ShardId, crate::shard_update::PublisherInterest)>,
-    ) {
-        let generation = self.lifecycle.next_generation();
-        for (shard, interest) in interests {
-            if let Some(writer) = self
-                .peer
-                .updates
-                .get_mut(shard.index())
-                .filter(|writer| !writer.is_closed())
-            {
-                writer.stage_publisher_interest(generation, interest);
-                self.mark_update_touched(shard);
-            }
-        }
-        self.publish_staged();
-    }
-
     fn read_publisher_anchors<T>(
         &mut self,
         candidates: Vec<(
@@ -4079,32 +4060,22 @@ impl ControllerActor<'_> {
             T,
         )>,
     ) -> Vec<PublisherAnchorSample<T>> {
-        self.stage_publisher_interests(candidates.iter().filter_map(
-            |&(shard, anchor, expires, _)| {
-                let expires = expires.filter(|_| anchor.emission.supports_wan_rtp())?;
-                Some((
-                    shard,
-                    crate::shard_update::PublisherInterest {
-                        publisher: anchor,
-                        expires,
-                    },
-                ))
-            },
-        ));
+        self.publish_staged();
         candidates
             .into_iter()
-            .filter_map(|(shard, anchor, _, publisher)| {
-                let index = shard.index();
-                let writer = self
-                    .peer
-                    .updates
-                    .get(index)
-                    .filter(|writer| !writer.is_closed())?;
-                let reader = self.peer.fabric_owners.get(index)?;
-                Some((
-                    publisher,
-                    reader.publisher_anchor(writer.published_through(), anchor),
-                ))
+            .filter_map(|(shard, anchor, expires, publisher)| {
+                let (owner, after) = self.peer.fabric_owner_at(shard)?;
+                if let Some(expires) = expires.filter(|_| anchor.emission.supports_wan_rtp()) {
+                    owner.offer_publisher_interest(
+                        after,
+                        crate::route::fabric::PublisherInterest {
+                            shard,
+                            publisher: anchor,
+                            expires,
+                        },
+                    );
+                }
+                Some((publisher, owner.publisher_anchor(after, anchor)))
             })
             .collect()
     }

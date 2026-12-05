@@ -10,8 +10,7 @@ use crate::{
     entity::{
         ConnectionId, ProjectId, ProjectRoomKey, PublicationId, PublicationKey, RoomId, TrackKind,
     },
-    id::ShardId,
-    shard_update::PublisherInterest,
+    route::fabric::PublisherInterest,
 };
 
 const TAG: &[u8] = &[1, 0x17, 0];
@@ -65,7 +64,7 @@ impl Assertion {
         actor: &ControllerActor<'_>,
         now: Instant,
         wall_ms: u64,
-    ) -> Option<(ShardId, PublisherInterest)> {
+    ) -> Option<PublisherInterest> {
         let ttl = Duration::from_millis(self.expires_ms.checked_sub(wall_ms)?);
         if ttl.is_zero() || ttl > TTL {
             return None;
@@ -85,13 +84,11 @@ impl Assertion {
             ),
             &actor.core.registry,
         )?;
-        (publisher.connection == self.connection).then_some((
+        (publisher.connection == self.connection).then_some(PublisherInterest {
             shard,
-            PublisherInterest {
-                publisher,
-                expires: now.checked_add(ttl)?,
-            },
-        ))
+            publisher,
+            expires: now.checked_add(ttl)?,
+        })
     }
 }
 

@@ -126,6 +126,8 @@ class RuntimeBoundaryTests(unittest.TestCase):
             "RtcInstallReceipt",
             "stage_network_data_expectation",
             "stage_unavailable_network_repair",
+            "stage_publisher_interest",
+            "stage_publisher_data_observation",
         ):
             self.assertNotIn(retired, delta)
 

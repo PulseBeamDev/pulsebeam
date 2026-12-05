@@ -224,6 +224,27 @@ impl<P: Copy + Eq, R: Path> HopExpectations<P, R> {
         true
     }
 
+    pub fn pending_observation_deadline(
+        &self,
+        route: &R,
+        fragment: RepairFragment,
+        now: Instant,
+    ) -> Option<Instant> {
+        let unit = self.units.entries.get(&fragment.unit_seq)?;
+        if fragment.index >= unit.data.fragment_count {
+            return None;
+        }
+        unit.value
+            .iter()
+            .find(|hop| {
+                hop.route.matches(route)
+                    && hop.attempted
+                    && hop.attempt.is_some()
+                    && now < hop.expires
+            })
+            .map(|hop| hop.expires)
+    }
+
     pub fn confirmed_window(
         &self,
         route: &R,

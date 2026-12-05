@@ -199,12 +199,6 @@ pub(crate) struct PublisherPosition {
     pub ladder: Option<crate::rtp::monitor::MeasuredTargetLadder>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PublisherInterest {
-    pub publisher: PublisherAnchor,
-    pub expires: pulsebeam_runtime::time::Instant,
-}
-
 #[derive(Debug)]
 pub(crate) struct TransportCutoff {
     pub target: RtcPredecessor,
@@ -313,8 +307,6 @@ pub(crate) struct ShardUpdate {
     pub worker_media_installs: Vec<WorkerMediaInstall>,
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
-    pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
-    pub publisher_interests: Vec<PublisherInterest>,
     pub cutoff_acks: Vec<pulsebeam_runtime::sync::oneshot::Sender<()>>,
     pub transport_cutoffs: Vec<TransportCutoff>,
     pub link_routes: Vec<LinkRouteChange>,
@@ -335,8 +327,6 @@ impl ShardUpdate {
             worker_media_installs: Vec::new(),
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
-            publisher_observations: Vec::new(),
-            publisher_interests: Vec::new(),
             cutoff_acks: Vec::new(),
             transport_cutoffs: Vec::new(),
             link_routes: Vec::new(),
@@ -354,8 +344,6 @@ impl ShardUpdate {
             && self.worker_media_installs.is_empty()
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
-            && self.publisher_observations.is_empty()
-            && self.publisher_interests.is_empty()
             && self.cutoff_acks.is_empty()
             && self.transport_cutoffs.is_empty()
             && self.link_routes.is_empty()
@@ -399,10 +387,6 @@ impl ShardUpdate {
             && self.publication_cutoffs.iter().all(|residence| {
                 residence.holder.shard == shard && residence.issued_at <= self.generation
             })
-            && self
-                .publisher_observations
-                .iter()
-                .all(|observation| observation.route.shard == shard)
     }
 }
 
@@ -428,38 +412,8 @@ impl ShardUpdateWriter {
             .map_or(self.published_through, |commit| commit.generation)
     }
 
-    pub(crate) fn stage_publisher_interest(
-        &mut self,
-        generation: u64,
-        interest: PublisherInterest,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation {
-            pulsebeam_runtime::fatal!("a publisher interest must target its shard generation");
-        }
-        commit.publisher_interests.push(interest);
-    }
-
     pub(crate) fn published_through(&self) -> u64 {
         self.published_through
-    }
-
-    pub(crate) fn stage_publisher_data_observation(
-        &mut self,
-        generation: u64,
-        observation: crate::route::fabric::PublisherObservation,
-    ) {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || observation.route.shard != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a DATA publisher observation must target its shard generation"
-            );
-        }
-        commit.publisher_observations.push(observation);
     }
 
     pub(crate) fn stage_cutoff(

@@ -123,7 +123,7 @@ pub(super) struct QuicDataReceipt {
 #[derive(Clone, Copy)]
 struct ActivePublisherInterest {
     track: crate::keys::TrackHandle,
-    lease: crate::shard_update::PublisherInterest,
+    lease: crate::route::fabric::PublisherInterest,
     refresh_at: Instant,
     refreshed_live_path: bool,
 }
@@ -1561,6 +1561,27 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn renew_publisher_interest(
+        &mut self,
+        lease: crate::route::fabric::PublisherInterest,
+    ) {
+        if lease.shard == self.execution.shard_id {
+            self.execution
+                .renew_publisher_interest(lease, Instant::now());
+        }
+    }
+
+    pub(super) fn observe_publisher_data_expectation(
+        &mut self,
+        observation: &crate::route::fabric::PublisherObservation,
+    ) {
+        let now = Instant::now();
+        if observation.route.shard == self.execution.shard_id && now < observation.expires {
+            self.execution
+                .observe_publisher_data_expectation(observation, now);
+        }
+    }
+
     pub(super) fn read_publisher_anchor(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -2740,9 +2761,10 @@ impl ShardExecution {
         Some((participant, source))
     }
 
-    pub(super) fn observe_publisher_data_expectation(
+    fn observe_publisher_data_expectation(
         &mut self,
-        observation: crate::route::fabric::PublisherObservation,
+        observation: &crate::route::fabric::PublisherObservation,
+        now: Instant,
     ) {
         let Some((participant, source)) = observation
             .route
@@ -2752,13 +2774,20 @@ impl ShardExecution {
         else {
             return;
         };
-        let outcome = observation.outcome;
         if self.fabric_publisher_authorized(participant, source)
             && self
                 .runtime
-                .observe_publisher_data_expectation(source, observation, Instant::now())
+                .observe_publisher_data_expectation(source, observation, now)
         {
-            self.record_relay_data_outcome(outcome);
+            use pulsebeam_fabric::media::expectation::Path;
+            self.record_relay_data_outcome(observation.outcome);
+            for pending in &mut self.pending_publisher_lookups {
+                if pending.lookup.request.fragment.unit_seq == observation.unit.unit_seq
+                    && pending.lookup.route.matches(&observation.route)
+                {
+                    pending.due = now;
+                }
+            }
         }
     }
 
@@ -2772,9 +2801,9 @@ impl ShardExecution {
             .any(|entry| entry.track == track && now < entry.lease.expires)
     }
 
-    pub(super) fn renew_publisher_interest(
+    fn renew_publisher_interest(
         &mut self,
-        lease: crate::shard_update::PublisherInterest,
+        lease: crate::route::fabric::PublisherInterest,
         now: Instant,
     ) {
         if now >= lease.expires {
@@ -3081,6 +3110,18 @@ impl ShardExecution {
             self.authorized_data_publisher_source(lookup.route.publisher.data_publisher()?)?;
         if let Some(located) = self.runtime.locate_publisher_repair(source, lookup, now) {
             return Some(PublisherLookupResult::Located(located));
+        }
+        // A lookup can reach this lane before the peer's observation. Only an
+        // exact, advertised expectation can defer a lookup, and never past its deadline.
+        if let Some(expires) = self
+            .runtime
+            .pending_publisher_observation_deadline(source, lookup, now)
+        {
+            let due = now
+                .checked_add(PUBLISHER_LOOKUP_RETRY)
+                .unwrap_or(expires)
+                .min(expires);
+            return Some(PublisherLookupResult::RetryAt(due));
         }
         let (window, _) = self.runtime.publisher_repair_window(source, lookup, now)?;
         let installation = self.runtime.reliable_data_installation(source)?;

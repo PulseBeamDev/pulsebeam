@@ -194,18 +194,7 @@ impl PublisherSends {
         notice: &PublisherExpectation,
         now: Instant,
     ) -> bool {
-        let route = &notice.route;
-        now < notice.expires
-            && self
-                .active_data_binding(
-                    route.next.peer,
-                    fabric_data::Scope {
-                        key: route.next.key,
-                        source: route.publisher.incarnation,
-                    },
-                    now,
-                )
-                .is_some_and(|(_, current)| current.matches(route))
+        now < notice.expires && self.matches_active_data_route(&notice.route, now)
     }
 
     pub(in crate::control) fn data_observation(
@@ -217,12 +206,38 @@ impl PublisherSends {
         let fabric_data::Action::Observed(outcome) = frame.action else {
             return None;
         };
-        let (_, route) = self.active_data_binding(peer, frame.scope, now)?;
-        Some(PublisherObservation {
+        let (entry, route) = self.active_data_binding(peer, frame.scope, now)?;
+        let expires = entry.expires.min(route.tx.expires());
+        (now < expires && route.tx.is_live()).then(|| PublisherObservation {
             route: route.clone(),
             unit: frame.unit,
             outcome,
+            expires,
         })
+    }
+
+    pub(in crate::control) fn allows_data_observation(
+        &self,
+        observation: &PublisherObservation,
+        now: Instant,
+    ) -> bool {
+        let route = &observation.route;
+        now < observation.expires
+            && route.tx.is_live()
+            && now < route.tx.expires()
+            && self.matches_active_data_route(route, now)
+    }
+
+    fn matches_active_data_route(&self, route: &CompiledPublisherSend, now: Instant) -> bool {
+        self.active_data_binding(
+            route.next.peer,
+            fabric_data::Scope {
+                key: route.next.key,
+                source: route.publisher.incarnation,
+            },
+            now,
+        )
+        .is_some_and(|(_, installed)| installed.matches(route))
     }
 
     pub(in crate::control) fn step(
