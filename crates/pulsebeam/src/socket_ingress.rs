@@ -1,4 +1,3 @@
-use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{self, ListenerReceive, OwnedUdpDatagram, RecvPacketBatch},
     rt::{UdpIngress, UdpPort},
@@ -7,55 +6,50 @@ use pulsebeam_runtime::{
 
 use crate::{
     ice_aliases::{Addressed as IceIngress, IceAliases},
+    id::ShardId,
     quic_routes::{QuicRoutes, Routed},
 };
 
-use super::{
-    router::IngressTransport,
-    worker::{LinkTransport, ShardFrame},
-};
-
-pub(crate) enum SocketPacket {
-    Rtc(IceIngress, RecvPacketBatch),
-    Native(Routed, OwnedUdpDatagram),
+pub(crate) enum SocketInput {
+    Tcp(crate::ice_tcp::TcpIngress),
+    Rtc {
+        target: crate::ice_aliases::Target,
+        batch: RecvPacketBatch,
+        socket: ShardId,
+    },
+    Native {
+        target: crate::quic_routes::Target,
+        datagram: OwnedUdpDatagram,
+        #[cfg(feature = "sim")]
+        socket: ShardId,
+    },
 }
 
-pub(crate) struct SocketInbox {
+pub(crate) type SocketAddress = pulsebeam_runtime::rt::IngressAddress<SocketInput>;
+
+pub(crate) struct SocketOutput {
     pub port: UdpPort,
     pub remote_udp:
         Option<pulsebeam_runtime::rt::RemoteUdpPort<crate::participant::batcher::Handoff>>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     pub service: usize,
-    pub receiver: mailbox::Receiver<SocketPacket>,
 }
 
 pub(crate) struct Classifier {
     routes: Option<QuicRoutes>,
     aliases: IceAliases,
-    output: mailbox::Sender<SocketPacket>,
-    router: LinkTransport,
+    socket: ShardId,
     rtc: Vec<RecvPacketBatch>,
 }
 
 impl Classifier {
-    pub(crate) fn new(
-        routes: Option<QuicRoutes>,
-        aliases: IceAliases,
-        output: mailbox::Sender<SocketPacket>,
-        router: LinkTransport,
-    ) -> Self {
+    pub(crate) fn new(routes: Option<QuicRoutes>, aliases: IceAliases, socket: ShardId) -> Self {
         Self {
             routes,
             aliases,
-            output,
-            router,
+            socket,
             rtc: Vec::with_capacity(net::BATCH_SIZE),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn publish(&self, packet: SocketPacket) {
-        publish(&self.router, &self.output, packet);
     }
 
     fn flush_rtc(&mut self, target: Option<IceIngress>) -> usize {
@@ -65,37 +59,19 @@ impl Classifier {
         };
         let count = self.rtc.len();
         for batch in self.rtc.drain(..) {
-            publish(&self.router, &self.output, SocketPacket::Rtc(target, batch));
+            let _ = target.port.offer(SocketInput::Rtc {
+                target: target.target,
+                batch,
+                socket: self.socket,
+            });
         }
         count
     }
 }
 
-fn publish(router: &LinkTransport, output: &mailbox::Sender<SocketPacket>, packet: SocketPacket) {
-    let source_shard = router.shard_id;
-    match packet {
-        SocketPacket::Rtc(target, batch) if target.receiver != source_shard => {
-            router.send_frame(
-                target.receiver,
-                ShardFrame::Ingress {
-                    batch,
-                    target,
-                    source_shard,
-                },
-            );
-        }
-        SocketPacket::Native(target, datagram) if target.shard() != source_shard => {
-            router.send_frame(target.shard(), ShardFrame::QuicIngress { target, datagram });
-        }
-        packet => {
-            let _ = output.try_send(packet);
-        }
-    }
-}
-
 impl UdpIngress for Classifier {
     fn receive(&mut self, batch: ListenerReceive<'_>) {
-        use super::worker::SHARD_UDP_BATCH_BUDGET;
+        use crate::shard::worker::SHARD_UDP_BATCH_BUDGET;
 
         let now = Instant::now();
         let mode = batch.mode();
@@ -129,11 +105,12 @@ impl UdpIngress for Classifier {
             let (target, mode) = match destination {
                 UdpDestination::Quic(target) => {
                     native_remaining = native_remaining.saturating_sub(1);
-                    publish(
-                        &self.router,
-                        &self.output,
-                        SocketPacket::Native(target, OwnedUdpDatagram::new(datagram)),
-                    );
+                    let _ = target.port.offer(SocketInput::Native {
+                        target: target.target,
+                        datagram: OwnedUdpDatagram::new(datagram),
+                        #[cfg(feature = "sim")]
+                        socket: self.socket,
+                    });
                     continue;
                 }
                 UdpDestination::Ice(Some(target)) => (Some(target), net::UdpMode::Scalar),
@@ -150,8 +127,8 @@ impl UdpIngress for Classifier {
                 UdpDestination::Rtc => continue,
             };
             let Some(target) = target else { continue };
-            if buffered != Some(target) {
-                rtc_remaining = rtc_remaining.saturating_sub(self.flush_rtc(buffered));
+            if buffered.as_ref() != Some(&target) {
+                rtc_remaining = rtc_remaining.saturating_sub(self.flush_rtc(buffered.take()));
                 buffered = Some(target);
             }
             net::append_udp(&mut self.rtc, mode, datagram);

@@ -27,7 +27,7 @@ pub(super) struct RtcBinding {
     pub(super) connection: ConnectionId,
     pub(super) participant_id: ParticipantId,
     pub(super) ingress: NodeTransportAddress,
-    ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
+    ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
 }
 
 pub(crate) struct ParticipantMeta {
@@ -209,7 +209,7 @@ impl ParticipantRegistry {
         &mut self,
         mut cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
-        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
+        ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
     ) -> Option<ParticipantHandle> {
         let connection_id = cfg.connection_id;
         if !self.can_install(connection_id, ingress)
@@ -718,10 +718,14 @@ impl ParticipantRegistry {
                 .is_some_and(|owner| owner.ingress() == address)
     }
 
-    pub(super) fn resolves_addressed_rtc(&self, ingress: crate::ice_aliases::Addressed) -> bool {
-        self.resolve_rtc(ingress.target.connection, ingress.target.address)
+    pub(super) fn resolves_addressed_rtc(
+        &self,
+        target: crate::ice_aliases::Target,
+        recipient: pulsebeam_runtime::rt::Recipient,
+    ) -> bool {
+        self.resolve_rtc(target.connection, target.address)
             .and_then(|handle| self.rtc_binding(handle)?.ingress_key)
-            == Some(ingress.key)
+            == Some(recipient)
     }
 
     pub fn resolve_connection(&self, connection_id: ConnectionId) -> Option<ParticipantHandle> {
@@ -756,13 +760,14 @@ impl ParticipantRegistry {
             return cfg!(test) && route.connection.is_none();
         };
         aliases
-            .resolve(0, 0, packet)
+            .resolve_addressed(0, 0, packet)
             .ok()
             .flatten()
-            .is_some_and(|target| {
-                target.address == route.address
-                    && route.connection == Some(target.connection)
-                    && self.resolve_rtc(target.connection, route.address).is_some()
+            .is_some_and(|entry| {
+                entry.target.address == route.address
+                    && route.connection == Some(entry.target.connection)
+                    && route.recipient == Some(entry.port.key())
+                    && self.resolves_addressed_rtc(entry.target, entry.port.key())
             })
     }
 
@@ -849,7 +854,7 @@ mod tests {
                     resources: NegotiatedResources::empty_for_test(),
                 },
                 transport,
-                writer.key(candidate),
+                writer.ingress(candidate).map(|port| port.key()),
             );
             assert!(writer.activate(candidate));
             (connection_id, transport, handle.unwrap(), alias)
@@ -877,18 +882,14 @@ mod tests {
             .resolve_addressed(0, 0, &first_stun)
             .unwrap()
             .unwrap();
-        assert!(registry.resolves_addressed_rtc(ingress));
-        assert!(
-            !registry.resolves_addressed_rtc(crate::ice_aliases::Addressed {
-                key: writer
-                    .key(crate::ice_aliases::Target {
-                        address: second_transport,
-                        connection: second
-                    })
-                    .unwrap(),
-                ..ingress
+        assert!(registry.resolves_addressed_rtc(ingress.target, ingress.port.key()));
+        let wrong = writer
+            .ingress(crate::ice_aliases::Target {
+                address: second_transport,
+                connection: second,
             })
-        );
+            .unwrap();
+        assert!(!registry.resolves_addressed_rtc(ingress.target, wrong.key()));
         let (flow, _writer) = crate::ice_tcp::fixture(
             first_transport,
             "127.0.0.1:3478".parse().unwrap(),
@@ -897,6 +898,7 @@ mod tests {
         );
         let route = crate::ice_tcp::FlowRoute {
             connection: Some(first),
+            recipient: Some(ingress.port.key()),
             ..flow.route
         };
         assert!(registry.accepts_tcp_bootstrap(route, &first_stun));

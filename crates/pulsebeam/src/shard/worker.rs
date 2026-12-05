@@ -18,7 +18,7 @@ use std::{sync::Arc, time::Duration};
 use crate::clock::WallAnchor;
 
 use pulsebeam_queue as mailbox;
-use pulsebeam_runtime::net::{self, OwnedUdpDatagram, RecvPacketBatch};
+use pulsebeam_runtime::net;
 use pulsebeam_runtime::time::Instant;
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
     track::Track,
 };
 
-use super::core::{IngressTransport, ShardCore};
+use super::core::ShardCore;
 
 /// Depth of the shard -> controller topology queue.
 ///
@@ -174,7 +174,7 @@ pub(crate) enum ShardCommand {
     },
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
-        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
+        ingress: Option<crate::socket_ingress::SocketAddress>,
         config: Box<ConnectionConfig>,
         defer_install: bool,
         ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
@@ -211,15 +211,6 @@ pub(crate) enum ShardCommand {
 )]
 #[derive(Clone, Debug)]
 pub(crate) enum ShardFrame {
-    Ingress {
-        batch: RecvPacketBatch,
-        target: crate::ice_aliases::Addressed,
-        source_shard: ShardId,
-    },
-    QuicIngress {
-        target: crate::quic_routes::Routed,
-        datagram: OwnedUdpDatagram,
-    },
     FabricWanImage {
         ingress: pulsebeam_link::FabricIngress,
         image: crate::route::fabric::NetworkPacket,
@@ -320,66 +311,24 @@ pub(crate) struct ShardContext {
     pub(crate) metrics: Arc<ShardMetrics>,
 }
 
-pub(crate) struct LinkTransport {
-    pub(super) shard_id: ShardId,
-    frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
-    clock_origin: Instant,
-}
-
-impl LinkTransport {
-    pub(crate) fn new(
-        shard_id: ShardId,
-        frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
-        clock_origin: Instant,
-    ) -> Self {
-        Self {
-            shard_id,
-            frame_txs,
-            clock_origin,
-        }
-    }
-
-    fn enqueue(&self, dst: ShardId, ev: ShardFrame) -> bool {
-        let Some(tx) = self.frame_txs.get(dst.index()) else {
-            debug_assert!(
-                false,
-                "shard {} is not in this node's frame table",
-                dst.index()
-            );
-            return false;
-        };
-        send_link_frame(tx, self.clock_origin, ev)
-    }
-}
-
 pub(crate) fn send_link_frame(
     tx: &pulsebeam_link::LinkTx<ShardFrame>,
     clock_origin: Instant,
     ev: ShardFrame,
 ) -> bool {
-    let (monotonic, wall) = match &ev {
-        ShardFrame::Ingress { target, batch, .. } => {
-            if tx.local_delivery_tag() != Some(shard_tag(target.receiver)) {
-                return false;
-            }
-            (batch.received_at.monotonic, Some(batch.received_at.wall))
-        }
-        ShardFrame::QuicIngress { target, datagram } => {
-            if tx.local_delivery_tag() != Some(shard_tag(target.shard())) {
-                return false;
-            }
-            let received_at = datagram.received_at();
-            (received_at.monotonic, Some(received_at.wall))
-        }
-        ShardFrame::FabricWanImage { .. } => return false,
-        ShardFrame::Reverse { .. } => (Instant::now(), None),
-    };
+    if !matches!(ev, ShardFrame::Reverse { .. }) {
+        return false;
+    }
     let received_at = pulsebeam_link::ReceiveTime {
         monotonic: pulsebeam_link::LinkTime::from_nanos(
-            u64::try_from(monotonic.saturating_duration_since(clock_origin).as_nanos())
-                .unwrap_or(u64::MAX),
+            u64::try_from(
+                Instant::now()
+                    .saturating_duration_since(clock_origin)
+                    .as_nanos(),
+            )
+            .unwrap_or(u64::MAX),
         ),
-        wall,
+        wall: None,
     };
     tx.try_send_received(
         ev,
@@ -404,30 +353,6 @@ pub(super) fn bind_received_frame(
             *address = destination;
             true
         }
-        ShardFrame::Ingress { target, .. } => {
-            target.receiver == shard && received.tag == shard_tag(shard)
-        }
-        ShardFrame::QuicIngress { target, .. } => {
-            target.shard() == shard && received.tag == shard_tag(shard)
-        }
-    }
-}
-
-fn shard_tag(shard: ShardId) -> pulsebeam_link::DeliveryTag {
-    pulsebeam_link::DeliveryTag::from_raw(u64::try_from(shard.index()).unwrap_or(u64::MAX))
-}
-
-impl IngressTransport for LinkTransport {
-    fn send_frame(&self, dst: ShardId, frame: ShardFrame) {
-        // Same best-effort contract as media, but these are rare enough that a
-        // drop is worth seeing: it means the queue is saturated by media.
-        if !self.enqueue(dst, frame) {
-            tracing::debug!(
-                from = %self.shard_id,
-                %dst,
-                "dropped a cross-shard frame; the queue is full"
-            );
-        }
     }
 }
 
@@ -436,8 +361,9 @@ pub(crate) struct ShardWorker {
     media_ready: pulsebeam_fabric::media::worker::ReadyPort,
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
-    socket_inbox: Option<super::socket_ingress::SocketInbox>,
-    tcp_inbox: Option<crate::ice_tcp::Inbox>,
+    socket_output: Option<crate::socket_ingress::SocketOutput>,
+    socket_scope: Option<pulsebeam_runtime::rt::IngressScope<crate::socket_ingress::SocketInput>>,
+    tcp_items: usize,
     loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
@@ -446,7 +372,8 @@ pub(crate) struct ShardWorker {
     shard_event_backlog: VecDeque<ShardEvent>,
     frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
-    router: LinkTransport,
+    shard_id: ShardId,
+    clock_origin: Instant,
     #[allow(
         clippy::disallowed_types,
         reason = "Arc<ShardMetrics>, one per shard, see module note"
@@ -522,10 +449,10 @@ impl Service for ShardWorker {
         let result = metrics::with_local_recorder(&*recorder, || {
             self.observe_health(previous_busy);
             self.tick(at)?;
-            if let (Some(quic), Some(inbox)) = (&mut self.quic, &self.socket_inbox) {
+            if let (Some(quic), Some(inbox)) = (&mut self.quic, &self.socket_output) {
                 inbox.port.with_writer(|writer| {
                     quic.poll(
-                        self.router.shard_id,
+                        self.shard_id,
                         writer,
                         Instant::now(),
                         &mut self.shard_event_backlog,
@@ -564,13 +491,13 @@ impl ShardWorker {
     pub(crate) fn new(
         shard_id: ShardId,
         max_gso_segments: usize,
-        tcp_inbox: Option<crate::ice_tcp::Inbox>,
+        tcp_items: usize,
         command_rx: mailbox::Receiver<ShardCommand>,
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
         frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
-        frame_txs: Vec<pulsebeam_link::LinkTx<ShardFrame>>,
+        shard_count: usize,
         clock_origin: Instant,
         metrics: Arc<ShardMetrics>,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
@@ -579,7 +506,6 @@ impl ShardWorker {
         clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
         media: pulsebeam_fabric::media::worker::WorkerMedia,
     ) -> Self {
-        let shard_count = frame_txs.len();
         let mut core = ShardCore::with_media(
             shard_id,
             max_gso_segments,
@@ -589,7 +515,6 @@ impl ShardWorker {
             media,
         );
         core.set_global_clock(global_clock);
-        let router = LinkTransport::new(shard_id, frame_txs, clock_origin);
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -599,8 +524,9 @@ impl ShardWorker {
             media_feedback: core.media_feedback_port().clone(),
             core,
             quic: None,
-            socket_inbox: None,
-            tcp_inbox,
+            socket_output: None,
+            socket_scope: None,
+            tcp_items,
             loop_start: Instant::now(),
             command_rx,
             fabric_owner,
@@ -609,7 +535,8 @@ impl ShardWorker {
             shard_event_backlog: VecDeque::new(),
             frame_rx,
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
-            router,
+            shard_id,
+            clock_origin,
             metrics,
             health_metrics,
             recorder,
@@ -625,15 +552,33 @@ impl ShardWorker {
         self.core.set_ice_aliases(aliases);
     }
 
+    pub(crate) fn attach_socket_scope(
+        &mut self,
+        startup: &mut pulsebeam_runtime::rt::WorkerStartup<'_>,
+        bootstrap: Option<&crate::socket_ingress::SocketAddress>,
+        tcp_capacity: usize,
+    ) -> std::io::Result<()> {
+        let capacity = SHARD_UDP_BATCH_BUDGET
+            .checked_add(tcp_capacity)
+            .and_then(std::num::NonZeroUsize::new)
+            .ok_or_else(|| std::io::Error::other("socket ingress capacity overflow"))?;
+        let scope = pulsebeam_runtime::rt::IngressScope::attach(startup, capacity)?;
+        if let Some(bootstrap) = bootstrap {
+            scope.install(bootstrap)?;
+        }
+        self.socket_scope = Some(scope);
+        Ok(())
+    }
+
     pub(crate) fn attach_socket(
         &mut self,
-        mut inbox: super::socket_ingress::SocketInbox,
+        mut output: crate::socket_ingress::SocketOutput,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
         self.core
-            .enable_registered_rtc(registrar, worker, inbox.remote_udp.take());
-        self.socket_inbox = Some(inbox);
+            .enable_registered_rtc(registrar, worker, output.remote_udp.take());
+        self.socket_output = Some(output);
     }
 
     pub(crate) fn enable_quic(
@@ -689,7 +634,7 @@ impl ShardWorker {
 
         // Dropping is free: the values are cumulative and absolute, so the
         // next report carries everything this one would have.
-        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.router.shard_id)));
+        let _ = tx.try_send(Box::new(self.recorder.snapshot(self.shard_id)));
         self.stats_due = now.checked_add(STATS_REPORT_INTERVAL).unwrap_or(now);
     }
 
@@ -713,7 +658,7 @@ impl ShardWorker {
             deadline = deadline.into_iter().chain(quic.deadline()).min();
             quic.wants_write()
         });
-        let socket = self.socket_inbox.as_ref().map(|inbox| inbox.port);
+        let socket = self.socket_output.as_ref().map(|output| output.port);
         let wait_for_write =
             socket.filter(|_| quic_wants_write || self.core.udp_wants_write(Instant::now()));
 
@@ -733,18 +678,12 @@ impl ShardWorker {
                 wait_for_write.map_or(Poll::Pending, |port| port.poll_writable(cx))
             }), if wait_for_write.is_some() => { ready?; }
             true = async {
-                match self.socket_inbox.as_mut() {
-                    Some(inbox) => inbox.receiver.readable().await,
+                match &mut self.socket_scope {
+                    Some(scope) => scope.readable().await,
                     None => false,
                 }
-            }, if socket.is_some() => {}
+            }, if self.socket_scope.is_some() => {}
             true = self.frame_rx.readable() => {}
-            true = async {
-                match self.tcp_inbox.as_mut() {
-                    Some(inbox) => inbox.receiver.readable().await,
-                    None => false,
-                }
-            }, if self.tcp_inbox.is_some() => {}
             true = self.command_rx.readable() => {}
             else => return Err(ShardError::ManagerDisconnected),
         }
@@ -784,7 +723,7 @@ impl ShardWorker {
                         handoff,
                     );
                     let accepted = self.quic.as_mut().is_some_and(|quic| {
-                        if transport.shard() != self.router.shard_id
+                        if transport.shard() != self.shard_id
                             || !self.core.register_quic_owner(
                                 connection,
                                 transport,
@@ -804,7 +743,7 @@ impl ShardWorker {
                     });
                     tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
                         event = "shard_install", candidate = %connection,
-                        shard = self.router.shard_id.index(), %transport, carrier = "quic",
+                        shard = self.shard_id.index(), %transport, carrier = "quic",
                         association = association.get(), accepted);
                     let _ = ack.send(accepted);
                 }
@@ -831,7 +770,21 @@ impl ShardWorker {
                         .as_mut()
                         .is_some_and(|quic| quic.native_ready(connection_id)) => {}
                 cmd => {
-                    let _ = self.core.on_command(cmd, &self.router);
+                    if let ShardCommand::MaterializeParticipant {
+                        ingress: Some(ingress),
+                        ..
+                    } = &cmd
+                        && self
+                            .socket_scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.install(ingress).is_err())
+                    {
+                        if let ShardCommand::MaterializeParticipant { ack, .. } = cmd {
+                            let _ = ack.send(false);
+                        }
+                        continue;
+                    }
+                    let _ = self.core.on_command(cmd);
                 }
             }
         }
@@ -865,10 +818,10 @@ impl ShardWorker {
         for mut received in self.frame_batch.drain(..) {
             let mut deliver_fabric = |ingress, image| {
                 if let Some(address) = crate::link::delivery_address(received.tag)
-                    .filter(|address| address.shard() == self.router.shard_id)
-                    && let Some(arrival) = self.router.clock_origin.checked_add(
-                        Duration::from_nanos(received.received_at.monotonic.as_nanos()),
-                    )
+                    .filter(|address| address.shard() == self.shard_id)
+                    && let Some(arrival) = self.clock_origin.checked_add(Duration::from_nanos(
+                        received.received_at.monotonic.as_nanos(),
+                    ))
                 {
                     self.core
                         .on_network_fabric(address, ingress, now, arrival, image);
@@ -881,44 +834,68 @@ impl ShardWorker {
                 }
                 packet => received.packet = packet,
             }
-            if !bind_received_frame(self.router.shard_id, &mut received) {
+            if !bind_received_frame(self.shard_id, &mut received) {
                 continue;
             }
-            match received.packet {
-                ShardFrame::QuicIngress { target, datagram } => {
-                    if let Some(quic) = &mut self.quic {
-                        #[cfg(feature = "sim")]
-                        crate::sim_metrics::record_routing_counter("quic_wrong_ingress_received");
-                        quic.receive(target, datagram.as_received(), now);
-                    }
-                }
-                frame => self.core.on_shard_frames(std::iter::once(frame), now),
-            }
+            self.core
+                .on_shard_frames(std::iter::once(received.packet), now);
         }
         if frames == SHARD_FRAME_BUDGET {
             self.tick_budget_hit("frames");
         }
-        let socket = self.socket_inbox.as_ref().map(|inbox| inbox.port);
-        if let Some(inbox) = &mut self.socket_inbox {
-            use super::socket_ingress::SocketPacket;
-
-            let mut received = 0usize;
+        let socket = self.socket_output.as_ref().map(|output| output.port);
+        if let Some(scope) = &mut self.socket_scope {
+            use crate::socket_ingress::SocketInput;
+            use pulsebeam_runtime::rt::IngressRead;
+            let mut processed = 0;
+            let mut tcp_items = 0;
             for _ in 0..SHARD_UDP_BATCH_BUDGET {
-                let Ok(packet) = inbox.receiver.try_recv() else {
-                    break;
-                };
-                received = received.saturating_add(1);
-                match packet {
-                    SocketPacket::Rtc(target, batch) => self.core.on_local_rtc(target, batch),
-                    SocketPacket::Native(target, datagram) => {
+                match scope.try_take() {
+                    IngressRead::Empty => break,
+                    IngressRead::Revoked => {}
+                    IngressRead::Ready(recipient, SocketInput::Tcp(event)) => {
+                        if event.route().recipient == Some(recipient) {
+                            self.core.on_tcp_ingress(event);
+                        }
+                        tcp_items += 1;
+                    }
+                    IngressRead::Ready(
+                        recipient,
+                        SocketInput::Rtc {
+                            target,
+                            batch,
+                            socket,
+                        },
+                    ) => {
+                        self.core.on_socket_rtc(recipient, target, batch, socket);
+                    }
+                    IngressRead::Ready(
+                        recipient,
+                        SocketInput::Native {
+                            target,
+                            datagram,
+                            #[cfg(feature = "sim")]
+                            socket,
+                        },
+                    ) => {
                         if let Some(quic) = &mut self.quic {
-                            quic.receive(target, datagram.as_received(), now);
+                            #[cfg(feature = "sim")]
+                            if socket != self.shard_id {
+                                crate::sim_metrics::record_routing_counter(
+                                    "quic_wrong_ingress_received",
+                                );
+                            }
+                            quic.receive(scope, recipient, target, datagram.as_received(), now);
                         }
                     }
                 }
+                processed += 1;
+                if tcp_items > 0 && tcp_items >= self.tcp_items {
+                    break;
+                }
             }
-            if received == SHARD_UDP_BATCH_BUDGET {
-                self.tick_budget_hit("udp");
+            if processed == SHARD_UDP_BATCH_BUDGET || tcp_items > 0 && tcp_items >= self.tcp_items {
+                self.tick_budget_hit("socket_ingress");
             }
         }
 
@@ -940,20 +917,6 @@ impl ShardWorker {
             self.tick_budget_hit("participant_events");
         }
 
-        // TCP is deliberately last. Charge every item at its configured maximum
-        // so even hostile full-size frames fit the fixed 64 KiB per-tick budget.
-        if let Some(inbox) = &mut self.tcp_inbox {
-            let budget = usize::from(u16::MAX)
-                .checked_div(inbox.max_frame_bytes)
-                .unwrap_or_default()
-                .min(8);
-            for _ in 0..budget {
-                let Ok(event) = inbox.receiver.try_recv() else {
-                    break;
-                };
-                self.core.on_tcp_ingress(event);
-            }
-        }
         self.core.rtc_owner_health()
     }
 
@@ -978,7 +941,7 @@ impl ShardWorker {
             let Some(event) = event else {
                 break;
             };
-            match self.event_tx.try_send((self.router.shard_id, event)) {
+            match self.event_tx.try_send((self.shard_id, event)) {
                 Ok(()) => {}
                 Err(mailbox::TrySendError::Closed(_)) => {
                     tracing::warn!("shard event channel is closed, exiting");
@@ -1011,194 +974,44 @@ mod tests {
     use crate::shard::recorder::MetricSeries;
 
     #[test]
-    fn shared_udp_routes_same_peer_by_header_and_bounds_wrong_shard_handoff() {
-        use super::super::socket_ingress::{
-            Classifier, SocketPacket, UdpDestination, classify_udp,
-        };
-        use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
-        use crate::{
-            ice_aliases::{IceAliasWriter, IceAliases, Target as IceTarget},
-            route::{NodeTransportAddress, TransportRoute},
-        };
+    fn shared_udp_classifies_headers_and_uses_the_exact_live_cid_recipient() {
+        use crate::quic_routes::{AssociationBinding, BootstrapId, QuicRoutes, Target};
+        use crate::socket_ingress::{UdpDestination, classify_udp};
         use pulsebeam_agent_quic::quiche_edge::ServerCid;
-        use pulsebeam_link::{Destination, LinkControl, LinkTime};
         use std::num::NonZeroU64;
 
-        let ingress = ShardId::new(0);
-        let owner = ShardId::new(1);
         let now = Instant::now();
-        let mut links = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
-        let mut receivers = Vec::new();
-        let mut frame_txs = Vec::new();
-        for shard in [ingress, owner] {
-            let (port, rx) = links.create_port().unwrap();
-            receivers.push(rx);
-            let (_, tx) = links
-                .bind_send(Destination::Local {
-                    port,
-                    tag: shard_tag(shard),
-                })
-                .unwrap();
-            frame_txs.push(tx);
-        }
-        let router = LinkTransport::new(ingress, frame_txs.clone(), now);
-        let (local, mut local_inbox) = mailbox::bounded(core::num::NonZeroUsize::MIN);
-        let ice_aliases = IceAliases::new();
-        let mut ice_writer = IceAliasWriter::new(ice_aliases.clone());
-        let classifier = Classifier::new(
-            None,
-            ice_aliases,
-            local,
-            LinkTransport::new(ingress, frame_txs, now),
-        );
-
-        let mut rtp = [0; 12];
-        *rtp.first_mut().unwrap() = 0x80;
-        let peer = pulsebeam_udp::ReceivedDatagram {
-            source: "192.0.2.10:1000".parse().unwrap(),
-            destination: "192.0.2.20:2000".parse().unwrap(),
-            payload: &rtp,
-            received_at: net::ReceiveTime::now(),
-            ecn: Some(pulsebeam_udp::Ecn::Ect1),
-        };
         let routes = QuicRoutes::new();
         let classify = |payload: &[u8]| {
             classify_udp(payload, |_| Ok(None), |bytes| routes.resolve(bytes, now))
         };
-        assert_eq!(classify(peer.payload), Some(UdpDestination::Rtc));
-        for short in [
-            &[][..],
-            &[0][..],
-            &[22][..],
-            &[0x80][..],
-            &[0x40][..],
-            &[0xc0][..],
-        ] {
+        let mut rtp = [0; 12];
+        rtp[0] = 0x80;
+        assert_eq!(classify(&rtp), Some(UdpDestination::Rtc));
+        for short in [&[][..], &[0], &[22], &[0x80], &[0x40], &[0xc0]] {
             assert_eq!(classify(short), None);
         }
         let cid = ServerCid::parse(&[0xa5; 16]).unwrap();
-        let association = AssociationBinding::new(
-            owner,
-            NonZeroU64::MIN,
-            crate::quic_routes::BootstrapId::new(NonZeroU64::MIN),
-        )
-        .unwrap();
-        let mut short_header = Vec::new();
-        short_header.push(0x40);
-        short_header.extend_from_slice(cid.as_quiche().as_ref());
-        short_header.extend([0; 20]);
-        let rebound = pulsebeam_udp::ReceivedDatagram {
-            source: "192.0.2.10:1001".parse().unwrap(),
-            payload: &short_header,
-            ..peer
+        let binding =
+            AssociationBinding::new(NonZeroU64::MIN, BootstrapId::new(NonZeroU64::MIN)).unwrap();
+        let mut header = vec![0x40];
+        header.extend_from_slice(cid.as_quiche().as_ref());
+        header.extend([0; 20]);
+        assert_eq!(classify(&header), None);
+        assert!(routes.insert_live(cid, &binding, now));
+        let Some(UdpDestination::Quic(target)) = classify(&header) else {
+            panic!("live CID did not resolve");
         };
-        assert_eq!(classify(&short_header), None);
-        assert!(routes.insert_live(cid, &association, now));
-        let target = routes.resolve(&short_header, now).unwrap();
-        assert_eq!(target.shard(), owner);
+        assert_eq!(target.port.key(), binding.ingress().key());
         assert_eq!(
             target.target,
             Target::Live {
                 cid,
-                owner: association.target()
+                owner: binding.target()
             }
         );
-        for item in [
-            pulsebeam_udp::ReceivedDatagram {
-                payload: &short_header,
-                ..peer
-            },
-            rebound,
-        ] {
-            assert_eq!(classify(item.payload), Some(UdpDestination::Quic(target)));
-        }
-        let frame = ShardFrame::QuicIngress {
-            target,
-            datagram: OwnedUdpDatagram::new(rebound),
-        };
-        let ice = IceTarget {
-            address: NodeTransportAddress::new(TransportRoute::new(owner, 9), 3),
-            connection: crate::entity::ConnectionId::new(),
-        };
-        ice_writer.reserve(ice, now).unwrap();
-        let ice = crate::ice_aliases::Addressed {
-            target: ice,
-            key: ice_writer.key(ice).unwrap(),
-            receiver: owner,
-        };
-        classifier.publish(SocketPacket::Rtc(ice, RecvPacketBatch::single(peer)));
-        assert!(!router.enqueue(ingress, frame.clone()));
-        classifier.publish(SocketPacket::Native(target, OwnedUdpDatagram::new(rebound)));
-        assert!((0..2048).any(|_| !router.enqueue(owner, frame.clone())));
-        assert!(local_inbox.try_recv().is_err());
-        let local_ice = crate::ice_aliases::Addressed {
-            target: IceTarget {
-                address: NodeTransportAddress::new(TransportRoute::new(ingress, 9), 3),
-                ..ice.target
-            },
-            receiver: ingress,
-            ..ice
-        };
-        classifier.publish(SocketPacket::Rtc(local_ice, RecvPacketBatch::single(peer)));
-        assert!(
-            matches!(local_inbox.try_recv(), Ok(SocketPacket::Rtc(target, batch))
-            if target == local_ice && batch.data() == peer.payload)
-        );
-
-        let mut received = Vec::new();
-        assert_eq!(
-            receivers
-                .first_mut()
-                .unwrap()
-                .try_recv_batch(&mut received, 1),
-            0
-        );
-        assert_eq!(
-            receivers
-                .last_mut()
-                .unwrap()
-                .try_recv_batch(&mut received, 1),
-            1
-        );
-        let mut ice_frame = received.pop().unwrap();
-        assert!(!bind_received_frame(ingress, &mut ice_frame));
-        assert!(bind_received_frame(owner, &mut ice_frame));
-        let ShardFrame::Ingress {
-            target: rtc,
-            source_shard,
-            batch,
-        } = ice_frame.packet
-        else {
-            panic!("expected ICE ingress")
-        };
-        assert_eq!(rtc, ice);
-        assert_eq!(source_shard, ingress);
-        assert_eq!(batch.src, peer.source);
-        assert_eq!(batch.dst, peer.destination);
-        assert_eq!(batch.ecn, peer.ecn);
-        assert_eq!(batch.received_at, peer.received_at);
-        assert_eq!(batch.data(), peer.payload);
-        assert_eq!(
-            receivers
-                .last_mut()
-                .unwrap()
-                .try_recv_batch(&mut received, 1),
-            1
-        );
-        let mut received = received.pop().unwrap();
-        assert!(!bind_received_frame(ingress, &mut received));
-        assert!(bind_received_frame(owner, &mut received));
-        let ShardFrame::QuicIngress { datagram, .. } = received.packet else {
-            panic!("expected native ingress")
-        };
-        let forwarded = datagram.as_received();
-        assert_eq!(forwarded.payload, rebound.payload);
-        assert_eq!(forwarded.source, rebound.source);
-        assert_eq!(forwarded.destination, rebound.destination);
-        assert_eq!(forwarded.ecn, rebound.ecn);
-        assert_eq!(forwarded.received_at, rebound.received_at);
-        assert!(routes.retire(cid, association.target(), now));
-        assert_eq!(classify(forwarded.payload), None);
+        assert!(routes.retire(cid, binding.target(), now));
+        assert_eq!(classify(&header), None);
     }
 
     fn find(keys: &[MetricSeries], name: &str) -> usize {

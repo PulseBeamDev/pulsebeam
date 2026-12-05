@@ -13,10 +13,11 @@ use crate::{
     shard_update::new_shard_update,
 };
 
-fn ingress(shard: ShardId) -> Ingress {
+fn ingress() -> Ingress {
     let cert = rcgen::generate_simple_self_signed(vec!["edge.example".into()]).unwrap();
     let tls = ServerTls::from_der([cert.cert.der()], &cert.signing_key.serialize_der()).unwrap();
-    Ingress::new(&tls, shard, crate::quic_routes::QuicRoutes::new()).unwrap()
+    let port = crate::socket_ingress::SocketAddress::prepare(NonZeroUsize::MIN).unwrap();
+    Ingress::new(&tls, port.key(), crate::quic_routes::QuicRoutes::new()).unwrap()
 }
 
 #[test]
@@ -32,7 +33,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (commands, _rx) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(ingress(shard), commands, None);
+    let mut quic = QuicShard::new(ingress(), commands, None);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();

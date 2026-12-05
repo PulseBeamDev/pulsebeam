@@ -10,16 +10,16 @@ use pulsebeam_agent_quic::{
 };
 use pulsebeam_runtime::{
     net::{DatagramSubmission, TxDatagram, TxPath, UdpTxSlot, UdpWindow, UdpWriter},
+    rt::Recipient,
     time::Instant,
 };
 use pulsebeam_udp::ReceivedDatagram;
 
-use crate::{
-    id::ShardId,
-    quic_routes::{AssociationBinding, QuicRoutes, Routed, Target},
-};
+use crate::quic_routes::{AssociationBinding, QuicRoutes, Target};
 
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
+// Each ServerEdge owns its path table; bootstrap and live recipients are checked before entry.
+const PATH_DOMAIN: u64 = 0;
 pub(crate) const MAX_CONNECTIONS: usize = 256;
 pub(crate) const MAX_PRE_ADMISSION: usize = 64;
 const MAX_ALIASES: usize = MAX_CONNECTIONS * 8;
@@ -32,8 +32,7 @@ pub(crate) struct Ingress {
     config: ServerConfig,
     edge: ServerEdge<ConnectionHandle>,
     routes: QuicRoutes,
-    shard: ShardId,
-    ingress: u64,
+    bootstrap: Recipient,
     last_handle: u64,
     reply: Option<Reply>,
     reply_bytes: [u8; MTU],
@@ -71,14 +70,17 @@ struct Reply {
 }
 
 impl Ingress {
-    pub(crate) fn new(tls: &ServerTls, shard: ShardId, routes: QuicRoutes) -> io::Result<Self> {
+    pub(crate) fn new(
+        tls: &ServerTls,
+        bootstrap: Recipient,
+        routes: QuicRoutes,
+    ) -> io::Result<Self> {
         Ok(Self {
             config: tls.listener_config()?,
             edge: ServerEdge::new(std::time::Instant::now(), MAX_ALIASES)
                 .map_err(io::Error::other)?,
             routes,
-            shard,
-            ingress: u64::try_from(shard.index()).map_err(io::Error::other)?,
+            bootstrap,
             last_handle: 0,
             reply: None,
             reply_bytes: [0; MTU],
@@ -95,25 +97,27 @@ impl Ingress {
 
     pub(crate) fn receive<A: Copy + Eq>(
         &mut self,
-        target: Routed,
+        recipient: Recipient,
+        target: Target,
         datagram: ReceivedDatagram<'_>,
         now: Instant,
         accept: bool,
     ) -> Option<Input<A>> {
-        if target.shard() != self.shard
-            || self.routes.resolve(datagram.payload, now) != Some(target)
-            || datagram.payload.len() > MTU
-        {
+        if datagram.payload.len() > MTU {
+            return None;
+        }
+        let current = self.routes.resolve(datagram.payload, now)?;
+        if current.target != target || current.port.key() != recipient {
             return None;
         }
         let route = Route {
-            ingress: self.ingress,
+            ingress: PATH_DOMAIN,
             local: datagram.destination,
             peer: datagram.source,
         };
-        match target.target {
+        match target {
             Target::Live { cid, owner } => {
-                if self.edge.live_target(cid, self.ingress) != Some(owner.incarnation) {
+                if self.edge.live_target(cid, PATH_DOMAIN) != Some(owner.incarnation) {
                     return None;
                 }
                 Some(Input::Live(
@@ -124,7 +128,7 @@ impl Ingress {
                     },
                 ))
             }
-            Target::Placement { bootstrap, .. } if accept => {
+            Target::Placement { bootstrap, .. } if accept && recipient == self.bootstrap => {
                 let now_std = std::time::Instant::now();
                 self.edge.reap(now_std, REAP_BUDGET);
                 let reply = if self.reply.is_none() {
@@ -156,8 +160,7 @@ impl Ingress {
                             now_std,
                         )
                         .ok()?;
-                        let Some(binding) = AssociationBinding::new(self.shard, handle, bootstrap)
-                        else {
+                        let Some(binding) = AssociationBinding::new(handle, bootstrap) else {
                             self.edge.retire(now_std, &cid.as_quiche(), handle);
                             return None;
                         };

@@ -33,7 +33,6 @@ use crate::{
     },
 };
 
-pub(crate) use super::router::IngressTransport;
 use super::rtc_owner::{
     DataPublisherInstall, INPUT_CAPACITY as RTC_INPUT_CAPACITY, RtcControl, RtcLink, RtcMessage,
     RtcOutput, WhepAdmission, WhepOffer,
@@ -102,7 +101,7 @@ pub(super) struct InlineRtcRetirement {
 
 struct PendingRtcInstall {
     transport: NodeTransportAddress,
-    ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
+    ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
     config: ConnectionConfig,
     installed:
         Option<pulsebeam_runtime::sync::oneshot::Sender<crate::shard_update::RtcInstallReceipt>>,
@@ -561,7 +560,7 @@ impl ShardCore {
         }
     }
 
-    pub(super) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
+    pub(crate) fn set_ice_aliases(&mut self, aliases: crate::ice_aliases::IceAliases) {
         self.execution.registry.set_ice_aliases(aliases);
     }
 
@@ -1454,12 +1453,8 @@ impl ShardCore {
         }
     }
 
-    pub(crate) fn on_command(
-        &mut self,
-        cmd: ShardCommand,
-        router: &impl IngressTransport,
-    ) -> Option<()> {
-        let result = self.execution.on_command(cmd, router);
+    pub(crate) fn on_command(&mut self, cmd: ShardCommand) -> Option<()> {
+        let result = self.execution.on_command(cmd);
         self.updates
             .apply_pending_participant_effects(&mut self.execution);
         result
@@ -1584,13 +1579,15 @@ impl ShardCore {
         }
     }
 
-    pub(super) fn on_local_rtc(
+    pub(super) fn on_socket_rtc(
         &mut self,
-        target: crate::ice_aliases::Addressed,
+        recipient: pulsebeam_runtime::rt::Recipient,
+        target: crate::ice_aliases::Target,
         batch: net::RecvPacketBatch,
+        socket: crate::id::ShardId,
     ) {
         self.execution
-            .on_owned_udp_batch(batch, target, self.execution.shard_id);
+            .on_owned_udp_batch(batch, target, recipient, socket);
     }
 
     fn record_wan_capture_age(
@@ -1625,9 +1622,6 @@ impl ShardCore {
     pub(crate) fn on_tcp_ingress(&mut self, event: crate::ice_tcp::TcpIngress) {
         use crate::ice_tcp::TcpIngress;
         let route = event.route();
-        if route.address.shard() != self.execution.shard_id {
-            return;
-        }
         match event {
             TcpIngress::Adopt { ref first_stun, .. }
                 if !self
@@ -1639,6 +1633,18 @@ impl ShardCore {
                     let _ = reply.send(false);
                 }
             }
+            TcpIngress::Frame(_)
+                if !route.connection.zip(route.recipient).is_some_and(
+                    |(connection, recipient)| {
+                        self.execution.registry.resolves_addressed_rtc(
+                            crate::ice_aliases::Target {
+                                address: route.address,
+                                connection,
+                            },
+                            recipient,
+                        )
+                    },
+                ) => {}
             TcpIngress::WriteCompleted { completion, .. } => {
                 if self.execution.finish_tcp_write(route, completion.ticket) {
                     self.execution
@@ -6291,14 +6297,20 @@ impl ShardExecution {
     fn on_owned_udp_batch(
         &mut self,
         batch: net::RecvPacketBatch,
-        target: crate::ice_aliases::Addressed,
+        target: crate::ice_aliases::Target,
+        recipient: pulsebeam_runtime::rt::Recipient,
         source_shard: crate::id::ShardId,
     ) {
-        if target.receiver != self.shard_id || !self.registry.resolves_addressed_rtc(target) {
+        if !self.registry.resolves_addressed_rtc(target, recipient) {
             return;
         }
+        if source_shard != self.shard_id {
+            metrics::counter!("shard_ingress_forwarded").increment(1);
+            #[cfg(feature = "sim")]
+            crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
+        }
         self.dispatch_rtc_ingress(RtcIngress::Udp {
-            destination: target.target.address,
+            destination: target.address,
             batch,
             source_shard,
         });
@@ -6603,11 +6615,7 @@ impl ShardExecution {
         self.pipeline.pop_shard_event()
     }
 
-    pub(crate) fn on_command(
-        &mut self,
-        cmd: ShardCommand,
-        router: &impl IngressTransport,
-    ) -> Option<()> {
+    pub(crate) fn on_command(&mut self, cmd: ShardCommand) -> Option<()> {
         match cmd {
             ShardCommand::MaterializeQuic { ack, .. } => {
                 // QUIC materialization belongs to the shard worker's ingress owner.
@@ -6615,7 +6623,7 @@ impl ShardExecution {
             }
             ShardCommand::MaterializeParticipant {
                 transport,
-                ingress_key,
+                ingress,
                 config,
                 defer_install,
                 ack,
@@ -6638,7 +6646,7 @@ impl ShardExecution {
                 }
                 let pending = PendingRtcInstall {
                     transport,
-                    ingress_key,
+                    ingress_key: ingress.map(|ingress| ingress.key()),
                     config: *config,
                     installed,
                 };
@@ -6697,7 +6705,6 @@ impl ShardExecution {
                 );
             }
         }
-        let _ = router;
         Some(())
     }
 
@@ -6713,26 +6720,7 @@ impl ShardExecution {
 
     fn on_shard_frame(&mut self, frame: ShardFrame, now: Instant) {
         match frame {
-            ShardFrame::Ingress {
-                batch,
-                target,
-                source_shard,
-            } => {
-                // A datagram that reached the node on another shard's socket.
-                // Ordinary while a flow is bootstrapping — the steering map is
-                // a cache, and a miss lands on whatever the kernel's tuple hash
-                // picked. A rate that does not fall once flows are established
-                // means the map is not being populated.
-                debug_assert_ne!(
-                    source_shard, self.shard_id,
-                    "a shard cannot forward to itself"
-                );
-                metrics::counter!("shard_ingress_forwarded").increment(1);
-                #[cfg(feature = "sim")]
-                crate::sim_metrics::record_routing_counter("shard_ingress_forwarded");
-                self.on_owned_udp_batch(batch, target, source_shard);
-            }
-            ShardFrame::QuicIngress { .. } | ShardFrame::FabricWanImage { .. } => {}
+            ShardFrame::FabricWanImage { .. } => {}
             ShardFrame::Reverse { address, packet } => self.on_reverse_frame(address, packet, now),
         }
     }
@@ -6866,7 +6854,7 @@ impl ShardExecution {
         &mut self,
         transport: NodeTransportAddress,
         cfg: ConnectionConfig,
-        ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
+        ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
     ) -> bool {
         let Some(key) = self.registry.insert_bound(cfg, transport, ingress_key) else {
             return false;
@@ -7493,16 +7481,6 @@ mod wrong_owner_tests {
         assert!(!execution.tcp_writes.contains_key(&ingress));
     }
 
-    struct CaptureTransport {
-        frames: std::cell::RefCell<Vec<(ShardId, ShardFrame)>>,
-    }
-
-    impl IngressTransport for CaptureTransport {
-        fn send_frame(&self, dst: ShardId, frame: ShardFrame) {
-            self.frames.borrow_mut().push((dst, frame));
-        }
-    }
-
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_view_delta_is_applied_as_one_consistent_state_transition() {
         let shard = ShardId::new(0);
@@ -7589,9 +7567,6 @@ mod wrong_owner_tests {
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
             );
-            let router = CaptureTransport {
-                frames: std::cell::RefCell::new(Vec::new()),
-            };
             let participant_id = crate::entity::fixture_participant_id();
             let connection_id = crate::entity::ConnectionId::new();
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
@@ -7606,26 +7581,23 @@ mod wrong_owner_tests {
                         connection_id,
                     ));
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(
-                    ShardCommand::MaterializeParticipant {
-                        transport: address,
-                        ingress_key: None,
-                        config: Box::new(ConnectionConfig {
-                            residence: None,
-                            scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
-                            participant_id,
-                            connection_id,
-                            profile: crate::control::controller::SignalingProtocol::State,
-                            authorization_expiry: None,
-                            rtc: crate::control::application_only_test_connection(),
-                            resources,
-                        }),
-                        defer_install: false,
-                        ack,
-                        installed: None,
-                    },
-                    &router,
-                );
+                core.on_command(ShardCommand::MaterializeParticipant {
+                    transport: address,
+                    ingress: None,
+                    config: Box::new(ConnectionConfig {
+                        residence: None,
+                        scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
+                        participant_id,
+                        connection_id,
+                        profile: crate::control::controller::SignalingProtocol::State,
+                        authorization_expiry: None,
+                        rtc: crate::control::application_only_test_connection(),
+                        resources,
+                    }),
+                    defer_install: false,
+                    ack,
+                    installed: None,
+                });
                 received
             };
             #[cfg(feature = "sim")]
@@ -7883,19 +7855,14 @@ mod wrong_owner_tests {
         let next_address = NodeTransportAddress::new(TransportRoute::new(shard, 2), 1);
         let (ack, mut prepared) = oneshot::channel();
         let (applied, mut installed) = oneshot::channel();
-        core.on_command(
-            ShardCommand::MaterializeParticipant {
-                transport: next_address,
-                ingress_key: None,
-                config: Box::new(config(next)),
-                defer_install: true,
-                ack,
-                installed: Some(applied),
-            },
-            &CaptureTransport {
-                frames: Default::default(),
-            },
-        );
+        core.on_command(ShardCommand::MaterializeParticipant {
+            transport: next_address,
+            ingress: None,
+            config: Box::new(config(next)),
+            defer_install: true,
+            ack,
+            installed: Some(applied),
+        });
         assert_eq!(prepared.try_recv(), Ok(true));
         writer.stage_transport_alias_retirement(1, address);
         writer.stage_participant_retirement(
@@ -7956,17 +7923,12 @@ mod wrong_owner_tests {
         assert_eq!(core.apply_updates(1), 0);
         assert_eq!(cutoff.try_recv(), Ok(()));
         assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
-        core.on_command(
-            ShardCommand::ActivatePreparedRtc {
-                target: RtcPredecessor {
-                    connection: next,
-                    transport: next_address,
-                },
+        core.on_command(ShardCommand::ActivatePreparedRtc {
+            target: RtcPredecessor {
+                connection: next,
+                transport: next_address,
             },
-            &CaptureTransport {
-                frames: Default::default(),
-            },
-        );
+        });
         assert_eq!(installed.try_recv(), Ok((next, next_address)));
         assert!(
             core.execution
@@ -8003,9 +7965,6 @@ mod wrong_owner_tests {
                 WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
                 update_rx,
             );
-            let router = CaptureTransport {
-                frames: std::cell::RefCell::new(Vec::new()),
-            };
             let participant = crate::entity::ParticipantId::new(PARTICIPANT).unwrap();
             let old_address = NodeTransportAddress::new(TransportRoute::new(shard, 51), 1);
             let new_address = NodeTransportAddress::new(TransportRoute::new(shard, 52), 1);
@@ -8036,17 +7995,14 @@ mod wrong_owner_tests {
             let materialize = |core: &mut ShardCore, address, config, defer_install| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
                 let (applied, installed) = pulsebeam_runtime::sync::oneshot::channel();
-                core.on_command(
-                    ShardCommand::MaterializeParticipant {
-                        transport: address,
-                        ingress_key: None,
-                        config: Box::new(config),
-                        defer_install,
-                        ack,
-                        installed: Some(applied),
-                    },
-                    &router,
-                );
+                core.on_command(ShardCommand::MaterializeParticipant {
+                    transport: address,
+                    ingress: None,
+                    config: Box::new(config),
+                    defer_install,
+                    ack,
+                    installed: Some(applied),
+                });
                 (received, installed)
             };
             let old = config();
@@ -8152,15 +8108,12 @@ mod wrong_owner_tests {
                 Err(TryRecvError::Closed)
             ));
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
-            core.on_command(
-                ShardCommand::ActivatePreparedRtc {
-                    target: RtcPredecessor {
-                        connection: replacement_id,
-                        transport: new_address,
-                    },
+            core.on_command(ShardCommand::ActivatePreparedRtc {
+                target: RtcPredecessor {
+                    connection: replacement_id,
+                    transport: new_address,
                 },
-                &router,
-            );
+            });
             assert_eq!(installed.try_recv().unwrap(), (replacement_id, new_address));
             let new_handle = core
                 .execution

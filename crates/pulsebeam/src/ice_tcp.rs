@@ -1,19 +1,21 @@
-//! Low-priority passive ICE-TCP I/O. Only owned messages cross into shards.
+//! Low-priority passive ICE-TCP I/O. Authenticated flows send owned input to one recipient.
 
+#[cfg(test)]
+pub(crate) mod fixture_ingress;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     entity::ConnectionId, ice_aliases::IceAliases, participant::batcher::Handoff,
-    route::NodeTransportAddress,
+    route::NodeTransportAddress, socket_ingress::SocketInput,
 };
-use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::{
     net::{
         ReceiveTime,
         tcp::{self, TcpListener, TcpStream, WriteCompletion, WriteFrame},
     },
     role::{self, IdleRole},
+    rt::{IngressTerminal, Recipient},
     sync::{self, CancellationToken, Semaphore, mpsc, oneshot},
     task::{self, JoinSet},
     time,
@@ -67,7 +69,8 @@ impl Limits {
     }
 
     pub(crate) fn validate(&self, shards: usize) -> io::Result<()> {
-        let invalid = self.max_connections == 0
+        let invalid = shards == 0
+            || self.max_connections == 0
             || self.max_pending == 0
             || self.max_per_ip == 0
             || self.max_frame_bytes < 20
@@ -81,7 +84,8 @@ impl Limits {
             .and_then(|_| self.outbound_capacity.checked_mul(self.max_connections))
             .and_then(|outbound| {
                 self.inbox_capacity
-                    .checked_mul(shards)?
+                    .checked_mul(shards)
+                    .filter(|frames| *frames <= Semaphore::MAX_PERMITS)?
                     .checked_add(outbound)
             })
             .and_then(|frames| frames.checked_mul(self.max_frame_bytes));
@@ -150,6 +154,7 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 pub(crate) struct FlowRoute {
     pub address: NodeTransportAddress,
     pub connection: Option<ConnectionId>,
+    pub recipient: Option<Recipient>,
     pub id: TcpFlowId,
     pub local: SocketAddr,
     pub remote: SocketAddr,
@@ -312,6 +317,7 @@ pub(crate) fn fixture(
             route: FlowRoute {
                 address,
                 connection: None,
+                recipient: None,
                 id: next_flow_id().unwrap(),
                 local,
                 remote,
@@ -336,8 +342,9 @@ pub(crate) struct TcpPacket {
 #[cfg(test)]
 impl TcpPacket {
     pub(crate) fn fixture(route: FlowRoute, packet: &[u8]) -> Self {
-        let (sender, _) = inbox(1, usize::from(u16::MAX)).unwrap();
-        sender.packet(route, packet, ReceiveTime::now()).unwrap()
+        FrameBudget::new(1)
+            .packet(route, packet, ReceiveTime::now())
+            .unwrap()
     }
 }
 
@@ -370,21 +377,26 @@ impl TcpIngress {
 
 struct TerminalFlow {
     route: FlowRoute,
-    sender: InboxSender,
+    terminal: IngressTerminal<SocketInput>,
     completions: Vec<WriteCompletion<Handoff>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct InboxSender {
-    channel: mailbox::Sender<TcpIngress>,
+#[allow(
+    clippy::disallowed_types,
+    reason = "a TCP frame carries its quota until the recipient consumes or drops it"
+)]
+struct FrameBudget(std::sync::Arc<Semaphore>);
+
+impl FrameBudget {
     #[allow(
         clippy::disallowed_types,
-        reason = "TCP-only frame quota spans the I/O executor and owning shard; UDP never touches it"
+        reason = "the frame quota spans TCP I/O and deferred protocol work"
     )]
-    frames: std::sync::Arc<Semaphore>,
-}
+    fn new(capacity: usize) -> Self {
+        Self(std::sync::Arc::new(Semaphore::new(capacity)))
+    }
 
-impl InboxSender {
     #[allow(
         clippy::disallowed_types,
         reason = "the owned TCP-only quota permit moves with each frame until RTC consumes or drops it"
@@ -396,7 +408,7 @@ impl InboxSender {
         received_at: ReceiveTime,
     ) -> io::Result<TcpPacket> {
         let slot = self
-            .frames
+            .0
             .clone()
             .try_acquire_owned()
             .map_err(|_| io::Error::other("ICE-TCP ingress frame quota full"))?;
@@ -409,67 +421,18 @@ impl InboxSender {
     }
 }
 
-pub(crate) struct Inbox {
-    pub receiver: mailbox::Receiver<TcpIngress>,
-    pub max_frame_bytes: usize,
-}
-
-#[allow(
-    clippy::disallowed_types,
-    reason = "create the TCP-only frame quota once per enabled shard at startup"
-)]
-pub(crate) fn inbox(capacity: usize, max_frame_bytes: usize) -> io::Result<(InboxSender, Inbox)> {
-    let slots = core::num::NonZeroUsize::new(capacity).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "zero ICE-TCP inbox capacity")
-    })?;
-    let (channel, receiver) = mailbox::bounded(slots);
-    Ok((
-        InboxSender {
-            channel,
-            frames: std::sync::Arc::new(Semaphore::new(capacity)),
-        },
-        Inbox {
-            receiver,
-            max_frame_bytes,
-        },
-    ))
-}
-
 #[derive(Clone)]
 pub(crate) struct Routing {
     pub cluster_id: u16,
     pub node_id: u16,
-    pub shard_count: usize,
-    pub aliases: Option<IceAliases>,
+    pub aliases: IceAliases,
 }
 
 impl Routing {
-    fn candidate(&self, packet: &[u8]) -> Option<(NodeTransportAddress, Option<ConnectionId>)> {
-        let (address, connection) = if let Some(aliases) = &self.aliases {
-            let target = aliases
-                .resolve(self.cluster_id, self.node_id, packet)
-                .ok()??;
-            (target.address, Some(target.connection))
-        } else {
-            #[cfg(test)]
-            {
-                let bytes = pulsebeam_steer::stun::server_ufrag(packet)?;
-                let ufrag = pulsebeam_steer::IceUfrag::decode_ascii(bytes)?;
-                if ufrag.cluster_id() != self.cluster_id || ufrag.node_id() != self.node_id {
-                    return None;
-                }
-                (
-                    NodeTransportAddress::new(
-                        crate::route::TransportRoute::from_raw(ufrag.token().get()),
-                        ufrag.epoch(),
-                    ),
-                    None,
-                )
-            }
-            #[cfg(not(test))]
-            return None;
-        };
-        (address.shard().index() < self.shard_count).then_some((address, connection))
+    fn candidate(&self, packet: &[u8]) -> Option<crate::ice_aliases::Addressed> {
+        self.aliases
+            .resolve_addressed(self.cluster_id, self.node_id, packet)
+            .ok()?
     }
 }
 
@@ -487,11 +450,12 @@ impl Service {
         advertised: Vec<SocketAddr>,
         routing: Routing,
         limits: Limits,
-        inboxes: Vec<InboxSender>,
+        ingress_scopes: usize,
         spare_core: Option<usize>,
         shutdown: CancellationToken,
     ) -> io::Result<(Self, SocketAddr)> {
-        limits.validate(routing.shard_count)?;
+        limits.validate(ingress_scopes)?;
+        let frames = FrameBudget::new(limits.inbox_capacity * ingress_scopes);
         let stop = shutdown.clone();
         let (role, bound) =
             IdleRole::start("pb-ice-tcp", spare_core, shutdown, move || async move {
@@ -499,7 +463,7 @@ impl Service {
                 let bound = listener.local_addr()?;
                 Ok((
                     bound,
-                    accept_loop(listener, advertised, routing, limits, inboxes, stop),
+                    accept_loop(listener, advertised, routing, limits, frames, stop),
                 ))
             })
             .await?;
@@ -526,7 +490,7 @@ async fn accept_loop(
     advertised: Vec<SocketAddr>,
     routing: Routing,
     limits: Limits,
-    inboxes: Vec<InboxSender>,
+    frames: FrameBudget,
     shutdown: CancellationToken,
 ) {
     use std::sync::Arc;
@@ -578,7 +542,7 @@ async fn accept_loop(
                 let active = active.clone();
                 let done = done_tx.clone();
                 let limits = limits.clone();
-                let inboxes = inboxes.clone();
+                let frames = frames.clone();
                 let advertised = advertised.clone();
                 let routing = routing.clone();
                 let stop = shutdown.clone();
@@ -587,17 +551,17 @@ async fn accept_loop(
                     // This scope releases all I/O and socket admission before waiting for the terminal inbox slot.
                     {
                         let _pending = pending_permit;
-                        if let Err(error) = flow(stream, remote, id, &advertised, routing, &limits, &inboxes, active, _pending, &stop, &mut terminal).await {
+                        if let Err(error) = flow(stream, remote, id, &advertised, routing, &limits, frames, active, _pending, &stop, &mut terminal).await {
                             metrics::counter!("ice_tcp_flow_close", "reason" => "io_or_policy").increment(1);
                             tracing::debug!(?error, %remote, "ICE-TCP flow closed");
                         }
                     }
                     let _ = done.try_send(ip);
-                    if let Some(TerminalFlow { route, sender, completions }) = terminal {
+                    if let Some(TerminalFlow { route, terminal, completions }) = terminal {
                         pulsebeam_runtime::select! {
                             biased;
                             _ = stop.cancelled() => {},
-                            _ = sender.channel.send(TcpIngress::Closed { route, completions }) => {},
+                            _ = terminal.send(SocketInput::Tcp(TcpIngress::Closed { route, completions })) => {},
                         }
                     }
                     // Keep the task slot while Closed waits, bounding terminal notices even when sockets release admission.
@@ -623,7 +587,7 @@ async fn flow(
     advertised: &[SocketAddr],
     routing: Routing,
     limits: &Limits,
-    inboxes: &[InboxSender],
+    frames: FrameBudget,
     active: std::sync::Arc<Semaphore>,
     pending: AdmissionPermit,
     shutdown: &CancellationToken,
@@ -654,9 +618,9 @@ async fn flow(
             }
         };
         let received_at = ReceiveTime::now();
-        let (address, connection) = routing
+        let candidate = routing
             .candidate(&first)
-            .ok_or_else(|| io::Error::other("invalid first STUN route candidate"))?;
+            .ok_or_else(|| io::Error::other("invalid first STUN recipient"))?;
         let active = AdmissionPermit::new(
             active
                 .try_acquire_owned()
@@ -664,13 +628,14 @@ async fn flow(
             "ice_tcp_active",
         );
         drop(pending);
-        let sender = inboxes
-            .get(address.shard().index())
-            .ok_or(io::ErrorKind::InvalidInput)?
-            .clone();
+        let sender = candidate.port;
+        let close = sender
+            .terminal()
+            .ok_or_else(|| io::Error::other("ICE-TCP recipient retired"))?;
         let route = FlowRoute {
-            address,
-            connection,
+            address: candidate.target.address,
+            connection: Some(candidate.target.connection),
+            recipient: Some(sender.key()),
             id,
             local,
             remote,
@@ -684,18 +649,17 @@ async fn flow(
             retired: retired.clone(),
             max_frame_bytes: limits.max_frame_bytes,
         };
-        let first_stun = sender.packet(route, &first, received_at)?;
+        let first_stun = frames.packet(route, &first, received_at)?;
         sender
-            .channel
-            .try_send(TcpIngress::Adopt {
+            .offer(SocketInput::Tcp(TcpIngress::Adopt {
                 flow: handle,
                 first_stun,
                 reply,
-            })
-            .map_err(|_| io::Error::other("ICE-TCP adoption inbox full or closed"))?;
+            }))
+            .map_err(|_| io::Error::other("ICE-TCP adoption recipient full or closed"))?;
         *terminal = Some(TerminalFlow {
             route,
-            sender: sender.clone(),
+            terminal: close,
             completions: Vec::new(),
         });
         if !adopted.await.unwrap_or(false) {
@@ -709,7 +673,6 @@ async fn flow(
         result = time::timeout(limits.first_stun_timeout, handshake) => result??,
     };
     let (route, sender, outgoing, _active) = adopted;
-    let writer_inbox = sender.clone();
     let read = async move {
         let mut nulls = 0usize;
         loop {
@@ -729,12 +692,11 @@ async fn flow(
                 continue;
             }
             nulls = 0;
-            let packet = sender.packet(route, &packet, ReceiveTime::now());
+            let packet = frames.packet(route, &packet, ReceiveTime::now());
             if packet
                 .and_then(|packet| {
                     sender
-                        .channel
-                        .try_send(TcpIngress::Frame(packet))
+                        .offer(SocketInput::Tcp(TcpIngress::Frame(packet)))
                         .map_err(|_| io::Error::other("ICE-TCP ingress full or closed"))
                 })
                 .is_err()
@@ -753,10 +715,14 @@ async fn flow(
         limits.stalled_io_timeout,
         async |writer: &mut tcp::Writer, packet| writer.send(packet).await,
         |completion| {
-            writer_inbox
-                .channel
-                .try_send(TcpIngress::WriteCompleted { route, completion })
-                .is_ok()
+            terminal.as_ref().is_some_and(|flow| {
+                flow.terminal
+                    .try_progress(SocketInput::Tcp(TcpIngress::WriteCompleted {
+                        route,
+                        completion,
+                    }))
+                    .is_ok()
+            })
         },
     )
     .await;

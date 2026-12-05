@@ -7,15 +7,13 @@ mod tuples;
 use tuples::{Tuple, Tuples};
 
 use arc_swap::ArcSwapOption;
-use pulsebeam_runtime::{
-    rt::{IngressKey, PreparedIngress},
-    time::Instant,
-};
+use pulsebeam_runtime::time::Instant;
 use pulsebeam_steer::{IceUfrag, WireIceToken, stun};
 
 use crate::{
     entity::ConnectionId,
     route::{NodeTransportAddress, ROUTE_QUARANTINE},
+    socket_ingress::SocketAddress,
 };
 
 const PAGE_SIZE: usize = 256;
@@ -30,40 +28,33 @@ pub(crate) struct Target {
     pub connection: ConnectionId,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Addressed {
     pub target: Target,
-    pub key: IngressKey,
-    pub receiver: crate::id::ShardId,
+    pub port: SocketAddress,
 }
 
 #[derive(Clone)]
-#[allow(
-    clippy::disallowed_types,
-    reason = "immutable wire aliases share one prepared ingress lifetime"
-)]
 struct Binding {
     target: Target,
-    ingress: std::sync::Arc<PreparedIngress>,
+    ingress: SocketAddress,
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "the controller creates a prepared lifetime before publishing aliases"
-)]
 impl Binding {
     fn new(target: Target) -> Option<Self> {
+        let capacity = const {
+            std::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
+        };
         Some(Self {
             target,
-            ingress: std::sync::Arc::new(PreparedIngress::new(target.address.shard().index())?),
+            ingress: SocketAddress::prepare(capacity).ok()?,
         })
     }
 
     fn addressed(&self) -> Option<Addressed> {
-        Some(Addressed {
+        (!self.ingress.is_retired()).then(|| Addressed {
             target: self.target,
-            key: self.ingress.key(),
-            receiver: crate::id::ShardId::new(self.ingress.destination()?),
+            port: self.ingress.clone(),
         })
     }
 }
@@ -253,11 +244,11 @@ impl IceAliasWriter {
         Some((token, epoch))
     }
 
-    pub(crate) fn key(&self, target: Target) -> Option<IngressKey> {
+    pub(crate) fn ingress(&self, target: Target) -> Option<SocketAddress> {
         self.by_address
             .get(&target.address)
             .filter(|lease| lease.binding.target == target)
-            .map(|lease| lease.binding.ingress.key())
+            .map(|lease| lease.binding.ingress.clone())
     }
 
     /// The node publishes one immutable page to every classifier before
@@ -445,11 +436,11 @@ mod tests {
             .resolve_addressed(17, 19, &first_stun)
             .unwrap()
             .unwrap();
+        assert_eq!(writer.ingress(first).as_ref(), Some(&named.port));
         assert_eq!(
             aliases.resolve_addressed_tuple(source(1), local),
             Some(named)
         );
-        assert_eq!(Some(named.key), writer.key(first));
         assert!(writer.authenticate_tuple(source(last), local, replacement, now));
         assert!(writer.authenticate_tuple(source(last), other_local, replacement, now));
         writer.withdraw(first);

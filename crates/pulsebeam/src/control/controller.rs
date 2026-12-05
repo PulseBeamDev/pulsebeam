@@ -922,6 +922,7 @@ pub struct ControllerActor {
     quic_placements: quic_placement::Placements,
     quic_authority: Option<(String, u16)>,
     quic_routes: Option<crate::quic_routes::QuicRoutes>,
+    quic_bootstraps: Vec<crate::socket_ingress::SocketAddress>,
     peer_ownership: ownership::observations::Observations,
     peer_selections: peer_ownership::Selections,
     provisioned_peers: Vec<peer_ownership::provisioned::Peer>,
@@ -1047,6 +1048,7 @@ impl ControllerActor {
             quic_placements: quic_placement::Placements::default(),
             quic_authority: None,
             quic_routes: None,
+            quic_bootstraps: Vec::new(),
             peer_ownership: peer_ownership::new_observations(),
             peer_selections: peer_ownership::Selections::default(),
             provisioned_peers: Vec::new(),
@@ -1117,9 +1119,11 @@ impl ControllerActor {
         &mut self,
         authority: Option<(String, u16)>,
         routes: crate::quic_routes::QuicRoutes,
+        bootstraps: Vec<crate::socket_ingress::SocketAddress>,
     ) {
         self.quic_authority = authority;
         self.quic_routes = Some(routes);
+        self.quic_bootstraps = bootstraps;
     }
 
     pub(crate) fn set_publisher_handoff_store(
@@ -1749,7 +1753,7 @@ impl ControllerActor {
             project: verified.project_id,
             room,
         };
-        let endpoints = self.router.shard_count();
+        let endpoints = self.quic_bootstraps.len();
         let now = Instant::now();
         let routes = self
             .quic_routes
@@ -1806,7 +1810,11 @@ impl ControllerActor {
             endpoints,
             now,
             |endpoint, bootstrap, expires| {
-                routes.insert_placement(initial_dcid, endpoint, bootstrap, expires, now)
+                self.quic_bootstraps
+                    .get(endpoint.index())
+                    .is_some_and(|port| {
+                        routes.insert_placement(initial_dcid, port.clone(), bootstrap, expires, now)
+                    })
             },
         )?;
         Ok(QuicAdmission {
@@ -5248,7 +5256,7 @@ impl ControllerActor {
         } else {
             None
         };
-        let ingress_key = self.core.ice_ingress_key(crate::ice_aliases::Target {
+        let ingress = self.core.ice_ingress(crate::ice_aliases::Target {
             address,
             connection: state.connection_id,
         });
@@ -5260,7 +5268,7 @@ impl ControllerActor {
             shard,
             command: Some(ShardCommand::MaterializeParticipant {
                 transport: address,
-                ingress_key,
+                ingress,
                 config: Box::new(config),
                 defer_install: false,
                 ack: ack_tx,
@@ -6141,6 +6149,10 @@ mod replacement_tests {
         actor.set_quic_authority(
             Some(("edge.example".to_owned(), 9443)),
             crate::quic_routes::QuicRoutes::new(),
+            vec![
+                crate::socket_ingress::SocketAddress::prepare(core::num::NonZeroUsize::MIN)
+                    .unwrap(),
+            ],
         );
         let participant = *principal.participant_id();
         let result = actor
@@ -7474,8 +7486,6 @@ mod replacement_tests {
     }
 
     async fn exercise_unowned_replacements(mode: UnownedReplacement) {
-        use cross_residence::NoFrames;
-
         let shard = ShardId::new(0);
         let mut actor = actor_with_shards(2);
         let (writer, updates) = new_shard_update(shard);
@@ -7505,7 +7515,7 @@ mod replacement_tests {
 
         let first = connection_id(1);
         let (first_address, first_alias, response) = start(&mut actor, first);
-        execution.on_command(take_command(&mut actor), &NoFrames);
+        execution.on_command(take_command(&mut actor));
         actor.advance_materializations();
         assert!(response.await.unwrap().is_ok());
         assert_eq!(
@@ -7523,11 +7533,11 @@ mod replacement_tests {
             };
             let (actual, _unused) = oneshot::channel();
             let original = installed.replace(actual).unwrap();
-            execution.on_command(command, &NoFrames);
+            execution.on_command(command);
             actor.advance_materializations();
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
-            execution.on_command(take_command(&mut actor), &NoFrames);
+            execution.on_command(take_command(&mut actor));
             original.send((first, first_address)).unwrap();
             actor.advance_materializations();
             assert!(matches!(
@@ -7592,7 +7602,7 @@ mod replacement_tests {
                     ..
                 }
             ));
-            execution.on_command(command, &NoFrames);
+            execution.on_command(command);
             actor.advance_materializations();
             assert!(matches!(
                 response.try_recv(),
@@ -7625,7 +7635,7 @@ mod replacement_tests {
             actor.handle_shard_event((remote, event));
             assert!(!actor.retiring_transports.contains(endpoint, retired));
             actor.advance_materializations();
-            execution.on_command(take_command(&mut actor), &NoFrames);
+            execution.on_command(take_command(&mut actor));
             actor.advance_materializations();
             assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
             assert!(response.await.unwrap().is_ok());
@@ -7646,7 +7656,7 @@ mod replacement_tests {
                 ..
             }
         ));
-        execution.on_command(replacing, &NoFrames);
+        execution.on_command(replacing);
         actor.advance_materializations();
         assert!(matches!(
             response.try_recv(),
@@ -7665,7 +7675,7 @@ mod replacement_tests {
         // The third command cannot be prepared against an uninstalled incumbent.
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        execution.on_command(take_command(&mut actor), &NoFrames);
+        execution.on_command(take_command(&mut actor));
         actor.advance_materializations();
         assert_eq!(
             lookup(second_alias).map(|target| target.connection),
@@ -7684,7 +7694,7 @@ mod replacement_tests {
                 ..
             }
         ));
-        execution.on_command(replacing, &NoFrames);
+        execution.on_command(replacing);
         actor.advance_materializations();
         assert!(matches!(
             third_response.try_recv(),
@@ -7694,7 +7704,7 @@ mod replacement_tests {
         assert!(!actor.current_incarnation(participant, third));
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        execution.on_command(take_command(&mut actor), &NoFrames);
+        execution.on_command(take_command(&mut actor));
         actor.advance_materializations();
         assert_eq!(
             lookup(third_alias).map(|target| target.connection),
@@ -8130,13 +8140,6 @@ mod replacement_tests {
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn native_delete_waits_for_late_materialization_and_applied_cleanup() {
-        struct NoFrames;
-        impl crate::shard::core::IngressTransport for NoFrames {
-            fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-                panic!("admission and cleanup must not forward application frames");
-            }
-        }
-
         let now = pulsebeam_runtime::time::Instant::now();
         let (mut actor, _commands) = actor_with_receivers(3);
         actor.core = ControllerCore::with_shards(3);
@@ -8298,7 +8301,7 @@ mod replacement_tests {
                 shard: ShardId::new(0),
                 command: Some(ShardCommand::MaterializeParticipant {
                     transport,
-                    ingress_key: None,
+                    ingress: None,
                     config: old_config,
                     defer_install: false,
                     ack,
@@ -8334,17 +8337,14 @@ mod replacement_tests {
         let other_transport = actor.core.reserve_transport(ShardId::new(1), now);
         let (other_config, _other_handoff, _) = config(other, connection_id(10), other_room);
         let (ack, other_ready) = oneshot::channel();
-        shards[1].on_command(
-            ShardCommand::MaterializeParticipant {
-                transport: other_transport,
-                ingress_key: None,
-                config: other_config,
-                defer_install: false,
-                ack,
-                installed: None,
-            },
-            &NoFrames,
-        );
+        shards[1].on_command(ShardCommand::MaterializeParticipant {
+            transport: other_transport,
+            ingress: None,
+            config: other_config,
+            defer_install: false,
+            ack,
+            installed: None,
+        });
         assert!(other_ready.await.unwrap());
         actor.core.registry.add_participant(
             other,
@@ -8660,7 +8660,7 @@ mod replacement_tests {
         actor.advance_materializations();
         assert!(actor.command_backlog.is_empty());
 
-        shards[0].on_command(old_command, &NoFrames);
+        shards[0].on_command(old_command);
         assert_eq!(
             shards[0].participant_count(),
             1,
@@ -8778,7 +8778,7 @@ mod replacement_tests {
             Err(ownership::Error::ReplayUnavailable)
         ));
         assert!(!actor.current_incarnation(next_participant, connection_id(2)));
-        shards[0].on_command(next_command, &NoFrames);
+        shards[0].on_command(next_command);
         assert_eq!(shards[0].participant_count(), 1);
         assert_eq!(shards[1].participant_count(), 1);
         actor.advance_materializations();
@@ -9011,7 +9011,7 @@ mod replacement_tests {
             );
             assert!(!actor.current_incarnation(http_participant, http_connection));
             let (destination, command) = actor.command_backlog.pop_front().unwrap();
-            shards[destination.index()].on_command(command, &NoFrames);
+            shards[destination.index()].on_command(command);
             actor.advance_materializations();
             let lost_response = creating.await.unwrap();
             assert_eq!(lost_response.status(), StatusCode::CREATED);
@@ -9214,7 +9214,7 @@ mod replacement_tests {
                 2
             );
             while let Some((destination, command)) = actor.command_backlog.pop_front() {
-                shards[destination.index()].on_command(command, &NoFrames);
+                shards[destination.index()].on_command(command);
             }
             let stale = mutate(
                 app.clone(),
@@ -9285,7 +9285,7 @@ mod replacement_tests {
                 assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 actor.advance_materializations();
                 let (destination, command) = actor.command_backlog.pop_front().unwrap();
-                shards[destination.index()].on_command(command, &NoFrames);
+                shards[destination.index()].on_command(command);
                 actor.advance_materializations();
                 assert_eq!(actor.check_connection_capacity().is_ok(), index == 0);
                 let created = creating.await.unwrap();
@@ -10452,38 +10452,29 @@ mod replacement_tests {
             crate::clock::WallAnchor::new(wall_now, now),
             reader,
         );
-        struct NoFrames;
-        impl crate::shard::router::IngressTransport for NoFrames {
-            fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-                panic!("materialization must not send frames");
-            }
-        }
         let mut resources = crate::control::NegotiatedResources::empty_for_test();
         let _handoff = crate::control::native::fixture::execution_handoff(
             &mut resources,
             subscriber_connection,
         );
         let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-        subscriber_core.on_command(
-            ShardCommand::MaterializeParticipant {
-                transport: address,
-                ingress_key: None,
-                config: Box::new(crate::participant::ConnectionConfig {
-                    residence: None,
-                    scope: ProjectRoomKey::fixture(room).into(),
-                    participant_id: subscriber,
-                    connection_id: subscriber_connection,
-                    profile: SignalingProtocol::State,
-                    authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection(),
-                    resources,
-                }),
-                defer_install: false,
-                ack,
-                installed: None,
-            },
-            &NoFrames,
-        );
+        subscriber_core.on_command(ShardCommand::MaterializeParticipant {
+            transport: address,
+            ingress: None,
+            config: Box::new(crate::participant::ConnectionConfig {
+                residence: None,
+                scope: ProjectRoomKey::fixture(room).into(),
+                participant_id: subscriber,
+                connection_id: subscriber_connection,
+                profile: SignalingProtocol::State,
+                authorization_expiry: None,
+                rtc: crate::control::application_only_test_connection(),
+                resources,
+            }),
+            defer_install: false,
+            ack,
+            installed: None,
+        });
         assert!(received.await.unwrap());
         let shutdown = CancellationToken::new();
         let shard = ShardId::new(0);

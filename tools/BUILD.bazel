@@ -223,8 +223,13 @@ py_test(
     data = [
         "//:Cargo.lock",
         "//crates/pulsebeam:Cargo.toml",
+        "//crates/pulsebeam:src/ice_tcp.rs",
         "//crates/pulsebeam:src/route/fabric.rs",
+        "//crates/pulsebeam:src/shard/core.rs",
         "//crates/pulsebeam:src/shard/quic/receivers.rs",
+        "//crates/pulsebeam:src/shard/router.rs",
+        "//crates/pulsebeam:src/shard/worker.rs",
+        "//crates/pulsebeam:src/socket_ingress.rs",
         "//crates/pulsebeam-fabric:Cargo.toml",
         "//crates/pulsebeam-fabric:src/lib.rs",
         "//crates/pulsebeam-fabric:src/remote.rs",

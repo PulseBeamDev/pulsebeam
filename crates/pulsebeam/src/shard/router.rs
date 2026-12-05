@@ -36,10 +36,6 @@ use super::worker::ShardFrame;
 
 pub(crate) use crate::keys::TrackHandle;
 
-pub(crate) trait IngressTransport {
-    fn send_frame(&self, dst: ShardId, frame: ShardFrame);
-}
-
 pub(crate) use pulsebeam_fabric::distribution::SourceHandle as FabricSourceHandle;
 
 // Preserve the provisioned ingress and DATA reservation independently of

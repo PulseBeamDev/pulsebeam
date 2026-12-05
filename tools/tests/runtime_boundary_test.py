@@ -76,6 +76,22 @@ class RuntimeBoundaryTests(unittest.TestCase):
                 self.assertNotIn(f"fn drain_fabric_{plane}(", source)
         self.assertNotIn("fn fabric_destinations(", router)
 
+    def test_socket_classification_uses_exact_runtime_recipients(self):
+        source = CRATES / "pulsebeam" / "src"
+        classifier = (source / "socket_ingress.rs").read_text()
+        worker = (source / "shard/worker.rs").read_text()
+        tcp = (source / "ice_tcp.rs").read_text()
+        self.assertIn("impl UdpIngress for Classifier", classifier)
+        self.assertIn("target.port.offer(SocketInput::Rtc", classifier)
+        self.assertIn("target.port.offer(SocketInput::Native", classifier)
+        self.assertIn("IngressScope::attach(startup", worker)
+        self.assertIn("resolve_addressed(self.cluster_id, self.node_id, packet)", tcp)
+        self.assertNotIn("SocketInbox", classifier + worker)
+        self.assertNotIn("LinkTransport", worker)
+        self.assertNotIn("ShardFrame::QuicIngress", worker)
+        self.assertNotIn("ShardFrame::Ingress", worker)
+        self.assertNotIn("InboxSender", tcp)
+
     def test_workspace_does_not_resolve_retired_noq_backend(self):
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         noq = [pkg["name"] for pkg in lock["package"]

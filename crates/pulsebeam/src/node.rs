@@ -911,8 +911,6 @@ impl NodeBuilder {
                 },
             );
         }
-        let mut tcp_rxs = Vec::with_capacity(shard_count);
-        let mut tcp_txs = Vec::new();
         let tcp_config = self.ice_tcp.unwrap_or_else(|| {
             if self.udp_only || !role.has_edge() {
                 IceTcpConfig::Disabled
@@ -927,30 +925,23 @@ impl NodeBuilder {
         if self.tcp_only {
             candidates.clear();
         }
+        let (mut tcp_items, mut tcp_capacity) = (0, 0);
         tcp_service = match tcp_config {
-            IceTcpConfig::Disabled => {
-                tcp_rxs.resize_with(shard_count, || None);
-                None
-            }
+            IceTcpConfig::Disabled => None,
             IceTcpConfig::Passive { bind, limits } => {
                 limits.validate(shard_count)?;
-                for _ in 0..shard_count {
-                    let (tx, rx) =
-                        crate::ice_tcp::inbox(limits.inbox_capacity, limits.max_frame_bytes)?;
-                    tcp_txs.push(tx);
-                    tcp_rxs.push(Some(rx));
-                }
+                tcp_items = (usize::from(u16::MAX) / limits.max_frame_bytes).min(8);
+                tcp_capacity = limits.inbox_capacity;
                 let (service, bound) = crate::ice_tcp::Service::start(
                     bind,
                     advertised_addrs.clone(),
                     crate::ice_tcp::Routing {
                         cluster_id: 0,
                         node_id: 0,
-                        shard_count,
-                        aliases: Some(ice_aliases.clone()),
+                        aliases: ice_aliases.clone(),
                     },
                     limits,
-                    tcp_txs,
+                    shard_count,
                     spare_core,
                     shutdown.clone(),
                 )
@@ -976,16 +967,10 @@ impl NodeBuilder {
                 pulsebeam_runtime::time::Instant::now().saturating_duration_since(clock_origin).as_nanos(),
             ).unwrap_or(u64::MAX))
         }).map_err(|error| anyhow::anyhow!("creating Link owner: {error:?}"))?;
-        let mut frame_txs = Vec::with_capacity(shard_count);
         let mut frame_rxs = Vec::with_capacity(shard_count);
         let mut frame_ports = Vec::with_capacity(shard_count);
-        for shard in 0..shard_count {
+        for _ in 0..shard_count {
             let (port, rx) = links.create_port().map_err(|error| anyhow::anyhow!("creating Link port: {error:?}"))?;
-            let (_, tx) = links.bind_send(pulsebeam_link::Destination::Local {
-                port,
-                tag: pulsebeam_link::DeliveryTag::from_raw(u64::try_from(shard).unwrap_or(u64::MAX)),
-            }).map_err(|error| anyhow::anyhow!("binding Link port: {error:?}"))?;
-            frame_txs.push(tx);
             frame_rxs.push(rx);
             frame_ports.push(port);
         }
@@ -1012,6 +997,7 @@ impl NodeBuilder {
 
         let mut shard_contexts = Vec::with_capacity(shard_count);
         let mut fabric_workers = Vec::with_capacity(shard_count);
+        let mut quic_bootstraps = Vec::new();
 
         // Only built when something will scrape it, so a node without the
         // internal server never pays for a snapshot it would throw away.
@@ -1039,10 +1025,7 @@ impl NodeBuilder {
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
 
         let udp_sockets = udp_sockets.into_iter().map(Some).chain(std::iter::repeat_with(|| None));
-        for (shard_idx, ((udp_sock, tcp_rx), frame_rx)) in udp_sockets
-            .zip(tcp_rxs)
-            .zip(frame_rxs)
-            .enumerate()
+        for (shard_idx, (udp_sock, frame_rx)) in udp_sockets.zip(frame_rxs).enumerate()
         {
             let shard_id = ShardId::new(shard_idx);
             let (update_writer, update_reader) = crate::shard_update::new_shard_update(shard_id);
@@ -1056,7 +1039,6 @@ impl NodeBuilder {
                 },
             );
             let shard_event_tx = shard_event_tx.clone();
-            let frame_txs = frame_txs.clone();
             #[allow(
                 clippy::disallowed_types,
                 reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
@@ -1068,26 +1050,28 @@ impl NodeBuilder {
             clock_senders.push(clock_tx);
             let initial_global_clock = initial_global_clock.clone();
             let shard_ice_aliases = ice_aliases.clone();
-            let quic = quic_tls.as_ref().map(|tls| -> Result<_> {
-                crate::shard::quic::ingress::Ingress::new(tls, shard_id, quic_routes.clone())
-                    .context("configuring shard QUIC endpoint")
-            }).transpose()?;
+            let (quic, bootstrap) = if let Some(tls) = &quic_tls {
+                let capacity = const { NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap() };
+                let bootstrap = crate::socket_ingress::SocketAddress::prepare(capacity)?;
+                let quic = crate::shard::quic::ingress::Ingress::new(tls, bootstrap.key(), quic_routes.clone())
+                    .context("configuring QUIC bootstrap endpoint")?;
+                quic_bootstraps.push(bootstrap.clone());
+                (Some(quic), Some(bootstrap))
+            } else {
+                (None, None)
+            };
             let controller = controller_command_tx.clone();
             let worker = shard_idx
                 .checked_rem(shard_executor.worker_count())
                 .context("missing dataplane workers")?;
-            let (socket_inbox, max_gso_segments) = if let Some(udp_sock) = udp_sock {
-                use crate::shard::socket_ingress::{Classifier, SocketInbox};
+            let (socket_output, max_gso_segments) = if let Some(udp_sock) = udp_sock {
+                use crate::socket_ingress::{Classifier, SocketOutput};
                 use pulsebeam_runtime::rt::{ManagedService, UdpPump};
 
-                let (output, receiver) = mailbox::bounded(const {
-                    core::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
-                });
                 let classifier = Classifier::new(
                     quic.as_ref().map(|_| quic_routes.clone()),
                     ice_aliases.clone(),
-                    output,
-                    crate::shard::worker::LinkTransport::new(shard_id, frame_txs.clone(), clock_origin),
+                    shard_id,
                 );
                 let (announce, port) = pulsebeam_runtime::sync::oneshot::channel();
                 let socket_id = shard_count.checked_add(shard_idx).context("socket service identity exhausted")?;
@@ -1101,10 +1085,9 @@ impl NodeBuilder {
                 }).await?;
                 let (port, remote, writer, max_gso_segments) = port.await.context("socket pump did not publish its writer")?;
                 shard_executor.spawn_on(writer_id, worker, move |_| Ok(ManagedService::new(writer))).await?;
-                (Some(SocketInbox {
+                (Some(SocketOutput {
                     port,
                     remote_udp: Some(remote),
-                    receiver,
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     service: socket_id,
                 }), max_gso_segments)
@@ -1122,20 +1105,20 @@ impl NodeBuilder {
             };
 
             let launch =
-                move |_: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
+                move |startup: &mut pulsebeam_runtime::rt::WorkerStartup<'_>| -> std::io::Result<pulsebeam_runtime::rt::ManagedService<ShardWorker>> {
                     let worker = pulsebeam_runtime::rt::current_worker()
                         .ok_or_else(|| std::io::Error::other("missing worker startup scope"))?;
                     let media = WorkerMedia::current()?;
                     let mut shard = ShardWorker::new(
                         shard_id,
                         max_gso_segments,
-                        tcp_rx,
+                        tcp_items,
                         shard_command_rx,
                         update_reader,
                         fabric_owner_rx,
                         shard_event_tx,
                         frame_rx,
-                        frame_txs,
+                        shard_count,
                         clock_origin,
                         worker_occupancy,
                         shard_stats_tx,
@@ -1150,11 +1133,12 @@ impl NodeBuilder {
                     }
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     if let Some(record) = record {
-                        let socket_service = socket_inbox.as_ref().map(|inbox| inbox.service);
+                        let socket_service = socket_output.as_ref().map(|output| output.service);
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
-                    if let Some(inbox) = socket_inbox {
-                        shard.attach_socket(inbox, rtc_registrar, worker);
+                    if let Some(output) = socket_output {
+                        shard.attach_socket_scope(startup, bootstrap.as_ref(), tcp_capacity)?;
+                        shard.attach_socket(output, rtc_registrar, worker);
                     }
                     let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))
@@ -1202,7 +1186,7 @@ impl NodeBuilder {
             controller.set_ice_aliases(ice_aliases);
             controller.set_max_connections(self.max_connections);
             controller.set_ownership_mode(ownership_mode);
-            controller.set_quic_authority(quic_authority, quic_routes);
+            controller.set_quic_authority(quic_authority, quic_routes, quic_bootstraps);
             controller
         } else {
             ControllerActor::for_peer(controller_rng, shard_contexts, view_writers)

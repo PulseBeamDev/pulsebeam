@@ -1,5 +1,9 @@
-use super::*;
-use crate::{id::ShardId, route::TransportRoute};
+use super::{fixture_ingress::Inbox, *};
+use crate::{
+    ice_aliases::{IceAliasWriter, Target},
+    id::ShardId,
+    route::TransportRoute,
+};
 #[cfg(feature = "sim")]
 use pulsebeam_runtime::io::AsyncWriteExt;
 
@@ -8,21 +12,12 @@ fn address(epoch: u16) -> NodeTransportAddress {
 }
 
 fn stun(address: NodeTransportAddress) -> Vec<u8> {
-    let server =
-        crate::control::ufrag::IceUfrag::for_legacy_transport(0, 0, address.route, address.epoch)
-            .encode();
-    let value = format!("{server}:client");
-    let padded = (value.len() + 3) & !3;
-    let mut packet = Vec::new();
-    packet.extend_from_slice(&[0, 1]);
-    packet.extend_from_slice(&u16::try_from(4 + padded).unwrap().to_be_bytes());
-    packet.extend_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
-    packet.extend_from_slice(&[0; 12]);
-    packet.extend_from_slice(&[0, 6]);
-    packet.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
-    packet.extend_from_slice(value.as_bytes());
-    packet.resize(24 + padded, 0);
-    packet
+    crate::ice_aliases::fixture_stun_request(pulsebeam_steer::IceUfrag::new(
+        0,
+        0,
+        pulsebeam_steer::WireIceToken::from_raw(u32::from(address.epoch - 1)),
+        0,
+    ))
 }
 
 fn host() -> IpAddr {
@@ -30,18 +25,31 @@ fn host() -> IpAddr {
 }
 
 async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
-    let (sender, inbox) = inbox(limits.inbox_capacity, limits.max_frame_bytes).unwrap();
+    let aliases = IceAliases::new();
+    let mut writer = IceAliasWriter::new(aliases.clone());
+    let ports: Vec<_> = (1..=2)
+        .map(|epoch| {
+            let target = Target {
+                address: address(epoch),
+                connection: ConnectionId::new(),
+            };
+            let (token, wire_epoch) = writer.reserve(target, time::Instant::now()).unwrap();
+            assert_eq!((token.get(), wire_epoch), (u32::from(epoch - 1), 0));
+            assert!(writer.activate(target));
+            writer.ingress(target).unwrap()
+        })
+        .collect();
+    let inbox = Inbox::attach(limits.inbox_capacity, ports).await;
     let (service, bound) = Service::start(
         "127.0.0.1:0".parse().unwrap(),
         vec![],
         Routing {
             cluster_id: 0,
             node_id: 0,
-            shard_count: 1,
-            aliases: None,
+            aliases,
         },
         limits,
-        vec![sender],
+        1,
         None,
         CancellationToken::new(),
     )
@@ -365,14 +373,10 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         let remote = SocketAddr::new(host(), 5000);
         let (flow, _outgoing) = fixture(address(1), local, remote, 1);
         let route = flow.route;
-        let (sender, mut inbox) = inbox(1, 128).unwrap();
+        let sender = FrameBudget::new(1);
         let packet = sender
             .packet(route, b"pending", ReceiveTime::now())
             .unwrap();
-        assert!(sender.channel.try_send(TcpIngress::Frame(packet)).is_ok());
-        let Some(TcpIngress::Frame(packet)) = inbox.receiver.recv().await else {
-            panic!("missing packet");
-        };
         assert!(
             sender
                 .packet(route, b"overflow", ReceiveTime::now())
@@ -389,7 +393,7 @@ fn frame_quota_follows_deferred_input_and_egress_full_retires_flow() {
         );
         assert!(transport.bind_tcp_flow(flow));
         assert!(transport.enqueue_tcp(packet));
-        // Removing an inbox item does not free its frame quota before RTC consumes it.
+        // The accepted packet still owns its frame quota while deferred inside RTC.
         assert!(
             sender
                 .packet(route, b"overflow", ReceiveTime::now())
@@ -545,15 +549,14 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
         let routing = Routing {
             cluster_id: 0,
             node_id: 0,
-            shard_count: 1,
-            aliases: Some(aliases),
+            aliases,
         };
         let valid = crate::ice_aliases::fixture_stun_request(pulsebeam_steer::IceUfrag::new(
             0, 0, token, epoch,
         ));
         assert_eq!(
-            routing.candidate(&valid),
-            Some((target.address, Some(target.connection)))
+            routing.candidate(&valid).map(|candidate| candidate.target),
+            Some(target)
         );
         assert!(
             Routing {
@@ -573,7 +576,7 @@ fn routing_hint_and_pre_auth_nulls_are_untrusted_and_bounded() {
         );
         assert!(
             Routing {
-                shard_count: 0,
+                aliases: IceAliases::new(),
                 ..routing
             }
             .candidate(&valid)

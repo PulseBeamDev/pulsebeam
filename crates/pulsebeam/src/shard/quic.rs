@@ -434,14 +434,19 @@ impl QuicShard {
 
     pub fn receive(
         &mut self,
-        target: crate::quic_routes::Routed,
+        scope: &pulsebeam_runtime::rt::IngressScope<crate::socket_ingress::SocketInput>,
+        recipient: pulsebeam_runtime::rt::Recipient,
+        target: crate::quic_routes::Target,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
     ) {
         let accept = self.registration.is_some()
             && self.links.len() < ingress::MAX_CONNECTIONS
             && self.pre_admission < ingress::MAX_PRE_ADMISSION;
-        match self.ingress.receive(target, datagram, now, accept) {
+        match self
+            .ingress
+            .receive(recipient, target, datagram, now, accept)
+        {
             Some(ingress::Input::Live(handle, packet)) => {
                 if let Some(link) = self.links.get(&handle) {
                     link.receive(packet);
@@ -452,6 +457,10 @@ impl QuicShard {
                     self.ingress.retire_alias(&binding, cid);
                     return;
                 };
+                if scope.install(binding.ingress()).is_err() {
+                    self.ingress.retire_alias(&binding, cid);
+                    return;
+                }
                 let (link, runnable) =
                     owner::Owner::pair(handle, port, self.to_shard.clone(), cid, binding);
                 let Ok(registered) = registrar.try_register_on(*worker, runnable) else {

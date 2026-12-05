@@ -458,6 +458,7 @@ async fn prove_h264(
     const AFTER_MOVE: u8 = 195;
     let mut decoded = std::collections::BTreeSet::new();
     let mut viewer_owner = None;
+    let mut at_move = None;
     let mut luma = BEFORE_MOVE;
     for frame in 9..=72 {
         push_camera(&source, frame, luma)?;
@@ -495,6 +496,7 @@ async fn prove_h264(
             .await?;
             anyhow::ensure!(moved.1 == target);
             viewer_owner = Some(id);
+            at_move = Some((frame, udp.peaks(), h264_enqueued() - before_h264));
             luma = AFTER_MOVE;
             decoded.clear();
         } else {
@@ -527,7 +529,7 @@ async fn prove_h264(
         decoded.len() >= MIN_DECODED_FRAMES
             && counter("fabric_whep_rtp_enqueued") > before_whep
             && h264_enqueued() > before_h264,
-        "WHEP did not decode fresh Fabric H.264 (cross_shard={cross_shard}): {decoded:?}, UDP {peaks:?}, WHEP admissions {}, H.264 admissions {}",
+        "WHEP did not decode fresh Fabric H.264 (cross_shard={cross_shard}): {decoded:?}, UDP {peaks:?}, WHEP admissions {}, H.264 admissions {}, (frame, UDP, H.264 admissions) at move {at_move:?}",
         counter("fabric_whep_rtp_enqueued") - before_whep,
         h264_enqueued() - before_h264,
     );
@@ -654,7 +656,7 @@ fn run_public_rtc(shards: usize, case: PublicRtcCase) -> anyhow::Result<()> {
                 if !tcp_only {
                     prove_h264(&host, server, shards, execution.as_ref())
                         .await
-                        .context("WHIP/WHEP H.264")?;
+                        .map_err(|error| anyhow::anyhow!("WHIP/WHEP H.264: {error:#}"))?;
                 }
                 audio::prove_whip_whep_opus(&host, server, shards, execution.as_ref(), tcp_only)
                     .await

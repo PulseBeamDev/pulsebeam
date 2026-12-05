@@ -9,12 +9,9 @@ use pulsebeam_agent_quic::quiche_edge::{
     ServerCid,
     dispatch::{self, PlacementCid},
 };
-use pulsebeam_runtime::{
-    rt::{IngressKey, PreparedIngress},
-    time::Instant,
-};
+use pulsebeam_runtime::{rt::Recipient, time::Instant};
 
-use crate::id::ShardId;
+use crate::socket_ingress::SocketAddress;
 
 const STRIPES: usize = 256;
 const ENTRIES_PER_STRIPE: usize = 256;
@@ -30,36 +27,31 @@ impl BootstrapId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AssociationTarget {
-    pub key: IngressKey,
+    pub key: Recipient,
     pub incarnation: NonZeroU64,
 }
 
 #[derive(Clone, Debug)]
-#[allow(
-    clippy::disallowed_types,
-    reason = "aliases share one prepared receiver selection per native lifetime"
-)]
 pub(crate) struct AssociationBinding {
-    ingress: std::sync::Arc<PreparedIngress>,
+    ingress: SocketAddress,
     incarnation: NonZeroU64,
     bootstrap: BootstrapId,
 }
 
-#[allow(
-    clippy::disallowed_types,
-    reason = "alias publication clones only on the control path"
-)]
 impl AssociationBinding {
-    pub(crate) fn new(
-        shard: ShardId,
-        incarnation: NonZeroU64,
-        bootstrap: BootstrapId,
-    ) -> Option<Self> {
+    pub(crate) fn new(incarnation: NonZeroU64, bootstrap: BootstrapId) -> Option<Self> {
+        let capacity = const {
+            std::num::NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap()
+        };
         Some(Self {
-            ingress: std::sync::Arc::new(PreparedIngress::new(shard.index())?),
+            ingress: SocketAddress::prepare(capacity).ok()?,
             incarnation,
             bootstrap,
         })
+    }
+
+    pub(crate) fn ingress(&self) -> &SocketAddress {
+        &self.ingress
     }
 
     pub(crate) fn bootstrap(&self) -> BootstrapId {
@@ -82,7 +74,6 @@ impl AssociationBinding {
 pub(crate) enum Target {
     Placement {
         cid: PlacementCid,
-        shard: ShardId,
         bootstrap: BootstrapId,
         expires: Instant,
     },
@@ -92,16 +83,10 @@ pub(crate) enum Target {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Routed {
     pub(crate) target: Target,
-    shard: ShardId,
-}
-
-impl Routed {
-    pub(crate) fn shard(self) -> ShardId {
-        self.shard
-    }
+    pub(crate) port: SocketAddress,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -129,7 +114,7 @@ impl Key {
 #[derive(Clone)]
 enum Entry {
     Placement {
-        shard: ShardId,
+        port: SocketAddress,
         bootstrap: BootstrapId,
         expires: Instant,
     },
@@ -187,14 +172,13 @@ impl QuicRoutes {
             let key = Key::Live(cid);
             let stripe = self.0.get(key.stripe())?.load();
             match stripe.get(&key) {
-                Some(Entry::Live(binding)) if dest.live => {
-                    let shard = ShardId::new(binding.ingress.destination()?);
+                Some(Entry::Live(binding)) if dest.live && !binding.ingress.is_retired() => {
                     return Some(Routed {
                         target: Target::Live {
                             cid,
                             owner: binding.target(),
                         },
-                        shard,
+                        port: binding.ingress.clone(),
                     });
                 }
                 Some(_) => return None,
@@ -208,41 +192,41 @@ impl QuicRoutes {
         let key = Key::Placement(cid);
         let stripe = self.0.get(key.stripe())?.load();
         let Entry::Placement {
-            shard,
+            port,
             bootstrap,
             expires,
-        } = *stripe.get(&key)?
+        } = stripe.get(&key)?
         else {
             return None;
         };
-        (now < expires).then_some(Routed {
+        (now < *expires && !port.is_retired()).then(|| Routed {
             target: Target::Placement {
                 cid,
-                shard,
-                bootstrap,
-                expires,
+                bootstrap: *bootstrap,
+                expires: *expires,
             },
-            shard,
+            port: port.clone(),
         })
     }
 
     pub(crate) fn insert_placement(
         &self,
         cid: PlacementCid,
-        shard: ShardId,
+        port: SocketAddress,
         bootstrap: BootstrapId,
         expires: Instant,
         now: Instant,
     ) -> bool {
-        self.insert(
-            Key::Placement(cid),
-            Entry::Placement {
-                shard,
-                bootstrap,
-                expires,
-            },
-            now,
-        )
+        !port.is_retired()
+            && self.insert(
+                Key::Placement(cid),
+                Entry::Placement {
+                    port,
+                    bootstrap,
+                    expires,
+                },
+                now,
+            )
     }
 
     pub(crate) fn withdraw_placement(&self, cid: PlacementCid, bootstrap: BootstrapId) {
@@ -266,7 +250,7 @@ impl QuicRoutes {
         binding: &AssociationBinding,
         now: Instant,
     ) -> bool {
-        binding.ingress.destination().is_some()
+        !binding.ingress.is_retired()
             && self.insert(Key::Live(cid), Entry::Live(binding.clone()), now)
     }
 
@@ -326,10 +310,10 @@ mod tests {
     fn exact_retirement_blocks_placement_fallback_during_the_retry_lifetime() {
         let routes = QuicRoutes::new();
         let now = Instant::now();
-        let shard = ShardId::new(0);
+        let port = SocketAddress::prepare(std::num::NonZeroUsize::MIN).unwrap();
         let bootstrap = BootstrapId::new(NonZeroU64::MIN);
-        let installed = AssociationBinding::new(shard, NonZeroU64::MIN, bootstrap).unwrap();
-        let successor = AssociationBinding::new(shard, NonZeroU64::MIN, bootstrap).unwrap();
+        let installed = AssociationBinding::new(NonZeroU64::MIN, bootstrap).unwrap();
+        let successor = AssociationBinding::new(NonZeroU64::MIN, bootstrap).unwrap();
         let owner = installed.target();
         let unrelated = successor.target();
         assert_ne!(owner, unrelated);
@@ -338,7 +322,7 @@ mod tests {
         let placement = [3; dispatch::PLACEMENT_CID_LEN];
         assert!(routes.insert_placement(
             placement,
-            shard,
+            port,
             bootstrap,
             now + dispatch::RETRY_TOKEN_LIFETIME,
             now

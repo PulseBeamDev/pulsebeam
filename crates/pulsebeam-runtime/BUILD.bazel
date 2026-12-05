@@ -63,7 +63,12 @@ rust_test(
     name = "steering_tests",
     crate = ":pulsebeam-runtime-sim",
     crate_features = ["parking_lot", "sim", "http"],
-    args = ["net::bound_udp::tests::", "net::udp_sim::tests::", "rt::runnable::tests::"],
+    args = [
+        "net::bound_udp::tests::",
+        "net::udp_sim::tests::",
+        "rt::addressed_ingress::tests::",
+        "rt::runnable::tests::",
+    ],
     lint_config = ":lints",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),

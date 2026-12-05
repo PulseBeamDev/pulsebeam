@@ -1,8 +1,8 @@
 //! Local worker execution and exclusive runnable ownership.
 
+mod addressed_ingress;
 mod config;
 mod executor;
-mod ingress;
 mod managed;
 pub mod mesh;
 /// Affine service ownership across native and simulated worker handoffs.
@@ -28,13 +28,15 @@ mod udp_pump;
 mod udp_submit;
 mod worker_local;
 
+pub use addressed_ingress::{
+    IngressAddress, IngressRead, IngressScope, IngressTerminal, OfferError, Recipient,
+};
 pub use config::ExecutionConfig;
 pub use executor::ResidentReservation;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
     ServiceSnapshot, WorkerSnapshot,
 };
-pub use ingress::{IngressKey, PreparedIngress};
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use port_fence::{PortProducer, PortTicket, RunnablePorts};
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};

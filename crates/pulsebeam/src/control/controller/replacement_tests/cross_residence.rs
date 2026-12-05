@@ -1,18 +1,11 @@
 use super::*;
 use crate::{
-    ice_tcp::{self, FlowRoute, TcpIngress},
+    ice_tcp::{self, FlowRoute, TcpIngress, fixture_ingress::Inbox},
     route::NodeTransportAddress,
     shard::core::ShardCore,
 };
 use pulsebeam_runtime::net::tcp;
 use std::num::NonZeroUsize;
-
-pub(super) struct NoFrames;
-impl crate::shard::core::IngressTransport for NoFrames {
-    fn send_frame(&self, _: ShardId, _: crate::shard::worker::ShardFrame) {
-        panic!("unexpected frame");
-    }
-}
 
 pub(super) fn start(
     actor: &mut ControllerActor,
@@ -48,7 +41,7 @@ pub(super) fn start(
             shard,
             command: Some(ShardCommand::MaterializeParticipant {
                 transport,
-                ingress_key: actor.core.ice_ingress_key(crate::ice_aliases::Target {
+                ingress: actor.core.ice_ingress(crate::ice_aliases::Target {
                     address: transport,
                     connection,
                 }),
@@ -95,17 +88,13 @@ struct HeldWriter {
 async fn hold_writer(
     original: &mut ShardCore,
     address: NodeTransportAddress,
+    alias: &crate::control::ufrag::IceUfrag,
     listener: std::net::SocketAddr,
-    inbox: &mut ice_tcp::Inbox,
+    inbox: &mut Inbox,
 ) -> HeldWriter {
     let peer = tcp::TcpStream::connect(listener).await.unwrap();
     let (reader, mut writer) = tcp::split(peer, 128).unwrap();
-    let username = pulsebeam_steer::IceUfrag::new(
-        0,
-        0,
-        pulsebeam_steer::WireIceToken::from_raw(address.route.get()),
-        address.epoch,
-    );
+    let username = pulsebeam_steer::IceUfrag::new(0, 0, alias.token(), alias.epoch());
     writer
         .send(&crate::ice_aliases::fixture_stun_request(username))
         .await
@@ -156,11 +145,7 @@ async fn hold_writer(
     }
 }
 
-async fn settle_writer(
-    held: HeldWriter,
-    original: &mut ShardCore,
-    inbox: &mut ice_tcp::Inbox,
-) -> FlowRoute {
+async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut Inbox) -> FlowRoute {
     assert!(!held.retirement.is_retired());
     assert!(
         held.stale.submit().is_none(),
@@ -185,7 +170,7 @@ fn drive(actor: &mut ControllerActor, cores: &mut [ShardCore; 2]) -> usize {
         actor.advance_materializations();
         let mut progress = false;
         while let Some((shard, command)) = actor.command_backlog.pop_front() {
-            cores[shard.index()].on_command(command, &NoFrames);
+            cores[shard.index()].on_command(command);
             progress = true;
             commands += 1;
         }
@@ -243,27 +228,33 @@ fn cross_residence_rejoin_waits_for_last_original_writer() {
                 address
             );
 
+            cores[0].set_ice_aliases(aliases.clone());
             let limits = ice_tcp::Limits::default();
-            let (sender, mut inbox) =
-                ice_tcp::inbox(limits.inbox_capacity, limits.max_frame_bytes).unwrap();
+            let port = actor
+                .core
+                .ice_ingress(crate::ice_aliases::Target {
+                    address,
+                    connection: original,
+                })
+                .unwrap();
+            let mut inbox = Inbox::attach(limits.inbox_capacity, vec![port]).await;
             let (service, listener) = ice_tcp::Service::start(
                 "127.0.0.1:0".parse().unwrap(),
                 vec![],
                 ice_tcp::Routing {
                     cluster_id: 0,
                     node_id: 0,
-                    shard_count: 1,
-                    aliases: None,
+                    aliases: aliases.clone(),
                 },
                 limits,
-                vec![sender],
+                1,
                 None,
                 pulsebeam_runtime::sync::CancellationToken::new(),
             )
             .await
             .unwrap();
-            let first = hold_writer(&mut cores[0], address, listener, &mut inbox).await;
-            let last = hold_writer(&mut cores[0], address, listener, &mut inbox).await;
+            let first = hold_writer(&mut cores[0], address, &old_alias, listener, &mut inbox).await;
+            let last = hold_writer(&mut cores[0], address, &old_alias, listener, &mut inbox).await;
             assert_ne!(first.route.id, last.route.id);
 
             actor.remove_incarnation(participant, original);

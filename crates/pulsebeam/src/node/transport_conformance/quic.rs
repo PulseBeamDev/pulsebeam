@@ -29,7 +29,6 @@ use pulsebeam_runtime::{
 };
 
 use crate::{
-    id::ShardId,
     quic_routes::QuicRoutes,
     shard::quic::ingress::{self, ConnectionHandle, Ingress, Input},
 };
@@ -158,18 +157,18 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let relay = relay_socket(ip)?;
     let mut upstream = relay_socket(ip)?;
     let routes = QuicRoutes::new();
-    let shard = ShardId::new(0);
+    let bootstrap = crate::socket_ingress::SocketAddress::prepare(std::num::NonZeroUsize::MIN)?;
     let now = Instant::now();
     let expires = now + Duration::from_secs(5);
     let cid = mint_placement()?;
     ensure!(routes.insert_placement(
         cid,
-        shard,
+        bootstrap.clone(),
         crate::quic_routes::BootstrapId::new(std::num::NonZeroU64::MIN),
         expires,
         now
     ));
-    let mut ingress = Ingress::new(&tls, shard, routes.clone())?;
+    let mut ingress = Ingress::new(&tls, bootstrap.key(), routes.clone())?;
     let mut association = None;
     let mut native_tx = Default::default();
     let mut client = ClientTransport::connect(
@@ -249,7 +248,13 @@ async fn witness(ip: IpAddr) -> Result<()> {
                         let Some(target) = routes.resolve(datagram.payload, now) else {
                             continue;
                         };
-                        match ingress.receive(target, datagram, now, association.is_none()) {
+                        match ingress.receive(
+                            target.port.key(),
+                            target.target,
+                            datagram,
+                            now,
+                            association.is_none(),
+                        ) {
                             Some(Input::Live(handle, packet)) => {
                                 if let Some((current, peer, _, _)) = &mut association
                                     && handle == *current

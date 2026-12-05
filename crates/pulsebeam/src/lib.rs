@@ -52,6 +52,7 @@ pub mod shard;
 pub(crate) mod shard_update;
 #[cfg(feature = "sim")]
 pub mod sim_metrics;
+pub(crate) mod socket_ingress;
 pub mod track;
 
 #[cfg(all(test, feature = "transport-conformance"))]

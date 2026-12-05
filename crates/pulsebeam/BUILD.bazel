@@ -10,7 +10,18 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test", "rust_clippy_tes
 package(default_visibility = ["//visibility:public"])
 filegroup(name = "workflow_inputs", srcs = glob(["*.md", "docs/**/*.md", "Justfile", "scripts/*.sh"], allow_empty = True))
 exports_files(["Cargo.toml"])
-exports_files(["src/route/fabric.rs", "src/shard/quic/receivers.rs"], visibility = ["//tools:__pkg__"])
+exports_files(
+    [
+        "src/ice_tcp.rs",
+        "src/route/fabric.rs",
+        "src/shard/core.rs",
+        "src/shard/quic/receivers.rs",
+        "src/shard/router.rs",
+        "src/shard/worker.rs",
+        "src/socket_ingress.rs",
+    ],
+    visibility = ["//tools:__pkg__"],
+)
 filegroup(name = "cargo_metadata_inputs", srcs = glob(["Cargo.toml", "build.rs", "proto/**/*.proto", "uniffi.toml", "src/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"], allow_empty = True))
 
 cargo_toml_env_vars(name = "cargo_env", src = "Cargo.toml", workspace = "//:Cargo.toml")
