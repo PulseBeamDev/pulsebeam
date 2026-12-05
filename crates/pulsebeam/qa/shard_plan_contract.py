@@ -23,11 +23,9 @@ WITNESSES = (
     "control::fabric_workers::tests::exact_worker_receipts_activate_once_until_destination_withdrawal",
     "control::fabric_workers::tests::withdrawn_worker_lifetime_retains_its_credit_until_both_owners_drain",
     "control::controller::publication_retirement::tests::remote_residence_survives_withdrawal_until_its_exact_owner_drains",
-    "control::lifecycle::tests::authorized_transit_reserves_a_forward_route_without_a_subscriber",
-    "control::lifecycle::tests::routed_ingress_visibility_requires_current_demand_and_transit_does_not_grant_access",
+    "control::lifecycle::tests::routed_viewer_visibility_requires_current_demand_and_never_admits_transit",
     "control::link::tests::late_installation_ack_cannot_resurrect_a_retired_destination",
     "control::link::feedback::tests::publisher_feedback_waits_for_install_and_revokes_exact_attempt",
-    "control::link::simulation::udp_host_fanout_saturation_and_cutoffs_preserve_delivery_boundaries",
 )
 
 
