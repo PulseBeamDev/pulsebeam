@@ -6,16 +6,16 @@ from pathlib import Path
 
 TRANSFORMS = {
     "local-fanout": ("src/media/fanout.rs",
-                     "for branch in self.branches.values_mut() {\n            branch.discard_stale(now, &self.fates, |_| true);",
-                     "for branch in self.branches.values_mut().take(1) {\n            branch.discard_stale(now, &self.fates, |_| true);"),
+                     "for (handle, branch) in &mut self.branches {\n            if let Some(projection) = self.ordered_projections",
+                     "for (handle, branch) in self.branches.iter_mut().take(1) {\n            if let Some(projection) = self.ordered_projections"),
     "remote-fanout": ("src/shard/router.rs",
-                      "for (&port, destination) in destinations {\n                if ordered.is_some_and(|unit|",
-                      "for (&port, destination) in destinations.iter_mut().take(1) {\n                if ordered.is_some_and(|unit|"),
+                      "for group in worker_groups.values_mut() {\n                let Some(remote) = &mut group.remote",
+                      "for group in worker_groups.values_mut().filter(|group| group.remote.is_some()).take(1) {\n                let Some(remote) = &mut group.remote"),
     "materialization": ("src/control/controller.rs",
-                        "let observation = match owned_receipt {\n            Some(mut receipt) => InstallObservation::Rtc {",
-                        "let observation = match owned_receipt {\n"
-                        "            Some(_) if !prepared && pending.command.is_none() => InstallObservation::Command(true),\n"
-                        "            Some(mut receipt) => InstallObservation::Rtc {"),
+                        "let observation = if rtc_install.is_some() {\n            InstallObservation::Rtc {",
+                        "let observation = if rtc_install.is_some() && !prepared {\n"
+                        "            InstallObservation::Quic(true)\n"
+                        "        } else if rtc_install.is_some() {\n            InstallObservation::Rtc {"),
 }
 
 
