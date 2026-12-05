@@ -2,7 +2,7 @@
 
 use super::super::managed::Transferable;
 
-use super::super::{ManagedIo, RunnableIo};
+use super::super::{ManagedIo, PortTicket, ResidentReceiver, RunnableIo, RunnablePorts};
 use super::*;
 use std::sync::{
     Arc,
@@ -123,13 +123,26 @@ impl RunnableService for Probe {
 
 struct FencedProbe {
     probe: Probe,
-    ports: Option<oneshot::Sender<super::super::RunnablePorts>>,
+    ports: RunnablePorts,
+    reliable: Option<ResidentReceiver<oneshot::Sender<PortTicket>>>,
+    consumed: u64,
 }
 
 impl RunnableService for FencedProbe {
+    fn resident_ports(&self) -> Option<RunnablePorts> {
+        Some(self.ports.clone())
+    }
+
     fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(ports) = self.ports.take() {
-            let _ = ports.send(io.ports(NonZeroUsize::new(2).unwrap()));
+        if let Some(inbox) = &mut self.reliable
+            && std::pin::pin!(inbox.readable()).poll(cx).is_ready()
+            && let Ok(entry) = inbox.try_recv()
+        {
+            let (reply, ticket) = entry.into_parts();
+            self.consumed += 1;
+            assert_eq!(self.consumed, ticket.sequence());
+            assert!(reply.send(ticket).is_ok());
+            cx.waker().wake_by_ref();
         }
         self.probe.poll_runnable(io, cx)
     }
@@ -141,8 +154,14 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     let (events, mut completed) = pulsebeam_queue::bounded(NonZeroUsize::new(64).unwrap());
     let (source, source_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
     let (destination, mut destination_rx) = reserved_lane(NonZeroUsize::new(8).unwrap());
-    let source_task =
-        tokio::task::spawn_local(test_worker(0, source_rx, events.clone(), shutdown.clone()));
+    let (pinned, pinned_rx) = reserved_lane(NonZeroUsize::MIN);
+    let source_task = tokio::task::spawn_local(worker_loop(
+        0,
+        source_rx,
+        pinned_rx,
+        events.clone(),
+        shutdown.clone(),
+    ));
     let source_slots = Arc::new(Semaphore::new(2));
     let dest_slots = Arc::new(Semaphore::new(2));
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -151,7 +170,9 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + MOVE_DRAIN_LIMIT + Duration::from_secs(1);
     let (ready, started) = oneshot::channel();
-    let (ports, ports_ready) = oneshot::channel();
+    let ports = RunnablePorts::new(NonZeroUsize::new(3).unwrap());
+    let (reliable, receive) = ports.mailbox(NonZeroUsize::MIN).unwrap();
+    let owner_ports = ports.clone();
     source
         .send(Command::Start {
             id: 7,
@@ -167,14 +188,35 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
                 };
                 let (task, _) = RunnableTask::new(FencedProbe {
                     probe,
-                    ports: Some(ports),
+                    ports: owner_ports,
+                    reliable: Some(receive),
+                    consumed: 0,
                 });
                 Ok(Box::pin(task))
             }),
         })
         .await
         .unwrap();
-    acknowledge_started(&mut completed, 7).await;
+    // Hold coordinator commands at the delivery boundary, without manufacturing attempts.
+    let (src, mut src_rx) = reserved_lane(CONTROL_LANE);
+    let (dst, mut dst_rx) = reserved_lane(CONTROL_LANE);
+    let (control_events, receiver) = pulsebeam_queue::bounded(CONTROL_LANE);
+    let (observations, observed) = watch::channel(None);
+    let (requests, relocations) = mpsc::channel(1);
+    let handle = MigrationHandle { requests, observed };
+    let coordinator_stop = CancellationToken::new();
+    let coordinator = tokio::spawn(coordinate_execution(
+        vec![src.clone(), dst.clone()],
+        vec![source_slots.clone(), dest_slots.clone()],
+        receiver,
+        relocations,
+        observations,
+        coordinator_stop.clone(),
+    ));
+    control_events
+        .send(completed.recv().await.unwrap())
+        .await
+        .unwrap();
     started.await.unwrap().unwrap();
     send.send(1).await.unwrap();
     let (address, value) = reports.recv().await.unwrap();
@@ -198,20 +240,38 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     assert_eq!(reports.recv().await.unwrap(), (address, 8));
     assert_eq!(dest_slots.available_permits(), 2);
     // Request an idle source, then leave input queued while ownership is in transit.
-    let ports = ports_ready.await.unwrap();
     let mut producer = ports.register(NonZeroUsize::new(3).unwrap()).unwrap();
     let first = producer.admit().unwrap();
     let second = producer.admit().unwrap();
     assert_eq!((first.sequence(), second.sequence()), (1, 2));
-    let commands = [source.clone(), destination.clone()];
-    request_move(stamp, &commands, &slots).unwrap();
+    async fn next_move(src: &mut LaneRx<Command>, dst: &mut LaneRx<Command>) -> MoveRequest {
+        loop {
+            match src.recv().await.unwrap() {
+                Command::Move(request) => return request,
+                Command::Snapshot(epoch) => assert!(matches!(
+                    dst.recv().await, Some(Command::Snapshot(other)) if other == epoch
+                )),
+                _ => panic!("unexpected source command"),
+            }
+        }
+    }
+    let (reply, received) = oneshot::channel();
+    assert!(reliable.try_send(reply).is_ok());
+    let drained = received.await.unwrap();
+    assert_eq!(drained.sequence(), 1);
+    let migration = handle.try_move_service(7, 1).unwrap();
+    let first_move = next_move(&mut src_rx, &mut dst_rx).await;
+    let original = first_move.stamp;
+    source.send(Command::Move(first_move)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1)).await;
+    drop(drained);
     assert!(ports.register(NonZeroUsize::MIN).is_err());
     tokio::time::advance(MOVE_DRAIN_LIMIT).await;
-    assert!(
-        matches!(completed.recv().await, Some(Event::Rejected(rejected, 0)) if matches_move(rejected, stamp))
-    );
-    assert!(destination_rx.try_recv().is_err());
+    let rejected = completed.recv().await.unwrap();
+    assert!(matches!(rejected, Event::Rejected(s, 0) if matches_move(s, original)));
+    assert!(dst_rx.try_recv().is_err());
+    control_events.send(rejected).await.unwrap();
+    assert!(migration.wait().await.is_err());
     assert_eq!(dest_slots.available_permits(), 2);
     let third = producer.admit().unwrap();
     assert_eq!(third.sequence(), 3);
@@ -219,11 +279,28 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     send.send(9).await.unwrap();
     assert_eq!(reports.recv().await.unwrap(), (address, 9));
 
-    let stamp = MoveStamp {
-        attempt: 2,
-        ..stamp
-    };
-    request_move(stamp, &commands, &slots).unwrap();
+    let mut retry = handle.try_move_service(7, 1).unwrap();
+    let request = next_move(&mut src_rx, &mut dst_rx).await;
+    let stamp = request.stamp;
+    assert!(stamp.attempt > original.attempt);
+    assert_eq!(
+        (
+            stamp.id,
+            stamp.source,
+            stamp.destination,
+            stamp.previous,
+            stamp.generation
+        ),
+        (
+            original.id,
+            original.source,
+            original.destination,
+            original.previous,
+            original.generation
+        )
+    );
+    source.send(Command::Move(request)).await.unwrap();
+    let commands = [source.clone(), destination.clone()];
     request_move(stamp, &commands, &slots).unwrap();
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(ports.register(NonZeroUsize::MIN).is_err());
@@ -233,11 +310,56 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     );
     drop(producer);
     drop(second);
+    let (reply, mut staged) = oneshot::channel();
+    assert!(reliable.try_send(reply).is_ok());
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(destination_rx.try_recv().is_err());
+    for _ in 0..2 {
+        control_events
+            .send(Event::Prepared(
+                original,
+                1,
+                dst.try_reserve_owned().unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+    control_events
+        .send(Event::Moved(original, 1))
+        .await
+        .unwrap();
+    // The sibling's real startup acknowledgment is a FIFO barrier for the stale events.
+    let (ready, sibling_started) = oneshot::channel();
+    let (polled, sibling_polled) = oneshot::channel();
+    pinned
+        .send(PinnedStart {
+            id: 8,
+            ready,
+            slot: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            factory: Box::new(move |_| {
+                Ok(Box::pin(async move {
+                    polled.send(()).unwrap();
+                    std::future::pending().await
+                }))
+            }),
+        })
+        .await
+        .unwrap();
+    control_events
+        .send(completed.recv().await.unwrap())
+        .await
+        .unwrap();
+    sibling_started.await.unwrap().unwrap();
+    sibling_polled.await.unwrap();
+    assert!(!retry.try_complete().unwrap());
+    assert!(matches!(
+        staged.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(dst_rx.try_recv().is_err());
     assert_eq!(source_slots.available_permits(), 1);
     drop(first);
-    let handoff = destination_rx.recv().await.unwrap();
+    let handoff = dst_rx.recv().await.unwrap();
     assert!(matches!(handoff, Command::Arrive(_)));
     send.try_send(2).unwrap();
     assert!(matches!(
@@ -255,10 +377,31 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     assert!(matches_move(stamp, prepared));
     assert!(reports.try_recv().is_err());
     assert!(ports.register(NonZeroUsize::MIN).is_err());
-    commit.send(Command::Commit(prepared)).unwrap();
-    assert!(
-        matches!(completed.recv().await, Some(Event::Moved(moved, 1)) if matches_move(moved, stamp))
+    // Preparation has relinquished the reserved source return path.
+    let credits: Vec<_> = (0..CONTROL_LANE.get())
+        .map(|_| src.try_reserve_owned().unwrap())
+        .collect();
+    drop(credits);
+    control_events
+        .send(Event::Prepared(prepared, 1, commit))
+        .await
+        .unwrap();
+    let commit = dst_rx.recv().await.unwrap();
+    assert!(matches!(commit, Command::Commit(s) if matches_move(s, stamp)));
+    destination.send(commit).await.unwrap();
+    let moved = completed.recv().await.unwrap();
+    assert!(matches!(moved, Event::Moved(s, 1) if matches_move(s, stamp)));
+    control_events.send(moved).await.unwrap();
+    retry.wait().await.unwrap();
+    let delivered = staged.await.unwrap();
+    assert_eq!(delivered.sequence(), 2);
+    drop(delivered);
+    assert_eq!(
+        handle.move_service(8, 1).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
     );
+    coordinator_stop.cancel();
+    coordinator.await.unwrap().unwrap();
     assert!(ports.register(NonZeroUsize::MIN).is_ok());
     assert_eq!(reports.recv().await.unwrap(), (address, 2));
     assert_eq!(reports.recv().await.unwrap(), (address, 99));
@@ -292,6 +435,7 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
     shutdown.cancel();
     source_task.await.unwrap().unwrap();
     destination_task.await.unwrap().unwrap();
+    assert_eq!(reports.recv().await, None);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(dest_slots.available_permits(), 2);
 }
@@ -350,7 +494,8 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
         let deadline = Instant::now() + Duration::from_secs(3600);
         let (ready, started) = oneshot::channel();
         let (join_tx, join_rx) = oneshot::channel();
-        let (ports_tx, ports_rx) = oneshot::channel();
+        let ports = RunnablePorts::new(NonZeroUsize::new(2).unwrap());
+        let owner_ports = ports.clone();
         source
             .send(Command::Start {
                 id: 0,
@@ -365,7 +510,9 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
                             deadline,
                             timer_fired: false,
                         },
-                        ports: Some(ports_tx),
+                        ports: owner_ports,
+                        reliable: None,
+                        consumed: 0,
                     });
                     let _ = join_tx.send(join);
                     Ok(Box::pin(AttachFault {
@@ -418,7 +565,6 @@ async fn failed_handoffs_restore_the_source_or_fail_the_node_and_drop_once() {
             assert_eq!(reports.recv().await.unwrap(), (address, 2));
             assert_eq!(dest_slots.available_permits(), 2);
 
-            let ports = ports_rx.await.unwrap();
             let mut writer = ports.register(NonZeroUsize::MIN).unwrap();
             let unsettled = writer.admit().unwrap();
             let retry = MoveStamp {
@@ -476,19 +622,21 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     let drop_counter = dropped.clone();
     let deadline = Instant::now() + Duration::from_secs(3600);
     let (ready, started) = oneshot::channel();
+    let (receipt, join) = oneshot::channel();
     source
         .send(Command::Start {
             id: 0,
             ready,
             slot: slots.clone().try_acquire_owned().unwrap(),
             factory: Box::new(move || {
-                let (task, _) = RunnableTask::new(Probe {
+                let (task, joined) = RunnableTask::new(Probe {
                     inbox,
                     observed,
                     dropped: drop_counter,
                     deadline,
                     timer_fired: false,
                 });
+                receipt.send(joined).unwrap();
                 Ok(Box::pin(task))
             }),
         })
@@ -516,12 +664,17 @@ async fn shutdown_drains_a_queued_handoff_without_polling_or_duplicate_drop() {
     assert!(matches!(arrival, Command::Arrive(_)));
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
     destination.send(arrival).await.unwrap();
+    send.try_send(2).unwrap();
     shutdown.cancel();
     let dest_task = tokio::task::spawn_local(test_worker(1, destination_rx, events, shutdown));
     source_task.await.unwrap().unwrap();
     dest_task.await.unwrap().unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(slots.available_permits(), 4);
+    assert_eq!(
+        join.await.unwrap().join().await.unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
     assert!(reports.recv().await.is_none());
 }
 
