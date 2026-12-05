@@ -9713,12 +9713,12 @@ mod replacement_tests {
                 event_rx,
             )
         };
-        let (left_control, left_events, mut left_updates, left_commands, left_rx) =
+        let (left_control, left_events, mut left_updates, left_commands, mut left_rx) =
             channels(left.peer);
-        let (right_control, right_events, mut right_updates, right_commands, right_rx) =
+        let (right_control, right_events, mut right_updates, right_commands, mut right_rx) =
             channels(right.peer);
-        let left_run = FabricRuntime::run_edge(left, left_commands, left_rx, shutdown.clone());
-        let right_run = FabricRuntime::run_edge(right, right_commands, right_rx, shutdown);
+        let left_run = FabricRuntime::run_edge(left, left_commands, &mut left_rx, shutdown.clone());
+        let right_run = FabricRuntime::run_edge(right, right_commands, &mut right_rx, shutdown);
         let scenario = async {
             let (left, right) = (left_control, right_control);
             let left_view = left.read().await.unwrap();

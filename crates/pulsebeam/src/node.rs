@@ -769,6 +769,7 @@ impl NodeBuilder {
             .unwrap_or_else(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
         let mut control_tasks = JoinSet::new();
         let mut controller_task = JoinSet::new();
+        let mut retired_shard_events = None;
         // The caller's token stops admission. Keep the existing workers and
         // their supporting I/O alive until the controller finishes retirement.
         let worker_shutdown = CancellationToken::new();
@@ -933,7 +934,7 @@ impl NodeBuilder {
         };
 
 
-        let (shard_event_tx, shard_event_rx) = mailbox::bounded(
+        let (shard_event_tx, mut shard_event_rx) = mailbox::bounded(
             const { core::num::NonZeroUsize::new(crate::shard::worker::SHARD_EVENT_CAPACITY).unwrap() },
         );
         let clock_origin = pulsebeam_runtime::time::Instant::now();
@@ -1247,13 +1248,15 @@ impl NodeBuilder {
                 let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
                 boot_results.push(result);
                 let sender = candidates.clone();
-                let stop = service_shutdown.child_token();
+                let stop_admissions = shutdown.clone();
+                #[cfg(not(feature = "sim"))]
+                let stop_io = service_shutdown.child_token();
                 let node_shutdown = shutdown.clone();
                 control_tasks.spawn(async move {
                     #[cfg(not(feature = "sim"))]
-                    let result = adjacency.run_boot(clock_origin, sender, stop).await;
+                    let result = adjacency.run_boot(clock_origin, sender, stop_admissions, stop_io).await;
                     #[cfg(feature = "sim")]
-                    let result = run_sim_enrolled_sessions(remote, sessions, sender, stop).await;
+                    let result = run_sim_enrolled_sessions(remote, sessions, sender, stop_admissions).await;
                     if result.is_err() { node_shutdown.cancel(); }
                     let _ = report.send(result);
                 });
@@ -1261,7 +1264,7 @@ impl NodeBuilder {
             drop(candidates);
             let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
             boot_results.push(result);
-            let stop = service_shutdown.child_token();
+            let stop = shutdown.clone();
             let node_shutdown = shutdown.clone();
             control_tasks.spawn(async move {
                 let result = boot.admit_sessions(candidate_rx, admitted, Some(discovery), stop).await;
@@ -1361,29 +1364,34 @@ impl NodeBuilder {
 
         let control_shutdown = shutdown.child_token();
         let mut fabric = FabricRuntime::new(network, peer_io);
-        if role.has_edge() {
-            let max_connections = self.max_connections;
-            let key_registry = self.key_registry.clone();
-            let edge_media_mesh = media_mesh.clone();
-            controller_task.spawn(async move {
-                let mut controller = ControllerActor::for_edge(
-                    controller_rng, shard_commands, candidates, &mut fabric,
-                );
-                controller.set_load_metrics(LoadMetrics::new(occupancies));
-                controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
-                #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-                controller.set_admission_placement(admission_placement);
-                controller.set_ice_aliases(ice_aliases);
-                controller.set_max_connections(max_connections);
-                controller.set_quic_authority(quic_authority, quic_routes, quic_bootstraps);
-                controller.set_fabric_workers(edge_media_mesh, fabric_workers);
-                controller.set_steering(steering);
-                controller.set_key_registry(key_registry);
-                FabricRuntime::run_edge(controller, controller_command_rx, shard_event_rx, control_shutdown).await;
-            });
-        } else {
-            controller_task.spawn(fabric.run(controller_command_rx, shard_event_rx, control_shutdown));
-        }
+        let max_connections = self.max_connections;
+        let key_registry = self.key_registry.clone();
+        let edge_media_mesh = media_mesh.clone();
+        controller_task.spawn(async move {
+            bound_controller_drain(&control_shutdown, async {
+                if role.has_edge() {
+                    let mut controller = ControllerActor::for_edge(
+                        controller_rng, shard_commands, candidates, &mut fabric,
+                    );
+                    controller.set_load_metrics(LoadMetrics::new(occupancies));
+                    controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
+                    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+                    controller.set_admission_placement(admission_placement);
+                    controller.set_ice_aliases(ice_aliases);
+                    controller.set_max_connections(max_connections);
+                    controller.set_quic_authority(quic_authority, quic_routes, quic_bootstraps);
+                    controller.set_fabric_workers(edge_media_mesh, fabric_workers);
+                    controller.set_steering(steering);
+                    controller.set_key_registry(key_registry);
+                    FabricRuntime::run_edge(
+                        controller, controller_command_rx, &mut shard_event_rx, control_shutdown.clone(),
+                    ).await;
+                } else {
+                    fabric.run(controller_command_rx, &mut shard_event_rx, control_shutdown.clone()).await;
+                }
+            }).await;
+            shard_event_rx
+        });
 
         if let Some(listener) = self.operator_listener {
             let registry = self.key_registry.clone().context("operator socket requires a key registry")?;
@@ -1450,7 +1458,7 @@ impl NodeBuilder {
                 _ = worker_shutdown.cancelled() => break,
                 _ = tcp_shutdown.cancelled() => break,
                 result = controller_task.join_next() => {
-                    result.context("missing node controller")?.context("node controller failed")?;
+                    retired_shard_events = Some(result.context("missing node controller")?.context("node controller failed")?);
                     anyhow::ensure!(shutdown.is_cancelled(), "node controller exited before shutdown");
                     break;
                 }
@@ -1463,7 +1471,13 @@ impl NodeBuilder {
         Ok(())
         }.await;
         shutdown.cancel();
-        let mut control_error = finish_controller(&mut controller_task).await;
+        let mut control_error = None;
+        if let Some(result) = controller_task.join_next().await {
+            match result {
+                Ok(receiver) => retired_shard_events = Some(receiver),
+                Err(error) => control_error = Some(error),
+            }
+        }
         service_shutdown.cancel();
         worker_shutdown.cancel();
         while let Some(result) = control_tasks.join_next().await {
@@ -1477,6 +1491,8 @@ impl NodeBuilder {
             Ok(())
         };
         let data_result = shard_executor.finish().await;
+        // Workers can still publish their last events after the controller retires.
+        drop(retired_shard_events);
         drop(media_mesh);
         result?;
         tcp_result?;
@@ -1500,19 +1516,15 @@ impl NodeBuilder {
     }
 }
 
-async fn finish_controller(
-    controller: &mut JoinSet<()>,
-) -> Option<pulsebeam_runtime::task::JoinError> {
-    match pulsebeam_runtime::time::timeout(CONTROL_DRAIN_TIMEOUT, controller.join_next()).await {
-        Ok(result) => result.and_then(Result::err),
-        Err(_) => {
-            tracing::warn!("node shutdown cutoff did not drain before the deadline");
-            controller.abort_all();
-            controller
-                .join_next()
-                .await
-                .and_then(|result| result.err().filter(|error| !error.is_cancelled()))
-        }
+async fn bound_controller_drain(shutdown: &CancellationToken, controller: impl Future<Output = ()>) {
+    let deadline = async {
+        shutdown.cancelled().await;
+        pulsebeam_runtime::time::sleep(CONTROL_DRAIN_TIMEOUT).await;
+    };
+    pulsebeam_runtime::select! {
+        biased;
+        _ = deadline => tracing::warn!("node shutdown cutoff did not drain before the deadline"),
+        _ = controller => {},
     }
 }
 
@@ -1534,6 +1546,7 @@ async fn run_sim_enrolled_sessions(
 
     loop {
         let (boot, control) = pulsebeam_runtime::select! {
+            biased;
             _ = shutdown.cancelled() => return Ok(()),
             session = sessions.recv() => match session {
                 Some(session) => session,
@@ -1549,8 +1562,13 @@ async fn run_sim_enrolled_sessions(
             control,
         };
         pulsebeam_runtime::select! {
+            biased;
             _ = shutdown.cancelled() => return Ok(()),
-            result = sender.send(candidate) => result.context("simulated regional admission closed")?,
+            result = sender.send(candidate) => {
+                if result.is_err() && !shutdown.is_cancelled() {
+                    anyhow::bail!("simulated regional admission closed");
+                }
+            }
         }
     }
 }
@@ -2091,13 +2109,29 @@ mod tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn shutdown_deadline_joins_an_unresponsive_controller() {
+    async fn shutdown_deadline_retires_an_unresponsive_controller_without_closing_shard_events() {
+        let shutdown = CancellationToken::new();
+        let (tx, mut rx) = mailbox::bounded(NonZeroUsize::MIN);
         let mut controller = JoinSet::new();
-        controller.spawn(std::future::pending());
+        let stop = shutdown.clone();
+        controller.spawn(async move {
+            bound_controller_drain(&stop, async {
+                rx.recv().await;
+            })
+            .await;
+            rx
+        });
         let started = pulsebeam_runtime::time::Instant::now();
-        assert!(finish_controller(&mut controller).await.is_none());
+        shutdown.cancel();
+        let receiver = controller.join_next().await.unwrap().unwrap();
         assert!(started.elapsed() >= CONTROL_DRAIN_TIMEOUT);
         assert!(controller.is_empty());
+        assert!(tx.try_send(()).is_ok());
+        drop(receiver);
+        assert!(matches!(
+            tx.try_send(()),
+            Err(mailbox::TrySendError::Closed(()))
+        ));
     }
 
     #[test]

@@ -479,7 +479,7 @@ impl FabricRuntime {
     pub(crate) async fn run_edge(
         mut edge: ControllerActor<'_>,
         command_rx: mailbox::Receiver<ControllerCommand>,
-        mut shard_event_rx: mailbox::Receiver<ShardEventMessage>,
+        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
         shutdown: CancellationToken,
     ) {
         let mut poll_interval = time::interval(SHARD_LOAD_POLL_INTERVAL);
@@ -576,14 +576,14 @@ impl FabricRuntime {
                 continue;
             }
 
-            edge.tick(commands.as_mut(), &mut shard_event_rx, maintenance_due);
+            edge.tick(commands.as_mut(), shard_event_rx, maintenance_due);
         }
     }
 
     pub(crate) async fn run(
         mut self,
         mut command_rx: mailbox::Receiver<ControllerCommand>,
-        mut shard_event_rx: mailbox::Receiver<ShardEventMessage>,
+        shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
         shutdown: CancellationToken,
     ) {
         let mut interval = time::interval(SHARD_LOAD_POLL_INTERVAL);

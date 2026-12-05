@@ -160,6 +160,33 @@ pub(crate) struct FlowRoute {
     pub remote: SocketAddr,
 }
 
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "the socket and RTC owner arbitrate promotion once per TCP admission"
+)]
+struct AdoptionGate {
+    stop: CancellationToken,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AdoptionGate {
+    #[allow(clippy::disallowed_types, reason = "one allocation per TCP adoption")]
+    fn new(stop: CancellationToken) -> Self {
+        Self {
+            stop,
+            claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    // Exactly one of socket cutoff and RTC promotion can claim the pending flow.
+    fn try_claim(&self) -> bool {
+        !self
+            .claimed
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TcpFlow {
     pub route: FlowRoute,
@@ -167,6 +194,7 @@ pub(crate) struct TcpFlow {
     cancel: CancellationToken,
     retired: CancellationToken,
     max_frame_bytes: usize,
+    adoption: Option<AdoptionGate>,
 }
 
 pub(crate) struct PreparedTcpWrite {
@@ -261,6 +289,12 @@ impl TcpFlow {
             retired: self.retired.clone(),
         }
     }
+    pub(crate) fn claim_admission(&mut self) -> bool {
+        self.adoption.take().is_none_or(|gate| {
+            !gate.stop.is_cancelled() && gate.try_claim() && !gate.stop.is_cancelled()
+        })
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         !self.cancel.is_cancelled() && !self.outbound.is_closed()
     }
@@ -343,6 +377,7 @@ pub(crate) fn fixture(
             cancel: CancellationToken::new(),
             retired: CancellationToken::new(),
             max_frame_bytes: usize::from(u16::MAX),
+            adoption: None,
         },
         receiver,
     )
@@ -481,7 +516,15 @@ impl Service {
                 let bound = listener.local_addr()?;
                 Ok((
                     bound,
-                    accept_loop(listener, advertised, routing, limits, frames, stop_admissions, stop),
+                    accept_loop(
+                        listener,
+                        advertised,
+                        routing,
+                        limits,
+                        frames,
+                        stop_admissions,
+                        stop,
+                    ),
                 ))
             })
             .await?;
@@ -572,12 +615,13 @@ async fn accept_loop(
                 let advertised = advertised.clone();
                 let routing = routing.clone();
                 let stop = shutdown.clone();
+                let stop_admissions = stop_admissions.clone();
                 connections.spawn(async move {
                     let mut terminal = None;
                     // This scope releases all I/O and socket admission before waiting for the terminal inbox slot.
                     {
                         let _pending = pending_permit;
-                        if let Err(error) = flow(stream, remote, id, &advertised, routing, &limits, frames, active, _pending, &stop, &mut terminal).await {
+                        if let Err(error) = flow(stream, remote, id, &advertised, routing, &limits, frames, active, _pending, stop_admissions, &stop, &mut terminal).await {
                             metrics::counter!("ice_tcp_flow_close", "reason" => "io_or_policy").increment(1);
                             tracing::debug!(?error, %remote, "ICE-TCP flow closed");
                         }
@@ -616,6 +660,7 @@ async fn flow(
     frames: FrameBudget,
     active: std::sync::Arc<Semaphore>,
     pending: AdmissionPermit,
+    stop_admissions: CancellationToken,
     shutdown: &CancellationToken,
     terminal: &mut Option<TerminalFlow>,
 ) -> io::Result<()> {
@@ -632,17 +677,25 @@ async fn flow(
     let (mut reader, writer) = tcp::split(stream, limits.max_frame_bytes)?;
     let cancel = shutdown.child_token();
     let handshake = async {
-        let mut nulls = 0usize;
-        let first = loop {
-            let packet = reader.recv().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
-            if !packet.is_empty() {
-                break packet;
-            }
-            nulls = nulls.saturating_add(1);
-            if nulls > 8 {
-                return Err(io::Error::other("too many pre-auth null frames"));
+        let first_stun = async {
+            let mut nulls = 0usize;
+            loop {
+                let packet = reader.recv().await?.ok_or(io::ErrorKind::UnexpectedEof)?;
+                if !packet.is_empty() {
+                    return Ok(packet);
+                }
+                nulls = nulls.saturating_add(1);
+                if nulls > 8 {
+                    return Err(io::Error::other("too many pre-auth null frames"));
+                }
             }
         };
+        let first = pulsebeam_runtime::select! {
+            biased;
+            _ = stop_admissions.cancelled() => return Ok(None),
+            result = first_stun => result?,
+        };
+        let admission = AdoptionGate::new(stop_admissions);
         let received_at = ReceiveTime::now();
         let candidate = routing
             .candidate(&first)
@@ -674,6 +727,7 @@ async fn flow(
             cancel: cancel.clone(),
             retired: retired.clone(),
             max_frame_bytes: limits.max_frame_bytes,
+            adoption: Some(admission.clone()),
         };
         let first_stun = frames.packet(route, &first, received_at)?;
         sender
@@ -688,17 +742,31 @@ async fn flow(
             terminal: close,
             completions: Vec::new(),
         });
-        if !adopted.await.unwrap_or(false) {
+        let mut adopted = adopted;
+        let result = pulsebeam_runtime::select! {
+            biased;
+            _ = admission.stop.cancelled() => {
+                if admission.try_claim() {
+                    return Ok(None);
+                }
+                // The RTC owner claimed promotion; honor its reply even during drain.
+                adopted.await
+            }
+            result = &mut adopted => result,
+        };
+        if !result.unwrap_or(false) {
             return Err(io::Error::other("ICE-TCP adoption rejected"));
         }
-        Ok((route, sender, outgoing, active))
+        Ok(Some((route, sender, outgoing, active)))
     };
     let adopted = pulsebeam_runtime::select! {
         biased;
         _ = shutdown.cancelled() => return Ok(()),
         result = time::timeout(limits.first_stun_timeout, handshake) => result??,
     };
-    let (route, sender, outgoing, _active) = adopted;
+    let Some((route, sender, outgoing, _active)) = adopted else {
+        return Ok(());
+    };
     let read = async move {
         let mut nulls = 0usize;
         loop {

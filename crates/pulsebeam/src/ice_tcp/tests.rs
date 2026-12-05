@@ -25,6 +25,13 @@ fn host() -> IpAddr {
 }
 
 async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
+    start_with_admission(limits, CancellationToken::new()).await
+}
+
+async fn start_with_admission(
+    limits: Limits,
+    stop: CancellationToken,
+) -> (Service, SocketAddr, Inbox) {
     let aliases = IceAliases::new();
     let mut writer = IceAliasWriter::new(aliases.clone());
     let ports: Vec<_> = (1..=2)
@@ -51,12 +58,65 @@ async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
         limits,
         1,
         None,
-        CancellationToken::new(),
+        stop,
         CancellationToken::new(),
     )
     .await
     .unwrap();
     (service, bound, inbox)
+}
+
+#[test]
+fn admission_shutdown_closes_pending_sockets_but_preserves_claimed_writer() {
+    pulsebeam_runtime::testing::run_local(host(), async {
+        let stop = CancellationToken::new();
+        let limits = Limits {
+            first_stun_timeout: Duration::from_secs(30),
+            ..Limits::default()
+        };
+        let (service, bound, mut inbox) = start_with_admission(limits, stop.clone()).await;
+        let connect = async || {
+            let client = TcpStream::connect(bound).await.unwrap();
+            tcp::split(client, 1500).unwrap()
+        };
+        let (mut pending, _pending_write) = connect().await;
+        let (mut queued, mut queued_write) = connect().await;
+        queued_write.send(&stun(address(1))).await.unwrap();
+        let Some(TcpIngress::Adopt {
+            flow: mut queued_flow,
+            reply: queued_reply,
+            ..
+        }) = inbox.receiver.recv().await
+        else {
+            panic!("missing queued adoption");
+        };
+        let (mut adopted, mut adopted_write) = connect().await;
+        adopted_write.send(&stun(address(1))).await.unwrap();
+        let Some(TcpIngress::Adopt {
+            mut flow, reply, ..
+        }) = inbox.receiver.recv().await
+        else {
+            panic!("missing adoption");
+        };
+        assert!(flow.claim_admission());
+        stop.cancel();
+        assert!(!queued_flow.claim_admission());
+        time::timeout(Duration::from_secs(1), async {
+            assert!(pending.recv().await.unwrap().is_none());
+            assert!(queued.recv().await.unwrap().is_none());
+        })
+        .await
+        .expect("pending sockets must close without waiting for first STUN or adoption reply");
+        drop(queued_reply);
+        reply.send(true).unwrap();
+        assert!(flow.try_send(b"drain"));
+        let payload = time::timeout(Duration::from_secs(1), adopted.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.as_deref(), Some(b"drain".as_slice()));
+        service.finish().await.unwrap();
+    });
 }
 
 #[test]

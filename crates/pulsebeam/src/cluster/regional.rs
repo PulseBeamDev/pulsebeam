@@ -126,19 +126,34 @@ enum Handshake {
 #[derive(Clone)]
 enum Sessions {
     Exact(mpsc::Sender<PeerControl>),
-    Boot(mpsc::Sender<BootSession>),
+    Boot {
+        candidates: mpsc::Sender<BootSession>,
+        stop_admissions: CancellationToken,
+    },
 }
 
 enum SessionSlot {
     Exact(mpsc::OwnedPermit<PeerControl>),
-    Boot(mpsc::OwnedPermit<BootSession>),
+    Boot {
+        slot: mpsc::OwnedPermit<BootSession>,
+        stop_admissions: CancellationToken,
+    },
 }
 
 impl Sessions {
     async fn closed(&self) {
         match self {
             Self::Exact(sessions) => sessions.closed().await,
-            Self::Boot(sessions) => sessions.closed().await,
+            Self::Boot { candidates, .. } => candidates.closed().await,
+        }
+    }
+
+    async fn admissions_stopped(&self) {
+        match self {
+            Self::Exact(_) => std::future::pending().await,
+            Self::Boot {
+                stop_admissions, ..
+            } => stop_admissions.cancelled().await,
         }
     }
 
@@ -150,23 +165,52 @@ impl Sessions {
                 .try_reserve_owned()
                 .map(SessionSlot::Exact)
                 .map_err(|_| unavailable()),
-            Self::Boot(sessions) => sessions
+            Self::Boot {
+                candidates,
+                stop_admissions,
+            } if !stop_admissions.is_cancelled() => candidates
                 .clone()
                 .try_reserve_owned()
-                .map(SessionSlot::Boot)
+                .map(|slot| SessionSlot::Boot {
+                    slot,
+                    stop_admissions: stop_admissions.clone(),
+                })
                 .map_err(|_| unavailable()),
+            Self::Boot { .. } => Err(admissions_closed()),
         }
     }
 }
 
+fn admissions_closed() -> Status {
+    Status::unavailable("regional boot admission is closed")
+}
+
 impl SessionSlot {
+    async fn admissions_stopped(&self) {
+        match self {
+            Self::Exact(_) => std::future::pending().await,
+            Self::Boot {
+                stop_admissions, ..
+            } => stop_admissions.cancelled().await,
+        }
+    }
+
     fn publish(self, binding: Option<boot::Binding>) -> Result<StreamControl, Status> {
         let (control, stream) = StreamControl::new_authenticated(FRAME_LIMIT);
         match (self, binding) {
             (Self::Exact(slot), None) => {
                 slot.send(control);
             }
-            (Self::Boot(slot), Some(binding)) => {
+            (
+                Self::Boot {
+                    slot,
+                    stop_admissions,
+                },
+                Some(binding),
+            ) => {
+                if stop_admissions.is_cancelled() {
+                    return Err(admissions_closed());
+                }
                 slot.send(BootSession {
                     peer: binding.peer,
                     media_leaf: binding.media_leaf,
@@ -395,11 +439,19 @@ impl Adjacency {
     pub(crate) async fn run_boot(
         self,
         origin: Instant,
-        sessions: mpsc::Sender<BootSession>,
+        candidates: mpsc::Sender<BootSession>,
+        stop_admissions: CancellationToken,
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
-        self.run_adjacency(origin, Sessions::Boot(sessions), shutdown)
-            .await
+        self.run_adjacency(
+            origin,
+            Sessions::Boot {
+                candidates,
+                stop_admissions,
+            },
+            shutdown,
+        )
+        .await
     }
 
     async fn run_adjacency(
@@ -549,7 +601,9 @@ impl NeighborDialer {
                 tracing::debug!(%error, "regional control connection closed");
             }
             pulsebeam_runtime::select! {
+                biased;
                 _ = shutdown.cancelled() => break,
+                _ = sessions.admissions_stopped() => break,
                 _ = sessions.closed() => break,
                 _ = pulsebeam_runtime::time::sleep(RECONNECT_DELAY) => {},
             }
@@ -616,8 +670,10 @@ impl NeighborDialer {
             }
         };
         let (rx, binding) = pulsebeam_runtime::select! {
-            result = pulsebeam_runtime::time::timeout(HANDSHAKE_TIMEOUT, open) => result??,
+            biased;
             _ = shutdown.cancelled() => return Ok(()),
+            _ = sessions.admissions_stopped() => return Ok(()),
+            result = pulsebeam_runtime::time::timeout(HANDSHAKE_TIMEOUT, open) => result??,
         };
         let stream = sessions.reserve()?.publish(binding)?;
         drive(stream, rx, &tx, std::convert::identity, origin, shutdown).await?;
@@ -716,10 +772,12 @@ impl NeighborControl for Service {
             let status = async {
                 let peer = if let Some(confirmation) = confirmation {
                     let frame = pulsebeam_runtime::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = slot.admissions_stopped() => return Err(admissions_closed()),
                         result = pulsebeam_runtime::time::timeout(HANDSHAKE_TIMEOUT, rx.message()) => {
                             result.map_err(|_| Status::deadline_exceeded("regional boot confirmation timed out"))??
                         }
-                        _ = shutdown.cancelled() => return Ok(()),
                     }.ok_or_else(reject_boot)?;
                     Some(confirmation.finish(&frame.payload).ok_or_else(reject_boot)?)
                 } else { None };
@@ -1182,11 +1240,15 @@ mod tests {
                 panic!("expected IPv6 listener");
             };
             let stop = CancellationToken::new();
+            let stop_admissions = CancellationToken::new();
             let (sessions, mut accepted) = mpsc::channel(1);
             let listener_task = task::spawn(listener.serve_sessions(
                 client_der,
                 origin,
-                Sessions::Boot(sessions),
+                Sessions::Boot {
+                    candidates: sessions,
+                    stop_admissions: stop_admissions.clone(),
+                },
                 stop.clone(),
             ));
             let dial = |handshake| {
@@ -1203,7 +1265,10 @@ mod tests {
                 .unwrap()
             };
             let (sessions, mut connected) = mpsc::channel(1);
-            let sessions = Sessions::Boot(sessions);
+            let sessions = Sessions::Boot {
+                candidates: sessions,
+                stop_admissions: stop_admissions.clone(),
+            };
             for wrong in [
                 Handshake::Exact(client_binding),
                 Handshake::Boot(BootMode {
@@ -1269,13 +1334,34 @@ mod tests {
                 on_dialer.control.try_send(Box::from([5]), live),
                 Err(SendErrorKind::Closed)
             );
+            stop_admissions.cancel();
             assert_eq!(
                 next_on_dialer.control.try_send(Box::from([6]), live),
                 Ok(())
             );
             assert_eq!(next_on_listener.control.recv().await.unwrap().as_ref(), [6]);
-            stop.cancel();
+            drop(next_on_listener.control);
             replacement.await.unwrap().unwrap();
+            // A dialer that has not stopped still cannot publish to this listener.
+            let (candidates, _new_dialer) = mpsc::channel(1);
+            assert!(
+                dialer
+                    .run_sessions(
+                        origin,
+                        &Sessions::Boot {
+                            candidates,
+                            stop_admissions: CancellationToken::new(),
+                        },
+                        stop.clone()
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                accepted.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            stop.cancel();
             listener_task.await.unwrap().unwrap();
         })
         .await

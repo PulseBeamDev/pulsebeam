@@ -446,8 +446,8 @@ impl RtcDriver {
         }
     }
 
-    pub(crate) fn bind_tcp_flow(&mut self, flow: TcpFlow) -> bool {
-        if flow.route.address != self.ingress || !flow.is_open() {
+    pub(crate) fn bind_tcp_flow(&mut self, mut flow: TcpFlow) -> bool {
+        if flow.route.address != self.ingress || !flow.is_open() || !flow.claim_admission() {
             return false;
         }
         let next = flow.route;

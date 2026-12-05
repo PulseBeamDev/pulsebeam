@@ -174,25 +174,35 @@ async fn run(
                 else {
                     continue;
                 };
+                let stop = shutdown.clone();
                 let (next, allowed, proof) = task::spawn_blocking(move || {
-                    let permitted = store.discover(&proof);
+                    let permitted = if stop.is_cancelled() {
+                        Ok(false)
+                    } else {
+                        store.discover(&proof)
+                    };
                     (store, permitted, proof)
                 })
                 .await
                 .context("joining regional discovery persistence")?;
                 store = next;
-                if allowed? {
+                if allowed? && !shutdown.is_cancelled() {
                     slot.send(AdmittedDiscovery(proof));
                 }
                 continue;
             }
         };
-        // Even if the lane closed while queued, remember an authenticated newer
-        // boot. Its predecessor must not become eligible again after a connect flap.
+        // A connection flap does not disqualify an authenticated newer boot.
+        // Stop new writes at shutdown, but let an in-progress commit finish.
         let peer = candidate.peer;
         let pin = candidate.media_leaf;
+        let stop = shutdown.clone();
         let (next, allowed) = task::spawn_blocking(move || {
-            let permitted = store.admit(peer.node, peer.generation, pin);
+            let permitted = if stop.is_cancelled() {
+                Ok(false)
+            } else {
+                store.admit(peer.node, peer.generation, pin)
+            };
             (store, permitted)
         })
         .await
@@ -201,6 +211,7 @@ async fn run(
         if allowed? {
             let proof = AdmittedBoot(candidate);
             pulsebeam_runtime::select! {
+                biased;
                 _ = shutdown.cancelled() => return Ok(()),
                 result = admitted.send(proof) => {
                     if result.is_err() { return Ok(()); }
@@ -354,15 +365,19 @@ mod tests {
             epoch,
             roster: [7; 32],
         };
-        let discovered = Member {
-            node: routed,
-            generation: NonZeroU64::new(8).unwrap(),
+        let announcement = |generation| {
+            let origin = Member {
+                node: routed,
+                generation: NonZeroU64::new(generation).unwrap(),
+            };
+            let frame = Announcement::encode(scope, origin, 2000, &key);
+            Announcement::decode(&frame)
+                .unwrap()
+                .verify(scope, key.public_key(), 2000)
+                .unwrap()
         };
-        let frame = Announcement::encode(scope, discovered, 2000, &key);
-        let proof = Announcement::decode(&frame)
-            .unwrap()
-            .verify(scope, key.public_key(), 2000)
-            .unwrap();
+        let proof = announcement(8);
+        let discovered = proof.origin;
         assert!(port.candidates.send(proof).await.is_ok());
         assert_eq!(
             port.admitted.recv().await.unwrap().into_boot().origin,
@@ -389,5 +404,32 @@ mod tests {
         assert_eq!(accepted_pin, [5; 32]);
         broker.await.unwrap().unwrap();
         assert!(accepted.recv().await.is_none());
+
+        // Both sources already have newer boots queued when admission stops.
+        let store = Store::open(dir.path(), &identity, epoch).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let (admitted, mut accepted) = mpsc::channel(1);
+        let (discovery, mut port) = DiscoveryBroker::channel(1);
+        let (newer, _stream) = candidate(6, 6);
+        assert!(tx.try_send(newer).is_ok());
+        assert!(port.candidates.try_send(announcement(9)).is_ok());
+        let stop = CancellationToken::new();
+        stop.cancel();
+        run(store, rx, admitted, Some(discovery), stop)
+            .await
+            .unwrap();
+        assert!(accepted.recv().await.is_none());
+        assert!(port.admitted.recv().await.is_none());
+        let mut reopened = Store::open(dir.path(), &identity, epoch).unwrap();
+        assert!(
+            reopened
+                .admit(
+                    node,
+                    NonZeroU64::new(5).unwrap(),
+                    PeerFingerprint::from_bytes([5; 32])
+                )
+                .unwrap()
+        );
+        assert!(reopened.discover(&announcement(8)).unwrap());
     }
 }

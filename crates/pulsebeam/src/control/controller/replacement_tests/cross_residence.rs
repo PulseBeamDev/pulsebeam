@@ -359,7 +359,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
 
             let capacity = NonZeroUsize::new(4).unwrap();
             let (commands, command_rx) = mailbox::bounded(capacity);
-            let (_events, event_rx) = mailbox::bounded(capacity);
+            let (events, mut event_rx) = mailbox::bounded(capacity);
             let (reply, mut response) = oneshot::channel();
             let probe = |reply| ControllerCommand::InspectMediaProtection {
                 room,
@@ -371,7 +371,7 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             let mut controller = std::pin::pin!(FabricRuntime::run_edge(
                 actor,
                 command_rx,
-                event_rx,
+                &mut event_rx,
                 shutdown.clone(),
             ));
             shutdown.cancel();
@@ -396,6 +396,18 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 .await
                 .unwrap();
             assert_eq!(cores[1].participant_count(), 0);
+            assert!(
+                events
+                    .try_send((
+                        ShardId::new(1),
+                        ShardEvent::ParticipantClosed {
+                            participant,
+                            connection_id: successor,
+                        }
+                    ))
+                    .is_ok(),
+                "late worker events must not observe a closed mailbox after drain"
+            );
             service.finish().await.unwrap();
         },
     );
