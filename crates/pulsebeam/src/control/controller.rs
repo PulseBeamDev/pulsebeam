@@ -540,10 +540,18 @@ struct NativeDeletionCompletion {
     ownership: Option<cutoff::Completion>,
 }
 
+enum MaterializationRequest {
+    Rtc(ShardCommand),
+    Quic(
+        crate::native_quic::owner::InstallPort,
+        Box<crate::native_quic::owner::Install>,
+    ),
+}
+
 struct PendingMaterialization {
     native: Option<StateProtocolHandler>,
     shard: ShardId,
-    command: Option<ShardCommand>,
+    request: Option<MaterializationRequest>,
     ack: Option<oneshot::Receiver<bool>>,
     participant: ParticipantId,
     claim: ownership::ClaimRank,
@@ -1980,27 +1988,23 @@ impl<'fabric> ControllerActor<'fabric> {
         pending: &PendingMaterialization,
         newly_queued: bool,
     ) -> Result<Option<transport_retirement::Submission>, ControllerError> {
-        let matches_identity = match pending.command.as_ref() {
-            Some(ShardCommand::MaterializeParticipant {
-                transport, config, ..
-            }) => {
+        let matches_identity = match pending.request.as_ref() {
+            Some(MaterializationRequest::Rtc(ShardCommand::MaterializeParticipant {
+                transport,
+                config,
+                ..
+            })) => {
                 *transport == pending.transport
                     && config.connection_id == pending.connection_id()
                     && config.participant_id == pending.participant
                     && config.scope == pending.scope
                     && config.profile == pending.profile
             }
-            Some(ShardCommand::MaterializeQuic {
-                connection,
-                participant,
-                transport,
-                scope,
-                ..
-            }) => {
-                *transport == pending.transport
-                    && *connection == pending.connection_id()
-                    && *participant == pending.participant
-                    && *scope == pending.scope
+            Some(MaterializationRequest::Quic(_, install)) => {
+                install.transport == pending.transport
+                    && install.connection == pending.connection_id()
+                    && install.participant == pending.participant
+                    && install.scope == pending.scope
             }
             _ => false,
         };
@@ -2024,7 +2028,7 @@ impl<'fabric> ControllerActor<'fabric> {
         if pending.endpoint().is_some_and(|endpoint| {
             self.rtc_settlements.contains_key(&endpoint)
                 || self.materializations.iter().any(|work| {
-                    (newly_queued || work.pending.command.is_none())
+                    (newly_queued || work.pending.request.is_none())
                         && work.pending.endpoint() == Some(endpoint)
                 })
         }) {
@@ -2070,10 +2074,10 @@ impl<'fabric> ControllerActor<'fabric> {
         mut pending: PendingMaterialization,
         cutoffs: MaterializationCutoffs,
     ) {
-        let Some(command) = pending.command.take() else {
+        let Some(request) = pending.request.take() else {
             pulsebeam_runtime::fatal!("cannot locally discard an issued materialization");
         };
-        drop(command);
+        drop(request);
         if let Some(owned) = pending.owned.take() {
             self.ownership.cancel_bound(
                 &owned.ticket,
@@ -2092,10 +2096,7 @@ impl<'fabric> ControllerActor<'fabric> {
         pending: &PendingMaterialization,
         submission: &transport_retirement::Submission,
     ) -> Option<RtcPredecessorBarrier> {
-        if !matches!(
-            pending.command,
-            Some(ShardCommand::MaterializeParticipant { .. })
-        ) {
+        if !matches!(pending.request, Some(MaterializationRequest::Rtc(_))) {
             return None;
         }
         Some(RtcPredecessorBarrier {
@@ -2111,34 +2112,41 @@ impl<'fabric> ControllerActor<'fabric> {
         pending: &mut PendingMaterialization,
         defer_rtc: bool,
     ) -> Option<RtcInstall> {
-        let Some(mut command) = pending.command.take() else {
-            pulsebeam_runtime::fatal!("materialization must retain its shard command");
+        let Some(request) = pending.request.take() else {
+            pulsebeam_runtime::fatal!("materialization must retain its install request");
         };
-        let association = match &command {
-            ShardCommand::MaterializeQuic { association, .. } => Some(association.get()),
-            _ => None,
+        let association = match &request {
+            MaterializationRequest::Quic(_, install) => Some(install.association.get()),
+            MaterializationRequest::Rtc(_) => None,
         };
         tracing::trace!(target: log::ADMISSION_REFINEMENT,
             event = "submitted", candidate = %pending.connection_id(), association,
             shard = pending.shard.index(), transport = %pending.transport,
             sequence = pending.owned.as_ref().map(|owned| owned.ticket.sequence().get()));
-        let mut rtc_install = None;
-        if let ShardCommand::MaterializeParticipant {
-            defer_install,
-            installed,
-            ..
-        } = &mut command
-        {
-            *defer_install = defer_rtc;
-            let (applied, received) = oneshot::channel();
-            *installed = Some(applied);
-            rtc_install = Some(received);
+        match request {
+            MaterializationRequest::Quic(port, install) => {
+                port.offer(install);
+                None
+            }
+            MaterializationRequest::Rtc(mut command) => {
+                let ShardCommand::MaterializeParticipant {
+                    defer_install,
+                    installed,
+                    ..
+                } = &mut command
+                else {
+                    pulsebeam_runtime::fatal!("invalid RTC install command");
+                };
+                *defer_install = defer_rtc;
+                let (applied, receipt) = oneshot::channel();
+                *installed = Some(applied);
+                self.command_backlog.push_back((pending.shard, command));
+                Some(RtcInstall {
+                    receipt,
+                    applied: None,
+                })
+            }
         }
-        self.command_backlog.push_back((pending.shard, command));
-        rtc_install.map(|receipt| RtcInstall {
-            receipt,
-            applied: None,
-        })
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
@@ -2270,7 +2278,7 @@ impl<'fabric> ControllerActor<'fabric> {
                 }
                 continue;
             }
-            if work.pending.command.is_some() {
+            if work.pending.request.is_some() {
                 let submitted = if work.superseded {
                     Err(ControllerError::Superseded)
                 } else {
@@ -4499,14 +4507,16 @@ impl ControllerActor<'_> {
         Ok(PendingMaterialization {
             native,
             shard,
-            command: Some(ShardCommand::MaterializeParticipant {
-                transport: address,
-                ingress,
-                config: Box::new(config),
-                defer_install: false,
-                ack: ack_tx,
-                installed: None,
-            }),
+            request: Some(MaterializationRequest::Rtc(
+                ShardCommand::MaterializeParticipant {
+                    transport: address,
+                    ingress,
+                    config: Box::new(config),
+                    defer_install: false,
+                    ack: ack_tx,
+                    installed: None,
+                },
+            )),
             ack: Some(ack_rx),
             participant: participant_id,
             claim: ownership::ClaimRank::root(connection_id),
@@ -5337,6 +5347,12 @@ mod replacement_tests {
 
     #[test]
     fn quic_bootstrap_is_exact_and_does_not_charge_connection_capacity() {
+        use crate::native_quic::owner::{AdmissionStep, InstallPort};
+
+        let rendezvous = || {
+            let (sender, resident) = mailbox::bounded(std::num::NonZeroUsize::MIN);
+            (InstallPort::new(&sender), resident)
+        };
         let mut actor_fabric = fixture_fabric(1);
         let (mut actor, mut shards) = actor_with_receivers(&mut actor_fabric, 1);
         actor.set_max_connections(std::num::NonZeroUsize::new(1));
@@ -5463,11 +5479,13 @@ mod replacement_tests {
         );
         assert_eq!(actor.core.registry.connections().count(), 0);
         let (reply, mut result_rx) = oneshot::channel();
+        let (install, mut resident) = rendezvous();
         let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
             shard,
             association: std::num::NonZeroU64::MIN,
             bootstrap: result.bootstrap,
             body: body.clone(),
+            install,
             reply,
         });
         actor.process_admission(command, wall);
@@ -5495,6 +5513,7 @@ mod replacement_tests {
                 association: std::num::NonZeroU64::new(3).unwrap(),
                 bootstrap: spare.bootstrap,
                 body: spare_body.clone(),
+                install: rendezvous().0,
                 reply,
             }),
             wall,
@@ -5515,13 +5534,19 @@ mod replacement_tests {
                 association: std::num::NonZeroU64::new(2).unwrap(),
                 bootstrap: result.bootstrap,
                 body,
+                install: rendezvous().0,
                 reply,
             }),
             wall,
         );
         assert!(matches!(retry.try_recv().unwrap(), Err(Denial::Placement)));
-        let work = actor.materializations.pop_front().unwrap();
-        actor.finish_materialization(work, false);
+        let Ok(AdmissionStep::Install(install)) = resident.try_recv() else {
+            panic!("install was not offered to the redeeming association");
+        };
+        assert_eq!(install.association, std::num::NonZeroU64::MIN);
+        assert_eq!(install.bootstrap, result.bootstrap);
+        drop(install); // Residence disappeared before acknowledging installation.
+        actor.advance_materializations();
         assert!(matches!(
             result_rx.try_recv().unwrap(),
             Err(Denial::Capacity)
@@ -5560,6 +5585,7 @@ mod replacement_tests {
         .encode()
         .unwrap();
         let (reply, mut accepted) = oneshot::channel();
+        let (install, mut resident) = rendezvous();
         let association = std::num::NonZeroU64::new(3).unwrap();
         actor.process_admission(
             AdmissionCommand::redeem_quic(quic_redeem::Command {
@@ -5567,23 +5593,29 @@ mod replacement_tests {
                 association,
                 bootstrap: next.bootstrap,
                 body: attempt.clone(),
+                install,
                 reply,
             }),
             wall,
         );
         actor.flush_command_backlog();
-        // The failed attempt also queued materialization, before its cleanup.
-        let materialized =
-            std::iter::from_fn(|| shard_rx.try_recv().ok()).find_map(|command| match command {
-                ShardCommand::MaterializeQuic {
-                    association: serial,
-                    connection,
-                    ack,
-                    ..
-                } if serial == association => Some((connection, ack)),
-                _ => None,
-            });
-        let (connection, ack) = materialized.unwrap();
+        assert!(
+            shard_rx.try_recv().is_err(),
+            "native install bypasses ShardCommand"
+        );
+        let Ok(AdmissionStep::Install(request)) = resident.try_recv() else {
+            panic!("install was not offered to the new association");
+        };
+        assert_eq!(request.association, association);
+        assert_eq!(request.bootstrap, next.bootstrap);
+        let crate::native_quic::owner::Install {
+            connection, ack, ..
+        } = *request;
+        actor.advance_materializations();
+        assert!(matches!(
+            accepted.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
         assert!(
             actor
                 .core
@@ -5613,6 +5645,7 @@ mod replacement_tests {
                 association: std::num::NonZeroU64::new(4).unwrap(),
                 bootstrap: next.bootstrap,
                 body: attempt,
+                install: rendezvous().0,
                 reply,
             }),
             wall,
@@ -6520,7 +6553,7 @@ mod replacement_tests {
                 pending: PendingMaterialization {
                     native: None,
                     shard,
-                    command: None,
+                    request: None,
                     ack: None,
                     participant,
 
@@ -7475,14 +7508,16 @@ mod replacement_tests {
             pending: PendingMaterialization {
                 native: None,
                 shard: ShardId::new(0),
-                command: Some(ShardCommand::MaterializeParticipant {
-                    transport,
-                    ingress: None,
-                    config: old_config,
-                    defer_install: false,
-                    ack,
-                    installed: None,
-                }),
+                request: Some(MaterializationRequest::Rtc(
+                    ShardCommand::MaterializeParticipant {
+                        transport,
+                        ingress: None,
+                        config: old_config,
+                        defer_install: false,
+                        ack,
+                        installed: None,
+                    },
+                )),
                 ack: Some(received),
                 participant,
 
@@ -10092,7 +10127,7 @@ mod replacement_tests {
         let prepared = |connection_id, transport| PendingMaterialization {
             native: None,
             shard: ShardId::new(0),
-            command: None,
+            request: None,
             ack: None,
             participant: participant_id,
 

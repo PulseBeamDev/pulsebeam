@@ -114,7 +114,7 @@ enum OutputResource {
 
 pub(crate) struct QuicShard {
     starts: mailbox::Receiver<NativeStart>,
-    work: mailbox::Receiver<owner::FabricWork>,
+    work: mailbox::Receiver<owner::FabricRequest>,
     joins: RunnableJoins<ConnectionHandle>,
     links: HashMap<ConnectionHandle, Link>,
     connections: HashMap<ConnectionId, ConnectionHandle>,
@@ -365,7 +365,7 @@ impl Installed {
 impl QuicShard {
     pub fn new(
         starts: mailbox::Receiver<NativeStart>,
-        work: mailbox::Receiver<owner::FabricWork>,
+        work: mailbox::Receiver<owner::FabricRequest>,
     ) -> Self {
         Self {
             starts,
@@ -379,37 +379,51 @@ impl QuicShard {
         }
     }
 
-    pub(super) fn install(
-        &mut self,
-        serial: NonZeroU64,
-        bootstrap: crate::quic_routes::BootstrapId,
-        installed: Installed,
-    ) -> bool {
-        let Some(link) = self.links.get_mut(&serial) else {
-            return false;
-        };
-        if link.binding.bootstrap() != bootstrap
-            || link.identity.is_some()
-            || !link.is_redeeming()
-            || link.retiring
-        {
-            return false;
-        }
-        let identity = InstallIdentity {
-            connection: installed.connection,
-            participant: installed.participant,
-            transport: installed.transport,
-        };
-        if !link.install(installed) {
-            return false;
-        }
-        link.identity = Some(identity);
-        #[cfg(feature = "sim")]
-        if let Some(resident) = link.resident {
-            crate::sim_metrics::residence::admitted(identity.connection, resident);
-        }
-        self.connections.insert(identity.connection, serial);
-        true
+    fn install(&mut self, core: &mut super::core::ShardCore, request: owner::Install) {
+        let owner::Install {
+            association,
+            bootstrap,
+            connection,
+            participant,
+            transport,
+            handoff,
+            grant,
+            scope,
+            ack,
+        } = request;
+        let accepted = !ack.is_closed()
+            && self.links.get_mut(&association).is_some_and(|link| {
+                if transport.shard() != core.shard_id()
+                    || link.binding.bootstrap() != bootstrap
+                    || link.identity.is_some()
+                    || !link.is_redeeming()
+                    || link.retiring
+                    || !core.register_quic_owner(connection, transport, association, grant)
+                {
+                    return false;
+                }
+                let installed = Installed::new(connection, participant, transport, scope, handoff);
+                if !link.install(installed) {
+                    core.retire_quic_owner(connection, transport, association);
+                    return false;
+                }
+                link.identity = Some(InstallIdentity {
+                    connection,
+                    participant,
+                    transport,
+                });
+                #[cfg(feature = "sim")]
+                if let Some(resident) = link.resident {
+                    crate::sim_metrics::residence::admitted(connection, resident);
+                }
+                self.connections.insert(connection, association);
+                true
+            });
+        tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
+            event = "shard_install", candidate = %connection,
+            shard = core.shard_id().index(), %transport, carrier = "quic",
+            association = association.get(), accepted);
+        let _ = ack.send(accepted);
     }
 
     pub fn retire(
@@ -552,7 +566,7 @@ impl QuicShard {
 
     pub fn collect_starts(&mut self) {
         // The listener is pinned to this worker and cannot enqueue another
-        // start until we yield. Adopt every queued start before Edge commands.
+        // start until we yield. Adopt queued starts before servicing resident work.
         for _ in 0..bootstrap::MAX_PRE_ADMISSION {
             let Ok(NativeStart {
                 handle,
@@ -631,7 +645,12 @@ impl QuicShard {
             let Ok(work) = self.work.try_recv() else {
                 break;
             };
-            self.service_fabric(now, events, core, work)?;
+            match work {
+                owner::FabricRequest::Install(install) => self.install(core, *install),
+                owner::FabricRequest::Application(work) => {
+                    self.service_fabric(now, events, core, work)?;
+                }
+            }
         }
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);

@@ -39,26 +39,28 @@ pub(super) fn start(
         pending: PendingMaterialization {
             native: None,
             shard,
-            command: Some(ShardCommand::MaterializeParticipant {
-                transport,
-                ingress: actor.core.ice_ingress(crate::ice_aliases::Target {
-                    address: transport,
-                    connection,
-                }),
-                config: Box::new(crate::participant::ConnectionConfig {
-                    residence: None,
-                    scope: room.into(),
-                    participant_id: participant,
-                    connection_id: connection,
-                    profile,
-                    authorization_expiry: None,
-                    rtc: crate::control::application_only_test_connection(),
-                    resources: crate::control::NegotiatedResources::empty_for_test(),
-                }),
-                defer_install: false,
-                ack,
-                installed: None,
-            }),
+            request: Some(MaterializationRequest::Rtc(
+                ShardCommand::MaterializeParticipant {
+                    transport,
+                    ingress: actor.core.ice_ingress(crate::ice_aliases::Target {
+                        address: transport,
+                        connection,
+                    }),
+                    config: Box::new(crate::participant::ConnectionConfig {
+                        residence: None,
+                        scope: room.into(),
+                        participant_id: participant,
+                        connection_id: connection,
+                        profile,
+                        authorization_expiry: None,
+                        rtc: crate::control::application_only_test_connection(),
+                        resources: crate::control::NegotiatedResources::empty_for_test(),
+                    }),
+                    defer_install: false,
+                    ack,
+                    installed: None,
+                },
+            )),
             ack: Some(received),
             participant,
             claim: ownership::ClaimRank::root(connection),
@@ -346,8 +348,14 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
                 })
                 .unwrap();
             let mut successor_inbox = Inbox::attach(inbox_capacity, vec![successor_port]).await;
-            let held = hold_writer(&mut cores[1], next_address, &alias, listener, &mut successor_inbox)
-                .await;
+            let held = hold_writer(
+                &mut cores[1],
+                next_address,
+                &alias,
+                listener,
+                &mut successor_inbox,
+            )
+            .await;
 
             let capacity = NonZeroUsize::new(4).unwrap();
             let (commands, command_rx) = mailbox::bounded(capacity);
@@ -361,7 +369,10 @@ fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_suc
             };
             commands.try_send(probe(reply)).unwrap();
             let mut controller = std::pin::pin!(FabricRuntime::run_edge(
-                actor, command_rx, event_rx, shutdown.clone(),
+                actor,
+                command_rx,
+                event_rx,
+                shutdown.clone(),
             ));
             shutdown.cancel();
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

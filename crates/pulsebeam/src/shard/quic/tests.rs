@@ -198,7 +198,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         WallAnchor::new(SystemTime::UNIX_EPOCH, now),
         updates,
     );
-    let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
+    let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let mut quic = QuicShard::new(ingress(), requests);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
@@ -217,9 +217,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         revision: 1,
     };
     let (old_control, mut old_handoff) = handoff::pair(old_connection, ready.clone());
-    let (live_control, mut live_handoff) = handoff::pair(live_connection, ready);
     let mut old_wake = old_handoff.take_wakeup().unwrap();
-    let mut live_wake = live_handoff.take_wakeup().unwrap();
     let installation = |connection, transport, endpoint| {
         let mut installed = Installed::new(
             connection,
@@ -236,8 +234,8 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         Box::new(installed)
     };
 
-    // Start at the admitted local state. The socket-level admission and
-    // reconnect are exercised by the mixed native owner witness.
+    // Start with an admitted predecessor, then apply the successor's request
+    // through the Fabric work lane.
     assert!(core.register_quic_owner(old_connection, old_transport, old_serial, grant));
     let mut old_link = Link::attached_for_test(InstallIdentity {
         connection: old_connection,
@@ -254,20 +252,85 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
     );
     old_control.stop_execution();
     core.retire_quic_owner(old_connection, old_transport, old_serial);
-    assert!(core.register_quic_owner(live_connection, live_transport, live_serial, grant));
-    let mut live_link = Link::attached_for_test(InstallIdentity {
-        connection: live_connection,
-        participant,
-        transport: live_transport,
+    let bootstrap = crate::quic_routes::BootstrapId::new(live_serial);
+    let redeeming_link = || {
+        let (activation, resident) = mailbox::bounded(NonZeroUsize::MIN);
+        let redeeming = owner::Redemption::default();
+        redeeming.store(true, std::sync::atomic::Ordering::Release);
+        let channels = owner::Channels {
+            ready: mailbox::bounded(NonZeroUsize::MIN).0,
+            completion: mailbox::bounded(NonZeroUsize::MIN).0,
+            binding: crate::quic_routes::AssociationBinding::new(live_serial, bootstrap).unwrap(),
+            frontier: crate::native_quic::output::OutputFrontier::default(),
+            redeeming,
+            activation,
+        };
+        (
+            Link::from_channels(channels, bootstrap::Admission::fixture()),
+            resident,
+        )
+    };
+    let mut events = VecDeque::new();
+    let mut install = |quic: &mut QuicShard, core: &mut ShardCore, offered_bootstrap| {
+        let (control, endpoint) = handoff::pair(live_connection, ready.clone());
+        let (ack, mut receipt) = oneshot::channel();
+        assert!(
+            work.try_send(owner::FabricRequest::Install(Box::new(owner::Install {
+                association: live_serial,
+                bootstrap: offered_bootstrap,
+                connection: live_connection,
+                participant,
+                transport: live_transport,
+                handoff: Box::new(endpoint),
+                grant,
+                scope,
+                ack,
+            })))
+            .is_ok()
+        );
+        assert!(receipt.try_recv().is_err());
+        quic.poll(now, &mut events, core).unwrap();
+        (receipt.try_recv().unwrap(), control)
+    };
+    let (link, departed) = redeeming_link();
+    quic.links.insert(live_handle, link);
+    drop(departed);
+    assert!(!install(&mut quic, &mut core, bootstrap).0);
+    assert!(
+        core.current_quic_grant(live_connection, live_transport, live_serial)
+            .is_none()
+    );
+    let (link, mut resident) = redeeming_link();
+    quic.links.insert(live_handle, link);
+    assert!(
+        !install(
+            &mut quic,
+            &mut core,
+            crate::quic_routes::BootstrapId::new(old_serial)
+        )
+        .0
+    );
+    assert!(resident.try_recv().is_err());
+    let (accepted, live_control) = install(&mut quic, &mut core, bootstrap);
+    assert!(accepted);
+    let Ok(owner::AdmissionStep::Activate(mut live_wake)) = resident.try_recv() else {
+        panic!("accepted install did not activate the exact resident");
+    };
+    quic.links
+        .get_mut(&live_handle)
+        .unwrap()
+        .installed
+        .as_mut()
+        .unwrap()
+        .renewal = Some(Renewal {
+        request: NonZeroU64::MIN,
+        result: None,
+        staged: false,
     });
-    live_link.installed = Some(installation(live_connection, live_transport, live_handoff));
-    quic.links.insert(live_handle, live_link);
-    quic.connections.insert(live_connection, live_handle);
     assert!(live_control.wake_endpoint());
 
     // A delayed close for the old QUIC handle runs after its route slot has
     // been used again. It emits the old identity and must leave the new owner.
-    let mut events = VecDeque::new();
     quic.closed(old_handle, &mut events, &mut core);
     assert!(
         matches!(events.pop_front(), Some(ShardEvent::ParticipantClosed {

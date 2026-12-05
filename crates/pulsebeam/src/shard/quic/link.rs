@@ -7,7 +7,7 @@ use crate::{
     native_quic::{
         bootstrap::Admission,
         output::OutputFrontier,
-        owner::{Channels, FabricCompletion, Redemption},
+        owner::{AdmissionStep, Channels, FabricCompletion, Redemption},
     },
     quic_routes::AssociationBinding,
 };
@@ -24,7 +24,7 @@ pub(super) struct Link {
     pub admission: Admission,
     redeeming: Redemption,
     pub identity: Option<InstallIdentity>,
-    activation: mailbox::Sender<mailbox::Receiver<()>>,
+    activation: mailbox::Sender<AdmissionStep>,
     pub installed: Option<Box<Installed>>,
     pub retiring: bool,
     pub retirement: Option<oneshot::Sender<()>>,
@@ -95,10 +95,11 @@ impl Link {
 
     pub fn install(&mut self, mut installed: Installed) -> bool {
         if self.installed.is_some()
-            || !installed
-                .handoff
-                .take_wakeup()
-                .is_some_and(|wake| self.activation.try_send(wake).is_ok())
+            || !installed.handoff.take_wakeup().is_some_and(|wake| {
+                self.activation
+                    .try_send(AdmissionStep::Activate(wake))
+                    .is_ok()
+            })
         {
             return false;
         }

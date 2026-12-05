@@ -11,8 +11,9 @@ use pulsebeam_runtime::{sync::oneshot, time::Instant};
 
 use super::{
     AdmissionProjection, AttemptKey, AuthorizationLease, ControllerActor, ControllerError,
-    MaterializationReply, OwnedAdmissionError, OwnedPreparation, ParticipantState,
-    PendingMaterialization, RequiredAction, SignalingProtocol, ownership, quic_placement,
+    MaterializationReply, MaterializationRequest, OwnedAdmissionError, OwnedPreparation,
+    ParticipantState, PendingMaterialization, RequiredAction, SignalingProtocol, ownership,
+    quic_placement,
 };
 use crate::{
     control::{
@@ -22,8 +23,8 @@ use crate::{
     },
     entity::ConnectionScope,
     id::ShardId,
+    native_quic::owner::{Install, InstallPort},
     quic_routes::BootstrapId,
-    shard::worker::ShardCommand,
 };
 
 pub(crate) type Reply = oneshot::Sender<Result<creation::Delivery, Denial>>;
@@ -33,6 +34,7 @@ pub(crate) struct Command {
     pub association: NonZeroU64,
     pub bootstrap: BootstrapId,
     pub body: Vec<u8>,
+    pub install: InstallPort,
     pub reply: Reply,
 }
 
@@ -71,6 +73,7 @@ impl ControllerActor<'_> {
             association,
             bootstrap,
             body,
+            install,
             reply,
         } = command;
         if reply.is_closed() {
@@ -80,7 +83,8 @@ impl ControllerActor<'_> {
             let _ = reply.send(Err(Denial::Capacity));
             return;
         };
-        let result = self.begin_quic_redeem(shard, association, bootstrap, &body, wall_now);
+        let result =
+            self.begin_quic_redeem(shard, association, bootstrap, &body, install, wall_now);
         match result {
             Ok(OwnedPreparation::Start(_, pending)) => {
                 self.start_materialization(RequiredAction::Materialize {
@@ -104,6 +108,7 @@ impl ControllerActor<'_> {
         association: NonZeroU64,
         bootstrap: BootstrapId,
         body: &[u8],
+        install: InstallPort,
         wall_now: SystemTime,
     ) -> Result<OwnedPreparation, Denial> {
         let now = Instant::now();
@@ -171,20 +176,23 @@ impl ControllerActor<'_> {
                 Ok(PendingMaterialization {
                     native: Some(native),
                     shard,
-                    command: Some(ShardCommand::MaterializeQuic {
-                        association,
-                        bootstrap,
-                        connection,
-                        participant: target.participant,
-                        transport,
-                        handoff: Box::new(handoff),
-                        grant: crate::shard::participants::QuicGrant {
-                            revision: authorization.revision(),
-                            expiry: authorization.expiry(),
-                        },
-                        scope: target.scope,
-                        ack: ack_tx,
-                    }),
+                    request: Some(MaterializationRequest::Quic(
+                        install,
+                        Box::new(Install {
+                            association,
+                            bootstrap,
+                            connection,
+                            participant: target.participant,
+                            transport,
+                            handoff: Box::new(handoff),
+                            grant: crate::shard::participants::QuicGrant {
+                                revision: authorization.revision(),
+                                expiry: authorization.expiry(),
+                            },
+                            scope: target.scope,
+                            ack: ack_tx,
+                        }),
+                    )),
                     ack: Some(ack_rx),
                     participant: target.participant,
                     claim: ownership::ClaimRank::root(connection),

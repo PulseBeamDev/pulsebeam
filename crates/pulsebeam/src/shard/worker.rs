@@ -143,17 +143,6 @@ pub(crate) struct RtcPredecessor {
 /// Topology and lifecycle changes are published through `ShardUpdate`.
 #[derive(Debug)]
 pub(crate) enum ShardCommand {
-    MaterializeQuic {
-        association: std::num::NonZeroU64,
-        bootstrap: crate::quic_routes::BootstrapId,
-        connection: crate::entity::ConnectionId,
-        participant: crate::entity::ParticipantId,
-        transport: crate::route::NodeTransportAddress,
-        handoff: Box<crate::control::native::handoff::EndpointHandoff>,
-        grant: super::participants::QuicGrant,
-        scope: crate::entity::ConnectionScope,
-        ack: pulsebeam_runtime::sync::oneshot::Sender<bool>,
-    },
     MaterializeParticipant {
         transport: crate::route::NodeTransportAddress,
         ingress: Option<crate::socket_ingress::SocketAddress>,
@@ -521,49 +510,6 @@ impl ShardWorker {
             };
             commands = commands.saturating_add(1);
             match cmd {
-                ShardCommand::MaterializeQuic {
-                    association,
-                    bootstrap,
-                    connection,
-                    participant,
-                    transport,
-                    handoff,
-                    grant,
-                    scope,
-                    ack,
-                } => {
-                    let installed = super::quic::Installed::new(
-                        connection,
-                        participant,
-                        transport,
-                        scope,
-                        handoff,
-                    );
-                    let accepted = self.quic.as_mut().is_some_and(|quic| {
-                        if transport.shard() != self.shard_id
-                            || !self.core.register_quic_owner(
-                                connection,
-                                transport,
-                                association,
-                                grant,
-                            )
-                        {
-                            return false;
-                        }
-                        if quic.install(association, bootstrap, installed) {
-                            true
-                        } else {
-                            self.core
-                                .retire_quic_owner(connection, transport, association);
-                            false
-                        }
-                    });
-                    tracing::trace!(target: crate::log::ADMISSION_REFINEMENT,
-                        event = "shard_install", candidate = %connection,
-                        shard = self.shard_id.index(), %transport, carrier = "quic",
-                        association = association.get(), accepted);
-                    let _ = ack.send(accepted);
-                }
                 ShardCommand::PublicationCutoffResult {
                     connection_id,
                     reference,

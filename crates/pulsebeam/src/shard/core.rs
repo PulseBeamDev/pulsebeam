@@ -777,6 +777,10 @@ impl ShardCore {
         }
     }
 
+    pub(super) fn shard_id(&self) -> crate::id::ShardId {
+        self.execution.shard_id
+    }
+
     pub(super) fn register_quic_owner(
         &mut self,
         connection: crate::entity::ConnectionId,
@@ -7277,10 +7281,6 @@ impl ShardExecution {
 
     pub(crate) fn on_command(&mut self, cmd: ShardCommand) -> Option<()> {
         match cmd {
-            ShardCommand::MaterializeQuic { ack, .. } => {
-                // QUIC materialization belongs to the shard worker's ingress owner.
-                let _ = ack.send(false);
-            }
             ShardCommand::MaterializeParticipant {
                 transport,
                 ingress,

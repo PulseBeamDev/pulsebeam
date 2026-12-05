@@ -19,7 +19,7 @@ use pulsebeam_runtime::{
 use crate::{
     control::controller::ControllerCommand,
     id::ShardId,
-    native_quic::owner::{Channels, FabricWork, Owner},
+    native_quic::owner::{Channels, FabricRequest, Owner},
     participant::batcher::Handoff,
     shard::quic::OutputAuthority,
     socket_ingress::{SocketAddress, SocketInput},
@@ -90,7 +90,7 @@ pub(crate) struct Residents {
     pub(crate) registrar: RunnableRegistrar,
     pub(crate) writer: UdpWritePort<Handoff>,
     pub(crate) controller: mailbox::Sender<ControllerCommand>,
-    pub(crate) fabric: mailbox::Sender<FabricWork>,
+    pub(crate) fabric: mailbox::Sender<FabricRequest>,
 }
 
 impl Residents {

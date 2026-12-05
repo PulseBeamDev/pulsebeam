@@ -23,6 +23,7 @@ use crate::{
         api::creation::Delivery,
         controller::{AdmissionCommand, ControllerCommand, quic_redeem},
     },
+    entity::{ConnectionId, ConnectionScope, ParticipantId},
     id::ShardId,
     native_quic::{
         authority::WireAuthority,
@@ -31,7 +32,9 @@ use crate::{
         stream::{self, Progress, Stream},
     },
     participant::batcher::Handoff,
-    quic_routes::AssociationBinding,
+    quic_routes::{AssociationBinding, BootstrapId},
+    route::NodeTransportAddress,
+    shard::participants::QuicGrant,
     socket_ingress::SocketInput,
 };
 
@@ -50,6 +53,48 @@ type Reply = oneshot::Receiver<Result<Delivery, Denial>>;
     reason = "per-association redemption gate shared with the installation path, written by the resident only at admission"
 )]
 pub(crate) type Redemption = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+pub(crate) struct Install {
+    pub association: ConnectionHandle,
+    pub bootstrap: BootstrapId,
+    pub connection: ConnectionId,
+    pub participant: ParticipantId,
+    pub transport: NodeTransportAddress,
+    pub handoff: Box<crate::control::native::handoff::EndpointHandoff>,
+    pub grant: QuicGrant,
+    pub scope: ConnectionScope,
+    pub ack: oneshot::Sender<bool>,
+}
+
+// Authentication arrives on this association's existing activation slot.
+// The resident consumes Install before Fabric can send Activate.
+pub(crate) enum AdmissionStep {
+    Install(Box<Install>),
+    Activate(mailbox::Receiver<()>),
+}
+
+#[derive(Clone)]
+pub(crate) struct InstallPort(mailbox::Sender<AdmissionStep>);
+
+impl InstallPort {
+    pub fn new(activation: &mailbox::Sender<AdmissionStep>) -> Self {
+        Self(activation.clone())
+    }
+
+    pub fn offer(self, install: Box<Install>) {
+        // On failure, dropping Install closes the unanswered receipt.
+        let _ = self.0.try_send(AdmissionStep::Install(install));
+    }
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Install is boxed; application work uses the existing inline queue slot without a per-turn allocation"
+)]
+pub(crate) enum FabricRequest {
+    Install(Box<Install>),
+    Application(FabricWork),
+}
 
 pub(crate) struct TransportStatus {
     pub application_ready: bool,
@@ -90,11 +135,12 @@ pub(crate) struct Channels {
     pub binding: AssociationBinding,
     pub frontier: OutputFrontier,
     pub redeeming: Redemption,
-    pub activation: mailbox::Sender<mailbox::Receiver<()>>,
+    pub activation: mailbox::Sender<AdmissionStep>,
 }
 
 pub(crate) struct Owner {
-    activation: mailbox::Receiver<mailbox::Receiver<()>>,
+    activation: mailbox::Receiver<AdmissionStep>,
+    install: Option<InstallPort>,
     signaling_ready: Option<mailbox::Receiver<()>>,
     handle: ConnectionHandle,
     aliases: Aliases,
@@ -104,7 +150,7 @@ pub(crate) struct Owner {
     ingress: IngressInbox<SocketInput>,
     ready: mailbox::Receiver<()>,
     completed: mailbox::Receiver<FabricCompletion>,
-    fabric: mailbox::Sender<FabricWork>,
+    fabric: mailbox::Sender<FabricRequest>,
     port: Box<Association>,
     active: bool,
     awaiting_fabric: bool,
@@ -127,7 +173,7 @@ pub(crate) struct Owner {
 impl Owner {
     pub fn pair(
         Started(handle, aliases, port): Started<OutputAuthority>,
-        fabric: mailbox::Sender<FabricWork>,
+        fabric: mailbox::Sender<FabricRequest>,
         ingress: IngressInbox<SocketInput>,
         writer: UdpWritePort<Handoff>,
         home: ShardId,
@@ -136,6 +182,7 @@ impl Owner {
         let (wake, ready) = mailbox::bounded(NonZeroUsize::MIN);
         let (completion, completed) = mailbox::bounded(NonZeroUsize::MIN);
         let (activate, activation) = mailbox::bounded(NonZeroUsize::MIN);
+        let install = InstallPort::new(&activate);
         let binding = aliases.binding().clone();
         let redeeming = Redemption::default();
         let frontier = OutputFrontier::default();
@@ -150,6 +197,7 @@ impl Owner {
             },
             Self {
                 activation,
+                install: Some(install),
                 signaling_ready: None,
                 handle,
                 aliases,
@@ -356,6 +404,7 @@ impl RunnableService for Owner {
         if let Some(response) = response {
             self.response = Some(response);
         }
+        let mut install = None;
         let control_work = if let Some(ready) = &mut self.signaling_ready {
             let ready = pin!(ready.recv()).poll(cx);
             match ready {
@@ -368,7 +417,11 @@ impl RunnableService for Owner {
             }
         } else if !self.active {
             match pin!(self.activation.recv()).poll(cx) {
-                Poll::Ready(Some(ready)) => {
+                Poll::Ready(Some(AdmissionStep::Install(request))) => {
+                    install = Some(request);
+                    true
+                }
+                Poll::Ready(Some(AdmissionStep::Activate(ready))) => {
                     self.signaling_ready = Some(ready);
                     self.active = true;
                     true
@@ -417,9 +470,26 @@ impl RunnableService for Owner {
             _ => false,
         };
         port.tick(transport_now);
+        if let Some(install) = install
+            && !port.is_closing()
+            && self.reply.is_some()
+            && install.association == self.handle
+            && install.bootstrap == self.aliases.binding().bootstrap()
+            && install.transport.shard() == self.home
+        {
+            // A rejected enqueue drops the install receipt; the controller
+            // settles the reservation and replies with a denial.
+            let _ = self.fabric.try_send(FabricRequest::Install(install));
+        }
+        if port.is_closing() && !self.active {
+            self.redeeming.store(false, Ordering::Release);
+        }
         if !port.is_closing() {
             match port.take_admit(transport_now) {
                 Ok(Some(body)) => {
+                    let Some(install) = self.install.take() else {
+                        return Poll::Ready(Err(io::Error::other("repeated QUIC redemption")));
+                    };
                     let (reply, receipt) = oneshot::channel();
                     self.redeeming.store(true, Ordering::Release);
                     let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
@@ -427,6 +497,7 @@ impl RunnableService for Owner {
                         association: self.handle,
                         bootstrap: self.aliases.binding().bootstrap(),
                         body,
+                        install,
                         reply,
                     });
                     if self.controller.try_send(command.into()).is_ok() {
@@ -530,7 +601,7 @@ impl RunnableService for Owner {
                 applied: self.applied.take(),
             },
         };
-        match self.fabric.try_send(work) {
+        match self.fabric.try_send(FabricRequest::Application(work)) {
             Ok(()) => {
                 self.awaiting_fabric = true;
                 io.yield_after_tick(cx);

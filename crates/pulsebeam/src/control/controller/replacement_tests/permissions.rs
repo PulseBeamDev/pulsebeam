@@ -239,7 +239,9 @@ async fn whip_checks_all_canonical_publications_before_materialization_and_retai
     let pending = actor
         .begin_create_participant(state(lease), publishing_offer())
         .unwrap();
-    let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {
+    let Some(MaterializationRequest::Rtc(ShardCommand::MaterializeParticipant { config, .. })) =
+        pending.request.as_ref()
+    else {
         panic!("authorized materialization")
     };
     assert_eq!(config.resources.media_sections().len(), 2);
@@ -406,7 +408,9 @@ async fn whep_authorizes_the_complete_roomless_selection_and_routes_only_exact_p
         .begin_create_participant(state(selection), offer)
         .unwrap();
     assert!(pending.scope.room.is_none());
-    let Some(ShardCommand::MaterializeParticipant { config, .. }) = pending.command.as_ref() else {
+    let Some(MaterializationRequest::Rtc(ShardCommand::MaterializeParticipant { config, .. })) =
+        pending.request.as_ref()
+    else {
         panic!("authorized WHEP materialization")
     };
     for (media, expected) in config
