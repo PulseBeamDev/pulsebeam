@@ -371,7 +371,7 @@ impl Links {
 
         if self.endpoints.contains_key(&endpoint) {
             self.withdraw_endpoint(endpoint, |attempt| {
-                writer.stage_link_route_cutoff(generation, attempt, Vec::new())
+                writer.stage_link_route_cutoff(generation, attempt)
             });
         }
         if admitted {

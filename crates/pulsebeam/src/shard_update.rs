@@ -100,10 +100,7 @@ pub(crate) enum LinkRouteChange {
         source: PublicationSource,
         enabled: bool,
     },
-    Cutoff {
-        receipt: LinkRouteCutoff,
-        bindings: Vec<pulsebeam_link::BindingCutoff>,
-    },
+    Cutoff(LinkRouteCutoff),
 }
 
 impl LinkRouteChange {
@@ -111,7 +108,7 @@ impl LinkRouteChange {
         match self {
             Self::Install { target, .. } => target.attempt.shard == shard,
             Self::Transit { attempt, .. } => attempt.shard == shard,
-            Self::Cutoff { receipt, .. } => receipt.target.shard == shard,
+            Self::Cutoff(receipt) => receipt.target.shard == shard,
         }
     }
 }
@@ -606,7 +603,6 @@ impl ShardUpdateWriter {
         &mut self,
         generation: u64,
         target: LinkRouteAttempt,
-        bindings: Vec<pulsebeam_link::BindingCutoff>,
     ) -> oneshot::Receiver<LinkRouteAttempt> {
         let commit = self
             .staged
@@ -615,10 +611,9 @@ impl ShardUpdateWriter {
             pulsebeam_runtime::fatal!("a Link cutoff must use the current shard generation");
         }
         let (applied, receipt) = oneshot::channel();
-        commit.link_routes.push(LinkRouteChange::Cutoff {
-            receipt: LinkRouteCutoff { target, applied },
-            bindings,
-        });
+        commit
+            .link_routes
+            .push(LinkRouteChange::Cutoff(LinkRouteCutoff { target, applied }));
         receipt
     }
 

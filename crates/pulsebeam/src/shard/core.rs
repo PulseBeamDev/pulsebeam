@@ -9424,7 +9424,7 @@ mod wrong_owner_tests {
         };
         let mut install = writer.stage_link_route_install(1, target);
         writer.stage_receiver_updates(1, receiver_updates);
-        let mut retirement = writer.stage_link_route_cutoff(1, target.attempt, Vec::new());
+        let mut retirement = writer.stage_link_route_cutoff(1, target.attempt);
         assert_eq!(writer.publish(), Some(1));
 
         assert_eq!(core.apply_updates(1), 0);
@@ -9485,7 +9485,7 @@ mod wrong_owner_tests {
                 })
                 .collect(),
         );
-        let mut next_cutoff = writer.stage_link_route_cutoff(3, next.attempt, Vec::new());
+        let mut next_cutoff = writer.stage_link_route_cutoff(3, next.attempt);
         let residence = crate::shard_update::PublicationResidence::new(
             crate::shard_update::PublicationHolder {
                 shard,

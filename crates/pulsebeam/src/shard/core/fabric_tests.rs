@@ -695,7 +695,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         Err(crate::route::fabric::local::Rejection::Binding)
     );
 
-    let mut retired = writer.stage_link_route_cutoff(5, target.attempt, Vec::new());
+    let mut retired = writer.stage_link_route_cutoff(5, target.attempt);
     assert_eq!(writer.publish(), Some(5));
     let mut delayed = prepare(writer.published_through(), next, adjacent.clone());
     owner_requests.drain(&mut core);
@@ -806,7 +806,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     );
     assert!(cutoff.is_live());
 
-    let mut retired = writer.stage_link_route_cutoff(10, transit.attempt, Vec::new());
+    let mut retired = writer.stage_link_route_cutoff(10, transit.attempt);
     writer.publish().unwrap();
     assert_eq!(core.apply_updates(1), 1);
     assert_eq!(retired.try_recv(), Ok(transit.attempt));

@@ -224,10 +224,7 @@ impl ShardUpdateApplication {
                             .runtime
                             .update_transit_route(attempt, source, enabled);
                     }
-                    LinkRouteChange::Cutoff { receipt, bindings } => {
-                        for binding in bindings {
-                            binding.fence();
-                        }
+                    LinkRouteChange::Cutoff(receipt) => {
                         let address = execution.retire_link_route(receipt.target);
                         link_cutoffs.push((receipt, address));
                     }
