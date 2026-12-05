@@ -32,8 +32,6 @@ use std::{
     num::{NonZeroU32, NonZeroU64},
 };
 
-use super::worker::ShardFrame;
-
 pub(crate) use crate::keys::TrackHandle;
 
 pub(crate) use pulsebeam_fabric::distribution::SourceHandle as FabricSourceHandle;

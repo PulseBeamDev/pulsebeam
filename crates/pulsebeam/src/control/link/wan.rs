@@ -256,7 +256,7 @@ impl Receive {
     }
 }
 
-type Local = (BindingId, LinkTx<ShardFrame>);
+type Local = (BindingId, LinkTx<WanDelivery>);
 
 impl WanPeer {
     fn allocate_label(&mut self) -> Result<NonZeroU32, BindError> {
@@ -268,14 +268,14 @@ impl WanPeer {
         NonZeroU32::new(label).ok_or(BindError::Capacity)
     }
 
-    pub(super) fn retire(self, control: &mut LinkControl<ShardFrame>) {
+    pub(super) fn retire(self, control: &mut LinkControl<WanDelivery>) {
         for receive in self.receives.into_values() {
             receive.record_removal();
             unbind(control, receive.bindings);
         }
     }
 
-    pub(super) fn reap(&mut self, control: &mut LinkControl<ShardFrame>, now: Instant) {
+    pub(super) fn reap(&mut self, control: &mut LinkControl<WanDelivery>, now: Instant) {
         self.receives.retain(|_, receive| {
             if !receive.reap(now) {
                 unbind(control, std::mem::take(&mut receive.bindings));
@@ -300,7 +300,7 @@ impl WanPeer {
     }
 }
 
-fn unbind(control: &mut LinkControl<ShardFrame>, bindings: Vec<Local>) {
+fn unbind(control: &mut LinkControl<WanDelivery>, bindings: Vec<Local>) {
     for (binding, _) in bindings {
         control.unbind(binding);
     }

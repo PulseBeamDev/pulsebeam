@@ -2,6 +2,7 @@ use pulsebeam_core::fabric::{ExtensionKind, FabricPacket, Header, Profile};
 use pulsebeam_fabric::media::worker::WorkerMedia;
 
 use super::*;
+use crate::link::WanDelivery;
 use crate::{
     control::{NegotiatedResources, controller::SignalingProtocol},
     entity::{ConnectionId, ParticipantId, ProjectRoomKey, RoomId, TrackKind},
@@ -271,7 +272,7 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     let installed = route.try_recv().unwrap();
     assert_eq!(installed.target, target);
     let destination = installed.address;
-    let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+    let mut link = LinkControl::<WanDelivery>::new(|| LinkTime::from_nanos(0)).unwrap();
     let association = link.reserve_network_id().unwrap();
     let binding = link.reserve_wan_send(association).unwrap();
     let adjacent = link.reserve_wan_send(association).unwrap();

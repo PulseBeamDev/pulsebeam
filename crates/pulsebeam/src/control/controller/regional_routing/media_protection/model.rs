@@ -14,11 +14,11 @@ use super::*;
 use crate::{
     entity::{ConnectionId, ProjectId, ProjectRoomKey, RoomId, TrackKind},
     id::ShardId,
+    link::WanDelivery,
     route::{
         NodeRouteAddress, RouteId,
         fabric::{LiveNetworkChild, local::Emission, network_repair::MediaInterest},
     },
-    shard::worker::ShardFrame,
     shard_update::PublisherAnchor,
 };
 
@@ -87,7 +87,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut link = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let mut link = LinkControl::<WanDelivery>::new(|| LinkTime::from_nanos(0)).unwrap();
         let members = [1, 2, 3, 4].map(|id| Member {
             node: NodeId::from_bytes([id; 16]),
             generation: NonZeroU64::MIN,

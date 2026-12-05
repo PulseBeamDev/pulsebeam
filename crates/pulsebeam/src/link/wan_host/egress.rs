@@ -7,7 +7,7 @@ use pulsebeam_link::{LinkTime, NetworkId};
 use super::*;
 
 pub(crate) struct SendFixture {
-    links: pulsebeam_link::LinkControl<ShardFrame>,
+    links: pulsebeam_link::LinkControl<WanDelivery>,
     window: Window,
     sender: pulsebeam_queue::Sender<Media>,
     receiver: pulsebeam_queue::Receiver<Media>,

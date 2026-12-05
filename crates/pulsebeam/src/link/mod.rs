@@ -12,6 +12,13 @@ pub enum ReceiveKind {
     Forward,
 }
 
+/// Local delivery after the Fabric WAN host accepts a peer image.
+#[derive(Clone, Debug)]
+pub(crate) struct WanDelivery {
+    pub ingress: pulsebeam_link::FabricIngress,
+    pub image: pulsebeam_fabric::wan::NetworkPacket,
+}
+
 pub(crate) fn delivery_tag(address: NodeRouteAddress) -> DeliveryTag {
     DeliveryTag::from_raw((u64::from(address.epoch) << 32) | u64::from(address.route.get()))
 }

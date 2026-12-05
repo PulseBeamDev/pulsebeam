@@ -68,12 +68,8 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let (port, mut mailbox) = control.create_port().unwrap();
     let mut links = Links::new(control, vec![port], origin);
     let address = "127.0.0.1:0".parse().unwrap();
-    let (sender_host, sender) = wan_host::bind(address, origin, None)
-        .await
-        .unwrap();
-    let (receiver_host, provisioner) = wan_host::bind(address, origin, None)
-        .await
-        .unwrap();
+    let (sender_host, sender) = wan_host::bind(address, origin, None).await.unwrap();
+    let (receiver_host, provisioner) = wan_host::bind(address, origin, None).await.unwrap();
     let left = SecretCredential::generate().unwrap();
     let right = SecretCredential::generate().unwrap();
     let outbound = NetworkPeer {
@@ -359,7 +355,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     let mut frames = Vec::new();
     assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window, position, packet: received, .. } }
+        matches!(frames.pop().unwrap().packet, WanDelivery { ingress, image: NetworkPacket { window, position, packet: received, .. } }
         if ingress == child.ingress && window == live_window && position == start && received.same_content(&packet))
     );
 
@@ -500,7 +496,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(mailbox.try_recv_batch(&mut frames, 1), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window, position: full, packet, .. } }
+        matches!(frames.pop().unwrap().packet, WanDelivery { ingress, image: NetworkPacket { window, position: full, packet, .. } }
         if ingress == repair.route.ingress && window == repair_window && full == position && packet.same_content(&repaired))
     );
     assert_ne!(live_window.ssrc(), repair_window.ssrc());
@@ -757,7 +753,7 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
     );
     assert_eq!(mailbox.try_recv_batch(&mut frames, 2), 1);
     assert!(
-        matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image: NetworkPacket { window, position, .. }, .. }
+        matches!(frames.pop().unwrap().packet, WanDelivery { image: NetworkPacket { window, position, .. }, .. }
         if window == replacement_window && position == start)
     );
     links.close_peer(peer);

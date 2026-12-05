@@ -9,9 +9,9 @@ use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
 use crate::link::ReceiveKind;
-use crate::route::fabric::local::Emission;
+use crate::link::WanDelivery;
 use crate::route::NodeRouteAddress;
-use crate::shard::worker::ShardFrame;
+use crate::route::fabric::local::Emission;
 use crate::shard_update::{
     InstalledLinkRoute, LinkRouteAttempt, LinkRouteSpec, PublicationSource, ShardUpdateWriter,
 };
@@ -153,7 +153,7 @@ type IngressRoutes =
     HashMap<NetworkId, HashMap<(ProjectRoomKey, PublicationKey), BTreeSet<NodeRouteAddress>>>;
 
 pub(super) struct Links {
-    control: LinkControl<ShardFrame>,
+    control: LinkControl<WanDelivery>,
     wan: HashMap<NetworkId, wan::WanPeer>,
     peer_ids: HashMap<NetworkId, NodeId>,
     node: Option<RelayNode>,
@@ -170,7 +170,7 @@ pub(super) struct Links {
 
 impl Links {
     pub(super) fn new(
-        control: LinkControl<ShardFrame>,
+        control: LinkControl<WanDelivery>,
         ports: Vec<PortId>,
         clock_origin: Instant,
     ) -> Self {
@@ -733,7 +733,7 @@ mod tests {
 
     #[test]
     fn late_installation_ack_cannot_resurrect_a_retired_destination() {
-        let mut control = LinkControl::<ShardFrame>::new(|| LinkTime::from_nanos(0)).unwrap();
+        let mut control = LinkControl::<WanDelivery>::new(|| LinkTime::from_nanos(0)).unwrap();
         let (port, _rx) = control.create_port().unwrap();
         let mut links = Links::new(control, vec![port], Instant::now());
         let shard = ShardId::new(0);

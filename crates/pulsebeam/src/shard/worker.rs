@@ -182,15 +182,6 @@ pub(crate) enum ShardCommand {
     },
 }
 
-/// Local delivery from Fabric WAN ingress, not a peer wire format.
-#[derive(Clone, Debug)]
-pub(crate) enum ShardFrame {
-    FabricWanImage {
-        ingress: pulsebeam_link::FabricIngress,
-        image: crate::route::fabric::NetworkPacket,
-    },
-}
-
 pub(crate) struct RenewalToken(pub(crate) String);
 
 impl std::fmt::Debug for RenewalToken {
@@ -281,9 +272,9 @@ pub(crate) struct ShardWorker {
     clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
-    frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
+    frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
     feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
-    frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
+    frame_batch: Vec<pulsebeam_link::Received<crate::link::WanDelivery>>,
     shard_id: ShardId,
     clock_origin: Instant,
     health_metrics: ShardHealthMetrics,
@@ -382,7 +373,7 @@ impl ShardWorker {
         update_rx: mailbox::Receiver<Box<crate::shard_update::ShardUpdate>>,
         fabric_owner: super::fabric_owner::FabricOwnerReceiver,
         event_tx: mailbox::Sender<ShardEventMessage>,
-        frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
+        frame_rx: pulsebeam_link::LinkRx<crate::link::WanDelivery>,
         feedback_rx: mailbox::Receiver<super::feedback::FeedbackRequest>,
         shard_count: usize,
         clock_origin: Instant,
@@ -634,7 +625,7 @@ impl ShardWorker {
             .frame_rx
             .try_recv_batch(&mut self.frame_batch, SHARD_FRAME_BUDGET);
         for received in self.frame_batch.drain(..) {
-            let ShardFrame::FabricWanImage { ingress, image } = received.packet;
+            let crate::link::WanDelivery { ingress, image } = received.packet;
             if let Some(address) = crate::link::delivery_address(received.tag)
                 .filter(|address| address.shard() == self.shard_id)
                 && let Some(arrival) = self.clock_origin.checked_add(Duration::from_nanos(

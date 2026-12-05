@@ -100,8 +100,9 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertIn("resolve_addressed(self.cluster_id, self.node_id, packet)", tcp)
         self.assertNotIn("SocketInbox", classifier + worker)
         self.assertNotIn("LinkTransport", worker)
-        self.assertNotIn("ShardFrame::QuicIngress", worker)
-        self.assertNotIn("ShardFrame::Ingress", worker)
+        self.assertNotIn("ShardFrame", worker)
+        self.assertNotIn("send_link_frame(", worker)
+        self.assertNotIn("bind_received_frame(", worker)
         self.assertNotIn("InboxSender", tcp)
 
     def test_registered_udp_uses_the_runtime_writer_at_the_runnable(self):

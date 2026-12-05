@@ -94,13 +94,13 @@ fn cross_stock_sctp(leg: StockSctpLeg, bytes: &[u8]) -> anyhow::Result<Vec<u8>> 
     }
 }
 
-async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>)> {
+async fn ready_pair() -> anyhow::Result<(WanHost, WanHost, LinkControl<WanDelivery>)> {
     ready_pair_with_windows(2).await
 }
 
 async fn ready_pair_with_windows(
     active_windows: usize,
-) -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>)> {
+) -> anyhow::Result<(WanHost, WanHost, LinkControl<WanDelivery>)> {
     let origin = Instant::now();
     let mut control = LinkControl::new(move || {
         LinkTime::from_nanos(
@@ -195,7 +195,7 @@ pub(crate) async fn live_send_fixture(
     window: Window,
     authority: NonZeroU64,
     expires: Instant,
-) -> anyhow::Result<(WanHost, WanHost, LinkControl<ShardFrame>, NetworkId, WanTx)> {
+) -> anyhow::Result<(WanHost, WanHost, LinkControl<WanDelivery>, NetworkId, WanTx)> {
     let (mut sender, receiver, mut control) = ready_pair().await?;
     let peer = sender.id();
     let commands = sender.enable_commands();
@@ -703,7 +703,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
         let frame = frames.pop().unwrap();
         assert_eq!(frame.tag, delivery_tag(address));
         assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
+            matches!(frame.packet, WanDelivery { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
             if ingress == child.ingress && bound == window && received == position
                 && packet.same_content(&original)
                 && packet.wan_received_bytes().is_some_and(|bytes| usize::from(bytes.get()) == sealed_len))
@@ -791,7 +791,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     let mut frames = Vec::new();
     assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
     assert!(matches!(frames.pop().unwrap().packet,
-        ShardFrame::FabricWanImage { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
+        WanDelivery { ingress, image: NetworkPacket { window: bound, position: received, packet, .. } }
         if ingress == repair.ingress() && bound == repair_window && received == position && packet.same_content(&original)));
     left.retire(repair_send);
     repair_cutoff.fence();
@@ -873,7 +873,7 @@ async fn protected_boundary_datagrams_reach_only_exactly_acknowledged_shard_wind
     .unwrap();
     for ((_, wanted, position, _), frame) in positions.into_iter().zip(frames) {
         assert!(
-            matches!(frame.packet, ShardFrame::FabricWanImage { image: NetworkPacket { window, position: received, .. }, .. }
+            matches!(frame.packet, WanDelivery { image: NetworkPacket { window, position: received, .. }, .. }
             if window == wanted && received == position)
         );
     }
@@ -1009,7 +1009,7 @@ async fn omission_metadata_requires_explicit_selection_on_the_live_window() {
         assert_eq!(rx.try_recv_batch(&mut frames, 2), usize::from(selected));
         if selected {
             assert!(
-                matches!(frames.pop().unwrap().packet, ShardFrame::FabricWanImage { image, .. }
+                matches!(frames.pop().unwrap().packet, WanDelivery { image, .. }
                 if image.position == position && image.omitted == Some(run) && image.packet.same_content(&packet)
                     && image.packet.wan_received_bytes().map(std::num::NonZeroU16::get) == Some(1232))
             );
@@ -1250,9 +1250,7 @@ async fn sparse_repair_requires_exact_receipt_and_live_parent() {
     right.poll(now).unwrap();
     let mut frames = Vec::new();
     assert_eq!(rx.try_recv_batch(&mut frames, 2), 1);
-    let ShardFrame::FabricWanImage { ingress, image } = frames.pop().unwrap().packet else {
-        panic!("expected WAN repair")
-    };
+    let WanDelivery { ingress, image } = frames.pop().unwrap().packet;
     assert_eq!(ingress, child.route.ingress);
     assert!(wrong.accept_image(image.clone()).is_none());
     let repaired = child.accept_image(image).unwrap();

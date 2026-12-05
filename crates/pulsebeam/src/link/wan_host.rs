@@ -6,7 +6,7 @@ use pulsebeam_fabric::wan::{NetworkPacket, service as fabric};
 use pulsebeam_link::{DeliveryTag, FabricIngress};
 use pulsebeam_runtime::time::Instant;
 
-use crate::{route::NodeRouteAddress, shard::worker::ShardFrame};
+use crate::{link::WanDelivery, route::NodeRouteAddress};
 
 #[cfg(test)]
 mod egress;
@@ -29,14 +29,14 @@ pub(crate) struct ShardDelivery;
 
 impl fabric::Delivery for ShardDelivery {
     type Address = NodeRouteAddress;
-    type Frame = ShardFrame;
+    type Frame = WanDelivery;
 
     fn tag(address: NodeRouteAddress) -> DeliveryTag {
         super::delivery_tag(address)
     }
 
-    fn frame(ingress: FabricIngress, image: NetworkPacket) -> ShardFrame {
-        ShardFrame::FabricWanImage { ingress, image }
+    fn frame(ingress: FabricIngress, image: NetworkPacket) -> WanDelivery {
+        WanDelivery { ingress, image }
     }
 }
 

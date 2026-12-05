@@ -87,7 +87,7 @@ impl PeerIo {
 
     pub(crate) fn set_links(
         &mut self,
-        links: pulsebeam_link::LinkControl<crate::shard::worker::ShardFrame>,
+        links: pulsebeam_link::LinkControl<crate::link::WanDelivery>,
         ports: Vec<pulsebeam_link::PortId>,
         origin: pulsebeam_runtime::time::Instant,
     ) {

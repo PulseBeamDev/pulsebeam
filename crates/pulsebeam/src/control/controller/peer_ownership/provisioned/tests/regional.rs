@@ -18,9 +18,9 @@ use crate::{
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
+    link::WanDelivery,
     link::wan_host,
     route::fabric::local::Emission,
-    shard::worker::ShardFrame,
 };
 
 use super::super::*;
@@ -79,12 +79,8 @@ async fn prove_regional_lanes() {
     }))
     .unwrap();
 
-    let (edge_media, edge_port) = wan_host::bind(loopback, origin, None)
-        .await
-        .unwrap();
-    let (router_media, router_port) = wan_host::bind(loopback, origin, None)
-        .await
-        .unwrap();
+    let (edge_media, edge_port) = wan_host::bind(loopback, origin, None).await.unwrap();
+    let (router_media, router_port) = wan_host::bind(loopback, origin, None).await.unwrap();
     let media_addr = [edge_media.local_addr(), router_media.local_addr()];
     let edge_reservation = tcp::bind(loopback).await.unwrap();
     let router_reservation = tcp::bind(loopback).await.unwrap();
@@ -236,7 +232,7 @@ async fn prove_regional_lanes() {
     assert_eq!(mailbox.try_recv_batch(&mut received, 1), 1);
     assert!(matches!(
         received.pop().unwrap().packet,
-        ShardFrame::FabricWanImage { ingress, image } if ingress.association == expected_ingress
+        WanDelivery { ingress, image } if ingress.association == expected_ingress
             && image.window == window && image.position == window.start() && image.packet.same_content(&packet)
     ));
 
@@ -288,7 +284,7 @@ impl TestPeer {
     }
 }
 
-fn link_control(origin: Instant) -> LinkControl<ShardFrame> {
+fn link_control(origin: Instant) -> LinkControl<WanDelivery> {
     LinkControl::new(move || {
         LinkTime::from_nanos(u64::try_from(origin.elapsed().as_nanos()).unwrap())
     })
