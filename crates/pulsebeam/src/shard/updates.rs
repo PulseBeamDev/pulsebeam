@@ -283,11 +283,6 @@ impl ShardUpdateApplication {
             for observation in delta.publisher_observations.drain(..) {
                 execution.observe_publisher_data_expectation(observation);
             }
-            for expectation in delta.data_expectations.drain(..) {
-                let _ = expectation
-                    .result
-                    .send(execution.accept_network_data_expectation(expectation.notice));
-            }
             for interest in delta.repair_unavailable.drain(..) {
                 execution.settle_unavailable_network_repair(interest);
             }

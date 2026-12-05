@@ -1511,6 +1511,14 @@ impl ShardCore {
         self.updates.generation()
     }
 
+    pub(super) fn accept_network_data_expectation(
+        &mut self,
+        notice: crate::route::fabric::NetworkDataExpectation,
+    ) -> bool {
+        notice.parent.destination.shard() == self.execution.shard_id
+            && self.execution.accept_network_data_expectation(notice)
+    }
+
     pub(super) fn read_publisher_anchor(
         &mut self,
         publisher: crate::shard_update::PublisherAnchor,
@@ -2933,7 +2941,7 @@ impl ShardExecution {
         }
     }
 
-    pub(super) fn accept_network_data_expectation(
+    fn accept_network_data_expectation(
         &mut self,
         notice: crate::route::fabric::NetworkDataExpectation,
     ) -> bool {

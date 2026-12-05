@@ -166,6 +166,7 @@ impl Transport {
 struct PendingExpectation {
     frame: fabric_data::Frame,
     expires: Instant,
+    notices: Vec<(crate::route::fabric::NetworkDataExpectation, u64)>,
     receipts: Vec<oneshot::Receiver<bool>>,
     failed: bool,
 }
@@ -1461,11 +1462,12 @@ impl Association {
         {
             return;
         }
-        if let Some(receipts) = io.stage_peer_data_expectation(self.network, frame, now) {
+        if let Some(notices) = io.prepare_peer_data_expectation(self.network, frame, now) {
             self.data_expectations.push(PendingExpectation {
                 frame,
                 expires,
-                receipts,
+                notices,
+                receipts: Vec::new(),
                 failed: false,
             });
         }
@@ -1490,6 +1492,21 @@ impl Association {
             let expires_at = expires_at.min(LinkTime::from_nanos(
                 u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX),
             ));
+            if !pending.failed {
+                pending.notices.retain(|&(notice, after)| {
+                    match io.try_peer_data_expectation(notice, after) {
+                        Ok(receipt) => {
+                            pending.receipts.push(receipt);
+                            false
+                        }
+                        Err(pulsebeam_queue::TrySendError::Full(_)) => true,
+                        Err(pulsebeam_queue::TrySendError::Closed(_)) => {
+                            pending.failed = true;
+                            false
+                        }
+                    }
+                });
+            }
             pending
                 .receipts
                 .retain_mut(|receipt| match receipt.try_recv() {
@@ -1503,7 +1520,7 @@ impl Association {
                         false
                     }
                 });
-            if !pending.failed && !pending.receipts.is_empty() {
+            if !pending.failed && (!pending.notices.is_empty() || !pending.receipts.is_empty()) {
                 return true;
             }
             let outcome = if pending.failed {

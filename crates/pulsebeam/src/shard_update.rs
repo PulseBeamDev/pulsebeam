@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::entity::{ConnectionId, PublicationKey};
 use crate::id::ShardId;
-use crate::route::fabric::{NetworkDataExpectation, OrderedReceiverPermit, ShardDataReady};
+use crate::route::fabric::{OrderedReceiverPermit, ShardDataReady};
 use crate::route::{NodeRouteAddress, NodeTransportAddress};
 use crate::shard::{
     feedback::{FeedbackSender, FeedbackTarget},
@@ -176,12 +176,6 @@ impl RetireWorkerMedia {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ObserveNetworkDataExpectation {
-    pub notice: NetworkDataExpectation,
-    pub result: oneshot::Sender<bool>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PublisherAnchor {
     pub publication: PublicationKey,
@@ -336,7 +330,6 @@ pub(crate) struct ShardUpdate {
     pub worker_media_retirements: Vec<RetireWorkerMedia>,
     pub receiver_updates: Vec<ReceiverUpdate>,
     pub local_feedback: Vec<LocalFeedbackUpdate>,
-    pub data_expectations: Vec<ObserveNetworkDataExpectation>,
     pub publisher_observations: Vec<crate::route::fabric::PublisherObservation>,
     pub publisher_interests: Vec<PublisherInterest>,
     pub repair_unavailable: Vec<crate::route::fabric::network_repair::Interest>,
@@ -362,7 +355,6 @@ impl ShardUpdate {
             worker_media_retirements: Vec::new(),
             receiver_updates: Vec::new(),
             local_feedback: Vec::new(),
-            data_expectations: Vec::new(),
             publisher_observations: Vec::new(),
             publisher_interests: Vec::new(),
             repair_unavailable: Vec::new(),
@@ -385,7 +377,6 @@ impl ShardUpdate {
             && self.worker_media_retirements.is_empty()
             && self.receiver_updates.is_empty()
             && self.local_feedback.is_empty()
-            && self.data_expectations.is_empty()
             && self.publisher_observations.is_empty()
             && self.publisher_interests.is_empty()
             && self.repair_unavailable.is_empty()
@@ -436,10 +427,6 @@ impl ShardUpdate {
             && self.publication_cutoffs.iter().all(|residence| {
                 residence.holder.shard == shard && residence.issued_at <= self.generation
             })
-            && self
-                .data_expectations
-                .iter()
-                .all(|record| record.notice.parent.destination.shard() == shard)
             && self
                 .publisher_observations
                 .iter()
@@ -523,26 +510,6 @@ impl ShardUpdateWriter {
             );
         }
         commit.publisher_observations.push(observation);
-    }
-
-    pub(crate) fn stage_network_data_expectation(
-        &mut self,
-        generation: u64,
-        notice: NetworkDataExpectation,
-    ) -> oneshot::Receiver<bool> {
-        let commit = self
-            .staged
-            .get_or_insert_with(|| Box::new(ShardUpdate::new(self.shard, generation)));
-        if commit.generation != generation || notice.parent.destination.shard() != self.shard {
-            pulsebeam_runtime::fatal!(
-                "a network DATA expectation must target its shard generation"
-            );
-        }
-        let (result, receipt) = oneshot::channel();
-        commit
-            .data_expectations
-            .push(ObserveNetworkDataExpectation { notice, result });
-        receipt
     }
 
     pub(crate) fn stage_cutoff(

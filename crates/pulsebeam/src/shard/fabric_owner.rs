@@ -66,6 +66,10 @@ enum Operation {
     },
     Refresh(Box<MediaRepairLookup>),
     Handoff(Box<PeerRepairHandoff>),
+    DataExpectation(
+        crate::route::fabric::NetworkDataExpectation,
+        oneshot::Sender<bool>,
+    ),
 }
 
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
@@ -110,11 +114,18 @@ impl FabricOwnerSender {
         operation: impl FnOnce(oneshot::Sender<bool>) -> Operation,
     ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
         let owner = owners.get(index).ok_or(mailbox::TrySendError::Closed(()))?;
+        owner.try_ask(0, operation)
+    }
+
+    fn try_ask<T>(
+        &self,
+        after: u64,
+        operation: impl FnOnce(oneshot::Sender<T>) -> Operation,
+    ) -> Result<oneshot::Receiver<T>, mailbox::TrySendError<()>> {
         let (result, receipt) = oneshot::channel();
-        owner
-            .0
+        self.0
             .try_send(Request {
-                after: 0,
+                after,
                 operation: operation(result),
             })
             .map_err(|error| match error {
@@ -156,6 +167,14 @@ impl FabricOwnerSender {
 
     pub(crate) fn refresh_media(&self, after: u64, lookup: MediaRepairLookup) {
         self.enqueue(after, Operation::Refresh(Box::new(lookup)));
+    }
+
+    pub(crate) fn try_data_expectation(
+        &self,
+        after: u64,
+        notice: crate::route::fabric::NetworkDataExpectation,
+    ) -> Result<oneshot::Receiver<bool>, mailbox::TrySendError<()>> {
+        self.try_ask(after, |result| Operation::DataExpectation(notice, result))
     }
 
     pub(crate) fn try_handoff_repair(
@@ -302,6 +321,11 @@ impl FabricOwnerReceiver {
                 }
                 Operation::Refresh(lookup) => core.refresh_peer_media(*lookup),
                 Operation::Handoff(handoff) => core.handoff_peer_repair(*handoff),
+                Operation::DataExpectation(notice, result) => {
+                    if !result.is_closed() {
+                        let _ = result.send(core.accept_network_data_expectation(notice));
+                    }
+                }
             }
         }
         true

@@ -14,6 +14,7 @@ use crate::{
     control::controller::peer_ownership::relay::fabric::WanLiveRouteAck,
     id::ShardId,
     log,
+    route::fabric::NetworkDataExpectation,
     shard::fabric_owner::FabricOwnerSender,
     shard_update::{PublicationSource, ShardUpdateWriter},
 };
@@ -257,35 +258,38 @@ impl PeerIo {
         self.publish_staged();
     }
 
-    pub(super) fn stage_peer_data_expectation(
+    pub(super) fn prepare_peer_data_expectation(
         &mut self,
         peer: pulsebeam_link::NetworkId,
         frame: crate::control::controller::peer_ownership::fabric_data::Frame,
         now: pulsebeam_runtime::time::Instant,
-    ) -> Option<Vec<pulsebeam_runtime::sync::oneshot::Receiver<bool>>> {
+    ) -> Option<Vec<(NetworkDataExpectation, u64)>> {
+        self.publish_staged();
         let notices = self
             .links
             .as_ref()?
             .wan_data_expectations(peer, frame, now)?;
-        if notices.is_empty()
-            || notices.iter().any(|notice| {
-                self.updates
-                    .get(notice.parent.destination.shard().index())
-                    .is_none_or(crate::shard_update::ShardUpdateWriter::is_closed)
-            })
-        {
+        if notices.is_empty() {
             return None;
         }
-        let generation = self.sequence.next();
-        let mut receipts = Vec::with_capacity(notices.len());
-        for notice in notices {
-            let shard = notice.parent.destination.shard();
-            let writer = self.updates.get_mut(shard.index())?;
-            receipts.push(writer.stage_network_data_expectation(generation, notice));
-            self.mark_update_touched(shard);
-        }
-        self.publish_staged();
-        Some(receipts)
+        notices
+            .into_iter()
+            .map(|notice| {
+                let (_, after) = self.fabric_owner_at(notice.parent.destination.shard())?;
+                Some((notice, after))
+            })
+            .collect()
+    }
+
+    pub(super) fn try_peer_data_expectation(
+        &self,
+        notice: NetworkDataExpectation,
+        after: u64,
+    ) -> Result<oneshot::Receiver<bool>, pulsebeam_queue::TrySendError<()>> {
+        let (owner, _) = self
+            .fabric_owner_at(notice.parent.destination.shard())
+            .ok_or(pulsebeam_queue::TrySendError::Closed(()))?;
+        owner.try_data_expectation(after, notice)
     }
 
     pub(super) fn close_link(&mut self, peer: pulsebeam_link::NetworkId) {

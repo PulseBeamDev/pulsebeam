@@ -369,7 +369,7 @@ fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
 #[test]
 fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     use crate::route::LinkRouteAttempt;
-    use crate::route::fabric::{LiveNetworkChild, NetworkPacket};
+    use crate::route::fabric::{LiveNetworkChild, NetworkDataExpectation, NetworkPacket};
     use crate::shard_update::{LinkRouteSpec, new_shard_update};
     use pulsebeam_link::{FabricIngress, LinkControl, LinkTime, NodeRouteKey};
 
@@ -465,13 +465,31 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
         },
         lifetime(),
     );
+    let mut wrong_media = owner
+        .try_data_expectation(
+            after,
+            NetworkDataExpectation {
+                parent: child,
+                unit: pulsebeam_fabric::media::expectation::DataExpectation {
+                    unit_seq: 1,
+                    fragment_count: 1,
+                },
+                expires: now + std::time::Duration::from_secs(1),
+            },
+        )
+        .unwrap();
     owner_requests.drain(&mut core);
     assert!(installed.try_recv().is_err());
+    assert_eq!(
+        wrong_media.try_recv(),
+        Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+    );
     assert_eq!(core.apply_updates(1), 1);
     owner_requests.drain(&mut core);
     assert_eq!(installed.try_recv(), Ok(Some(child)));
     assert_eq!(wrong_purpose.try_recv(), Ok(None));
     assert_eq!(conflicting.try_recv(), Ok(None));
+    assert_eq!(wrong_media.try_recv(), Ok(false));
     let mut payload = vec![0x65; 1188];
     payload[1187] = 0xa5;
     let packet = FabricPacket::new(
