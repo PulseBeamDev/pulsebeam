@@ -52,6 +52,7 @@ async fn start(limits: Limits) -> (Service, SocketAddr, Inbox) {
         1,
         None,
         CancellationToken::new(),
+        CancellationToken::new(),
     )
     .await
     .unwrap();

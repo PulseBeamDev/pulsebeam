@@ -25,6 +25,7 @@ pub(crate) fn credential_event(
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectionEnd {
     Closed,
+    Shutdown,
     AuthorizationExpired,
     AuthorizationRevoked,
     Replaced(Option<ConnectionId>),
@@ -34,6 +35,7 @@ impl ConnectionEnd {
     pub(crate) fn native_close(self) -> Option<CloseReason> {
         match self {
             Self::Closed | Self::AuthorizationExpired => None,
+            Self::Shutdown => Some(CloseReason::ReconstructionRequired),
             Self::AuthorizationRevoked => Some(CloseReason::AuthorizationRevoked),
             Self::Replaced(_) => Some(CloseReason::ParticipantReplaced),
         }
@@ -43,6 +45,7 @@ impl ConnectionEnd {
 pub(crate) fn connection_ended(project: ProjectId, connection: ConnectionId, end: ConnectionEnd) {
     let (reason, winner) = match end {
         ConnectionEnd::Closed => ("closed", None),
+        ConnectionEnd::Shutdown => ("node_shutdown", None),
         ConnectionEnd::AuthorizationExpired => ("authorization_expired", None),
         ConnectionEnd::AuthorizationRevoked => ("authorization_revoked", None),
         ConnectionEnd::Replaced(winner) => ("participant_replaced", winner),

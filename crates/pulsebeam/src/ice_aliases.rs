@@ -105,6 +105,7 @@ impl IceAliases {
 
     /// `Ok(None)` is a STUN message without a server token, such as a response.
     /// A token that does not name a live alias must never use tuple fallback.
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn resolve(
         &self,
         cluster_id: u16,

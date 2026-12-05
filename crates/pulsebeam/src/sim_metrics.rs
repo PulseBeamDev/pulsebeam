@@ -119,11 +119,18 @@ pub fn request_controller_stall(duration: Duration) -> (std::time::Instant, ones
 pub async fn wait_controller_stall() {
     let request = CONTROLLER_STALL.with_borrow_mut(Option::take);
     if let Some(ControllerStall { until, begun }) = request {
+        struct ResetStall;
+        impl Drop for ResetStall {
+            fn drop(&mut self) {
+                CONTROLLER_STALLED.with(|stalled| stalled.set(false));
+            }
+        }
+
         CONTROLLER_STALLED.with(|stalled| stalled.set(true));
+        let _reset = ResetStall;
         let _ = begun.send(());
         pulsebeam_runtime::time::sleep(until.saturating_duration_since(std::time::Instant::now()))
             .await;
-        CONTROLLER_STALLED.with(|stalled| stalled.set(false));
     }
 }
 

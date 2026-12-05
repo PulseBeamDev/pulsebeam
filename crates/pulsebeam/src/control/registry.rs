@@ -30,6 +30,10 @@ pub struct ParticipantMeta {
 }
 
 impl ParticipantMeta {
+    pub(super) fn participant_id(&self) -> ParticipantId {
+        self.participant_id
+    }
+
     pub(super) fn endpoint(&self) -> Option<EndpointKey> {
         self.scope.endpoint(self.participant_id)
     }

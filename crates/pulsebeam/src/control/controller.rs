@@ -1063,9 +1063,33 @@ impl<'fabric> ControllerActor<'fabric> {
         steering.pin_socket_affinity(source, destination, shard);
     }
 
+    async fn begin_shutdown(&mut self) {
+        // Already-issued installs still own cleanup obligations, but must never
+        // publish a new incarnation after the admission lane is closed.
+        for work in &mut self.materializations {
+            work.superseded = true;
+        }
+        let live: Vec<_> = self.core.registry.connections().cloned().collect();
+        for (index, meta) in live.into_iter().enumerate() {
+            if index != 0 && index % API_COMMAND_BUDGET == 0 {
+                pulsebeam_runtime::task::yield_now().await;
+            }
+            self.terminate_incarnation(meta.participant_id(), meta, true, ConnectionEnd::Shutdown);
+        }
+    }
+
+    fn shutdown_drained(&self) -> bool {
+        self.materializations.is_empty()
+            && self.rtc_settlements.is_empty()
+            && self.retiring_native.is_empty()
+            && self.retiring_transports.reserved_count() == 0
+            && self.deletion_bytes == 0
+            && self.ownership.next_retirement().is_none()
+    }
+
     fn tick(
         &mut self,
-        command_rx: &mut mailbox::Receiver<ControllerCommand>,
+        command_rx: Option<&mut mailbox::Receiver<ControllerCommand>>,
         shard_event_rx: &mut mailbox::Receiver<ShardEventMessage>,
         maintenance_due: bool,
     ) {
@@ -1098,17 +1122,19 @@ impl<'fabric> ControllerActor<'fabric> {
             }
         }
 
-        let mut commands: usize = 0;
-        for _ in 0..API_COMMAND_BUDGET {
-            let Ok(command) = command_rx.try_recv() else {
-                break;
-            };
-            commands = commands.saturating_add(1);
-            if let Some(required) = self.process_command(command) {
-                self.start_materialization(required);
+        if let Some(command_rx) = command_rx {
+            let mut commands: usize = 0;
+            for _ in 0..API_COMMAND_BUDGET {
+                let Ok(command) = command_rx.try_recv() else {
+                    break;
+                };
+                commands = commands.saturating_add(1);
+                if let Some(required) = self.process_command(command) {
+                    self.start_materialization(required);
+                }
             }
+            self.record_budget_hit("api_commands", commands, API_COMMAND_BUDGET);
         }
-        self.record_budget_hit("api_commands", commands, API_COMMAND_BUDGET);
 
         self.service_native_connections();
         let mut catalog = std::mem::take(&mut self.catalog);
@@ -6079,13 +6105,17 @@ mod replacement_tests {
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    async fn replacement_and_join_loss_preserve_terminal_output_until_bounded_teardown() {
+    async fn replacement_join_loss_and_shutdown_preserve_terminal_output_until_bounded_teardown() {
         use crate::participant::signaling::SignalingProgress;
         use pulsebeam_proto::state::{self, codec};
 
-        for (acknowledge, revoke_join) in
-            [(true, false), (false, false), (true, true), (false, true)]
-        {
+        for (acknowledge, revoke_join, shutdown) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
             let mut actor_fabric = fixture_fabric(1);
             let mut actor = actor(&mut actor_fabric);
             let participant = crate::entity::fixture_participant_id();
@@ -6192,9 +6222,18 @@ mod replacement_tests {
             };
             // A replacement requires a second unit, but revocation leaves only
             // the bounded terminal transport.
-            actor.set_max_connections(std::num::NonZeroUsize::new(if revoke_join { 1 } else { 2 }));
-            assert_eq!(actor.check_connection_capacity().is_ok(), !revoke_join);
-            let reason = if revoke_join {
+            let removes_current = revoke_join || shutdown;
+            actor.set_max_connections(std::num::NonZeroUsize::new(if removes_current {
+                1
+            } else {
+                2
+            }));
+            assert_eq!(actor.check_connection_capacity().is_ok(), !removes_current);
+            let reason = if shutdown {
+                actor.begin_shutdown().await;
+                assert!(!actor.shutdown_drained());
+                CloseReason::ReconstructionRequired
+            } else if revoke_join {
                 use pulsebeam_core::auth::grants::{Action, Grant, GrantSet};
                 let mut joined = lease
                     .replacing((*lease.authority).clone(), wall, now)
@@ -6299,7 +6338,7 @@ mod replacement_tests {
             assert!(actor.retiring_transports.contains(scope, retired));
             assert_eq!(
                 actor.core.registry.connection_count(),
-                usize::from(!revoke_join)
+                usize::from(!removes_current)
             );
             assert!(matches!(
                 actor.check_connection_capacity(),
@@ -6357,11 +6396,20 @@ mod replacement_tests {
                 actor.retiring_transports.contains(scope, retired),
                 "terminal drain is not applied removal"
             );
+            if shutdown {
+                assert!(
+                    !actor.shutdown_drained(),
+                    "terminal drain is not writer cutoff"
+                );
+            }
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
             assert!(!actor.retiring_transports.contains(scope, retired));
             assert!(actor.check_connection_capacity().is_ok());
-            if revoke_join {
+            if shutdown {
+                assert!(actor.shutdown_drained());
+            }
+            if removes_current {
                 assert!(actor.core.registry.get_participant(&participant).is_none());
             } else {
                 assert_eq!(
@@ -6513,7 +6561,7 @@ mod replacement_tests {
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
         let (_event_tx, mut events) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
-        actor.tick(&mut commands, &mut events, false);
+        actor.tick(Some(&mut commands), &mut events, false);
         assert_eq!(replies[1].try_recv().unwrap().unwrap().answer, "answer");
         assert!(matches!(
             actor.check_connection_capacity(),
@@ -6549,7 +6597,7 @@ mod replacement_tests {
                 .into(),
             )
             .unwrap();
-        actor.tick(&mut commands, &mut events, false);
+        actor.tick(Some(&mut commands), &mut events, false);
         assert!(matches!(
             actor.check_connection_capacity(),
             Err(ControllerError::ConnectionCapacity)
@@ -6565,7 +6613,7 @@ mod replacement_tests {
                 .is_none()
         );
         drop(acknowledgements);
-        actor.tick(&mut commands, &mut events, false);
+        actor.tick(Some(&mut commands), &mut events, false);
         assert!(matches!(
             replies[0].try_recv().unwrap(),
             Err(ControllerError::ServiceUnavailable)
@@ -9635,8 +9683,8 @@ mod replacement_tests {
         let (right_control, right_events, mut right_updates, right_commands, right_rx) =
             channels(right.peer);
         let left_run = FabricRuntime::run_edge(left, left_commands, left_rx, shutdown.clone());
-        let right_run = FabricRuntime::run_edge(right, right_commands, right_rx, shutdown.clone());
-        pulsebeam_runtime::join!(left_run, right_run, async {
+        let right_run = FabricRuntime::run_edge(right, right_commands, right_rx, shutdown);
+        let scenario = async {
             let (left, right) = (left_control, right_control);
             let left_view = left.read().await.unwrap();
             let right_view = right.read().await.unwrap();
@@ -9788,8 +9836,13 @@ mod replacement_tests {
                 left_updates.try_recv().is_err(),
                 "late publication cannot recreate a defeated transport's state"
             );
-            shutdown.cancel();
-        });
+        };
+        // The fixture models the peer exchange, not every shard's cutoff acks.
+        pulsebeam_runtime::select! {
+            _ = left_run => panic!("left controller exited during the peer exchange"),
+            _ = right_run => panic!("right controller exited during the peer exchange"),
+            _ = scenario => {},
+        }
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn drive(actor: &mut ControllerActor<'_>, cores: &mut [ShardCore; 2]) -> usize {
 }
 
 #[test]
-fn cross_residence_rejoin_waits_for_last_original_writer() {
+fn cross_residence_rejoin_waits_for_last_original_writer_and_shutdown_drains_successor() {
     pulsebeam_runtime::testing::run_local(
         pulsebeam_runtime::testing::test_host_ip("192.168.250.101"),
         async {
@@ -238,7 +238,10 @@ fn cross_residence_rejoin_waits_for_last_original_writer() {
                     connection: original,
                 })
                 .unwrap();
-            let mut inbox = Inbox::attach(limits.inbox_capacity, vec![port]).await;
+            let inbox_capacity = limits.inbox_capacity;
+            let mut inbox = Inbox::attach(inbox_capacity, vec![port]).await;
+            let shutdown = pulsebeam_runtime::sync::CancellationToken::new();
+            let tcp_shutdown = pulsebeam_runtime::sync::CancellationToken::new();
             let (service, listener) = ice_tcp::Service::start(
                 "127.0.0.1:0".parse().unwrap(),
                 vec![],
@@ -250,7 +253,8 @@ fn cross_residence_rejoin_waits_for_last_original_writer() {
                 limits,
                 1,
                 None,
-                pulsebeam_runtime::sync::CancellationToken::new(),
+                shutdown.clone(),
+                tcp_shutdown.clone(),
             )
             .await
             .unwrap();
@@ -333,6 +337,54 @@ fn cross_residence_rejoin_waits_for_last_original_writer() {
                 actor.check_connection_capacity(),
                 Err(ControllerError::ConnectionCapacity)
             ));
+            cores[1].set_ice_aliases(aliases.clone());
+            let successor_port = actor
+                .core
+                .ice_ingress(crate::ice_aliases::Target {
+                    address: next_address,
+                    connection: successor,
+                })
+                .unwrap();
+            let mut successor_inbox = Inbox::attach(inbox_capacity, vec![successor_port]).await;
+            let held = hold_writer(&mut cores[1], next_address, &alias, listener, &mut successor_inbox)
+                .await;
+
+            let capacity = NonZeroUsize::new(4).unwrap();
+            let (commands, command_rx) = mailbox::bounded(capacity);
+            let (_events, event_rx) = mailbox::bounded(capacity);
+            let (reply, mut response) = oneshot::channel();
+            let probe = |reply| ControllerCommand::InspectMediaProtection {
+                room,
+                publication: successor
+                    .fixture_publication(crate::entity::TrackKind::Data, "shutdown-probe"),
+                reply,
+            };
+            commands.try_send(probe(reply)).unwrap();
+            let mut controller = std::pin::pin!(FabricRuntime::run_edge(
+                actor, command_rx, event_rx, shutdown.clone(),
+            ));
+            shutdown.cancel();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(controller.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                response.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(matches!(
+                commands.try_send(probe(oneshot::channel().0)),
+                Err(mailbox::TrySendError::Closed(_))
+            ));
+            assert_eq!(aliases.lookup(alias.token(), alias.epoch()), None);
+
+            cores[1].apply_updates(usize::MAX);
+            assert!(controller.as_mut().poll(&mut cx).is_pending());
+            assert!(!tcp_shutdown.is_cancelled());
+            settle_writer(held, &mut cores[1], &mut successor_inbox).await;
+            cores[1].apply_updates(usize::MAX);
+            pulsebeam_runtime::time::timeout(Duration::from_secs(1), controller)
+                .await
+                .unwrap();
+            assert_eq!(cores[1].participant_count(), 0);
             service.finish().await.unwrap();
         },
     );

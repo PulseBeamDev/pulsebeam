@@ -469,6 +469,7 @@ impl Service {
         limits: Limits,
         ingress_scopes: usize,
         spare_core: Option<usize>,
+        stop_admissions: CancellationToken,
         shutdown: CancellationToken,
     ) -> io::Result<(Self, SocketAddr)> {
         limits.validate(ingress_scopes)?;
@@ -480,7 +481,7 @@ impl Service {
                 let bound = listener.local_addr()?;
                 Ok((
                     bound,
-                    accept_loop(listener, advertised, routing, limits, frames, stop),
+                    accept_loop(listener, advertised, routing, limits, frames, stop_admissions, stop),
                 ))
             })
             .await?;
@@ -508,6 +509,7 @@ async fn accept_loop(
     routing: Routing,
     limits: Limits,
     frames: FrameBudget,
+    stop_admissions: CancellationToken,
     shutdown: CancellationToken,
 ) {
     use std::sync::Arc;
@@ -524,10 +526,15 @@ async fn accept_loop(
     let mut cpu_due = time::interval(Duration::from_secs(1));
     cpu_due.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut cpu_sample = role::thread_cpu_nanos();
+    let mut listener = Some(listener);
     loop {
         pulsebeam_runtime::select! {
             biased;
             _ = shutdown.cancelled() => break,
+            _ = stop_admissions.cancelled(), if listener.is_some() => {
+                // Keep existing flows alive for their exact writer cutoff.
+                drop(listener.take());
+            }
             _ = cpu_due.tick() => observe_cpu(&mut cpu_sample),
             Some(ip) = done_rx.recv() => {
                 if let Some(count) = ips.get_mut(&ip) {
@@ -538,7 +545,9 @@ async fn accept_loop(
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result { tracing::error!(?error, "ICE-TCP connection task failed"); }
             }
-            accepted = listener.accept() => {
+            Some(accepted) = async {
+                Some(listener.as_ref()?.accept().await)
+            }, if listener.is_some() => {
                 let Ok((stream, remote)) = accepted else {
                     metrics::counter!("ice_tcp_rejected", "reason" => "accept_error").increment(1);
                     task::yield_now().await;

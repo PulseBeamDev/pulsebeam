@@ -42,6 +42,7 @@ use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig, WorkerOccupancies};
 use std::num::NonZeroUsize;
 
 const RESIDENT_CEILING: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
+const CONTROL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 type SteeringFactory =
     Box<dyn FnOnce(&[pulsebeam_udp::BoundUdpSocket]) -> Result<Box<dyn Steering>> + Send>;
@@ -767,6 +768,12 @@ impl NodeBuilder {
             .local_addr
             .unwrap_or_else(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0));
         let mut control_tasks = JoinSet::new();
+        let mut controller_task = JoinSet::new();
+        // The caller's token stops admission. Keep the existing workers and
+        // their supporting I/O alive until the controller finishes retirement.
+        let worker_shutdown = CancellationToken::new();
+        let service_shutdown = CancellationToken::new();
+        let tcp_shutdown = service_shutdown.child_token();
         let global_clock = crate::clock::reference::ClockService::start(self.time_source)
             .await
             .context("initializing the node media clock")?;
@@ -836,7 +843,7 @@ impl NodeBuilder {
         // This is the only owner of data-plane execution. The caller runtime
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(workers = data_threads, "starting data workers");
-        let mut shard_executor = DataExecutor::new(execution, shutdown.clone()).await?;
+        let mut shard_executor = DataExecutor::new(execution, worker_shutdown.clone()).await?;
         let occupancies = shard_executor.worker_occupancies();
         let workers = NonZeroUsize::new(shard_executor.worker_count())
             .context("missing dataplane workers")?;
@@ -911,6 +918,7 @@ impl NodeBuilder {
                     shard_count,
                     spare_core,
                     shutdown.clone(),
+                    tcp_shutdown.clone(),
                 )
                 .await
                 .context("starting passive ICE-TCP")?;
@@ -1140,7 +1148,7 @@ impl NodeBuilder {
             shard_commands.push(shard_command_tx);
         }
 
-        control_tasks.spawn(global_clock.run(clock_senders, shutdown.child_token()));
+        control_tasks.spawn(global_clock.run(clock_senders, service_shutdown.child_token()));
 
         if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
             control_tasks.spawn(ignore(ctx.serve_internal_http(
@@ -1242,23 +1250,25 @@ impl NodeBuilder {
                 let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
                 boot_results.push(result);
                 let sender = candidates.clone();
-                let cancel = shutdown.clone();
+                let stop = service_shutdown.child_token();
+                let node_shutdown = shutdown.clone();
                 control_tasks.spawn(async move {
                     #[cfg(not(feature = "sim"))]
-                    let result = adjacency.run_boot(clock_origin, sender, cancel.child_token()).await;
+                    let result = adjacency.run_boot(clock_origin, sender, stop).await;
                     #[cfg(feature = "sim")]
-                    let result = run_sim_enrolled_sessions(remote, sessions, sender, cancel.child_token()).await;
-                    if result.is_err() { cancel.cancel(); }
+                    let result = run_sim_enrolled_sessions(remote, sessions, sender, stop).await;
+                    if result.is_err() { node_shutdown.cancel(); }
                     let _ = report.send(result);
                 });
             }
             drop(candidates);
             let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
             boot_results.push(result);
-            let cancel = shutdown.clone();
+            let stop = service_shutdown.child_token();
+            let node_shutdown = shutdown.clone();
             control_tasks.spawn(async move {
-                let result = boot.admit_sessions(candidate_rx, admitted, Some(discovery), cancel.child_token()).await;
-                if result.is_err() { cancel.cancel(); }
+                let result = boot.admit_sessions(candidate_rx, admitted, Some(discovery), stop).await;
+                if result.is_err() { node_shutdown.cancel(); }
                 let _ = report.send(result);
             });
         }
@@ -1279,11 +1289,12 @@ impl NodeBuilder {
                 .await
                 .context("initializing regional control adjacency")?;
                 let (sender, receiver) = pulsebeam_runtime::sync::mpsc::channel(1);
-                let shutdown = shutdown.clone();
+                let stop = service_shutdown.child_token();
+                let node_shutdown = shutdown.clone();
                 control_tasks.spawn(async move {
-                    if let Err(error) = adjacency.run(clock_origin, sender, shutdown.child_token()).await {
+                    if let Err(error) = adjacency.run(clock_origin, sender, stop).await {
                         tracing::error!(%error, "regional control service failed");
-                        shutdown.cancel();
+                        node_shutdown.cancel();
                     }
                 });
                 Some(crate::cluster::mesh::Port { sessions: receiver, roles, cost })
@@ -1318,7 +1329,7 @@ impl NodeBuilder {
             network.set_publisher_handoff_store(store)?;
         }
         for host in hosts {
-            let cancellation = shutdown.child_token();
+            let cancellation = service_shutdown.child_token();
             let node_shutdown = shutdown.clone();
             let (report, result) = pulsebeam_runtime::sync::oneshot::channel();
             link_results.push(result);
@@ -1357,7 +1368,7 @@ impl NodeBuilder {
             let max_connections = self.max_connections;
             let key_registry = self.key_registry.clone();
             let edge_media_mesh = media_mesh.clone();
-            control_tasks.spawn(async move {
+            controller_task.spawn(async move {
                 let mut controller = ControllerActor::for_edge(
                     controller_rng, shard_commands, candidates, &mut fabric,
                 );
@@ -1374,7 +1385,7 @@ impl NodeBuilder {
                 FabricRuntime::run_edge(controller, controller_command_rx, shard_event_rx, control_shutdown).await;
             });
         } else {
-            control_tasks.spawn(ignore(fabric.run(controller_command_rx, shard_event_rx, control_shutdown)));
+            controller_task.spawn(fabric.run(controller_command_rx, shard_event_rx, control_shutdown));
         }
 
         if let Some(listener) = self.operator_listener {
@@ -1432,16 +1443,22 @@ impl NodeBuilder {
             });
         }
 
-        // Wait for shutdown
         loop {
             pulsebeam_runtime::select! {
-                result = control_tasks.join_next() => match result {
-                    Some(result) => { result.context("control service task failed")?; }
-                    None => break,
-                },
+                biased;
                 _ = shutdown.cancelled() => {
                     tracing::info!("node received shutdown");
                     break;
+                }
+                _ = worker_shutdown.cancelled() => break,
+                _ = tcp_shutdown.cancelled() => break,
+                result = controller_task.join_next() => {
+                    result.context("missing node controller")?.context("node controller failed")?;
+                    anyhow::ensure!(shutdown.is_cancelled(), "node controller exited before shutdown");
+                    break;
+                }
+                Some(result) = control_tasks.join_next() => {
+                    result.context("control service task failed")?;
                 }
             }
         }
@@ -1449,7 +1466,9 @@ impl NodeBuilder {
         Ok(())
         }.await;
         shutdown.cancel();
-        let mut control_error = None;
+        let mut control_error = finish_controller(&mut controller_task).await;
+        service_shutdown.cancel();
+        worker_shutdown.cancel();
         while let Some(result) = control_tasks.join_next().await {
             if let Err(error) = result {
                 control_error.get_or_insert(error);
@@ -1481,6 +1500,22 @@ impl NodeBuilder {
             return Err(error.into());
         }
         Ok(())
+    }
+}
+
+async fn finish_controller(
+    controller: &mut JoinSet<()>,
+) -> Option<pulsebeam_runtime::task::JoinError> {
+    match pulsebeam_runtime::time::timeout(CONTROL_DRAIN_TIMEOUT, controller.join_next()).await {
+        Ok(result) => result.and_then(Result::err),
+        Err(_) => {
+            tracing::warn!("node shutdown cutoff did not drain before the deadline");
+            controller.abort_all();
+            controller
+                .join_next()
+                .await
+                .and_then(|result| result.err().filter(|error| !error.is_cancelled()))
+        }
     }
 }
 
@@ -2056,6 +2091,16 @@ mod tests {
             node.await.unwrap().unwrap();
             drop(occupied);
         });
+    }
+
+    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
+    async fn shutdown_deadline_joins_an_unresponsive_controller() {
+        let mut controller = JoinSet::new();
+        controller.spawn(std::future::pending());
+        let started = pulsebeam_runtime::time::Instant::now();
+        assert!(finish_controller(&mut controller).await.is_none());
+        assert!(started.elapsed() >= CONTROL_DRAIN_TIMEOUT);
+        assert!(controller.is_empty());
     }
 
     #[test]

@@ -478,7 +478,7 @@ impl FabricRuntime {
 
     pub(crate) async fn run_edge(
         mut edge: ControllerActor<'_>,
-        mut command_rx: mailbox::Receiver<ControllerCommand>,
+        command_rx: mailbox::Receiver<ControllerCommand>,
         mut shard_event_rx: mailbox::Receiver<ShardEventMessage>,
         shutdown: CancellationToken,
     ) {
@@ -486,8 +486,20 @@ impl FabricRuntime {
         poll_interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         describe_controller_metrics();
+        let mut commands = Some(command_rx);
 
         loop {
+            if shutdown.is_cancelled() {
+                if let Some(commands) = commands.take() {
+                    reject_commands(commands).await;
+                    edge.begin_shutdown().await;
+                }
+                if edge.shutdown_drained() {
+                    return;
+                }
+                // Busy receipt lanes must not starve workers or the node's deadline.
+                pulsebeam_runtime::task::yield_now().await;
+            }
             let authorization_deadline = edge
                 .authorization_expiries
                 .first()
@@ -503,7 +515,7 @@ impl FabricRuntime {
                 let trusted = edge.network.receipt_ready();
                 pulsebeam_runtime::select! {
                     biased;
-                    _ = shutdown.cancelled() => break,
+                    _ = shutdown.cancelled(), if commands.is_some() => continue,
                     _ = time::sleep_until(
                         authorization_deadline.unwrap_or_else(time::Instant::now)
                     ), if authorization_deadline.is_some() => false,
@@ -543,14 +555,28 @@ impl FabricRuntime {
                         false
                     },
                     _ = poll_interval.tick() => true,
-                    true = command_rx.readable() => false,
+                    true = async {
+                        match &mut commands {
+                            Some(lane) => lane.readable().await,
+                            None => false,
+                        }
+                    } => false,
                 }
             };
 
             #[cfg(feature = "sim")]
-            crate::sim_metrics::wait_controller_stall().await;
+            if commands.is_some() {
+                pulsebeam_runtime::select! {
+                    biased;
+                    _ = shutdown.cancelled() => continue,
+                    _ = crate::sim_metrics::wait_controller_stall() => {},
+                }
+            }
+            if commands.is_some() && shutdown.is_cancelled() {
+                continue;
+            }
 
-            edge.tick(&mut command_rx, &mut shard_event_rx, maintenance_due);
+            edge.tick(commands.as_mut(), &mut shard_event_rx, maintenance_due);
         }
     }
 
@@ -563,7 +589,7 @@ impl FabricRuntime {
         let mut interval = time::interval(SHARD_LOAD_POLL_INTERVAL);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut ready = false;
-        loop {
+        while !shutdown.is_cancelled() {
             if !ready {
                 let trusted = self.network.receipt_ready();
                 let deadline = self.network.deadline();
@@ -600,5 +626,13 @@ impl FabricRuntime {
             self.io.publish_staged();
             ready = self.io.flush_update_backlogs(SHARD_UPDATE_EGRESS_BUDGET).1;
         }
+        reject_commands(command_rx).await;
     }
+}
+
+async fn reject_commands(mut commands: mailbox::Receiver<ControllerCommand>) {
+    commands.close();
+    // Receiver drop closes the lane but does not drop queued replies while
+    // producers still own the queue. Include sends already racing with close.
+    while commands.recv().await.is_some() {}
 }
