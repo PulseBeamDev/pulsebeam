@@ -8,8 +8,6 @@ use crate::{
     socket_ingress::SocketAddress,
 };
 
-use super::core::ShardCore;
-
 // Every offer owns one of the controller's pending materialization slots. Even
 // if every slot selects the same residence, the offers fit without a backlog.
 pub(crate) const PENDING_LIMIT: usize = 16;
@@ -44,17 +42,17 @@ impl Activation {
     }
 }
 
-pub(super) struct Port {
+pub(crate) struct Port {
     offers: mailbox::Sender<Offer>,
     wake: mailbox::Sender<()>,
 }
 
-pub(super) struct Resident {
+pub(crate) struct Resident {
     offers: mailbox::Receiver<Offer>,
     wake: mailbox::Receiver<()>,
 }
 
-pub(super) fn rendezvous() -> (Port, Resident) {
+pub(crate) fn rendezvous() -> (Port, Resident) {
     let (send, receive) = mailbox::bounded(const { NonZeroUsize::new(PENDING_LIMIT).unwrap() });
     let (wake, ready) = mailbox::bounded(NonZeroUsize::MIN);
     (
@@ -67,7 +65,7 @@ pub(super) fn rendezvous() -> (Port, Resident) {
 }
 
 impl Port {
-    pub(super) fn offer(
+    pub(crate) fn offer(
         &self,
         request: Request,
         installed: oneshot::Sender<Receipt>,
@@ -96,33 +94,20 @@ impl Port {
 }
 
 impl Resident {
-    pub(super) async fn readable(&mut self) -> bool {
+    pub(crate) async fn readable(&mut self) -> bool {
         pulsebeam_runtime::select! {
             true = self.offers.readable() => true,
-            // ShardWorker recreates this future on each poll. The mailbox
-            // keeps the parked worker armed when the future is dropped.
+            // The mailbox retains readiness across a canceled wait.
             true = self.wake.readable() => true,
             else => false,
         }
     }
 
-    pub(super) fn drain(&mut self, core: &mut ShardCore) -> usize {
-        let activated = if self.wake.try_recv().is_ok() {
-            core.activate_released_rtc()
-        } else {
-            0
-        };
-        for progressed in activated..PENDING_LIMIT {
-            let Ok(offer) = self.offers.try_recv() else {
-                return progressed;
-            };
-            core.prepare_rtc(offer);
-        }
-        activated.max(PENDING_LIMIT)
+    pub(crate) fn activated(&mut self) -> bool {
+        self.wake.try_recv().is_ok()
     }
 
-    #[cfg(test)]
-    pub(super) fn take(&mut self) -> Option<Offer> {
+    pub(crate) fn take(&mut self) -> Option<Offer> {
         self.offers.try_recv().ok()
     }
 }

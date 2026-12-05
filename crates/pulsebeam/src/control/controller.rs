@@ -41,11 +41,9 @@ use crate::{
     entity::{ConnectionId, EndpointKey, ParticipantId, ProjectRoomKey, PublicationKey, RoomId},
     id::ShardId,
     log::{self, ConnectionEnd},
+    participant::rtc_install,
     route::TransportCutoffTarget,
-    shard::{
-        rtc_install,
-        worker::{ShardEvent, ShardEventMessage},
-    },
+    shard::worker::{ShardEvent, ShardEventMessage},
 };
 use pulsebeam_core::auth::{
     AuthorizationExpiry, KeyRegistry, MAX_COMPACT_TOKEN_LEN, TokenError, VerifiedAuthorization,
@@ -863,6 +861,7 @@ pub struct ControllerActor<'fabric> {
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
     core: ControllerCore,
     rtc_admissions: Option<placement::Admissions>,
+    rtc_installs: Vec<rtc_install::Port>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
     admission_placement: Option<crate::node::AdmissionPlacement>,
     negotiator: Negotiator,
@@ -923,6 +922,7 @@ impl<'fabric> ControllerActor<'fabric> {
             fabric_workers: None,
             core,
             rtc_admissions: None,
+            rtc_installs: Vec::new(),
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             admission_placement: None,
             negotiator: Negotiator::new(candidates),
@@ -1019,8 +1019,10 @@ impl<'fabric> ControllerActor<'fabric> {
         &mut self,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         workers: Vec<usize>,
+        installs: Vec<rtc_install::Port>,
     ) {
         self.rtc_admissions = Some(placement::Admissions::new(registrar, workers));
+        self.rtc_installs = installs;
     }
 
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -2106,10 +2108,9 @@ impl<'fabric> ControllerActor<'fabric> {
             MaterializationRequest::Rtc(request) => {
                 let (applied, receipt) = oneshot::channel();
                 let activation = self
-                    .peer
-                    .fabric_owners
+                    .rtc_installs
                     .get(pending.shard.index())
-                    .and_then(|owner| owner.install_rtc(request, applied, defer_rtc));
+                    .and_then(|owner| owner.offer(request, applied, defer_rtc));
                 Some(RtcInstall {
                     activation,
                     receipt,
@@ -5532,7 +5533,7 @@ mod replacement_tests {
             wall,
         );
         assert!(
-            shard_rx.take_rtc().is_none(),
+            shard_rx.take().is_none(),
             "QUIC uses its association rendezvous"
         );
         let Ok(AdmissionStep::Install(request)) = resident.try_recv() else {
@@ -5607,26 +5608,18 @@ mod replacement_tests {
     fn actor_with_receivers(
         fabric: &mut FabricRuntime,
         shard_count: usize,
-    ) -> (
-        ControllerActor<'_>,
-        Vec<crate::shard::fabric_owner::FabricOwnerReceiver>,
-    ) {
-        let (owners, receivers) = (0..shard_count)
-            .map(|_| crate::shard::fabric_owner::channel())
-            .unzip();
-        fabric.parts().1.set_fabric_owners(owners);
-        let rng = pulsebeam_runtime::rand::seeded_rng(19);
-        let actor = ControllerActor::for_edge(rng, Vec::new(), fabric);
-        (actor, receivers)
+    ) -> (ControllerActor<'_>, Vec<rtc_install::Resident>) {
+        let (ports, installs) = (0..shard_count).map(|_| rtc_install::rendezvous()).unzip();
+        let mut actor = actor_with_shards(fabric, shard_count);
+        actor.rtc_installs = ports;
+        (actor, installs)
     }
 
-    fn take_rtc_offer(
-        residents: &mut [crate::shard::fabric_owner::FabricOwnerReceiver],
-    ) -> (usize, rtc_install::Offer) {
+    fn take_rtc_offer(residents: &mut [rtc_install::Resident]) -> (usize, rtc_install::Offer) {
         residents
             .iter_mut()
             .enumerate()
-            .find_map(|(index, resident)| resident.take_rtc().map(|offer| (index, offer)))
+            .find_map(|(index, resident)| resident.take().map(|offer| (index, offer)))
             .expect("missing RTC install offer")
     }
 
@@ -6565,7 +6558,7 @@ mod replacement_tests {
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx)
                 .is_pending()
         );
-        assert_eq!(residents[1].drain_rtc(&mut execution), 1);
+        assert_eq!(execution.drain_rtc_installs(&mut residents[1]), 1);
         assert!(
             ControllerActor::poll_materializations(&mut actor.materializations, &mut cx).is_ready()
         );
@@ -6624,7 +6617,7 @@ mod replacement_tests {
                 .get_participant(&participants[1])
                 .is_none()
         );
-        drop(residents[0].take_rtc().unwrap());
+        drop(residents[0].take().unwrap());
         actor.tick(Some(&mut commands), &mut events, false);
         assert!(matches!(
             stalled.try_recv().unwrap(),
@@ -6681,7 +6674,7 @@ mod replacement_tests {
 
         let first = connection_id(1);
         let (first_address, first_alias, mut response) = start(&mut actor, first);
-        let mut offer = resident.take_rtc().unwrap();
+        let mut offer = resident.take().unwrap();
         let (capture, mut applied) = oneshot::channel();
         let controller = std::mem::replace(&mut offer.installed, capture);
         execution.prepare_rtc(offer);
@@ -6703,14 +6696,14 @@ mod replacement_tests {
         if matches!(mode, UnownedReplacement::MismatchedReceipt) {
             let second = connection_id(3);
             let (_, alias, mut response) = start(&mut actor, second);
-            let mut offer = resident.take_rtc().unwrap();
+            let mut offer = resident.take().unwrap();
             let (actual, _unused) = oneshot::channel();
             let original = std::mem::replace(&mut offer.installed, actual);
             execution.prepare_rtc(offer);
             actor.advance_materializations();
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
-            assert_eq!(resident.drain_rtc(&mut execution), 1);
+            assert_eq!(execution.drain_rtc_installs(resident), 1);
             original.send((first, first_address, None)).unwrap();
             actor.advance_materializations();
             assert!(matches!(
@@ -6763,7 +6756,7 @@ mod replacement_tests {
             let second = connection_id(3);
             let (_, alias, mut response) = start(&mut actor, second);
             // The offer reaches the resident before it applies the old removal.
-            let offer = resident.take_rtc().unwrap();
+            let offer = resident.take().unwrap();
             let retired = TransportCutoffTarget {
                 connection: first,
                 transport: first_address,
@@ -6791,7 +6784,7 @@ mod replacement_tests {
                 "a local receipt alone cannot recycle the predecessor transport"
             );
             assert_eq!(lookup(alias), None);
-            assert_eq!(resident.drain_rtc(&mut execution), 0);
+            assert_eq!(execution.drain_rtc_installs(resident), 0);
             assert!(matches!(
                 response.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -6802,7 +6795,7 @@ mod replacement_tests {
             actor.handle_shard_event((remote, event));
             assert!(!actor.retiring_transports.contains(endpoint, retired));
             actor.advance_materializations();
-            assert_eq!(resident.drain_rtc(&mut execution), 1);
+            assert_eq!(execution.drain_rtc_installs(resident), 1);
             actor.advance_materializations();
             assert_eq!(lookup(alias).map(|target| target.connection), Some(second));
             assert!(response.await.unwrap().is_ok());
@@ -6815,7 +6808,7 @@ mod replacement_tests {
         let (_, _, stale) = start(&mut actor, connection_id(2));
         let third = connection_id(4);
         let (_, third_alias, mut third_response) = start(&mut actor, third);
-        let replacing = resident.take_rtc().unwrap();
+        let replacing = resident.take().unwrap();
         assert!(replacing.activation.is_some());
         execution.prepare_rtc(replacing);
         actor.advance_materializations();
@@ -6830,13 +6823,13 @@ mod replacement_tests {
             third_response.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(resident.drain_rtc(&mut execution), 0);
+        assert_eq!(execution.drain_rtc_installs(resident), 0);
         assert_eq!(execution.participant_count(), 1);
 
         // The third offer cannot be prepared against an uninstalled incumbent.
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        assert_eq!(resident.drain_rtc(&mut execution), 1);
+        assert_eq!(execution.drain_rtc_installs(resident), 1);
         actor.advance_materializations();
         assert_eq!(
             lookup(second_alias).map(|target| target.connection),
@@ -6847,7 +6840,7 @@ mod replacement_tests {
             stale.await.unwrap(),
             Err(ControllerError::Superseded)
         ));
-        let replacing = resident.take_rtc().unwrap();
+        let replacing = resident.take().unwrap();
         assert!(replacing.activation.is_some());
         execution.prepare_rtc(replacing);
         actor.advance_materializations();
@@ -6859,7 +6852,7 @@ mod replacement_tests {
         assert!(!actor.current_incarnation(participant, third));
         assert!(execution.apply_updates(usize::MAX) > 0);
         actor.advance_materializations();
-        assert_eq!(resident.drain_rtc(&mut execution), 1);
+        assert_eq!(execution.drain_rtc_installs(resident), 1);
         actor.advance_materializations();
         assert_eq!(
             lookup(third_alias).map(|target| target.connection),
@@ -7548,7 +7541,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none())
+                .all(|resident| resident.take().is_none())
         );
         let principal = ownership::PrincipalKey::from_principal(&authenticated, Some(room));
         assert_eq!(
@@ -7831,7 +7824,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none()),
+                .all(|resident| resident.take().is_none()),
             "old physical work blocks new RTC offers"
         );
         assert!(
@@ -7918,7 +7911,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none())
+                .all(|resident| resident.take().is_none())
         );
         assert_eq!(actor.materializations.len(), 2);
         actor.ownership.retire(&old_ticket, now);
@@ -7978,7 +7971,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none())
+                .all(|resident| resident.take().is_none())
         );
 
         shards[0].prepare_rtc(old_offer);
@@ -7995,7 +7988,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none())
+                .all(|resident| resident.take().is_none())
         );
         assert_eq!(shards[1].apply_updates(1), 0);
         pulsebeam_runtime::task::yield_now().await;
@@ -8020,7 +8013,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none()),
+                .all(|resident| resident.take().is_none()),
             "native close alone does not release authority"
         );
 
@@ -8069,7 +8062,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none()),
+                .all(|resident| resident.take().is_none()),
             "transport retirement cannot replace an earlier remote withdrawal's drain"
         );
         assert_eq!(shards[1].participant_count(), 1);
@@ -8159,7 +8152,7 @@ mod replacement_tests {
         assert!(
             residents
                 .iter_mut()
-                .all(|resident| resident.take_rtc().is_none())
+                .all(|resident| resident.take().is_none())
         );
         assert_eq!(
             actor.ownership.result(&next_ticket, now).unwrap().as_ref(),
@@ -8257,7 +8250,7 @@ mod replacement_tests {
             assert!(
                 residents
                     .iter_mut()
-                    .all(|resident| resident.take_rtc().is_none())
+                    .all(|resident| resident.take().is_none())
             );
             let issued = to_bytes(issued.into_body(), 1_024).await.unwrap();
             let issued: serde_json::Value = serde_json::from_slice(&issued).unwrap();
@@ -8306,7 +8299,7 @@ mod replacement_tests {
             assert!(
                 residents
                     .iter_mut()
-                    .all(|resident| resident.take_rtc().is_none())
+                    .all(|resident| resident.take().is_none())
             );
 
             let mut creating = Box::pin(app.clone().oneshot(create(&claim_token)));
@@ -8458,7 +8451,7 @@ mod replacement_tests {
                 assert!(
                     residents
                         .iter_mut()
-                        .all(|resident| resident.take_rtc().is_none())
+                        .all(|resident| resident.take().is_none())
                 );
                 let replayed = retrying.await.unwrap();
                 assert_eq!(replayed.status(), status);
@@ -8541,7 +8534,7 @@ mod replacement_tests {
                 assert!(
                     residents
                         .iter_mut()
-                        .all(|resident| resident.take_rtc().is_none())
+                        .all(|resident| resident.take().is_none())
                 );
             }
             let accepted = mutate(
@@ -8561,7 +8554,7 @@ mod replacement_tests {
                 2
             );
             for (resident, shard) in residents.iter_mut().zip(&mut shards) {
-                resident.drain_rtc(shard);
+                shard.drain_rtc_installs(resident);
             }
             let stale = mutate(
                 app.clone(),

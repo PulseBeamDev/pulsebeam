@@ -614,7 +614,7 @@ mod tests {
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let peer = link.reserve_network_id().unwrap();
         let (_, frames) = link.create_port().unwrap();
-        core.set_wan_receive(crate::link::receive::ReceivePort::new(shard, frames, now));
+        core.set_wan_receive(crate::link::receive::ReceiveAddress::new(shard, &frames));
         io.set_links(link, now);
         let publisher = ConnectionId::new();
         let publication = publisher.fixture_publication(crate::entity::TrackKind::Data, "transit");

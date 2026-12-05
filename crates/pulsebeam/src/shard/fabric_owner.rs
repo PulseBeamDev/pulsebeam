@@ -19,7 +19,6 @@ use crate::{
 use super::{
     core::{ShardCore, ShardExecution},
     feedback::{FeedbackSender, FeedbackTarget},
-    rtc_install,
 };
 
 const CAPACITY: NonZeroUsize = const { NonZeroUsize::new(256).unwrap() };
@@ -28,7 +27,6 @@ const BUDGET: usize = 32;
 pub(crate) struct FabricOwnerSender {
     mailbox: mailbox::Sender<Request>,
     withdrawals: mailbox::Sender<WithdrawalBatch>,
-    rtc: rtc_install::Port,
     resident: oneshot::Sender<()>,
 }
 
@@ -39,7 +37,6 @@ pub(crate) struct FabricOwnerReceiver {
     withdrawal_waiting: Option<WithdrawalBatch>,
     withdrawal_needs_turn: bool,
     settling: Vec<WorkerMediaWithdrawal>,
-    rtc: rtc_install::Resident,
     _resident: oneshot::Receiver<()>,
 }
 
@@ -115,13 +112,11 @@ enum Operation {
 pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
     let (sender, mailbox) = mailbox::bounded(CAPACITY);
     let (withdrawals, withdrawal_rx) = mailbox::bounded(CAPACITY);
-    let (install, rtc) = rtc_install::rendezvous();
     let (resident, lifetime) = oneshot::channel();
     (
         FabricOwnerSender {
             mailbox: sender,
             withdrawals,
-            rtc: install,
             resident,
         },
         FabricOwnerReceiver {
@@ -131,7 +126,6 @@ pub(crate) fn channel() -> (FabricOwnerSender, FabricOwnerReceiver) {
             withdrawal_waiting: None,
             withdrawal_needs_turn: false,
             settling: Vec::new(),
-            rtc,
             _resident: lifetime,
         },
     )
@@ -155,15 +149,6 @@ impl FabricOwnerSender {
         batch: WithdrawalBatch,
     ) -> Result<(), mailbox::TrySendError<WithdrawalBatch>> {
         self.withdrawals.try_send(batch)
-    }
-
-    pub(crate) fn install_rtc(
-        &self,
-        request: rtc_install::Request,
-        installed: oneshot::Sender<rtc_install::Receipt>,
-        deferred: bool,
-    ) -> Option<rtc_install::Activation> {
-        self.rtc.offer(request, installed, deferred)
     }
 
     pub(crate) fn send_feedback(
@@ -399,21 +384,15 @@ impl FabricOwnerSender {
 }
 
 impl FabricOwnerReceiver {
-    pub(crate) fn drain_rtc(&mut self, core: &mut ShardCore) -> usize {
-        self.rtc.drain(core)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_rtc(&mut self) -> Option<rtc_install::Offer> {
-        self.rtc.take()
-    }
-
     pub(super) async fn readable(&mut self) -> bool {
         if std::mem::take(&mut self.withdrawal_needs_turn) {
             return true;
         }
+        if self.waiting.is_some() && self.withdrawal_waiting.is_some() {
+            // Only the update frontier or a writer disposition can unblock retained work.
+            return std::future::pending().await;
+        }
         pulsebeam_runtime::select! {
-            true = self.rtc.readable() => true,
             true = self.withdrawals.readable(), if self.withdrawal_waiting.is_none() => {
                 // A later frontier or an in-flight writer may still block this
                 // batch. Retain it instead of waking on it again while parked.

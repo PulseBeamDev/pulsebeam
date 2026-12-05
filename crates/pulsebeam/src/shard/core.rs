@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-use super::{rtc_install, worker::ShardEvent};
+use super::worker::ShardEvent;
 use crate::participant::owner::{
     DataPublisherInstall, DdObservation, INPUT_CAPACITY as RTC_INPUT_CAPACITY, ManagedRtpBinding,
     RtcAdmission, RtcControl, RtcDataControl, RtcDataOffer, RtcDataResult, RtcLink, RtcMessage,
@@ -47,6 +47,7 @@ use crate::participant::owner::{
         RtpSourceInstall,
     },
 };
+use crate::participant::rtc_install;
 #[cfg(test)]
 use crate::{
     participant::{
@@ -137,7 +138,7 @@ struct PendingRtcInstall {
     transport: NodeTransportAddress,
     ingress: Option<crate::socket_ingress::SocketAddress>,
     config: ConnectionConfig,
-    installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
+    installed: pulsebeam_runtime::sync::oneshot::Sender<rtc_install::Receipt>,
 }
 
 struct PreparedRtc {
@@ -384,7 +385,7 @@ struct RegisteredRtcPath {
 struct StartedRtc {
     who: crate::shard::events::ParticipantBinding,
     profile: crate::control::controller::SignalingProtocol,
-    installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
+    installed: pulsebeam_runtime::sync::oneshot::Sender<rtc_install::Receipt>,
     join: pulsebeam_runtime::rt::RunnableJoin,
     outcome: std::io::Result<()>,
 }
@@ -539,7 +540,7 @@ impl RegisteredRtcPath {
         who: crate::shard::events::ParticipantBinding,
         start: RtcStart,
         profile: crate::control::controller::SignalingProtocol,
-        installed: pulsebeam_runtime::sync::oneshot::Sender<super::rtc_install::Receipt>,
+        installed: pulsebeam_runtime::sync::oneshot::Sender<rtc_install::Receipt>,
     ) {
         self.starts.spawn_local(async move {
             let (join, outcome) = start.confirm().await;
@@ -1761,26 +1762,6 @@ impl ShardCore {
         Ok(())
     }
 
-    pub(super) fn update_and_wan_readiness(
-        &mut self,
-    ) -> (
-        impl Future<Output = bool> + '_,
-        impl Future<Output = bool> + '_,
-    ) {
-        let updates = Self::wait_for_update(
-            &mut self.updates,
-            self.execution.registered_rtc_path.as_deref_mut(),
-        );
-        let wan = self.execution.runtime.wan_receive.as_mut();
-        (updates, async {
-            match wan {
-                Some(port) => port.readable().await,
-                None => false,
-            }
-        })
-    }
-
-    #[cfg(test)]
     pub(crate) async fn update_readable(&mut self) -> bool {
         Self::wait_for_update(
             &mut self.updates,
@@ -1805,6 +1786,21 @@ impl ShardCore {
         }
     }
 
+    pub(crate) fn drain_rtc_installs(&mut self, installs: &mut rtc_install::Resident) -> usize {
+        let activated = if installs.activated() {
+            self.activate_released_rtc()
+        } else {
+            0
+        };
+        for progressed in activated..rtc_install::PENDING_LIMIT {
+            let Some(offer) = installs.take() else {
+                return progressed;
+            };
+            self.prepare_rtc(offer);
+        }
+        activated.max(rtc_install::PENDING_LIMIT)
+    }
+
     pub(crate) fn prepare_rtc(&mut self, offer: rtc_install::Offer) {
         self.execution.prepare_rtc(offer);
         self.execution.retry_participant_effects();
@@ -1818,34 +1814,28 @@ impl ShardCore {
         activated
     }
 
-    pub(crate) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceivePort) {
+    pub(crate) fn set_wan_receive(&mut self, receive: crate::link::receive::ReceiveAddress) {
         self.execution.runtime.wan_receive = Some(receive);
     }
 
     #[cfg(test)]
-    fn set_fixture_wan_receive(&mut self) -> pulsebeam_link::LinkControl<crate::link::WanDelivery> {
-        let now = Instant::now();
+    fn set_fixture_wan_receive(
+        &mut self,
+    ) -> (
+        pulsebeam_link::LinkControl<crate::link::WanDelivery>,
+        pulsebeam_link::LinkRx<crate::link::WanDelivery>,
+    ) {
         let mut link =
             pulsebeam_link::LinkControl::new(|| pulsebeam_link::LinkTime::from_nanos(0)).unwrap();
         let (_, rx) = link.create_port().unwrap();
-        self.set_wan_receive(crate::link::receive::ReceivePort::new(
+        self.set_wan_receive(crate::link::receive::ReceiveAddress::new(
             self.shard_id(),
-            rx,
-            now,
+            &rx,
         ));
-        link
+        (link, rx)
     }
 
-    pub(super) fn drain_wan_receive(&mut self, now: Instant) -> bool {
-        let Some(mut receive) = self.execution.runtime.wan_receive.take() else {
-            return false;
-        };
-        let saturated = receive.drain(|arrival| self.receive_wan(arrival, now));
-        self.execution.runtime.wan_receive = Some(receive);
-        saturated
-    }
-
-    fn receive_wan(&mut self, arrival: crate::link::receive::Arrival, now: Instant) {
+    pub(super) fn receive_wan(&mut self, arrival: crate::link::receive::Arrival, now: Instant) {
         use super::router::WanReady;
         let execution = &mut self.execution;
         let registry = &mut execution.registry;
@@ -8244,7 +8234,7 @@ mod wrong_owner_tests {
             let room_id = crate::entity::RoomId::new("connected-flow").unwrap();
             let address = NodeTransportAddress::new(TransportRoute::new(owner, 51), 7);
             let handoffs = std::cell::RefCell::new(Vec::new());
-            let (port, mut resident) = crate::shard::fabric_owner::channel();
+            let (port, mut resident) = rtc_install::rendezvous();
             let mut materialize = |core: &mut ShardCore| {
                 let mut resources = crate::control::NegotiatedResources::empty_for_test();
                 handoffs
@@ -8254,7 +8244,7 @@ mod wrong_owner_tests {
                         connection_id,
                     ));
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
-                port.install_rtc(
+                port.offer(
                     rtc_install::Request {
                         transport: address,
                         ingress: None,
@@ -8273,7 +8263,7 @@ mod wrong_owner_tests {
                     pulsebeam_runtime::sync::oneshot::channel().0,
                     false,
                 );
-                assert_eq!(resident.drain_rtc(core), 1);
+                assert_eq!(core.drain_rtc_installs(&mut resident), 1);
                 received
             };
             #[cfg(feature = "sim")]
@@ -8581,9 +8571,9 @@ mod wrong_owner_tests {
         let next_address = NodeTransportAddress::new(TransportRoute::new(shard, 2), 1);
         let (ack, mut prepared) = oneshot::channel();
         let (applied, mut installed) = oneshot::channel();
-        let (port, mut resident) = crate::shard::fabric_owner::channel();
+        let (port, mut resident) = rtc_install::rendezvous();
         let activation = port
-            .install_rtc(
+            .offer(
                 rtc_install::Request {
                     transport: next_address,
                     ingress: Some(
@@ -8597,7 +8587,7 @@ mod wrong_owner_tests {
             )
             .unwrap();
         assert!(resident.readable().await);
-        assert_eq!(resident.drain_rtc(&mut core), 1);
+        assert_eq!(core.drain_rtc_installs(&mut resident), 1);
         assert_eq!(prepared.try_recv(), Ok(true));
         writer.stage_participant_retirement(
             1,
@@ -8704,7 +8694,7 @@ mod wrong_owner_tests {
             "release must wake a parked shard turn"
         );
         assert!(resident.readable().await);
-        assert_eq!(resident.drain_rtc(&mut core), 1);
+        assert_eq!(core.drain_rtc_installs(&mut resident), 1);
         let path = core.execution.registered_rtc_path.as_deref_mut().unwrap();
         path.started = path.starts.join_next().await;
         path.collect_starts();
@@ -8773,15 +8763,15 @@ mod wrong_owner_tests {
                     resources,
                 }
             };
-            let (port, mut resident) = crate::shard::fabric_owner::channel();
-            let materialize = |resident: &mut crate::shard::fabric_owner::FabricOwnerReceiver,
+            let (port, mut resident) = rtc_install::rendezvous();
+            let materialize = |resident: &mut rtc_install::Resident,
                                core: &mut ShardCore,
                                address,
                                config,
                                defer_install| {
                 let (ack, received) = pulsebeam_runtime::sync::oneshot::channel();
                 let (applied, installed) = pulsebeam_runtime::sync::oneshot::channel();
-                let activation = port.install_rtc(
+                let activation = port.offer(
                     rtc_install::Request {
                         transport: address,
                         ingress: None,
@@ -8791,7 +8781,7 @@ mod wrong_owner_tests {
                     applied,
                     defer_install,
                 );
-                assert_eq!(resident.drain_rtc(core), 1);
+                assert_eq!(core.drain_rtc_installs(resident), 1);
                 (received, installed, activation)
             };
             let old = config();
@@ -8899,13 +8889,13 @@ mod wrong_owner_tests {
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             rejected_activation.unwrap().release();
             assert_eq!(
-                resident.drain_rtc(&mut core),
+                core.drain_rtc_installs(&mut resident),
                 0,
                 "a retired offer cannot release another successor"
             );
             assert!(matches!(installed.try_recv(), Err(TryRecvError::Empty)));
             activation.unwrap().release();
-            assert_eq!(resident.drain_rtc(&mut core), 1);
+            assert_eq!(core.drain_rtc_installs(&mut resident), 1);
             assert_eq!(
                 installed.try_recv().unwrap(),
                 (replacement_id, new_address, None)

@@ -108,7 +108,8 @@ fn closed_port_wakes_parked_receiver_and_cannot_alias_replacement() {
     let (mut links, _) = fixture();
     let (port, mut rx) = links.create_port().unwrap();
     let tag = DeliveryTag::from_raw(1);
-    let old = rx.endpoint(tag);
+    let old_port = rx.local_port();
+    let old = old_port.endpoint(tag);
     let (_, tx) = links.bind_send(old.into()).unwrap();
     assert_eq!(tx.local_endpoint(), Some(old));
     future::block_on(async {
@@ -124,10 +125,10 @@ fn closed_port_wakes_parked_receiver_and_cannot_alias_replacement() {
     let error = tx.try_send(1, LinkTime::from_nanos(10)).unwrap_err();
     assert_eq!(error.kind, SendErrorKind::Closed);
     assert!(matches!(
-        links.bind_send(old.into()),
+        links.bind_send(old_port.endpoint(tag).into()),
         Err(BindError::Closed)
     ));
-    let current = new_rx.endpoint(tag);
+    let current = new_rx.local_port().endpoint(tag);
     let (_, fresh) = links.bind_send(current.into()).unwrap();
     assert_eq!(fresh.local_endpoint(), Some(current));
     assert_ne!(fresh.local_endpoint(), tx.local_endpoint());

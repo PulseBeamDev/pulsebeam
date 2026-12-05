@@ -164,14 +164,14 @@ async fn settle_writer(held: HeldWriter, original: &mut ShardCore, inbox: &mut I
 // Service both residences to idle without withholding controller or shard work.
 fn drive(
     actor: &mut ControllerActor<'_>,
-    residents: &mut [crate::shard::fabric_owner::FabricOwnerReceiver],
+    residents: &mut [rtc_install::Resident],
     cores: &mut [ShardCore; 2],
 ) -> usize {
     let mut rtc_steps = 0;
     for _ in 0..8 {
         actor.advance_materializations();
         for (index, (resident, core)) in residents.iter_mut().zip(cores.iter_mut()).enumerate() {
-            rtc_steps += resident.drain_rtc(core);
+            rtc_steps += core.drain_rtc_installs(resident);
             core.apply_updates(usize::MAX);
             while let Some(event) = core.pop_shard_event() {
                 actor.handle_shard_event((ShardId::new(index), event));

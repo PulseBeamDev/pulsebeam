@@ -151,6 +151,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
         self.assertNotIn("feedback_rx", worker)
         self.assertNotIn("FeedbackRequest", worker)
         self.assertNotIn("feedback::channel()", node)
+        self.assertNotIn("rtc_install", owner)
         for owner_work in (
             "LocalFeedback", "local_feedback", "WorkerMediaInstall", "worker_media_install",
             "install_worker_media", "RetireWorkerMedia", "WorkerMediaWithdrawal",

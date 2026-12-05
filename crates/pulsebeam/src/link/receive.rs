@@ -13,6 +13,30 @@ pub(crate) struct Arrival {
     pub(crate) delivery: WanDelivery,
 }
 
+pub(crate) struct ReceiveAddress {
+    shard: ShardId,
+    port: pulsebeam_link::LocalPort,
+}
+
+impl ReceiveAddress {
+    pub(crate) fn new(shard: ShardId, rx: &pulsebeam_link::LinkRx<WanDelivery>) -> Self {
+        Self {
+            shard,
+            port: rx.local_port(),
+        }
+    }
+
+    pub(crate) fn endpoint(
+        &self,
+        address: NodeRouteAddress,
+    ) -> Option<pulsebeam_link::LocalEndpoint> {
+        if address.shard() != self.shard {
+            return None;
+        }
+        Some(self.port.endpoint(super::delivery_tag(address)))
+    }
+}
+
 pub(crate) struct ReceivePort {
     shard: ShardId,
     rx: pulsebeam_link::LinkRx<WanDelivery>,
@@ -32,13 +56,6 @@ impl ReceivePort {
             clock_origin,
             batch: Vec::with_capacity(RECEIVE_BUDGET),
         }
-    }
-
-    pub(crate) fn endpoint(
-        &self,
-        address: NodeRouteAddress,
-    ) -> Option<pulsebeam_link::LocalEndpoint> {
-        (address.shard() == self.shard).then(|| self.rx.endpoint(super::delivery_tag(address)))
     }
 
     pub(crate) async fn readable(&mut self) -> bool {

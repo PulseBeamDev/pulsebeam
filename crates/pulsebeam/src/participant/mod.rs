@@ -10,6 +10,7 @@ pub(crate) mod owner;
 pub mod packet;
 pub(crate) mod policy;
 pub(crate) mod reverse;
+pub(crate) mod rtc_install;
 pub(crate) mod signaling;
 pub(crate) mod transport;
 mod upstream;

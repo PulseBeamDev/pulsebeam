@@ -219,7 +219,9 @@ async fn prove_regional_lanes() {
     let router_task = task::spawn(router_media.run(stop.child_token()));
     let address =
         crate::route::NodeRouteAddress::new(crate::route::RouteId::new(ShardId::new(0), 0), 0);
-    let local = mailbox.endpoint(crate::link::delivery_tag(address));
+    let local = mailbox
+        .local_port()
+        .endpoint(crate::link::delivery_tag(address));
     let (packet, expected_ingress, window) = send_data(
         edge.io.links.as_mut().unwrap(),
         router.io.links.as_mut().unwrap(),

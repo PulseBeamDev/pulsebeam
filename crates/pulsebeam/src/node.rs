@@ -995,6 +995,7 @@ impl NodeBuilder {
 
         let mut view_writers = Vec::with_capacity(shard_count);
         let mut fabric_owners = Vec::with_capacity(shard_count);
+        let mut rtc_installs = Vec::new();
         // Bounded control lane shared with HTTPS admission and other low-rate work.
         let (controller_command_tx, controller_command_rx) =
             mailbox::bounded(const { core::num::NonZeroUsize::new(16).unwrap() });
@@ -1087,6 +1088,11 @@ impl NodeBuilder {
             } else {
                 None
             };
+            let rtc_install = socket_output.as_ref().map(|_| {
+                let (port, resident) = crate::participant::rtc_install::rendezvous();
+                rtc_installs.push(port);
+                resident
+            });
             let rtc_registrar = rtc_registrar.clone();
             let (publish_worker, attached_worker) = pulsebeam_runtime::sync::oneshot::channel();
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1122,8 +1128,8 @@ impl NodeBuilder {
                         let socket_service = socket_output.as_ref().map(|output| output.service);
                         let _ = record.send((shard_id.index(), worker, socket_service));
                     }
-                    if let Some(output) = socket_output {
-                        shard.enable_rtc(output.writer, rtc_registrar, worker, rtc_clock);
+                    if let Some((output, installs)) = socket_output.zip(rtc_install) {
+                        shard.enable_rtc(installs, output.writer, rtc_registrar, worker, rtc_clock);
                     }
                     let _ = publish_worker.send(worker);
                     Ok(pulsebeam_runtime::rt::ManagedService::new(shard))
@@ -1363,7 +1369,7 @@ impl NodeBuilder {
                     let mut controller = ControllerActor::for_edge(
                         controller_rng, candidates, &mut fabric,
                     );
-                    controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
+                    controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone(), rtc_installs);
                     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                     controller.set_admission_placement(admission_placement);
                     controller.set_ice_aliases(ice_aliases);

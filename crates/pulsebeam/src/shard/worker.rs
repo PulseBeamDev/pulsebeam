@@ -208,6 +208,8 @@ pub(crate) struct ShardWorker {
     media_feedback: pulsebeam_fabric::media::worker::ReadyPort,
     quic: Option<super::quic::QuicShard>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
+    rtc_installs: Option<crate::participant::rtc_install::Resident>,
+    wan_receive: crate::link::receive::ReceivePort,
     clock_rx: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     event_tx: mailbox::Sender<ShardEventMessage>,
     shard_event_backlog: VecDeque<ShardEvent>,
@@ -315,11 +317,8 @@ impl ShardWorker {
     ) -> Self {
         let mut core = ShardCore::with_media(shard_id, wall, update_rx, media);
         core.set_global_clock(clock_rx.borrow_and_update().clone());
-        core.set_wan_receive(crate::link::receive::ReceivePort::new(
-            shard_id,
-            wan_rx,
-            clock_origin,
-        ));
+        core.set_wan_receive(crate::link::receive::ReceiveAddress::new(shard_id, &wan_rx));
+        let wan_receive = crate::link::receive::ReceivePort::new(shard_id, wan_rx, clock_origin);
         let recorder = ShardRecorder::shared();
         metrics::with_local_recorder(&*recorder, describe_shard_metrics);
         let health_metrics = ShardHealthMetrics::register(&recorder);
@@ -330,6 +329,8 @@ impl ShardWorker {
             core,
             quic: None,
             fabric_owner,
+            rtc_installs: None,
+            wan_receive,
             clock_rx,
             event_tx,
             shard_event_backlog: VecDeque::new(),
@@ -346,11 +347,13 @@ impl ShardWorker {
 
     pub(crate) fn enable_rtc(
         &mut self,
+        installs: crate::participant::rtc_install::Resident,
         writer: pulsebeam_runtime::rt::UdpWritePort<crate::participant::batcher::Handoff>,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
         clock: pulsebeam_runtime::sync::watch::Receiver<crate::clock::reference::Snapshot>,
     ) {
+        self.rtc_installs = Some(installs);
         self.core
             .enable_registered_rtc(registrar, worker, Some(writer), clock);
     }
@@ -413,14 +416,20 @@ impl ShardWorker {
         }
         let deadline = self.next_wait_deadline();
         let quic_enabled = self.quic.is_some();
+        let rtc_enabled = self.rtc_installs.is_some();
 
         // Block until at least one source is ready.
         let clock_changed = {
-            let (updates, wan) = self.core.update_and_wan_readiness();
             pulsebeam_runtime::select! {
                 biased;
-                true = updates => false,
+                true = self.core.update_readable() => false,
                 true = self.fabric_owner.readable() => false,
+                true = async {
+                    match &mut self.rtc_installs {
+                        Some(port) => port.readable().await,
+                        None => false,
+                    }
+                }, if rtc_enabled => false,
                 Ok(()) = self.clock_rx.changed() => true,
                 () = std::future::poll_fn(|cx| self.media_ready.poll_readable(cx)) => false,
                 () = std::future::poll_fn(|cx| self.media_feedback.poll_readable(cx)) => false,
@@ -428,7 +437,7 @@ impl ShardWorker {
                     if let Some(quic) = &mut self.quic { quic.ready().await; }
                 }, if quic_enabled => false,
                 () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => false,
-                true = wan => false,
+                true = self.wan_receive.readable() => false,
                 else => return Err(ShardError::ManagerDisconnected),
             }
         };
@@ -450,7 +459,9 @@ impl ShardWorker {
             quic.collect_starts();
         }
         // phase 1: input
-        self.fabric_owner.drain_rtc(&mut self.core);
+        if let Some(installs) = &mut self.rtc_installs {
+            self.core.drain_rtc_installs(installs);
+        }
         let quic = &mut self.quic;
         if self.core.apply_updates_with_retirement(
             SHARD_UPDATE_OP_BUDGET,
@@ -471,7 +482,10 @@ impl ShardWorker {
         if self.fabric_owner.drain(&mut self.core) {
             self.tick_budget_hit("fabric_owner");
         }
-        if self.core.drain_wan_receive(now) {
+        if self
+            .wan_receive
+            .drain(|arrival| self.core.receive_wan(arrival, now))
+        {
             self.tick_budget_hit("frames");
         }
         self.core.drain_worker_fabric_readiness(now);

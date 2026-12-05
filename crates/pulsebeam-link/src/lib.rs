@@ -69,6 +69,15 @@ pub struct LocalEndpoint {
     tag: DeliveryTag,
 }
 
+#[derive(Clone, Copy)]
+pub struct LocalPort(PortId);
+
+impl LocalPort {
+    pub fn endpoint(self, tag: DeliveryTag) -> LocalEndpoint {
+        LocalEndpoint { port: self.0, tag }
+    }
+}
+
 impl From<LocalEndpoint> for Destination {
     fn from(endpoint: LocalEndpoint) -> Self {
         Self::Local {
@@ -628,11 +637,8 @@ pub struct LinkRx<P> {
 }
 
 impl<P> LinkRx<P> {
-    pub fn endpoint(&self, tag: DeliveryTag) -> LocalEndpoint {
-        LocalEndpoint {
-            port: self.port,
-            tag,
-        }
+    pub fn local_port(&self) -> LocalPort {
+        LocalPort(self.port)
     }
 
     /// Examines at most max queued items, including discarded items. Returns the

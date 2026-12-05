@@ -711,7 +711,7 @@ pub(crate) struct ShardRuntime {
     pub(super) ready_feedback: ReadyPort,
     shard_id: ShardId,
     routes: ReceiveRoutes,
-    pub(super) wan_receive: Option<crate::link::receive::ReceivePort>,
+    pub(super) wan_receive: Option<crate::link::receive::ReceiveAddress>,
 }
 
 impl ShardRuntime {

@@ -584,11 +584,7 @@ mod tests {
             crate::clock::WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             updates,
         );
-        core.set_wan_receive(crate::link::receive::ReceivePort::new(
-            shard,
-            frames,
-            Instant::now(),
-        ));
+        core.set_wan_receive(crate::link::receive::ReceiveAddress::new(shard, &frames));
         let camera = demand("camera", true);
         let screen = demand("screen", true);
         for publication in [camera.source.publication, screen.source.publication] {
@@ -742,7 +738,7 @@ mod tests {
                         publication: endpoint.publication,
                     },
                     address,
-                    endpoint: rx.endpoint(crate::link::delivery_tag(address)),
+                    endpoint: rx.local_port().endpoint(crate::link::delivery_tag(address)),
                 })
                 .is_err()
         );

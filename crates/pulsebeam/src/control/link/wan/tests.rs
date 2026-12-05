@@ -179,7 +179,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .send(InstalledLinkRoute {
             target,
             address,
-            endpoint: mailbox.endpoint(crate::link::delivery_tag(address)),
+            endpoint: mailbox
+                .local_port()
+                .endpoint(crate::link::delivery_tag(address)),
         })
         .unwrap();
     let mut wrong_ingress = spec();
@@ -632,7 +634,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .send(InstalledLinkRoute {
             target: added_target,
             address: added,
-            endpoint: mailbox.endpoint(crate::link::delivery_tag(added)),
+            endpoint: mailbox
+                .local_port()
+                .endpoint(crate::link::delivery_tag(added)),
         })
         .unwrap();
     links.reap();
@@ -695,7 +699,9 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
         .send(InstalledLinkRoute {
             target,
             address: replacement_address,
-            endpoint: mailbox.endpoint(crate::link::delivery_tag(replacement_address)),
+            endpoint: mailbox
+                .local_port()
+                .endpoint(crate::link::delivery_tag(replacement_address)),
         })
         .unwrap();
     let replacement_window = links
