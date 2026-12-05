@@ -470,8 +470,8 @@ impl Connection {
             self.disconnect(DisconnectReason::SignalingOutput);
             return true;
         }
-        if ready && self.local_rtp_receiver(reference).is_some() {
-            events.stage_local_rtp_receiver(reference);
+        if ready && let Some(fact) = self.ready_rtp_receiver(reference) {
+            events.stage_local_rtp_receiver(fact);
         }
         self.record_native_resource_observation(
             crate::participant::policy::ResourceObservation::Receiver {
@@ -1003,14 +1003,50 @@ impl Connection {
     }
 
     pub(super) fn stage_allocated_rtp_receivers(&self, events: &mut impl ParticipantSink) {
-        for (&reference, receiver) in &self.native_receivers.receivers {
-            if self
-                .ready_rtp_binding(receiver)
-                .is_some_and(|(_, _, _, profile)| profile.is_video())
+        for &reference in self.native_receivers.mids.values() {
+            if let Some(fact) = self.ready_rtp_receiver(reference)
+                && fact.profile.is_video()
             {
-                events.stage_local_rtp_receiver(reference);
+                events.stage_local_rtp_receiver(fact);
             }
         }
+    }
+
+    pub(crate) fn report_ready_rtp_receivers(
+        &self,
+        publication: PublicationKey,
+        track: TrackHandle,
+        events: &mut impl ParticipantSink,
+    ) {
+        let key = *publication.as_bytes();
+        for &(_, reference) in self
+            .native_receivers
+            .source_refs
+            .range((key, 0)..=(key, u64::MAX))
+        {
+            if let Some(fact) = self.ready_rtp_receiver(reference)
+                && fact.track == track
+            {
+                events.stage_local_rtp_receiver(fact);
+            }
+        }
+    }
+
+    pub(crate) fn ready_rtp_receiver(
+        &self,
+        reference: u64,
+    ) -> Option<crate::participant::event::ReadyRtpReceiver> {
+        let (track, mid, primary, profile) = self.local_rtp_receiver(reference)?;
+        Some(crate::participant::event::ReadyRtpReceiver {
+            reference,
+            track,
+            mid,
+            primary,
+            profile,
+            selected: self.selected_fabric_video_encoding(mid, track),
+            wan_targets: self.wan_allowed_targets(track, Instant::now()),
+            branches: self.fabric_rtp_output_branches(mid),
+        })
     }
 
     pub(crate) fn local_rtp_receiver(
@@ -1173,8 +1209,8 @@ impl Connection {
             receiver.source,
             enabled && !receiver.failed,
         );
-        if ready && self.local_rtp_receiver(reference).is_some() {
-            events.stage_local_rtp_receiver(reference);
+        if ready && let Some(fact) = self.ready_rtp_receiver(reference) {
+            events.stage_local_rtp_receiver(fact);
         }
         self.record_native_preparation(work, Ok(ResourceExecution::Receiver(execution)), now);
     }

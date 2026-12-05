@@ -33,12 +33,37 @@ pub trait RunnableService: Unpin + Send + 'static {
 /// the timer registration is rebuilt by the destination when it polls.
 #[derive(Default)]
 pub struct RunnableIo {
-    timer: Option<Pin<Box<Sleep>>>,
-    deadline: Option<Instant>,
+    protocol_deadline: Deadline,
+    udp_deadline: Deadline,
     runnable_since: Option<Instant>,
     scheduling_wait: Duration,
     ports: Option<RunnablePorts>,
     udp_writer: Option<PortProducer>,
+}
+
+#[derive(Default)]
+struct Deadline {
+    timer: Option<Pin<Box<Sleep>>>,
+    deadline: Option<Instant>,
+}
+
+impl Deadline {
+    fn poll(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
+        if self.deadline != deadline {
+            self.timer = None;
+            self.deadline = deadline;
+        }
+        let Some(deadline) = deadline else {
+            return Poll::Pending;
+        };
+        if Instant::now() >= deadline {
+            return Poll::Ready(());
+        }
+        self.timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)))
+            .as_mut()
+            .poll(cx)
+    }
 }
 
 impl RunnableIo {
@@ -65,20 +90,15 @@ impl RunnableIo {
     }
 
     pub fn poll_deadline(&mut self, cx: &mut Context<'_>, deadline: Option<Instant>) -> Poll<()> {
-        if self.deadline != deadline {
-            self.timer = None;
-            self.deadline = deadline;
-        }
-        let Some(deadline) = deadline else {
-            return Poll::Pending;
-        };
-        if Instant::now() >= deadline {
-            return Poll::Ready(());
-        }
-        self.timer
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)))
-            .as_mut()
-            .poll(cx)
+        self.protocol_deadline.poll(cx, deadline)
+    }
+
+    pub(super) fn poll_udp_deadline(
+        &mut self,
+        cx: &mut Context<'_>,
+        deadline: Option<Instant>,
+    ) -> Poll<()> {
+        self.udp_deadline.poll(cx, deadline)
     }
 
     /// End a budgeted tick and record only runnable-to-poll delay, excluding idle waits.
@@ -94,7 +114,8 @@ impl RunnableIo {
     }
 
     pub(super) fn detach(&mut self) {
-        self.timer = None;
+        self.protocol_deadline.timer = None;
+        self.udp_deadline.timer = None;
     }
 
     pub(super) fn scheduling_wait(&self) -> Duration {
@@ -108,6 +129,35 @@ impl Drop for RunnableIo {
             ports.close();
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+#[allow(clippy::unwrap_used)]
+async fn udp_timer_does_not_replace_the_protocol_timer() {
+    let mut io = RunnableIo::default();
+    let start = Instant::now();
+    let protocol = start + Duration::from_millis(10);
+    let udp = start + Duration::from_millis(20);
+    tokio::time::timeout(Duration::from_millis(40), async {
+        std::future::poll_fn(|cx| {
+            let ready = io.poll_deadline(cx, Some(protocol));
+            let _ = io.poll_udp_deadline(cx, Some(udp));
+            ready
+        })
+        .await;
+        assert!((protocol..udp).contains(&Instant::now()));
+        io.detach();
+        std::future::poll_fn(|cx| {
+            let ready = io.poll_udp_deadline(cx, Some(udp));
+            let _ = io.poll_deadline(cx, None);
+            ready
+        })
+        .await;
+        assert!(Instant::now() >= udp);
+    })
+    .await
+    .unwrap();
 }
 
 /// Acknowledges an owner's exit after its state and receive lanes are dropped.
@@ -269,8 +319,8 @@ impl<R: RunnableService> RunnableTask<R> {
         let (completed, joined) = oneshot::channel();
         let io = RunnableIo {
             ports: service.resident_ports(),
-            timer: None,
-            deadline: None,
+            protocol_deadline: Deadline::default(),
+            udp_deadline: Deadline::default(),
             runnable_since: None,
             scheduling_wait: Duration::ZERO,
             udp_writer: None,

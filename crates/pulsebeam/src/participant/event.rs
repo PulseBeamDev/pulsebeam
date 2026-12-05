@@ -19,6 +19,23 @@ pub(crate) struct FabricDataPosition<I = pulsebeam_rtc::DataChannelInstallation>
     pub reliable: Option<super::data_fabric::ReliableAdmission<I>>,
 }
 
+/// The exact negotiated output eligible for a Fabric binding. The resident
+/// revalidates this fact before attaching the returned branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReadyRtpReceiver {
+    pub(crate) reference: u64,
+    pub(crate) track: TrackHandle,
+    pub(crate) mid: crate::media::Mid,
+    pub(crate) primary: u32,
+    pub(crate) profile: pulsebeam_core::fabric::Profile,
+    pub(crate) selected: Option<(crate::track::SourceEncoding, u8)>,
+    pub(crate) wan_targets: Option<(u32, pulsebeam_runtime::time::Instant)>,
+    pub(crate) branches: Option<(
+        crate::shard::router::FabricLocalBranch,
+        Option<crate::shard::router::FabricLocalBranch>,
+    )>,
+}
+
 pub(crate) struct PublisherInput {
     pub source: crate::shard::router::FabricSourceHandle,
     pub at: pulsebeam_runtime::time::Instant,
@@ -146,7 +163,7 @@ pub(crate) trait ParticipantSink {
 
     fn fence_fabric_source(&mut self, source: crate::shard::router::FabricSourceHandle);
     fn stage_fabric_receiver(&mut self, stage: super::data_fabric::ReceiverStage);
-    fn stage_local_rtp_receiver(&mut self, reference: u64);
+    fn stage_local_rtp_receiver(&mut self, receiver: ReadyRtpReceiver);
     fn observe_fabric_subscriber(&mut self, feedback: FabricSubscriberFeedback);
     fn stage_fabric_publisher(&mut self, stage: super::data_fabric::PublisherStage);
 }
@@ -267,7 +284,7 @@ pub mod test_utils {
         ) {
         }
 
-        fn stage_local_rtp_receiver(&mut self, _reference: u64) {}
+        fn stage_local_rtp_receiver(&mut self, _receiver: ReadyRtpReceiver) {}
 
         fn observe_fabric_subscriber(&mut self, _feedback: FabricSubscriberFeedback) {}
 

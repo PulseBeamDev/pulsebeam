@@ -6,15 +6,33 @@ use crate::{
 };
 
 /// One owned payload for the current framed stream, not a replacement stream.
-#[derive(Debug)]
 pub struct WriteFrame<T> {
     payload: Vec<u8>,
     ticket: Option<T>,
+    authorized: Option<Box<dyn FnOnce() -> bool + Send>>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for WriteFrame<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteFrame")
+            .field("bytes", &self.payload.len())
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> WriteFrame<T> {
     pub fn new(payload: Vec<u8>, ticket: Option<T>) -> Self {
-        Self { payload, ticket }
+        Self {
+            payload,
+            ticket,
+            authorized: None,
+        }
+    }
+
+    pub fn authorize_with(mut self, authorized: impl FnOnce() -> bool + Send + 'static) -> Self {
+        self.authorized = Some(Box::new(authorized));
+        self
     }
 
     pub fn payload(&self) -> &[u8] {
@@ -61,7 +79,8 @@ pub async fn drive_writer<W, T: Copy>(
     let result = {
         let write = async {
             while let Some(frame) = outgoing.recv().await {
-                let stopped = cancel.is_cancelled();
+                let stopped =
+                    cancel.is_cancelled() || frame.authorized.is_some_and(|authorize| !authorize());
                 active = frame.ticket.map(|ticket| WriteCompletion {
                     ticket,
                     outcome: if stopped {
@@ -176,6 +195,41 @@ mod tests {
                 WriteCompletion {
                     ticket: 1,
                     outcome: WriteOutcome::Written
+                },
+                WriteCompletion {
+                    ticket: 2,
+                    outcome: WriteOutcome::Cancelled
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_queued_frame_retires_without_starting_a_write() {
+        let (tx, rx) = mpsc::channel(2);
+        assert!(
+            tx.try_send(WriteFrame::new(vec![1], Some(1)).authorize_with(|| false))
+                .is_ok()
+        );
+        assert!(tx.try_send(WriteFrame::new(vec![2], Some(2))).is_ok());
+        let closed = Cell::new(false);
+        let exit = drive_writer(
+            SocketHalf(&closed),
+            rx,
+            pending(),
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+            async |_: &mut SocketHalf<'_>, _| panic!("revoked frame reached the physical writer"),
+            |_| panic!("revoked frame reported a live completion"),
+        )
+        .await;
+        assert!(exit.result.is_ok() && closed.get() && tx.is_closed());
+        assert_eq!(
+            exit.completions,
+            [
+                WriteCompletion {
+                    ticket: 1,
+                    outcome: WriteOutcome::Cancelled
                 },
                 WriteCompletion {
                     ticket: 2,

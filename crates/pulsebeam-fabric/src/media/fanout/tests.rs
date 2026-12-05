@@ -109,6 +109,53 @@ fn reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff() 
 }
 
 #[test]
+fn detached_data_settlement_cannot_consume_a_replacement_head() {
+    let emission = Emission::new(Profile::Data, &[]).unwrap();
+    let mut fanout = SourceFanout::new(emission);
+    let destination = Subscriber::allocate();
+    let branch = fanout.install_branch(destination, emission).unwrap();
+    let now = Instant::now();
+    let record = |sequence| {
+        FabricPacket::new(
+            Header {
+                profile: Profile::Data,
+                marker: true,
+                sequence,
+                timestamp: 3,
+            },
+            &[],
+            Box::<[u8]>::from(R4.as_slice()),
+        )
+        .unwrap()
+    };
+    fanout.offer(now, now, 0, record(0)).unwrap();
+    let (_, admission) = fanout
+        .prepare_data(now, branch, destination, None, |_| true)
+        .unwrap();
+    let stale = admission.into_receipt();
+    let (_, current) = fanout
+        .prepare_data(now, branch, destination, None, |_| true)
+        .unwrap();
+    assert!(current.settle(DataWrite::Written).unwrap().written);
+    fanout.offer(now, now, 1, record(1)).unwrap();
+    assert!(fanout.settle_data(stale, now, DataWrite::Written).is_none());
+    let (offer, admission) = fanout
+        .prepare_data(now, branch, destination, None, |_| true)
+        .unwrap();
+    assert_eq!(offer.sequence, 1);
+    let stale = admission.into_receipt();
+    assert!(fanout.retire_branch(branch));
+    let replacement = fanout.install_branch(destination, emission).unwrap();
+    fanout.offer(now, now, 2, record(2)).unwrap();
+    assert!(fanout.settle_data(stale, now, DataWrite::Written).is_none());
+    let (offer, admission) = fanout
+        .prepare_data(now, replacement, destination, None, |_| true)
+        .unwrap();
+    assert_eq!(offer.sequence, 2);
+    assert!(admission.settle(DataWrite::Written).unwrap().written);
+}
+
+#[test]
 fn reliable_expectations_settle_wholly_missing_units_without_extending_retention() {
     let data = Emission::new(Profile::Data, &[]).unwrap();
     let mut fanout = SourceFanout::new(data);
@@ -1813,9 +1860,16 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
         fanout.take(expires, left, slow).unwrap().payload(),
         b"fresh"
     );
+    assert!(fanout.branch_authority(left, fast).is_none());
+    let old_write = fanout.branch_authority(left, slow).unwrap();
+    let sibling_write = fanout.branch_authority(right, fast).unwrap();
+    assert!(old_write.is_live());
     assert!(fanout.retire_branch(left));
     assert_eq!(slow_port.take(expires), None);
     let replacement = fanout.install_branch(slow, emission()).unwrap();
+    let new_write = fanout.branch_authority(replacement, slow).unwrap();
+    assert!(!old_write.is_live());
+    assert!(new_write.is_live() && sibling_write.is_live());
     fanout.bind_ready_port(slow.space(), &slow_port, slow_alias);
     assert_ne!(left, replacement);
     assert_eq!(fanout.pop_live_readiness(fast.space()), Some((right, fast)));
@@ -1830,6 +1884,7 @@ fn prove_branch_isolation(ingress: Option<NonZeroU64>) {
     drop(fanout);
     let incarnation = publisher.incarnation();
     drop(publisher);
+    assert!(!new_write.is_live() && !sibling_write.is_live());
     assert!(!replica.read().authorizes(replacement, slow));
     assert!(
         worker
@@ -2527,11 +2582,23 @@ fn wan_vp9_downshift_splices_only_from_complete_forwarded_ancestry() {
         // Restaging an uncommitted candidate can carry such a fence. It
         // cannot erase the committed leg's proof, or leak its stale queue.
         fanout.branches[low].dd_reset = Some(101);
+        let mut positions = fanout
+            .wan_vp9_downshift_positions((high, low), destination)
+            .unwrap();
+        assert!(
+            fanout
+                .wan_vp9_downshift_positions((low, high), destination)
+                .is_none()
+        );
+        if old_context {
+            assert_eq!(positions, [100, 101]);
+        }
+        positions.retain(|&position| position == 100 || position == 101 && tail_forwarded);
         fanout.stage_wan_vp9_downshift(
             now,
             (high, low),
             destination,
-            |position| position == 100 || position == 101 && tail_forwarded,
+            |position| positions.contains(&position),
             |_| live_ingress,
         );
         if !prequeued {

@@ -181,6 +181,18 @@ impl PreparedTcpWrite {
     pub(crate) fn submit(self) -> Option<WriterRetirement> {
         submit_frame(&self.outbound, &self.retirement.cancel, self.frame).then_some(self.retirement)
     }
+
+    pub(crate) fn retirement(&self) -> WriterRetirement {
+        self.retirement.clone()
+    }
+
+    pub(crate) fn authorize_with(
+        mut self,
+        authorized: impl FnOnce() -> bool + Send + 'static,
+    ) -> Self {
+        self.frame = self.frame.authorize_with(authorized);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]

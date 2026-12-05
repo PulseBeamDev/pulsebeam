@@ -1,0 +1,1224 @@
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    num::{NonZeroU64, NonZeroUsize},
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use arc_swap::ArcSwapOption;
+use pulsebeam_queue as mailbox;
+use pulsebeam_runtime::{
+    net,
+    rt::{
+        PendingUdpDrain, PreparedUdpWrite, ResidentReceiver, ResidentSender, RunnableIo,
+        RunnableJoin, RunnablePorts, RunnableRegistrar, RunnableRegistration, RunnableService,
+        UdpDrainObserver, UdpWritePort,
+    },
+    sync::{CancellationToken, oneshot},
+    time::Instant,
+};
+
+use crate::{
+    clock::reference::{ShardClock, Snapshot},
+    ice_tcp::{FlowRoute, PreparedTcpWrite, WriterRetirement},
+    participant::{
+        Connection, ConnectionTurn, ParticipantInput,
+        batcher::{AppendStatus, GsoSendBatch, Handoff, NetworkEgress, OwnedPacketQueue},
+        data_fabric::{DataReceiverBinding, ReceiverStage, SubscriberLease},
+        effect::ApplyEffect,
+        event::ReadyRtpReceiver,
+        media_authority::{MediaAuthority, RtpWritePermission},
+        transport::{PreparedHandoff, RtcIngress, RtcWriteResult, UdpHandoff},
+    },
+};
+
+pub(crate) mod sources;
+
+use crate::shard::{
+    events::{EventPipeline, ParticipantBinding},
+    router::{FabricLocalBranch, FabricSourceHandle},
+};
+use crate::{
+    entity::PublicationKey,
+    keys::TrackHandle,
+    media::Mid,
+    route::fabric::local::{Emission, OwnedRtpOffer},
+};
+use sources::{RtpOwnerEvent, RtpPublicationInstall, RtpSourceHandles};
+
+pub(crate) const INPUT_CAPACITY: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+const INPUT_BUDGET: usize = 8;
+const PUBLICATIONS_PER_TURN: usize = 128;
+
+pub(crate) enum RtcControl {
+    Input(ParticipantInput),
+    Effect(ApplyEffect),
+    ReceiverMembership {
+        publication: PublicationKey,
+        track: TrackHandle,
+        admitted: bool,
+    },
+    AttachRtp(Box<RtpPublicationInstall>),
+    ObserveDd(Box<DdObservation>),
+    AttachDataPublisher(Box<DataPublisherInstall>),
+    Data(Box<RtcDataControl>),
+    WakeDataReceiver(PublicationKey),
+    DetachRtp(RtpSourceHandles),
+    Fence(FabricSourceHandle),
+    Refresh {
+        source: crate::shard::router::FabricSourceHandle,
+        ssrc: u32,
+    },
+    BindWhep {
+        branch: FabricLocalBranch,
+        mid: Mid,
+        primary: u32,
+        emission: Emission,
+    },
+    DescribeRtpReceivers {
+        publication: PublicationKey,
+        track: TrackHandle,
+    },
+    BindRtp(Box<ManagedRtpBinding>),
+    ProveDownshift(Box<WanDownshiftProbe>),
+    RetireRtp(FabricLocalBranch),
+    DiscardRtp(FabricLocalBranch),
+    Rtp(Box<RtcRtpOffer>),
+    Clock(Snapshot),
+}
+
+pub(crate) enum RtcMessage {
+    Notice(Box<RtcNotice>),
+    Joined(ParticipantBinding),
+}
+
+pub(crate) struct DdObservation {
+    pub(crate) source: FabricSourceHandle,
+    pub(crate) encoding: crate::route::fabric::RtpSourceEncoding,
+    pub(crate) at: Instant,
+    pub(crate) facts: Option<crate::rtp::normalize::StreamFacts>,
+    pub(crate) sample: pulsebeam_fabric::media::dependency::DecodeTargetSample,
+}
+
+pub(crate) enum RtcDataControl {
+    Install {
+        stage: ReceiverStage,
+        binding: Option<DataReceiverBinding>,
+    },
+    Offer(RtcDataOffer),
+    PublisherAck(
+        FabricSourceHandle,
+        crate::participant::data_fabric::ReliableAdmission,
+    ),
+    PublisherClock(
+        FabricSourceHandle,
+        pulsebeam_rtc::DataChannelInstallation,
+        pulsebeam_proto::state::NativeClockExchange,
+    ),
+    RetirePublisher(FabricSourceHandle, pulsebeam_rtc::DataChannelInstallation),
+    Expectation(
+        SubscriberLease,
+        crate::route::fabric::local::DataExpectation,
+    ),
+    Delivery(
+        FabricSourceHandle,
+        pulsebeam_rtc::DataChannelInstallation,
+        crate::route::fabric::local::DeliveryReport,
+    ),
+    Original(
+        FabricSourceHandle,
+        pulsebeam_rtc::DataChannelInstallation,
+        pulsebeam_proto::data_control::OriginalDemand,
+    ),
+    ReceiptAck(
+        SubscriberLease,
+        crate::route::fabric::local::DataExpectation,
+    ),
+    RepairOutcome(
+        SubscriberLease,
+        crate::route::fabric::local::RepairRequest,
+        pulsebeam_proto::data_control::RepairStatus,
+    ),
+}
+
+pub(crate) struct RtcDataOffer {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) stage: ReceiverStage,
+    pub(crate) sequence: u64,
+    pub(crate) packet: crate::route::fabric::local::OwnedPacket,
+    pub(crate) repair: Option<crate::route::fabric::local::RepairRequest>,
+    pub(crate) expires: Instant,
+    pub(crate) permission: RtpWritePermission,
+}
+
+pub(crate) enum RtcDataResult {
+    Expectation {
+        lease: SubscriberLease,
+        unit: crate::route::fabric::local::DataExpectation,
+        at: Instant,
+    },
+    Delivery {
+        source: FabricSourceHandle,
+        report: crate::route::fabric::local::DeliveryReport,
+        written: crate::route::fabric::local::ExpectationWrite,
+    },
+    Install {
+        stage: ReceiverStage,
+        branch: FabricLocalBranch,
+        installed: bool,
+        reliable: Option<SubscriberLease>,
+    },
+    Offer {
+        branch: FabricLocalBranch,
+        sequence: u64,
+        accepted_at: Instant,
+        result: crate::route::fabric::local::DataWrite,
+    },
+}
+
+pub(crate) struct DataPublisherInstall {
+    pub(crate) preparation: crate::participant::data_fabric::PublisherPreparation,
+    pub(crate) binding: Option<crate::participant::data_fabric::DataPublisherBinding>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RtpVideoSelection {
+    pub(crate) track: TrackHandle,
+    pub(crate) encoding: Option<crate::route::fabric::RtpSourceEncoding>,
+    pub(crate) target: u8,
+}
+
+pub(crate) struct RtcRtpOffer {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) sequence: u64,
+    pub(crate) offer: OwnedRtpOffer,
+    pub(crate) video: Option<RtpVideoSelection>,
+    pub(crate) permission: RtpWritePermission,
+}
+
+pub(crate) struct ManagedRtpBinding {
+    pub(crate) fact: ReadyRtpReceiver,
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) emission: Emission,
+    pub(crate) requires_dd: bool,
+}
+
+pub(crate) struct RtcRtpBindingResult {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) fact: ReadyRtpReceiver,
+    pub(crate) installed: bool,
+}
+
+pub(crate) struct WanDownshiftProbe {
+    pub(crate) fact: ReadyRtpReceiver,
+    pub(crate) previous: FabricLocalBranch,
+    pub(crate) next: FabricLocalBranch,
+    pub(crate) old_target: u8,
+    pub(crate) new_target: u8,
+    pub(crate) positions: Vec<u64>,
+}
+
+pub(crate) struct WanDownshiftResult {
+    pub(crate) previous: FabricLocalBranch,
+    pub(crate) next: FabricLocalBranch,
+    pub(crate) positions: Vec<u64>,
+}
+
+pub(crate) struct RtcRtpAdmission {
+    pub(crate) branch: FabricLocalBranch,
+    pub(crate) sequence: u64,
+    pub(crate) settled:
+        Result<Option<FabricLocalBranch>, crate::rtp::fabric_egress::AdmissionError>,
+}
+
+pub(crate) struct RtcNotice {
+    pub(crate) who: ParticipantBinding,
+    pub(crate) events: EventPipeline,
+    pub(crate) rtp: Vec<RtpOwnerEvent>,
+    pub(crate) admission: Option<RtcRtpAdmission>,
+    pub(crate) bindings: Vec<RtcRtpBindingResult>,
+    pub(crate) downshifts: Vec<WanDownshiftResult>,
+    pub(crate) data: Vec<RtcDataResult>,
+    pub(crate) retry_media: bool,
+    pub(crate) terminal: bool,
+}
+
+impl NetworkEgress for ResidentUdp {
+    fn append_udp(&mut self, packets: &mut OwnedPacketQueue) -> AppendStatus {
+        if packets.transfer_to_empty(&mut self.packets) {
+            AppendStatus::Drained
+        } else {
+            AppendStatus::Full
+        }
+    }
+
+    fn flush(&mut self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackedTcpWrite {
+    pub(crate) route: FlowRoute,
+    pub(crate) ticket: Handoff,
+    pub(crate) writer: WriterRetirement,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackedUdpWrite {
+    pub(crate) handoff: Option<UdpHandoff>,
+    pub(crate) drain: UdpDrainObserver,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the shard observes immutable write metadata for cutoffs; the RTC resident alone publishes it and owns all bytes and receipts"
+)]
+type SharedWrite<T> = std::sync::Arc<ArcSwapOption<T>>;
+
+struct ResidentUdp {
+    port: Option<UdpWritePort<Handoff>>,
+    active: SharedWrite<TrackedUdpWrite>,
+    packets: OwnedPacketQueue,
+    arena: Option<Box<GsoSendBatch>>,
+    turn: Option<PreparedUdpWrite<Handoff>>,
+    receipt: Option<PendingUdpDrain<Handoff>>,
+    handoff: Option<UdpHandoff>,
+    #[cfg(feature = "sim")]
+    held_receipt: Option<(UdpHandoff, net::UdpBinding)>,
+}
+
+pub(crate) struct RtcLink {
+    pub(crate) resident_id: usize,
+    ingress: ResidentSender<RtcIngress>,
+    control: ResidentSender<RtcControl>,
+    writes: mailbox::Sender<RtcWriteResult>,
+    active_tcp: SharedWrite<TrackedTcpWrite>,
+    active_udp: SharedWrite<TrackedUdpWrite>,
+    stop: CancellationToken,
+    writers: Vec<WriterRetirement>,
+}
+
+pub(crate) struct RtcStart {
+    registration: RunnableRegistration,
+    activate: oneshot::Sender<()>,
+}
+
+impl RtcStart {
+    pub(crate) async fn confirm(mut self) -> (RunnableJoin, io::Result<()>) {
+        let outcome = self.registration.wait_started().await.and_then(|()| {
+            self.activate.send(()).map_err(|()| {
+                io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "RTC owner stopped before activation",
+                )
+            })
+        });
+        (self.registration.into_join(), outcome)
+    }
+}
+
+pub(crate) struct RtcRegistration {
+    pub(crate) who: ParticipantBinding,
+    pub(crate) clock: Option<Snapshot>,
+    pub(crate) output: mailbox::Sender<RtcMessage>,
+    pub(crate) udp_port: Option<UdpWritePort<Handoff>>,
+}
+
+impl RtcLink {
+    pub(crate) fn register(
+        registrar: &RunnableRegistrar,
+        worker: usize,
+        reserved: &mut Option<pulsebeam_runtime::rt::ResidentReservation>,
+        RtcRegistration {
+            who,
+            clock,
+            output,
+            udp_port,
+        }: RtcRegistration,
+        take: impl FnOnce() -> Option<(Connection, MediaAuthority)>,
+    ) -> io::Result<(Self, RtcStart, MediaAuthority)> {
+        let (activate, activation) = oneshot::channel();
+        let ports = RunnablePorts::new(NonZeroUsize::new(3).unwrap());
+        let (ingress, inbox) = ports.mailbox(INPUT_CAPACITY)?;
+        let (control, commands) = ports.mailbox(INPUT_CAPACITY)?;
+        // RTC offers at most one protected handoff at a time.
+        let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
+        let stop = CancellationToken::new();
+        let active_tcp = SharedWrite::default();
+        let active_udp = SharedWrite::default();
+        if reserved
+            .as_ref()
+            .is_some_and(|slot| slot.worker() != worker)
+        {
+            return Err(io::Error::other(
+                "RTC reservation targets a different worker",
+            ));
+        }
+        if reserved.is_none() {
+            *reserved = Some(registrar.reserve(worker)?);
+        }
+        let (registration, (authority, writers)) =
+            registrar.try_register_reserved(reserved, || {
+                let (connection, authority) = take()
+                    .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
+                let writers = connection.tcp_writers();
+                Ok((
+                    RtcOwner {
+                        connection,
+                        activation: Some(activation),
+                        ports,
+                        inbox,
+                        commands,
+                        write_results,
+                        active_tcp: active_tcp.clone(),
+                        output,
+                        sending: None,
+                        media_deferred: false,
+                        media_unblocked: false,
+                        who,
+                        udp: ResidentUdp {
+                            port: udp_port,
+                            active: active_udp.clone(),
+                            packets: OwnedPacketQueue::with_capacity(1),
+                            arena: Some(Box::new(GsoSendBatch::with_reserved_bytes(
+                                net::MAX_UDP_PAYLOAD_SIZE,
+                            ))),
+                            turn: None,
+                            receipt: None,
+                            handoff: None,
+                            #[cfg(feature = "sim")]
+                            held_receipt: None,
+                        },
+                        authority: authority.clone(),
+                        stop: stop.clone(),
+                        permissions: HashMap::new(),
+
+                        clock: clock.map(ShardClock::new),
+                        stopped: Box::pin(stop.clone().cancelled_owned()),
+                        wake: Some(Instant::now()),
+                        exited: false,
+                    },
+                    (authority, writers),
+                ))
+            })?;
+        Ok((
+            Self {
+                ingress,
+                control,
+                writes,
+                active_tcp,
+                active_udp,
+                stop,
+                writers,
+                resident_id: registration.id(),
+            },
+            RtcStart {
+                registration,
+                activate,
+            },
+            authority,
+        ))
+    }
+
+    pub(crate) fn ingress(&mut self, input: RtcIngress) -> bool {
+        if let RtcIngress::Write(result) = input {
+            let accepted = self.writes.try_send(result).is_ok();
+            if !accepted {
+                self.stop();
+            }
+            return accepted;
+        }
+        let discardable = matches!(&input, RtcIngress::Udp { .. } | RtcIngress::AdoptTcp { .. });
+        let retirement = match &input {
+            RtcIngress::AdoptTcp { flow, .. } => Some(flow.retirement()),
+            _ => None,
+        };
+        if self.ingress.try_send(input).is_ok() {
+            if let Some(retirement) = retirement {
+                self.writers.retain(|writer| !writer.is_retired());
+                self.writers.push(retirement);
+            }
+            true
+        } else {
+            if !discardable {
+                self.stop();
+            }
+            false
+        }
+    }
+
+    pub(crate) fn send(&self, control: RtcControl) -> bool {
+        if self.control.try_send(control).is_ok() {
+            true
+        } else {
+            self.stop();
+            false
+        }
+    }
+
+    pub(crate) fn try_data(&self, control: RtcDataControl) -> bool {
+        self.control
+            .try_send(RtcControl::Data(Box::new(control)))
+            .is_ok()
+    }
+
+    pub(crate) fn active_tcp(&self) -> Option<TrackedTcpWrite> {
+        self.active_tcp.load().as_deref().cloned()
+    }
+
+    pub(crate) fn active_udp(&self) -> Option<TrackedUdpWrite> {
+        self.active_udp
+            .load()
+            .as_deref()
+            .filter(|write| !write.drain.is_settled())
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_udp_fixture(&self, handoff: UdpHandoff, drain: UdpDrainObserver) {
+        self.active_udp.store(Some(
+            TrackedUdpWrite {
+                handoff: Some(handoff),
+                drain,
+            }
+            .into(),
+        ));
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.cancel();
+        if let Some(write) = self.active_udp() {
+            write.drain.request_cutoff();
+        }
+        self.ingress.close();
+        self.control.close();
+        self.writes.close();
+        for writer in &self.writers {
+            writer.cancel();
+        }
+    }
+
+    pub(crate) fn writer(&self) -> Option<&WriterRetirement> {
+        self.writers.iter().find(|writer| !writer.is_retired())
+    }
+}
+
+struct RtcOwner {
+    connection: Connection,
+    activation: Option<oneshot::Receiver<()>>,
+    ports: RunnablePorts,
+    inbox: ResidentReceiver<RtcIngress>,
+    commands: ResidentReceiver<RtcControl>,
+    write_results: mailbox::Receiver<RtcWriteResult>,
+    active_tcp: SharedWrite<TrackedTcpWrite>,
+    output: mailbox::Sender<RtcMessage>,
+    sending: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+    media_deferred: bool,
+    media_unblocked: bool,
+    who: ParticipantBinding,
+    udp: ResidentUdp,
+    authority: MediaAuthority,
+    stop: CancellationToken,
+    permissions: HashMap<(FabricLocalBranch, Option<NonZeroU64>), RtpWritePermission>,
+    clock: Option<ShardClock>,
+    stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
+    wake: Option<Instant>,
+    exited: bool,
+}
+
+impl RtcOwner {
+    fn handle_data_control(&mut self, control: RtcDataControl, notice: &mut RtcNotice) {
+        use crate::route::fabric::local::DataWrite;
+        match control {
+            RtcDataControl::Install { stage, binding } => {
+                let mut sink = notice.events.participant_sink(notice.who);
+                let installed = self.connection.prepared_native_fabric_receiver(stage.work)
+                    == Some(stage)
+                    && self
+                        .connection
+                        .complete_native_fabric_receiver(stage.work, binding, &mut sink);
+                if let Some((branch, _)) = binding {
+                    notice.data.push(RtcDataResult::Install {
+                        stage,
+                        branch,
+                        installed,
+                        reliable: installed
+                            .then(|| self.connection.reliable_subscriber_branch(branch))
+                            .flatten(),
+                    });
+                }
+            }
+            RtcDataControl::Offer(offer) => {
+                let at = Instant::now();
+                let result = if at < offer.expires
+                    && offer.permission.route.key().0 == offer.branch
+                    && offer.permission.is_live()
+                    && let Some(packet) = offer.packet.arrival_view(offer.packet.remaining_hops())
+                {
+                    self.connection.accept_resident_fabric_data(
+                        offer.branch,
+                        offer.stage,
+                        packet,
+                        offer.repair.map(|repair| repair.fragment),
+                    )
+                } else {
+                    DataWrite::Rejected
+                };
+                notice.data.push(RtcDataResult::Offer {
+                    branch: offer.branch,
+                    sequence: offer.sequence,
+                    accepted_at: at,
+                    result,
+                });
+            }
+            RtcDataControl::PublisherAck(source, admission) => {
+                if Instant::now() < admission.expires {
+                    self.connection
+                        .acknowledge_fabric_admission(source, admission);
+                }
+            }
+            RtcDataControl::PublisherClock(source, installation, response) => {
+                self.connection
+                    .write_native_clock_challenge(source, installation, response);
+            }
+            RtcDataControl::RetirePublisher(source, installation) => {
+                self.connection
+                    .retire_fabric_data_input(source, installation);
+            }
+            RtcDataControl::Expectation(lease, unit) => {
+                if self.connection.reliable_subscriber_branch(lease.branch) == Some(lease)
+                    && self.connection.write_fabric_expectation(
+                        lease.branch,
+                        unit,
+                        lease.endpoint.branch,
+                    ) == crate::route::fabric::local::ExpectationWrite::Queued
+                {
+                    notice.data.push(RtcDataResult::Expectation {
+                        lease,
+                        unit,
+                        at: Instant::now(),
+                    });
+                }
+            }
+            RtcDataControl::Delivery(source, installation, report) => {
+                let written =
+                    self.connection
+                        .write_fabric_delivery_report(source, installation, report);
+                notice.data.push(RtcDataResult::Delivery {
+                    source,
+                    report,
+                    written,
+                });
+            }
+            RtcDataControl::Original(source, installation, request) => {
+                if let Some((owned, endpoint)) = self
+                    .connection
+                    .authorize_fabric_original_request(source, installation)
+                {
+                    self.connection
+                        .send_fabric_original_request(owned, endpoint, request);
+                }
+            }
+            RtcDataControl::ReceiptAck(lease, unit) => {
+                if self.connection.write_fabric_receipt_ack(lease, unit) {
+                    #[cfg(feature = "sim")]
+                    crate::sim_metrics::record_wan_data_receipt_ack(
+                        lease.endpoint.source.get(),
+                        unit.unit_seq,
+                    );
+                }
+            }
+            RtcDataControl::RepairOutcome(lease, request, status) => {
+                self.connection
+                    .write_fabric_repair_outcome(lease, request, status);
+            }
+        }
+    }
+
+    fn poll_udp(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> io::Result<bool> {
+        #[cfg(feature = "sim")]
+        if let Some((handoff, binding)) = self.udp.held_receipt {
+            use crate::sim_metrics::rtc;
+            if !rtc::rtc_udp_release_ready(self.who.connection_id, cx.waker()) {
+                return Ok(false);
+            }
+            self.udp.held_receipt = None;
+            assert_eq!(
+                self.udp.port.as_ref().map(UdpWritePort::binding),
+                Some(binding)
+            );
+            let receipt = || {
+                RtcIngress::Write(RtcWriteResult::Udp {
+                    handoff,
+                    outcome: net::UdpOutcome::Submitted,
+                })
+            };
+            assert!(self.connection.owns_handoff(handoff.permit));
+            assert!(self.connection.accept_ingress(receipt()));
+            assert!(!self.connection.owns_handoff(handoff.permit));
+            assert!(!self.connection.accept_ingress(receipt()));
+            rtc::record_rtc_udp_settled(self.who.connection_id, handoff, binding);
+            return Ok(true);
+        }
+        if let Some(turn) = &mut self.udp.turn {
+            if turn.poll_submit(io, cx)?.is_pending() {
+                return Ok(false);
+            }
+            self.udp.turn = None;
+        }
+        if let Some(receipt) = &mut self.udp.receipt {
+            let Poll::Ready(drain) = Pin::new(receipt).poll(cx) else {
+                return Ok(false);
+            };
+            let drain = drain.map_err(io::Error::other)?;
+            self.udp.receipt = None;
+            let tracked = self.udp.active.swap(None);
+            let handoff = tracked.and_then(|tracked| tracked.handoff);
+            let actual = drain
+                .submission
+                .completions
+                .iter()
+                .filter_map(|completion| {
+                    (completion.permit.is_some() || completion.ticket.is_some())
+                        .then_some((completion.permit, completion.ticket))
+                });
+            if Some(drain.binding) != self.udp.port.as_ref().map(UdpWritePort::binding)
+                || !drain.batch.is_empty()
+                || drain.submission.completions.is_empty()
+                || !actual.eq(handoff.map(|value| (Some(value.permit), Some(value.ticket))))
+            {
+                return Err(io::Error::other(
+                    "RTC UDP drain did not match its submission",
+                ));
+            }
+            self.udp.arena = Some(drain.batch);
+            if let Some(handoff) = handoff {
+                self.udp.handoff = None;
+                for completion in drain.submission.completions {
+                    if completion.ticket == Some(handoff.ticket) {
+                        #[cfg(feature = "sim")]
+                        if completion.outcome == net::UdpOutcome::Submitted {
+                            crate::sim_metrics::record_fabric_udp_submission(
+                                completion.segment_size,
+                            );
+                            crate::sim_metrics::record_routing_counter(if drain.via_lane {
+                                "rtc_whep_udp_writer_submitted"
+                            } else {
+                                "rtc_whep_udp_fused_submitted"
+                            });
+                            if crate::sim_metrics::rtc::hold_rtc_udp_receipt(
+                                self.who.connection_id,
+                                handoff,
+                                drain.binding,
+                            ) {
+                                self.udp.held_receipt = Some((handoff, drain.binding));
+                                // The physical lane has completed; only the owner's receipt is held.
+                                continue;
+                            }
+                        }
+                        self.connection
+                            .accept_ingress(RtcIngress::Write(RtcWriteResult::Udp {
+                                handoff,
+                                outcome: completion.outcome,
+                            }));
+                    }
+                }
+            }
+            #[cfg(feature = "sim")]
+            if self.udp.held_receipt.is_some() {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if self.udp.packets.is_empty() {
+            return Ok(false);
+        }
+        let port = self
+            .udp
+            .port
+            .as_ref()
+            .ok_or_else(|| io::Error::other("RTC UDP port is missing"))?;
+        let mut arena = self
+            .udp
+            .arena
+            .take()
+            .ok_or_else(|| io::Error::other("RTC UDP arena is missing"))?;
+        while !arena.is_full() && arena.append_from(&mut self.udp.packets) {}
+        let handoff = self
+            .udp
+            .handoff
+            .filter(|value| arena.tickets().any(|ticket| ticket == value.ticket));
+        if arena.is_empty() || !arena.tickets().eq(handoff.map(|value| value.ticket)) {
+            return Err(io::Error::other("RTC UDP batch did not match its handoff"));
+        }
+        let permission = handoff
+            .and_then(|value| {
+                self.permissions
+                    .get(&(value.permit.branch, value.permit.ingress))
+            })
+            .cloned();
+        let authority = self.authority.clone();
+        let stop = self.stop.clone();
+        let expiry = Instant::now() + std::time::Duration::from_millis(100);
+        let (turn, receipt) = port
+            .prepare_scoped(arena, Some(expiry), move |check| {
+                !stop.is_cancelled()
+                    && authority.authorizes_now()
+                    && match check {
+                        None => true,
+                        Some(permit) => {
+                            handoff.is_some_and(|value| value.permit == permit)
+                                && permission
+                                    .as_ref()
+                                    .is_some_and(|grant| grant.authorizes(permit))
+                        }
+                    }
+            })
+            .map_err(|_| io::Error::other("RTC UDP batch cannot use its bound port"))?;
+        self.udp.active.store(Some(
+            TrackedUdpWrite {
+                handoff,
+                drain: receipt.observer(),
+            }
+            .into(),
+        ));
+        self.udp.receipt = Some(receipt);
+        self.udp.turn = Some(turn);
+        io.yield_after_tick(cx);
+        Ok(false)
+    }
+
+    fn submit_tcp(&mut self, write: PreparedTcpWrite) -> bool {
+        use net::tcp::{WriteCompletion, WriteOutcome};
+        let route = write.route;
+        let ticket = write.ticket;
+        let permission = self
+            .permissions
+            .get(&(ticket.branch, ticket.ingress))
+            .cloned();
+        let authority = self.authority.clone();
+        let stop = self.stop.clone();
+        if authority.authorizes_now()
+            && permission
+                .as_ref()
+                .is_some_and(|grant| grant.authorizes(ticket))
+        {
+            self.active_tcp.store(Some(
+                TrackedTcpWrite {
+                    route,
+                    ticket,
+                    writer: write.retirement(),
+                }
+                .into(),
+            ));
+            if write
+                .authorize_with(move || {
+                    !stop.is_cancelled()
+                        && authority.authorizes_now()
+                        && permission
+                            .as_ref()
+                            .is_some_and(|grant| grant.authorizes(ticket))
+                })
+                .submit()
+                .is_some()
+            {
+                #[cfg(feature = "sim")]
+                crate::sim_metrics::record_routing_counter("rtc_whep_tcp_enqueued");
+                return false;
+            }
+            self.active_tcp.store(None);
+        }
+        self.connection
+            .accept_ingress(RtcIngress::Write(RtcWriteResult::Tcp {
+                route,
+                completion: WriteCompletion {
+                    ticket,
+                    outcome: WriteOutcome::Cancelled,
+                },
+            }))
+    }
+
+    fn settle_tcp(&mut self, result: RtcWriteResult) -> bool {
+        let RtcWriteResult::Tcp { route, completion } = result else {
+            return false;
+        };
+        if !self
+            .active_tcp
+            .load()
+            .as_ref()
+            .is_some_and(|active| active.route == route && active.ticket == completion.ticket)
+        {
+            return false;
+        }
+        self.active_tcp.store(None);
+        self.connection
+            .accept_ingress(RtcIngress::Write(RtcWriteResult::Tcp { route, completion }))
+    }
+}
+
+impl RunnableService for RtcOwner {
+    fn resident_ports(&self) -> Option<RunnablePorts> {
+        Some(self.ports.clone())
+    }
+
+    fn poll_runnable(&mut self, io: &mut RunnableIo, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.stopped.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(activation) = &mut self.activation {
+            if std::task::ready!(Pin::new(activation).poll(cx)).is_err() {
+                return Poll::Ready(Ok(()));
+            }
+            self.activation = None;
+        }
+        let completed_udp = self.poll_udp(io, cx)?;
+        if completed_udp {
+            self.wake = Some(Instant::now());
+            self.media_unblocked |= self.media_deferred;
+        }
+        if let Some(sending) = &mut self.sending {
+            if !std::task::ready!(sending.as_mut().poll(cx)) || self.exited {
+                return Poll::Ready(Ok(()));
+            }
+            self.sending = None;
+        }
+        let write_ready = std::pin::pin!(self.write_results.readable()).poll(cx);
+        let completed_write = self
+            .write_results
+            .try_recv()
+            .ok()
+            .is_some_and(|result| self.settle_tcp(result));
+        let control_ready = std::pin::pin!(self.commands.readable()).poll(cx);
+        let network_ready = std::pin::pin!(self.inbox.readable()).poll(cx);
+        if !completed_udp
+            && !completed_write
+            && control_ready.is_pending()
+            && network_ready.is_pending()
+            && io.poll_deadline(cx, self.wake).is_pending()
+        {
+            return Poll::Pending;
+        }
+        if matches!(control_ready, Poll::Ready(false))
+            || matches!(network_ready, Poll::Ready(false))
+            || matches!(write_ready, Poll::Ready(false))
+        {
+            return Poll::Ready(Ok(()));
+        }
+        let mut batch = RtcNotice {
+            who: self.who,
+            events: EventPipeline::new_bounded(PUBLICATIONS_PER_TURN),
+            rtp: Vec::new(),
+            admission: None,
+            bindings: Vec::new(),
+            downshifts: Vec::new(),
+            data: Vec::new(),
+            retry_media: false,
+            terminal: false,
+        };
+        for _ in 0..INPUT_BUDGET {
+            let Ok(entry) = self.commands.try_recv() else {
+                break;
+            };
+            let (command, _admission) = entry.into_parts();
+            match command {
+                RtcControl::Input(input) => self.connection.input(input),
+                RtcControl::Effect(effect) => {
+                    if let Some(offers) = self.connection.apply_routed_effect(effect) {
+                        batch.rtp.push(RtpOwnerEvent::Offered(Box::new(offers)));
+                    }
+                }
+                RtcControl::ReceiverMembership {
+                    publication,
+                    track,
+                    admitted,
+                } => {
+                    self.connection
+                        .set_receiver_membership(publication, track, admitted);
+                }
+                RtcControl::AttachRtp(install) => {
+                    let installed = install.attach(&mut self.connection);
+                    batch.rtp.push(RtpOwnerEvent::Attached(Box::new(installed)));
+                }
+                RtcControl::ObserveDd(observation) => {
+                    let DdObservation {
+                        source,
+                        encoding,
+                        at,
+                        facts,
+                        sample,
+                    } = *observation;
+                    self.connection
+                        .measure_fabric_dd(source, encoding, at, facts, sample);
+                }
+                RtcControl::Data(control) => self.handle_data_control(*control, &mut batch),
+                RtcControl::WakeDataReceiver(publication) => {
+                    self.connection.wake_fabric_receiver(publication)
+                }
+                RtcControl::AttachDataPublisher(install) => {
+                    let DataPublisherInstall {
+                        preparation,
+                        binding,
+                    } = *install;
+                    let mut sink = batch.events.participant_sink(batch.who);
+                    let committed = self.connection.complete_native_fabric_publisher(
+                        preparation,
+                        binding,
+                        &mut sink,
+                    );
+                    batch.events.settle_fabric_publisher(
+                        batch.who.handle,
+                        crate::participant::data_fabric::PublisherSettlement {
+                            preparation,
+                            committed,
+                        },
+                    );
+                }
+                RtcControl::DetachRtp(sources) => {
+                    for source in sources {
+                        self.connection.detach_fabric_media_source(source);
+                    }
+                }
+                RtcControl::Fence(source) => {
+                    self.connection.fence_fabric_media(source);
+                }
+                RtcControl::Refresh { source, ssrc } => {
+                    self.connection
+                        .request_registered_fabric_refresh(source, ssrc);
+                }
+                RtcControl::BindWhep {
+                    branch,
+                    mid,
+                    primary,
+                    emission,
+                } => {
+                    if !self
+                        .connection
+                        .bind_local_rtp_output(branch, mid, primary, emission, false)
+                    {
+                        return Poll::Ready(Err(io::Error::other(
+                            "could not bind registered WHEP output",
+                        )));
+                    }
+                }
+                RtcControl::DescribeRtpReceivers { publication, track } => {
+                    let mut sink = batch.events.participant_sink(batch.who);
+                    self.connection
+                        .report_ready_rtp_receivers(publication, track, &mut sink);
+                }
+                RtcControl::BindRtp(binding) => {
+                    let ManagedRtpBinding {
+                        fact,
+                        branch,
+                        emission,
+                        requires_dd,
+                    } = *binding;
+                    let current = self.connection.ready_rtp_receiver(fact.reference);
+                    let installed = current.is_some_and(|current| {
+                        current.track == fact.track
+                            && current.mid == fact.mid
+                            && current.primary == fact.primary
+                            && current.profile == fact.profile
+                            && current.selected == fact.selected
+                    }) && self.connection.bind_local_rtp_output(
+                        branch,
+                        fact.mid,
+                        fact.primary,
+                        emission,
+                        requires_dd,
+                    );
+                    batch.bindings.push(RtcRtpBindingResult {
+                        branch,
+                        fact,
+                        installed,
+                    });
+                    if !installed
+                        && let Some(current) =
+                            current.filter(|current| current.selected != fact.selected)
+                    {
+                        use crate::participant::event::ParticipantSink;
+                        batch
+                            .events
+                            .participant_sink(batch.who)
+                            .stage_local_rtp_receiver(current);
+                    }
+                }
+                RtcControl::ProveDownshift(probe) => {
+                    let WanDownshiftProbe {
+                        fact,
+                        previous,
+                        next,
+                        old_target,
+                        new_target,
+                        mut positions,
+                    } = *probe;
+                    let still_staged = self.connection.staged_fabric_predecessor(next)
+                        == Some(previous)
+                        && self
+                            .connection
+                            .ready_rtp_receiver(fact.reference)
+                            .is_some_and(|current| {
+                                current.track == fact.track
+                                    && current.mid == fact.mid
+                                    && current.selected == fact.selected
+                            });
+                    let forces_switch = self
+                        .connection
+                        .wan_allowed_targets(fact.track, Instant::now())
+                        .is_some_and(|(allowed, _)| {
+                            allowed & (1 << old_target) == 0 && allowed & (1 << new_target) != 0
+                        });
+                    if still_staged && forces_switch {
+                        positions.retain(|&position| {
+                            self.connection
+                                .fabric_rtp_forwarded(fact.mid, previous, position)
+                        });
+                        positions.sort_unstable();
+                    } else {
+                        positions.clear();
+                    }
+                    batch.downshifts.push(WanDownshiftResult {
+                        previous,
+                        next,
+                        positions,
+                    });
+                }
+                RtcControl::RetireRtp(branch) => {
+                    self.permissions
+                        .retain(|(installed, _), _| *installed != branch);
+                    self.connection.retire_fabric_rtp_scope(branch);
+                }
+                RtcControl::DiscardRtp(branch) => {
+                    if let Some(scope) = branch.scope() {
+                        self.connection.discard_pending_fabric_rtp(scope);
+                    }
+                }
+                RtcControl::Rtp(offer) => {
+                    if batch.admission.is_some() {
+                        return Poll::Ready(Err(io::Error::other("overlapping WHEP admission")));
+                    }
+                    let RtcRtpOffer {
+                        branch,
+                        sequence,
+                        offer,
+                        video,
+                        permission,
+                    } = *offer;
+                    let key = (branch, offer.evidence.ingress);
+                    let settled = if permission.route.key() == key && permission.is_live() {
+                        let settled = self.connection.accept_owned_fabric_rtp(
+                            branch,
+                            offer,
+                            video,
+                            Instant::now(),
+                        );
+                        if settled.is_ok() {
+                            if !self.permissions.contains_key(&key) {
+                                self.permissions
+                                    .retain(|_, permission| permission.is_live());
+                            }
+                            self.permissions.insert(key, permission);
+                        }
+                        settled
+                    } else {
+                        Err(crate::rtp::fabric_egress::AdmissionError::Rtc(
+                            pulsebeam_rtc::WriteError::InvalidState,
+                        ))
+                    };
+                    self.media_deferred |= matches!(
+                        &settled,
+                        Err(crate::rtp::fabric_egress::AdmissionError::Rtc(
+                            pulsebeam_rtc::WriteError::WouldBlock
+                        ))
+                    );
+                    batch.admission = Some(RtcRtpAdmission {
+                        branch,
+                        sequence,
+                        settled,
+                    });
+                }
+                RtcControl::Clock(snapshot) => {
+                    if let Some(clock) = &mut self.clock {
+                        clock.update(snapshot);
+                    } else {
+                        self.clock = Some(ShardClock::new(snapshot));
+                    }
+                }
+            }
+        }
+        for _ in 0..INPUT_BUDGET {
+            let Ok(entry) = self.inbox.try_recv() else {
+                break;
+            };
+            let (input, _admission) = entry.into_parts();
+            self.connection.accept_ingress(input);
+        }
+        let now = Instant::now();
+        let mut sink = batch.events.participant_sink(batch.who);
+        let data_time = crate::participant::data_fabric::DataTime::from_reference(
+            self.clock.as_mut().and_then(|clock| clock.now(now)),
+        );
+        sink.set_clock(data_time, self.clock.as_ref().map(ShardClock::snapshot));
+        let mut tcp = None;
+        match self.connection.poll(now, &mut sink) {
+            ConnectionTurn::WakeAt(deadline) => self.wake = Some(deadline),
+            ConnectionTurn::Exited => {
+                self.exited = true;
+                batch.terminal = true;
+            }
+            ConnectionTurn::ProtectedWrite { ticket, .. } => {
+                self.wake = None;
+                match self.connection.prepare_handoff(ticket) {
+                    Some(PreparedHandoff::Udp(handoff)) => {
+                        debug_assert!(self.udp.handoff.is_none());
+                        self.udp.handoff = Some(handoff);
+                    }
+                    Some(PreparedHandoff::Tcp(write)) => tcp = Some(write),
+                    None => self.wake = Some(Instant::now()),
+                }
+            }
+            ConnectionTurn::WaitingForWrite => self.wake = None,
+        }
+        self.connection.drain_network(&mut self.udp);
+        if let Some(write) = tcp
+            && self.submit_tcp(*write)
+        {
+            self.wake = Some(Instant::now());
+        }
+        self.media_unblocked |= completed_write && self.media_deferred;
+        batch.retry_media = std::mem::take(&mut self.media_unblocked) && self.media_deferred;
+        if batch.retry_media {
+            self.media_deferred = false;
+        }
+        if self.exited
+            || batch.retry_media
+            || batch.admission.is_some()
+            || !batch.rtp.is_empty()
+            || !batch.bindings.is_empty()
+            || !batch.downshifts.is_empty()
+            || !batch.data.is_empty()
+            || batch.events.has_pending()
+        {
+            let output = self.output.clone();
+            let mut sending = Box::pin(async move {
+                output
+                    .send(RtcMessage::Notice(Box::new(batch)))
+                    .await
+                    .is_ok()
+            });
+            match sending.as_mut().poll(cx) {
+                Poll::Pending => self.sending = Some(sending),
+                Poll::Ready(accepted) if !accepted || self.exited => return Poll::Ready(Ok(())),
+                Poll::Ready(_) => {}
+            }
+        }
+        io.yield_after_tick(cx);
+        Poll::Pending
+    }
+}

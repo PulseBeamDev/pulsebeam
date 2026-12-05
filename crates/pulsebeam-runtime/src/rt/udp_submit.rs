@@ -2,6 +2,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -38,18 +42,91 @@ pub struct UdpDrainReceipt<H> {
     pub batch: Box<UdpTxBatch<H>>,
 }
 
+/// A lifecycle observer cannot consume or forward the owner's write receipt.
+#[derive(Clone)]
+pub struct UdpDrainObserver {
+    cutoff: CancellationToken,
+    settlement: Arc<Settlement>,
+}
+
+#[derive(Default)]
+struct Settlement {
+    state: AtomicU8,
+    waiter: futures::task::AtomicWaker,
+}
+
+const DRAINED: u8 = 1;
+const LOST: u8 = 2;
+
+struct WriteDisposition(Arc<Settlement>);
+
+impl WriteDisposition {
+    fn drained(&self) {
+        self.0.state.store(DRAINED, Ordering::Release);
+        self.0.waiter.wake();
+    }
+}
+
+impl Drop for WriteDisposition {
+    fn drop(&mut self) {
+        if self
+            .0
+            .state
+            .compare_exchange(0, LOST, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.0.waiter.wake();
+        }
+    }
+}
+
+impl UdpDrainObserver {
+    pub fn request_cutoff(&self) {
+        self.cutoff.cancel();
+    }
+
+    pub fn cutoff_requested(&self) -> bool {
+        self.cutoff.is_cancelled()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settlement.state.load(Ordering::Acquire) == DRAINED
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.settlement.state.load(Ordering::Acquire) == LOST
+    }
+
+    /// A lifecycle wake, not an acknowledgement. Inspect the disposition.
+    pub fn poll_disposition(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.is_settled() || self.is_lost() {
+            return Poll::Ready(());
+        }
+        self.settlement.waiter.register(cx.waker());
+        if self.is_settled() || self.is_lost() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 pub struct PendingUdpDrain<H> {
     receiver: oneshot::Receiver<UdpDrainReceipt<H>>,
-    cutoff: CancellationToken,
+    observer: UdpDrainObserver,
 }
 
 impl<H> PendingUdpDrain<H> {
+    pub fn observer(&self) -> UdpDrainObserver {
+        self.observer.clone()
+    }
+
     pub fn try_receive(&mut self) -> Result<UdpDrainReceipt<H>, oneshot::error::TryRecvError> {
         self.receiver.try_recv()
     }
 
     pub fn request_cutoff(&self) {
-        self.cutoff.cancel();
+        self.observer.request_cutoff();
     }
 }
 
@@ -77,6 +154,7 @@ struct Turn<H> {
     submission: UdpSubmission<H>,
     wake_at: Option<Instant>,
     blocked: bool,
+    disposition: WriteDisposition,
 }
 
 impl<H: Copy> Turn<H> {
@@ -108,6 +186,7 @@ impl<H: Copy> Turn<H> {
             batch: self.batch,
             submission: self.submission,
         });
+        self.disposition.drained();
     }
 
     fn abort(mut self, binding: UdpBinding) {
@@ -156,6 +235,7 @@ impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
             if let Some(turn) = self.turn.take() {
                 turn.abort(self.port.binding());
             }
+            let _ = io.poll_udp_deadline(cx, None);
             return Poll::Ready(Ok(()));
         }
         if self.port.socket.is_local() {
@@ -166,10 +246,10 @@ impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
                 if let Some(turn) = self.turn.take() {
                     turn.finish(self.port.binding(), false);
                 }
-                let _ = io.poll_deadline(cx, None);
+                let _ = io.poll_udp_deadline(cx, None);
                 return Poll::Ready(Ok(()));
             }
-            let timed = io.poll_deadline(cx, turn.wake_at).is_ready();
+            let timed = io.poll_udp_deadline(cx, turn.wake_at).is_ready();
             let writable = if turn.blocked {
                 match self.port.socket.poll_writable(cx) {
                     Poll::Ready(result) => {
@@ -195,11 +275,11 @@ impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
                 if let Some(turn) = self.turn.take() {
                     turn.finish(self.port.binding(), false);
                 }
-                let _ = io.poll_deadline(cx, None);
+                let _ = io.poll_udp_deadline(cx, None);
                 return Poll::Ready(Ok(()));
             }
         }
-        if io.poll_deadline(cx, turn.batch.expiry()).is_ready() {
+        if io.poll_udp_deadline(cx, turn.batch.expiry()).is_ready() {
             io.yield_after_tick(cx);
         }
         let reservation = self
@@ -231,7 +311,7 @@ impl<H: Copy + Send + 'static> PreparedUdpWrite<H> {
                 }
             }
         }
-        let _ = io.poll_deadline(cx, None);
+        let _ = io.poll_udp_deadline(cx, None);
         Poll::Ready(Ok(()))
     }
 }
@@ -308,6 +388,7 @@ impl<H: Copy> UdpWritePort<H> {
         let (receipt, receiver) = oneshot::channel();
         let cutoff = CancellationToken::new();
         let cutoff_wake = Box::pin(cutoff.clone().cancelled_owned());
+        let settlement = Arc::new(Settlement::default());
         let turn = Turn {
             batch,
             cutoff: cutoff.clone(),
@@ -318,8 +399,10 @@ impl<H: Copy> UdpWritePort<H> {
             submission: UdpSubmission::default(),
             wake_at: Some(Instant::now()),
             blocked: false,
+            disposition: WriteDisposition(settlement.clone()),
         };
-        (turn, PendingUdpDrain { receiver, cutoff })
+        let observer = UdpDrainObserver { cutoff, settlement };
+        (turn, PendingUdpDrain { receiver, observer })
     }
 }
 
@@ -674,7 +757,16 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         assert!(!moved.try_complete().unwrap());
-        pending.request_cutoff();
+        let observer = pending.observer();
+        assert!(!observer.is_settled() && !observer.is_lost());
+        observer.request_cutoff();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            std::future::poll_fn(|cx| observer.poll_disposition(cx)),
+        )
+        .await
+        .unwrap();
+        assert!(observer.is_settled() && !observer.is_lost());
         tokio::time::timeout(Duration::from_secs(1), moved.wait())
             .await
             .unwrap()

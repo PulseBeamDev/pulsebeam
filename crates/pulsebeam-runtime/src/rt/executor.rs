@@ -91,12 +91,28 @@ impl MigrationHandle {
     }
 
     pub fn try_move_service(&self, id: usize, destination: usize) -> io::Result<Migration> {
+        self.request_move(
+            id,
+            destination,
+            #[cfg(feature = "sim")]
+            SimMove::Normal,
+        )
+    }
+
+    fn request_move(
+        &self,
+        id: usize,
+        destination: usize,
+        #[cfg(feature = "sim")] script: SimMove,
+    ) -> io::Result<Migration> {
         let (reply, completed) = oneshot::channel();
         self.requests
             .try_send(Relocation {
                 id,
                 destination,
                 reply,
+                #[cfg(feature = "sim")]
+                script,
             })
             .map_err(|_| io::Error::other("runtime relocation control unavailable"))?;
         Ok(Migration { completed })
@@ -105,12 +121,58 @@ impl MigrationHandle {
     pub async fn move_service(&self, id: usize, destination: usize) -> io::Result<()> {
         self.try_move_service(id, destination)?.wait().await
     }
+
+    #[cfg(feature = "sim")]
+    pub async fn fail_simulated_attach(
+        &self,
+        id: usize,
+        destination: usize,
+    ) -> io::Result<SimRejectedMove> {
+        let (hit, observed) = oneshot::channel();
+        let outcome = self
+            .request_move(id, destination, SimMove::FailAttach(hit))?
+            .wait()
+            .await;
+        if outcome.is_ok() {
+            return Err(io::Error::other("attach fault did not reject the move"));
+        }
+        observed
+            .await
+            .map(SimRejectedMove)
+            .map_err(|_| io::Error::other("move never reached destination attach"))
+    }
+
+    #[cfg(feature = "sim")]
+    pub async fn retry_simulated_attach(
+        &self,
+        SimRejectedMove(previous): SimRejectedMove,
+    ) -> io::Result<()> {
+        self.request_move(
+            previous.id,
+            previous.destination,
+            SimMove::ReplayRejection(previous),
+        )?
+        .wait()
+        .await
+    }
+}
+
+#[cfg(feature = "sim")]
+pub struct SimRejectedMove(MoveStamp);
+
+#[cfg(feature = "sim")]
+enum SimMove {
+    Normal,
+    FailAttach(oneshot::Sender<MoveStamp>),
+    ReplayRejection(MoveStamp),
 }
 
 struct Relocation {
     id: usize,
     destination: usize,
     reply: oneshot::Sender<io::Result<()>>,
+    #[cfg(feature = "sim")]
+    script: SimMove,
 }
 struct Pending {
     stamp: MoveStamp,
@@ -173,6 +235,8 @@ struct Arrival {
 struct ArrivalControl {
     rollback: LanePermit<Command>,
     commit: LanePermit<Command>,
+    #[cfg(feature = "sim")]
+    script: SimMove,
 }
 
 enum Command {
@@ -487,7 +551,35 @@ async fn worker_loop(
                     if prepared.is_some() || residents.contains_key(&id) || pinned_ids.contains(&id) {
                         break Err(io::Error::other("duplicate service owner at destination"));
                     }
-                    match (local.with(|| arrival.owner.future_mut().as_mut().attach()), arrival.outbound) {
+                    let attach = || local.with(|| arrival.owner.future_mut().as_mut().attach());
+                    #[cfg(not(feature = "sim"))]
+                    let attached = { let mut attach = attach; attach() };
+                    #[cfg(feature = "sim")]
+                    let attached = match arrival.outbound.as_mut().map(|outbound| std::mem::replace(&mut outbound.script, SimMove::Normal)) {
+                        Some(SimMove::FailAttach(hit)) => {
+                            let _ = hit.send(stamp);
+                            Err(io::Error::other("simulated destination attach fault"))
+                        }
+                        Some(SimMove::ReplayRejection(previous)) => {
+                            let mut attach = attach;
+                            let result = attach();
+                            if result.is_ok() {
+                                if previous.id != stamp.id || previous.source != stamp.source
+                                    || previous.destination != stamp.destination || previous.previous != stamp.previous
+                                    || previous.generation != stamp.generation || previous.attempt >= stamp.attempt
+                                {
+                                    break Err(io::Error::other("replayed rejection is not for the prior attach attempt"));
+                                }
+                                // The real coordinator observes the old rejection while the retry is preparing.
+                                if events.send(Event::Rejected(previous, previous.source)).await.is_err() {
+                                    break coordinator_stopped(&shutdown, "execution coordinator stopped before replay");
+                                }
+                            }
+                            result
+                        }
+                        _ => { let mut attach = attach; attach() }
+                    };
+                    match (attached, arrival.outbound) {
                         (Ok(()), Some(outbound)) => {
                             prepared = Some(arrival.owner);
                             if events.send(Event::Prepared(stamp, worker, outbound.commit)).await.is_err() {
@@ -1172,6 +1264,7 @@ fn request_move(
     stamp: MoveStamp,
     commands: &[LaneTx<Command>],
     slots: &[Arc<Semaphore>],
+    #[cfg(feature = "sim")] script: SimMove,
 ) -> io::Result<()> {
     let MoveStamp {
         source,
@@ -1200,7 +1293,12 @@ fn request_move(
         stamp,
         slot,
         delivery,
-        outbound: ArrivalControl { rollback, commit },
+        outbound: ArrivalControl {
+            rollback,
+            commit,
+            #[cfg(feature = "sim")]
+            script,
+        },
     }))
     .map_err(|_| io::Error::other("source worker control unavailable"))?;
     Ok(())
@@ -1227,7 +1325,7 @@ async fn coordinate_execution(
             biased;
             _ = shutdown.cancelled() => return Ok(()),
             relocation = relocations.recv(), if !relocations.is_closed() => {
-                if let Some(Relocation {id, destination, reply}) = relocation {
+                if let Some(Relocation {id, destination, reply, #[cfg(feature = "sim")] script}) = relocation {
                     if pending.is_some() {
                         let _ = reply.send(Err(io::Error::other("a service move is already outstanding")));
                         continue;
@@ -1249,7 +1347,7 @@ async fn coordinate_execution(
                         continue;
                     };
                     let stamp = MoveStamp { id, source, destination, previous, generation, attempt };
-                    match request_move(stamp, &commands, &slots) {
+                    match request_move(stamp, &commands, &slots, #[cfg(feature = "sim")] script) {
                         Ok(()) => {
                             last_attempt = attempt;
                             pending = Some(Pending { stamp, phase: MovePhase::Preparing, reply });

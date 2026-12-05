@@ -69,7 +69,7 @@ pub enum ShardInternalEvent {
     },
     StageLocalRtpReceiver {
         receiver: ParticipantHandle,
-        reference: u64,
+        fact: crate::participant::event::ReadyRtpReceiver,
     },
     StageFabricPublisher {
         publisher: ParticipantHandle,
@@ -129,6 +129,15 @@ impl EventPipeline {
         }
     }
 
+    pub(crate) fn new_bounded(packet_capacity: usize) -> Self {
+        Self {
+            participant_events: VecDeque::new(),
+            track_queue: VecDeque::new(),
+            shard_events: VecDeque::new(),
+            packet_capacity,
+        }
+    }
+
     pub fn participant_sink(&mut self, who: ParticipantBinding) -> PipelineSinkRef<'_> {
         PipelineSinkRef {
             id: who.participant_id,
@@ -154,7 +163,7 @@ impl EventPipeline {
         }
     }
 
-    pub(super) fn settle_fabric_publisher(
+    pub(crate) fn settle_fabric_publisher(
         &mut self,
         publisher: ParticipantHandle,
         settlement: crate::participant::data_fabric::PublisherSettlement,
@@ -262,6 +271,17 @@ pub struct PipelineSinkRef<'a> {
     pipeline: &'a mut EventPipeline,
     pub(super) data_time: crate::participant::data_fabric::DataTime,
     pub(super) media_clock: Option<&'a crate::clock::reference::Snapshot>,
+}
+
+impl<'a> PipelineSinkRef<'a> {
+    pub(crate) fn set_clock(
+        &mut self,
+        data_time: crate::participant::data_fabric::DataTime,
+        media_clock: Option<&'a crate::clock::reference::Snapshot>,
+    ) {
+        self.data_time = data_time;
+        self.media_clock = media_clock;
+    }
 }
 
 impl<'a> ParticipantSink for PipelineSinkRef<'a> {
@@ -472,13 +492,13 @@ impl<'a> ParticipantSink for PipelineSinkRef<'a> {
             ));
     }
 
-    fn stage_local_rtp_receiver(&mut self, reference: u64) {
+    fn stage_local_rtp_receiver(&mut self, fact: crate::participant::event::ReadyRtpReceiver) {
         self.pipeline
             .participant_events
             .push_back(ParticipantEvent::Internal(
                 ShardInternalEvent::StageLocalRtpReceiver {
                     receiver: self.key,
-                    reference,
+                    fact,
                 },
             ));
     }

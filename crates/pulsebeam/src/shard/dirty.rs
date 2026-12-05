@@ -3,6 +3,18 @@ use crate::entity::ParticipantId;
 
 use super::participants::{ParticipantHandle, ParticipantMeta};
 
+#[cfg(not(test))]
+pub(crate) struct DirtyTracker;
+
+#[cfg(not(test))]
+impl DirtyTracker {
+    pub fn with_capacity(_capacity: usize) -> Self {
+        Self
+    }
+    pub fn mark(&mut self, _key: ParticipantHandle, _participant: &mut ParticipantMeta) {}
+}
+
+#[cfg(test)]
 pub(crate) struct DirtyTracker {
     participants: Vec<ParticipantHandle>,
     cursor: usize,
@@ -10,6 +22,7 @@ pub(crate) struct DirtyTracker {
     active: bool,
 }
 
+#[cfg(test)]
 impl DirtyTracker {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {

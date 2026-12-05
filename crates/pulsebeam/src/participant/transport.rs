@@ -20,9 +20,7 @@ use pulsebeam_steer::ownership::{Change, Update, owns};
 
 use crate::bitrate::Bitrate;
 use crate::entity::PublicationKey;
-use crate::ice_tcp::{
-    FlowRoute, PreparedTcpWrite, TcpFlow, TcpFlowId, TcpIngress, TcpPacket, WriterRetirement,
-};
+use crate::ice_tcp::{FlowRoute, PreparedTcpWrite, TcpFlow, TcpFlowId, TcpIngress, TcpPacket};
 use crate::media::{
     ChannelId, KeyframeRequest, KeyframeRequestKind, MediaKind, Mid, Pt, Rid, Ssrc,
 };
@@ -609,11 +607,12 @@ impl RtcDriver {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn dispatch_handoff(
         &mut self,
         handoff: Handoff,
         authorized: bool,
-    ) -> Option<(FlowRoute, WriterRetirement)> {
+    ) -> Option<(FlowRoute, crate::ice_tcp::WriterRetirement)> {
         if !authorized {
             if self.take_scoped_handoff(handoff).is_some() {
                 self.resolve_handoff(handoff.id, false);
@@ -764,6 +763,7 @@ impl RtcDriver {
         self.pending_tcp_write.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn network_pending(&self) -> bool {
         !self.udp_packets.is_empty()
     }

@@ -77,6 +77,7 @@ impl ShardRouter {
         }
     }
 
+    #[cfg(test)]
     pub fn shard_count(&self) -> usize {
         self.shard_loads.len()
     }

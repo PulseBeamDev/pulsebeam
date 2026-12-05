@@ -75,6 +75,17 @@ pub(in crate::tests) struct SdpResource {
     pub(super) answer: String,
 }
 
+impl SdpResource {
+    fn connection_id(&self) -> anyhow::Result<pulsebeam::entity::ConnectionId> {
+        Ok(self
+            .location
+            .rsplit('/')
+            .next()
+            .context("SDP resource connection")?
+            .parse()?)
+    }
+}
+
 impl SdpRequest {
     async fn gather(
         peer: &PeerConnection,
@@ -344,7 +355,7 @@ async fn prove_h264(
     let counter = pulsebeam::sim_metrics::routing_counter;
     let before_refresh = counter("rtc_whip_refresh_requested");
     let before_whip = counter("rtc_publisher_registered");
-    let before_whep_owner = counter("rtc_whep_registered");
+    let mut before_whep_owner = counter("rtc_whep_registered");
     let before_fused_udp = counter("rtc_whep_udp_fused_submitted");
     let mut before_crossed_udp = counter("rtc_whep_udp_writer_submitted");
     let factory = host.raw_peer_factory(Some(VideoEncoderFactoryHandle::builtin()?))?;
@@ -371,8 +382,11 @@ async fn prove_h264(
         push_camera(&source, frame, 40)?;
         tokio::time::sleep(Duration::from_millis(34)).await;
     }
+    use pulsebeam::sim_metrics::rtc;
     let publisher_owner = if let Some(execution) = execution {
-        Some(audio::rtc_placement(execution, |id, _| id >= shards).await?)
+        let resident =
+            rtc::rtc_resident(whip.connection_id()?).context("admitted WHIP resident")?;
+        Some(audio::rtc_placement(execution, |id, _| id == resident).await?)
     } else {
         None
     };
@@ -412,6 +426,11 @@ async fn prove_h264(
             NODE_CAPACITY,
         )?;
         anyhow::ensure!(abandoned.descriptions()?.current_remote.is_none());
+        anyhow::ensure!(
+            counter("rtc_whep_registered") - before_whep_owner == 1,
+            "the unapplied answer must already own its resident"
+        );
+        before_whep_owner = counter("rtc_whep_registered");
         abandoned.close()?;
     }
 
@@ -458,6 +477,9 @@ async fn prove_h264(
     const BEFORE_MOVE: u8 = 140;
     const AFTER_MOVE: u8 = 195;
     let mut decoded = std::collections::BTreeSet::new();
+    let viewer_connection = whep.connection_id()?;
+    let mut requested_refresh = false;
+    let mut receipt_armed = false;
     let mut viewer_owner = None;
     let mut at_move = None;
     let mut luma = BEFORE_MOVE;
@@ -479,23 +501,65 @@ async fn prove_h264(
         if decoded.len() < MIN_DECODED_FRAMES {
             continue;
         }
+        if !requested_refresh {
+            // Normal admission no longer needs to lose an entry packet to issue a PLI.
+            receive.receiver().request_keyframe()?;
+            requested_refresh = true;
+            continue;
+        }
+        if counter("rtc_whip_refresh_requested") <= before_refresh {
+            continue;
+        }
         if let (None, Some(execution), Some((publisher_id, ..))) =
             (viewer_owner, execution, publisher_owner)
         {
-            let (id, worker, generation) =
-                audio::rtc_placement(execution, |id, _| id >= shards && id != publisher_id).await?;
+            if !receipt_armed {
+                rtc::arm_rtc_udp_receipt(viewer_connection);
+                receipt_armed = true;
+                continue;
+            }
+            if !rtc::rtc_udp_receipt_held(viewer_connection) {
+                continue;
+            }
+            let id = rtc::rtc_resident(viewer_connection).context("admitted WHEP resident")?;
+            anyhow::ensure!(id != publisher_id);
+            let (_, worker, generation) =
+                audio::rtc_placement(execution, |candidate, _| id == candidate).await?;
             let target = (0..shards)
                 .find(|&candidate| candidate != worker)
                 .context("second H.264 receiver worker")?;
-            execution
-                .move_service(id, target)
+            let rolled_back = execution
+                .fail_simulated_attach(id, target)
                 .await
-                .context("move H.264 WHEP receiver")?;
-            let moved = audio::rtc_placement(execution, |candidate, current| {
-                id == candidate && current > generation
+                .context("fail WHEP attach at destination")?;
+            let restored = audio::rtc_placement(execution, |candidate, _| id == candidate).await?;
+            anyhow::ensure!(
+                restored == (id, worker, generation),
+                "failed attach did not restore the original residence"
+            );
+            let fixed =
+                audio::rtc_placement(execution, |candidate, _| publisher_id == candidate).await?;
+            anyhow::ensure!(
+                Some(fixed) == publisher_owner && rtc::rtc_udp_receipt_held(viewer_connection)
+            );
+            execution
+                .retry_simulated_attach(rolled_back)
+                .await
+                .context("retry WHEP move with the prior rejection replayed")?;
+            let moved = audio::rtc_placement(execution, |candidate, _| id == candidate).await?;
+            anyhow::ensure!(moved == (id, target, generation + 1));
+            rtc::release_rtc_udp_receipt(viewer_connection);
+            let settlement = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(settlement) = rtc::take_rtc_udp_settlement(viewer_connection) {
+                        break settlement;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
             })
-            .await?;
-            anyhow::ensure!(moved.1 == target);
+            .await
+            .context("original protected WHEP receipt did not settle on the moved resident")?;
+            anyhow::ensure!(settlement == (worker, target));
             viewer_owner = Some(id);
             before_crossed_udp = counter("rtc_whep_udp_writer_submitted");
             at_move = Some((frame, udp.peaks(), h264_enqueued() - before_h264));
@@ -513,7 +577,10 @@ async fn prove_h264(
         counter("rtc_publisher_registered").saturating_sub(before_whip) == 1
             && counter("rtc_whep_registered").saturating_sub(before_whep_owner) == 1
             && counter("rtc_whip_refresh_requested") > before_refresh,
-        "H.264 WHIP/WHEP did not retain exact RTC owners and scoped refresh"
+        "H.264 WHIP/WHEP counts (publisher={}, viewer={}, refresh={})",
+        counter("rtc_publisher_registered") - before_whip,
+        counter("rtc_whep_registered") - before_whep_owner,
+        counter("rtc_whip_refresh_requested") - before_refresh,
     );
     if let (Some(execution), Some(publisher)) = (execution, publisher_owner) {
         let actual = audio::rtc_placement(execution, |id, _| id == publisher.0).await?;

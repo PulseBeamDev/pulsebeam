@@ -13,7 +13,7 @@ use crate::shard::worker::RtcPredecessor;
 use pulsebeam_queue as mailbox;
 use pulsebeam_runtime::sync::oneshot;
 
-pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress);
+pub(crate) type RtcInstallReceipt = (ConnectionId, NodeTransportAddress, Option<usize>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledRoute {

@@ -64,7 +64,6 @@ pub(crate) const SHARD_RECEIVER_UPDATE_BUDGET: usize = 256;
 pub(crate) const SHARD_PIPELINE_BUDGET: usize = 512;
 pub(crate) const SHARD_EVENT_BUDGET: usize = 1024;
 pub(crate) const SHARD_UDP_BATCH_BUDGET: usize = 256;
-pub(crate) const SHARD_PARTICIPANT_BUDGET: usize = 64;
 
 /// How often a shard hands its metrics to the control plane.
 ///
@@ -456,7 +455,6 @@ impl Service for ShardWorker {
                     cx,
                 )?;
             }
-            self.core.fence_rtc_output();
             self.flush_shard_events()
         });
         if let Err(error) = result {
@@ -570,7 +568,6 @@ impl ShardWorker {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
-        self.core.bind_inline_udp(output.port);
         self.core
             .enable_registered_rtc(registrar, worker, output.protected_udp);
         if let Some(quic) = &mut self.quic {
@@ -654,12 +651,10 @@ impl ShardWorker {
         if let Some(quic) = &self.quic {
             deadline = deadline.into_iter().chain(quic.deadline()).min();
         }
-        let write_interest = [
-            self.core.inline_udp_interest(Instant::now()),
-            self.quic
-                .as_ref()
-                .and_then(super::quic::QuicShard::write_interest),
-        ];
+        let write_interest = self
+            .quic
+            .as_ref()
+            .and_then(super::quic::QuicShard::write_interest);
 
         // Block until at least one source is ready.
         pulsebeam_runtime::select! {
@@ -674,13 +669,8 @@ impl ShardWorker {
             }, if quic_enabled => {}
             () = std::future::poll_fn(|cx| io.poll_deadline(cx, deadline)) => {}
             ready = std::future::poll_fn(|cx| {
-                for port in write_interest.into_iter().flatten() {
-                    if let Poll::Ready(result) = port.poll_writable(cx) {
-                        return Poll::Ready(result);
-                    }
-                }
-                Poll::Pending
-            }), if write_interest.iter().any(Option::is_some) => { ready?; }
+                write_interest.map_or(Poll::Pending, |port| port.poll_writable(cx))
+            }), if write_interest.is_some() => { ready?; }
             true = async {
                 match &mut self.socket_scope {
                     Some(scope) => scope.readable().await,
@@ -903,7 +893,7 @@ impl ShardWorker {
         }
 
         self.core.drain_worker_fabric_readiness(now);
-        self.tick_rtc()?;
+        self.core.poll_registered_rtc();
         if self
             .core
             .flush_stream_buffers(Instant::now(), SHARD_PIPELINE_BUDGET)
@@ -911,20 +901,12 @@ impl ShardWorker {
         {
             self.tick_budget_hit("pipeline");
         }
-        self.tick_rtc()?;
+        self.core.poll_registered_rtc();
         if self.core.flush_participant_events(SHARD_PIPELINE_BUDGET) == SHARD_PIPELINE_BUDGET {
             self.tick_budget_hit("participant_events");
         }
 
         self.core.rtc_owner_health()
-    }
-
-    fn tick_rtc(&mut self) -> std::io::Result<()> {
-        self.core.poll_registered_rtc();
-        if self.core.poll_inline_rtc(SHARD_PARTICIPANT_BUDGET)? == SHARD_PARTICIPANT_BUDGET {
-            self.tick_budget_hit("participants");
-        }
-        Ok(())
     }
 
     /// Hand this tick's topology events to the controller without dropping

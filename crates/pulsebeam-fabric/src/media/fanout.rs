@@ -26,7 +26,10 @@ use pulsebeam_core::{
         wan::OmissionRun,
     },
 };
-use pulsebeam_runtime::time::{Duration, Instant};
+use pulsebeam_runtime::{
+    sync::CancellationToken,
+    time::{Duration, Instant},
+};
 use slotmap::SlotMap;
 
 use crate::distribution::{SourceHandle, Subscriber, SubscriberSpace};
@@ -103,23 +106,41 @@ pub struct DataOffer<'a> {
     pub sequence: u64,
     pub packet: PacketView<'a>,
     pub repair: Option<RepairRequest>,
+    pub ingress: Option<NonZeroU64>,
+    pub expires: Instant,
 }
 
 pub struct DataAdmission<'a> {
     branch: &'a mut Branch,
-    sequence: u64,
-    request: Option<RepairRequest>,
+    receipt: DataReceipt,
     at: Instant,
+}
+
+pub struct DataReceipt {
+    branch: FabricBranchHandle,
+    destination: Subscriber,
+    position: CursorPosition,
+    request: Option<RepairRequest>,
 }
 
 impl DataAdmission<'_> {
     pub fn settle(self, result: DataWrite) -> Option<DataHandoff> {
-        let Self {
-            branch,
-            sequence,
-            request,
-            at,
-        } = self;
+        self.receipt.settle(self.branch, self.at, result)
+    }
+
+    pub fn into_receipt(self) -> DataReceipt {
+        self.receipt
+    }
+}
+
+impl DataReceipt {
+    fn settle(self, branch: &mut Branch, at: Instant, result: DataWrite) -> Option<DataHandoff> {
+        let (position, head) = branch.queue.peek()?;
+        if position != self.position {
+            return None;
+        }
+        let sequence = head.sequence;
+        let request = self.request;
         let written = match result {
             DataWrite::Written => true,
             DataWrite::Rejected => false,
@@ -475,8 +496,28 @@ pub struct NetworkOffer {
     pub packet: OwnedPacket,
 }
 
+/// Read-only authority for an already installed branch. Retiring the branch
+/// invalidates every exported copy, including writes held by a physical lane.
+#[derive(Clone)]
+pub struct BranchAuthority(CancellationToken);
+
+impl BranchAuthority {
+    pub fn is_live(&self) -> bool {
+        !self.0.is_cancelled()
+    }
+}
+
+struct BranchFence(CancellationToken);
+
+impl Drop for BranchFence {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 struct Branch {
     destination: Subscriber,
+    output: Option<BranchFence>,
     admissions: LiveAdmissions,
     repairs: Option<Box<Repairs>>,
     ordered_receiver: Option<ReceiverObligation>,
@@ -520,6 +561,7 @@ impl Branch {
     ) -> Self {
         Self {
             destination,
+            output: None,
             admissions: LiveAdmissions::default(),
             repairs: None,
             ordered_receiver: None,
@@ -703,6 +745,26 @@ impl SourceFanout {
         }
         next.signal_live_readiness(replacement, true, &mut self.live_readiness);
         Some(replacement)
+    }
+
+    pub fn wan_vp9_downshift_positions(
+        &self,
+        (previous, next): (FabricBranchHandle, FabricBranchHandle),
+        destination: Subscriber,
+    ) -> Option<Vec<u64>> {
+        if self.fenced || self.emission.profile() != Profile::Vp9 {
+            return None;
+        }
+        let old = self.branches.get(previous)?;
+        let new = self.branches.get(next)?;
+        if old.destination != destination || new.destination != destination || !new.queue.is_empty()
+        {
+            return None;
+        }
+        let old_filter = old.filter.as_ref()?;
+        let new_filter = new.filter.as_ref()?;
+        (new_filter.selected_target().index() < old_filter.selected_target().index())
+            .then(|| old_filter.output_positions().collect())
     }
 
     /// Seed a fresh WAN target from the exact predecessor's confirmed output.
@@ -1687,8 +1749,9 @@ impl SourceFanout {
         let branch = self.branches.get_mut(handle)?;
         loop {
             branch.discard_stale(now, &self.fates, &permits);
-            let front = branch.queue.front()?;
-            let (sequence, repair_only, hops) = (front.sequence, front.repair_only, front.hops);
+            let (position, front) = branch.queue.peek()?;
+            let (sequence, repair_only, hops, ingress) =
+                (front.sequence, front.repair_only, front.hops, front.ingress);
             let claim = branch.repairs.as_ref().and_then(|repairs| {
                 let request = repairs.queued(now, sequence)?;
                 Some((
@@ -1700,7 +1763,7 @@ impl SourceFanout {
                     request,
                 ))
             });
-            let request = claim.and_then(|(target, request)| {
+            let repair = claim.and_then(|(target, request)| {
                 expectations?
                     .repair_until(
                         now,
@@ -1708,13 +1771,21 @@ impl SourceFanout {
                         (target.branch, target.destination),
                         target.incarnation,
                     )
-                    .map(|_| request)
+                    .map(|until| (request, until))
             });
+            let request = repair.map(|(request, _)| request);
             if repair_only.is_some() && repair_only != request {
                 branch.discard_front();
                 continue;
             }
-            let packet = self.fates.get(&sequence)?.packet.arrival_view(hops)?;
+            let frozen = self.fates.get(&sequence)?;
+            let packet = frozen.packet.arrival_view(hops)?;
+            let expires = if repair_only.is_some() {
+                repair?.1
+            } else {
+                let expires = frozen.live_arrival?.checked_add(MAX_AGE)?;
+                repair.map_or(expires, |(_, until)| expires.min(until))
+            };
             if let Some(current) = current_incarnation
                 && !pulsebeam_proto::data_record::wire_identity(packet.payload()).is_ok_and(
                     |identity| {
@@ -1736,15 +1807,52 @@ impl SourceFanout {
                     sequence,
                     packet,
                     repair: request,
+                    ingress,
+                    expires,
                 },
                 DataAdmission {
                     branch,
-                    sequence,
-                    request,
+                    receipt: DataReceipt {
+                        branch: handle,
+                        destination,
+                        position,
+                        request,
+                    },
                     at: now,
                 },
             ));
         }
+    }
+
+    pub fn settle_data(
+        &mut self,
+        receipt: DataReceipt,
+        at: Instant,
+        result: DataWrite,
+    ) -> Option<DataHandoff> {
+        if !self.authorizes(receipt.branch, receipt.destination) {
+            return None;
+        }
+        let branch = self.branches.get_mut(receipt.branch)?;
+        receipt.settle(branch, at, result)
+    }
+
+    pub fn data_expectation_written(
+        &mut self,
+        now: Instant,
+        unit: DataExpectation,
+        branch: FabricBranchHandle,
+        destination: Subscriber,
+        incarnation: NonZeroU64,
+    ) -> bool {
+        self.authorizes(branch, destination)
+            && self
+                .ordered_projections
+                .get_mut(&destination.space())
+                .or(self.expectations.as_deref_mut())
+                .is_some_and(|ordered| {
+                    ordered.expectation_written(now, unit, (branch, destination), incarnation)
+                })
     }
 
     pub fn data_propagation_deadline(&self, space: SubscriberSpace) -> Option<Instant> {
@@ -1863,6 +1971,21 @@ impl SourceFanout {
         for lane in self.live_readiness.0.values_mut() {
             lane.retain(|&handle| self.branches.contains_key(handle));
         }
+    }
+
+    pub fn branch_authority(
+        &mut self,
+        handle: FabricBranchHandle,
+        destination: Subscriber,
+    ) -> Option<BranchAuthority> {
+        let branch = self.branches.get_mut(handle)?;
+        if branch.destination != destination {
+            return None;
+        }
+        let fence = branch
+            .output
+            .get_or_insert_with(|| BranchFence(CancellationToken::new()));
+        Some(BranchAuthority(fence.0.clone()))
     }
 
     pub fn authorizes(&self, handle: FabricBranchHandle, destination: Subscriber) -> bool {

@@ -50,7 +50,7 @@ enum DataWitness {
 }
 
 impl DataWitness {
-    fn checks_pinned_move(self) -> bool {
+    fn checks_resident_move(self) -> bool {
         matches!(
             self,
             Self::LiveUdp {
@@ -619,7 +619,10 @@ async fn witness(
     b: &Agent,
     port: u16,
     candidate: DataWitness,
-    pinned_move: Option<(&pulsebeam_runtime::rt::MigrationHandle, AdmissionResidence)>,
+    move_rtc: Option<(
+        &pulsebeam_runtime::rt::MigrationHandle,
+        [AdmissionResidence; 2],
+    )>,
     native_worker: Option<(&str, rustls::pki_types::CertificateDer<'static>)>,
 ) -> Result<()> {
     let protocol = candidate.protocol();
@@ -656,43 +659,21 @@ async fn witness(
         } else {
             None
         };
-        if let Some((migration, residence)) = pinned_move {
-            let during_a = b"IPv4 application delivery during pinned move attempt";
-            let during_b = b"IPv6 application delivery during pinned move attempt";
+        if let Some((migration, residences)) = move_rtc {
+            let during_a = b"IPv4 application delivery during RTC move";
+            let during_b = b"IPv6 application delivery during RTC move";
             pulsebeam_runtime::try_join!(
-                async {
-                    let destination = usize::from(residence.worker == 0);
-                    let service = match candidate {
-                        DataWitness::LiveUdp { .. } => {
-                            residence.socket_service.context("UDP pump missing")?
-                        }
-                        _ => residence.service,
-                    };
-                    let result = migration.move_service(service, destination).await;
-                    ensure!(
-                        result
-                            .as_ref()
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::Unsupported),
-                        "expected pinned service {residence:?} to reject placement move: {result:?}"
-                    );
-                    anyhow::Ok(())
-                },
+                move_admitted_rtc(migration, residences),
                 async {
                     data_a.sender.send(during_a.to_vec()).await?;
                     received(&data_b.receiver, sender_a, during_a).await?;
-                    tracing::info!(
-                        ?protocol,
-                        "EXERCISED IPv4-to-IPv6 delivery during pinned move attempt"
-                    );
+                    tracing::info!(?protocol, "EXERCISED IPv4-to-IPv6 delivery during RTC move");
                     anyhow::Ok(())
                 },
                 async {
                     data_b.sender.send(during_b.to_vec()).await?;
                     received(&data_a.receiver, sender_b, during_b).await?;
-                    tracing::info!(
-                        ?protocol,
-                        "EXERCISED IPv6-to-IPv4 delivery during pinned move attempt"
-                    );
+                    tracing::info!(?protocol, "EXERCISED IPv6-to-IPv4 delivery during RTC move");
                     anyhow::Ok(())
                 },
             )?;
@@ -746,6 +727,102 @@ async fn witness(
     tracing::info!(
         protocol = ?protocol, "EXERCISED concurrent real IPv4/IPv6 selected pairs, DTLS/SCTP, bidirectional recipient application probes"
     );
+    Ok(())
+}
+
+async fn move_admitted_rtc(
+    runtime: &pulsebeam_runtime::rt::MigrationHandle,
+    [first, sibling]: [AdmissionResidence; 2],
+) -> Result<()> {
+    let moving = first
+        .rtc_resident
+        .context("normal RTC admission did not start a resident")?;
+    let fixed = sibling
+        .rtc_resident
+        .context("sibling RTC admission did not start a resident")?;
+    ensure!(first.connection != sibling.connection && moving != fixed);
+    let destination = usize::from(first.worker == 0);
+    let observe = || {
+        runtime.with_snapshot(|snapshot| {
+            let snapshot = snapshot?;
+            let mut moving_at = None;
+            let mut fixed_at = None;
+            for worker in &snapshot.workers {
+                for service in &worker.services {
+                    let observation = (worker.worker, service.generation);
+                    let slot = match service.id {
+                        id if id == moving => &mut moving_at,
+                        id if id == fixed => &mut fixed_at,
+                        _ => continue,
+                    };
+                    assert!(
+                        slot.replace(observation).is_none(),
+                        "RTC has multiple runtime residents"
+                    );
+                }
+            }
+            Some((snapshot.at, moving_at?, fixed_at?))
+        })
+    };
+    let (sample, (source, generation), sibling_at) =
+        pulsebeam_runtime::time::timeout(CONNECT, async {
+            loop {
+                if let Some(cohort) = observe() {
+                    break cohort;
+                }
+                pulsebeam_runtime::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("initial admitted RTC residence snapshot")?;
+    ensure!(source == first.worker && sibling_at.0 == sibling.worker);
+    runtime
+        .move_service(moving, destination)
+        .await
+        .context("move admitted RTC resident")?;
+    pulsebeam_runtime::time::timeout(CONNECT, async {
+        loop {
+            if let Some((observed_at, moved, still_fixed)) = observe()
+                && observed_at > sample
+                && moved.0 == destination
+            {
+                ensure!(
+                    moved == (destination, generation + 1),
+                    "RTC moved more than once"
+                );
+                ensure!(
+                    still_fixed == sibling_at,
+                    "the sibling moved with the RTC resident"
+                );
+                break anyhow::Ok(());
+            }
+            pulsebeam_runtime::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("moved RTC residence snapshot")??;
+
+    // Snapshots contain movable residents only. Pinned service identities are
+    // reported by startup and checked by the same runtime coordinator.
+    let pins: std::collections::BTreeSet<_> = [first, sibling]
+        .into_iter()
+        .flat_map(|admission| {
+            [Some(admission.service), admission.socket_service]
+                .into_iter()
+                .flatten()
+                .map(move |id| (id, admission.worker))
+        })
+        .collect();
+    for (id, worker) in pins {
+        ensure!(id != moving && id != fixed);
+        let result = runtime.move_service(id, usize::from(worker == 0)).await;
+        ensure!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported),
+            "expected startup-pinned service {id} to remain pinned: {result:?}"
+        );
+    }
     Ok(())
 }
 
@@ -827,7 +904,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         .context("bind dual-stack UDP conformance listener with the required socket policy")?;
     let port = first.local_addr().port();
     let mut sockets = vec![first];
-    if candidate.checks_pinned_move() || candidate.crosses_workers() {
+    if candidate.checks_resident_move() || candidate.crosses_workers() {
         sockets.push(
             bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
                 .await
@@ -867,7 +944,7 @@ async fn run(candidate: DataWitness) -> Result<()> {
         active,
         services: Vec::new(),
     });
-    let runtime_control = if candidate.checks_pinned_move() {
+    let runtime_control = if candidate.checks_resident_move() {
         builder = builder.with_runtime_control(control);
         Some(runtime_control)
     } else {
@@ -921,15 +998,14 @@ async fn run(candidate: DataWitness) -> Result<()> {
         let a = agents.first().context("IPv4 agent missing")?;
         let b = agents.get(1).context("IPv6 agent missing")?;
         ensure!(original.map(|active| active.worker) == requested, "unexpected activated DATA placement: {original:?}");
-        let [first, _] = original;
-        let pinned_move = migration.as_ref().map(|control| (control, first));
+        let move_rtc = migration.as_ref().map(|control| (control, original));
         let clients = async {
             match placement {
                 Some((origin, certificate, proxy)) => pulsebeam_runtime::select! {
-                    result = witness(a, b, port, candidate, pinned_move, Some((&origin, certificate))) => result,
+                    result = witness(a, b, port, candidate, move_rtc, Some((&origin, certificate))) => result,
                     result = proxy => result.and_then(|()| Err(anyhow::anyhow!("placement proxy stopped before the witness"))),
                 },
-                None => witness(a, b, port, candidate, pinned_move, None).await,
+                None => witness(a, b, port, candidate, move_rtc, None).await,
             }
         };
         pulsebeam_runtime::select! {

@@ -727,55 +727,31 @@ enum RequiredAction {
     },
 }
 
-enum RtcSettlement {
-    Install(Box<RtcInstallSettlement>),
-    Cleanup(oneshot::Receiver<RtcPredecessor>),
-}
-
-struct RtcInstallSettlement {
+struct RtcInstall {
     receipt: oneshot::Receiver<crate::shard_update::RtcInstallReceipt>,
     applied: Option<Option<crate::shard_update::RtcInstallReceipt>>,
-    incarnation: ownership::Incarnation,
-    reply: MaterializationReply,
-    success: MaterializationSuccess,
 }
 
-impl RtcInstallSettlement {
+impl RtcInstall {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.applied.is_some() {
+            return Poll::Ready(());
+        }
+        Pin::new(&mut self.receipt).poll(cx).map(|result| {
+            self.applied = Some(result.ok());
+        })
+    }
+
     fn is_ready(&mut self) -> bool {
-        use oneshot::error::TryRecvError;
+        use oneshot::error::TryRecvError::*;
         if self.applied.is_none() {
             self.applied = match self.receipt.try_recv() {
                 Ok(receipt) => Some(Some(receipt)),
-                Err(TryRecvError::Closed) => Some(None),
-                Err(TryRecvError::Empty) => None,
+                Err(Closed) => Some(None),
+                Err(Empty) => None,
             };
         }
         self.applied.is_some()
-    }
-}
-
-impl RtcSettlement {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        match self {
-            Self::Install(install) => {
-                if install.applied.is_some() {
-                    return Poll::Ready(());
-                }
-                Pin::new(&mut install.receipt).poll(cx).map(|result| {
-                    install.applied = Some(result.ok());
-                })
-            }
-            Self::Cleanup(receipt) => Pin::new(receipt).poll(cx).map(|_| ()),
-        }
-    }
-
-    fn is_ready(&mut self) -> bool {
-        match self {
-            Self::Install(install) => install.is_ready(),
-            Self::Cleanup(receipt) => {
-                !matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty))
-            }
-        }
     }
 }
 
@@ -789,14 +765,14 @@ struct RtcPredecessorBarrier {
 enum RtcReplacementPhase {
     Preparing,
     Draining,
-    Activating(Option<Option<crate::shard_update::RtcInstallReceipt>>),
+    Activating,
 }
 
 struct MaterializationWork {
     pending: PendingMaterialization,
     reply: MaterializationReply,
     ack: oneshot::Receiver<bool>,
-    rtc_install: Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>>,
+    rtc_install: Option<RtcInstall>,
     ready: Option<bool>,
     awaiting_predecessor_cutoff: bool,
     rtc_barrier: Option<RtcPredecessorBarrier>,
@@ -936,7 +912,7 @@ pub struct ControllerActor {
     steering: Option<Box<dyn Steering>>,
     max_connections: Option<std::num::NonZeroUsize>,
     materializations: VecDeque<MaterializationWork>,
-    rtc_settlements: std::collections::HashMap<EndpointKey, RtcSettlement>,
+    rtc_settlements: std::collections::HashMap<EndpointKey, oneshot::Receiver<RtcPredecessor>>,
     retiring_transports: transport_retirement::RetiringTransports,
     ordered_holders: ordered_retirement::OrderedReceiverHolds,
     publication_holders: publication_retirement::PublicationHolders,
@@ -1232,7 +1208,7 @@ impl ControllerActor {
                         false
                     },
                     () = poll_fn(|cx| {
-                        if self.rtc_settlements.values_mut().any(|receipt| receipt.poll(cx).is_ready()) {
+                        if self.rtc_settlements.values_mut().any(|receipt| Pin::new(receipt).poll(cx).is_ready()) {
                             Poll::Ready(())
                         } else {
                             Self::poll_materializations(&mut self.materializations, cx)
@@ -2398,7 +2374,7 @@ impl ControllerActor {
         &mut self,
         pending: &mut PendingMaterialization,
         defer_rtc: bool,
-    ) -> Option<oneshot::Receiver<crate::shard_update::RtcInstallReceipt>> {
+    ) -> Option<RtcInstall> {
         let Some(mut command) = pending.command.take() else {
             pulsebeam_runtime::fatal!("materialization must retain its shard command");
         };
@@ -2418,14 +2394,15 @@ impl ControllerActor {
         } = &mut command
         {
             *defer_install = defer_rtc;
-            if pending.owned.is_some() || pending.endpoint().is_some() {
-                let (applied, received) = oneshot::channel();
-                *installed = Some(applied);
-                rtc_install = Some(received);
-            }
+            let (applied, received) = oneshot::channel();
+            *installed = Some(applied);
+            rtc_install = Some(received);
         }
         self.command_backlog.push_back((pending.shard, command));
-        rtc_install
+        rtc_install.map(|receipt| RtcInstall {
+            receipt,
+            applied: None,
+        })
     }
 
     fn start_materialization(&mut self, action: RequiredAction) {
@@ -2475,14 +2452,12 @@ impl ControllerActor {
                 match &mut barrier.phase {
                     RtcReplacementPhase::Preparing => {}
                     RtcReplacementPhase::Draining => continue,
-                    RtcReplacementPhase::Activating(applied) => {
-                        if applied.is_some() {
-                            return Poll::Ready(());
-                        }
-                        if let Some(receipt) = &mut pending.rtc_install
-                            && let Poll::Ready(result) = Pin::new(receipt).poll(cx)
+                    RtcReplacementPhase::Activating => {
+                        if pending
+                            .rtc_install
+                            .as_mut()
+                            .is_none_or(|receipt| receipt.poll(cx).is_ready())
                         {
-                            *applied = Some(result.ok());
                             return Poll::Ready(());
                         }
                         continue;
@@ -2492,12 +2467,22 @@ impl ControllerActor {
             if pending.awaiting_predecessor_cutoff {
                 continue;
             }
-            if pending.ready.is_some() {
-                return Poll::Ready(());
-            }
-            if let Poll::Ready(result) = Pin::new(&mut pending.ack).poll(cx) {
+            if pending.ready.is_none()
+                && let Poll::Ready(result) = Pin::new(&mut pending.ack).poll(cx)
+            {
                 pending.ready = Some(result.unwrap_or(false));
-                return Poll::Ready(());
+            }
+            if let Some(prepared) = pending.ready {
+                if !prepared
+                    || pending.superseded
+                    || pending.rtc_barrier.is_some()
+                    || pending
+                        .rtc_install
+                        .as_mut()
+                        .is_none_or(|install| install.poll(cx).is_ready())
+                {
+                    return Poll::Ready(());
+                }
             }
         }
         Poll::Pending
@@ -2519,17 +2504,9 @@ impl ControllerActor {
             };
             self.observe_local_transport_cutoff(endpoint, target, applied);
         }
-        let settled: Vec<_> = self
-            .rtc_settlements
-            .iter_mut()
-            .filter_map(|(endpoint, receipt)| receipt.is_ready().then_some(*endpoint))
-            .take(API_COMMAND_BUDGET)
-            .collect();
-        for endpoint in settled {
-            if let Some(RtcSettlement::Install(install)) = self.rtc_settlements.remove(&endpoint) {
-                self.finish_rtc_install(*install);
-            }
-        }
+        self.rtc_settlements.retain(|_, receipt| {
+            matches!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        });
         for _ in 0..self.materializations.len().min(API_COMMAND_BUDGET) {
             let Some(mut work) = self.materializations.pop_front() else {
                 break;
@@ -2586,11 +2563,31 @@ impl ControllerActor {
                 Err(oneshot::error::TryRecvError::Closed) => Some(false),
                 Err(oneshot::error::TryRecvError::Empty) => None,
             });
+            work.ready = ready;
             if let Some(materialized) = ready {
                 if materialized && work.rtc_barrier.is_some() {
                     self.fence_rtc_predecessor(&mut work);
                     self.advance_rtc_replacement(work);
-                } else if materialized && self.begin_predecessor_cutoff(&mut work) {
+                } else if materialized
+                    && !work.superseded
+                    && work
+                        .rtc_install
+                        .as_mut()
+                        .is_some_and(|install| !install.is_ready())
+                {
+                    self.materializations.push_back(work);
+                } else if materialized
+                    && work.rtc_install.as_ref().is_none_or(|install| {
+                        install
+                            .applied
+                            .flatten()
+                            .is_some_and(|(connection, transport, _)| {
+                                connection == work.pending.connection_id()
+                                    && transport == work.pending.transport
+                            })
+                    })
+                    && self.begin_predecessor_cutoff(&mut work)
+                {
                     self.materializations.push_back(work);
                 } else {
                     self.finish_materialization(work, materialized);
@@ -2693,19 +2690,15 @@ impl ControllerActor {
                             work.pending.shard,
                             ShardCommand::ActivatePreparedRtc { target },
                         ));
-                        barrier.phase = RtcReplacementPhase::Activating(None);
+                        barrier.phase = RtcReplacementPhase::Activating;
                     }
                 }
             }
-            RtcReplacementPhase::Activating(applied) => {
-                if applied.is_none() {
-                    *applied = match work.rtc_install.as_mut().map(oneshot::Receiver::try_recv) {
-                        Some(Ok(receipt)) => Some(Some(receipt)),
-                        Some(Err(oneshot::error::TryRecvError::Empty)) => None,
-                        _ => Some(None),
-                    };
-                }
-                if applied.is_some() {
+            RtcReplacementPhase::Activating => {
+                if work.superseded
+                    || !work.cutoffs.is_empty()
+                    || work.rtc_install.as_mut().is_none_or(RtcInstall::is_ready)
+                {
                     self.finish_materialization(work, true);
                     return;
                 }
@@ -2748,8 +2741,7 @@ impl ControllerActor {
         let MaterializationWork {
             mut pending,
             reply,
-            mut rtc_install,
-            rtc_barrier,
+            rtc_install,
             started,
             superseded,
             cutoffs,
@@ -2759,39 +2751,24 @@ impl ControllerActor {
         let incarnation = pending.incarnation();
         let endpoint = pending.endpoint();
         let settle_rtc = endpoint.filter(|_| rtc_install.is_some());
-        let owned_receipt = pending
-            .owned
-            .is_some()
-            .then(|| rtc_install.take())
-            .flatten();
-        let observation = if let Some(barrier) = rtc_barrier {
-            let applied = match barrier.phase {
-                RtcReplacementPhase::Activating(receipt) => receipt.flatten(),
-                _ => None,
-            };
-            rtc_install = None;
+        let receipt = rtc_install
+            .as_ref()
+            .and_then(|install| install.applied.flatten());
+        let observation = if rtc_install.is_some() {
             InstallObservation::Rtc {
                 prepared,
-                applied: applied.map(|(connection, transport)| ownership::Incarnation {
+                applied: receipt.map(|(connection, transport, _)| ownership::Incarnation {
                     participant: incarnation.participant,
                     connection,
                     transport,
                 }),
             }
-        } else if let Some(mut receipt) = owned_receipt {
-            InstallObservation::Rtc {
-                prepared,
-                applied: receipt.try_recv().ok().map(|(connection, transport)| {
-                    ownership::Incarnation {
-                        participant: incarnation.participant,
-                        connection,
-                        transport,
-                    }
-                }),
-            }
         } else {
             InstallObservation::Command(prepared)
         };
+        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+        let admission_shard =
+            (pending.profile == SignalingProtocol::State).then_some(pending.shard);
         let (shard, transport) = (pending.shard, pending.transport);
         let scope = pending.scope;
         let owned = pending.owned.take();
@@ -2889,48 +2866,17 @@ impl ControllerActor {
         }
         match result {
             Ok(success) => {
-                if let (Some(endpoint), Some(receipt)) = (settle_rtc, rtc_install) {
-                    let mut install = RtcInstallSettlement {
-                        receipt,
-                        applied: None,
-                        incarnation,
-                        reply,
-                        success,
-                    };
-                    if install.is_ready() {
-                        self.finish_rtc_install(install);
-                    } else {
-                        self.rtc_settlements
-                            .insert(endpoint, RtcSettlement::Install(Box::new(install)));
-                    }
-                } else {
-                    self.reply_installed(incarnation, reply, success);
+                #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+                if let Some(shard) = admission_shard {
+                    self.observe_admission_residence(
+                        shard,
+                        incarnation.connection,
+                        receipt.and_then(|(_, _, id)| id),
+                    );
                 }
+                self.reply_installed(incarnation, reply, success);
             }
             Err(error) => Self::reply_materialization(reply, Err(error)),
-        }
-    }
-
-    fn finish_rtc_install(&mut self, install: RtcInstallSettlement) {
-        let RtcInstallSettlement {
-            applied,
-            incarnation,
-            reply,
-            success,
-            ..
-        } = install;
-        let current = self
-            .core
-            .registry
-            .get_incarnation(incarnation.participant, incarnation.connection)
-            .is_some_and(|meta| meta.transport == Some(incarnation.transport));
-        if !current {
-            Self::reply_materialization(reply, Err(ControllerError::Superseded));
-        } else if applied == Some(Some((incarnation.connection, incarnation.transport))) {
-            self.reply_installed(incarnation, reply, success);
-        } else {
-            self.remove_incarnation(incarnation.participant, incarnation.connection);
-            Self::reply_materialization(reply, Err(ControllerError::ServiceUnavailable));
         }
     }
 
@@ -3000,15 +2946,13 @@ impl ControllerActor {
         };
         if cutoffs.is_empty() {
             if let Some(endpoint) = settle_rtc {
-                self.rtc_settlements
-                    .insert(endpoint, RtcSettlement::Cleanup(ack));
+                self.rtc_settlements.insert(endpoint, ack);
             }
             return;
         }
         let settled = settle_rtc.map(|endpoint| {
             let (applied, receipt) = oneshot::channel();
-            self.rtc_settlements
-                .insert(endpoint, RtcSettlement::Cleanup(receipt));
+            self.rtc_settlements.insert(endpoint, receipt);
             applied
         });
         pulsebeam_runtime::task::spawn(async move {
@@ -5409,22 +5353,30 @@ impl ControllerActor {
                 self.publish_track_lifecycle(outcome);
             }
         }
-        #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
-        if pending.profile == SignalingProtocol::State
-            && let Some(placement) = &self.admission_placement
+        Ok(pending.answer)
+    }
+
+    #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
+    fn observe_admission_residence(
+        &self,
+        shard: ShardId,
+        connection: ConnectionId,
+        rtc_resident: Option<usize>,
+    ) {
+        if let Some(placement) = &self.admission_placement
             && let Some(&(service, worker, socket_service)) = placement
                 .services
                 .iter()
-                .find(|(service, _, _)| *service == pending.shard.index())
+                .find(|(service, _, _)| *service == shard.index())
         {
             let _ = placement.active.try_send(crate::node::AdmissionResidence {
-                connection: installed.connection,
+                connection,
                 service,
                 worker,
                 socket_service,
+                rtc_resident,
             });
         }
-        Ok(pending.answer)
     }
 
     #[allow(
@@ -7514,8 +7466,21 @@ mod replacement_tests {
         };
 
         let first = connection_id(1);
-        let (first_address, first_alias, response) = start(&mut actor, first);
-        execution.on_command(take_command(&mut actor));
+        let (first_address, first_alias, mut response) = start(&mut actor, first);
+        let mut command = take_command(&mut actor);
+        let ShardCommand::MaterializeParticipant { installed, .. } = &mut command else {
+            panic!("expected RTC materialization");
+        };
+        let (capture, mut applied) = oneshot::channel();
+        let controller = installed.replace(capture).unwrap();
+        execution.on_command(command);
+        actor.advance_materializations();
+        assert!(!actor.current_incarnation(participant, first));
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        controller.send(applied.try_recv().unwrap()).unwrap();
         actor.advance_materializations();
         assert!(response.await.unwrap().is_ok());
         assert_eq!(
@@ -7538,7 +7503,7 @@ mod replacement_tests {
             assert!(execution.apply_updates(usize::MAX) > 0);
             actor.advance_materializations();
             execution.on_command(take_command(&mut actor));
-            original.send((first, first_address)).unwrap();
+            original.send((first, first_address, None)).unwrap();
             actor.advance_materializations();
             assert!(matches!(
                 response.try_recv().unwrap(),

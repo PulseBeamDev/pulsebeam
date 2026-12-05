@@ -44,7 +44,8 @@ pub use port_fence::{
 pub use process::{available_workers, block_on, spare_core, tune_control_thread, tune_data_thread};
 pub use udp_pump::{UdpIngress, UdpPort, UdpPump};
 pub use udp_submit::{
-    PendingUdpDrain, PinnedUdpWriter, PreparedUdpWrite, UdpDrainReceipt, UdpWritePort,
+    PendingUdpDrain, PinnedUdpWriter, PreparedUdpWrite, UdpDrainObserver, UdpDrainReceipt,
+    UdpWritePort,
 };
 pub use worker_local::{WorkerSlot, WorkerStartup, current_worker};
 

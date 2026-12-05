@@ -92,6 +92,12 @@ impl Ancestry {
         self.packets.retain(|_, packet| packet.forwarded);
     }
 
+    pub(super) fn output_positions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.packets
+            .values()
+            .filter_map(|packet| packet.output_position)
+    }
+
     /// Keep only physically forwarded packets. Inherited packets keep their
     /// ancestry but never name an output position in the new projection.
     pub(super) fn forwarded_snapshot(

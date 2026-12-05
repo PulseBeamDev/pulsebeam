@@ -1523,7 +1523,7 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
             let (image, receipt) = core
                 .execution
                 .runtime
-                .with_fabric_rtp(branch, active_reader, now, |offer| {
+                .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
                     assert_eq!(offer.sequence, 1);
                     offer.packet.payload().as_ptr()
                 })
@@ -1554,7 +1554,7 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         let (image, receipt) = core
             .execution
             .runtime
-            .with_fabric_rtp(branch, active_reader, now, |offer| {
+            .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
                 assert_eq!(offer.sequence, 1, "deferred position must not advance");
                 offer.packet.payload().as_ptr()
             })
@@ -1571,7 +1571,9 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         let (sequence, receipt) = core
             .execution
             .runtime
-            .with_fabric_rtp(branch, active_reader, now, |offer| offer.sequence)
+            .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
+                offer.sequence
+            })
             .unwrap();
         assert_eq!(sequence, 2);
         assert!(core.execution.runtime.accept_fabric_rtp(receipt));

@@ -2,8 +2,8 @@ use crate::id::ShardId;
 use crate::keys::ParticipantHandle;
 use crate::participant::reverse::ReversePacket;
 use crate::route::fabric::local::{
-    Emission, FabricBranchHandle, MAX_BRANCHES, NetworkOffer, Offers, OwnedPacket, PacketView,
-    Rejection, RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
+    BranchAuthority, Emission, FabricBranchHandle, MAX_BRANCHES, NetworkOffer, Offers, OwnedPacket,
+    PacketView, Rejection, RepairAdmission, RepairRequest, RepairTarget, SourceFanout,
 };
 use crate::route::fabric::{
     CompiledLiveRelay, CompiledPublisherSend, LiveAdmissions, LiveNetworkChild, NetworkPacket,
@@ -59,6 +59,35 @@ fn fabric_reservations_full(sources: &SlotMap<FabricSourceHandle, FabricSource>)
 pub(crate) struct FabricLocalBranch {
     source: FabricSourceHandle,
     branch: FabricBranchHandle,
+}
+
+#[derive(Clone)]
+enum FabricIngressAuthority {
+    Local,
+    Worker(WorkerMediaCutoff),
+    Network(pulsebeam_link::BindingCutoff),
+}
+
+#[derive(Clone)]
+pub(crate) struct FabricOutputAuthority {
+    key: (FabricLocalBranch, Option<NonZeroU64>),
+    branch: BranchAuthority,
+    ingress: FabricIngressAuthority,
+}
+
+impl FabricOutputAuthority {
+    pub(crate) fn key(&self) -> (FabricLocalBranch, Option<NonZeroU64>) {
+        self.key
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.branch.is_live()
+            && match &self.ingress {
+                FabricIngressAuthority::Local => true,
+                FabricIngressAuthority::Worker(binding) => binding.is_active(),
+                FabricIngressAuthority::Network(binding) => binding.is_live(),
+            }
+    }
 }
 
 impl FabricLocalBranch {
@@ -244,6 +273,12 @@ struct NetworkRepair {
     ingress: crate::route::fabric::network_repair::RepairIngress,
 }
 
+pub(super) struct FabricDataReceipt {
+    handle: FabricLocalBranch,
+    destination: Subscriber,
+    receipt: crate::route::fabric::local::DataReceipt,
+}
+
 pub(super) struct FabricRtpReceipt {
     source: FabricSourceHandle,
     local: crate::route::fabric::local::RtpReceipt,
@@ -378,6 +413,20 @@ impl FabricIngress {
             }),
             Self::Shard { cutoff, .. } => ingress.is_none() && cutoff.is_active(),
             Self::Publisher { .. } => ingress.is_none(),
+        }
+    }
+
+    fn output_authority(&self, ingress: Option<NonZeroU64>) -> Option<FabricIngressAuthority> {
+        match (self, ingress) {
+            (Self::Publisher { .. }, None) => Some(FabricIngressAuthority::Local),
+            (Self::Shard { cutoff, .. }, None) if cutoff.is_active() => {
+                Some(FabricIngressAuthority::Worker(cutoff.clone()))
+            }
+            (Self::Network { children, .. }, Some(ingress)) => children
+                .iter()
+                .find(|child| child.ingress == ingress && child.lifetime.is_live())
+                .map(|child| FabricIngressAuthority::Network(child.lifetime.clone())),
+            _ => None,
         }
     }
 
@@ -2478,6 +2527,25 @@ impl ShardRuntime {
         })
     }
 
+    pub(super) fn network_vp9_downshift_positions(
+        &self,
+        previous: FabricLocalBranch,
+        next: FabricLocalBranch,
+        destination: ParticipantHandle,
+    ) -> Option<Vec<u64>> {
+        if previous.source != next.source || !self.can_project_network_vp9(next.source) {
+            return None;
+        }
+        self.fabric_sources
+            .get(next.source)?
+            .fanout
+            .read()
+            .wan_vp9_downshift_positions(
+                (previous.branch, next.branch),
+                self.subscribers.subscriber(destination),
+            )
+    }
+
     pub(super) fn stage_network_vp9_downshift(
         &mut self,
         now: pulsebeam_runtime::time::Instant,
@@ -2963,6 +3031,24 @@ impl ShardRuntime {
         };
         (*participant == publisher && data.matches(installation))
             .then(|| (data, bound.fanout.read()))
+    }
+
+    pub(super) fn rtc_data_sequence(
+        &self,
+        source: FabricSourceHandle,
+        publisher: ParticipantHandle,
+    ) -> Option<u64> {
+        let bound = self.fabric_sources.get(source)?;
+        let FabricIngress::Publisher {
+            participant, data, ..
+        } = &bound.ingress
+        else {
+            return None;
+        };
+        match data.as_deref()? {
+            DataPublisher::Rtc(data) if *participant == publisher => data.sequence_anchor(),
+            _ => None,
+        }
     }
 
     pub(super) fn data_publisher_mut(
@@ -4458,6 +4544,25 @@ impl ShardRuntime {
             )
     }
 
+    pub(super) fn record_rtc_expectation_write(
+        &mut self,
+        destination: ParticipantHandle,
+        branch: FabricLocalBranch,
+        unit: crate::route::fabric::local::DataExpectation,
+        incarnation: NonZeroU64,
+        at: pulsebeam_runtime::time::Instant,
+    ) {
+        if let Some(source) = self.fabric_sources.get_mut(branch.source) {
+            source.fanout.write().data_expectation_written(
+                at,
+                unit,
+                branch.branch,
+                self.subscribers.subscriber(destination),
+                incarnation,
+            );
+        }
+    }
+
     pub(super) fn settle_fabric_data_propagation(
         &mut self,
         destination: ParticipantHandle,
@@ -4636,6 +4741,21 @@ impl ShardRuntime {
         current_branch: Option<NonZeroU64>,
         write: impl FnOnce(crate::route::fabric::local::DataOffer<'_>) -> W,
     ) -> Option<crate::route::fabric::local::DataHandoff> {
+        let (result, receipt) =
+            self.with_fabric_data(handle, destination, now, current_branch, |offer, _| {
+                write(offer)
+            })?;
+        self.settle_fabric_data(receipt, now, result.into())
+    }
+
+    pub(super) fn with_fabric_data<T>(
+        &mut self,
+        handle: FabricLocalBranch,
+        destination: ParticipantHandle,
+        now: pulsebeam_runtime::time::Instant,
+        current_branch: Option<NonZeroU64>,
+        write: impl FnOnce(crate::route::fabric::local::DataOffer<'_>, FabricOutputAuthority) -> T,
+    ) -> Option<(T, FabricDataReceipt)> {
         let source = self.fabric_sources.get_mut(handle.source)?;
         let mut fanout = source.fanout.write();
         let destination = self.subscribers.subscriber(destination);
@@ -4660,6 +4780,7 @@ impl ShardRuntime {
             FabricIngress::Network { .. } => None,
             FabricIngress::Publisher { .. } | FabricIngress::Shard { .. } => current_branch,
         };
+        let branch = fanout.branch_authority(handle.branch, destination)?;
         let (offer, admission) = fanout.prepare_data(
             now,
             handle.branch,
@@ -4667,7 +4788,34 @@ impl ShardRuntime {
             cohort_incarnation,
             |ingress| source.ingress.authorizes(ingress),
         )?;
-        let handoff = admission.settle(write(offer).into())?;
+        let authority = FabricOutputAuthority {
+            key: (handle, offer.ingress),
+            branch,
+            ingress: source.ingress.output_authority(offer.ingress)?,
+        };
+        Some((
+            write(offer, authority),
+            FabricDataReceipt {
+                handle,
+                destination,
+                receipt: admission.into_receipt(),
+            },
+        ))
+    }
+
+    pub(super) fn settle_fabric_data(
+        &mut self,
+        attempt: FabricDataReceipt,
+        now: pulsebeam_runtime::time::Instant,
+        result: crate::route::fabric::local::DataWrite,
+    ) -> Option<crate::route::fabric::local::DataHandoff> {
+        let FabricDataReceipt {
+            handle,
+            destination,
+            receipt,
+        } = attempt;
+        let source = self.fabric_sources.get_mut(handle.source)?;
+        let handoff = source.fanout.write().settle_data(receipt, now, result)?;
         if let Some(completed) = handoff.completed
             && let FabricIngress::Network { repairs, .. } = &mut source.ingress
             && let Some(index) = repairs.iter().position(|repair| {
@@ -4689,18 +4837,23 @@ impl ShardRuntime {
         handle: FabricLocalBranch,
         destination: ParticipantHandle,
         now: pulsebeam_runtime::time::Instant,
-        write: impl FnOnce(crate::route::fabric::local::RtpOffer<'_>) -> T,
+        write: impl FnOnce(crate::route::fabric::local::RtpOffer<'_>, FabricOutputAuthority) -> T,
     ) -> Option<(T, FabricRtpReceipt)> {
         let source = self.fabric_sources.get_mut(handle.source)?;
         let mut fanout = source.fanout.write();
-        let (offer, admission) = fanout.prepare_rtp(
-            now,
-            handle.branch,
-            self.subscribers.subscriber(destination),
-            |ingress| source.ingress.authorizes(ingress),
-        )?;
+        let subscriber = self.subscribers.subscriber(destination);
+        let branch = fanout.branch_authority(handle.branch, subscriber)?;
+        let (offer, admission) = fanout.prepare_rtp(now, handle.branch, subscriber, |ingress| {
+            source.ingress.authorizes(ingress)
+        })?;
+        let ingress = source.ingress.output_authority(offer.evidence.ingress)?;
+        let authority = FabricOutputAuthority {
+            key: (handle, offer.evidence.ingress),
+            branch,
+            ingress,
+        };
         Some((
-            write(offer),
+            write(offer, authority),
             FabricRtpReceipt {
                 source: handle.source,
                 local: admission.into_receipt(),

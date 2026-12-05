@@ -110,6 +110,7 @@ pub struct AdmissionResidence {
     pub service: usize,
     pub worker: usize,
     pub socket_service: Option<usize>,
+    pub rtc_resident: Option<usize>,
 }
 
 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]

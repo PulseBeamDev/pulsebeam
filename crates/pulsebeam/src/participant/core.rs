@@ -146,6 +146,10 @@ impl std::fmt::Debug for ConnectionConfig {
 
 pub(crate) enum ParticipantInput {
     NativeReady,
+    RtpDemand {
+        publication: PublicationKey,
+        demanded: bool,
+    },
     PublicationCutoff {
         reference: u64,
         success: bool,
@@ -503,6 +507,12 @@ impl Connection {
     pub(crate) fn input(&mut self, input: ParticipantInput) {
         match input {
             ParticipantInput::NativeReady => self.native_ready(),
+            ParticipantInput::RtpDemand {
+                publication,
+                demanded,
+            } => {
+                self.native_rtp_demand(publication, demanded);
+            }
             ParticipantInput::Authorization { revision, expiry } => {
                 if self.native_terminal {
                     return;
@@ -666,6 +676,7 @@ impl Connection {
         self.transport.staged_handoff()
     }
 
+    #[cfg(test)]
     pub(crate) fn dispatch_handoff(
         &mut self,
         handoff: Handoff,
@@ -681,6 +692,7 @@ impl Connection {
         self.transport.prepare_handoff(handoff)
     }
 
+    #[cfg(test)]
     pub(crate) fn network_pending(&self) -> bool {
         self.transport.network_pending()
     }
@@ -1205,51 +1217,18 @@ impl Connection {
         Some((media.mid, self.transport.stream_tx_ssrc(media.mid)?.into()))
     }
 
-    pub(crate) fn committed_whep_output(
+    pub(crate) fn negotiated_whep_output(
         &self,
-    ) -> Option<(
-        PublicationKey,
-        FabricLocalBranch,
-        Mid,
-        u32,
-        pulsebeam_core::fabric::Profile,
-    )> {
+    ) -> Option<(PublicationKey, Mid, u32, pulsebeam_core::fabric::Profile)> {
         if self.signaling_profile != SignalingProtocol::Whep {
             return None;
         }
-        let [media] = self.negotiated.media_sections() else {
-            return None;
-        };
-        let publication = media.receive_publication?;
-        let profile = self.transport.sdp_fabric_send_profile(media.mid)?;
-        if !matches!(
-            profile,
-            pulsebeam_core::fabric::Profile::Opus | pulsebeam_core::fabric::Profile::H264
-        ) {
-            return None;
-        }
-        let branch = self.media_egress.get(&media.mid)?.leg.committed_branch()?;
-        let primary = self.transport.stream_tx_ssrc(media.mid)?.into();
-        self.can_register_whep(publication, branch, profile)
-            .then_some((publication, branch, media.mid, primary, profile))
-    }
-
-    pub(crate) fn can_register_whep(
-        &self,
-        publication: PublicationKey,
-        branch: FabricLocalBranch,
-        profile: pulsebeam_core::fabric::Profile,
-    ) -> bool {
-        matches!(self.negotiated.media_sections(), [_])
-            && self.authorization_expiry.is_some()
-            && self.fabric_io_authorized()
-            && self
-                .whep_rtp_output(publication, profile)
-                .and_then(|(mid, _)| self.media_egress.get(&mid))
-                .is_some_and(|output| output.leg.committed_branch() == Some(branch))
-            && !self.network_pending()
-            && !self.transport.awaiting_udp_write()
-            && !self.transport.awaiting_tcp_write()
+        self.negotiated.media_sections().iter().find_map(|media| {
+            let publication = media.receive_publication?;
+            let profile = self.transport.sdp_fabric_send_profile(media.mid)?;
+            let (mid, primary) = self.whep_rtp_output(publication, profile)?;
+            Some((publication, mid, primary, profile))
+        })
     }
 
     pub(crate) fn acquire_rtc_authority(&mut self) -> Option<MediaAuthority> {
@@ -1393,17 +1372,29 @@ impl Connection {
         clippy::disallowed_types,
         reason = "turn transferred payload storage into owner-local bytes only at RTC admission"
     )]
-    pub(crate) fn accept_owned_whep_rtp(
+    pub(crate) fn accept_owned_fabric_rtp(
         &mut self,
         branch: FabricLocalBranch,
         offer: crate::route::fabric::local::OwnedRtpOffer,
+        video: Option<super::owner::RtpVideoSelection>,
         now: Instant,
     ) -> Result<Option<FabricLocalBranch>, AdmissionError> {
-        if now >= offer.expires || !self.fabric_io_authorized() {
+        if now >= offer.expires
+            || !self.fabric_io_authorized()
+            || video.is_some_and(|selection| {
+                !self.fabric_video_output_selects(
+                    branch,
+                    selection.track,
+                    selection.encoding,
+                    selection.target,
+                )
+            })
+        {
             return Err(AdmissionError::Rtc(pulsebeam_rtc::WriteError::InvalidState));
         }
         let packet = offer.packet.into_payload_storage::<bytes::Bytes>();
-        self.admit_fabric_rtp(branch, (&packet, offer.evidence), None, now)
+        let source = video.map(|selection| (selection.track, selection.encoding));
+        self.admit_fabric_rtp(branch, (&packet, offer.evidence), source, now)
     }
 
     fn admit_fabric_rtp<P: crate::rtp::fabric_egress::RtpPayload, E: AsRef<[u8]>>(
@@ -1503,6 +1494,20 @@ impl Connection {
         )
         .is_ok()
         .into()
+    }
+
+    pub(crate) fn accept_resident_fabric_data(
+        &mut self,
+        branch: FabricLocalBranch,
+        stage: data_fabric::ReceiverStage,
+        packet: crate::route::fabric::local::PacketView<'_>,
+        repair: Option<crate::route::fabric::local::RepairFragment>,
+    ) -> crate::route::fabric::local::DataWrite {
+        let installed = self
+            .fabric_data
+            .output(branch)
+            .is_some_and(|output| output.installation == stage.binding.channel.association);
+        (installed && self.write_fabric_data(branch, packet, repair).is_ok()).into()
     }
 
     fn write_fabric_data(
@@ -1951,17 +1956,6 @@ impl Connection {
         if let Some(feedback) = FabricSubscriberFeedback::decode(lease, &frame.record) {
             events.observe_fabric_subscriber(feedback);
         }
-    }
-
-    pub(crate) fn can_register_whip_publisher(&self, source: FabricSourceHandle) -> bool {
-        matches!(self.negotiated.media_sections(), [media]
-            if matches!(media.kind, MediaKind::Audio | MediaKind::Video)
-                && media.direction == Direction::RecvOnly)
-            && self.media_ingress.len() == 1
-            && self.media_ingress.values().any(|binding| {
-                binding.publisher_source == Some(source) && binding.publisher_grant.is_some()
-            })
-            && self.fabric_source_authorized(source)
     }
 
     pub(crate) fn tcp_writers(&self) -> Vec<crate::ice_tcp::WriterRetirement> {

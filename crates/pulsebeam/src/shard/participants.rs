@@ -15,7 +15,11 @@ use slotmap::SlotMap;
 use crate::{
     entity::{ConnectionId, ParticipantId},
     id::ShardId,
-    participant::{Connection, ConnectionConfig, data_fabric::SubscriberLease},
+    participant::{
+        Connection, ConnectionConfig,
+        data_fabric::{ReceiverStage, SubscriberLease},
+        media_authority::MediaAuthority,
+    },
     route::NodeTransportAddress,
     shard::router::{FabricLocalBranch, FabricSourceHandle},
 };
@@ -31,9 +35,11 @@ pub(super) struct RtcBinding {
 }
 
 pub(crate) struct ParticipantMeta {
+    #[cfg(test)]
     binding: RtcBinding,
     connection: Connection,
     pub(super) residence: Option<pulsebeam_runtime::rt::ResidentReservation>,
+    #[cfg(test)]
     pub(super) queued_dirty: bool,
     pub(super) blocked_fabric_rtp: BTreeSet<FabricLocalBranch>,
 }
@@ -124,9 +130,32 @@ impl ParticipantIndex {
     reason = "the slot table boxes this enum; box QUIC state only once"
 )]
 enum ShardOwner {
+    #[cfg(test)]
     Rtc(Box<ParticipantMeta>),
-    RegisteredRtc(RtcBinding),
+    RegisteredRtc(RegisteredRtcBinding),
     Quic(QuicOwner),
+}
+
+struct RegisteredRtcBinding {
+    transport: RtcBinding,
+    authority: Option<MediaAuthority>,
+    data_receivers: BTreeMap<FabricLocalBranch, RegisteredDataReceiver>,
+}
+
+impl From<RtcBinding> for RegisteredRtcBinding {
+    fn from(transport: RtcBinding) -> Self {
+        Self {
+            transport,
+            authority: None,
+            data_receivers: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RegisteredDataReceiver {
+    pub(super) stage: ReceiverStage,
+    pub(super) reliable: Option<SubscriberLease>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,8 +200,9 @@ struct QuicOwner {
 impl ShardOwner {
     fn ingress(&self) -> NodeTransportAddress {
         match self {
+            #[cfg(test)]
             Self::Rtc(meta) => meta.binding.ingress,
-            Self::RegisteredRtc(binding) => binding.ingress,
+            Self::RegisteredRtc(binding) => binding.transport.ingress,
             Self::Quic(owner) => owner.ingress,
         }
     }
@@ -205,6 +235,37 @@ impl ParticipantRegistry {
         }
     }
 
+    pub(super) fn reserve_rtc(
+        &mut self,
+        cfg: &ConnectionConfig,
+        ingress: NodeTransportAddress,
+        ingress_key: Option<pulsebeam_runtime::rt::Recipient>,
+    ) -> Option<crate::shard::events::ParticipantBinding> {
+        if !self.can_install(cfg.connection_id, ingress) {
+            return None;
+        }
+        let binding = RtcBinding {
+            connection: cfg.connection_id,
+            participant_id: cfg.participant_id,
+            ingress,
+            ingress_key,
+        };
+        let handle = self
+            .participants
+            .insert(Box::new(ShardOwner::RegisteredRtc(binding.into())));
+        self.index.install(binding.connection, ingress, handle);
+        Some(crate::shard::events::ParticipantBinding {
+            participant_id: binding.participant_id,
+            connection_id: binding.connection,
+            handle,
+        })
+    }
+
+    pub(super) fn max_gso_segments(&self) -> usize {
+        self.max_gso_segments
+    }
+
+    #[cfg(test)]
     pub(super) fn insert_bound(
         &mut self,
         mut cfg: ConnectionConfig,
@@ -285,8 +346,9 @@ impl ParticipantRegistry {
 
     pub(super) fn connection_id(&self, handle: ParticipantHandle) -> Option<ConnectionId> {
         match self.participants.get(handle)?.as_ref() {
+            #[cfg(test)]
             ShardOwner::Rtc(owner) => Some(owner.binding.connection),
-            ShardOwner::RegisteredRtc(binding) => Some(binding.connection),
+            ShardOwner::RegisteredRtc(binding) => Some(binding.transport.connection),
             ShardOwner::Quic(owner) => Some(owner.connection),
         }
     }
@@ -546,6 +608,54 @@ impl ParticipantRegistry {
             .copied()
     }
 
+    pub(super) fn grant_rtc_data_io(
+        &mut self,
+        handle: ParticipantHandle,
+        authority: MediaAuthority,
+    ) {
+        if let Some(ShardOwner::RegisteredRtc(owner)) =
+            self.participants.get_mut(handle).map(Box::as_mut)
+        {
+            owner.authority = Some(authority);
+        }
+    }
+
+    pub(super) fn install_rtc_data_receiver(
+        &mut self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+        route: RegisteredDataReceiver,
+    ) -> bool {
+        let Some(ShardOwner::RegisteredRtc(owner)) =
+            self.participants.get_mut(handle).map(Box::as_mut)
+        else {
+            return false;
+        };
+        if owner
+            .authority
+            .as_ref()
+            .is_none_or(|authority| !authority.authorizes_now())
+        {
+            return false;
+        }
+        owner.data_receivers.insert(branch, route);
+        true
+    }
+
+    pub(super) fn rtc_data_receiver(
+        &self,
+        handle: ParticipantHandle,
+        branch: FabricLocalBranch,
+    ) -> Option<RegisteredDataReceiver> {
+        let ShardOwner::RegisteredRtc(owner) = self.participants.get(handle)?.as_ref() else {
+            return None;
+        };
+        if !owner.authority.as_ref()?.authorizes_now() {
+            return None;
+        }
+        owner.data_receivers.get(&branch).copied()
+    }
+
     pub(super) fn reliable_receiver(
         &self,
         handle: ParticipantHandle,
@@ -553,13 +663,15 @@ impl ParticipantRegistry {
         unix_now: Option<u64>,
     ) -> Option<SubscriberLease> {
         match self.participants.get(handle)?.as_ref() {
+            #[cfg(test)]
             ShardOwner::Rtc(owner) => owner.reliable_subscriber_branch(branch),
             ShardOwner::Quic(owner)
                 if self.quic_owner_authorized(handle, owner.association, unix_now?) =>
             {
                 owner.data_receivers.get(&branch).copied()
             }
-            ShardOwner::RegisteredRtc(_) | ShardOwner::Quic(_) => None,
+            ShardOwner::RegisteredRtc(_) => self.rtc_data_receiver(handle, branch)?.reliable,
+            ShardOwner::Quic(_) => None,
         }
     }
 
@@ -690,12 +802,14 @@ impl ParticipantRegistry {
 
     pub(super) fn rtc_binding(&self, handle: ParticipantHandle) -> Option<&RtcBinding> {
         match self.participants.get(handle)?.as_ref() {
+            #[cfg(test)]
             ShardOwner::Rtc(meta) => Some(&meta.binding),
-            ShardOwner::RegisteredRtc(binding) => Some(binding),
+            ShardOwner::RegisteredRtc(binding) => Some(&binding.transport),
             ShardOwner::Quic(_) => None,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn take_rtc_for_registration(
         &mut self,
         handle: ParticipantHandle,
@@ -706,7 +820,7 @@ impl ParticipantRegistry {
         };
         let binding = meta.binding;
         let ShardOwner::Rtc(meta) =
-            std::mem::replace(&mut **owner, ShardOwner::RegisteredRtc(binding))
+            std::mem::replace(&mut **owner, ShardOwner::RegisteredRtc(binding.into()))
         else {
             return None;
         };
@@ -750,6 +864,7 @@ impl ParticipantRegistry {
 
     pub fn resolve_mut(&mut self, key: ParticipantHandle) -> Option<&mut ParticipantMeta> {
         match self.participants.get_mut(key)?.as_mut() {
+            #[cfg(test)]
             ShardOwner::Rtc(meta) => Some(meta.as_mut()),
             ShardOwner::RegisteredRtc(_) | ShardOwner::Quic(_) => None,
         }

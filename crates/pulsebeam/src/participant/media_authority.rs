@@ -2,7 +2,10 @@ use std::sync::atomic::Ordering;
 
 use pulsebeam_core::auth::AuthorizationExpiry;
 
-use crate::control::native::handoff::ExecutionAuthority;
+use crate::{
+    control::native::handoff::ExecutionAuthority, participant::batcher::Handoff,
+    shard::router::FabricOutputAuthority,
+};
 
 #[expect(
     clippy::disallowed_types,
@@ -42,6 +45,46 @@ impl OutputLifetime {
                 .execution
                 .as_ref()
                 .is_none_or(ExecutionAuthority::is_live)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum PublisherOutputAuthority {
+    Rtc(MediaAuthority, MediaAuthority),
+    Snapshot(OutputLifetime, Option<MediaAuthority>),
+    Federated,
+}
+
+impl PublisherOutputAuthority {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Rtc(connection, publication) => {
+                connection.authorizes_now() && publication.authorizes_now()
+            }
+            Self::Snapshot(lifetime, publication) => {
+                lifetime.is_live()
+                    && publication
+                        .as_ref()
+                        .is_none_or(MediaAuthority::authorizes_now)
+            }
+            Self::Federated => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RtpWritePermission {
+    pub(crate) route: FabricOutputAuthority,
+    pub(crate) publisher: PublisherOutputAuthority,
+}
+
+impl RtpWritePermission {
+    pub(crate) fn is_live(&self) -> bool {
+        self.route.is_live() && self.publisher.is_live()
+    }
+
+    pub(crate) fn authorizes(&self, handoff: Handoff) -> bool {
+        self.route.key() == (handoff.branch, handoff.ingress) && self.is_live()
     }
 }
 

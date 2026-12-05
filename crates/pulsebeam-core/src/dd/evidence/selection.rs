@@ -104,6 +104,11 @@ impl FilteredBranch {
         self.pending = (target != self.target).then_some(target);
     }
 
+    /// Positions whose submission can be checked by the predecessor's sender.
+    pub fn output_positions(&self) -> impl Iterator<Item = u64> + '_ {
+        self.ancestry.output_positions()
+    }
+
     /// Arm a fresh lower target with a snapshot, not the predecessor's pending work.
     /// The caller must bind both branches to the same source and sending leg.
     pub fn stage_downshift(

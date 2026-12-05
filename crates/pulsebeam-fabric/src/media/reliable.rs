@@ -580,6 +580,37 @@ impl Expectations {
         })
     }
 
+    pub fn expectation_written(
+        &mut self,
+        now: Instant,
+        unit: DataExpectation,
+        binding: Child,
+        incarnation: NonZeroU64,
+    ) -> bool {
+        let Some(open) = self
+            .entries
+            .get_mut(&unit.unit_seq)
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        if now >= open.expires || open.fragment_count != unit.fragment_count {
+            return false;
+        }
+        let Some(child) = open
+            .children
+            .iter_mut()
+            .find(|child| child.binding == binding && child.branch_incarnation == incarnation)
+        else {
+            return false;
+        };
+        if !matches!(child.propagation, Propagation::Pending { .. }) {
+            return false;
+        }
+        child.sent = true;
+        true
+    }
+
     pub fn settle(
         &mut self,
         now: Instant,

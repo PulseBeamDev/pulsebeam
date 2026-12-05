@@ -10,51 +10,51 @@ use crate::{
     track::{MAX_SIMULCAST_LAYERS, TrackMeta},
 };
 
-use super::router::FabricSourceHandle;
+use crate::shard::router::FabricSourceHandle;
 
-pub(super) type RtpSourceHandles = arrayvec::ArrayVec<FabricSourceHandle, MAX_SIMULCAST_LAYERS>;
+pub(crate) type RtpSourceHandles = arrayvec::ArrayVec<FabricSourceHandle, MAX_SIMULCAST_LAYERS>;
 
-pub(super) enum RtpOwnerEvent {
+pub(crate) enum RtpOwnerEvent {
     Offered(Box<RtpPublicationOffers>),
     Attached(Box<RtpPublicationInstalled>),
 }
 
-pub(super) struct RtpSourceInstall {
-    pub(super) command: AttachRtpIngress,
-    pub(super) identity: MediaIdentity,
-    pub(super) encoding: RtpSourceEncoding,
-    pub(super) emission: Emission,
+pub(crate) struct RtpSourceInstall {
+    pub(crate) command: AttachRtpIngress,
+    pub(crate) identity: MediaIdentity,
+    pub(crate) encoding: RtpSourceEncoding,
+    pub(crate) emission: Emission,
 }
 
-pub(super) struct RtpPublicationInstall {
-    pub(super) track: TrackHandle,
-    pub(super) meta: TrackMeta,
-    pub(super) sources: arrayvec::ArrayVec<RtpSourceInstall, MAX_SIMULCAST_LAYERS>,
+pub(crate) struct RtpPublicationInstall {
+    pub(crate) track: TrackHandle,
+    pub(crate) meta: TrackMeta,
+    pub(crate) sources: arrayvec::ArrayVec<RtpSourceInstall, MAX_SIMULCAST_LAYERS>,
 }
 
-pub(super) struct RtpSourceInstalled {
-    pub(super) source: FabricSourceHandle,
-    pub(super) identity: MediaIdentity,
-    pub(super) encoding: RtpSourceEncoding,
-    pub(super) emission: Emission,
-    pub(super) attachment: Option<AttachedRtpIngress>,
+pub(crate) struct RtpSourceInstalled {
+    pub(crate) source: FabricSourceHandle,
+    pub(crate) identity: MediaIdentity,
+    pub(crate) encoding: RtpSourceEncoding,
+    pub(crate) emission: Emission,
+    pub(crate) attachment: Option<AttachedRtpIngress>,
 }
 
-pub(super) struct RtpPublicationInstalled {
-    pub(super) track: TrackHandle,
-    pub(super) meta: TrackMeta,
-    pub(super) sources: arrayvec::ArrayVec<RtpSourceInstalled, MAX_SIMULCAST_LAYERS>,
+pub(crate) struct RtpPublicationInstalled {
+    pub(crate) track: TrackHandle,
+    pub(crate) meta: TrackMeta,
+    pub(crate) sources: arrayvec::ArrayVec<RtpSourceInstalled, MAX_SIMULCAST_LAYERS>,
 }
 
 impl RtpPublicationInstall {
-    pub(super) fn handles(&self) -> RtpSourceHandles {
+    pub(crate) fn handles(&self) -> RtpSourceHandles {
         self.sources
             .iter()
             .map(|source| source.command.source)
             .collect()
     }
 
-    pub(super) fn attach(self, owner: &mut Connection) -> RtpPublicationInstalled {
+    pub(crate) fn attach(self, owner: &mut Connection) -> RtpPublicationInstalled {
         let mut failed = false;
         let sources = self
             .sources
