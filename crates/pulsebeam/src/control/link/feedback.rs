@@ -222,25 +222,26 @@ mod tests {
             feedback.stage(origin, consumer, generation, &mut consumer_writer);
             assert_eq!(writer.publish(), Some(generation));
             assert_eq!(consumer_writer.publish(), Some(generation));
+            let origin_updates: [LocalFeedbackUpdate; 2] = updates
+                .try_recv()
+                .unwrap()
+                .local_feedback
+                .try_into()
+                .unwrap();
             let [
                 LocalFeedbackUpdate::Install { target, applied },
                 LocalFeedbackUpdate::Await(on_origin),
-            ] = updates
-                .try_recv()
-                .unwrap()
-                .local_feedback
-                .try_into()
-                .unwrap()
+            ] = origin_updates
             else {
                 panic!("expected installation and pending origin");
             };
-            let [LocalFeedbackUpdate::Await(on_consumer)] = consumer_updates
+            let consumer_updates: [LocalFeedbackUpdate; 1] = consumer_updates
                 .try_recv()
                 .unwrap()
                 .local_feedback
                 .try_into()
-                .unwrap()
-            else {
+                .unwrap();
+            let [LocalFeedbackUpdate::Await(on_consumer)] = consumer_updates else {
                 panic!("expected pending consumer");
             };
             assert_eq!(on_origin.id(), target.id());
@@ -255,10 +256,11 @@ mod tests {
         assert!(late_ack.send(()).is_err());
         let (first, installed) = stage(&mut feedback, 2);
         installed.send(()).unwrap();
+        let ready: [(ShardId, LocalFeedbackUpdate); 2] = feedback.take_ready().try_into().unwrap();
         let [
             (at_origin, LocalFeedbackUpdate::Bind(_)),
             (at_consumer, LocalFeedbackUpdate::Bind(old)),
-        ] = feedback.take_ready().try_into().unwrap()
+        ] = ready
         else {
             panic!("expected binding at both origin and consumer");
         };

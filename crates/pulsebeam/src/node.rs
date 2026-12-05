@@ -1078,7 +1078,7 @@ impl NodeBuilder {
                     Ok(pulsebeam_runtime::rt::ManagedService::new(service))
                 }).await?;
                 quic_bootstraps.push(address);
-                Some(crate::shard::quic::QuicShard::new(shard_id, starts, work))
+                Some(crate::shard::quic::QuicShard::new(starts, work))
             } else {
                 None
             };

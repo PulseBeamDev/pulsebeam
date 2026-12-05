@@ -5,7 +5,7 @@ use pulsebeam_core::fabric::{
     wan::{FEEDBACK_SSRC, Window},
 };
 use pulsebeam_fabric::media::target_demand::{Advertisement, Receipt};
-use pulsebeam_link::{BindError, BindingCutoff, FabricIngress, LinkTx};
+use pulsebeam_link::{BindError, BindingCutoff, BindingId, Destination, FabricIngress, LinkTx};
 
 use super::*;
 use crate::{

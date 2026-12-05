@@ -25,7 +25,6 @@ use crate::{
         },
     },
     entity::{ConnectionId, ParticipantId},
-    id::ShardId,
     media::ChannelId,
     native_quic::{
         authority::{ResourceGeneration, WireAuthority},
@@ -113,8 +112,7 @@ enum OutputResource {
     SubscriberControl(crate::participant::data_fabric::SubscriberLease),
 }
 
-pub(super) struct QuicShard {
-    home: ShardId,
+pub(crate) struct QuicShard {
     starts: mailbox::Receiver<NativeStart>,
     work: mailbox::Receiver<owner::FabricWork>,
     joins: RunnableJoins<ConnectionHandle>,
@@ -367,12 +365,10 @@ impl Installed {
 
 impl QuicShard {
     pub fn new(
-        home: ShardId,
         starts: mailbox::Receiver<NativeStart>,
         work: mailbox::Receiver<owner::FabricWork>,
     ) -> Self {
         Self {
-            home,
             starts,
             work,
             joins: RunnableJoins::default(),
@@ -384,7 +380,7 @@ impl QuicShard {
         }
     }
 
-    pub fn install(
+    pub(super) fn install(
         &mut self,
         serial: NonZeroU64,
         bootstrap: crate::quic_routes::BootstrapId,

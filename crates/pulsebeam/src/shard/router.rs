@@ -11,6 +11,7 @@ use crate::route::fabric::{
     WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
 use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
+use crate::shard::feedback::{FeedbackInput, FeedbackRequest, FeedbackSender, FeedbackTarget};
 use pulsebeam_fabric::{
     distribution::{ChildPort, Subscriber, SubscriberSpace},
     media::{

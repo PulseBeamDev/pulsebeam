@@ -7,6 +7,7 @@ use crate::{
     clock::WallAnchor,
     control::native::handoff,
     entity::ProjectRoomKey,
+    id::ShardId,
     route::TransportRoute,
     shard::{core::ShardCore, participants::QuicGrant},
     shard_update::new_shard_update,
@@ -20,7 +21,7 @@ fn ingress() -> mailbox::Receiver<NativeStart> {
 fn cutoff_requires_a_post_fence_application_receipt() {
     let shard = ShardId::new(0);
     let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(shard, ingress(), requests);
+    let mut quic = QuicShard::new(ingress(), requests);
     let link = Link::attached_for_test(InstallIdentity {
         connection: ConnectionId::from_bytes([1; 16]),
         participant: ParticipantId::new("owner").unwrap(),
@@ -54,7 +55,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         updates,
     );
     let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
-    let mut quic = QuicShard::new(shard, ingress(), requests);
+    let mut quic = QuicShard::new(ingress(), requests);
     let (ready, _ready_rx) = mailbox::bounded(NonZeroUsize::MIN);
     let participant = ParticipantId::new("owner").unwrap();
     let scope = ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into();

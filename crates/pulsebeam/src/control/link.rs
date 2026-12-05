@@ -580,7 +580,6 @@ mod tests {
     use pulsebeam_link::LinkTime;
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-    #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn link_quarantines_an_endpoint_slot_only_after_its_cutoff() {
         let mut control = LinkControl::new(|| LinkTime::from_nanos(0)).unwrap();
         let (port, _frames) = control.create_port().unwrap();
