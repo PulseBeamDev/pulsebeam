@@ -21,7 +21,7 @@ use crate::{
 
 const MTU: usize = UDP_PAYLOAD_BYTES as usize;
 pub(crate) const MAX_CONNECTIONS: usize = 256;
-pub(super) const MAX_PRE_ADMISSION: usize = 64;
+pub(crate) const MAX_PRE_ADMISSION: usize = 64;
 const MAX_ALIASES: usize = MAX_CONNECTIONS * 8;
 const REAP_BUDGET: usize = 32;
 const REPLY_LIFETIME: Duration = Duration::from_secs(1);
@@ -124,7 +124,7 @@ impl Ingress {
                     },
                 ))
             }
-            Target::Placement { .. } if accept => {
+            Target::Placement { bootstrap, .. } if accept => {
                 let now_std = std::time::Instant::now();
                 self.edge.reap(now_std, REAP_BUDGET);
                 let reply = if self.reply.is_none() {
@@ -156,7 +156,8 @@ impl Ingress {
                             now_std,
                         )
                         .ok()?;
-                        let Some(binding) = AssociationBinding::new(self.shard, handle) else {
+                        let Some(binding) = AssociationBinding::new(self.shard, handle, bootstrap)
+                        else {
                             self.edge.retire(now_std, &cid.as_quiche(), handle);
                             return None;
                         };

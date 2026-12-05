@@ -537,6 +537,29 @@ struct Worker {
     thread: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 
+/// An uninstalled owner and its initial resident capacity. Dropping it rolls
+/// back admission; successful registration transfers the slot to the worker.
+pub struct ResidentReservation {
+    registrar: Arc<[WorkerControl]>,
+    worker: usize,
+    id: usize,
+    slot: OwnedSemaphorePermit,
+}
+
+impl ResidentReservation {
+    pub fn worker(&self) -> usize {
+        self.worker
+    }
+}
+
+impl std::fmt::Debug for ResidentReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResidentReservation")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cloneable admission access to an already running executor. Does not own its lifetime.
 #[derive(Clone)]
 pub struct RunnableRegistrar {
@@ -546,6 +569,50 @@ pub struct RunnableRegistrar {
 }
 
 impl RunnableRegistrar {
+    pub fn reserve(&self, worker: usize) -> io::Result<ResidentReservation> {
+        if self.shutdown.is_cancelled() {
+            return Err(admission_stopped());
+        }
+        let slot = self
+            .workers
+            .get(worker)
+            .ok_or_else(unknown_worker)?
+            .reserve_slot()?;
+        let id = self
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
+        Ok(ResidentReservation {
+            registrar: self.workers.clone(),
+            worker,
+            id,
+            slot,
+        })
+    }
+
+    /// Least occupied among eligible workers. The caller's order breaks ties.
+    pub fn reserve_available(&self, eligible: &[usize]) -> io::Result<ResidentReservation> {
+        let mut candidates: Vec<_> = eligible
+            .iter()
+            .copied()
+            .filter_map(|index| {
+                let permits = self.workers.get(index)?.slots.available_permits();
+                (permits > 0).then_some((index, permits))
+            })
+            .collect();
+        candidates.sort_by_key(|&(_, available)| std::cmp::Reverse(available));
+        for (worker, _) in candidates {
+            match self.reserve(worker) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "no eligible data worker has a resident slot",
+        ))
+    }
+
     /// Enqueue a runnable on `worker`, reserving its initial resident slot.
     ///
     /// Returns `WouldBlock` if the worker's slots or control mailbox are full.
@@ -587,17 +654,31 @@ impl RunnableRegistrar {
         worker: usize,
         prepare: impl FnOnce() -> io::Result<(R, T)>,
     ) -> io::Result<(RunnableRegistration, T)> {
-        let worker = self.workers.get(worker).ok_or_else(unknown_worker)?;
+        self.try_register_reserved(&mut Some(self.reserve(worker)?), prepare)
+    }
+
+    /// Transfer a staged owner without acquiring a second resident slot.
+    pub fn try_register_reserved<R: RunnableService, T>(
+        &self,
+        reservation: &mut Option<ResidentReservation>,
+        prepare: impl FnOnce() -> io::Result<(R, T)>,
+    ) -> io::Result<(RunnableRegistration, T)> {
+        let reserved = reservation
+            .as_ref()
+            .filter(|r| Arc::ptr_eq(&self.workers, &r.registrar))
+            .ok_or_else(unknown_worker)?;
         if self.shutdown.is_cancelled() {
             return Err(admission_stopped());
         }
-        let slot = worker.reserve_slot()?;
+        let worker = self
+            .workers
+            .get(reserved.worker)
+            .ok_or_else(unknown_worker)?;
         let command = worker.commands.try_reserve_owned()?;
-        let id = self
-            .next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| io::Error::other("runnable service IDs exhausted"))?;
         let (runnable, output) = prepare()?;
+        let Some(ResidentReservation { id, slot, .. }) = reservation.take() else {
+            unreachable!("checked the reservation before preparation");
+        };
         let (task, join) = RunnableTask::new(runnable);
         let (ready, started) = oneshot::channel();
         if command

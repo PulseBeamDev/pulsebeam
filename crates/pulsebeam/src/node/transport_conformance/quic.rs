@@ -162,7 +162,13 @@ async fn witness(ip: IpAddr) -> Result<()> {
     let now = Instant::now();
     let expires = now + Duration::from_secs(5);
     let cid = mint_placement()?;
-    ensure!(routes.insert_placement(cid, shard, expires, now));
+    ensure!(routes.insert_placement(
+        cid,
+        shard,
+        crate::quic_routes::BootstrapId::new(std::num::NonZeroU64::MIN),
+        expires,
+        now
+    ));
     let mut ingress = Ingress::new(&tls, shard, routes.clone())?;
     let mut association = None;
     let mut native_tx = Default::default();

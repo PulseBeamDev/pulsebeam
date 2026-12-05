@@ -824,7 +824,15 @@ async fn logical_workers_on_one_thread_have_disjoint_local_slots_and_admission()
         (send, recv, LocalProbe { input, output })
     };
     let (left, mut seen, owner) = probe();
-    let mut owner = registrar.try_register_on(0, owner).unwrap();
+    let mut reservation = Some(registrar.reserve(0).unwrap());
+    assert_eq!(
+        registrar.reserve(0).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let (mut owner, ()) = registrar
+        .try_register_reserved(&mut reservation, || Ok((owner, ())))
+        .unwrap();
+    assert!(reservation.is_none());
     owner.wait_started().await.unwrap();
     let (right, mut other_seen, other) = probe();
     let mut other = registrar.try_register_on(1, other).unwrap();

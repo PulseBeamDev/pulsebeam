@@ -1988,7 +1988,7 @@ impl Association {
                         room: declaration.room,
                     };
                     match declaration.kind {
-                        Kind::Queryable => actor.core.registry.get_room_shard(&room).is_some(),
+                        Kind::Queryable => actor.core.registry.room_catalog_version(room) != 0,
                         Kind::Subscriber => actor.lifecycle.has_local_subscriber(room),
                     }
                 },

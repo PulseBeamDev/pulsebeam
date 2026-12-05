@@ -842,7 +842,6 @@ async fn run(candidate: DataWitness) -> Result<()> {
     let requested = [0, usize::from(candidate.crosses_workers())];
     let mut builder = NodeBuilder::new()
         .data_threads(sockets.len())
-        .room_partition_size(1)
         .local_addr(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))
         .external_addrs(vec![Family::V4.address(port), Family::V6.address(port)])
         .rng(pulsebeam_runtime::rand::os_rng())

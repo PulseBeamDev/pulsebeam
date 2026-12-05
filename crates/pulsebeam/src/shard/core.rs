@@ -94,6 +94,12 @@ struct ActivePublisherInterest {
 
 const MAX_PUBLISHER_INTERESTS: usize = 128;
 
+#[derive(Default)]
+pub(super) struct InlineRtcRetirement {
+    pub(super) writers: Vec<crate::ice_tcp::WriterRetirement>,
+    pub(super) residence: Option<pulsebeam_runtime::rt::ResidentReservation>,
+}
+
 struct PendingRtcInstall {
     transport: NodeTransportAddress,
     ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
@@ -1995,9 +2001,14 @@ impl ShardExecution {
             .global_clock
             .as_ref()
             .map(|clock| clock.snapshot().clone());
+        let mut residence = self
+            .registry
+            .resolve_mut(handle)
+            .and_then(|owner| owner.residence.take());
         let Ok((link, join, authority)) = RtcLink::register(
             &path.registrar,
             path.worker,
+            &mut residence,
             who,
             clock,
             path.to_shard.clone(),
@@ -2008,6 +2019,9 @@ impl ShardExecution {
                 Some((connection, authority))
             },
         ) else {
+            if let Some(owner) = self.registry.resolve_mut(handle) {
+                owner.residence = residence;
+            }
             return;
         };
         let whep = match promotion {
@@ -3503,10 +3517,7 @@ impl ShardExecution {
         self.registry.retire_transport(address);
     }
 
-    pub(super) fn retire_participant(
-        &mut self,
-        target: RtcPredecessor,
-    ) -> Vec<crate::ice_tcp::WriterRetirement> {
+    pub(super) fn retire_participant(&mut self, target: RtcPredecessor) -> InlineRtcRetirement {
         let RtcPredecessor {
             connection,
             transport,
@@ -3515,24 +3526,24 @@ impl ShardExecution {
         self.prepared_rtc.retain(|pending| {
             pending.transport != transport || pending.config.connection_id != connection
         });
-        let writers = if let Some(handle) = self.registry.resolve_rtc(connection, transport) {
+        let mut inline = InlineRtcRetirement::default();
+        if let Some(handle) = self.registry.resolve_rtc(connection, transport) {
             self.timers.cancel(handle);
             self.runtime.retire_fabric_participant(handle);
             if self.begin_registered_rtc_retirement(handle, transport) {
-                return Vec::new();
+                return inline;
             }
-            // Inline RTC can own control writes that never enter the media handoff ledger.
-            self.registry
-                .resolve_mut(handle)
-                .map_or_else(Vec::new, |owner| owner.tcp_writers())
-        } else {
-            Vec::new()
-        };
-        for writer in &writers {
+            if let Some(owner) = self.registry.resolve_mut(handle) {
+                // Inline RTC can own control writes outside the media handoff ledger.
+                inline.writers = owner.tcp_writers();
+                inline.residence = owner.residence.take();
+            }
+        }
+        for writer in &inline.writers {
             writer.cancel();
         }
         self.retire_rtc_binding(connection, transport);
-        writers
+        inline
     }
 
     pub(super) fn end_local_publication(
@@ -6631,7 +6642,15 @@ impl ShardExecution {
                     config: *config,
                     installed,
                 };
-                let prepared = if defer_install {
+                let target_worker = pulsebeam_runtime::rt::current_worker();
+                let prepared = if pending
+                    .config
+                    .residence
+                    .as_ref()
+                    .is_some_and(|reservation| Some(reservation.worker()) != target_worker)
+                {
+                    false
+                } else if defer_install {
                     if self.prepared_rtc.len() >= 256 || pending.installed.is_none() {
                         tracing::warn!("cannot reserve a deferred RTC install");
                         false
@@ -7592,6 +7611,7 @@ mod wrong_owner_tests {
                         transport: address,
                         ingress_key: None,
                         config: Box::new(ConnectionConfig {
+                            residence: None,
                             scope: crate::entity::ProjectRoomKey::fixture(room_id).into(),
                             participant_id,
                             connection_id,
@@ -7762,6 +7782,7 @@ mod wrong_owner_tests {
         )
         .into();
         let config = |connection_id| ConnectionConfig {
+            residence: None,
             participant_id: participant,
             scope,
             connection_id,
@@ -7784,6 +7805,7 @@ mod wrong_owner_tests {
         let (link, join, authority) = RtcLink::register(
             &path.registrar,
             path.worker,
+            &mut None,
             who,
             None,
             path.to_shard.clone(),
@@ -7998,6 +8020,7 @@ mod wrong_owner_tests {
                         connection_id,
                     ));
                 ConnectionConfig {
+                    residence: None,
                     scope: crate::entity::ProjectRoomKey::fixture(
                         crate::entity::RoomId::new(ROOM).unwrap(),
                     )

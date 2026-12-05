@@ -184,13 +184,6 @@ pub struct NodeBuilder {
     ice_tcp: Option<IceTcpConfig>,
 
     max_connections: Option<std::num::NonZeroUsize>,
-
-    /// How many participants of one room share a shard before the next join
-    /// spills to another.
-    room_partition_size: usize,
-
-    /// How a spilled room chooses its next shard.
-    room_placement: crate::control::core::RoomPartitionPlacement,
 }
 
 impl Default for NodeBuilder {
@@ -263,8 +256,6 @@ impl NodeBuilder {
             udp_only: false,
             ice_tcp: None,
             max_connections: None,
-            room_partition_size: crate::control::core::DEFAULT_ROOM_PARTITION_SIZE,
-            room_placement: crate::control::core::RoomPartitionPlacement::Balanced,
         }
     }
 
@@ -351,32 +342,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Place a room's local partitions round-robin instead of by hash.
-    ///
-    /// For simulations that must actually cross a shard boundary: hashing picks
-    /// independently per slot, so a small room lands co-located often enough
-    /// that a plan depending on the split would pass without ever running the
-    /// path it claims to cover.
-    pub fn round_robin_rooms(mut self) -> Self {
-        self.room_placement = crate::control::core::RoomPartitionPlacement::RoundRobin;
-        self
-    }
-
-    /// Spill a room onto another shard after this many participants.
-    ///
-    /// Lowering it is how a test reaches the cross-shard media path without
-    /// needing a room large enough to spill naturally: below the threshold a
-    /// room is co-located and its fanout never leaves one shard.
-    pub fn room_partition_size(mut self, participants: usize) -> Self {
-        assert!(
-            participants > 0,
-            "a room partition must hold at least one participant"
-        );
-        self.room_partition_size = participants;
-        self
-    }
-
-    /// Cap committed and materializing connections. Placement tickets do not consume slots.
+    /// Cap installed, pending, and retiring connections. Bootstrap leases do not consume slots.
     pub fn max_connections(mut self, limit: Option<std::num::NonZeroUsize>) -> Self {
         self.max_connections = limit;
         self
@@ -1224,14 +1190,13 @@ impl NodeBuilder {
         }
 
         let mut controller = if role.has_edge() {
-            let mut controller = ControllerActor::with_placement(
+            let mut controller = ControllerActor::for_edge(
                 controller_rng,
                 shard_contexts,
                 candidates,
-                self.room_partition_size,
-                self.room_placement,
                 view_writers,
             );
+            controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
             controller.set_admission_placement(admission_placement);
             controller.set_ice_aliases(ice_aliases);
@@ -2010,14 +1975,6 @@ mod tests {
         #[cfg(not(feature = "sim"))]
         assert!(builder.steering.is_none());
         assert!(!builder.current_runtime);
-        assert!(matches!(
-            builder.room_placement,
-            crate::control::core::RoomPartitionPlacement::Balanced
-        ));
-        assert_eq!(
-            builder.room_partition_size,
-            crate::control::core::DEFAULT_ROOM_PARTITION_SIZE
-        );
     }
 
     #[test]
@@ -2165,22 +2122,15 @@ mod tests {
             .data_threads(4)
             .local_addr(addr)
             .external_addrs(vec![addr])
-            .room_partition_size(9)
-            .round_robin_rooms()
             .tcp_only();
 
         assert_eq!(builder.data_threads, 4);
         assert_eq!(builder.local_addr, Some(addr));
         assert_eq!(builder.external_addrs, vec![addr]);
-        assert_eq!(builder.room_partition_size, 9);
         assert!(builder.tcp_only);
         assert!(!builder.udp_only);
         assert!(NodeBuilder::new().udp_only().udp_only);
         assert!(!NodeBuilder::new().udp_only().tcp_only);
-        assert!(matches!(
-            builder.room_placement,
-            crate::control::core::RoomPartitionPlacement::RoundRobin
-        ));
     }
 
     #[test]
@@ -2192,12 +2142,6 @@ mod tests {
     /// A zero-participant slot would divide by zero when placement asks which slot a room is on.
     /// Rejecting it at the builder is the difference between a misconfiguration and a crash on the
     /// first join.
-    #[test]
-    #[should_panic(expected = "at least one participant")]
-    fn a_shard_slot_must_hold_somebody() {
-        let _ = NodeBuilder::new().room_partition_size(0);
-    }
-
     /// `Default` and `new` must not drift: one is what most callers get and the other is what the
     /// tests above pin down.
     #[test]
@@ -2205,7 +2149,6 @@ mod tests {
         let (a, b) = (NodeBuilder::default(), NodeBuilder::new());
         assert_eq!(a.data_threads, b.data_threads);
         assert_eq!(a.current_runtime, b.current_runtime);
-        assert_eq!(a.room_partition_size, b.room_partition_size);
         assert_eq!(a.tcp_only, b.tcp_only);
         assert_eq!(a.udp_only, b.udp_only);
     }

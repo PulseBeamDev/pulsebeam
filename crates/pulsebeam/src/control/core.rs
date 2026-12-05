@@ -4,21 +4,13 @@ use crate::{
     control::{
         controller::ParticipantState, negotiator::NegotiatedResources, registry::RoomRegistry,
     },
-    entity::{ParticipantId, ProjectRoomKey},
+    entity::ParticipantId,
     ice_aliases::{IceAliasWriter, IceAliases, Target as IceTarget},
     id::ShardId,
     participant::ConnectionConfig,
     route::{NodeTransportAddress, PackedRoute, SlotAllocator, TransportRoute},
 };
 use pulsebeam_rtc::AcceptedConnection;
-
-pub const DEFAULT_ROOM_PARTITION_SIZE: usize = 16;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoomPartitionPlacement {
-    Balanced,
-    RoundRobin,
-}
 
 struct TransportAddressAllocator {
     shards: Vec<SlotAllocator>,
@@ -62,56 +54,26 @@ impl TransportAddressAllocator {
 
 pub struct ControllerCore {
     pub(crate) registry: RoomRegistry,
-    room_partition_size: usize,
-    placement: RoomPartitionPlacement,
     transport: TransportAddressAllocator,
     ice_aliases: Option<IceAliasWriter>,
 }
 
 impl ControllerCore {
-    pub fn with_placement(room_partition_size: usize, placement: RoomPartitionPlacement) -> Self {
-        debug_assert!(room_partition_size > 0);
-        Self {
-            registry: RoomRegistry::new(),
-            room_partition_size,
-            placement,
-            transport: TransportAddressAllocator::new(0),
-            ice_aliases: None,
-        }
-    }
-
     pub(super) fn for_peer() -> Self {
         Self {
             registry: RoomRegistry::without_local_rooms(),
-            room_partition_size: DEFAULT_ROOM_PARTITION_SIZE,
-            placement: RoomPartitionPlacement::Balanced,
             transport: TransportAddressAllocator::new(0),
             ice_aliases: None,
         }
     }
 
-    pub fn with_shards(
-        shard_count: usize,
-        room_partition_size: usize,
-        placement: RoomPartitionPlacement,
-    ) -> Self {
+    pub fn with_shards(shard_count: usize) -> Self {
         debug_assert!(shard_count > 0);
-        let mut core = Self::with_placement(room_partition_size, placement);
-        core.transport = TransportAddressAllocator::new(shard_count);
-        core
-    }
-
-    pub fn next_room_partition(
-        &self,
-        room_id: &ProjectRoomKey,
-        participant_id: &ParticipantId,
-    ) -> (usize, RoomPartitionPlacement) {
-        let index = self
-            .registry
-            .get_room_shard(room_id)
-            .map(|room| room.next_partition_index(participant_id, self.room_partition_size))
-            .unwrap_or(0);
-        (index, self.placement)
+        Self {
+            registry: RoomRegistry::new(),
+            transport: TransportAddressAllocator::new(shard_count),
+            ice_aliases: None,
+        }
     }
 
     pub fn reserve_transport(&mut self, shard: ShardId, now: Instant) -> NodeTransportAddress {
@@ -192,6 +154,7 @@ impl ControllerCore {
         scope: crate::entity::ConnectionScope,
     ) -> ConnectionConfig {
         ConnectionConfig {
+            residence: None,
             scope,
             participant_id: state.participant_id,
             connection_id: state.connection_id,

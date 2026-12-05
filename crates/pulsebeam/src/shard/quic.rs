@@ -278,11 +278,20 @@ impl QuicShard {
         }
     }
 
-    pub fn install(&mut self, serial: NonZeroU64, installed: Installed) -> bool {
+    pub fn install(
+        &mut self,
+        serial: NonZeroU64,
+        bootstrap: crate::quic_routes::BootstrapId,
+        installed: Installed,
+    ) -> bool {
         let Some(link) = self.links.get_mut(&serial) else {
             return false;
         };
-        if link.identity.is_some() || !link.redeeming || link.retiring {
+        if link.binding.bootstrap() != bootstrap
+            || link.identity.is_some()
+            || !link.redeeming
+            || link.retiring
+        {
             return false;
         }
         let identity = InstallIdentity {
@@ -555,6 +564,7 @@ impl QuicShard {
                     let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
                         shard,
                         association: handle,
+                        bootstrap: link.binding.bootstrap(),
                         body,
                         reply: respond,
                     });

@@ -12,7 +12,6 @@ mod negotiator;
 mod permissions;
 pub(crate) mod placement;
 mod registry;
-mod room;
 mod router;
 pub(crate) mod rtp;
 pub(crate) mod sdp;

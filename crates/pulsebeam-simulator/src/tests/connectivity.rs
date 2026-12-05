@@ -1093,13 +1093,8 @@ fn abrupt_exit_chaos_test() {
 
 /// Media crossing a shard boundary, end to end, over UDP.
 ///
-/// With `room_partition_size(1)` the publisher and each subscriber land on
-/// *different* shards, so every forwarded packet is addressed by a route the
-/// destination allocated, wrapped in a `MediaEnvelope`, resolved by index and
-/// epoch, and restamped onto the receiving shard's timeline. A room below the
-/// spill threshold is co-located and reaches none of that — which is why the
-/// older multi-shard test, with four participants and a slot of sixteen, never
-/// exercised it despite the name.
+/// Least-occupied residence selection spreads these concurrent participants
+/// across workers without depending on room membership.
 ///
 /// Over UDP, so the shard each participant lands on is chosen by the
 /// `SO_REUSEPORT` group hashing its 4-tuple — the same mechanism a deployment

@@ -3845,8 +3845,6 @@ async fn witness(scenario: Scenario) -> Result<()> {
     };
     let builder = builder
         .data_threads(shards)
-        .room_partition_size(1)
-        .round_robin_rooms()
         .with_native_quic("edge.example".to_owned(), tls);
     let (execution_tx, mut execution_rx) = pulsebeam_runtime::sync::mpsc::channel(1);
     let builder = if relocate_reliable {

@@ -1,42 +1,44 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    time::Duration,
+};
 
 use pulsebeam_core::identity::{ConnectionId, ParticipantId};
 use pulsebeam_runtime::time::Instant;
 
 use super::{ControllerError, ownership};
-use crate::control::registry::RoomRegistry;
-use crate::{entity::ConnectionScope, id::ShardId};
+use crate::{entity::ConnectionScope, id::ShardId, quic_routes::BootstrapId};
 
-const MAX_PER_SHARD: usize = 64;
-const LIFETIME: Duration = Duration::from_secs(10);
+const MAX_PER_ENDPOINT: usize = crate::shard::quic::ingress::MAX_PRE_ADMISSION;
 pub(super) const VALID_FOR_MS: u32 = 10_000;
 
 #[derive(Default)]
 pub(super) struct Placements {
     leases: BTreeMap<ownership::Proof, Entry>,
     expires: BTreeSet<(Instant, ownership::Proof)>,
-    // Outstanding placement leases, not connections. Redemption takes a
-    // lease and transfers its pin to charged materialization work.
     counts: BTreeMap<ShardId, usize>,
+    last_bootstrap: u64,
+    next_endpoint: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Target {
     pub scope: ConnectionScope,
     pub participant: ParticipantId,
-    pub shard: ShardId,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Lease {
     pub target: Target,
     pub connection: ConnectionId,
-    pub partition: Option<usize>,
     pub successor: Option<Vec<u8>>,
 }
 
 struct Entry {
     lease: Lease,
+    bootstrap: BootstrapId,
+    endpoint: ShardId,
     expiry: Instant,
 }
 
@@ -45,125 +47,112 @@ impl Placements {
         self.expires.first().map(|(deadline, _)| *deadline)
     }
 
-    pub fn has_capacity(&self, shard: ShardId) -> bool {
-        self.counts.get(&shard).copied().unwrap_or_default() < MAX_PER_SHARD
+    fn endpoint(&self, endpoints: usize) -> Option<ShardId> {
+        (0..endpoints)
+            .map(|offset| ShardId::new((self.next_endpoint + offset) % endpoints))
+            .map(|endpoint| (endpoint, self.counts.get(&endpoint).copied().unwrap_or(0)))
+            .filter(|&(_, count)| count < MAX_PER_ENDPOINT)
+            .min_by_key(|&(_, count)| count)
+            .map(|(endpoint, _)| endpoint)
     }
 
-    pub fn insert(
+    pub fn has_capacity(&self, endpoints: usize) -> bool {
+        self.endpoint(endpoints).is_some()
+    }
+
+    pub fn issue(
         &mut self,
         proof: ownership::Proof,
         lease: Lease,
-        registry: &mut RoomRegistry,
+        endpoints: usize,
         now: Instant,
-    ) -> Result<(), ControllerError> {
-        let Target {
-            scope,
-            participant,
-            shard,
-        } = lease.target;
-        if !self.has_capacity(shard)
-            && !self
-                .leases
-                .get(&proof)
-                .is_some_and(|entry| entry.lease.target.shard == shard)
+        publish: impl FnOnce(ShardId, BootstrapId, Instant) -> bool,
+    ) -> Result<(BootstrapId, bool), ControllerError> {
+        let expiry = now
+            .checked_add(Duration::from_millis(u64::from(VALID_FOR_MS)))
+            .ok_or(ControllerError::ServiceUnavailable)?;
+        if let Some(entry) = self.leases.get_mut(&proof)
+            && entry.expiry > now
+            && entry.lease == lease
         {
+            if !publish(entry.endpoint, entry.bootstrap, expiry) {
+                return Err(ControllerError::ServiceUnavailable);
+            }
+            self.expires.remove(&(entry.expiry, proof));
+            entry.expiry = expiry;
+            self.expires.insert((expiry, proof));
+            return Ok((entry.bootstrap, false));
+        }
+
+        let endpoint = self
+            .endpoint(endpoints)
+            .ok_or(ControllerError::ServiceUnavailable)?;
+        let serial = self
+            .last_bootstrap
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(ControllerError::ServiceUnavailable)?;
+        let bootstrap = BootstrapId::new(serial);
+        self.last_bootstrap = serial.get();
+        if !publish(endpoint, bootstrap, expiry) {
             return Err(ControllerError::ServiceUnavailable);
         }
-        let expiry = now
-            .checked_add(LIFETIME)
-            .ok_or(ControllerError::ServiceUnavailable)?;
-        let same_pin = self.leases.get(&proof).is_some_and(|entry| {
-            entry.lease.target == lease.target
-                && entry.lease.connection == lease.connection
-                && entry.lease.partition == lease.partition
-        });
-        if same_pin {
-            // Refresh the lease without removing its existing room pin.
-            self.take(proof);
-        } else {
-            // Reserve the replacement before releasing the prior pin, so there
-            // is no instant where an occupied partition is free to move.
-            if let (Some(room), Some(index)) = (scope.joined_room(), lease.partition) {
-                if registry.partition_reserved(room, participant, lease.connection, shard, index) {
-                    // Two owners must not be able to release the same pin (a
-                    // durable handoff can supply a fixed connection ID).
-                    return Err(ControllerError::ServiceUnavailable);
-                }
-                registry.reserve_partition(room, participant, lease.connection, shard, index);
-            }
-            self.remove(proof, registry);
-        }
-        let count = self.counts.entry(shard).or_default();
-        let Some(charged) = count.checked_add(1) else {
-            pulsebeam_runtime::fatal!("bounded placement lease count overflowed");
-        };
-        *count = charged;
+        // The new endpoint's slot has been selected before releasing any prior lease.
+        self.remove(proof);
+        *self.counts.entry(endpoint).or_default() += 1;
+        self.next_endpoint = (endpoint.index() + 1) % endpoints;
         self.expires.insert((expiry, proof));
-        self.leases.insert(proof, Entry { lease, expiry });
-        Ok(())
+        self.leases.insert(
+            proof,
+            Entry {
+                lease,
+                bootstrap,
+                endpoint,
+                expiry,
+            },
+        );
+        Ok((bootstrap, true))
     }
 
     pub fn get(
         &self,
         proof: ownership::Proof,
         target: Target,
-        registry: &RoomRegistry,
+        bootstrap: BootstrapId,
         now: Instant,
     ) -> Option<&Lease> {
-        let Entry { lease, expiry } = self.leases.get(&proof)?;
-        if *expiry <= now || lease.target != target {
-            return None;
-        }
-        let Target {
-            scope,
-            participant,
-            shard,
-        } = target;
-        match (scope.joined_room(), lease.partition) {
-            (Some(room), Some(index))
-                if registry.partition_reserved(
-                    room,
-                    participant,
-                    lease.connection,
-                    shard,
-                    index,
-                ) =>
-            {
-                Some(lease)
-            }
-            (None, None) => Some(lease),
-            _ => None,
-        }
+        let entry = self.leases.get(&proof)?;
+        (entry.expiry > now && entry.lease.target == target && entry.bootstrap == bootstrap)
+            .then_some(&entry.lease)
     }
 
-    /// Transfer the reservation to pending materialization without releasing its room pin.
-    pub fn take(&mut self, proof: ownership::Proof) -> Option<Lease> {
-        let Entry { lease, expiry } = self.leases.remove(&proof)?;
+    pub fn take(&mut self, proof: ownership::Proof, bootstrap: BootstrapId) -> Option<Lease> {
+        (self.leases.get(&proof)?.bootstrap == bootstrap)
+            .then(|| self.remove(proof))
+            .flatten()
+    }
+
+    pub fn remove(&mut self, proof: ownership::Proof) -> Option<Lease> {
+        let Entry {
+            lease,
+            expiry,
+            endpoint,
+            ..
+        } = self.leases.remove(&proof)?;
         self.expires.remove(&(expiry, proof));
-        let shard = lease.target.shard;
-        let Some(count) = self.counts.get_mut(&shard) else {
-            pulsebeam_runtime::fatal!("placement lease must have a shard charge");
+        let Some(count) = self.counts.get_mut(&endpoint) else {
+            pulsebeam_runtime::fatal!("bootstrap lease has no endpoint charge");
         };
-        let Some(remaining) = count.checked_sub(1) else {
-            pulsebeam_runtime::fatal!("placement lease must have a positive shard charge");
-        };
-        if remaining == 0 {
-            self.counts.remove(&shard);
-        } else {
-            *count = remaining;
+        *count = count.checked_sub(1).unwrap_or_else(|| {
+            pulsebeam_runtime::fatal!("bootstrap lease has no positive endpoint charge")
+        });
+        if *count == 0 {
+            self.counts.remove(&endpoint);
         }
         Some(lease)
     }
 
-    pub fn remove(&mut self, proof: ownership::Proof, registry: &mut RoomRegistry) {
-        if let Some(lease) = self.take(proof)
-            && let Some(room) = lease.target.scope.joined_room()
-        {
-            registry.release_partition(room, lease.target.participant, lease.connection);
-        }
-    }
-
-    pub fn expire(&mut self, registry: &mut RoomRegistry, now: Instant, budget: usize) {
+    pub fn expire(&mut self, now: Instant, budget: usize) {
         for _ in 0..budget {
             let Some(&(expiry, proof)) = self.expires.first() else {
                 break;
@@ -171,7 +160,86 @@ impl Placements {
             if expiry > now {
                 break;
             }
-            self.remove(proof, registry);
+            self.remove(proof);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::{ProjectRoomKey, RoomId, fixture_participant_id};
+
+    #[test]
+    fn bootstrap_refresh_transfer_and_expiry_charge_exact_leases() {
+        let mut placements = Placements::default();
+        let now = Instant::now();
+        let later = now + Duration::from_millis(1);
+        let target = Target {
+            scope: ProjectRoomKey::fixture(RoomId::new("stage").unwrap()).into(),
+            participant: fixture_participant_id(),
+        };
+        let connection = ConnectionId::new();
+        let lease = || Lease {
+            target,
+            connection,
+            successor: None,
+        };
+        let proof = |n| {
+            ownership::Proof::parse(&base32::encode(base32::Alphabet::Crockford, &[n; 32])).unwrap()
+        };
+        let allow = |_, _, _| true;
+        let (first, true) = placements.issue(proof(0), lease(), 1, now, allow).unwrap() else {
+            panic!("first placement must reserve capacity");
+        };
+        for n in 1..MAX_PER_ENDPOINT {
+            placements
+                .issue(proof(u8::try_from(n).unwrap()), lease(), 1, now, allow)
+                .unwrap();
+        }
+        assert!(!placements.has_capacity(1));
+        assert!(
+            placements
+                .issue(proof(100), lease(), 1, now, allow)
+                .is_err()
+        );
+        assert_eq!(
+            placements
+                .issue(proof(0), lease(), 1, later, allow)
+                .unwrap(),
+            (first, false)
+        );
+        let changed = || Lease {
+            successor: Some(vec![7]),
+            ..lease()
+        };
+        assert!(
+            placements
+                .issue(proof(0), changed(), 1, later, allow)
+                .is_err()
+        );
+        assert!(placements.get(proof(0), target, first, later).is_some());
+
+        let expiry = placements.deadline().unwrap();
+        placements.expire(expiry, 1);
+        assert!(
+            placements
+                .issue(proof(0), changed(), 1, expiry, |_, _, _| false)
+                .is_err()
+        );
+        assert!(placements.get(proof(0), target, first, expiry).is_some());
+        let (next, true) = placements
+            .issue(proof(0), changed(), 1, expiry, allow)
+            .unwrap()
+        else {
+            panic!("a different successor must reserve a distinct bootstrap");
+        };
+        assert_ne!(first, next);
+        assert!(placements.take(proof(0), first).is_none());
+        assert!(placements.take(proof(0), next).is_some());
+        assert!(placements.take(proof(0), next).is_none());
+        placements.expire(expiry, MAX_PER_ENDPOINT);
+        assert!(placements.deadline().is_none());
+        assert!(placements.counts.is_empty());
     }
 }

@@ -28,6 +28,7 @@ mod udp_submit;
 mod worker_local;
 
 pub use config::ExecutionConfig;
+pub use executor::ResidentReservation;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
     ServiceSnapshot, WorkerSnapshot,

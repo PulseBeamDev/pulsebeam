@@ -33,6 +33,7 @@ pub(super) enum QuicUpdate {
 }
 
 struct CutoffAcknowledgements {
+    _residences: Vec<pulsebeam_runtime::rt::ResidentReservation>,
     writers: Vec<WriterRetirement>,
     wake: WriterRetirementWake,
     replies: Vec<oneshot::Sender<()>>,
@@ -231,9 +232,12 @@ impl ShardUpdateApplication {
                 execution.retire_transport_alias(address);
             }
             let mut retiring_writers = Vec::new();
+            let mut residences = Vec::new();
             for target in delta.participant_retirements.drain(..) {
                 quic_update(QuicUpdate::Retire(target.connection, target.transport));
-                retiring_writers.extend(execution.retire_participant(target));
+                let retired = execution.retire_participant(target);
+                retiring_writers.extend(retired.writers);
+                residences.extend(retired.residence);
                 self.pending_participant_effects
                     .retain(|(pending, _)| *pending != target.connection);
             }
@@ -291,11 +295,13 @@ impl ShardUpdateApplication {
                 || !ordered_receivers.is_empty()
                 || !media.is_empty()
                 || !retiring_writers.is_empty()
+                || !residences.is_empty()
             {
                 execution.fence_udp_writes();
                 retiring_writers.extend(execution.fence_tcp_writes());
                 let quic = quic_update(QuicUpdate::FenceOutput);
                 self.pending_cutoff = Some(CutoffAcknowledgements {
+                    _residences: residences,
                     writers: retiring_writers,
                     wake: Default::default(),
                     replies: std::mem::take(&mut delta.cutoff_acks),
@@ -503,6 +509,7 @@ mod tests {
                 first.cancel();
                 second.cancel();
                 updates.pending_cutoff = Some(CutoffAcknowledgements {
+                    _residences: Vec::new(),
                     writers: vec![first, second],
                     wake: Default::default(),
                     replies: vec![reply],

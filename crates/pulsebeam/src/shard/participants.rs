@@ -33,6 +33,7 @@ pub(super) struct RtcBinding {
 pub(crate) struct ParticipantMeta {
     binding: RtcBinding,
     connection: Connection,
+    pub(super) residence: Option<pulsebeam_runtime::rt::ResidentReservation>,
     pub(super) queued_dirty: bool,
     pub(super) blocked_fabric_rtp: BTreeSet<FabricLocalBranch>,
 }
@@ -206,12 +207,16 @@ impl ParticipantRegistry {
 
     pub(super) fn insert_bound(
         &mut self,
-        cfg: ConnectionConfig,
+        mut cfg: ConnectionConfig,
         ingress: NodeTransportAddress,
         ingress_key: Option<pulsebeam_runtime::rt::IngressKey>,
     ) -> Option<ParticipantHandle> {
         let connection_id = cfg.connection_id;
-        if !self.can_install(connection_id, ingress) {
+        if !self.can_install(connection_id, ingress)
+            || cfg.residence.as_ref().is_some_and(|reservation| {
+                Some(reservation.worker()) != pulsebeam_runtime::rt::current_worker()
+            })
+        {
             return None;
         }
         let binding = RtcBinding {
@@ -220,12 +225,14 @@ impl ParticipantRegistry {
             ingress,
             ingress_key,
         };
+        let residence = cfg.residence.take();
         let connection = Connection::new(cfg, ingress, self.max_gso_segments);
         let handle =
             self.participants
                 .insert(Box::new(ShardOwner::Rtc(Box::new(ParticipantMeta {
                     binding,
                     connection,
+                    residence,
                     queued_dirty: false,
                     blocked_fabric_rtp: BTreeSet::new(),
                 }))));
@@ -832,6 +839,7 @@ mod tests {
                 .unwrap();
             let handle = registry.insert_bound(
                 ConnectionConfig {
+                    residence: None,
                     scope,
                     participant_id: participant,
                     connection_id,

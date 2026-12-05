@@ -1360,6 +1360,7 @@ fn participant_for_connection(
     assert!(execution.add_participant(
         address,
         ConnectionConfig {
+            residence: None,
             scope: ProjectRoomKey::fixture(RoomId::new("fabric-candidate").unwrap()).into(),
             participant_id: ParticipantId::new(name).unwrap(),
             connection_id,
@@ -2854,6 +2855,7 @@ fn exact_receiver_membership_and_endpoint_incarnations_fence_local_handoff() {
                 connection: publisher_id,
                 transport: publisher_address,
             })
+            .writers
             .is_empty()
     );
     assert_eq!(

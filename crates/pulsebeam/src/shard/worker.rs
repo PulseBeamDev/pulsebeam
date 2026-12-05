@@ -163,6 +163,7 @@ pub(crate) struct RtcPredecessor {
 pub(crate) enum ShardCommand {
     MaterializeQuic {
         association: std::num::NonZeroU64,
+        bootstrap: crate::quic_routes::BootstrapId,
         connection: crate::entity::ConnectionId,
         participant: crate::entity::ParticipantId,
         transport: crate::route::NodeTransportAddress,
@@ -766,6 +767,7 @@ impl ShardWorker {
             match cmd {
                 ShardCommand::MaterializeQuic {
                     association,
+                    bootstrap,
                     connection,
                     participant,
                     transport,
@@ -792,7 +794,7 @@ impl ShardWorker {
                         {
                             return false;
                         }
-                        if quic.install(association, installed) {
+                        if quic.install(association, bootstrap, installed) {
                             true
                         } else {
                             self.core
@@ -1075,7 +1077,12 @@ mod tests {
             assert_eq!(classify(short), None);
         }
         let cid = ServerCid::parse(&[0xa5; 16]).unwrap();
-        let association = AssociationBinding::new(owner, NonZeroU64::MIN).unwrap();
+        let association = AssociationBinding::new(
+            owner,
+            NonZeroU64::MIN,
+            crate::quic_routes::BootstrapId::new(NonZeroU64::MIN),
+        )
+        .unwrap();
         let mut short_header = Vec::new();
         short_header.push(0x40);
         short_header.extend_from_slice(cid.as_quiche().as_ref());

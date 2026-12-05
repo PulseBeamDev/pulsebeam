@@ -266,9 +266,6 @@ PROOFS = {
     "//crates/pulsebeam:node_connection_capacity": verus(
         "crates/pulsebeam/src/control/controller/capacity.rs",
         "allows_connection: one more physical connection fits iff the current sum is below the cap"),
-    "//crates/pulsebeam:partition_hold_capacity": verus(
-        "crates/pulsebeam/src/control/room/holds.rs",
-        "replace_hold: exact disjoint live/reserved-only deltas and strict partition capacity"),
     "//crates/pulsebeam:ownership_physical_index_proof": verus(
         "crates/pulsebeam/src/control/controller/ownership/physical_index.rs",
         "step: physical slots and both indices agree; an inexact receipt never earns the right to remove work"),

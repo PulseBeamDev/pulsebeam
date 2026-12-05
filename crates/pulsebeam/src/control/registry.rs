@@ -6,7 +6,6 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use crate::{
     control::controller::{SignalingProtocol, ownership::ClaimRank},
-    control::room::RoomShard,
     entity::{ConnectionId, ConnectionScope, EndpointKey, ParticipantId, ProjectRoomKey},
     id::ShardId,
     route::NodeTransportAddress,
@@ -48,7 +47,6 @@ pub struct RoomRegistry {
 
 #[derive(Default)]
 struct LocalRooms {
-    room_shards: HashMap<ProjectRoomKey, RoomShard>,
     connections: HashMap<ConnectionId, ParticipantMeta>,
     endpoints: HashMap<EndpointKey, ConnectionId>,
     participants_by_room: HashMap<ProjectRoomKey, RoomParticipants>,
@@ -76,54 +74,6 @@ impl RoomRegistry {
         })
     }
 
-    pub fn get_room_shard(&self, room_id: &ProjectRoomKey) -> Option<&RoomShard> {
-        self.local.as_ref()?.room_shards.get(room_id)
-    }
-
-    pub fn reserve_partition(
-        &mut self,
-        room: ProjectRoomKey,
-        participant: ParticipantId,
-        connection: ConnectionId,
-        shard: ShardId,
-        index: usize,
-    ) {
-        self.local_mut()
-            .room_shards
-            .entry(room)
-            .or_insert_with(RoomShard::new)
-            .reserve(participant, connection, shard, index);
-    }
-
-    pub fn partition_reserved(
-        &self,
-        room: ProjectRoomKey,
-        participant: ParticipantId,
-        connection: ConnectionId,
-        shard: ShardId,
-        index: usize,
-    ) -> bool {
-        self.get_room_shard(&room)
-            .is_some_and(|room| room.reserved(participant, connection, shard, index))
-    }
-
-    pub fn release_partition(
-        &mut self,
-        room_id: ProjectRoomKey,
-        participant: ParticipantId,
-        connection: ConnectionId,
-    ) {
-        let Some(local) = self.local.as_deref_mut() else {
-            return;
-        };
-        if let Some(room) = local.room_shards.get_mut(&room_id) {
-            room.release(participant, connection);
-            if room.is_empty() {
-                local.room_shards.remove(&room_id);
-            }
-        }
-    }
-
     #[cfg(test)]
     pub fn add_participant(
         &mut self,
@@ -138,7 +88,7 @@ impl RoomRegistry {
             participant: participant_id,
         };
         let connection_id = ConnectionId::new();
-        if let Some(previous) = self.install_joined(
+        self.install_joined(
             endpoint,
             ParticipantMeta {
                 shard_id,
@@ -151,21 +101,8 @@ impl RoomRegistry {
                 materialized: false,
                 claim: Some(ClaimRank::root(connection_id)),
             },
-        ) {
-            self.unindex_participant(room_id, participant_id);
-            self.remove_from_room_shard(&room_id, &participant_id, previous.shard_id);
-        }
-        self.index_participant(room_id, participant_id);
-        let room = self
-            .local_mut()
-            .room_shards
-            .entry(room_id)
-            .or_insert_with(RoomShard::new);
-        let partition_index = room.next_partition_index(
-            &participant_id,
-            1, // Test helper accepts arbitrary execution-shard placement.
         );
-        room.add_participant(&participant_id, shard_id, partition_index);
+        self.index_participant(room_id, participant_id);
     }
 
     /// Installed incarnations, including roomless ones. Endpoint presence is not a charge unit.
@@ -299,16 +236,11 @@ impl RoomRegistry {
     }
 
     #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "fixtures install one complete local incarnation"
-    )]
     pub fn commit_candidate(
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
         shard_id: ShardId,
-        partition_index: usize,
         transport: NodeTransportAddress,
         connection_id: ConnectionId,
         profile: SignalingProtocol,
@@ -317,7 +249,6 @@ impl RoomRegistry {
             participant_id,
             room_id,
             shard_id,
-            partition_index,
             transport,
             ClaimRank::root(connection_id),
             profile,
@@ -326,16 +257,11 @@ impl RoomRegistry {
 
     /// Atomically installs a prepared local joined claim, using its validated
     /// rank rather than comparing the physical transport IDs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "candidate identity, placement, and transport commit atomically"
-    )]
     pub(super) fn commit_ranked_candidate(
         &mut self,
         participant_id: ParticipantId,
         room_id: ProjectRoomKey,
         shard_id: ShardId,
-        partition_index: usize,
         transport: NodeTransportAddress,
         claim: ClaimRank,
         profile: SignalingProtocol,
@@ -368,19 +294,7 @@ impl RoomRegistry {
                 claim: Some(claim),
             },
         );
-        if let Some(previous) = &previous {
-            self.unindex_participant(room_id, participant_id);
-            // Keep the partition table alive across replacement of its last participant.
-            if let Some(room) = self.local_mut().room_shards.get_mut(&room_id) {
-                room.remove_participant(&participant_id, previous.shard_id);
-            }
-        }
         self.index_participant(room_id, participant_id);
-        self.local_mut()
-            .room_shards
-            .entry(room_id)
-            .or_insert_with(RoomShard::new)
-            .add_participant(&participant_id, shard_id, partition_index);
         Ok(previous)
     }
 
@@ -458,7 +372,6 @@ impl RoomRegistry {
         if let Some(endpoint) = meta.endpoint() {
             local.endpoints.remove(&endpoint);
             self.unindex_participant(endpoint.room, *participant_id);
-            self.remove_from_room_shard(&endpoint.room, participant_id, meta.shard_id);
         }
         Some(meta)
     }
@@ -478,21 +391,6 @@ impl RoomRegistry {
             meta.authorization = Some(authorization);
             if let Some(room) = meta.scope.joined_room() {
                 self.touch_catalog(room);
-            }
-        }
-    }
-
-    fn remove_from_room_shard(
-        &mut self,
-        room_id: &ProjectRoomKey,
-        participant_id: &ParticipantId,
-        shard_id: ShardId,
-    ) {
-        let local = self.local_mut();
-        if let Some(room) = local.room_shards.get_mut(room_id) {
-            room.remove_participant(participant_id, shard_id);
-            if room.is_empty() {
-                local.room_shards.remove(room_id);
             }
         }
     }
@@ -590,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_room_ids_in_different_projects_do_not_share_placement_or_presence() {
+    fn identical_room_ids_in_different_projects_do_not_share_presence() {
         let mut registry = RoomRegistry::new();
         let first = ProjectRoomKey::fixture(room_id("stage"));
         let second = ProjectRoomKey {
@@ -601,14 +499,11 @@ mod tests {
         let participant = name;
         let connection = connection_id(1);
         let shard = ShardId::new(0);
-        registry.reserve_partition(first, participant, connection, shard, 0);
-        assert!(!registry.partition_reserved(second, participant, connection, shard, 0));
         registry
             .commit_candidate(
                 participant,
                 first,
                 shard,
-                0,
                 transport(0, 1),
                 connection,
                 SignalingProtocol::State,
@@ -620,7 +515,6 @@ mod tests {
         );
         assert!(registry.local_participant_ids_in_room(&second).is_empty());
         assert_eq!(registry.room_catalog_version(second), 0);
-        assert!(registry.get_room_shard(&second).is_none());
         assert!(
             registry
                 .get_endpoint(EndpointKey {
@@ -643,7 +537,6 @@ mod tests {
                 participant,
                 second,
                 ShardId::new(1),
-                0,
                 transport(1, 1),
                 connection,
                 SignalingProtocol::State,
@@ -786,7 +679,6 @@ mod tests {
 
         reg.add_participant(pid, rid, ShardId::new(0), None);
 
-        reg.get_room_shard(&ProjectRoomKey::fixture(rid)).unwrap();
         let meta = reg.get_participant(&pid).expect("participant should exist");
         assert_eq!(meta.scope.room, Some(rid));
         assert_eq!(meta.shard_id, ShardId::new(0));
@@ -802,8 +694,11 @@ mod tests {
         reg.add_participant(pid1, rid, ShardId::new(0), None);
         reg.add_participant(pid2, rid, ShardId::new(1), None);
 
-        let room = reg.get_room_shard(&ProjectRoomKey::fixture(rid)).unwrap();
-        assert_eq!(room.participant_count(), 2);
+        assert_eq!(
+            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid))
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -818,14 +713,12 @@ mod tests {
         reg.add_participant(pid, new_room, ShardId::new(1), None);
 
         assert!(
-            reg.get_room_shard(&ProjectRoomKey::fixture(old_room))
-                .is_none()
+            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(old_room))
+                .is_empty()
         );
         assert_eq!(
-            reg.get_room_shard(&ProjectRoomKey::fixture(new_room))
-                .unwrap()
-                .participant_count(),
-            1
+            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(new_room)),
+            vec![pid]
         );
         let meta = reg.get_participant(&pid).unwrap();
         assert_eq!(meta.scope.room, Some(new_room));
@@ -860,7 +753,7 @@ mod tests {
         reg.add_participant(pid, rid, ShardId::new(0), None);
         reg.remove_participant(&pid);
 
-        assert!(reg.get_room_shard(&ProjectRoomKey::fixture(rid)).is_none());
+        assert_eq!(reg.room_catalog_version(ProjectRoomKey::fixture(rid)), 0);
     }
 
     #[test]
@@ -875,12 +768,9 @@ mod tests {
 
         reg.add_participant(pid2, rid, ShardId::new(1), None);
 
-        reg.get_room_shard(&ProjectRoomKey::fixture(rid)).unwrap();
         assert_eq!(
-            reg.get_room_shard(&ProjectRoomKey::fixture(rid))
-                .unwrap()
-                .participant_count(),
-            1
+            reg.local_participant_ids_in_room(&ProjectRoomKey::fixture(rid)),
+            vec![pid2]
         );
     }
 
@@ -907,8 +797,8 @@ mod tests {
         reg.add_participant(pid1, rid1, ShardId::new(0), None);
         reg.add_participant(pid2, rid2, ShardId::new(1), None);
         reg.remove_participant(&pid1);
-        assert!(reg.get_room_shard(&ProjectRoomKey::fixture(rid1)).is_none());
-        assert!(reg.get_room_shard(&ProjectRoomKey::fixture(rid2)).is_some());
+        assert_eq!(reg.room_catalog_version(ProjectRoomKey::fixture(rid1)), 0);
+        assert_ne!(reg.room_catalog_version(ProjectRoomKey::fixture(rid2)), 0);
     }
 
     #[test]
@@ -921,7 +811,6 @@ mod tests {
             participant,
             ProjectRoomKey::fixture(room),
             ShardId::new(0),
-            0,
             transport(0, 1),
             current,
             SignalingProtocol::State,
@@ -951,7 +840,6 @@ mod tests {
             participant,
             ProjectRoomKey::fixture(room),
             ShardId::new(0),
-            0,
             transport(0, 1),
             current,
             SignalingProtocol::State,
@@ -964,7 +852,6 @@ mod tests {
                 participant,
                 ProjectRoomKey::fixture(room),
                 ShardId::new(0),
-                0,
                 transport(0, 2),
                 failed,
                 SignalingProtocol::State,
@@ -993,7 +880,6 @@ mod tests {
                 participant,
                 room,
                 ShardId::new(0),
-                0,
                 transport(0, epoch),
                 claim,
                 SignalingProtocol::State,
@@ -1026,7 +912,6 @@ mod tests {
             participant,
             ProjectRoomKey::fixture(room),
             ShardId::new(0),
-            0,
             transport(0, 2),
             newer,
             SignalingProtocol::State,
@@ -1037,7 +922,6 @@ mod tests {
                 participant,
                 ProjectRoomKey::fixture(room),
                 ShardId::new(0),
-                0,
                 transport(0, 1),
                 older,
                 SignalingProtocol::State,
@@ -1067,7 +951,6 @@ mod tests {
             participant,
             ProjectRoomKey::fixture(room),
             ShardId::new(0),
-            0,
             transport(0, 1),
             old,
             SignalingProtocol::State,
@@ -1077,7 +960,6 @@ mod tests {
             participant,
             ProjectRoomKey::fixture(room),
             ShardId::new(0),
-            0,
             transport(0, 2),
             current,
             SignalingProtocol::State,
@@ -1112,7 +994,6 @@ mod tests {
                 participant,
                 ProjectRoomKey::fixture(room),
                 ShardId::new(0),
-                0,
                 transport(0, 1),
                 connection_id(1),
                 SignalingProtocol::State,

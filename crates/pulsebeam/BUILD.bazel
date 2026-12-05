@@ -490,17 +490,10 @@ verus_proof_test(
     source = "src/control/controller/capacity.rs",
 )
 
-verus_proof_test(
-    name = "partition_hold_capacity",
-    main = "qa/admission/partition_hold_contract.py",
-    source = "src/control/room/holds.rs",
-)
-
 test_suite(
     name = "node_capacity_proof",
     tests = [
         ":node_connection_capacity",
-        ":partition_hold_capacity",
         ":unit_tests",
         "//crates/pulsebeam-simulator:node_capacity_replay",
     ],

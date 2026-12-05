@@ -129,6 +129,7 @@ impl RtcLink {
     pub(super) fn register(
         registrar: &RunnableRegistrar,
         worker: usize,
+        reserved: &mut Option<pulsebeam_runtime::rt::ResidentReservation>,
         who: ParticipantBinding,
         clock: Option<Snapshot>,
         output: mailbox::Sender<RtcMessage>,
@@ -140,8 +141,19 @@ impl RtcLink {
         let (writes, write_results) = mailbox::bounded(NonZeroUsize::MIN);
         let (recycle, return_path) = mailbox::bounded(NonZeroUsize::MIN);
         let stop = CancellationToken::new();
+        if reserved
+            .as_ref()
+            .is_some_and(|slot| slot.worker() != worker)
+        {
+            return Err(io::Error::other(
+                "RTC reservation targets a different worker",
+            ));
+        }
+        if reserved.is_none() {
+            *reserved = Some(registrar.reserve(worker)?);
+        }
         let (registration, (authority, writers)) =
-            registrar.try_register_on_prepared_with_output(worker, || {
+            registrar.try_register_reserved(reserved, || {
                 let (connection, authority) = take()
                     .ok_or_else(|| io::Error::other("inline RTC connection no longer present"))?;
                 let writers = connection.tcp_writers();

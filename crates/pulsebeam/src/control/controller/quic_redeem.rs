@@ -22,6 +22,7 @@ use crate::{
     },
     entity::ConnectionScope,
     id::ShardId,
+    quic_routes::BootstrapId,
     shard::worker::ShardCommand,
 };
 
@@ -30,6 +31,7 @@ pub(crate) type Reply = oneshot::Sender<Result<creation::Delivery, Denial>>;
 pub(crate) struct Command {
     pub shard: ShardId,
     pub association: NonZeroU64,
+    pub bootstrap: BootstrapId,
     pub body: Vec<u8>,
     pub reply: Reply,
 }
@@ -54,7 +56,6 @@ pub(super) fn denial(error: &OwnedAdmissionError) -> Denial {
 pub(super) struct Redeem<'a> {
     pub(super) target: quic_placement::Target,
     pub(super) connection: ConnectionId,
-    pub(super) partition: Option<usize>,
     pub(super) lease: AuthorizationLease,
     pub(super) proof: ownership::Proof,
     pub(super) sequence: NonZeroU64,
@@ -68,6 +69,7 @@ impl ControllerActor {
         let Command {
             shard,
             association,
+            bootstrap,
             body,
             reply,
         } = command;
@@ -78,7 +80,7 @@ impl ControllerActor {
             let _ = reply.send(Err(Denial::Capacity));
             return;
         };
-        let result = self.begin_quic_redeem(shard, association, &body, wall_now);
+        let result = self.begin_quic_redeem(shard, association, bootstrap, &body, wall_now);
         match result {
             Ok(OwnedPreparation::Start(_, pending)) => {
                 self.start_materialization(RequiredAction::Materialize {
@@ -100,6 +102,7 @@ impl ControllerActor {
         &mut self,
         shard: ShardId,
         association: NonZeroU64,
+        bootstrap: BootstrapId,
         body: &[u8],
         wall_now: SystemTime,
     ) -> Result<OwnedPreparation, Denial> {
@@ -107,14 +110,13 @@ impl ControllerActor {
         let Redeem {
             target,
             connection,
-            partition,
             lease,
             proof,
             sequence,
             binding,
             successor_receipt,
             directional_video_dd,
-        } = self.preflight_quic_redeem(shard, body, wall_now, now)?;
+        } = self.preflight_quic_redeem(bootstrap, body, wall_now, now)?;
         let state = ParticipantState {
             selection: Selection::Native,
             room_id: target.scope.room,
@@ -162,16 +164,16 @@ impl ControllerActor {
                     .map_err(|_| ControllerError::AuthorizationRejected)?;
                 let _ = actor
                     .quic_placements
-                    .take(proof)
+                    .take(proof, bootstrap)
                     .ok_or(ControllerError::ServiceUnavailable)?;
                 let transport = actor.core.reserve_transport(shard, now);
                 let (ack_tx, ack_rx) = oneshot::channel();
                 Ok(PendingMaterialization {
                     native: Some(native),
                     shard,
-                    partition_index: partition,
                     command: Some(ShardCommand::MaterializeQuic {
                         association,
+                        bootstrap,
                         connection,
                         participant: target.participant,
                         transport,
@@ -202,7 +204,7 @@ impl ControllerActor {
 
     pub(super) fn preflight_quic_redeem<'a>(
         &self,
-        shard: ShardId,
+        bootstrap: BootstrapId,
         body: &'a [u8],
         wall_now: SystemTime,
         now: Instant,
@@ -229,11 +231,10 @@ impl ControllerActor {
                 room,
             },
             participant: authorization.participant_id,
-            shard,
         };
         let placement = self
             .quic_placements
-            .get(proof, target, &self.core.registry, now)
+            .get(proof, target, bootstrap, now)
             .ok_or(Denial::Placement)?;
         if placement.successor.as_deref() != admit.successor {
             return Err(Denial::Placement);
@@ -245,7 +246,6 @@ impl ControllerActor {
         Ok(Redeem {
             target,
             connection: placement.connection,
-            partition: placement.partition,
             lease,
             proof,
             sequence: admit.attempt,

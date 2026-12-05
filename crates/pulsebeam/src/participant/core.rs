@@ -125,6 +125,7 @@ pub enum DisconnectReason {
 }
 
 pub struct ConnectionConfig {
+    pub(crate) residence: Option<pulsebeam_runtime::rt::ResidentReservation>,
     pub scope: entity::ConnectionScope,
     pub participant_id: entity::ParticipantId,
     pub connection_id: entity::ConnectionId,
@@ -2811,25 +2812,22 @@ mod rtc_clock_tests {
                 };
                 let offered = rtc.session.offered_media.clone();
                 let room_id = entity::RoomId::new("sdp-bootstrap").unwrap();
-                let config = crate::control::core::ControllerCore::with_placement(
-                    16,
-                    crate::control::core::RoomPartitionPlacement::Balanced,
-                )
-                .prepare_participant(
-                    rtc,
-                    resources,
-                    crate::control::controller::ParticipantState {
-                        room_id: Some(room_id),
-                        participant_id: crate::entity::fixture_participant_id(),
-                        connection_id,
-                        old_connection_id: None,
-                        authorization: None,
-                        selection: crate::control::sdp::Selection::Native,
-                        profile,
-                        rtp_capabilities: None,
-                    },
-                    entity::ProjectRoomKey::fixture(room_id).into(),
-                );
+                let config = crate::control::core::ControllerCore::with_shards(1)
+                    .prepare_participant(
+                        rtc,
+                        resources,
+                        crate::control::controller::ParticipantState {
+                            room_id: Some(room_id),
+                            participant_id: crate::entity::fixture_participant_id(),
+                            connection_id,
+                            old_connection_id: None,
+                            authorization: None,
+                            selection: crate::control::sdp::Selection::Native,
+                            profile,
+                            rtp_capabilities: None,
+                        },
+                        entity::ProjectRoomKey::fixture(room_id).into(),
+                    );
                 assert_eq!(config.rtc.session.offered_media, offered);
                 assert_eq!(
                     config.resources.media_sections().len(),
@@ -2901,6 +2899,7 @@ mod rtc_clock_tests {
                 invalid.get_mut(20..).unwrap().fill(0);
                 let mut participant = Connection::fixture(
                     ConnectionConfig {
+                        residence: None,
                         scope: crate::entity::ProjectRoomKey::fixture(
                             entity::RoomId::new("route-proof").unwrap(),
                         )
@@ -3024,6 +3023,7 @@ mod rtc_clock_tests {
                     NodeTransportAddress::new(crate::route::TransportRoute::new(shard, index), 1);
                 let connection = Connection::new(
                     ConnectionConfig {
+                        residence: None,
                         scope: crate::entity::ProjectRoomKey::fixture(
                             entity::RoomId::new("rtc-move").unwrap(),
                         )
@@ -3139,6 +3139,7 @@ mod rtc_clock_tests {
         resources.native_handoff = Some(endpoint);
         let mut participant = Connection::fixture(
             ConnectionConfig {
+                residence: None,
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("native-overflow").unwrap(),
                 )
@@ -3176,6 +3177,7 @@ mod rtc_clock_tests {
         let (connection_id, _controller, _ready) = execution_handoff(&mut resources);
         let mut participant = Connection::fixture(
             ConnectionConfig {
+                residence: None,
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("grant-proof").unwrap(),
                 )
@@ -3375,6 +3377,7 @@ mod upstream_route_table_tests {
         let connection_id = entity::ConnectionId::new();
         let mut connection = Connection::fixture(
             ConnectionConfig {
+                residence: None,
                 scope: crate::entity::ProjectRoomKey::fixture(
                     entity::RoomId::new("late-rid").unwrap(),
                 )

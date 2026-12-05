@@ -39,10 +39,6 @@ pub(super) fn start(
             now,
         )
         .unwrap();
-    actor
-        .core
-        .registry
-        .reserve_partition(room, participant, connection, shard, 0);
     let (ack, received) = oneshot::channel();
     let (reply, response) = oneshot::channel();
     let profile = SignalingProtocol::Whip;
@@ -50,7 +46,6 @@ pub(super) fn start(
         pending: PendingMaterialization {
             native: None,
             shard,
-            partition_index: Some(0),
             command: Some(ShardCommand::MaterializeParticipant {
                 transport,
                 ingress_key: actor.core.ice_ingress_key(crate::ice_aliases::Target {
@@ -58,6 +53,7 @@ pub(super) fn start(
                     connection,
                 }),
                 config: Box::new(crate::participant::ConnectionConfig {
+                    residence: None,
                     scope: room.into(),
                     participant_id: participant,
                     connection_id: connection,

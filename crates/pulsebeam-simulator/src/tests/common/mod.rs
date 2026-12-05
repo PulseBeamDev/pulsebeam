@@ -112,14 +112,7 @@ pub fn unspecified_addr(ip: IpAddr, port: u16) -> SocketAddr {
 
 const RTC_PORT: u16 = 3478;
 
-/// Configure an SFU node for the simulation.
-///
-/// `shards` above one also sets `room_partition_size(1)` and `round_robin_rooms()`.
-/// Both halves matter: extra shards make `hash(peer_addr)` and `hash(room_id)`
-/// disagree, which is the cross-shard TCP egress case, but only the local partition index puts a
-/// room's *participants* on different shards. Without it a room of fewer than
-/// sixteen is co-located and its media never leaves a core, so none of the
-/// route, envelope or reverse-lane machinery is reached.
+/// Configure an SFU node with the requested number of execution workers.
 pub fn sfu_node_builder(
     ip: IpAddr,
     rng: pulsebeam_runtime::rand::Rng,
@@ -129,7 +122,7 @@ pub fn sfu_node_builder(
     let local_addr = unspecified_addr(ip, RTC_PORT);
     let http_api_addr = unspecified_addr(ip, 7070);
 
-    let mut builder = pulsebeam::node::NodeBuilder::new()
+    pulsebeam::node::NodeBuilder::new()
         .data_threads(shards)
         .local_addr(local_addr)
         .external_addrs(vec![external_addr])
@@ -147,11 +140,7 @@ pub fn sfu_node_builder(
             .expect("development registry is valid"),
         )
         .with_current_runtime()
-        .sim_utc_clock(crate::sim_unix_nanos);
-    if shards > 1 {
-        builder = builder.room_partition_size(1).round_robin_rooms();
-    }
-    builder
+        .sim_utc_clock(crate::sim_unix_nanos)
 }
 
 /// Run a Turmoil simulation run with a real-time timeout.

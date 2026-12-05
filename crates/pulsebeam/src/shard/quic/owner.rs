@@ -87,7 +87,12 @@ impl Link {
             mailbox::bounded(NonZeroUsize::MIN).0,
             mailbox::bounded(NonZeroUsize::MIN).0,
             Vec::new(),
-            AssociationBinding::new(crate::id::ShardId::new(0), std::num::NonZeroU64::MIN).unwrap(),
+            AssociationBinding::new(
+                crate::id::ShardId::new(0),
+                std::num::NonZeroU64::MIN,
+                crate::quic_routes::BootstrapId::new(std::num::NonZeroU64::MIN),
+            )
+            .unwrap(),
         );
         link.identity = Some(identity);
         link.pre_admission = false;

@@ -488,6 +488,7 @@ fn endpoint_pair_at(
         .unwrap();
     let connection_id = entity::ConnectionId::new();
     let config = ConnectionConfig {
+        residence: None,
         scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
             .into(),
         participant_id,
@@ -2880,6 +2881,7 @@ impl NativePublisherUdp {
         let (connection, native) = stock.into_native_media_endpoint();
         let remote = bind_fixture_udp(native.remote, cap).await;
         let config = ConnectionConfig {
+            residence: None,
             scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
                 .into(),
             participant_id: entity::ParticipantId::new("native-publisher").unwrap(),
@@ -3145,6 +3147,7 @@ impl NativeParticipantUdp {
             (config, Some(peer))
         };
         let receiver_config = ConnectionConfig {
+            residence: None,
             scope: entity::ProjectRoomKey::fixture(entity::RoomId::new("fabric-shadow").unwrap())
                 .into(),
             participant_id: entity::ParticipantId::new("native-receiver").unwrap(),

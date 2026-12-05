@@ -20,6 +20,15 @@ const STRIPES: usize = 256;
 const ENTRIES_PER_STRIPE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BootstrapId(NonZeroU64);
+
+impl BootstrapId {
+    pub(crate) const fn new(serial: NonZeroU64) -> Self {
+        Self(serial)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AssociationTarget {
     pub key: IngressKey,
     pub incarnation: NonZeroU64,
@@ -33,6 +42,7 @@ pub(crate) struct AssociationTarget {
 pub(crate) struct AssociationBinding {
     ingress: std::sync::Arc<PreparedIngress>,
     incarnation: NonZeroU64,
+    bootstrap: BootstrapId,
 }
 
 #[allow(
@@ -40,11 +50,20 @@ pub(crate) struct AssociationBinding {
     reason = "alias publication clones only on the control path"
 )]
 impl AssociationBinding {
-    pub(crate) fn new(shard: ShardId, incarnation: NonZeroU64) -> Option<Self> {
+    pub(crate) fn new(
+        shard: ShardId,
+        incarnation: NonZeroU64,
+        bootstrap: BootstrapId,
+    ) -> Option<Self> {
         Some(Self {
             ingress: std::sync::Arc::new(PreparedIngress::new(shard.index())?),
             incarnation,
+            bootstrap,
         })
+    }
+
+    pub(crate) fn bootstrap(&self) -> BootstrapId {
+        self.bootstrap
     }
 
     pub(crate) fn target(&self) -> AssociationTarget {
@@ -64,6 +83,7 @@ pub(crate) enum Target {
     Placement {
         cid: PlacementCid,
         shard: ShardId,
+        bootstrap: BootstrapId,
         expires: Instant,
     },
     Live {
@@ -108,9 +128,15 @@ impl Key {
 
 #[derive(Clone)]
 enum Entry {
-    Placement { shard: ShardId, expires: Instant },
+    Placement {
+        shard: ShardId,
+        bootstrap: BootstrapId,
+        expires: Instant,
+    },
     Live(AssociationBinding),
-    Retired { expires: Instant },
+    Retired {
+        expires: Instant,
+    },
 }
 
 impl Entry {
@@ -181,13 +207,19 @@ impl QuicRoutes {
         let cid = dest.cid.try_into().ok().or_else(retry_hint)?;
         let key = Key::Placement(cid);
         let stripe = self.0.get(key.stripe())?.load();
-        let Entry::Placement { shard, expires } = *stripe.get(&key)? else {
+        let Entry::Placement {
+            shard,
+            bootstrap,
+            expires,
+        } = *stripe.get(&key)?
+        else {
             return None;
         };
         (now < expires).then_some(Routed {
             target: Target::Placement {
                 cid,
                 shard,
+                bootstrap,
                 expires,
             },
             shard,
@@ -198,14 +230,34 @@ impl QuicRoutes {
         &self,
         cid: PlacementCid,
         shard: ShardId,
+        bootstrap: BootstrapId,
         expires: Instant,
         now: Instant,
     ) -> bool {
         self.insert(
             Key::Placement(cid),
-            Entry::Placement { shard, expires },
+            Entry::Placement {
+                shard,
+                bootstrap,
+                expires,
+            },
             now,
         )
+    }
+
+    pub(crate) fn withdraw_placement(&self, cid: PlacementCid, bootstrap: BootstrapId) {
+        let key = Key::Placement(cid);
+        let Some(stripe) = self.0.get(key.stripe()) else {
+            return;
+        };
+        stripe.rcu(|current| {
+            if !matches!(current.get(&key), Some(Entry::Placement { bootstrap: active, .. }) if *active == bootstrap) {
+                return current.clone();
+            }
+            let mut next = (**current).clone();
+            next.remove(&key);
+            std::sync::Arc::new(next)
+        });
     }
 
     pub(crate) fn insert_live(
@@ -275,8 +327,9 @@ mod tests {
         let routes = QuicRoutes::new();
         let now = Instant::now();
         let shard = ShardId::new(0);
-        let installed = AssociationBinding::new(shard, NonZeroU64::MIN).unwrap();
-        let successor = AssociationBinding::new(shard, NonZeroU64::MIN).unwrap();
+        let bootstrap = BootstrapId::new(NonZeroU64::MIN);
+        let installed = AssociationBinding::new(shard, NonZeroU64::MIN, bootstrap).unwrap();
+        let successor = AssociationBinding::new(shard, NonZeroU64::MIN, bootstrap).unwrap();
         let owner = installed.target();
         let unrelated = successor.target();
         assert_ne!(owner, unrelated);
@@ -286,6 +339,7 @@ mod tests {
         assert!(routes.insert_placement(
             placement,
             shard,
+            bootstrap,
             now + dispatch::RETRY_TOKEN_LIFETIME,
             now
         ));

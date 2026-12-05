@@ -6,6 +6,7 @@ use crate::participant::event::test_utils::MockParticipantSink;
 fn unowned_topic_channels_cannot_create_routes() {
     let mut connection = Connection::fixture(
         ConnectionConfig {
+            residence: None,
             scope: crate::entity::ProjectRoomKey::fixture(entity::RoomId::new("topics").unwrap())
                 .into(),
             participant_id: crate::entity::fixture_participant_id(),

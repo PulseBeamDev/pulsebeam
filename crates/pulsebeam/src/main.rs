@@ -562,6 +562,19 @@ mod tests {
     }
 
     #[test]
+    fn room_placement_flags_are_not_accepted() {
+        for args in [
+            &["pulsebeam", "--room-partition-size", "16"][..],
+            &["pulsebeam", "--round-robin-rooms"][..],
+        ] {
+            assert_eq!(
+                Args::try_parse_from(args).unwrap_err().kind(),
+                clap::error::ErrorKind::UnknownArgument
+            );
+        }
+    }
+
+    #[test]
     fn media_clock_policy_and_unsmeared_attestation_are_explicit() {
         let default = Args::try_parse_from(["pulsebeam"]).unwrap();
         assert_eq!(
