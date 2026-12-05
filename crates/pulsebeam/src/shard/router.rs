@@ -5191,9 +5191,9 @@ impl ShardRuntime {
         } else {
             local
                 .pending
-                .retain(|(expires, held)| now < *expires && held.dedup() != packet.dedup());
+                .retain(|(expires, held)| now < *expires && *held != packet);
             if local.pending.len() < crate::track::MAX_SIMULCAST_LAYERS
-                && let Some(expires) = now.checked_add(packet.dedup().window())
+                && let Some(expires) = now.checked_add(crate::track::KEYFRAME_DEBOUNCE)
             {
                 local.pending.push((expires, packet));
             }
@@ -5824,7 +5824,7 @@ mod tests {
         );
         runtime.update_local_feedback(&wait(source, attempt));
         let packet = ReversePacket::keyframe(None, crate::media::KeyframeRequestKind::Pli);
-        runtime.route_reverse(track, packet.clone(), now);
+        runtime.route_reverse(track, packet, now);
         runtime.route_reverse(track, packet, now);
 
         runtime.update_local_feedback(&wait(source, stale));

@@ -7512,7 +7512,7 @@ impl ShardExecution {
         if !self
             .runtime
             .routes
-            .accept_reverse(address, packet.dedup(), now)
+            .accept_reverse(address, packet, now)
         {
             return;
         }

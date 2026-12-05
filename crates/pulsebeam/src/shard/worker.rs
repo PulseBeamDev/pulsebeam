@@ -198,11 +198,8 @@ pub(crate) enum ShardCommand {
     },
 }
 
-/// Everything one shard sends another: the data plane.
-///
-/// Best-effort by construction. Cross-node this becomes a UDP datagram, so
-/// nothing that must not be dropped is representable here — topology travels
-/// the control plane ([`ShardCommand`] / [`ShardEvent`]) and never this way.
+/// Local delivery from Fabric WAN ingress or a publisher feedback route.
+/// This is not a peer wire format.
 #[allow(
     clippy::large_enum_variant,
     reason = "typed shard work retains owned payloads for core-local processing"

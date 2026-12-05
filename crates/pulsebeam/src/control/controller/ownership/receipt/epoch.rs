@@ -124,7 +124,7 @@ impl Trust {
         {
             return Err(Error::Invalid);
         }
-        if self.peers.len() >= crate::cluster::MAX_ACTIVE_PEER_LANES {
+        if self.peers.len() >= crate::control::MAX_ACTIVE_PEER_LANES {
             return Err(Error::NoAuthority);
         }
         self.peers.insert(

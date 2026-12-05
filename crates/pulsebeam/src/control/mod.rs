@@ -21,6 +21,8 @@ pub mod steering;
 pub(crate) mod topology;
 pub mod ufrag;
 
+const MAX_ACTIVE_PEER_LANES: usize = 64;
+
 pub(super) const MAX_NATIVE_SDP_BYTES: usize = 131_072;
 
 pub use negotiator::MAX_SEND_AUDIO_SLOTS;

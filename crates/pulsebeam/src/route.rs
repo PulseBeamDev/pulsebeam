@@ -1,4 +1,4 @@
-//! Compiled routes and the wire envelope that addresses them.
+//! Exact node-local delivery routes.
 //!
 //! A route id's slot is allocated by the *destination*, because it indexes
 //! that destination's table — but the id also carries which shard that
@@ -20,7 +20,7 @@
 use pulsebeam_runtime::time::{Duration, Instant};
 use std::collections::{HashMap, VecDeque};
 
-use crate::id::ShardId;
+use crate::{id::ShardId, participant::reverse::ReversePacket};
 
 pub mod fabric;
 
@@ -463,7 +463,7 @@ pub(crate) struct RouteRuntime {
 
 #[derive(Debug, Clone, Copy)]
 struct ReverseDedupEntry {
-    key: [u8; 32],
+    request: ReversePacket,
     expires_at: Instant,
 }
 
@@ -601,7 +601,7 @@ impl RouteRuntime {
     pub(crate) fn accept_reverse(
         &mut self,
         address: NodeRouteAddress,
-        dedup: crate::participant::reverse::ReverseDedup,
+        request: ReversePacket,
         now: Instant,
     ) -> bool {
         // Feedback can arrive after retirement or slot reuse during reconnection.
@@ -622,17 +622,14 @@ impl RouteRuntime {
         };
         let cache = cache_slot.get_or_insert_with(VecDeque::new);
         cache.retain(|entry| entry.expires_at > now);
-        if cache.iter().any(|entry| entry.key == dedup.key()) {
+        if cache.iter().any(|entry| entry.request == request) {
             return false;
         }
         if cache.len() >= REVERSE_DEDUP_CAPACITY {
             let _ = cache.pop_front();
         }
-        let expires_at = now.checked_add(dedup.window()).unwrap_or(now);
-        cache.push_back(ReverseDedupEntry {
-            key: dedup.key(),
-            expires_at,
-        });
+        let expires_at = now.checked_add(crate::track::KEYFRAME_DEBOUNCE).unwrap_or(now);
+        cache.push_back(ReverseDedupEntry { request, expires_at });
         true
     }
 
@@ -878,11 +875,21 @@ mod tests {
         );
         let now = Instant::now();
 
-        assert!(runtime.accept_reverse(route, packet.dedup(), now));
-        assert!(!runtime.accept_reverse(route, packet.dedup(), now));
+        assert!(runtime.accept_reverse(route, packet, now));
+        assert!(!runtime.accept_reverse(route, packet, now));
+        let fir = ReversePacket::keyframe(packet.encoding, crate::media::KeyframeRequestKind::Fir);
+        assert!(runtime.accept_reverse(route, fir, now));
+        for ssrc in [0, u32::MAX] {
+            let encoded = ReversePacket::keyframe(
+                crate::track::SourceEncoding::Ssrc(ssrc.into()),
+                packet.kind,
+            );
+            assert!(runtime.accept_reverse(route, encoded, now));
+            assert!(!runtime.accept_reverse(route, encoded, now));
+        }
         pulsebeam_runtime::time::advance(crate::track::KEYFRAME_DEBOUNCE + Duration::from_nanos(1))
             .await;
-        assert!(runtime.accept_reverse(route, packet.dedup(), Instant::now()));
+        assert!(runtime.accept_reverse(route, packet, Instant::now()));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -899,16 +906,16 @@ mod tests {
         );
         let now = Instant::now();
 
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
+        assert!(!runtime.accept_reverse(old, packet, now));
         runtime.install_action(old, action);
-        assert!(runtime.accept_reverse(old, packet.dedup(), now));
+        assert!(runtime.accept_reverse(old, packet, now));
         assert!(runtime.retire(old));
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
+        assert!(!runtime.accept_reverse(old, packet, now));
 
         runtime.install_action(replacement, action);
-        assert!(!runtime.accept_reverse(old, packet.dedup(), now));
-        assert!(runtime.accept_reverse(replacement, packet.dedup(), now));
-        assert!(!runtime.accept_reverse(replacement, packet.dedup(), now));
+        assert!(!runtime.accept_reverse(old, packet, now));
+        assert!(runtime.accept_reverse(replacement, packet, now));
+        assert!(!runtime.accept_reverse(replacement, packet, now));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -926,7 +933,7 @@ mod tests {
             None,
             crate::media::KeyframeRequestKind::Pli,
         );
-        runtime.accept_reverse(route, packet.dedup(), Instant::now());
+        runtime.accept_reverse(route, packet, Instant::now());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]

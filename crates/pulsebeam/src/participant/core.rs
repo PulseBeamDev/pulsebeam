@@ -33,7 +33,7 @@ use crate::participant::event::{
     DataPublisherInput, ParticipantSink, PublisherInput, PublisherInputKind,
 };
 use crate::participant::media_authority::{MediaAuthority, MediaGrant, OutputLifetime};
-use crate::participant::reverse::{ReverseInput, ReversePacket};
+use crate::participant::reverse::ReversePacket;
 use crate::route::NodeTransportAddress;
 use crate::shard::router::{FabricLocalBranch, FabricSourceHandle};
 
@@ -752,21 +752,11 @@ impl Connection {
     }
 
     fn on_reverse(&mut self, stream: TrackHandle, packet: ReversePacket) {
-        match packet.decode() {
-            Some(ReverseInput::Keyframe { encoding, kind }) => {
-                let Some(publication_id) = self.upstream.track_for_fanout(stream) else {
-                    debug_assert!(
-                        false,
-                        "a reverse keyframe route must name a published track"
-                    );
-                    return;
-                };
-                self.enqueue_remote_keyframe((publication_id, encoding), kind);
-            }
-            None => {
-                debug_assert!(false, "reverse route carried an invalid endpoint envelope");
-            }
-        }
+        let Some(publication_id) = self.upstream.track_for_fanout(stream) else {
+            debug_assert!(false, "a reverse keyframe route must name a published track");
+            return;
+        };
+        self.enqueue_remote_keyframe((publication_id, packet.encoding), packet.kind);
     }
 
     fn enqueue_remote_keyframe(&mut self, stream_id: StreamId, kind: KeyframeRequestKind) {

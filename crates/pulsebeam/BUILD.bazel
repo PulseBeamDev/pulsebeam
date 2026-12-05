@@ -13,6 +13,9 @@ exports_files(["Cargo.toml"])
 exports_files(
     [
         "src/ice_tcp.rs",
+        "src/link/mod.rs",
+        "src/link/wan_host.rs",
+        "src/node.rs",
         "src/route/fabric.rs",
         "src/shard/core.rs",
         "src/shard/quic/receivers.rs",
@@ -199,8 +202,10 @@ test_suite(
         srcs = ["qa/catalog/catalog_owner_contract.py"],
         main = "qa/catalog/catalog_owner_contract.py",
         size = "small",
-        args = [suite, "$(rootpath :unit_tests)"],
-        data = [":unit_tests"],
+        args = [suite, "$(rootpath :unit_tests)"] + (
+            ["--topology", "$(rootpath //crates/pulsebeam-fabric:regional_tests)"] if suite == "cut" else []
+        ),
+        data = [":unit_tests"] + (["//crates/pulsebeam-fabric:regional_tests"] if suite == "cut" else []),
         target_compatible_with = ["@platforms//os:linux"],
     )
     for suite in ["cut", "cursor"]

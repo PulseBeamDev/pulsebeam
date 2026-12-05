@@ -318,7 +318,7 @@ impl Links {
         commands: Commands,
         carriage: Carriage,
     ) -> Result<(), BindError> {
-        if self.wan.len() >= crate::cluster::MAX_ACTIVE_PEER_LANES
+        if self.wan.len() >= crate::control::MAX_ACTIVE_PEER_LANES
             || self.wan.contains_key(&commands.peer())
         {
             return Err(BindError::Capacity);

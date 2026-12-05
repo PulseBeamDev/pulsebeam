@@ -3999,7 +3999,7 @@ mod slot_switch_tests {
             assert_eq!(sink.reverse_requests, [fanout, fanout, fanout]);
             for packet in sink.reverse_packets {
                 assert!(
-                    matches!(packet.decode(), Some(crate::participant::reverse::ReverseInput::Keyframe { encoding, kind: crate::media::KeyframeRequestKind::Pli }) if encoding == high.encoding)
+                    packet.encoding == high.encoding && packet.kind == crate::media::KeyframeRequestKind::Pli
                 );
             }
 

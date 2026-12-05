@@ -10701,6 +10701,7 @@ mod replacement_tests {
         successor.network.publisher_handoffs.complete_write(result);
         let trust = actor.network.receipt_trust.take();
         drop(actor);
+        drop(actor_fabric);
         assert_eq!(committed.await.unwrap()["status"], "outcome_unknown");
         let mut restarted_fabric = fixture_fabric(1);
         let mut actor = self::actor(&mut restarted_fabric);
@@ -10864,6 +10865,7 @@ mod replacement_tests {
         );
         assert!(image(&actor).is_none());
         drop(actor);
+        drop(restarted_fabric);
         let store = Store::open(directory.path()).unwrap();
         assert!(store.current(handoff.scope).unwrap() == Some(handoff));
         assert!(store.pending().is_none());
@@ -10929,6 +10931,7 @@ mod replacement_tests {
             Err(OwnedAdmissionError::Request(ControllerError::Superseded))
         ));
         drop(successor);
+        drop(successor_fabric);
         let fences = Store::load_fences(successor_dir.path()).unwrap();
         assert!(fences.allows(handoff.scope, target));
         assert!(!fences.allows(
