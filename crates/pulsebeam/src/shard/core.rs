@@ -6,7 +6,6 @@ use slotmap::SecondaryMap;
 use std::collections::{BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 
-use crate::clock::WallAnchor;
 use crate::route::NodeTransportAddress;
 #[cfg(test)]
 use crate::route::fabric::local::OwnedPacket;
@@ -14,6 +13,7 @@ use crate::route::fabric::local::OwnedPacket;
 use crate::route::fabric::local::PacketView;
 use crate::route::fabric::local::{Emission, Offers, Rejection};
 use crate::shard::events::{ParticipantBindingEvent, ParticipantEvent, ParticipantLifecycleEvent};
+use crate::{clock::WallAnchor, native_quic::fabric::ReaderGrant};
 use crate::{
     keys::ParticipantHandle,
     participant::{
@@ -28,7 +28,10 @@ use crate::{
         dirty::DirtyTracker,
         events::EventPipeline,
         participants::{ParticipantRegistry, RegisteredDataReceiver},
-        router::{FabricLocalBranch, FabricSourceHandle, PeerMediaRefresh, ShardRuntime},
+        router::{
+            FabricDataReceipt, FabricLocalBranch, FabricOutputAuthority, FabricRtpReceipt,
+            FabricSourceHandle, PeerMediaRefresh, ShardRuntime,
+        },
         updates::ShardUpdateApplication,
     },
 };
@@ -85,6 +88,27 @@ enum PublisherLookupResult {
 pub(crate) struct ShardCore {
     execution: ShardExecution,
     updates: ShardUpdateApplication,
+}
+
+pub(super) struct QuicRead<R> {
+    pub(super) route: FabricOutputAuthority,
+    expires: Instant,
+    receipt: R,
+}
+
+impl<R> QuicRead<R> {
+    pub(super) fn is_live(&self, now: Instant) -> bool {
+        now < self.expires && self.route.is_live()
+    }
+}
+
+pub(super) struct QuicDataReceipt {
+    fabric: FabricDataReceipt,
+    receiver: ParticipantHandle,
+    lease: Option<data_fabric::SubscriberLease>,
+    had_repair: bool,
+    #[cfg(feature = "sim")]
+    repaired: Option<pulsebeam_proto::data_record::FragmentIdentity>,
 }
 
 #[derive(Clone, Copy)]
@@ -402,7 +426,7 @@ impl RegisteredRtcPath {
                     debug_assert!(!owner.joined);
                     owner.joined = true;
                     #[cfg(feature = "sim")]
-                    crate::sim_metrics::rtc::record_joined_rtc(who.connection_id);
+                    crate::sim_metrics::residence::retired(who.connection_id);
                     if !owner.retiring {
                         pipeline.registered_rtc_closed(who);
                     }
@@ -457,7 +481,7 @@ impl RegisteredRtcPath {
             match outcome {
                 Ok(()) if owner.is_live() => {
                     #[cfg(feature = "sim")]
-                    crate::sim_metrics::rtc::record_started_rtc(
+                    crate::sim_metrics::residence::admitted(
                         who.connection_id,
                         owner.link.resident_id,
                     );
@@ -1139,18 +1163,20 @@ impl ShardCore {
         self.execution.quic_rtp_branch_live(branch, receiver)
     }
 
-    pub(super) fn admit_quic_rtp(
+    pub(super) fn reject_quic_rtp(
         &mut self,
-        branch: FabricLocalBranch,
+        read: QuicRead<FabricRtpReceipt>,
         receiver: ParticipantHandle,
         now: Instant,
-        write: impl FnOnce(
-            u64,
-            crate::route::fabric::local::PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
-        ) -> Result<(), ()>,
-    ) -> Result<Option<()>, ()> {
-        self.execution.admit_quic_rtp(branch, receiver, now, write)
+    ) {
+        let branch = read.route.key().0;
+        if !self
+            .execution
+            .runtime
+            .discard_whole_fabric_rtp(read.receipt)
+        {
+            self.reject_filtered_quic_rtp(branch, receiver, now);
+        }
     }
 
     pub(super) fn reject_filtered_quic_rtp(
@@ -1205,8 +1231,9 @@ impl ShardCore {
         &mut self,
         receiver: ParticipantHandle,
         branch: FabricLocalBranch,
-    ) {
+    ) -> Option<ReaderGrant> {
         let execution = &mut self.execution;
+        let port = execution.runtime.fabric_read_port(branch, receiver)?;
         execution
             .registry
             .register_quic_fabric_reader(receiver, branch);
@@ -1218,6 +1245,7 @@ impl ShardCore {
                 .registry
                 .schedule_quic_fabric_reader(receiver, branch);
         }
+        Some(ReaderGrant { branch, port })
     }
 
     pub(super) fn pop_quic_fabric_reader(
@@ -1270,21 +1298,19 @@ impl ShardCore {
             .retire_fabric_branch(branch, receiver);
     }
 
-    pub(super) fn admit_quic_receiver_data(
+    pub(super) fn prepare_quic_data<T>(
         &mut self,
-        branch: FabricLocalBranch,
+        grant: &ReaderGrant,
         receiver: ParticipantHandle,
         now: Instant,
         reliable: bool,
-        write: impl FnOnce(
-            u64,
-            crate::route::fabric::local::PacketView<'_>,
-            Option<crate::route::fabric::local::RepairRequest>,
-        ) -> crate::route::fabric::local::DataWrite,
-    ) -> bool {
-        use crate::{route::fabric::local::DataWrite, shard::router::FabricOwner};
+        project: impl FnOnce(crate::route::fabric::local::DataOffer<'_>) -> T,
+    ) -> Option<(Option<T>, QuicRead<QuicDataReceipt>)> {
+        use crate::shard::router::FabricOwner;
+        let branch = grant.branch;
         let execution = &mut self.execution;
-        let publication = match execution.runtime.fabric_handoff_owner(branch, receiver) {
+        let owner = execution.runtime.fabric_handoff_owner(branch, receiver);
+        let publication = match owner {
             Some(FabricOwner::Local(publisher))
                 if execution.fabric_publisher_authorized(publisher, branch.source()) =>
             {
@@ -1299,37 +1325,82 @@ impl ShardCore {
             .and_then(|publication| execution.runtime.track_handle(publication))
             .is_some_and(|track| execution.runtime.receivers(track).contains(&receiver));
         if !member {
-            return false;
+            return None;
         }
         let lease = if reliable {
-            let Some(lease) = execution.registry.reliable_receiver(
+            Some(execution.registry.reliable_receiver(
                 receiver,
                 branch,
                 execution.fabric_unix_time(),
-            ) else {
-                return false;
-            };
-            Some(lease)
+            )?)
         } else {
             None
         };
         let current = lease.map(|lease| lease.endpoint.branch);
-        let mut had_repair = false;
-        let Some(handoff) =
-            execution
-                .runtime
-                .admit_fabric_data(branch, receiver, now, current, |offer| {
-                    had_repair = offer.repair.is_some();
-                    if had_repair && !reliable {
-                        DataWrite::Rejected
-                    } else {
-                        write(offer.sequence, offer.packet, offer.repair)
+        #[cfg(feature = "sim")]
+        let mut repaired = None;
+        let ((projection, expires, had_repair, route), fabric) =
+            execution.runtime.with_fabric_data(
+                branch,
+                receiver,
+                now,
+                current,
+                Some(&grant.port),
+                |offer, route| {
+                    let expires = offer.expires;
+                    let had_repair = offer.repair.is_some();
+                    #[cfg(feature = "sim")]
+                    if had_repair && matches!(owner, Some(FabricOwner::Shard(_))) {
+                        repaired =
+                            pulsebeam_proto::data_record::wire_identity(offer.packet.payload())
+                                .ok();
                     }
-                })
-        else {
+                    let projection = (!had_repair || reliable).then(|| project(offer));
+                    (projection, expires, had_repair, route)
+                },
+            )?;
+        Some((
+            projection,
+            QuicRead {
+                route,
+                expires,
+                receipt: QuicDataReceipt {
+                    fabric,
+                    receiver,
+                    lease,
+                    had_repair,
+                    #[cfg(feature = "sim")]
+                    repaired,
+                },
+            },
+        ))
+    }
+
+    pub(super) fn settle_quic_data(
+        &mut self,
+        read: QuicRead<QuicDataReceipt>,
+        at: Instant,
+        result: crate::route::fabric::local::DataWrite,
+    ) -> bool {
+        let QuicDataReceipt {
+            fabric,
+            receiver,
+            lease,
+            had_repair,
+            #[cfg(feature = "sim")]
+            repaired,
+        } = read.receipt;
+        let execution = &mut self.execution;
+        let Some(handoff) = execution.runtime.settle_fabric_data(fabric, at, result) else {
             return false;
         };
         if let Some((request, lease)) = handoff.completed.zip(lease) {
+            #[cfg(feature = "sim")]
+            if handoff.written
+                && let Some(fragment) = repaired
+            {
+                crate::sim_metrics::record_shard_data_repair(fragment);
+            }
             execution.report_fabric_repair(
                 receiver,
                 lease,
@@ -1816,6 +1887,75 @@ impl ShardCore {
 }
 
 impl ShardExecution {
+    pub(super) fn prepare_quic_rtp<T>(
+        &mut self,
+        grant: &ReaderGrant,
+        receiver: ParticipantHandle,
+        now: Instant,
+        project: impl FnOnce(crate::route::fabric::local::RtpOffer<'_>) -> T,
+    ) -> Option<(T, QuicRead<FabricRtpReceipt>)> {
+        let branch = grant.branch;
+        if !self.quic_rtp_branch_live(branch, receiver) {
+            return None;
+        }
+        let ((projection, expires, route), receipt) = self.runtime.with_fabric_rtp(
+            branch,
+            receiver,
+            now,
+            Some(&grant.port),
+            |offer, route| {
+                let expires = offer.expires;
+                (project(offer), expires, route)
+            },
+        )?;
+        Some((
+            projection,
+            QuicRead {
+                route,
+                expires,
+                receipt,
+            },
+        ))
+    }
+
+    pub(super) fn settle_quic_rtp(&mut self, read: QuicRead<FabricRtpReceipt>) {
+        let _settled = self.runtime.accept_fabric_rtp(read.receipt);
+        #[cfg(feature = "sim")]
+        if _settled
+            && self
+                .runtime
+                .is_shard_fabric_source(read.route.key().0.source())
+        {
+            crate::sim_metrics::record_routing_counter("fabric_quic_rtp_shard_enqueued");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_quic_rtp(
+        &mut self,
+        branch: FabricLocalBranch,
+        receiver: ParticipantHandle,
+        now: Instant,
+        write: impl FnOnce(
+            u64,
+            PacketView<'_>,
+            crate::route::fabric::local::OutputEvidence,
+        ) -> Result<(), ()>,
+    ) -> Result<Option<()>, ()> {
+        let Some(port) = self.runtime.fabric_read_port(branch, receiver) else {
+            return Ok(None);
+        };
+        let grant = ReaderGrant { branch, port };
+        let Some((result, read)) = self.prepare_quic_rtp(&grant, receiver, now, |offer| {
+            write(offer.sequence, offer.packet, offer.evidence)
+        }) else {
+            return Ok(None);
+        };
+        result?;
+        self.settle_quic_rtp(read);
+        Ok(Some(()))
+    }
+
     fn install_quic_rtp_branch(
         &mut self,
         receiver: ParticipantHandle,
@@ -1888,29 +2028,6 @@ impl ShardExecution {
             Some(FabricOwner::Shard(_) | FabricOwner::Network) => true,
             None => false,
         }
-    }
-
-    fn admit_quic_rtp(
-        &mut self,
-        branch: FabricLocalBranch,
-        receiver: ParticipantHandle,
-        now: Instant,
-        write: impl FnOnce(
-            u64,
-            crate::route::fabric::local::PacketView<'_>,
-            crate::route::fabric::local::OutputEvidence,
-        ) -> Result<(), ()>,
-    ) -> Result<Option<()>, ()> {
-        if !self.quic_rtp_branch_live(branch, receiver) {
-            return Ok(None);
-        }
-        let admitted = self.runtime.admit_fabric(branch, receiver, now, write);
-        #[cfg(feature = "sim")]
-        if matches!(admitted, Ok(Some(()))) && self.runtime.is_shard_fabric_source(branch.source())
-        {
-            crate::sim_metrics::record_routing_counter("fabric_quic_rtp_shard_enqueued");
-        }
-        admitted
     }
 
     fn ingest_quic_media_packet(
@@ -2068,7 +2185,7 @@ impl ShardExecution {
     fn publisher_output_authority(
         runtime: &ShardRuntime,
         registry: &mut ParticipantRegistry,
-        owners: &RegisteredRtcOwners,
+        owners: Option<&RegisteredRtcOwners>,
         receiver: ParticipantHandle,
         branch: FabricLocalBranch,
     ) -> Option<PublisherOutputAuthority> {
@@ -2076,17 +2193,25 @@ impl ShardExecution {
         let source = branch.source();
         match runtime.fabric_handoff_owner(branch, receiver)? {
             FabricOwner::Local(publisher) if registry.is_quic_owner(publisher) => {
-                let association = runtime
-                    .quic_data_association(source, publisher)
-                    .or_else(|| runtime.quic_media_association(source, publisher))?;
-                Some(PublisherOutputAuthority::Snapshot(
-                    registry.quic_output_lifetime(publisher, association)?,
-                    None,
+                let (association, publication) =
+                    match runtime.quic_data_association(source, publisher) {
+                        Some(association) => (association, None),
+                        None => {
+                            let (association, authority) =
+                                runtime.quic_media_authority(source, publisher)?;
+                            (association, Some(authority.clone()))
+                        }
+                    };
+                Some(PublisherOutputAuthority::Native(
+                    registry
+                        .quic_output_authority(publisher, association)?
+                        .clone(),
+                    publication,
                 ))
             }
             FabricOwner::Local(publisher) => {
                 let publication = runtime.rtc_publisher_authority(source, publisher).cloned();
-                if let Some(owner) = owners.get(publisher) {
+                if let Some(owner) = owners.and_then(|owners| owners.get(publisher)) {
                     Some(PublisherOutputAuthority::Rtc(
                         owner.authority.clone(),
                         publication?,
@@ -4642,6 +4767,59 @@ impl ShardExecution {
         ))
     }
 
+    pub(super) fn quic_connection_authority(
+        &self,
+        connection: crate::entity::ConnectionId,
+        transport: crate::route::NodeTransportAddress,
+        association: std::num::NonZeroU64,
+        revision: u64,
+    ) -> Option<&MediaAuthority> {
+        let (grant, _) = self.current_quic_grant(connection, transport, association)?;
+        (grant.revision == revision).then_some(())?;
+        self.registry
+            .quic_output_authority(self.registry.resolve_transport(transport)?, association)
+    }
+
+    pub(super) fn quic_delivery_authority(
+        &mut self,
+        branch: FabricLocalBranch,
+        receiver: ParticipantHandle,
+        ingress: Option<std::num::NonZeroU64>,
+    ) -> Option<RtpWritePermission> {
+        Some(RtpWritePermission {
+            route: self
+                .runtime
+                .fabric_delivery_authority(branch, receiver, ingress)?,
+            publisher: Self::publisher_output_authority(
+                &self.runtime,
+                &mut self.registry,
+                self.registered_rtc_path.as_ref().map(|path| &path.owners),
+                receiver,
+                branch,
+            )?,
+        })
+    }
+
+    pub(super) fn quic_control_delivery_authority(
+        &mut self,
+        branch: FabricLocalBranch,
+        receiver: ParticipantHandle,
+    ) -> Option<(
+        crate::route::fabric::local::BranchAuthority,
+        PublisherOutputAuthority,
+    )> {
+        Some((
+            self.runtime.fabric_branch_authority(branch, receiver)?,
+            Self::publisher_output_authority(
+                &self.runtime,
+                &mut self.registry,
+                self.registered_rtc_path.as_ref().map(|path| &path.owners),
+                receiver,
+                branch,
+            )?,
+        ))
+    }
+
     pub(super) fn quic_output_owner(
         &self,
         transport: crate::route::NodeTransportAddress,
@@ -4660,7 +4838,7 @@ impl ShardExecution {
             .is_some_and(|lease| expected.is_none_or(|expected| lease == expected))
     }
 
-    fn fabric_unix_time(&self) -> Option<u64> {
+    pub(super) fn fabric_unix_time(&self) -> Option<u64> {
         self.wall
             .execution_time()
             .wall
@@ -5885,7 +6063,7 @@ impl ShardExecution {
         let Some(publisher) = Self::publisher_output_authority(
             &self.runtime,
             &mut self.registry,
-            &path.owners,
+            Some(&path.owners),
             destination,
             branch,
         ) else {
@@ -5908,7 +6086,7 @@ impl ShardExecution {
         };
         if let Some((Some((sequence, capture)), receipt)) =
             self.runtime
-                .with_fabric_rtp(branch, destination, now, |offer, route| {
+                .with_fabric_rtp(branch, destination, now, None, |offer, route| {
                     let sequence = offer.sequence;
                     let capture = offer.evidence.capture;
                     owner
@@ -6073,7 +6251,7 @@ impl ShardExecution {
         };
         let Some(((result, header, capture, _sequence), receipt)) =
             self.runtime
-                .with_fabric_rtp(branch, destination, now, |offer, _authority| {
+                .with_fabric_rtp(branch, destination, now, None, |offer, _authority| {
                     let header = offer.packet.header();
                     let capture = offer.evidence.capture;
                     let sequence = offer.sequence;
@@ -6240,7 +6418,7 @@ impl ShardExecution {
         let Some(publisher) = Self::publisher_output_authority(
             &self.runtime,
             &mut self.registry,
-            &path.owners,
+            Some(&path.owners),
             destination,
             branch,
         ) else {
@@ -6258,6 +6436,7 @@ impl ShardExecution {
             destination,
             now,
             incarnation,
+            None,
             |offer, authority| {
                 let sequence = offer.sequence;
                 let repair = offer.repair.is_some();

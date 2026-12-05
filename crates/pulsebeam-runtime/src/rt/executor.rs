@@ -48,6 +48,8 @@ pub struct WorkerSnapshot {
     pub worker: usize,
     pub epoch: u64,
     pub services: Vec<ServiceSnapshot>,
+    #[cfg(feature = "sim")]
+    pinned: Vec<usize>,
     pub scheduling_wait: Duration,
 }
 
@@ -57,6 +59,15 @@ pub struct ExecutionSnapshot {
     pub epoch: u64,
     pub at: Instant,
     pub workers: Vec<WorkerSnapshot>,
+}
+
+#[cfg(feature = "sim")]
+impl ExecutionSnapshot {
+    pub fn pinned_services(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.workers
+            .iter()
+            .flat_map(|worker| worker.pinned.iter().map(|&id| (id, worker.worker)))
+    }
 }
 
 /// Bounded execution control without an autonomous placement policy.
@@ -658,6 +669,8 @@ async fn worker_loop(
                         else { complete = false; break; }
                     }
                     if !complete { continue; }
+                    #[cfg(feature = "sim")]
+                    let pinned = pinned_ids.iter().copied().collect();
                     samples.spawn(async move {
                         let mut services = Vec::with_capacity(replies.len());
                         let mut scheduling_wait = Duration::ZERO;
@@ -666,7 +679,7 @@ async fn worker_loop(
                             scheduling_wait = scheduling_wait.saturating_add(sample.scheduling_wait);
                             services.push(sample);
                         }
-                        Some(WorkerSnapshot { worker, epoch, services, scheduling_wait })
+                        Some(WorkerSnapshot { worker, epoch, services, #[cfg(feature = "sim")] pinned, scheduling_wait })
                     });
                 }
                 None => break Ok(()),

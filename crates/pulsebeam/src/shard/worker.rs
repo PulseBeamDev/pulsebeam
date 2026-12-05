@@ -448,11 +448,9 @@ impl Service for ShardWorker {
             self.tick(at)?;
             if let Some(quic) = &mut self.quic {
                 quic.poll(
-                    self.shard_id,
                     Instant::now(),
                     &mut self.shard_event_backlog,
                     &mut self.core,
-                    cx,
                 )?;
             }
             self.flush_shard_events()
@@ -568,21 +566,22 @@ impl ShardWorker {
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
+        if let Some(quic) = &mut self.quic {
+            quic.bind_socket(output.port, output.protected_udp.clone());
+        }
         self.core
             .enable_registered_rtc(registrar, worker, output.protected_udp);
-        if let Some(quic) = &mut self.quic {
-            quic.bind_socket(output.port);
-        }
     }
 
     pub(crate) fn enable_quic(
         &mut self,
-        ingress: super::quic::ingress::Ingress,
+        ingress: crate::native_quic::bootstrap::Bootstrap,
         controller: mailbox::Sender<crate::control::controller::ControllerCommand>,
         registrar: pulsebeam_runtime::rt::RunnableRegistrar,
         worker: usize,
     ) {
         self.quic = Some(super::quic::QuicShard::new(
+            self.shard_id,
             ingress,
             controller,
             Some((registrar, worker)),
@@ -878,7 +877,7 @@ impl ShardWorker {
                                     "quic_wrong_ingress_received",
                                 );
                             }
-                            quic.receive(scope, recipient, target, datagram.as_received(), now);
+                            quic.receive(recipient, target, datagram.as_received(), now);
                         }
                     }
                 }

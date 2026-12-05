@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
     frame::Kind,
+    quiche_driver::{OutputId, Submission},
     quiche_edge::dispatch::mint_placement,
     records::{Accepted, Admit, PacketFraming, encode_admit_result},
     transport::{
@@ -24,13 +25,16 @@ use pulsebeam_agent_quic::{
     },
 };
 use pulsebeam_runtime::{
-    net::{DatagramSubmission, UdpListener},
+    net::{
+        DatagramSubmission, OwnedUdpDatagram, TxDatagram, TxPath, UdpListener, UdpTxSlot, UdpWindow,
+    },
     time::Instant,
 };
 
 use crate::{
-    quic_routes::QuicRoutes,
-    shard::quic::ingress::{self, ConnectionHandle, Ingress, Input},
+    native_quic::bootstrap::{Aliases, Bootstrap, ConnectionHandle, Started},
+    quic_routes::{QuicRoutes, Target},
+    socket_ingress::SocketInput,
 };
 
 const AUTHORITY: &str = "edge.example";
@@ -168,9 +172,14 @@ async fn witness(ip: IpAddr) -> Result<()> {
         expires,
         now
     ));
-    let mut ingress = Ingress::new(&tls, bootstrap.key(), routes.clone())?;
-    let mut association = None;
-    let mut native_tx = Default::default();
+    let mut ingress = Bootstrap::new(&tls, bootstrap.key(), routes.clone())?;
+    let mut association: Option<(
+        ConnectionHandle,
+        ServerAssociation<()>,
+        Aliases,
+        pulsebeam_runtime::rt::IngressInbox<SocketInput>,
+    )> = None;
+    let mut native_tx = UdpTxSlot::<OutputId>::default();
     let mut client = ClientTransport::connect(
         &roots,
         socket.local_addr(),
@@ -248,25 +257,30 @@ async fn witness(ip: IpAddr) -> Result<()> {
                         let Some(target) = routes.resolve(datagram.payload, now) else {
                             continue;
                         };
-                        match ingress.receive(
-                            target.port.key(),
-                            target.target,
-                            datagram,
-                            now,
-                            association.is_none(),
-                        ) {
-                            Some(Input::Live(handle, packet)) => {
-                                if let Some((current, peer, _, _)) = &mut association
-                                    && handle == *current
-                                {
-                                    packet.receive(peer, std::time::Instant::now());
+                        match target.target {
+                            Target::Live { .. } => {
+                                if let Some((_, peer, aliases, _)) = &mut association {
+                                    aliases.receive(
+                                        peer,
+                                        target.target,
+                                        OwnedUdpDatagram::new(datagram),
+                                        now,
+                                    );
                                 }
                             }
-                            Some(Input::Started(handle, cid, binding, peer)) => {
-                                ensure!(ingress.publish(cid, &binding, now));
-                                association = Some((handle, *peer, vec![cid], binding));
+                            Target::Placement { .. } => {
+                                if let Some(Started(handle, aliases, peer)) = ingress.receive(
+                                    target.port.key(),
+                                    target.target,
+                                    datagram,
+                                    now,
+                                    association.is_none(),
+                                ) {
+                                    let inbox = aliases.binding().ingress().install_inbox()?;
+                                    ensure!(aliases.publish_initial(now));
+                                    association = Some((handle, *peer, aliases, inbox));
+                                }
                             }
-                            None => {}
                         }
                     }
                 }
@@ -277,20 +291,38 @@ async fn witness(ip: IpAddr) -> Result<()> {
             ingress.flush_reply(now, |source, peer, payload| {
                 writer.submit_from(source, peer, payload)
             })?;
-            if let Some((handle, peer, aliases, binding)) = &mut association {
+            if let Some((handle, peer, aliases, _)) = &mut association {
                 peer.tick(now.into_std());
                 echo.service(*handle, peer, now, &payload, &mut received)?;
                 selected = peer.published_route().peer == forwarded;
-                ingress.maintain_cids(binding, peer, aliases, now);
+                aliases.maintain(peer, now);
                 peer.prepare_output()?;
-                ensure!(
-                    ingress::flush(
-                        peer,
-                        &mut native_tx,
-                        |()| true,
-                        |slot, datagram| { slot.submit(&mut writer, Instant::now(), datagram) }
-                    )? != Some(DatagramSubmission::PathMtu)
+                let outcome = peer.submit_output(
+                    |()| true,
+                    |packet| {
+                        native_tx.retain_output(Some(packet.id));
+                        let outcome = native_tx.submit(
+                            &mut writer,
+                            now,
+                            TxDatagram {
+                                output: packet.id,
+                                path: TxPath::from_tuple(packet.from, packet.to),
+                                window: UdpWindow {
+                                    send_at: Some(Instant::from_std(packet.at)),
+                                    deadline: None,
+                                },
+                                payload: packet.payload,
+                            },
+                        );
+                        let receipt = match &outcome {
+                            Ok(DatagramSubmission::Submitted) => Submission::Submitted,
+                            Ok(DatagramSubmission::Blocked) => Submission::Blocked,
+                            _ => Submission::Failed,
+                        };
+                        (receipt, outcome)
+                    },
                 );
+                ensure!(outcome.transpose()? != Some(DatagramSubmission::PathMtu));
             }
             forward(&upstream, &relay, local)?;
             match socket.try_recv_batch() {

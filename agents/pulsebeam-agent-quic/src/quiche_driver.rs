@@ -388,6 +388,39 @@ impl<A> ConnectionDriver<A> {
         })
     }
 
+    pub(crate) fn with_send_authorities(&self, mut visit: impl FnMut(&A)) {
+        for (authority, _) in &self.stream {
+            visit(authority);
+        }
+        for authority in self.datagrams.iter().filter_map(Option::as_ref) {
+            visit(authority);
+        }
+        if let Some(packet) = &self.pending {
+            for authority in packet.datagrams.iter().flatten() {
+                visit(authority);
+            }
+        }
+    }
+
+    /// Visit the grants that a writer must recheck for this exact wire image.
+    /// Stream ranges are conservative: quiche cannot identify which ranges
+    /// contributed to a sealed datagram.
+    pub(crate) fn with_output_authorities(&self, id: OutputId, mut visit: impl FnMut(&A)) -> bool {
+        let Some(packet) = self.pending.as_ref().filter(|packet| packet.id == id) else {
+            return false;
+        };
+        if self.invalidated(packet) {
+            return false;
+        }
+        for (authority, _) in &self.stream {
+            visit(authority);
+        }
+        for authority in packet.datagrams.iter().flatten() {
+            visit(authority);
+        }
+        true
+    }
+
     fn invalidated(&self, packet: &Pending<A>) -> bool {
         self.conn.is_closed()
             || self.conn.peer_error().is_some()
@@ -721,6 +754,11 @@ impl<A> ConnectionDriver<A> {
 
     pub fn source_ids(&self) -> impl Iterator<Item = &ConnectionId<'_>> {
         self.conn.source_ids()
+    }
+
+    #[cfg(feature = "sim")]
+    pub fn destination_id(&self) -> ConnectionId<'_> {
+        self.conn.destination_id()
     }
 
     pub fn take_retired_source_id(&mut self) -> Option<ConnectionId<'static>> {

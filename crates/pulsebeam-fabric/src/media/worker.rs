@@ -25,11 +25,13 @@ use super::{
 
 mod admission;
 mod ingress;
+mod reader;
 pub use admission::{MediaAdmission, MediaBindingId, MediaOwner};
 pub use ingress::{
     FeedbackId, MediaInbox, MediaIngress, MediaMesh, OrderedFeedback, OrderedRepairImage,
     PreparedFeedback, PreparedMediaGroup, PreparedOrderedPort, Replica,
 };
+pub use reader::{LocalReader, ReadPort, ReadReceipt};
 
 const MEDIA: WorkerSlot<WorkerMedia> = WorkerSlot::FABRIC;
 
@@ -43,6 +45,7 @@ pub enum PreparedMediaControl {
 type SourceState = Rc<RefCell<SourceFanout>>;
 
 struct InstalledSource {
+    installation: Id,
     state: SourceState,
     emission: Emission,
     publisher: bool,
@@ -271,6 +274,7 @@ impl WorkerMedia {
         Some(ResidentSource {
             owner: self.clone(),
             residence,
+            installation: installed.installation,
             state: installed.state.clone(),
             space: Some(space),
         })
@@ -284,9 +288,11 @@ impl WorkerMedia {
     ) -> ResidentSource {
         let emission = fanout.emission();
         let state = Rc::new(RefCell::new(fanout));
+        let installation = Id::allocate();
         let replaced = self.0.borrow_mut().insert(
             residence,
             InstalledSource {
+                installation,
                 state: state.clone(),
                 emission,
                 publisher: space.is_none(),
@@ -303,6 +309,7 @@ impl WorkerMedia {
         ResidentSource {
             owner: self.clone(),
             residence,
+            installation,
             state,
             space,
         }
@@ -313,6 +320,7 @@ impl WorkerMedia {
 pub struct ResidentSource {
     owner: WorkerMedia,
     residence: Residence,
+    installation: Id,
     state: SourceState,
     space: Option<SubscriberSpace>,
 }

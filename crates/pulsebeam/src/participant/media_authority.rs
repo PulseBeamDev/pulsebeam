@@ -37,10 +37,8 @@ impl OutputLifetime {
         Self { expiry, execution }
     }
 
-    pub(crate) fn is_live(&self) -> bool {
-        !self
-            .expiry
-            .is_some_and(|expiry| expiry.is_expired_at(unix_now()))
+    fn is_live_at(&self, now: u64) -> bool {
+        !self.expiry.is_some_and(|expiry| expiry.is_expired_at(now))
             && self
                 .execution
                 .as_ref()
@@ -51,21 +49,28 @@ impl OutputLifetime {
 #[derive(Clone)]
 pub(crate) enum PublisherOutputAuthority {
     Rtc(MediaAuthority, MediaAuthority),
+    Native(MediaAuthority, Option<MediaAuthority>),
     Snapshot(OutputLifetime, Option<MediaAuthority>),
     Federated,
 }
 
 impl PublisherOutputAuthority {
-    fn is_live(&self) -> bool {
+    pub(crate) fn is_live_at(&self, now: u64) -> bool {
         match self {
             Self::Rtc(connection, publication) => {
-                connection.authorizes_now() && publication.authorizes_now()
+                connection.authorizes(now) && publication.authorizes(now)
             }
-            Self::Snapshot(lifetime, publication) => {
-                lifetime.is_live()
+            Self::Native(connection, publication) => {
+                connection.authorizes(now)
                     && publication
                         .as_ref()
-                        .is_none_or(MediaAuthority::authorizes_now)
+                        .is_none_or(|authority| authority.authorizes(now))
+            }
+            Self::Snapshot(lifetime, publication) => {
+                lifetime.is_live_at(now)
+                    && publication
+                        .as_ref()
+                        .is_none_or(|authority| authority.authorizes(now))
             }
             Self::Federated => true,
         }
@@ -80,7 +85,11 @@ pub(crate) struct RtpWritePermission {
 
 impl RtpWritePermission {
     pub(crate) fn is_live(&self) -> bool {
-        self.route.is_live() && self.publisher.is_live()
+        self.is_live_at(unix_now())
+    }
+
+    pub(crate) fn is_live_at(&self, now: u64) -> bool {
+        self.route.is_live() && self.publisher.is_live_at(now)
     }
 
     pub(crate) fn authorizes(&self, handoff: Handoff) -> bool {
@@ -88,7 +97,7 @@ impl RtpWritePermission {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -137,7 +146,7 @@ impl MediaAuthority {
         self.authorizes(unix_now())
     }
 
-    fn authorizes(&self, now: u64) -> bool {
+    pub(crate) fn authorizes(&self, now: u64) -> bool {
         self.deadline.load(Ordering::Acquire) > now
             && self
                 .execution

@@ -1054,7 +1054,7 @@ impl NodeBuilder {
             let (quic, bootstrap) = if let Some(tls) = &quic_tls {
                 let capacity = const { NonZeroUsize::new(crate::shard::worker::SHARD_UDP_BATCH_BUDGET).unwrap() };
                 let bootstrap = crate::socket_ingress::SocketAddress::prepare(capacity)?;
-                let quic = crate::shard::quic::ingress::Ingress::new(tls, bootstrap.key(), quic_routes.clone())
+                let quic = crate::native_quic::bootstrap::Bootstrap::new(tls, bootstrap.key(), quic_routes.clone())
                     .context("configuring QUIC bootstrap endpoint")?;
                 quic_bootstraps.push(bootstrap.clone());
                 (Some(quic), Some(bootstrap))

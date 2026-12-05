@@ -67,7 +67,7 @@ enum Projection<T> {
 }
 
 struct Residence<T> {
-    worker: usize,
+    worker: Option<usize>,
     group: Recipient,
     remote: Sender<Envelope<T>>,
 }
@@ -88,6 +88,27 @@ pub enum IngressRead<T> {
 struct Envelope<T> {
     input: T,
     origin: Origin<T>,
+}
+
+impl<T: Send + 'static> Envelope<T> {
+    fn read(self, group: Recipient) -> IngressRead<T> {
+        match self.origin {
+            Origin::Input { address, _credit } => {
+                let state = address.0.projection.read();
+                match &*state {
+                    Projection::Installed(active) if active.group == group => {
+                        IngressRead::Ready(address.key(), self.input)
+                    }
+                    _ => IngressRead::Revoked,
+                }
+            }
+            Origin::Terminal {
+                recipient,
+                group: active,
+            } if active == group => IngressRead::Ready(recipient, self.input),
+            Origin::Terminal { .. } => IngressRead::Revoked,
+        }
+    }
 }
 
 enum Origin<T> {
@@ -171,6 +192,30 @@ impl<T: Send + 'static> IngressAddress<T> {
         *self.0.projection.write() = Projection::Retired;
     }
 
+    /// Attach a mailbox that travels with a runnable. These are unprocessed
+    /// socket inputs, not admitted application work or physical TX tickets.
+    pub fn install_inbox(&self) -> io::Result<IngressInbox<T>> {
+        let mut projection = self.0.projection.write();
+        if !matches!(&*projection, Projection::Prepared) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "ingress recipient already used",
+            ));
+        }
+        let capacity = NonZeroUsize::new(self.0.credits.available_permits())
+            .ok_or_else(|| io::Error::other("missing prepared ingress credit"))?;
+        let (remote, inbox) = pulsebeam_queue::bounded(capacity);
+        *projection = Projection::Installed(Residence {
+            worker: None,
+            group: self.key(),
+            remote,
+        });
+        Ok(IngressInbox {
+            address: self.clone(),
+            inbox,
+        })
+    }
+
     pub fn terminal(&self) -> Option<IngressTerminal<T>> {
         let state = self.0.projection.read();
         let Projection::Installed(target) = &*state else {
@@ -198,7 +243,10 @@ impl<T: Send + 'static> IngressAddress<T> {
                 _credit: credit,
             },
         };
-        if current_worker() == Some(target.worker) {
+        if target
+            .worker
+            .is_some_and(|worker| current_worker() == Some(worker))
+        {
             let local = WorkerSlot::<LocalGroups<T>>::INGRESS
                 .with(|groups| groups.get(&target.group).and_then(Weak::upgrade));
             let Ok(Some(local)) = local else {
@@ -225,6 +273,26 @@ impl<T: Send + 'static> IngressAddress<T> {
                     TrySendError::Closed(envelope) => OfferError::Closed(envelope.input),
                 })
         }
+    }
+}
+
+pub struct IngressInbox<T: Send + 'static> {
+    address: IngressAddress<T>,
+    inbox: Receiver<Envelope<T>>,
+}
+
+impl<T: Send + 'static> IngressInbox<T> {
+    pub async fn recv(&mut self) -> Option<IngressRead<T>> {
+        self.inbox
+            .recv()
+            .await
+            .map(|entry| entry.read(self.address.key()))
+    }
+}
+
+impl<T: Send + 'static> Drop for IngressInbox<T> {
+    fn drop(&mut self) {
+        self.address.withdraw();
     }
 }
 
@@ -292,7 +360,7 @@ impl<T: Send + 'static> IngressScope<T> {
             ));
         }
         *state = Projection::Installed(Residence {
-            worker: self.worker,
+            worker: Some(self.worker),
             group: self.group,
             remote: self.tx.clone(),
         });
@@ -334,21 +402,7 @@ impl<T: Send + 'static> IngressScope<T> {
             return IngressRead::Empty;
         };
         self.prefer_remote = !self.prefer_remote;
-        match entry.origin {
-            Origin::Input { address, _credit } => {
-                let state = address.0.projection.read();
-                match &*state {
-                    Projection::Installed(active) if active.group == self.group => {
-                        IngressRead::Ready(address.key(), entry.input)
-                    }
-                    _ => IngressRead::Revoked,
-                }
-            }
-            Origin::Terminal { recipient, group } if group == self.group => {
-                IngressRead::Ready(recipient, entry.input)
-            }
-            Origin::Terminal { .. } => IngressRead::Revoked,
-        }
+        entry.read(self.group)
     }
 }
 
@@ -390,6 +444,38 @@ mod tests {
         worker.with(|| address.offer(1)).unwrap();
         assert!(observed.0.load(Ordering::Relaxed));
         assert_eq!(scope.try_take(), IngressRead::Ready(address.key(), 1));
+    }
+
+    #[test]
+    fn inbox_keeps_the_address_and_queued_inputs_across_workers() {
+        let first = WorkerLocal::new(0);
+        let next = WorkerLocal::new(1);
+        let address = IngressAddress::prepare(NonZeroUsize::MIN).unwrap();
+        let mut inbox = first.with(|| address.install_inbox()).unwrap();
+        let read = |inbox: &mut IngressInbox<_>| {
+            pin!(inbox.recv()).poll(&mut Context::from_waker(Waker::noop()))
+        };
+
+        first.with(|| address.offer(1)).unwrap();
+        assert!(matches!(
+            next.with(|| address.offer(2)),
+            Err(OfferError::Full(2))
+        ));
+        assert_eq!(
+            next.with(|| read(&mut inbox)),
+            Poll::Ready(Some(IngressRead::Ready(address.key(), 1)))
+        );
+        assert!(next.with(|| address.install_inbox()).is_err());
+        next.with(|| address.offer(3)).unwrap();
+        address.withdraw();
+        assert_eq!(
+            next.with(|| read(&mut inbox)),
+            Poll::Ready(Some(IngressRead::Revoked))
+        );
+        assert!(matches!(
+            first.with(|| address.offer(4)),
+            Err(OfferError::Closed(4))
+        ));
     }
 
     #[test]

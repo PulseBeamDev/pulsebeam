@@ -483,6 +483,27 @@ impl<A: Copy + Eq> ServerAssociation<A> {
         self.driver.output()
     }
 
+    /// Inspect the contributors that may be sealed by the next output call.
+    pub fn with_send_authorities(&self, mut visit: impl FnMut(A)) {
+        self.driver.with_send_authorities(|tag| visit(*tag));
+        if let Some(authority) = self.control_authority {
+            visit(authority);
+        }
+    }
+
+    /// Snapshot the conservative set of rights for one pending image. The
+    /// caller must hold generation-bound rights and recheck them at the writer.
+    pub fn with_output_authorities(&self, id: OutputId, mut visit: impl FnMut(A)) -> bool {
+        if !self.driver.with_output_authorities(id, |tag| visit(*tag)) {
+            return false;
+        }
+        // An unsent part of a staged record shares the stream's cutoff.
+        if let Some(authority) = self.control_authority {
+            visit(authority);
+        }
+        true
+    }
+
     pub fn settle_output(
         &mut self,
         id: OutputId,

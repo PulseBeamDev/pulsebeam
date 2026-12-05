@@ -29,7 +29,7 @@ mod udp_submit;
 mod worker_local;
 
 pub use addressed_ingress::{
-    IngressAddress, IngressRead, IngressScope, IngressTerminal, OfferError, Recipient,
+    IngressAddress, IngressInbox, IngressRead, IngressScope, IngressTerminal, OfferError, Recipient,
 };
 pub use config::ExecutionConfig;
 pub use executor::ResidentReservation;

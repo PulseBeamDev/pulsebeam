@@ -382,10 +382,10 @@ async fn prove_h264(
         push_camera(&source, frame, 40)?;
         tokio::time::sleep(Duration::from_millis(34)).await;
     }
-    use pulsebeam::sim_metrics::rtc;
+    use pulsebeam::sim_metrics::{residence::admitted_resident, rtc};
     let publisher_owner = if let Some(execution) = execution {
         let resident =
-            rtc::rtc_resident(whip.connection_id()?).context("admitted WHIP resident")?;
+            admitted_resident(whip.connection_id()?).context("admitted WHIP resident")?;
         Some(audio::rtc_placement(execution, |id, _| id == resident).await?)
     } else {
         None
@@ -521,7 +521,7 @@ async fn prove_h264(
             if !rtc::rtc_udp_receipt_held(viewer_connection) {
                 continue;
             }
-            let id = rtc::rtc_resident(viewer_connection).context("admitted WHEP resident")?;
+            let id = admitted_resident(viewer_connection).context("admitted WHEP resident")?;
             anyhow::ensure!(id != publisher_id);
             let (_, worker, generation) =
                 audio::rtc_placement(execution, |candidate, _| id == candidate).await?;

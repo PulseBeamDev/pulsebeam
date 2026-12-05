@@ -1,22 +1,16 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    num::{NonZeroU64, NonZeroUsize},
-    task::{Context, Poll},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    task::Poll,
 };
 
 use pulsebeam_agent_quic::{
     data_bindings::FabricOffer,
-    frame::Kind,
-    quiche_driver::{Output, Submission},
-    records::{Denial, Lease, Renew, RenewResult, encode_admit_result},
-    transport::{
-        control::{Read, Write},
-        server::ServerAssociation,
-    },
+    records::{Lease, PictureLossIndication, RenewResult, RtcpSenderReport},
+    transport::DatagramAdmission,
 };
 use pulsebeam_runtime::{
-    net::DatagramSubmission,
-    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement, UdpPort},
+    rt::{RunnableJoins, RunnableRegistrar, RunnableRetirement, UdpPort, UdpWritePort},
     sync::oneshot,
     time::Instant,
 };
@@ -25,7 +19,7 @@ use super::worker::{RenewalToken, ShardEvent};
 use crate::{
     control::{
         api::creation::Delivery,
-        controller::{AdmissionCommand, ControllerCommand, quic_redeem},
+        controller::ControllerCommand,
         native::{
             ExecutionAction, ExecutionCompletion, ExecutionDeferral,
             handoff::{EndpointHandoff, Fact, Opened},
@@ -34,27 +28,68 @@ use crate::{
     entity::{ConnectionId, ParticipantId},
     id::ShardId,
     media::ChannelId,
+    native_quic::{
+        authority::{ResourceGeneration, WireAuthority},
+        bootstrap::{self, Bootstrap, ConnectionHandle},
+        owner, stream,
+    },
     participant::signaling::{SignalingOutput, SignalingProgress},
     route::NodeTransportAddress,
 };
 use pulsebeam_queue as mailbox;
 
-mod data;
-pub(crate) mod ingress;
-mod owner;
-mod receivers;
+pub(crate) mod data;
+mod link;
+pub(crate) mod receivers;
 
-use ingress::{ConnectionHandle, Ingress};
+use link::Link;
 
 #[cfg(test)]
 mod tests;
 
 const CONTROL_CHANNEL: ChannelId = ChannelId::from_value(0);
 const MAX_PENDING_ADMISSIONS: usize = 64;
-const MAX_PENDING_CONTROLS: usize = 32;
 const POLL_BUDGET: usize = 32;
 
-type Association = ServerAssociation<OutputAuthority>;
+#[derive(Clone, Copy)]
+pub(crate) enum Feedback {
+    Refresh(PictureLossIndication),
+    SenderReport(RtcpSenderReport),
+}
+
+pub(crate) struct FeedbackOffer {
+    pub(crate) binding: NonZeroU16,
+    pub(crate) authority: OutputAuthority,
+    pub(crate) body: Feedback,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) struct FeedbackResult {
+    pub(crate) offer: FeedbackOffer,
+    pub(crate) result: Result<(), DatagramAdmission>,
+}
+
+#[derive(Default)]
+pub(crate) struct ApplicationOutput {
+    pub(crate) stream: Option<(stream::Record, OutputAuthority)>,
+    pub(crate) receiver: Option<receivers::ReceiverWrite>,
+    pub(crate) feedback: Option<FeedbackOffer>,
+}
+
+#[derive(Default)]
+pub(crate) struct ApplicationProgress {
+    pub(crate) stream: Option<(stream::Progress, Instant)>,
+    pub(crate) receiver: Option<receivers::ReceiverWrite>,
+    pub(crate) feedback: Option<FeedbackResult>,
+}
+
+struct ApplicationInput<'a> {
+    serial: NonZeroU64,
+    at: Instant,
+    status: &'a owner::TransportStatus,
+    response: Option<Delivery>,
+    stream: Option<stream::Input>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OutputAuthority {
@@ -73,24 +108,27 @@ enum OutputResource {
         reference: u64,
         sequence: u64,
         branch: super::router::FabricLocalBranch,
+        ingress: Option<NonZeroU64>,
         reliable: bool,
     },
     SubscriberControl(crate::participant::data_fabric::SubscriberLease),
 }
 
 pub(super) struct QuicShard {
-    ingress: Ingress,
+    home: ShardId,
+    ingress: Bootstrap,
     socket: Option<UdpPort>,
+    writer: Option<UdpWritePort<crate::participant::batcher::Handoff>>,
     controller: mailbox::Sender<ControllerCommand>,
     registration: Option<(RunnableRegistrar, usize)>,
-    to_shard: mailbox::Sender<owner::Turn>,
-    turns: mailbox::Receiver<owner::Turn>,
+    to_shard: mailbox::Sender<owner::FabricWork>,
+    work: mailbox::Receiver<owner::FabricWork>,
     joins: RunnableJoins<ConnectionHandle>,
-    links: HashMap<ConnectionHandle, owner::Link>,
+    links: HashMap<ConnectionHandle, Link>,
     connections: HashMap<ConnectionId, ConnectionHandle>,
     protected: BTreeSet<ConnectionHandle>,
-    blocked: BTreeSet<ConnectionHandle>,
-    cutoff: Option<(BTreeSet<ConnectionHandle>, oneshot::Sender<()>)>,
+    draining: BTreeSet<ConnectionHandle>,
+    cutoff: Option<(HashMap<ConnectionHandle, u64>, oneshot::Sender<()>)>,
     pre_admission: usize,
 }
 
@@ -102,19 +140,9 @@ struct InstallIdentity {
 }
 
 enum Control {
-    Install(Box<Installed>),
     Authorization(Option<Lease>),
     PublicationCutoff { reference: u64, success: bool },
     NativeReady,
-}
-
-struct Session {
-    serial: NonZeroU64,
-    response: Option<Result<Delivery, Denial>>,
-    installed: Option<Box<Installed>>,
-    admitted: bool,
-    denying: bool,
-    data_runnable: bool,
 }
 
 pub(super) struct Installed {
@@ -126,12 +154,19 @@ pub(super) struct Installed {
     publishers: data::Publishers,
     subscribers: receivers::Subscribers,
     peer_fabric: Option<FabricOffer>,
-    output: Option<SignalingOutput>,
+    output: Option<PendingSignaling>,
+    ingress_changed: bool,
     admissions: VecDeque<(u64, u64, OutputAuthority)>,
     data_control_staged: bool,
     renewal: Option<Renewal>,
     last_renewal: u64,
     failed: bool,
+}
+
+struct PendingSignaling {
+    sequence: u64,
+    cid: ChannelId,
+    deadline: Instant,
 }
 
 struct Renewal {
@@ -158,6 +193,7 @@ impl Installed {
             subscribers: receivers::Subscribers::default(),
             peer_fabric: None,
             output: None,
+            ingress_changed: false,
             admissions: VecDeque::new(),
             data_control_staged: false,
             renewal: None,
@@ -165,6 +201,51 @@ impl Installed {
             failed: false,
         }
     }
+    fn stage_stream(
+        &mut self,
+        serial: NonZeroU64,
+        core: &mut super::core::ShardCore,
+    ) -> Result<Option<(stream::Record, OutputAuthority)>, ()> {
+        let revision = self.output_revision(serial, core).ok_or(())?;
+        let authority = OutputAuthority {
+            revision,
+            resource: OutputResource::Connection,
+        };
+        if self.output.is_some() || self.data_control_staged {
+            return Ok(None);
+        }
+        if let Some(renewal) = self.renewal.as_mut() {
+            if renewal.staged {
+                return Ok(None);
+            }
+            if let Some(result) = renewal.result.take() {
+                renewal.staged = true;
+                return Ok(Some((stream::Record::Renew(result), authority)));
+            }
+        }
+        if let Some(SignalingOutput {
+            sequence,
+            cid,
+            bytes,
+            deadline,
+        }) = self.handoff.output()
+        {
+            self.output = Some(PendingSignaling {
+                sequence,
+                cid,
+                deadline,
+            });
+            return Ok(Some((stream::Record::State(bytes), authority)));
+        }
+        let control = self
+            .next_data_control(serial, core)
+            .map(|(frame, authority)| {
+                self.data_control_staged = true;
+                (stream::Record::Data(frame), authority)
+            });
+        Ok(control)
+    }
+
     fn next_data_control(
         &mut self,
         association: NonZeroU64,
@@ -208,6 +289,7 @@ impl Installed {
             .map(|(grant, _)| grant.revision)
     }
 
+    #[cfg(test)]
     fn authorizes_output(
         &self,
         serial: NonZeroU64,
@@ -215,66 +297,105 @@ impl Installed {
         now: Instant,
         execution: &mut super::core::ShardExecution,
     ) -> bool {
+        let Some(now_unix) = execution.fabric_unix_time() else {
+            return false;
+        };
+        self.bind_output(serial, authority, now, execution)
+            .is_some_and(|grant| grant.is_live_at(now_unix))
+    }
+
+    fn bind_output(
+        &self,
+        serial: NonZeroU64,
+        authority: OutputAuthority,
+        now: Instant,
+        execution: &mut super::core::ShardExecution,
+    ) -> Option<WireAuthority> {
         if self.failed
             || self.handoff.execution_stopped()
-            || execution
-                .current_quic_grant(self.connection, self.transport, serial)
-                .is_none_or(|(grant, _)| grant.revision != authority.revision)
             || self
                 .output
                 .as_ref()
                 .is_some_and(|output| now >= output.deadline)
         {
-            return false;
+            return None;
         }
-        let Some(owner) = execution.quic_output_owner(self.transport) else {
-            return false;
+        let connection = execution
+            .quic_connection_authority(self.connection, self.transport, serial, authority.revision)?
+            .clone();
+        let owner = execution.quic_output_owner(self.transport)?;
+        let mut grant = WireAuthority {
+            connection,
+            execution: self.handoff.execution_authority(),
+            resource: None,
+            delivery: None,
+            subscriber_control: None,
         };
         match authority.resource {
-            OutputResource::Connection => true,
+            OutputResource::Connection => {}
             OutputResource::Publisher { source, sequence } => {
-                self.publisher_output_live(source, sequence)
-                    && execution.fabric_publisher_authorized(owner, source)
+                if !execution.fabric_publisher_authorized(owner, source) {
+                    return None;
+                }
+                grant.resource = Some(self.publisher_wire_authority(source, sequence)?.clone());
             }
             OutputResource::Subscriber {
                 reference,
                 sequence,
                 branch,
+                ingress,
                 reliable,
             } => {
-                self.subscriber_output_live(reference, sequence, branch)
-                    && execution.quic_rtp_branch_live(branch, owner)
-                    && (!reliable || execution.quic_receiver_output_live(owner, branch, None))
+                if !execution.quic_rtp_branch_live(branch, owner)
+                    || (reliable && !execution.quic_receiver_output_live(owner, branch, None))
+                {
+                    return None;
+                }
+                grant.resource = Some(
+                    self.subscriber_wire_authority(branch, Some((reference, sequence)))?
+                        .clone(),
+                );
+                grant.delivery = Some(execution.quic_delivery_authority(branch, owner, ingress)?);
             }
             OutputResource::SubscriberControl(lease) => {
-                execution.quic_rtp_branch_live(lease.branch, owner)
-                    && execution.quic_receiver_output_live(owner, lease.branch, Some(lease))
+                if !execution.quic_rtp_branch_live(lease.branch, owner)
+                    || !execution.quic_receiver_output_live(owner, lease.branch, Some(lease))
+                {
+                    return None;
+                }
+                grant.resource = Some(self.subscriber_wire_authority(lease.branch, None)?.clone());
+                grant.subscriber_control =
+                    Some(execution.quic_control_delivery_authority(lease.branch, owner)?);
             }
         }
+        Some(grant)
     }
 }
 
 impl QuicShard {
     pub fn new(
-        ingress: Ingress,
+        home: ShardId,
+        ingress: Bootstrap,
         controller: mailbox::Sender<ControllerCommand>,
         registration: Option<(RunnableRegistrar, usize)>,
     ) -> Self {
-        let (to_shard, turns) = mailbox::bounded(
-            NonZeroUsize::new(ingress::MAX_CONNECTIONS).unwrap_or(NonZeroUsize::MIN),
+        let (to_shard, work) = mailbox::bounded(
+            NonZeroUsize::new(bootstrap::MAX_CONNECTIONS).unwrap_or(NonZeroUsize::MIN),
         );
         Self {
+            home,
             ingress,
             socket: None,
+            writer: None,
             controller,
             registration,
             to_shard,
-            turns,
+            work,
             joins: RunnableJoins::default(),
             links: HashMap::new(),
             connections: HashMap::new(),
             protected: BTreeSet::new(),
-            blocked: BTreeSet::new(),
+            draining: BTreeSet::new(),
             cutoff: None,
             pre_admission: 0,
         }
@@ -291,7 +412,7 @@ impl QuicShard {
         };
         if link.binding.bootstrap() != bootstrap
             || link.identity.is_some()
-            || !link.redeeming
+            || !link.is_redeeming()
             || link.retiring
         {
             return false;
@@ -301,11 +422,15 @@ impl QuicShard {
             participant: installed.participant,
             transport: installed.transport,
         };
+        if !link.install(installed) {
+            return false;
+        }
         link.identity = Some(identity);
+        #[cfg(feature = "sim")]
+        if let Some(resident) = link.resident {
+            crate::sim_metrics::residence::admitted(identity.connection, resident);
+        }
         self.connections.insert(identity.connection, serial);
-        link.controls
-            .push_back(Control::Install(Box::new(installed)));
-        link.wake();
         true
     }
 
@@ -323,34 +448,42 @@ impl QuicShard {
             return;
         }
         self.connections.remove(&connection);
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::residence::retired(connection);
         link.identity = None;
         link.retiring = true;
         link.binding.withdraw();
-        for cid in link.aliases.drain(..) {
-            self.ingress.retire_alias(&link.binding, cid);
-        }
-        link.wake();
+        link.fence();
     }
 
-    /// No new authorized writes or UDP submission can occur outside a shard
-    /// turn. Wait only for owners with protected state, not every association.
+    /// Revoke delegated images and wait for those physical dispositions before
+    /// applying the protocol fence and acknowledging the cutoff.
     pub fn fence_output(&mut self) -> Option<oneshot::Receiver<()>> {
         if self.protected.is_empty() {
             return None;
         }
         debug_assert!(self.cutoff.is_none());
         let (done, receipt) = oneshot::channel();
-        for handle in &self.protected {
-            if let Some(link) = self.links.get(handle) {
-                link.wake();
-            }
-        }
-        self.cutoff = Some((self.protected.clone(), done));
+        let pending = self
+            .protected
+            .iter()
+            .filter_map(|handle| {
+                let link = self.links.get(handle)?;
+                link.fence();
+                Some((*handle, link.output.last_offer()))
+            })
+            .collect();
+        self.cutoff = Some((pending, done));
         Some(receipt)
     }
 
-    fn fenced(&mut self, handle: ConnectionHandle) {
+    fn fenced(&mut self, handle: ConnectionHandle, applied: Option<u64>) {
         if let Some((pending, _)) = &mut self.cutoff {
+            if let Some(attempt) = applied
+                && pending.get(&handle).is_some_and(|last| attempt <= *last)
+            {
+                return;
+            }
             pending.remove(&handle);
             if pending.is_empty()
                 && let Some((_, done)) = self.cutoff.take()
@@ -403,12 +536,13 @@ impl QuicShard {
         else {
             return false;
         };
-        if link.controls.len() == MAX_PENDING_CONTROLS {
-            link.retiring = true;
+        if link.retiring {
+            return false;
         }
-        if !link.retiring {
-            link.controls.push_back(control);
-        }
+        let Some(installed) = link.installed.as_mut() else {
+            return false;
+        };
+        installed.control(control);
         link.wake();
         true
     }
@@ -423,75 +557,93 @@ impl QuicShard {
         self.ingress.deadline()
     }
 
-    pub fn bind_socket(&mut self, socket: UdpPort) {
+    pub fn bind_socket(
+        &mut self,
+        socket: UdpPort,
+        writer: Option<UdpWritePort<crate::participant::batcher::Handoff>>,
+    ) {
         self.socket = Some(socket);
+        self.writer = writer;
     }
 
     pub fn write_interest(&self) -> Option<UdpPort> {
-        self.socket
-            .filter(|_| self.ingress.wants_write() || !self.blocked.is_empty())
+        self.socket.filter(|_| self.ingress.wants_write())
     }
 
     pub async fn ready(&mut self) {
+        let draining = &self.draining;
+        let links = &self.links;
         pulsebeam_runtime::select! {
-            _ = self.turns.readable() => {},
+            _ = self.work.readable() => {},
             () = self.joins.readable() => {},
+            () = std::future::poll_fn(|cx| {
+                for handle in draining {
+                    if let Some(observer) = links.get(handle).and_then(|link| link.output.observer())
+                        && observer.poll_disposition(cx).is_ready()
+                    {
+                        return Poll::Ready(());
+                    }
+                }
+                Poll::Pending
+            }) => {},
         }
     }
 
     pub fn receive(
         &mut self,
-        scope: &pulsebeam_runtime::rt::IngressScope<crate::socket_ingress::SocketInput>,
         recipient: pulsebeam_runtime::rt::Recipient,
         target: crate::quic_routes::Target,
         datagram: pulsebeam_udp::ReceivedDatagram<'_>,
         now: Instant,
     ) {
         let accept = self.registration.is_some()
-            && self.links.len() < ingress::MAX_CONNECTIONS
-            && self.pre_admission < ingress::MAX_PRE_ADMISSION;
-        match self
+            && self.writer.is_some()
+            && self.links.len() < bootstrap::MAX_CONNECTIONS
+            && self.pre_admission < bootstrap::MAX_PRE_ADMISSION;
+        let Some(started) = self
             .ingress
             .receive(recipient, target, datagram, now, accept)
-        {
-            Some(ingress::Input::Live(handle, packet)) => {
-                if let Some(link) = self.links.get(&handle) {
-                    link.receive(packet);
-                }
-            }
-            Some(ingress::Input::Started(handle, cid, binding, port)) => {
-                let Some((registrar, worker)) = self.registration.as_ref() else {
-                    self.ingress.retire_alias(&binding, cid);
-                    return;
-                };
-                if scope.install(binding.ingress()).is_err() {
-                    self.ingress.retire_alias(&binding, cid);
-                    return;
-                }
-                let (link, runnable) =
-                    owner::Owner::pair(handle, port, self.to_shard.clone(), cid, binding);
-                let Ok(registered) = registrar.try_register_on(*worker, runnable) else {
-                    self.ingress.retire_alias(&link.binding, cid);
-                    return;
-                };
-                self.joins.track(handle, registered.into_join());
-                let link = self.links.entry(handle).or_insert(link);
-                self.pre_admission = self.pre_admission.saturating_add(1);
-                if !self.ingress.publish(cid, &link.binding, now) {
-                    self.unlink(handle);
-                }
-            }
-            None => {}
+        else {
+            return;
+        };
+        let (Some((registrar, worker)), Some(writer)) = (&self.registration, &self.writer) else {
+            return;
+        };
+        let bootstrap::Started(handle, ref aliases, _) = started;
+        let Ok(inbox) = aliases.binding().ingress().install_inbox() else {
+            return;
+        };
+        if !aliases.publish_initial(now) {
+            return;
         }
+        let (channels, runnable) = owner::Owner::pair(
+            started,
+            self.to_shard.clone(),
+            inbox,
+            writer.clone(),
+            self.home,
+            self.controller.clone(),
+        );
+        let Ok(registered) = registrar.try_register_on(*worker, runnable) else {
+            return;
+        };
+        let link = Link::from_channels(channels);
+        #[cfg(feature = "sim")]
+        let link = {
+            let mut link = link;
+            link.resident = Some(registered.id());
+            link
+        };
+        self.joins.track(handle, registered.into_join());
+        self.links.insert(handle, link);
+        self.pre_admission = self.pre_admission.saturating_add(1);
     }
 
     pub fn poll(
         &mut self,
-        shard: ShardId,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
-        cx: &mut Context<'_>,
     ) -> std::io::Result<()> {
         let Some(socket) = self.socket else {
             return Ok(());
@@ -506,30 +658,50 @@ impl QuicShard {
             let Some((handle, retirement)) = self.joins.try_recv() else {
                 break;
             };
-            if self.links.contains_key(&handle) {
+            if let Some(link) = self.links.get_mut(&handle) {
                 if let RunnableRetirement::Joined(Err(error)) = retirement {
                     tracing::warn!(%error, "QUIC owner execution ended");
                 }
-                self.closed(handle, None, events, core);
-                self.unlink(handle);
+                link.retiring = true;
+                link.binding.withdraw();
+                if link.output.fence().is_some() {
+                    self.draining.insert(handle);
+                } else {
+                    self.closed(handle, events, core);
+                    self.unlink(handle);
+                }
             }
         }
-        if !self.blocked.is_empty()
-            && let Poll::Ready(result) = socket.poll_writable(cx)
-        {
-            result?;
-            for _ in 0..POLL_BUDGET {
-                let Some(handle) = self.blocked.pop_first() else {
-                    break;
-                };
-                self.wake(handle);
+        let mut settled = arrayvec::ArrayVec::<_, POLL_BUDGET>::new();
+        for &handle in &self.draining {
+            let Some(output) = self
+                .links
+                .get(&handle)
+                .and_then(|link| link.output.observer())
+            else {
+                return Err(std::io::Error::other("missing retiring QUIC writer"));
+            };
+            if output.is_lost() {
+                return Err(std::io::Error::other(
+                    "retiring QUIC writer lost its disposition",
+                ));
             }
+            if output.is_settled() {
+                settled.push(handle);
+                if settled.is_full() {
+                    break;
+                }
+            }
+        }
+        for handle in settled {
+            self.closed(handle, events, core);
+            self.unlink(handle);
         }
         for _ in 0..POLL_BUDGET {
-            let Ok(turn) = self.turns.try_recv() else {
+            let Ok(work) = self.work.try_recv() else {
                 break;
             };
-            self.service(shard, socket, now, events, core, turn)?;
+            self.service_fabric(now, events, core, work)?;
         }
         while let Some(handle) = core.pop_ready_quic() {
             self.wake(handle);
@@ -537,148 +709,136 @@ impl QuicShard {
         Ok(())
     }
 
-    fn service(
+    fn service_fabric(
         &mut self,
-        shard: ShardId,
-        socket: UdpPort,
         now: Instant,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
-        owner::Turn {
+        owner::FabricWork {
             handle,
-            mut port,
-            mut session,
             response,
-            received,
-        }: owner::Turn,
+            datagrams,
+            datagram_work,
+            input,
+            progress,
+            status,
+        }: owner::FabricWork,
     ) -> std::io::Result<()> {
         let Some(link) = self.links.get_mut(&handle) else {
             return Ok(());
         };
-        if link.retiring {
-            self.closed(handle, session.installed.take(), events, core);
+        if link.retiring || status.closed {
+            self.closed(handle, events, core);
             self.unlink(handle);
             return Ok(());
         }
-        for control in link.controls.drain(..) {
-            session.control(control);
-        }
-        if let Some(response) = response {
-            link.redeeming = false;
-            session.response = Some(response);
-        }
-        if !port.is_closing()
-            && session.admitted
-            && let Some(installed) = session.installed.as_mut()
-            && !installed.apply_fabric_receiver_changes(session.serial, core)
-        {
-            port.close();
-        }
-        port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
-        let transport_now = std::time::Instant::now();
-        let (mut reply, mut again, mut app_deadline) = (None, false, None);
-        if !port.is_closing() {
-            match port.take_admit(transport_now) {
-                Ok(Some(body)) => {
-                    let (respond, receive) = oneshot::channel();
-                    let command = AdmissionCommand::redeem_quic(quic_redeem::Command {
-                        shard,
-                        association: handle,
-                        bootstrap: link.binding.bootstrap(),
-                        body,
-                        reply: respond,
-                    });
-                    if self.controller.try_send(command.into()).is_ok() {
-                        link.redeeming = true;
-                        reply = Some(receive);
-                    } else {
-                        port.close();
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => port.close(),
-            }
-            if received
-                && session.admitted
-                && let Some(installed) = &mut session.installed
-                && !installed.failed
-                && !installed.handoff.failed()
-            {
-                installed.receive_datagram(session.serial, &mut port, now, core);
-            }
-            if !port.is_closing() {
-                if !session.poll(&mut port, now, transport_now, events, core) {
-                    port.close();
-                } else if let Some(installed) = session.installed.as_mut() {
-                    app_deadline = installed.output.as_ref().map(|output| output.deadline);
-                    again = session.admitted
-                        && port.application_ready()
-                        && (session.data_runnable || installed.handoff.commands_pending());
-                }
-            }
-        }
-
-        if port.is_admitted() && std::mem::take(&mut link.pre_admission) {
+        if status.admitted && std::mem::take(&mut link.pre_admission) {
             self.pre_admission = self.pre_admission.saturating_sub(1);
         }
-        self.ingress
-            .maintain_cids(&link.binding, &mut port, &mut link.aliases, now);
-        // Application actions may have revoked a resource during this turn.
-        port.fence_output(|tag| session.authorizes(tag, now, core.quic_execution()));
-        if let Output::Invalidated(id) = port.output() {
-            port.settle_output(id, Submission::Cancelled)
-                .map_err(std::io::Error::other)?;
+        if let Some(attempt) = status.applied {
+            self.fenced(handle, Some(attempt));
         }
-        ingress::reconcile_output(&port, &mut link.tx);
-        if self.blocked.contains(&handle) && !matches!(port.output(), Output::Ready(_)) {
-            self.blocked.remove(&handle);
-        }
-        if !port.is_closed() && !self.blocked.contains(&handle) {
-            if port.prepare_output().is_err() {
-                port.close();
-            }
-            match ingress::flush(
-                &mut port,
-                &mut link.tx,
-                |tag| session.authorizes(tag, now, core.quic_execution()),
-                |slot, datagram| socket.submit_datagram(slot, datagram),
-            )? {
-                Some(DatagramSubmission::Blocked) => {
-                    self.blocked.insert(handle);
+        let Some(link) = self.links.get_mut(&handle) else {
+            return Ok(());
+        };
+        let Some(installed) = link.installed.as_mut() else {
+            return Err(std::io::Error::other(
+                "native Fabric request without installation",
+            ));
+        };
+        let mut output = ApplicationOutput::default();
+        let receiver_progress = progress
+            .receiver
+            .is_some_and(|write| installed.settle_receiver_write(write, core, now));
+        let feedback_progress = progress
+            .feedback
+            .is_some_and(|result| installed.settle_feedback(result));
+        let mut close = progress
+            .stream
+            .is_some_and(|(progress, at)| !installed.apply_stream_progress(progress, at));
+        let mut runnable = datagram_work || receiver_progress || feedback_progress;
+        if !close && !status.closing {
+            if status.admitted {
+                close = !installed.apply_fabric_receiver_changes(handle, core);
+                if !close && !installed.failed && !installed.handoff.failed() {
+                    installed.admit_datagrams(handle, datagrams, now, core);
                 }
-                Some(DatagramSubmission::Submitted) => again = true,
-                None | Some(DatagramSubmission::PathMtu) => {}
+            }
+            if !close {
+                match installed.service_application(
+                    ApplicationInput {
+                        serial: handle,
+                        at: now,
+                        status: &status,
+                        response,
+                        stream: input,
+                    },
+                    events,
+                    core,
+                    &mut output,
+                ) {
+                    Ok(more) => runnable |= more,
+                    Err(()) => close = true,
+                }
             }
         }
-        if port.is_closing() {
-            self.ingress
-                .maintain_cids(&link.binding, &mut port, &mut link.aliases, now);
-            self.closed(handle, session.installed.take(), events, core);
-            app_deadline = None;
-        }
-        self.fenced(handle);
-        if port.is_closed() {
-            self.unlink(handle);
+        runnable |= !status.closing && !close && installed.handoff.commands_pending();
+        let signaling_deadline = installed.output.as_ref().map(|output| output.deadline);
+        let lifecycle_changed = std::mem::take(&mut installed.ingress_changed);
+        let ingress = lifecycle_changed.then(|| installed.ingress_grants());
+        let receiver_changes = installed.take_receiver_changes(lifecycle_changed);
+        let datagram_budget = if close || installed.failed || installed.handoff.failed() {
+            0
         } else {
-            if port.has_output_authority() {
-                self.protected.insert(handle);
-            } else {
-                self.protected.remove(&handle);
+            MAX_PENDING_ADMISSIONS.saturating_sub(installed.admissions.len())
+        };
+        if !status.authorities.is_empty()
+            || output.stream.is_some()
+            || output.receiver.is_some()
+            || output.feedback.is_some()
+        {
+            self.protected.insert(handle);
+        } else {
+            self.protected.remove(&handle);
+        }
+        let permit = link.output.offer()?;
+        let mut grants = Vec::new();
+        let mut remember = |tag| {
+            if !grants.iter().any(|(existing, _)| *existing == tag)
+                && let Some(grant) = installed.bind_output(handle, tag, now, core.quic_execution())
+            {
+                grants.push((tag, grant));
             }
-            let again = again && !self.blocked.contains(&handle);
-            let Some(link) = self.links.get(&handle) else {
-                return Ok(());
-            };
-            if let Err(installed) = link.recycle(owner::Credit {
-                port,
-                session,
-                again,
-                app_deadline,
-                reply,
-            }) {
-                self.closed(handle, installed, events, core);
-                self.unlink(handle);
-            }
+        };
+        for tag in status.authorities {
+            remember(tag);
+        }
+        if let Some((_, tag)) = &output.stream {
+            remember(*tag);
+        }
+        if let Some(write) = &output.receiver {
+            remember(write.authority());
+        }
+        if let Some(feedback) = &output.feedback {
+            remember(feedback.authority);
+        }
+        if !link.deliver_fabric(owner::FabricCompletion {
+            output,
+            close,
+            ingress,
+            receiver_changes,
+            datagram_budget,
+            signaling_deadline,
+            runnable,
+            ack_cutoff: self
+                .cutoff
+                .as_ref()
+                .is_some_and(|(pending, _)| pending.contains_key(&handle)),
+            permit,
+            grants,
+        }) {
+            self.closed(handle, events, core);
+            self.unlink(handle);
         }
         Ok(())
     }
@@ -689,30 +849,28 @@ impl QuicShard {
                 .pre_admission
                 .saturating_sub(usize::from(link.pre_admission));
             link.binding.withdraw();
-            for cid in link.aliases {
-                self.ingress.retire_alias(&link.binding, cid);
-            }
         }
         self.protected.remove(&handle);
-        self.blocked.remove(&handle);
-        self.fenced(handle);
+        self.draining.remove(&handle);
+        self.fenced(handle, None);
     }
 
     fn closed(
         &mut self,
         handle: ConnectionHandle,
-        installed: Option<Box<Installed>>,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
     ) {
-        let Some(identity) = self
-            .links
-            .get_mut(&handle)
-            .and_then(|link| link.identity.take())
-        else {
+        let Some(link) = self.links.get_mut(&handle) else {
             return;
         };
+        let Some(identity) = link.identity.take() else {
+            return;
+        };
+        let installed = link.installed.take();
         self.connections.remove(&identity.connection);
+        #[cfg(feature = "sim")]
+        crate::sim_metrics::residence::retired(identity.connection);
         if let Some(installed) = installed {
             installed.retire_publishers(core);
             installed.retire_receivers(core);
@@ -728,59 +886,40 @@ impl QuicShard {
 }
 
 impl Installed {
-    fn receive_datagram(
+    fn admit_datagrams(
         &mut self,
         serial: NonZeroU64,
-        peer: &mut Association,
+        datagrams: impl IntoIterator<Item = data::FabricInput>,
         now: Instant,
         core: &mut super::core::ShardCore,
-    ) -> bool {
-        if self.admissions.len() >= MAX_PENDING_ADMISSIONS {
-            return false;
-        }
-        let Some(received) = peer.read_native_datagram(|datagram| {
-            self.ingest_native_datagram(serial, datagram, core, now)
-        }) else {
-            return false;
+    ) {
+        let Some(revision) = self.output_revision(serial, core) else {
+            return;
         };
-        if let Ok(Some((reference, unit_seq))) = received
-            && let Some(revision) = self.output_revision(serial, core)
-            && let Some(resource) = self.publisher_authority(reference)
-        {
-            let admission = (reference, unit_seq, OutputAuthority { revision, resource });
-            if !self.admissions.contains(&admission) {
-                self.admissions.push_back(admission);
+        let Some(publisher) = core.quic_owner_handle(self.transport) else {
+            return;
+        };
+        for datagram in datagrams {
+            if self.admissions.len() >= MAX_PENDING_ADMISSIONS {
+                break;
+            }
+            if let Some((reference, unit_seq)) = datagram.admit(core, publisher, serial, now)
+                && let Some(resource) = self.publisher_authority(reference)
+            {
+                let admission = (reference, unit_seq, OutputAuthority { revision, resource });
+                if !self.admissions.contains(&admission) {
+                    self.admissions.push_back(admission);
+                }
             }
         }
-        true
     }
 }
 
-impl Session {
-    fn new(serial: NonZeroU64) -> Self {
-        Self {
-            serial,
-            response: None,
-            installed: None,
-            admitted: false,
-            denying: false,
-            data_runnable: false,
-        }
-    }
-
+impl Installed {
     fn control(&mut self, control: Control) {
-        let installed = &mut self.installed;
         match control {
-            Control::Install(value) => {
-                debug_assert!(installed.is_none());
-                *installed = Some(value);
-            }
             Control::Authorization(accepted) => {
-                if let Some(renewal) = installed
-                    .as_mut()
-                    .and_then(|installed| installed.renewal.as_mut())
-                    .filter(|renewal| !renewal.staged)
-                {
+                if let Some(renewal) = self.renewal.as_mut().filter(|renewal| !renewal.staged) {
                     renewal.result = Some(RenewResult {
                         request: renewal.request,
                         accepted,
@@ -788,284 +927,130 @@ impl Session {
                 }
             }
             Control::PublicationCutoff { reference, success } => {
-                if let Some(installed) = installed {
-                    installed.publication_cutoff_result(reference, success);
-                }
+                self.publication_cutoff_result(reference, success)
             }
-            Control::NativeReady => {
-                if let Some(installed) = installed {
-                    installed.handoff.acknowledge_wakeup();
-                }
-            }
+            Control::NativeReady => self.handoff.acknowledge_wakeup(),
         }
     }
 
-    fn authorizes(
-        &self,
-        authority: OutputAuthority,
-        now: Instant,
-        execution: &mut super::core::ShardExecution,
-    ) -> bool {
-        self.installed.as_ref().is_some_and(|installed| {
-            installed.authorizes_output(self.serial, authority, now, execution)
-        })
+    fn apply_stream_progress(&mut self, progress: stream::Progress, at: Instant) -> bool {
+        match progress {
+            stream::Progress::Idle => false,
+            stream::Progress::Opened(fabric) => {
+                if self.peer_fabric.is_some() {
+                    return false;
+                }
+                self.peer_fabric = Some(fabric);
+                self.handoff.opened(Opened {
+                    channel: CONTROL_CHANNEL,
+                    at,
+                })
+            }
+            stream::Progress::State => self.output.take().is_some_and(|output| {
+                self.handoff.progress(SignalingProgress {
+                    sequence: output.sequence,
+                    cid: output.cid,
+                    at,
+                })
+            }),
+            stream::Progress::Renew => self.renewal.take().is_some_and(|renewal| renewal.staged),
+            stream::Progress::Data => std::mem::take(&mut self.data_control_staged),
+        }
     }
 
-    fn poll(
+    fn service_application(
         &mut self,
-        peer: &mut Association,
-        now: Instant,
-        transport_now: std::time::Instant,
+        ApplicationInput {
+            serial,
+            at: now,
+            status,
+            response,
+            stream: input,
+        }: ApplicationInput<'_>,
         events: &mut VecDeque<ShardEvent>,
         core: &mut super::core::ShardCore,
-    ) -> bool {
-        if self.installed.as_ref().is_some_and(|installed| {
-            installed.failed
-                || installed.handoff.failed()
-                || installed
-                    .output
-                    .as_ref()
-                    .is_some_and(|output| now >= output.deadline)
-        }) {
-            return false;
-        }
-        if !peer.application_ready() {
-            self.data_runnable = false;
-            return true;
-        }
-        if let Some(result) = self.response.take() {
-            match result {
-                Ok(reply) if self.installed.is_some() => {
-                    let Some(revision) = self
-                        .installed
-                        .as_ref()
-                        .and_then(|installed| installed.output_revision(self.serial, core))
-                    else {
-                        return false;
-                    };
-                    if peer
-                        .offer_control_authorized(
-                            Kind::AdmitResult,
-                            reply.as_ref(),
-                            Some(OutputAuthority {
-                                revision,
-                                resource: OutputResource::Connection,
-                            }),
-                        )
-                        .is_err()
-                    {
-                        return false;
-                    }
-                }
-                Ok(_) => return false,
-                Err(denial) => {
-                    let Ok(bytes) = encode_admit_result(Err(denial)) else {
-                        return false;
-                    };
-                    if peer
-                        .offer_control_authorized(Kind::AdmitResult, &bytes, None)
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    self.denying = true;
-                }
-            }
-        }
-        if self.admitted {
-            let Some(installed) = self.installed.as_mut() else {
-                return false;
-            };
-            if let Some(command) = installed.handoff.command()
-                && !installed.execute(self.serial, command.into_action(), peer, now, core, events)
-            {
-                return false;
-            }
-            self.data_runnable = installed.receive_datagram(self.serial, peer, now, core);
-            let input = peer.read_control(transport_now);
-            // A single QUIC read can leave another complete frame buffered without a UDP wake.
-            self.data_runnable |= matches!(input, Ok(Read::Frame(_)));
-            match input {
-                Ok(Read::Pending) => {}
-                Ok(Read::Frame(frame)) if frame.kind == Kind::ClientState => {
-                    if !installed.handoff.input(frame.body) {
-                        return false;
-                    }
-                }
-                Ok(Read::Frame(frame)) if frame.kind == Kind::DataControl => {
-                    let Some(Ok(control)) =
-                        pulsebeam_proto::state::codec::decode_data_control_frame(&frame.body)
-                    else {
-                        return false;
-                    };
-                    if let Some(pulsebeam_proto::state::native_data_control::Endpoint::Publisher(
-                        frame,
-                    )) = control.endpoint
-                    {
-                        installed.receive_publisher_control(self.serial, frame, core, now);
-                    } else {
-                        core.receive_quic_data_control(
-                            installed.connection,
-                            installed.transport,
-                            self.serial,
-                            control,
-                            now,
-                        );
-                    }
-                }
-                Ok(Read::Frame(frame)) if frame.kind == Kind::Renew => {
-                    let Ok(renew) = Renew::decode(&frame.body) else {
-                        return false;
-                    };
-                    if installed.renewal.is_some() || installed.last_renewal >= renew.revision.get()
-                    {
-                        return false;
-                    }
-                    installed.last_renewal = renew.revision.get();
-                    installed.renewal = Some(Renewal {
-                        request: renew.revision,
-                        result: None,
-                        staged: false,
-                    });
-                    events.push_back(ShardEvent::RenewAuthorization {
-                        participant: installed.participant,
-                        connection_id: installed.connection,
-                        token: RenewalToken(renew.token.to_owned()),
-                    });
-                }
-                Ok(Read::Frame(frame)) if frame.kind == Kind::Close => return false,
-                _ => return false,
-            }
-            let Some(revision) = installed.output_revision(self.serial, core) else {
-                return false;
-            };
-            let authority = Some(OutputAuthority {
-                revision,
-                resource: OutputResource::Connection,
-            });
-            let mut renewal_staged = installed
-                .renewal
-                .as_ref()
-                .is_some_and(|renewal| renewal.staged);
-            if installed.output.is_none()
-                && !installed.data_control_staged
-                && let Some(renewal) = installed.renewal.as_mut()
-                && let Some(result) = renewal.result.take()
-            {
-                if peer
-                    .offer_control_authorized(Kind::RenewResult, &result.encode(), authority)
-                    .is_err()
-                {
-                    return false;
-                }
-                renewal.staged = true;
-                renewal_staged = true;
-            }
-            if !renewal_staged
-                && !installed.data_control_staged
-                && installed.output.is_none()
-                && let Some(output) = installed.handoff.output()
-            {
-                if peer
-                    .offer_control_authorized(Kind::ServerState, &output.bytes, authority)
-                    .is_err()
-                {
-                    return false;
-                }
-                installed.output = Some(output);
-            }
-            if !renewal_staged
-                && !installed.data_control_staged
-                && installed.output.is_none()
-                && let Some((frame, authority)) = installed.next_data_control(self.serial, core)
-            {
-                if peer
-                    .offer_control_authorized(Kind::DataControl, &frame, Some(authority))
-                    .is_err()
-                {
-                    return false;
-                }
-                installed.data_control_staged = true;
-            }
-            if installed
+        output: &mut ApplicationOutput,
+    ) -> Result<bool, ()> {
+        if self.failed
+            || self.handoff.failed()
+            || self
                 .output
                 .as_ref()
                 .is_some_and(|output| now >= output.deadline)
-            {
-                return false;
-            }
-        }
-        let live = match peer.write_control(transport_now) {
-            Ok(Write::Admitted {
-                kind: Kind::AdmitResult,
-                ..
-            }) if !self.denying => {
-                if !peer.finish_admission() {
-                    return false;
-                }
-                self.admitted = true;
-                self.installed.as_mut().is_some_and(|installed| {
-                    installed.peer_fabric = peer.peer_fabric();
-                    installed.peer_fabric.is_some()
-                        && installed.handoff.opened(Opened {
-                            channel: CONTROL_CHANNEL,
-                            at: now,
-                        })
-                })
-            }
-            Ok(Write::Admitted {
-                kind: Kind::ServerState,
-                ..
-            }) => {
-                let Some(installed) = self.installed.as_mut() else {
-                    return false;
-                };
-                self.data_runnable = true;
-                installed.output.take().is_some_and(|output| {
-                    installed.handoff.progress(SignalingProgress {
-                        sequence: output.sequence,
-                        cid: output.cid,
-                        at: now,
-                    })
-                })
-            }
-            Ok(Write::Admitted {
-                kind: Kind::RenewResult,
-                ..
-            }) => {
-                self.data_runnable = true;
-                self.installed
-                    .as_mut()
-                    .is_some_and(|installed| installed.renewal.take().is_some())
-            }
-            Ok(Write::Admitted {
-                kind: Kind::DataControl,
-                ..
-            }) => {
-                let Some(installed) = self.installed.as_mut() else {
-                    return false;
-                };
-                self.data_runnable = true;
-                std::mem::take(&mut installed.data_control_staged)
-            }
-            // Let the transport serialize a denial before the admission timeout.
-            Ok(
-                Write::Pending
-                | Write::Empty
-                | Write::Admitted {
-                    kind: Kind::AdmitResult,
-                    ..
-                },
-            ) => true,
-            _ => false,
-        };
-        if live
-            && self.admitted
-            && let Some(installed) = self.installed.as_mut()
         {
-            self.data_runnable |= installed.poll_publisher_refresh(self.serial, peer, core, now);
-            self.data_runnable |= installed.poll_data_output(self.serial, peer, core, now);
+            return Err(());
         }
-        live
+        if !status.application_ready {
+            return Ok(false);
+        }
+        if let Some(reply) = response {
+            let revision = self.output_revision(serial, core).ok_or(())?;
+            output.stream = Some((
+                stream::Record::Admit(reply),
+                OutputAuthority {
+                    revision,
+                    resource: OutputResource::Connection,
+                },
+            ));
+            return Ok(false);
+        }
+        if !status.admitted {
+            return Ok(false);
+        }
+        if let Some(command) = self.handoff.command() {
+            self.ingress_changed = true;
+            if !self.execute(serial, command.into_action(), core, events) {
+                return Err(());
+            }
+        }
+        let mut runnable = input.is_some();
+        match input {
+            None => {}
+            Some(stream::Input::State(body)) => {
+                if !self.handoff.input(body) {
+                    return Err(());
+                }
+            }
+            Some(stream::Input::Data(control)) => {
+                if let Some(pulsebeam_proto::state::native_data_control::Endpoint::Publisher(
+                    frame,
+                )) = control.endpoint
+                {
+                    self.receive_publisher_control(serial, frame, core, now);
+                } else {
+                    core.receive_quic_data_control(
+                        self.connection,
+                        self.transport,
+                        serial,
+                        control,
+                        now,
+                    );
+                }
+            }
+            Some(stream::Input::Renew { revision, token }) => {
+                if self.renewal.is_some() || self.last_renewal >= revision.get() {
+                    return Err(());
+                }
+                self.last_renewal = revision.get();
+                self.renewal = Some(Renewal {
+                    request: revision,
+                    result: None,
+                    staged: false,
+                });
+                events.push_back(ShardEvent::RenewAuthorization {
+                    participant: self.participant,
+                    connection_id: self.connection,
+                    token: RenewalToken(token),
+                });
+            }
+        }
+        output.stream = self.stage_stream(serial, core)?;
+        if status.datagram_writable {
+            runnable |= self.stage_publisher_refresh(serial, core, now, output);
+            if output.feedback.is_none() {
+                runnable |= self.stage_receiver_output(serial, core, now, output);
+            }
+        }
+        Ok(runnable)
     }
 }

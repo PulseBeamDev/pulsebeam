@@ -17,6 +17,7 @@
 //! Compiled only under the `sim` feature.
 
 pub mod regional_permit;
+pub mod residence;
 pub mod rtc;
 pub mod wan_repair;
 

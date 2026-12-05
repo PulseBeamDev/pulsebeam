@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
@@ -7,10 +7,10 @@ use pulsebeam_agent_quic::{
         BindingId, Bindings, DataBinding, FabricBinding, FabricOffer, InstallError, PayloadBinding,
         rtp_profile,
     },
-    records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
+    records::RtcpSenderReport,
     transport::{
         DatagramAdmission,
-        framing::{SendProgress, Sender},
+        framing::{SendError, SendProgress, Sender},
     },
 };
 use pulsebeam_core::{
@@ -27,23 +27,30 @@ use pulsebeam_proto::{
 };
 use pulsebeam_runtime::time::Instant;
 
-use super::{Association, Fact, Installed, OutputAuthority, OutputResource, ShardEvent};
+use super::{
+    ApplicationOutput, Fact, Feedback, FeedbackOffer, Installed, OutputAuthority, OutputResource,
+    ResourceGeneration, ShardEvent,
+};
 use crate::{
     control::native::{Preparation, ReceiveTransport, ReceiverPreparation, ResourceExecution},
     entity::ProjectRoomKey,
+    native_quic::fabric::ReaderGrant,
     participant::{
         data_fabric::project_record,
+        media_authority::MediaAuthority,
         policy::{
             ExecutionFailure, ExecutionFailureKind, ReceiverBinding, ReceiverExecution,
             ResourceObservation,
         },
     },
-    route::fabric::local::{DataWrite, Emission, OutputEvidence, PacketView, RepairRequest},
+    route::fabric::local::{
+        DataWrite, Emission, OutputEvidence, OwnedPacket, OwnedRtpOffer, PacketView, RepairRequest,
+    },
     rtp::fabric_egress::timeline,
     shard::{
-        core::ShardCore,
+        core::{QuicDataReceipt, QuicRead, ShardCore},
         participants::{ParticipantHandle, QuicFabricChanges},
-        router::FabricLocalBranch,
+        router::{FabricLocalBranch, FabricRtpReceipt},
     },
     track::Track,
 };
@@ -55,6 +62,18 @@ pub(super) struct Subscribers {
     bindings: Bindings<PayloadBinding, u64>,
     owned: BTreeMap<u64, Subscriber>,
     by_branch: BTreeMap<FabricLocalBranch, u64>,
+    changes: Vec<ReceiverChange>,
+}
+
+pub(super) struct RefreshGrant {
+    pub ssrc: NonZeroU32,
+    pub branch: FabricLocalBranch,
+    pub generation: MediaAuthority,
+}
+
+pub(super) enum ReceiverRetirement {
+    Stale,
+    Removed(ShardEvent),
 }
 
 struct Subscriber {
@@ -64,30 +83,32 @@ struct Subscriber {
     target: Option<DecodeTarget>,
     payload: SubscriberPayload,
     emission: Emission,
-    branch: Option<FabricLocalBranch>,
+    reader: Option<ReaderGrant>,
     execution: ReceiverExecution,
     sequence: u64,
+    wire_generation: ResourceGeneration,
+    reset: bool,
+    deferred: Option<DeferredReceiver>,
 }
 
 impl Subscriber {
+    fn branch(&self) -> Option<FabricLocalBranch> {
+        self.reader.as_ref().map(|reader| reader.branch)
+    }
+
     fn withdraw_branch(
         &mut self,
         by_branch: &mut BTreeMap<FabricLocalBranch, u64>,
         receiver: Option<ParticipantHandle>,
         core: &mut ShardCore,
     ) {
-        match &mut self.payload {
-            SubscriberPayload::Data { wire, .. } => wire.discard(),
-            SubscriberPayload::Rtp(output) => {
-                output.wire.discard();
-                output.dd.lose_context();
-                output.pending_report = None;
-            }
-        }
-        if let Some(branch) = self.branch.take() {
-            by_branch.remove(&branch);
+        self.wire_generation.fence();
+        self.reset = true;
+        self.deferred = None;
+        if let Some(grant) = self.reader.take() {
+            by_branch.remove(&grant.branch);
             if let Some(receiver) = receiver {
-                core.retire_quic_receiver_branch(branch, receiver);
+                core.retire_quic_receiver_branch(grant.branch, receiver);
             }
         }
         self.execution.ready = false;
@@ -100,7 +121,7 @@ impl Subscriber {
         receiver: ParticipantHandle,
         core: &mut ShardCore,
     ) {
-        if let Some(branch) = self.branch {
+        if let Some(branch) = self.branch() {
             if self.execution.enabled && core.quic_rtp_branch_live(branch, receiver) {
                 return;
             }
@@ -131,11 +152,15 @@ impl Subscriber {
         if let Some(branch) = branch
             && let std::collections::btree_map::Entry::Vacant(entry) = by_branch.entry(branch)
         {
+            let Some(grant) = core.register_quic_fabric_reader(receiver, branch) else {
+                core.retire_quic_receiver_branch(branch, receiver);
+                return;
+            };
             entry.insert(reference);
-            self.branch = Some(branch);
-            core.register_quic_fabric_reader(receiver, branch);
-            if matches!(&self.payload, SubscriberPayload::Rtp(output)
-                if output.profile == Profile::H264 || self.target.is_some() || output.await_whole_entry)
+            self.reader = Some(grant);
+            self.wire_generation = ResourceGeneration::default();
+            if matches!(&self.payload, SubscriberPayload::Rtp(media)
+                if media.profile == Profile::H264 || self.target.is_some() || media.await_whole_entry)
             {
                 core.request_quic_receiver_refresh(receiver, branch);
             }
@@ -145,12 +170,44 @@ impl Subscriber {
 }
 
 enum SubscriberPayload {
+    Data { endpoint: SubscriberBinding },
+    Rtp(RtpBinding),
+}
+
+struct RtpBinding {
+    profile: Profile,
+    ssrc: NonZeroU32,
+    requires_source_dd: bool,
+    await_whole_entry: bool,
+}
+
+enum Projector {
     Data {
-        endpoint: SubscriberBinding,
         capture_clock: Option<DataV1CaptureClock>,
         wire: Box<FramedOutput<()>>,
     },
     Rtp(Box<RtpOutput>),
+}
+
+pub(crate) struct ReceiverChange(Change);
+
+enum Change {
+    Install(u64, NonZeroU16, Projector),
+    Reset {
+        reference: u64,
+        await_whole_entry: bool,
+    },
+    Invalidate {
+        reference: u64,
+        offer: DeferredReceiver,
+    },
+    Remove(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeferredReceiver {
+    key: OutputKey,
+    expires: Instant,
 }
 
 struct RtpOutput {
@@ -175,6 +232,7 @@ struct RtpCommit {
     timeline: timeline::Timeline<FabricLocalBranch>,
     dd: Option<output::Prepared<FabricLocalBranch>>,
     sender_ntp: Option<u64>,
+    payload_bytes: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +262,44 @@ struct FramedOutput<T> {
 enum OutputError {
     Deferred { runnable: bool },
     Rejected,
+    Cutoff,
+}
+
+pub(crate) struct ReceiverWrite {
+    authority: OutputAuthority,
+    read: ReceiverRead,
+    result: Option<ReceiverResult>,
+}
+
+impl ReceiverWrite {
+    pub(crate) fn authority(&self) -> OutputAuthority {
+        self.authority
+    }
+}
+
+struct ReceiverResult {
+    at: Instant,
+    result: Result<(), OutputError>,
+    deferred: Option<DeferredReceiver>,
+}
+
+enum ReceiverRead {
+    Rtp {
+        read: QuicRead<FabricRtpReceipt>,
+        sequence: u64,
+        offer: Option<OwnedRtpOffer>,
+    },
+    Data {
+        read: QuicRead<QuicDataReceipt>,
+        offer: Option<DataImage>,
+    },
+}
+
+struct DataImage {
+    sequence: u64,
+    packet: OwnedPacket,
+    repair: Option<RepairRequest>,
+    expires: Instant,
 }
 
 impl<T> FramedOutput<T> {
@@ -253,13 +349,12 @@ impl<T> FramedOutput<T> {
         self.sender.discard_pending();
     }
 
-    fn offer(
+    fn stage(
         &mut self,
         key: OutputKey,
         now: Instant,
-        peer: &mut Association,
         prepare: impl FnOnce(Agreement, &mut [u8]) -> Option<(usize, T)>,
-    ) -> Result<T, OutputError> {
+    ) -> Result<(), OutputError> {
         if let Some((previous, _)) = &self.pending
             && *previous != key
         {
@@ -269,8 +364,7 @@ impl<T> FramedOutput<T> {
             {
                 // The same staged packet may already have slices in quiche
                 // and at the peer. Do not reframe it under a new grant.
-                peer.retire_output();
-                return Err(OutputError::Rejected);
+                return Err(OutputError::Cutoff);
             }
             self.discard();
         }
@@ -283,34 +377,48 @@ impl<T> FramedOutput<T> {
                 .map_err(|_| OutputError::Rejected)?;
             self.pending = Some((key, commit));
         }
-        let result = peer.offer_packet_authorized(&mut self.sender, now.into_std(), key.authority);
-        match result {
-            Ok(SendProgress::Admitted) => self
-                .pending
-                .take()
-                .map(|(_, state)| state)
-                .ok_or(OutputError::Rejected),
+        Ok(())
+    }
+
+    fn admit(
+        &mut self,
+        authority: OutputAuthority,
+        offer: impl FnOnce(&mut Sender, OutputAuthority) -> Result<SendProgress, SendError>,
+    ) -> Result<(), OutputError> {
+        match offer(&mut self.sender, authority) {
+            Ok(SendProgress::Admitted) => Ok(()),
             Ok(SendProgress::Partial) => Err(OutputError::Deferred { runnable: true }),
             Ok(SendProgress::Deferred(reason)) => Err(OutputError::Deferred {
                 runnable: reason == DatagramAdmission::ControlTurn,
             }),
-            Ok(SendProgress::Idle) | Err(_) => {
-                self.discard();
-                Err(OutputError::Rejected)
-            }
+            Ok(SendProgress::Idle) | Err(_) => Err(OutputError::Rejected),
         }
+    }
+
+    fn commit(&mut self, key: OutputKey) -> Result<T, OutputError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == key)
+        {
+            return self
+                .pending
+                .take()
+                .map(|(_, commit)| commit)
+                .ok_or(OutputError::Rejected);
+        }
+        Err(OutputError::Rejected)
     }
 }
 
 impl RtpOutput {
-    fn offer(
+    fn stage(
         &mut self,
         (branch, authority): (FabricLocalBranch, OutputAuthority),
         now: Instant,
         packet: PacketView<'_>,
         sequence: u64,
         evidence: OutputEvidence,
-        peer: &mut Association,
     ) -> Result<(), OutputError> {
         if let Some(fence) = evidence.reset_after
             && self.dd_reset != Some((branch, fence))
@@ -348,12 +456,7 @@ impl RtpOutput {
             }),
         };
         let payload_bytes = u32::try_from(packet.payload().len()).unwrap_or(0);
-        let RtpCommit {
-            projected,
-            timeline: next,
-            dd,
-            sender_ntp,
-        } = self.wire.offer(key, now, peer, |agreement, bytes| {
+        self.wire.stage(key, now, |agreement, bytes| {
             let header = packet.header();
             if header.profile != self.profile {
                 return None;
@@ -423,9 +526,21 @@ impl RtpOutput {
                     timeline: next,
                     dd,
                     sender_ntp: evidence.sender_ntp,
+                    payload_bytes,
                 },
             ))
-        })?;
+        })
+    }
+
+    fn commit(&mut self, key: OutputKey, now: Instant) -> Result<(), OutputError> {
+        let (branch, authority) = (key.branch, key.authority);
+        let RtpCommit {
+            projected,
+            timeline: next,
+            dd,
+            sender_ntp,
+            payload_bytes,
+        } = self.wire.commit(key)?;
         if let Some(dd) = dd {
             self.dd.commit(dd).map_err(|_| OutputError::Rejected)?;
         }
@@ -462,35 +577,265 @@ impl RtpOutput {
         Ok(())
     }
 
-    fn poll_report(
+    fn stage_report(
         &mut self,
         binding: NonZeroU16,
         now: Instant,
-        peer: &mut Association,
         current: OutputAuthority,
+    ) -> Option<FeedbackOffer> {
+        let (sampled, report, authority) = self.pending_report?;
+        let deadline = sampled + Duration::from_secs(1);
+        if authority != current || now >= deadline {
+            self.pending_report = None;
+            return None;
+        }
+        Some(FeedbackOffer {
+            binding,
+            authority,
+            body: Feedback::SenderReport(report),
+            deadline,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ResidentEgress {
+    installed: BTreeMap<u64, (NonZeroU16, Projector)>,
+    reports: BTreeSet<u64>,
+}
+
+impl ResidentEgress {
+    pub(crate) fn apply(&mut self, change: ReceiverChange) {
+        match change.0 {
+            Change::Install(reference, binding, projector) => {
+                self.installed.insert(reference, (binding, projector));
+            }
+            Change::Remove(reference) => {
+                self.reports.remove(&reference);
+                self.installed.remove(&reference);
+            }
+            Change::Reset {
+                reference,
+                await_whole_entry,
+            } => {
+                self.reports.remove(&reference);
+                match self.installed.get_mut(&reference) {
+                    Some((_, Projector::Data { wire, .. })) => wire.discard(),
+                    Some((_, Projector::Rtp(output))) => {
+                        output.wire.discard();
+                        output.dd.lose_context();
+                        output.pending_report = None;
+                        output.await_whole_entry |= await_whole_entry;
+                    }
+                    None => {}
+                }
+            }
+            Change::Invalidate { reference, offer } => match self.installed.get_mut(&reference) {
+                Some((_, Projector::Data { wire, .. }))
+                    if wire
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == offer.key) =>
+                {
+                    wire.discard()
+                }
+                Some((_, Projector::Rtp(output)))
+                    if output
+                        .wire
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(key, _)| *key == offer.key) =>
+                {
+                    output.wire.discard();
+                    if offer.filtered() {
+                        output.dd.lose_context();
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    pub(crate) fn report_authorities(&self, mut visit: impl FnMut(OutputAuthority)) {
+        for reference in &self.reports {
+            if let Some((_, Projector::Rtp(output))) = self.installed.get(reference)
+                && let Some((_, _, tag)) = output.pending_report
+            {
+                visit(tag);
+            }
+        }
+    }
+
+    pub(crate) fn poll_report(
+        &mut self,
+        now: Instant,
+        mut offer: impl FnMut(FeedbackOffer) -> Result<(), DatagramAdmission>,
     ) -> bool {
-        let Some((sampled, report, authority)) = self.pending_report else {
+        while let Some(&reference) = self.reports.first() {
+            let Some((binding, Projector::Rtp(output))) = self.installed.get_mut(&reference) else {
+                self.reports.remove(&reference);
+                continue;
+            };
+            let Some((_, _, authority)) = output.pending_report else {
+                self.reports.remove(&reference);
+                continue;
+            };
+            let Some(report) = output.stage_report(*binding, now, authority) else {
+                self.reports.remove(&reference);
+                continue;
+            };
+            match offer(report) {
+                Err(DatagramAdmission::ControlTurn) => return true,
+                Err(DatagramAdmission::Full) => return false,
+                result => {
+                    if result.is_ok() {
+                        output.last_report = Some(now);
+                    }
+                    output.pending_report = None;
+                    self.reports.remove(&reference);
+                    if result.is_ok() {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        write: &mut ReceiverWrite,
+        now: Instant,
+        send: impl FnOnce(&mut Sender, OutputAuthority) -> Result<SendProgress, SendError>,
+    ) -> bool {
+        let tag = write.authority;
+        let OutputResource::Subscriber {
+            reference, branch, ..
+        } = tag.resource
+        else {
             return false;
         };
-        if authority != current || now.saturating_duration_since(sampled) > Duration::from_secs(1) {
-            self.pending_report = None;
+        let Some((_, output)) = self.installed.get_mut(&reference) else {
             return false;
-        }
-        match peer.offer_datagram_authorized(
-            Datagram {
-                kind: DatagramKind::Rtcp,
-                binding,
-                payload: &report.encode(),
-            },
-            authority,
-        ) {
-            Err(DatagramAdmission::ControlTurn) => return true,
-            Err(DatagramAdmission::Full) => return false,
-            Ok(()) => self.last_report = Some(now),
-            Err(DatagramAdmission::Size | DatagramAdmission::Unsupported) => {}
-        }
-        self.pending_report = None;
-        false
+        };
+        let mut deferred = None;
+        let result = match (&mut write.read, output) {
+            (
+                ReceiverRead::Rtp {
+                    read,
+                    sequence,
+                    offer,
+                },
+                Projector::Rtp(output),
+            ) if read.is_live(now) => {
+                let Some(OwnedRtpOffer {
+                    packet,
+                    evidence,
+                    expires,
+                }) = offer.take()
+                else {
+                    return false;
+                };
+                let result = packet
+                    .arrival_view(packet.remaining_hops())
+                    .ok_or(OutputError::Rejected)
+                    .and_then(|packet| {
+                        output.stage((branch, tag), now, packet, *sequence, evidence)
+                    })
+                    .and_then(|()| output.wire.admit(tag, send));
+                match result {
+                    Ok(()) => {
+                        let result = output
+                            .wire
+                            .pending
+                            .as_ref()
+                            .map(|(key, _)| *key)
+                            .ok_or(OutputError::Rejected)
+                            .and_then(|key| output.commit(key, now));
+                        if result.is_ok() && output.pending_report.is_some() {
+                            self.reports.insert(reference);
+                        }
+                        result
+                    }
+                    Err(OutputError::Deferred { .. }) => {
+                        deferred = output
+                            .wire
+                            .pending
+                            .as_ref()
+                            .map(|(key, _)| DeferredReceiver { key: *key, expires });
+                        result
+                    }
+                    Err(_) => {
+                        output.wire.discard();
+                        output.dd.lose_context();
+                        result
+                    }
+                }
+            }
+            (
+                ReceiverRead::Data {
+                    read,
+                    offer: Some(image),
+                },
+                Projector::Data {
+                    capture_clock,
+                    wire,
+                },
+            ) if read.is_live(now) => {
+                let clock =
+                    capture_clock
+                        .as_ref()
+                        .map(|clock| pulsebeam_proto::data_record::Clock {
+                            id: &clock.id,
+                            epoch: clock.epoch,
+                        });
+                let key = OutputKey {
+                    authority: tag,
+                    branch,
+                    position: image.sequence,
+                    repair: image.repair,
+                    rtp: None,
+                };
+                let result = wire
+                    .stage(key, now, |agreement, bytes| {
+                        let packet = image.packet.arrival_view(image.packet.remaining_hops())?;
+                        project_record(&packet, clock, image.repair.map(|repair| repair.fragment))
+                            .ok()?;
+                        Some((agreement.write(&packet, bytes).ok()?, ()))
+                    })
+                    .and_then(|()| wire.admit(tag, send));
+                match result {
+                    Ok(()) => wire.commit(key),
+                    Err(OutputError::Deferred { .. }) => {
+                        deferred = Some(DeferredReceiver {
+                            key,
+                            expires: image.expires,
+                        });
+                        result
+                    }
+                    Err(_) => {
+                        wire.discard();
+                        result
+                    }
+                }
+            }
+            _ => Err(OutputError::Rejected),
+        };
+        let cutoff = matches!(result, Err(OutputError::Cutoff));
+        write.result = Some(ReceiverResult {
+            at: now,
+            result,
+            deferred,
+        });
+        cutoff
+    }
+}
+
+impl DeferredReceiver {
+    fn filtered(self) -> bool {
+        self.key
+            .rtp
+            .is_some_and(|key| matches!(key.mode, output::Mode::Filtered(_)))
     }
 }
 
@@ -500,6 +845,7 @@ impl Default for Subscribers {
             bindings: Bindings::new(MAX_SUBSCRIBERS),
             owned: BTreeMap::new(),
             by_branch: BTreeMap::new(),
+            changes: Vec::new(),
         }
     }
 }
@@ -524,7 +870,7 @@ impl Installed {
         match plan {
             ReceiverPreparation::Ready(plan) => {
                 let peer = self.peer_fabric.ok_or(ExecutionFailureKind::Retired)?;
-                let (binding, payload, emission) = match plan.transport {
+                let (binding, payload, projector, emission) = match plan.transport {
                     ReceiveTransport::QuicData(fabric) => {
                         let binding = DataBinding::from_parameters(fabric.parameters)
                             .ok_or(ExecutionFailureKind::Invalid)?;
@@ -533,6 +879,8 @@ impl Installed {
                             PayloadBinding::Data(binding),
                             SubscriberPayload::Data {
                                 endpoint: fabric.endpoint,
+                            },
+                            Projector::Data {
                                 capture_clock: fabric.capture_clock,
                                 wire: Box::new(wire),
                             },
@@ -578,7 +926,13 @@ impl Installed {
                         }
                         (
                             PayloadBinding::from(binding),
-                            SubscriberPayload::Rtp(Box::new(RtpOutput {
+                            SubscriberPayload::Rtp(RtpBinding {
+                                profile,
+                                ssrc: binding.ssrc(),
+                                requires_source_dd: guarantees_dd,
+                                await_whole_entry: false,
+                            }),
+                            Projector::Rtp(Box::new(RtpOutput {
                                 profile,
                                 ssrc: binding.ssrc(),
                                 wire,
@@ -624,11 +978,21 @@ impl Installed {
                         target: plan.policy.decode_target,
                         payload,
                         emission,
-                        branch: None,
+                        reader: None,
                         execution,
                         sequence,
+                        wire_generation: ResourceGeneration::default(),
+                        reset: false,
+                        deferred: None,
                     },
                 );
+                self.subscribers
+                    .changes
+                    .push(ReceiverChange(Change::Install(
+                        reference,
+                        binding.binding_id(),
+                        projector,
+                    )));
                 if !self
                     .handoff
                     .fact(Fact::Resource(ResourceObservation::ReceiverBinding {
@@ -662,13 +1026,14 @@ impl Installed {
                     subscriber.target.is_some() && policy.decode_target.is_none();
                 subscriber.target = policy.decode_target;
                 subscriber.sequence = sequence;
+                subscriber.wire_generation = ResourceGeneration::default();
                 subscriber.execution.enabled = policy.enabled;
                 if !policy.enabled || target_changed {
                     if let SubscriberPayload::Rtp(output) = &mut subscriber.payload {
                         output.await_whole_entry |= leaving_filtered;
                     }
                     let receiver = core.quic_owner_handle(self.transport);
-                    let had_branch = subscriber.branch.is_some();
+                    let had_branch = subscriber.branch().is_some();
                     subscriber.withdraw_branch(&mut self.subscribers.by_branch, receiver, core);
                     if had_branch && let Some(receiver) = receiver {
                         core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
@@ -702,35 +1067,31 @@ impl Installed {
         &mut self,
         scope: crate::participant::policy::ExecutionScope,
         core: &mut ShardCore,
-        events: &mut VecDeque<ShardEvent>,
-        fence: impl FnOnce(&Self, &mut ShardCore),
-    ) -> Option<bool> {
+    ) -> Option<ReceiverRetirement> {
         let subscriber = self.subscribers.owned.get(&scope.binding)?;
         if subscriber.sequence > scope.sequence {
-            return Some(true);
+            return Some(ReceiverRetirement::Stale);
         }
         let subscriber = self.subscribers.owned.remove(&scope.binding)?;
         self.subscribers.bindings.retire(subscriber.binding);
-        if let Some(branch) = subscriber.branch {
+        self.subscribers
+            .changes
+            .push(ReceiverChange(Change::Remove(scope.binding)));
+        if let Some(branch) = subscriber.branch() {
             self.subscribers.by_branch.remove(&branch);
             if let Some(receiver) = core.quic_owner_handle(self.transport) {
                 core.retire_quic_receiver_branch(branch, receiver);
                 core.quic_receiver_interest_changed(receiver, subscriber.execution.source);
             }
         }
-        fence(self, core);
-        events.push_back(ShardEvent::OwnedSubscriptionRemoved {
-            source_room: subscriber.source_room,
-            subscriber: self.participant,
-            connection_id: self.connection,
-            reference: scope.binding,
-        });
-        Some(
-            self.handoff
-                .fact(Fact::Resource(ResourceObservation::Released {
-                    binding: scope.binding,
-                })),
-        )
+        Some(ReceiverRetirement::Removed(
+            ShardEvent::OwnedSubscriptionRemoved {
+                source_room: subscriber.source_room,
+                subscriber: self.participant,
+                connection_id: self.connection,
+                reference: scope.binding,
+            },
+        ))
     }
 
     pub(super) fn retire_receivers(&self, core: &mut ShardCore) {
@@ -739,56 +1100,74 @@ impl Installed {
                 .subscribers
                 .owned
                 .values()
-                .filter_map(|subscriber| subscriber.branch)
+                .filter_map(Subscriber::branch)
             {
                 core.retire_quic_receiver_branch(branch, receiver);
             }
         }
     }
 
-    pub(super) fn ingest_receiver_pli(
-        &self,
-        receiver: crate::shard::participants::ParticipantHandle,
-        packet: Datagram<'_>,
-        core: &mut ShardCore,
-    ) {
-        let Ok(pli) = PictureLossIndication::decode(packet.payload) else {
-            return;
-        };
-        let Some((_, reference)) = self.subscribers.bindings.resolve(packet.binding) else {
-            return;
-        };
-        let Some(subscriber) = self.subscribers.owned.get(reference) else {
-            return;
-        };
-        let (Some(branch), SubscriberPayload::Rtp(output)) =
-            (subscriber.branch, &subscriber.payload)
-        else {
-            return;
-        };
-        if !subscriber.execution.enabled
-            || output.profile != Profile::H264
-            || output.ssrc != pli.media_ssrc
-        {
-            return;
+    pub(super) fn take_receiver_changes(&mut self, lifecycle_changed: bool) -> Vec<ReceiverChange> {
+        let mut changes = std::mem::take(&mut self.subscribers.changes);
+        if lifecycle_changed {
+            for (&reference, subscriber) in &mut self.subscribers.owned {
+                if std::mem::take(&mut subscriber.reset) {
+                    let await_whole_entry = matches!(&subscriber.payload, SubscriberPayload::Rtp(media) if media.await_whole_entry);
+                    changes.push(ReceiverChange(Change::Reset {
+                        reference,
+                        await_whole_entry,
+                    }));
+                }
+            }
         }
-        core.request_quic_receiver_refresh(receiver, branch);
+        changes
     }
 
+    pub(super) fn receiver_refresh_grants(&self) -> BTreeMap<NonZeroU16, RefreshGrant> {
+        self.subscribers
+            .owned
+            .values()
+            .filter_map(|subscriber| {
+                let SubscriberPayload::Rtp(output) = &subscriber.payload else {
+                    return None;
+                };
+                if !subscriber.execution.enabled || output.profile != Profile::H264 {
+                    return None;
+                }
+                Some((
+                    subscriber.binding.binding_id(),
+                    RefreshGrant {
+                        ssrc: output.ssrc,
+                        branch: subscriber.branch()?,
+                        generation: subscriber.wire_generation.authority.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn subscriber_output_live(
         &self,
         reference: u64,
         sequence: u64,
         branch: FabricLocalBranch,
     ) -> bool {
-        self.subscribers.by_branch.get(&branch) == Some(&reference)
-            && self
-                .subscribers
-                .owned
-                .get(&reference)
-                .is_some_and(|subscriber| {
-                    subscriber.execution.enabled && subscriber.sequence == sequence
-                })
+        self.subscriber_wire_authority(branch, Some((reference, sequence)))
+            .is_some()
+    }
+
+    pub(super) fn subscriber_wire_authority(
+        &self,
+        branch: FabricLocalBranch,
+        expected: Option<(u64, u64)>,
+    ) -> Option<&crate::participant::media_authority::MediaAuthority> {
+        let &reference = self.subscribers.by_branch.get(&branch)?;
+        let subscriber = self.subscribers.owned.get(&reference)?;
+        (subscriber.execution.enabled
+            && subscriber.branch() == Some(branch)
+            && expected.is_none_or(|expected| expected == (reference, subscriber.sequence)))
+        .then_some(&subscriber.wire_generation.authority)
     }
 
     pub(super) fn apply_fabric_receiver_changes(
@@ -806,6 +1185,7 @@ impl Installed {
         if self.output_revision(association, core).is_none() {
             return false;
         }
+        self.ingress_changed = true;
         for (&reference, subscriber) in &mut self.subscribers.owned {
             if !changes.includes(subscriber.execution.source) {
                 continue;
@@ -827,13 +1207,76 @@ impl Installed {
         true
     }
 
-    /// Commit the Fabric handoff only after quiche admits every frame.
-    pub(super) fn poll_data_output(
+    /// Fabric accepts only a receipt for the still-installed branch.
+    pub(super) fn settle_receiver_write(
         &mut self,
-        association: NonZeroU64,
-        peer: &mut Association,
+        write: ReceiverWrite,
         core: &mut ShardCore,
         now: Instant,
+    ) -> bool {
+        let OutputResource::Subscriber {
+            reference,
+            sequence,
+            branch,
+            ..
+        } = write.authority.resource
+        else {
+            return false;
+        };
+        let Some(receiver) = core.quic_owner_handle(self.transport) else {
+            return false;
+        };
+        let Some(subscriber) = self.subscribers.owned.get_mut(&reference) else {
+            return false;
+        };
+        if subscriber.sequence != sequence || subscriber.branch() != Some(branch) {
+            return false;
+        }
+        let Some(ReceiverResult {
+            at,
+            result,
+            deferred,
+        }) = write.result
+        else {
+            core.rearm_quic_fabric_reader(receiver, branch, false);
+            return false;
+        };
+        subscriber.deferred = deferred;
+        if let Err(OutputError::Deferred { runnable }) = result {
+            core.rearm_quic_fabric_reader(receiver, branch, true);
+            return runnable;
+        }
+        match (write.read, &mut subscriber.payload) {
+            (ReceiverRead::Rtp { read, .. }, SubscriberPayload::Rtp(media)) => {
+                if result.is_ok() {
+                    media.await_whole_entry = false;
+                    core.quic_execution().settle_quic_rtp(read);
+                } else {
+                    core.reject_quic_rtp(read, receiver, now);
+                }
+                core.rearm_quic_fabric_reader(receiver, branch, false);
+            }
+            (ReceiverRead::Data { read, .. }, SubscriberPayload::Data { .. }) => {
+                let disposition = if result.is_ok() {
+                    DataWrite::Written
+                } else {
+                    DataWrite::Rejected
+                };
+                if core.settle_quic_data(read, at, disposition) {
+                    core.rearm_quic_fabric_reader(receiver, branch, false);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn stage_receiver_output(
+        &mut self,
+        association: NonZeroU64,
+        core: &mut ShardCore,
+        now: Instant,
+        outgoing: &mut ApplicationOutput,
     ) -> bool {
         let Some(revision) = self.output_revision(association, core) else {
             return false;
@@ -843,9 +1286,6 @@ impl Installed {
         };
         let subscribers = &mut self.subscribers;
         for _ in 0..RECEIVER_OUTPUT_BUDGET {
-            if !peer.datagram_writable() {
-                return false;
-            }
             let Some(branch) = core.pop_quic_fabric_reader(receiver, now) else {
                 return false;
             };
@@ -855,150 +1295,83 @@ impl Installed {
             let Some(subscriber) = subscribers.owned.get_mut(&reference) else {
                 continue;
             };
+            let Some(grant) = subscriber
+                .reader
+                .as_ref()
+                .filter(|grant| grant.branch == branch)
+            else {
+                continue;
+            };
             if !subscriber.execution.enabled {
                 continue;
             }
             #[cfg(feature = "sim")]
             crate::sim_metrics::record_routing_counter("fabric_quic_reader_visits");
-            let authority = OutputAuthority {
+            let sequence = subscriber.sequence;
+            let reliable = matches!(subscriber.binding, PayloadBinding::Data(binding) if binding.format.delivery() == Delivery::Reliable);
+            let authority = |ingress| OutputAuthority {
                 revision,
                 resource: OutputResource::Subscriber {
                     reference,
-                    sequence: subscriber.sequence,
+                    sequence,
                     branch,
-                    reliable: matches!(subscriber.binding, PayloadBinding::Data(binding) if binding.format.delivery() == Delivery::Reliable),
+                    ingress,
+                    reliable,
                 },
             };
-            let mut deferred = None;
-            let (capture_clock, wire) = match &mut subscriber.payload {
-                SubscriberPayload::Data {
-                    capture_clock,
-                    wire,
-                    ..
-                } => (capture_clock, wire),
-                SubscriberPayload::Rtp(output) => {
-                    if output.pending_report.is_some() {
-                        if !core.quic_rtp_branch_live(branch, receiver)
-                            || output.last_branch != Some(branch)
-                        {
-                            output.pending_report = None;
-                        } else {
-                            let runnable = output.poll_report(
-                                subscriber.binding.binding_id(),
-                                now,
-                                peer,
-                                authority,
-                            );
-                            if output.pending_report.is_some() || !peer.datagram_writable() {
-                                core.rearm_quic_fabric_reader(
-                                    receiver,
-                                    branch,
-                                    output.pending_report.is_some(),
-                                );
-                                return runnable;
-                            }
-                        }
-                    }
-                    let mut rejected_filtered = false;
-                    let handoff =
-                        core.admit_quic_rtp(branch, receiver, now, |sequence, packet, evidence| {
-                            let filtered = matches!(evidence.mode, output::Mode::Filtered(_));
-                            match output.offer(
-                                (branch, authority),
-                                now,
-                                packet,
+            let read = match subscriber.payload {
+                SubscriberPayload::Rtp(_) => core
+                    .quic_execution()
+                    .prepare_quic_rtp(grant, receiver, now, |offer| {
+                        (offer.sequence, offer.into_owned())
+                    })
+                    .map(|((sequence, offer), read)| {
+                        (
+                            authority(offer.evidence.ingress),
+                            ReceiverRead::Rtp {
+                                read,
                                 sequence,
-                                evidence,
-                                peer,
-                            ) {
-                                Ok(()) => Ok(()),
-                                Err(OutputError::Rejected) => {
-                                    output.wire.discard();
-                                    output.dd.lose_context();
-                                    rejected_filtered = filtered;
-                                    Ok(())
-                                }
-                                Err(OutputError::Deferred { runnable }) => {
-                                    deferred = Some(runnable);
-                                    Err(())
-                                }
-                            }
-                        });
-                    if let Ok(None) = handoff
-                        && let Some((key, _)) = output.wire.pending.as_ref()
-                    {
-                        rejected_filtered = key
-                            .rtp
-                            .is_some_and(|key| matches!(key.mode, output::Mode::Filtered(_)));
-                        output.wire.discard();
-                        if rejected_filtered {
-                            output.dd.lose_context();
-                        }
-                    }
-                    if rejected_filtered {
-                        core.reject_filtered_quic_rtp(branch, receiver, now);
-                    }
-                    if let Some(runnable) = deferred {
-                        core.rearm_quic_fabric_reader(receiver, branch, true);
-                        return runnable;
-                    }
-                    if handoff == Ok(Some(())) {
-                        core.rearm_quic_fabric_reader(
-                            receiver,
-                            branch,
-                            output.pending_report.is_some(),
-                        );
-                    }
-                    continue;
-                }
+                                offer: Some(offer),
+                            },
+                        )
+                    }),
+                SubscriberPayload::Data { .. } => core
+                    .prepare_quic_data(grant, receiver, now, reliable, |offer| DataImage {
+                        sequence: offer.sequence,
+                        packet: offer.packet.into_owned(),
+                        repair: offer.repair,
+                        expires: offer.expires,
+                    })
+                    .map(|(offer, read)| {
+                        (
+                            authority(read.route.key().1),
+                            ReceiverRead::Data { read, offer },
+                        )
+                    }),
             };
-            let PayloadBinding::Data(binding) = subscriber.binding else {
-                continue;
-            };
-            let clock = capture_clock
-                .as_ref()
-                .map(|clock| pulsebeam_proto::data_record::Clock {
-                    id: &clock.id,
-                    epoch: clock.epoch,
+            if let Some((authority, read)) = read {
+                outgoing.receiver = Some(ReceiverWrite {
+                    authority,
+                    read,
+                    result: None,
                 });
-            let consumed = core.admit_quic_receiver_data(
-                branch,
-                receiver,
-                now,
-                binding.format.delivery() == Delivery::Reliable,
-                |position, packet, repair| {
-                    let key = OutputKey {
-                        authority,
-                        branch,
-                        position,
-                        repair,
-                        rtp: None,
-                    };
-                    match wire.offer(key, now, peer, |agreement, bytes| {
-                        project_record(&packet, clock, repair.map(|repair| repair.fragment))
-                            .ok()?;
-                        Some((agreement.write(&packet, bytes).ok()?, ()))
-                    }) {
-                        Ok(()) => DataWrite::Written,
-                        Err(OutputError::Deferred { runnable }) => {
-                            deferred = Some(runnable);
-                            DataWrite::Deferred
-                        }
-                        Err(OutputError::Rejected) => DataWrite::Rejected,
-                    }
-                },
-            );
-            if let Some(runnable) = deferred {
-                core.rearm_quic_fabric_reader(receiver, branch, true);
-                return runnable;
+                return false;
             }
-            if consumed {
-                core.rearm_quic_fabric_reader(receiver, branch, false);
-            } else {
-                wire.discard();
+            if let Some(offer) = subscriber.deferred
+                && now >= offer.expires
+                && let OutputResource::Subscriber { ingress, .. } = offer.key.authority.resource
+                && offer.key.authority == authority(ingress)
+            {
+                subscriber.deferred = None;
+                subscribers
+                    .changes
+                    .push(ReceiverChange(Change::Invalidate { reference, offer }));
+                if offer.filtered() {
+                    core.reject_filtered_quic_rtp(branch, receiver, now);
+                }
             }
         }
-        peer.datagram_writable()
+        true
     }
 }
 
@@ -1065,7 +1438,7 @@ mod tests {
                 Emission::DATA,
             )
             .unwrap();
-        let (wire, emission) = FramedOutput::data(FabricOffer::CURRENT, binding).unwrap();
+        let (_, emission) = FramedOutput::<()>::data(FabricOffer::CURRENT, binding).unwrap();
         let endpoint = SubscriberBinding {
             source,
             branch: binding.incarnation,
@@ -1086,13 +1459,9 @@ mod tests {
             binding: PayloadBinding::Data(binding),
             source_room: room,
             target: None,
-            payload: SubscriberPayload::Data {
-                endpoint,
-                capture_clock: None,
-                wire: Box::new(wire),
-            },
+            payload: SubscriberPayload::Data { endpoint },
             emission,
-            branch: None,
+            reader: None,
             execution: ReceiverExecution {
                 source: publication,
                 enabled: true,
@@ -1100,6 +1469,9 @@ mod tests {
                 failed: false,
             },
             sequence: 1,
+            wire_generation: ResourceGeneration::default(),
+            reset: false,
+            deferred: None,
         };
         resource.reconcile_branch(
             reference,
@@ -1107,7 +1479,7 @@ mod tests {
             receiver_handle,
             &mut core,
         );
-        assert!(resource.branch.is_none());
+        assert!(resource.branch().is_none());
         assert!(installed.subscribers.by_branch.is_empty());
         installed.subscribers.owned.insert(reference, resource);
 
@@ -1120,10 +1492,15 @@ mod tests {
         );
         assert_eq!(core.quic_execution().apply_receiver_update(&plan), 1);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
-        let branch = installed.subscribers.owned[&reference].branch.unwrap();
+        let branch = installed.subscribers.owned[&reference].branch().unwrap();
         assert!(installed.subscriber_output_live(reference, 1, branch));
         assert!(!installed.subscriber_output_live(reference + 1, 1, branch));
         assert!(!installed.subscriber_output_live(reference, 2, branch));
+        let wire = installed
+            .subscriber_wire_authority(branch, Some((reference, 1)))
+            .unwrap()
+            .clone();
+        assert!(wire.authorizes(1));
         core.rearm_quic_fabric_reader(receiver_handle, branch, false);
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         for _ in 0..2 {
@@ -1150,16 +1527,20 @@ mod tests {
 
         core.quic_execution().apply_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
-        assert_eq!(installed.subscribers.owned[&reference].branch, Some(branch));
+        assert_eq!(
+            installed.subscribers.owned[&reference].branch(),
+            Some(branch)
+        );
         assert!(controller.fact().is_none());
 
         core.rearm_quic_fabric_reader(receiver_handle, branch, true);
         core.quic_execution()
             .apply_receiver_update(&ReceiverUpdate::withdraw(plan.source, [receiver]));
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
-        assert!(installed.subscribers.owned[&reference].branch.is_none());
+        assert!(installed.subscribers.owned[&reference].branch().is_none());
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         assert!(!installed.subscriber_output_live(reference, 1, branch));
+        assert!(!wire.authorizes(1));
         assert!(!core.quic_execution().quic_receiver_output_live(
             receiver_handle,
             branch,
@@ -1171,11 +1552,12 @@ mod tests {
 
         core.quic_execution().apply_receiver_update(&plan);
         assert!(installed.apply_fabric_receiver_changes(receiver_serial, &mut core));
-        let replacement = installed.subscribers.owned[&reference].branch.unwrap();
+        let replacement = installed.subscribers.owned[&reference].branch().unwrap();
         assert_ne!(branch, replacement);
         core.rearm_quic_fabric_reader(receiver_handle, branch, true);
         assert!(core.pop_quic_fabric_reader(receiver_handle, now).is_none());
         assert!(!installed.subscriber_output_live(reference, 1, branch));
         assert!(installed.subscriber_output_live(reference, 1, replacement));
+        assert!(!wire.authorizes(1));
     }
 }

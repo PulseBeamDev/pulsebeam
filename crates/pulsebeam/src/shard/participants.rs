@@ -18,7 +18,7 @@ use crate::{
     participant::{
         Connection, ConnectionConfig,
         data_fabric::{ReceiverStage, SubscriberLease},
-        media_authority::MediaAuthority,
+        media_authority::{MediaAuthority, MediaGrant},
     },
     route::NodeTransportAddress,
     shard::router::{FabricLocalBranch, FabricSourceHandle},
@@ -188,13 +188,30 @@ struct QuicOwner {
     connection: ConnectionId,
     ingress: NodeTransportAddress,
     association: NonZeroU64,
-    grant: QuicGrant,
+    authorization: QuicAuthorization,
     fabric_changes: QuicFabricChanges,
     fabric_readiness: Readiness<FabricLocalBranch>,
     data_receivers: BTreeMap<FabricLocalBranch, SubscriberLease>,
     data_control: VecDeque<(SubscriberLease, SubscriberRecord)>,
     publisher_control: VecDeque<(FabricSourceHandle, PublisherRecord)>,
     publisher_refresh: VecDeque<(FabricSourceHandle, u32, pulsebeam_runtime::time::Instant)>,
+}
+
+struct QuicAuthorization {
+    grant: QuicGrant,
+    _issuer: MediaGrant,
+    authority: MediaAuthority,
+}
+
+impl QuicAuthorization {
+    fn new(grant: QuicGrant) -> Self {
+        let (issuer, authority) = MediaGrant::pair(Some(grant.expiry));
+        Self {
+            grant,
+            _issuer: issuer,
+            authority,
+        }
+    }
 }
 
 impl ShardOwner {
@@ -332,7 +349,7 @@ impl ParticipantRegistry {
                 connection,
                 ingress,
                 association,
-                grant,
+                authorization: QuicAuthorization::new(grant),
                 fabric_changes: QuicFabricChanges::Idle,
                 fabric_readiness: Readiness::default(),
                 data_receivers: BTreeMap::new(),
@@ -695,20 +712,20 @@ impl ParticipantRegistry {
         matches!(self.participants.get(handle).map(Box::as_ref),
             Some(ShardOwner::Quic(owner)) if owner.association == association
                 && self.resolve_transport(owner.ingress) == Some(handle)
-                && !owner.grant.expiry.is_expired_at(now))
+                && owner.authorization.authority.authorizes(now))
     }
 
-    pub(super) fn quic_output_lifetime(
+    pub(super) fn quic_output_authority(
         &self,
         handle: ParticipantHandle,
         association: NonZeroU64,
-    ) -> Option<crate::participant::media_authority::OutputLifetime> {
+    ) -> Option<&MediaAuthority> {
         match self.participants.get(handle)?.as_ref() {
-            ShardOwner::Quic(owner) if owner.association == association => {
-                Some(crate::participant::media_authority::OutputLifetime::new(
-                    Some(owner.grant.expiry),
-                    None,
-                ))
+            ShardOwner::Quic(owner)
+                if owner.association == association
+                    && self.resolve_transport(owner.ingress) == Some(handle) =>
+            {
+                Some(&owner.authorization.authority)
             }
             _ => None,
         }
@@ -727,8 +744,8 @@ impl ParticipantRegistry {
         };
         (owner.connection == connection
             && owner.association == association
-            && !owner.grant.expiry.is_expired_at(now))
-        .then_some(owner.grant)
+            && owner.authorization.authority.authorizes(now))
+        .then_some(owner.authorization.grant)
     }
 
     pub(super) fn update_quic_grant(&mut self, connection: ConnectionId, grant: QuicGrant) {
@@ -736,9 +753,9 @@ impl ParticipantRegistry {
             return;
         };
         if let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-            && owner.grant.revision.checked_add(1) == Some(grant.revision)
+            && owner.authorization.grant.revision.checked_add(1) == Some(grant.revision)
         {
-            owner.grant = grant;
+            owner.authorization = QuicAuthorization::new(grant);
         }
     }
 

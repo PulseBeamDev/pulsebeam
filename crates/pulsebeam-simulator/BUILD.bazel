@@ -148,6 +148,17 @@ WORKSPACE_STATUS_ARGS = ["--workspace-status", "$(rootpath %s)" % WORKSPACE_STAT
 
 config_setting(name = "native_data_host", constraint_values = ["@platforms//os:linux", "@platforms//cpu:x86_64"])
 
+NATIVE_OWNER_REPAIR_MOVE = "tests::quic_data::reliable_reports_exact_delivery"
+
+py_test(
+    name = "native_owner_repair_move",
+    srcs = ["//tools:run-simulations.py"],
+    main = "//tools:run-simulations.py",
+    args = ["$(rootpath :sim_binary)", "--exact", "--filter", NATIVE_OWNER_REPAIR_MOVE] + INCIDENT_ARGS,
+    data = [":sim_binary"] + INCIDENT_DATA,
+    size = "small",
+)
+
 py_test(
     name = "media_fast",
     srcs = ["//tools:run-simulations.py"],
@@ -162,6 +173,7 @@ py_test(
         "--exclude-prefix", REGIONAL_WEIGHTED_CASE,
         "--exclude-prefix", ROUTED_RECOVERY_CASE,
         "--exclude-prefix", "tests::native_runtime::application_profile::capacity::node_capacity_",
+        "--skip", NATIVE_OWNER_REPAIR_MOVE,
     ] + [arg for case in ENDPOINT_MEDIA_CASES.values() + PUBLIC_RTC_CASES.values() for arg in ["--skip", case]] + INCIDENT_ARGS + select({
         ":native_data_host": ["--exclude-prefix", "tests::quic_data::sctp_and_quic_exchange_"],
         "//conditions:default": [],
@@ -607,7 +619,7 @@ test_suite(
     name = "fast",
     tests = [
         ":admission_refinement", ":endpoint_media_contract", ":media_fast", ":media_qualification", ":membership_fast", ":node_capacity_replay", ":provenance_contract",
-        ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
+        ":native_owner_repair_move", ":public_rtc_contract", ":regional_discovery_reconnect", ":regional_path_histories", ":regional_receipt_history", ":regional_room_scale",
     ],
 )
 rustfmt_test(name = "format", targets = [":test_binary", ":membership_binary"])

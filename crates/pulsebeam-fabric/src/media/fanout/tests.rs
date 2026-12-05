@@ -111,9 +111,14 @@ fn reliable_expectation_snapshots_at_first_acceptance_and_rechecks_at_handoff() 
 #[test]
 fn detached_data_settlement_cannot_consume_a_replacement_head() {
     let emission = Emission::new(Profile::Data, &[]).unwrap();
-    let mut fanout = SourceFanout::new(emission);
+    let worker = crate::media::worker::WorkerMedia::default();
+    let source = worker.insert(SourceFanout::new(emission));
     let destination = Subscriber::allocate();
-    let branch = fanout.install_branch(destination, emission).unwrap();
+    let branch = source
+        .write()
+        .install_branch(destination, emission)
+        .unwrap();
+    let reader = source.local_reader(branch, destination).unwrap();
     let now = Instant::now();
     let record = |sequence| {
         FabricPacket::new(
@@ -128,31 +133,43 @@ fn detached_data_settlement_cannot_consume_a_replacement_head() {
         )
         .unwrap()
     };
-    fanout.offer(now, now, 0, record(0)).unwrap();
-    let (_, admission) = fanout
-        .prepare_data(now, branch, destination, None, |_| true)
+    let sequence = |offer: DataOffer<'_>| offer.sequence;
+    source.write().offer(now, now, 0, record(0)).unwrap();
+    let (_, deferred) = reader.prepare_data(now, None, |_| true, sequence).unwrap();
+    assert!(
+        reader
+            .settle_data(deferred, now, DataWrite::Deferred)
+            .is_none()
+    );
+    let (head, stale) = reader.prepare_data(now, None, |_| true, sequence).unwrap();
+    assert_eq!(head, 0);
+    let (_, written) = reader.prepare_data(now, None, |_| true, sequence).unwrap();
+    assert!(
+        reader
+            .settle_data(written, now, DataWrite::Written)
+            .unwrap()
+            .written
+    );
+    source.write().offer(now, now, 1, record(1)).unwrap();
+    assert!(reader.settle_data(stale, now, DataWrite::Written).is_none());
+    let (head, stale) = reader.prepare_data(now, None, |_| true, sequence).unwrap();
+    assert_eq!(head, 1);
+    assert!(source.write().retire_branch(branch));
+    let replacement = source
+        .write()
+        .install_branch(destination, emission)
         .unwrap();
-    let stale = admission.into_receipt();
-    let (_, current) = fanout
-        .prepare_data(now, branch, destination, None, |_| true)
-        .unwrap();
-    assert!(current.settle(DataWrite::Written).unwrap().written);
-    fanout.offer(now, now, 1, record(1)).unwrap();
-    assert!(fanout.settle_data(stale, now, DataWrite::Written).is_none());
-    let (offer, admission) = fanout
-        .prepare_data(now, branch, destination, None, |_| true)
-        .unwrap();
-    assert_eq!(offer.sequence, 1);
-    let stale = admission.into_receipt();
-    assert!(fanout.retire_branch(branch));
-    let replacement = fanout.install_branch(destination, emission).unwrap();
-    fanout.offer(now, now, 2, record(2)).unwrap();
-    assert!(fanout.settle_data(stale, now, DataWrite::Written).is_none());
-    let (offer, admission) = fanout
-        .prepare_data(now, replacement, destination, None, |_| true)
-        .unwrap();
-    assert_eq!(offer.sequence, 2);
-    assert!(admission.settle(DataWrite::Written).unwrap().written);
+    source.write().offer(now, now, 2, record(2)).unwrap();
+    let next = source.local_reader(replacement, destination).unwrap();
+    assert!(!reader.authority().is_live());
+    assert!(next.settle_data(stale, now, DataWrite::Written).is_none());
+    let (head, written) = next.prepare_data(now, None, |_| true, sequence).unwrap();
+    assert_eq!(head, 2);
+    assert!(
+        next.settle_data(written, now, DataWrite::Written)
+            .unwrap()
+            .written
+    );
 }
 
 #[test]

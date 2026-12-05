@@ -10,7 +10,7 @@ use pulsebeam_runtime::time::Instant;
 use super::{ControllerError, ownership};
 use crate::{entity::ConnectionScope, id::ShardId, quic_routes::BootstrapId};
 
-const MAX_PER_ENDPOINT: usize = crate::shard::quic::ingress::MAX_PRE_ADMISSION;
+const MAX_PER_ENDPOINT: usize = crate::native_quic::bootstrap::MAX_PRE_ADMISSION;
 pub(super) const VALID_FOR_MS: u32 = 10_000;
 
 #[derive(Default)]

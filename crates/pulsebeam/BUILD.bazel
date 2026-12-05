@@ -899,6 +899,7 @@ rust_test(
     crate_features = ["transport-conformance"],
     args = [
         "node::transport_conformance::",
+        "shard::quic::tests::",
         "ice_tcp::tests::adopted_writer_is_fenced_by_socket_incarnation_at_every_small_split",
         "ice_tcp::tests::first_stun_is_delivered_once_and_ack_fences_following_frames",
         "registered_rtc_turn_keeps_its_passive_tcp_ingress_across_a_move",

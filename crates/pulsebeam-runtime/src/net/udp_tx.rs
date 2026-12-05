@@ -431,6 +431,27 @@ impl<H: Copy> UdpTxBatch<H> {
         self.packets.is_empty()
     }
 
+    /// Stage a single image with one turn-wide authorization decision.
+    /// Other datagrams must not share this turn.
+    pub fn stage_image(&mut self, path: TxPath, payload: &[u8], window: UdpWindow) -> bool {
+        if !self.is_empty() || payload.is_empty() || payload.len() > MAX_UDP_PAYLOAD_SIZE {
+            return false;
+        }
+        self.source = path.source;
+        let start = self.arena.len();
+        self.arena.extend_from_slice(payload);
+        self.packets.push(GsoPacketMeta {
+            dst: path.destination,
+            segment_size: payload.len(),
+            start,
+            end: self.arena.len(),
+            handoff: None,
+            ticket: None,
+            window,
+        });
+        true
+    }
+
     pub fn append_from(&mut self, queue: &mut UdpPacketQueue<H>) -> bool {
         debug_assert!(!self.is_full());
         let Some(first) = queue.packets.front() else {

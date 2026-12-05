@@ -1,10 +1,9 @@
 use crate::{entity::ConnectionId, participant::transport::UdpHandoff};
 use pulsebeam_runtime::net::UdpBinding;
-use std::{cell::RefCell, collections::HashMap, task::Waker};
+use std::{cell::RefCell, task::Waker};
 
 #[derive(Default)]
 struct Evidence {
-    residents: HashMap<ConnectionId, usize>,
     receipt: Option<Receipt>,
 }
 
@@ -29,23 +28,9 @@ thread_local! {
     static EVIDENCE: RefCell<Evidence> = RefCell::new(Evidence::default());
 }
 
-pub(crate) fn record_started_rtc(connection: ConnectionId, resident: usize) {
-    EVIDENCE.with_borrow_mut(|e| assert!(e.residents.insert(connection, resident).is_none()));
-}
-
-pub(crate) fn record_joined_rtc(connection: ConnectionId) {
-    EVIDENCE.with_borrow_mut(|e| {
-        e.residents.remove(&connection);
-    });
-}
-
-pub fn rtc_resident(connection: ConnectionId) -> Option<usize> {
-    EVIDENCE.with_borrow(|e| e.residents.get(&connection).copied())
-}
-
 pub fn arm_rtc_udp_receipt(connection: ConnectionId) {
+    assert!(super::residence::admitted_resident(connection).is_some());
     EVIDENCE.with_borrow_mut(|e| {
-        assert!(e.residents.contains_key(&connection));
         assert!(e.receipt.replace(Receipt::Armed(connection)).is_none());
     });
 }

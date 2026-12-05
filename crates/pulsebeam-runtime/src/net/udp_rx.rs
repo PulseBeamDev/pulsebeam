@@ -101,6 +101,10 @@ impl OwnedUdpDatagram {
         self.received_at
     }
 
+    pub fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.payload
+    }
+
     pub fn as_received(&self) -> ReceivedDatagram<'_> {
         ReceivedDatagram {
             source: self.source,

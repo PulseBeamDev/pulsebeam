@@ -187,7 +187,7 @@ pub struct RtpOffer<'a> {
     pub sequence: u64,
     pub packet: PacketView<'a>,
     pub evidence: OutputEvidence,
-    expires: Instant,
+    pub expires: Instant,
 }
 
 pub struct OwnedRtpOffer {

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU64},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -7,7 +7,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use pulsebeam::node::{IceTcpConfig, NativeQuicTls, NodeBuilder};
+use pulsebeam::{
+    entity::ConnectionId,
+    node::{IceTcpConfig, NativeQuicTls, NodeBuilder},
+    sim_metrics::residence::admitted_resident,
+};
 use pulsebeam_agent_quic::{
     data_bindings::{FabricBinding, FabricOffer},
     fabric::{
@@ -1026,77 +1030,115 @@ fn subscriber_control_frame(
     .map_err(|error| anyhow::anyhow!("subscriber control envelope: {error:?}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Residence {
+    id: usize,
+    worker: usize,
+    generation: u64,
+}
+
 struct ReliableOwners {
     execution: MigrationHandle,
-    placement: Vec<(usize, usize, u64)>,
+    publisher: Residence,
+    subscriber: Residence,
+    target: usize,
+    pinned: BTreeSet<(usize, usize)>,
 }
 
 impl ReliableOwners {
-    async fn observe(execution: MigrationHandle, shards: usize) -> Result<Self> {
-        // The publisher and subscriber are the only registered connections at
-        // this point; the node's managed shard services use IDs below `shards`.
-        let placement = pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+    async fn residence(execution: &MigrationHandle, id: usize) -> Result<Residence> {
+        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
             loop {
-                let placement = execution.with_snapshot(|snapshot| {
-                    snapshot.map(|snapshot| {
-                        snapshot
-                            .workers
-                            .iter()
-                            .flat_map(|worker| {
-                                worker
-                                    .services
-                                    .iter()
-                                    .filter(|service| service.id >= shards)
-                                    .map(|service| (service.id, worker.worker, service.generation))
-                            })
-                            .collect::<Vec<_>>()
+                if let Some(residence) = execution.with_snapshot(|snapshot| {
+                    snapshot?.workers.iter().find_map(|worker| {
+                        let service = worker.services.iter().find(|service| service.id == id)?;
+                        Some(Residence {
+                            id,
+                            worker: worker.worker,
+                            generation: service.generation,
+                        })
                     })
-                });
-                if let Some(placement) = placement
-                    && placement.len() == 2
-                {
-                    return placement;
+                }) {
+                    return residence;
                 }
                 pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .context("observe both native connection owners")?;
+        .context("observe the exact native connection resident")
+    }
+
+    async fn observe(
+        execution: MigrationHandle,
+        publisher: ConnectionId,
+        subscriber: ConnectionId,
+    ) -> Result<Self> {
+        let publisher = Self::residence(
+            &execution,
+            admitted_resident(publisher).context("publisher admission resident")?,
+        )
+        .await?;
+        let subscriber = Self::residence(
+            &execution,
+            admitted_resident(subscriber).context("subscriber admission resident")?,
+        )
+        .await?;
+        ensure!(publisher.id != subscriber.id);
+        let (target, pinned) = execution
+            .with_snapshot(|snapshot| {
+                let snapshot = snapshot?;
+                let destination = snapshot
+                    .workers
+                    .iter()
+                    .find(|worker| worker.worker != publisher.worker)?;
+                Some((
+                    destination.worker,
+                    snapshot.pinned_services().collect::<BTreeSet<_>>(),
+                ))
+            })
+            .context("native move destination and pinned services")?;
+        ensure!(!pinned.is_empty(), "expected pinned socket services");
         Ok(Self {
             execution,
-            placement,
+            publisher,
+            subscriber,
+            target,
+            pinned,
         })
     }
 
     async fn relocate(&self) -> Result<()> {
-        for &(id, worker, _) in &self.placement {
-            self.execution
-                .move_service(id, usize::from(worker == 0))
-                .await
-                .context("move native owner with a reliable repair outstanding")?;
-        }
-        Ok(())
+        let rejected = self
+            .execution
+            .fail_simulated_attach(self.publisher.id, self.target)
+            .await
+            .context("reject native publisher attach with reliable repair outstanding")?;
+        ensure!(Self::residence(&self.execution, self.publisher.id).await? == self.publisher);
+        self.verify_fixed().await?;
+        self.execution
+            .retry_simulated_attach(rejected)
+            .await
+            .context("retry native publisher move with the prior acknowledgement replayed")?;
+        self.verify_relocated().await
     }
 
     async fn verify_relocated(&self) -> Result<()> {
-        pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
-            while !self.execution.with_snapshot(|snapshot| {
+        let moved = Self::residence(&self.execution, self.publisher.id).await?;
+        ensure!(moved.worker == self.target && moved.generation == self.publisher.generation + 1);
+        self.verify_fixed().await
+    }
+
+    async fn verify_fixed(&self) -> Result<()> {
+        ensure!(Self::residence(&self.execution, self.subscriber.id).await? == self.subscriber);
+        ensure!(
+            self.execution.with_snapshot(|snapshot| {
                 snapshot.is_some_and(|snapshot| {
-                    self.placement.iter().all(|&(id, worker, generation)| {
-                        snapshot.workers.iter().any(|current| {
-                            current.worker != worker
-                                && current.services.iter().any(|service| {
-                                    service.id == id && service.generation > generation
-                                })
-                        })
-                    })
+                    snapshot.pinned_services().collect::<BTreeSet<_>>() == self.pinned
                 })
-            }) {
-                pulsebeam_runtime::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .context("observe both moved native owners")
+            }),
+            "pinned services changed residence during native movement"
+        );
+        Ok(())
     }
 }
 
@@ -1173,13 +1215,24 @@ async fn confirm_reliable_delivery(
         receive_control_record(publisher, publisher_control, 1, publisher_binding),
     )
     .await?;
+    let Some(publisher_observation::Record::RequestOriginal(original)) = demand.record else {
+        anyhow::bail!(
+            "unexpected publisher control while awaiting repair: {:?}",
+            demand.record
+        );
+    };
     ensure!(
-        matches!(demand.record, Some(publisher_observation::Record::RequestOriginal(demand))
-        if demand.unit == expectation.unit.and_then(|unit| unit.source) && demand.fragment_index == Some(1)),
-        "unexpected publisher control while awaiting repair: {:?}",
-        demand.record
+        original.unit == expectation.unit.and_then(|unit| unit.source)
+            && original.fragment_index == Some(1)
     );
+    let cid = publisher
+        .transport
+        .connection()
+        .destination_id()
+        .as_ref()
+        .to_vec();
     owners.relocate().await?;
+    ensure!(publisher.transport.connection().destination_id().as_ref() == cid);
     publisher
         .send_data(std::num::NonZeroU16::MIN, missing_fragment)
         .await?;
@@ -1203,11 +1256,30 @@ async fn confirm_reliable_delivery(
     let ack: SubscriberObservation =
         receive_control_record(subscriber, subscriber_control, subscriber_owned, binding).await?;
     ensure!(ack.record == Some(subscriber_observation::Record::ReceiptAck(expectation)));
-    let delivery: PublisherObservation =
-        receive_control_record(publisher, publisher_control, 1, publisher_binding).await?;
-    ensure!(
-        matches!(delivery.record, Some(publisher_observation::Record::Delivery(result)) if result.expectation == Some(expectation) && result.outcome == ControlOutcome::Confirmed as i32)
-    );
+    // The move can span several original-request retries. Earlier records
+    // on the publisher stream are independent of the subscriber's receipt ACK.
+    pulsebeam_runtime::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let delivery: PublisherObservation =
+                receive_control_record(publisher, publisher_control, 1, publisher_binding).await?;
+            match delivery.record {
+                Some(publisher_observation::Record::RequestOriginal(retry))
+                    if retry == original => {}
+                Some(publisher_observation::Record::Delivery(result))
+                    if result.expectation == Some(expectation)
+                        && result.outcome == ControlOutcome::Confirmed as i32 =>
+                {
+                    return Ok(());
+                }
+                other => {
+                    anyhow::bail!("unexpected publisher delivery for {expectation:?}: {other:?}")
+                }
+            }
+        }
+    })
+    .await
+    .context("publisher did not receive exact confirmed delivery after move")??;
+    ensure!(publisher.transport.connection().destination_id().as_ref() == cid);
     owners.verify_relocated().await
 }
 
@@ -1221,11 +1293,12 @@ async fn open_subscriber(
     Client,
     ControlFrames,
     (u64, pulsebeam_proto::state::DataV1ReceiverOffer),
+    ConnectionId,
 )> {
     let placement = issue(address, credential, None).await?;
     let mut client = Client::new(edge, roots, &placement).await?;
     let owner = placement.owner;
-    let (_, mut control) = client
+    let (accepted, mut control) = client
         .admit(Admit {
             fabric: LEGACY_FABRIC_OFFER,
             attempt: NonZeroU64::MIN,
@@ -1237,7 +1310,12 @@ async fn open_subscriber(
         .await?;
     let offer =
         prepare_subscription(&mut client, &mut control, delivery, ("alice", "events")).await?;
-    Ok((client, control, offer))
+    Ok((
+        client,
+        control,
+        offer,
+        ConnectionId::from_bytes(accepted.connection),
+    ))
 }
 
 async fn reject_reliable_expectation(
@@ -4102,11 +4180,16 @@ async fn witness(scenario: Scenario) -> Result<()> {
                 }
             }
         }
-        let (mut subscriber, mut subscription_control, offer) =
+        let (mut subscriber, mut subscription_control, offer, subscriber_connection) =
             open_subscriber(address, edge, roots.clone(), &subscriber_token, delivery).await?;
         let independent = if delivery == DataV1Delivery::Reliable {
             let execution = execution_rx.recv().await.context("native runtime control")?;
-            let owners = ReliableOwners::observe(execution, shards).await?;
+            let owners = ReliableOwners::observe(
+                execution,
+                ConnectionId::from_bytes(predecessor),
+                subscriber_connection,
+            )
+            .await?;
             let independent_token = sign("carol", 60)?.token;
             let second =
                 open_subscriber(address, edge, roots.clone(), &independent_token, delivery).await?;
@@ -4132,7 +4215,7 @@ async fn witness(scenario: Scenario) -> Result<()> {
         };
         client.send_data(std::num::NonZeroU16::MIN, &bytes).await?;
         subscriber.receive_data(2, &bytes).await?;
-        let second_record = if let Some(((mut independent, mut independent_control, independent_offer), owners)) = independent {
+        let second_record = if let Some(((mut independent, mut independent_control, independent_offer, _), owners)) = independent {
             independent.receive_data(2, &bytes).await?;
             let repair = data_record(1, 1, 2, FRAGMENT_BYTES + 1, b"b")?;
             confirm_reliable_delivery(
@@ -4277,9 +4360,14 @@ async fn witness(scenario: Scenario) -> Result<()> {
         }
         next.send(&mut next_control, Kind::Close, &[], Phase::Admitted)
             .await?;
-        while !next.transport.connection().is_closed() {
-            next.progress().await?;
-        }
+        pulsebeam_runtime::time::timeout(Duration::from_secs(3), async {
+            while !next.transport.connection().is_closed() {
+                next.progress().await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("successor did not finish QUIC close")??;
         Ok(())
     }
     .await;

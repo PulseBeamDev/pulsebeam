@@ -43,6 +43,7 @@ pub mod link;
 pub(crate) mod log;
 pub mod media;
 pub mod message;
+pub(crate) mod native_quic;
 pub mod node;
 pub mod participant;
 pub(crate) mod quic_routes;

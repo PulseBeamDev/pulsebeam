@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use pulsebeam_agent_quic::{
     data_bindings::{
         BindingId, Bindings, DataBinding, FabricBinding, FabricOffer, InstallError, PayloadBinding,
     },
-    records::{Datagram, DatagramKind, PictureLossIndication, RtcpSenderReport},
-    transport::{DatagramAdmission, NativeDatagram, framing::Receiver},
+    records::{DatagramKind, PictureLossIndication, RtcpSenderReport},
+    transport::{
+        DatagramAdmission, NativeDatagram,
+        framing::{Received, Receiver},
+    },
 };
 use pulsebeam_core::fabric::{MAJOR, Profile};
 use pulsebeam_proto::{
@@ -16,8 +19,9 @@ use pulsebeam_proto::{
 use pulsebeam_runtime::time::Instant;
 
 use super::{
-    Association, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Installed,
-    OutputAuthority, OutputResource, ShardEvent,
+    ApplicationOutput, ExecutionAction, ExecutionCompletion, ExecutionDeferral, Fact, Feedback,
+    FeedbackOffer, FeedbackResult, Installed, OutputAuthority, OutputResource, ResourceGeneration,
+    ShardEvent,
 };
 use crate::{
     control::native::{
@@ -27,12 +31,17 @@ use crate::{
     entity::{PublicationId, PublicationKey},
     participant::{
         data_fabric::{QuicDataInput, QuicInstallation},
+        media_authority::MediaAuthority,
         policy::{
             ExecutionFailure, ExecutionFailureKind, PublicationExecution, ResourceObservation,
         },
     },
     route::fabric::local::Emission,
-    shard::{core::ShardCore, router::FabricSourceHandle},
+    rtp::fabric_ingress::QuicRtpIngress,
+    shard::{
+        core::ShardCore,
+        router::{FabricLocalBranch, FabricSourceHandle},
+    },
     track::{Track, TrackMeta},
 };
 
@@ -48,14 +57,125 @@ struct Publisher {
     source: FabricSourceHandle,
     binding: PayloadBinding,
     wire: FabricBinding,
-    frames: Receiver,
-    rtp: Option<(
-        wire::QuicRtpParameters,
-        crate::rtp::fabric_ingress::QuicRtpIngress,
-    )>,
+    rtp: Option<(wire::QuicRtpParameters, QuicRtpIngress)>,
     retiring: bool,
     execution: PublicationExecution,
     sequence: u64,
+    wire_generation: ResourceGeneration,
+}
+
+pub(crate) enum FabricInput {
+    Packet {
+        source: FabricSourceHandle,
+        binding: PacketBinding,
+        wire: FabricBinding,
+        bytes: Box<[u8]>,
+        generation: crate::participant::media_authority::MediaAuthority,
+    },
+    SenderReport {
+        source: FabricSourceHandle,
+        report: RtcpSenderReport,
+        generation: crate::participant::media_authority::MediaAuthority,
+    },
+    Refresh(FabricLocalBranch, MediaAuthority),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PacketBinding {
+    Data {
+        reference: u64,
+        binding: DataBinding,
+    },
+    Rtp(QuicRtpIngress),
+}
+
+pub(crate) struct IngressGrants {
+    publishers: BTreeMap<NonZeroU16, PublisherInput>,
+    refresh: BTreeMap<NonZeroU16, super::receivers::RefreshGrant>,
+}
+
+struct PublisherInput {
+    source: FabricSourceHandle,
+    binding: PacketBinding,
+    wire: FabricBinding,
+    primary_ssrc: Option<u32>,
+    enabled: bool,
+    generation: MediaAuthority,
+}
+
+#[derive(Default)]
+pub(crate) struct Ingress {
+    publishers: BTreeMap<NonZeroU16, (PublisherInput, Receiver)>,
+    refresh: BTreeMap<NonZeroU16, super::receivers::RefreshGrant>,
+}
+
+impl Ingress {
+    pub(crate) fn install(&mut self, grants: IngressGrants) {
+        let mut previous = std::mem::take(&mut self.publishers);
+        self.publishers = grants
+            .publishers
+            .into_iter()
+            .map(|(id, input)| {
+                let mut frames = previous
+                    .remove(&id)
+                    .filter(|(grant, _)| grant.source == input.source)
+                    .map_or_else(
+                        || Receiver::new(input.wire.framing, id),
+                        |(_, frames)| frames,
+                    );
+                if !input.enabled {
+                    frames.discard_active();
+                }
+                (id, (input, frames))
+            })
+            .collect();
+        self.refresh = grants.refresh;
+    }
+
+    pub(crate) fn qualify(
+        &mut self,
+        datagram: NativeDatagram<'_>,
+        now: Instant,
+    ) -> Option<FabricInput> {
+        match datagram {
+            NativeDatagram::Packet { binding, wire } => {
+                let (grant, frames) = self.publishers.get_mut(&binding)?;
+                if !grant.enabled || !grant.generation.authorizes_now() {
+                    return None;
+                }
+                let bytes = match frames.receive(now.into_std(), wire).ok()?? {
+                    Received::Whole(bytes) => Box::from(bytes),
+                    Received::Reassembled(bytes) => bytes,
+                };
+                Some(FabricInput::Packet {
+                    source: grant.source,
+                    binding: grant.binding,
+                    wire: grant.wire,
+                    bytes,
+                    generation: grant.generation.clone(),
+                })
+            }
+            NativeDatagram::Endpoint(packet) if packet.kind == DatagramKind::Rtcp => {
+                if let Ok(report) = RtcpSenderReport::decode(packet.payload) {
+                    let (grant, _) = self.publishers.get(&packet.binding)?;
+                    (grant.enabled
+                        && grant.primary_ssrc == Some(report.ssrc.get())
+                        && grant.generation.authorizes_now())
+                    .then(|| FabricInput::SenderReport {
+                        source: grant.source,
+                        report,
+                        generation: grant.generation.clone(),
+                    })
+                } else {
+                    let pli = PictureLossIndication::decode(packet.payload).ok()?;
+                    let grant = self.refresh.get(&packet.binding)?;
+                    (grant.ssrc == pli.media_ssrc && grant.generation.authorizes_now())
+                        .then(|| FabricInput::Refresh(grant.branch, grant.generation.clone()))
+                }
+            }
+            NativeDatagram::Endpoint(_) => None,
+        }
+    }
 }
 
 impl Publisher {
@@ -83,13 +203,70 @@ impl Default for Publishers {
     }
 }
 
+impl FabricInput {
+    pub(super) fn admit(
+        self,
+        core: &mut ShardCore,
+        owner: crate::shard::participants::ParticipantHandle,
+        association: NonZeroU64,
+        now: Instant,
+    ) -> Option<(u64, u64)> {
+        match self {
+            Self::Packet {
+                source,
+                binding,
+                wire,
+                bytes,
+                generation,
+            } => {
+                if !generation.authorizes_now() {
+                    return None;
+                }
+                let packet = wire.agreement.decode(bytes.as_ref()).ok()?;
+                match binding {
+                    PacketBinding::Data { reference, binding } => core
+                        .ingest_quic_data(
+                            source,
+                            owner,
+                            QuicInstallation {
+                                association,
+                                binding,
+                            },
+                            QuicDataInput::Packet(&packet),
+                            now,
+                        )
+                        .map(|unit_seq| (reference, unit_seq)),
+                    PacketBinding::Rtp(ingress) => {
+                        core.ingest_quic_media_packet(source, owner, ingress, &packet, now);
+                        None
+                    }
+                }
+            }
+            Self::SenderReport {
+                source,
+                report,
+                generation,
+            } => {
+                if generation.authorizes_now() {
+                    core.ingest_quic_sender_report(source, owner, report, now);
+                }
+                None
+            }
+            Self::Refresh(branch, generation) => {
+                if generation.authorizes_now() {
+                    core.request_quic_receiver_refresh(owner, branch);
+                }
+                None
+            }
+        }
+    }
+}
+
 impl Installed {
     pub(super) fn execute(
         &mut self,
         association: NonZeroU64,
         action: ExecutionAction,
-        peer: &mut Association,
-        now: Instant,
         core: &mut ShardCore,
         events: &mut VecDeque<ShardEvent>,
     ) -> bool {
@@ -132,25 +309,24 @@ impl Installed {
                 }
             }
             ExecutionAction::Retire(scope) => {
-                if let Some(released) =
-                    self.retire_receiver(scope, core, events, |installed, core| {
-                        peer.fence_output(|authority| {
-                            installed.authorizes_output(
-                                association,
-                                authority,
-                                now,
-                                core.quic_execution(),
-                            )
-                        });
-                    })
-                {
-                    return released;
+                match self.retire_receiver(scope, core) {
+                    Some(super::receivers::ReceiverRetirement::Stale) => return true,
+                    Some(super::receivers::ReceiverRetirement::Removed(event)) => {
+                        events.push_back(event);
+                        return self
+                            .handoff
+                            .fact(Fact::Resource(ResourceObservation::Released {
+                                binding: scope.binding,
+                            }));
+                    }
+                    None => {}
                 }
                 if let Some(previous) = self.publishers.owned.get_mut(&scope.binding) {
                     if previous.sequence > scope.sequence || previous.retiring {
                         return true;
                     }
                     previous.retiring = true;
+                    previous.wire_generation.fence();
                     let meta = previous.execution.track.meta().clone();
                     let _ = self.publishers.bindings.retire(previous.binding);
                     if previous.rtp.is_some() {
@@ -197,11 +373,9 @@ impl Installed {
             {
                 return Err(ExecutionFailureKind::Conflict.into());
             }
-            if !plan.enabled {
-                previous.frames.discard_active();
-            }
             previous.execution.enabled = plan.enabled;
             previous.sequence = work.scope().sequence;
+            previous.wire_generation = ResourceGeneration::default();
             return Ok(ResourceExecution::Publication(Box::new(
                 previous.execution.clone(),
             )));
@@ -217,7 +391,6 @@ impl Installed {
             )
             .map_err(|_| ExecutionFailureKind::Unsupported)?;
         let emission = Self::publisher_emission(wire)?;
-        let frames = Receiver::new(wire.framing, binding.id);
         let publisher = core
             .quic_owner_handle(self.transport)
             .ok_or(ExecutionFailureKind::Retired)?;
@@ -275,11 +448,11 @@ impl Installed {
                 source,
                 binding: PayloadBinding::Data(binding),
                 wire,
-                frames,
                 rtp: None,
                 retiring: false,
                 sequence: work.scope().sequence,
                 execution: execution.clone(),
+                wire_generation: ResourceGeneration::default(),
             },
         );
         Ok(ResourceExecution::Publication(Box::new(execution)))
@@ -323,11 +496,9 @@ impl Installed {
             if !core.set_quic_media_enabled(previous.source, association, plan.enabled) {
                 return Err(ExecutionFailureKind::Retired.into());
             }
-            if !plan.enabled {
-                previous.frames.discard_active();
-            }
             previous.execution.enabled = plan.enabled;
             previous.sequence = sequence;
+            previous.wire_generation = ResourceGeneration::default();
             return Ok(ResourceExecution::Publication(Box::new(
                 previous.execution.clone(),
             )));
@@ -345,7 +516,6 @@ impl Installed {
             payload_type: prepared.payload_type().into(),
         };
         let (wire, emission) = self.publisher_wire(ingress.profile(), prepared.video_dd())?;
-        let frames = Receiver::new(wire.framing, binding.binding_id());
         let (source, incarnation) = core
             .install_quic_rtp_source(publisher, id, association, plan.enabled, encoding, emission)
             .ok_or(ExecutionFailureKind::Capacity)?;
@@ -412,22 +582,22 @@ impl Installed {
                 source,
                 binding,
                 wire,
-                frames,
                 rtp: Some((plan.parameters, ingress)),
                 retiring: false,
                 execution: execution.clone(),
                 sequence,
+                wire_generation: ResourceGeneration::default(),
             },
         );
         Ok(ResourceExecution::Publication(Box::new(execution)))
     }
 
-    pub(super) fn poll_publisher_refresh(
+    pub(super) fn stage_publisher_refresh(
         &mut self,
         association: NonZeroU64,
-        peer: &mut Association,
         core: &mut ShardCore,
         now: Instant,
+        output: &mut ApplicationOutput,
     ) -> bool {
         let Some(revision) = self.output_revision(association, core) else {
             return false;
@@ -466,24 +636,37 @@ impl Installed {
         let Some(media_ssrc) = NonZeroU32::new(ssrc) else {
             return true;
         };
-        let pli = PictureLossIndication {
-            sender_ssrc: 0,
-            media_ssrc,
+        self.publishers.pending_refresh = Some(((source, ssrc, at), authority));
+        output.feedback = Some(FeedbackOffer {
+            binding,
+            authority,
+            body: Feedback::Refresh(PictureLossIndication {
+                sender_ssrc: 0,
+                media_ssrc,
+            }),
+            deadline: at + crate::track::KEYFRAME_DEBOUNCE,
+        });
+        false
+    }
+
+    pub(super) fn settle_feedback(&mut self, result: FeedbackResult) -> bool {
+        match result.offer.body {
+            Feedback::Refresh(_) => {
+                if self
+                    .publishers
+                    .pending_refresh
+                    .is_some_and(|(_, tag)| tag == result.offer.authority)
+                    && !matches!(
+                        result.result,
+                        Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full)
+                    )
+                {
+                    self.publishers.pending_refresh = None;
+                }
+                !matches!(result.result, Err(DatagramAdmission::Full))
+            }
+            Feedback::SenderReport(_) => false,
         }
-        .encode();
-        if let Err(DatagramAdmission::ControlTurn | DatagramAdmission::Full) = peer
-            .offer_datagram_authorized(
-                Datagram {
-                    kind: DatagramKind::Rtcp,
-                    binding,
-                    payload: &pli,
-                },
-                authority,
-            )
-        {
-            self.publishers.pending_refresh = Some(((source, ssrc, at), authority));
-        }
-        true
     }
 
     fn publisher_wire(
@@ -518,97 +701,56 @@ impl Installed {
         .ok_or_else(|| ExecutionFailureKind::Invalid.into())
     }
 
-    pub(super) fn ingest_native_datagram(
-        &mut self,
-        association: NonZeroU64,
-        datagram: NativeDatagram<'_>,
-        core: &mut ShardCore,
-        now: Instant,
-    ) -> Option<(u64, u64)> {
-        match datagram {
-            NativeDatagram::Packet { binding, wire } => {
-                self.ingest_packet(association, binding, wire, core, now)
-            }
-            NativeDatagram::Endpoint(packet) => {
-                if packet.kind == DatagramKind::Rtcp
-                    && !self.handoff.execution_stopped()
-                    && core
-                        .current_quic_grant(self.connection, self.transport, association)
-                        .is_some()
-                {
-                    let owner = core.quic_owner_handle(self.transport)?;
-                    if let Ok(report) = RtcpSenderReport::decode(packet.payload) {
-                        let (binding, &(source, reference)) =
-                            self.publishers.bindings.resolve(packet.binding)?;
-                        let installed = self.publishers.owned.get(&reference)?;
-                        let (parameters, _) = installed.rtp.as_ref()?;
-                        if installed.execution.enabled
-                            && !installed.retiring
-                            && installed.binding == binding
-                            && parameters.primary_ssrc == report.ssrc.get()
-                        {
-                            core.ingest_quic_sender_report(source, owner, report, now);
-                        }
-                    } else {
-                        self.ingest_receiver_pli(owner, packet, core);
-                    }
+    pub(super) fn ingress_grants(&self) -> IngressGrants {
+        let publishers = self
+            .publishers
+            .owned
+            .iter()
+            .filter_map(|(&reference, publisher)| {
+                if publisher.retiring {
+                    return None;
                 }
-                None
-            }
-        }
-    }
-
-    fn ingest_packet(
-        &mut self,
-        association: NonZeroU64,
-        id: std::num::NonZeroU16,
-        wire: &[u8],
-        core: &mut ShardCore,
-        now: Instant,
-    ) -> Option<(u64, u64)> {
-        if self.handoff.execution_stopped()
-            || core
-                .current_quic_grant(self.connection, self.transport, association)
-                .is_none()
-        {
-            return None;
-        }
-        let publisher = core.quic_owner_handle(self.transport)?;
-        let (binding, &(source, reference)) = self.publishers.bindings.resolve(id)?;
-        let installed = self.publishers.owned.get_mut(&reference)?;
-        if !installed.execution.enabled || installed.retiring || installed.binding != binding {
-            return None;
-        }
-        let bytes = installed.frames.receive(now.into_std(), wire).ok()??;
-        let packet = installed.wire.agreement.decode(bytes.as_ref()).ok()?;
-        match binding {
-            PayloadBinding::Data(binding) => core
-                .ingest_quic_data(
-                    source,
-                    publisher,
-                    QuicInstallation {
-                        association,
+                let binding = match publisher.binding {
+                    PayloadBinding::Data(binding) => PacketBinding::Data { reference, binding },
+                    PayloadBinding::Rtp { .. } => PacketBinding::Rtp(publisher.rtp.as_ref()?.1),
+                };
+                Some((
+                    publisher.binding.binding_id(),
+                    PublisherInput {
+                        source: publisher.source,
                         binding,
+                        wire: publisher.wire,
+                        primary_ssrc: publisher
+                            .rtp
+                            .as_ref()
+                            .map(|(params, _)| params.primary_ssrc),
+                        enabled: publisher.execution.enabled,
+                        generation: publisher.wire_generation.authority.clone(),
                     },
-                    QuicDataInput::Packet(&packet),
-                    now,
-                )
-                .map(|unit_seq| (reference, unit_seq)),
-            PayloadBinding::Rtp { .. } => {
-                let (_, ingress) = installed.rtp.as_ref()?;
-                core.ingest_quic_media_packet(source, publisher, *ingress, &packet, now);
-                None
-            }
+                ))
+            })
+            .collect();
+        IngressGrants {
+            publishers,
+            refresh: self.receiver_refresh_grants(),
         }
     }
 
-    pub(super) fn publisher_output_live(&self, source: FabricSourceHandle, sequence: u64) -> bool {
-        self.publishers.owned.values().any(|publisher| {
-            publisher.source == source
-                && publisher.sequence == sequence
-                && !publisher.retiring
-                && publisher.execution.enabled
-        })
+    pub(super) fn publisher_wire_authority(
+        &self,
+        source: FabricSourceHandle,
+        sequence: u64,
+    ) -> Option<&crate::participant::media_authority::MediaAuthority> {
+        self.publishers
+            .owned
+            .values()
+            .find(|publisher| {
+                publisher.source == source
+                    && publisher.sequence == sequence
+                    && !publisher.retiring
+                    && publisher.execution.enabled
+            })
+            .map(|publisher| &publisher.wire_generation.authority)
     }
 
     pub(super) fn publisher_authority(&self, reference: u64) -> Option<OutputResource> {
@@ -722,6 +864,7 @@ impl Installed {
 
     pub(super) fn retire_publishers(&self, core: &mut ShardCore) {
         for publisher in self.publishers.owned.values() {
+            publisher.wire_generation.fence();
             core.retire_quic_publication(publisher.execution.track.id());
         }
     }

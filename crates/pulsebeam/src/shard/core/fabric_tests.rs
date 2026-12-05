@@ -1492,10 +1492,10 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
                 let branch = core
                     .install_quic_rtp_branch(receiver, publication, emission, None)
                     .unwrap();
-                core.register_quic_fabric_reader(receiver, branch);
+                let grant = core.register_quic_fabric_reader(receiver, branch).unwrap();
                 installed_count += 1;
                 if ordinal < ACTIVE {
-                    active.push((source, publisher, branch));
+                    active.push((source, publisher, grant));
                 }
             }
         }
@@ -1515,18 +1515,24 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         assert_eq!(core.pop_ready_quic(), Some(active_association));
         assert_eq!(core.pop_ready_quic(), None);
         let mut deferred = None;
-        for (index, &(_, _, branch)) in active.iter().enumerate() {
+        for (index, (_, _, grant)) in active.iter().enumerate() {
             assert_eq!(
                 core.pop_quic_fabric_reader(active_reader, now),
-                Some(branch)
+                Some(grant.branch)
             );
             let (image, receipt) = core
                 .execution
                 .runtime
-                .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
-                    assert_eq!(offer.sequence, 1);
-                    offer.packet.payload().as_ptr()
-                })
+                .with_fabric_rtp(
+                    grant.branch,
+                    active_reader,
+                    now,
+                    Some(&grant.port),
+                    |offer, _authority| {
+                        assert_eq!(offer.sequence, 1);
+                        offer.packet.payload().as_ptr()
+                    },
+                )
                 .unwrap();
             if index == 0 {
                 deferred = Some((receipt, image));
@@ -1536,7 +1542,8 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         }
         assert_eq!(core.pop_quic_fabric_reader(active_reader, now), None);
 
-        let (source, publisher, branch) = active[0];
+        let (source, publisher, ref grant) = active[0];
+        let branch = grant.branch;
         let report = core
             .execution
             .runtime
@@ -1554,10 +1561,16 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         let (image, receipt) = core
             .execution
             .runtime
-            .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
-                assert_eq!(offer.sequence, 1, "deferred position must not advance");
-                offer.packet.payload().as_ptr()
-            })
+            .with_fabric_rtp(
+                branch,
+                active_reader,
+                now,
+                Some(&grant.port),
+                |offer, _authority| {
+                    assert_eq!(offer.sequence, 1, "deferred position must not advance");
+                    offer.packet.payload().as_ptr()
+                },
+            )
             .unwrap();
         let (superseded, retained_image) = deferred.unwrap();
         assert_eq!(image, retained_image);
@@ -1571,9 +1584,13 @@ async fn quic_reader_visits_only_four_ready_branches_at_two_scales() {
         let (sequence, receipt) = core
             .execution
             .runtime
-            .with_fabric_rtp(branch, active_reader, now, |offer, _authority| {
-                offer.sequence
-            })
+            .with_fabric_rtp(
+                branch,
+                active_reader,
+                now,
+                Some(&grant.port),
+                |offer, _authority| offer.sequence,
+            )
             .unwrap();
         assert_eq!(sequence, 2);
         assert!(core.execution.runtime.accept_fabric_rtp(receipt));
@@ -1735,17 +1752,19 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         let now = expiry;
         core.ingest_quic_media_packet(source, receiver, ingress, &packet, now);
         assert_eq!(
-            core.admit_quic_rtp(branch, receiver, now, |_, _, _| panic!("foreign owner")),
+            core.execution
+                .admit_quic_rtp(branch, receiver, now, |_, _, _| panic!("foreign owner")),
             Ok(None)
         );
         core.ingest_quic_media_packet(source, publisher, ingress, &packet, now);
         let mut output = [0; MAX_PACKET_BYTES];
         let mut len = 0;
         assert_eq!(
-            core.admit_quic_rtp(branch, receiver, now, |_, packet, _| {
-                len = rx.write(&packet, &mut output).map_err(|_| ())?;
-                Ok(())
-            }),
+            core.execution
+                .admit_quic_rtp(branch, receiver, now, |_, packet, _| {
+                    len = rx.write(&packet, &mut output).map_err(|_| ())?;
+                    Ok(())
+                }),
             Ok(Some(()))
         );
         let packet = rx.decode(&output[..len]).unwrap();
@@ -1753,6 +1772,25 @@ fn quic_raw_video_uses_one_authenticated_fabric_timeline() {
         assert!(packet.header().marker);
         assert_eq!(packet.payload(), &[0x42, 0x24]);
         assert_eq!(packet.extensions().next().unwrap().value, &capture);
+
+        let wire = |execution: &mut ShardExecution| {
+            ShardExecution::publisher_output_authority(
+                &execution.runtime,
+                &mut execution.registry,
+                None,
+                receiver,
+                branch,
+            )
+        };
+        let previous = wire(&mut core.execution).unwrap();
+        assert!(previous.is_live_at(0));
+        assert!(core.set_quic_media_enabled(source, association, false));
+        assert!(!previous.is_live_at(0));
+        assert!(wire(&mut core.execution).is_none());
+        assert!(core.set_quic_media_enabled(source, association, true));
+        assert!(wire(&mut core.execution).unwrap().is_live_at(0));
+        assert!(!previous.is_live_at(0));
+
         core.retire_quic_publication(publication);
         assert!(!core.quic_rtp_branch_live(branch, receiver));
     }

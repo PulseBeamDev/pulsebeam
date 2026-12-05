@@ -54,7 +54,7 @@ class RuntimeBoundaryTests(unittest.TestCase):
     def test_quic_reconciles_bindings_on_lifecycle_not_output(self):
         path = CRATES / "pulsebeam" / "src/shard/quic/receivers.rs"
         source = path.read_text()
-        owner, output = source.split("fn poll_data_output(", 1)
+        owner, output = source.split("fn stage_receiver_output(", 1)
         output = output.split("#[cfg(test)]", 1)[0]
         self.assertIn("fn apply_fabric_receiver_changes(", owner)
         self.assertIn("subscriber.reconcile_branch(", owner)
@@ -80,11 +80,17 @@ class RuntimeBoundaryTests(unittest.TestCase):
         source = CRATES / "pulsebeam" / "src"
         classifier = (source / "socket_ingress.rs").read_text()
         worker = (source / "shard/worker.rs").read_text()
+        native = (source / "shard/quic.rs").read_text()
+        native_owner = (source / "native_quic/owner.rs").read_text()
         tcp = (source / "ice_tcp.rs").read_text()
         self.assertIn("impl UdpIngress for Classifier", classifier)
         self.assertIn("target.port.offer(SocketInput::Rtc", classifier)
         self.assertIn("target.port.offer(SocketInput::Native", classifier)
         self.assertIn("IngressScope::attach(startup", worker)
+        self.assertIn("aliases.binding().ingress().install_inbox()", native)
+        self.assertIn("IngressInbox<SocketInput>", native_owner)
+        self.assertNotIn("scope.install(aliases", native)
+        self.assertNotIn("link.receive(packet)", native)
         self.assertIn("resolve_addressed(self.cluster_id, self.node_id, packet)", tcp)
         self.assertNotIn("SocketInbox", classifier + worker)
         self.assertNotIn("LinkTransport", worker)
@@ -97,11 +103,22 @@ class RuntimeBoundaryTests(unittest.TestCase):
         core = (source / "core.rs").read_text().split("\nmod fabric_tests;", 1)[0]
         rtc = (source.parent / "participant/owner.rs").read_text()
         native = (source / "quic.rs").read_text()
+        native_owner = (source.parent / "native_quic/owner.rs").read_text()
+        native_output = (source.parent / "native_quic/output.rs").read_text()
         worker = (source / "worker.rs").read_text()
         self.assertIn("turn.poll_submit(io, cx)", rtc)
         self.assertIn("RtcLink::register(", core)
         self.assertIn("try_register_reserved(reserved", rtc)
-        self.assertIn("socket.submit_datagram(slot, datagram)", native)
+        self.assertIn("self.output.poll_settle(&mut self.port, io, cx)", native_owner)
+        self.assertNotIn("ServerAssociation", native)
+        self.assertNotIn("offer_datagram_authorized", native)
+        for message in ("FabricWork", "FabricCompletion"):
+            fields = native_owner.split(f"struct {message} {{", 1)[1].split("}", 1)[0]
+            for owner in ("Association", "Session", "Installed"):
+                self.assertNotIn(owner, fields)
+        self.assertIn("turn.poll_submit(io, cx)", native_output)
+        self.assertNotIn("submit_datagram(", native + native_owner + native_output)
+        self.assertNotIn("UdpTxSlot", native + native_owner + native_output)
         self.assertNotIn("with_writer(", worker)
         self.assertNotIn("SocketOutput>,", worker)
         self.assertNotIn("try_queue_registered_udp", core)
