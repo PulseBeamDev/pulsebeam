@@ -641,6 +641,7 @@ pub(crate) struct ShardExecution {
     prepared_rtc: Vec<PreparedRtc>,
     registered_rtc_path: Option<Box<RegisteredRtcPath>>,
     pub(super) runtime: ShardRuntime,
+    pub(super) deferred_effects: crate::participant::effect::DeferredEffects,
     pending_publisher_lookups: Vec<PendingPublisherLookup>,
     wan_vp9_followups: BTreeSet<(Instant, FabricSourceHandle)>,
     publisher_interests: Vec<ActivePublisherInterest>,
@@ -1709,15 +1710,13 @@ impl ShardCore {
 
     pub(crate) fn prepare_rtc(&mut self, offer: rtc_install::Offer) {
         self.execution.prepare_rtc(offer);
-        self.updates
-            .apply_pending_participant_effects(&mut self.execution);
+        self.execution.retry_participant_effects();
     }
 
     pub(crate) fn activate_released_rtc(&mut self) -> usize {
         let activated = self.execution.activate_released_rtc();
         if activated != 0 {
-            self.updates
-                .apply_pending_participant_effects(&mut self.execution);
+            self.execution.retry_participant_effects();
         }
         activated
     }
@@ -2185,6 +2184,7 @@ impl ShardExecution {
             registry: ParticipantRegistry::new(shard_id, max_gso_segments),
             prepared_rtc: Vec::new(),
             registered_rtc_path: None,
+            deferred_effects: Default::default(),
             pending_publisher_lookups: Vec::new(),
             wan_vp9_followups: BTreeSet::new(),
             runtime,
@@ -3752,6 +3752,12 @@ impl ShardExecution {
             self.runtime
                 .install_remote_track(source.publication, source.publisher, generation);
         }
+    }
+
+    pub(super) fn retry_participant_effects(&mut self) {
+        let mut effects = std::mem::take(&mut self.deferred_effects);
+        effects.retry(|connection, effect| self.apply_participant_effect(connection, effect));
+        self.deferred_effects = effects;
     }
 
     pub(super) fn apply_participant_effect(

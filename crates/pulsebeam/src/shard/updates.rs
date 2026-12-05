@@ -1,5 +1,3 @@
-use std::collections::{HashSet, VecDeque};
-
 use pulsebeam_runtime::sync::oneshot;
 
 use pulsebeam_queue as mailbox;
@@ -23,7 +21,6 @@ pub(crate) struct ShardUpdateApplication {
     pending_update: Option<Box<ShardUpdate>>,
     pending_update_prepared: bool,
     pending_receiver_index: usize,
-    pending_participant_effects: VecDeque<(ConnectionId, ParticipantEffect)>,
     pending_cutoff: Option<CutoffAcknowledgements>,
 }
 
@@ -63,7 +60,6 @@ impl ShardUpdateApplication {
             pending_update: None,
             pending_update_prepared: false,
             pending_receiver_index: 0,
-            pending_participant_effects: VecDeque::new(),
             pending_cutoff: None,
         }
     }
@@ -120,8 +116,10 @@ impl ShardUpdateApplication {
                         execution.apply_participant_effect(*connection, effect.clone());
                     }
                 }
-                self.cancel_withdrawn_candidates(&delta.participant_effects);
-                self.apply_pending_participant_effects(execution);
+                execution
+                    .deferred_effects
+                    .withdraw_candidates(&delta.participant_effects);
+                execution.retry_participant_effects();
                 for (connection, effect) in &delta.participant_effects {
                     if !matches!(
                         effect,
@@ -129,8 +127,9 @@ impl ShardUpdateApplication {
                             | ParticipantEffect::TrackCandidateRemoved { .. }
                     ) && !execution.apply_participant_effect(*connection, effect.clone())
                     {
-                        self.pending_participant_effects
-                            .push_back((*connection, effect.clone()));
+                        execution
+                            .deferred_effects
+                            .defer(*connection, effect.clone());
                     }
                 }
                 for change in &delta.link_routes {
@@ -183,8 +182,9 @@ impl ShardUpdateApplication {
                 if matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. })
                     && !execution.apply_participant_effect(*connection, effect.clone())
                 {
-                    self.pending_participant_effects
-                        .push_back((*connection, effect.clone()));
+                    execution
+                        .deferred_effects
+                        .defer(*connection, effect.clone());
                 }
             }
             let mut ordered_receivers = Vec::new();
@@ -233,19 +233,20 @@ impl ShardUpdateApplication {
             let mut local_publication_ended = false;
             for &end in &delta.local_publication_ends {
                 if execution.end_local_publication(end) {
-                    self.discard_publication_effects(end.publication);
+                    execution.deferred_effects.end_publication(end.publication);
                     local_publication_ended = true;
                 }
             }
             for residence in &delta.publication_cutoffs {
                 let source = residence.holder.source();
                 if execution.end_mirror(source) {
-                    self.discard_publication_effects(source.publication);
+                    execution
+                        .deferred_effects
+                        .end_publication(source.publication);
                 } else {
-                    self.pending_participant_effects.retain(|(_, effect)| {
-                        !matches!(effect, ParticipantEffect::TrackCandidateAdded { track }
-                            if track.id() == source.publication && track.meta().connection_id == source.publisher)
-                    });
+                    execution
+                        .deferred_effects
+                        .end_mirror(source.publication, source.publisher);
                 }
             }
             for request in &delta.worker_media_retirements {
@@ -262,11 +263,12 @@ impl ShardUpdateApplication {
                 let retired = execution.retire_participant(target);
                 retiring_writers.extend(retired.writers);
                 residences.extend(retired.residence);
-                self.pending_participant_effects
-                    .retain(|(pending, _)| *pending != target.connection);
+                execution
+                    .deferred_effects
+                    .retire_connection(target.connection);
             }
             self.generation = delta.generation;
-            self.apply_pending_participant_effects(execution);
+            execution.retry_participant_effects();
             for (target, applied) in link_installs {
                 if let Some(receipt) = execution.link_route_installed(target) {
                     let _ = applied.send(receipt);
@@ -390,41 +392,6 @@ impl ShardUpdateApplication {
             return true;
         }
         self.pending_update.is_some() || self.update_rx.readable().await
-    }
-
-    fn cancel_withdrawn_candidates(&mut self, effects: &[(ConnectionId, ParticipantEffect)]) {
-        if self.pending_participant_effects.is_empty() {
-            return;
-        }
-        let withdrawals: HashSet<_> = effects
-            .iter()
-            .filter_map(|(connection, effect)| {
-                matches!(effect, ParticipantEffect::TrackCandidateRemoved { .. })
-                    .then_some((*connection, effect.publication_id()))
-            })
-            .collect();
-        if !withdrawals.is_empty() {
-            self.pending_participant_effects
-                .retain(|(connection, effect)| {
-                    !matches!(effect, ParticipantEffect::TrackCandidateAdded { .. })
-                        || !withdrawals.contains(&(*connection, effect.publication_id()))
-                });
-        }
-    }
-
-    pub(crate) fn apply_pending_participant_effects(&mut self, execution: &mut ShardExecution) {
-        let pending = std::mem::take(&mut self.pending_participant_effects);
-        for (connection, effect) in pending {
-            if !execution.apply_participant_effect(connection, effect.clone()) {
-                self.pending_participant_effects
-                    .push_back((connection, effect));
-            }
-        }
-    }
-
-    fn discard_publication_effects(&mut self, publication: crate::entity::PublicationKey) {
-        self.pending_participant_effects
-            .retain(|(_, effect)| effect.publication_id() != publication);
     }
 
     fn reset_pending(&mut self) {

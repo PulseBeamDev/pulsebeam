@@ -376,11 +376,11 @@ fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
     writer.publish().unwrap();
     assert_eq!(updates.apply(&mut execution, 1), 1);
     participant_for_connection(&mut execution, 1, "viewer", viewer);
-    updates.apply_pending_participant_effects(&mut execution);
+    execution.retry_participant_effects();
     assert!(execution.runtime.track_handle(publication).is_none());
 
     participant_for_connection(&mut execution, 2, "sibling", sibling);
-    updates.apply_pending_participant_effects(&mut execution);
+    execution.retry_participant_effects();
     assert!(execution.runtime.track_handle(publication).is_none());
 
     writer.stage_publication_mirror(3, holder);
@@ -394,7 +394,7 @@ fn candidate_signaling_cannot_create_or_reopen_a_mirror() {
     assert_eq!(updates.apply(&mut execution, 1), 1);
     assert!(residence.is_drained());
     participant_for_connection(&mut execution, 3, "delayed", delayed);
-    updates.apply_pending_participant_effects(&mut execution);
+    execution.retry_participant_effects();
     assert!(execution.runtime.track_handle(publication).is_none());
 
     writer.stage_participant_effect(5, delayed, effect);
