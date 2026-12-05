@@ -16,8 +16,11 @@ async fn test_worker(
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     let (_, pinned) = reserved_lane(NonZeroUsize::MIN);
+    let (occupancy, _) = watch::channel(WorkerOccupancy::default());
     tokio::task::LocalSet::new()
-        .run_until(worker_loop(worker, commands, pinned, events, shutdown))
+        .run_until(worker_loop(
+            worker, commands, pinned, events, occupancy, shutdown,
+        ))
         .await
 }
 
@@ -69,6 +72,14 @@ impl Transferable for AttachFault {
             return Err(io::Error::other("injected registration failure"));
         }
         Pin::new(&mut self.task).attach()
+    }
+
+    fn record_busy(self: Pin<&mut Self>, elapsed: Duration) {
+        Pin::new(&mut self.get_mut().task).record_busy(elapsed);
+    }
+
+    fn busy(&self) -> Duration {
+        self.task.busy()
     }
 
     fn scheduling_wait(&self) -> Duration {
@@ -160,6 +171,7 @@ async fn same_runnable_drains_registered_ports_and_resumes_input_and_timer_after
         source_rx,
         pinned_rx,
         events.clone(),
+        watch::channel(WorkerOccupancy::default()).0,
         shutdown.clone(),
     ));
     let source_slots = Arc::new(Semaphore::new(2));
@@ -938,6 +950,7 @@ async fn cancelled_start_keeps_the_enqueued_identity_reserved() {
         started: HashSet::new(),
         next_runnable_id: Arc::new(AtomicUsize::new(FIRST_REGISTERED_ID)),
         control: None,
+        occupancies: WorkerOccupancies(Vec::new()),
         workers: vec![Worker {
             control: WorkerControl {
                 commands,
@@ -1159,6 +1172,116 @@ async fn logical_workers_on_one_thread_have_disjoint_local_slots_and_admission()
     migration.move_service(owner.id(), 1).await.unwrap();
     left.send(true).await.unwrap();
     assert_eq!(seen.recv().await, Some((1, 12, thread)));
+    executor.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn occupancy_and_owner_poll_time_survive_move_and_retirement() {
+    const PINNED: Duration = Duration::from_millis(2);
+    const MOVABLE: Duration = Duration::from_millis(7);
+
+    fn consume_poll_time(duration: Duration, cx: &mut Context<'_>) {
+        // Charge virtual wall time inside a poll. `advance` moves the clock
+        // synchronously before yielding the test task back to Tokio.
+        let _ = std::pin::pin!(tokio::time::advance(duration)).poll(cx);
+    }
+
+    struct Pinned(bool);
+    impl Service for Pinned {
+        fn poll_service(
+            &mut self,
+            _: &mut ManagedIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.0) {
+                consume_poll_time(PINNED, cx);
+            }
+            Poll::Pending
+        }
+    }
+
+    struct Movable(mpsc::Receiver<bool>);
+    impl RunnableService for Movable {
+        fn poll_runnable(
+            &mut self,
+            _: &mut RunnableIo,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            match std::task::ready!(self.0.poll_recv(cx)) {
+                Some(keep_running) => {
+                    consume_poll_time(MOVABLE, cx);
+                    if keep_running {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    async fn observe(
+        execution: &mut MigrationHandle,
+        id: usize,
+        expected: Option<(usize, Duration)>,
+    ) {
+        tokio::time::timeout(SAMPLE_INTERVAL * 4, async {
+            loop {
+                execution.observed.changed().await.unwrap();
+                if execution.with_snapshot(|snapshot| {
+                    snapshot.is_some_and(|snapshot| {
+                        snapshot.workers.iter().find_map(|worker| {
+                            worker
+                                .services
+                                .iter()
+                                .find(|service| service.id == id)
+                                .map(|service| (worker.worker, service.busy))
+                        }) == expected
+                    })
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    let mut executor = DataExecutor::new(
+        ExecutionConfig::on_current_runtime(NonZeroUsize::new(2).unwrap(), NonZeroUsize::MIN),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut execution = executor.migration_handle().unwrap();
+    let occupancy = executor.worker_occupancies();
+    executor
+        .spawn_on(0, 0, |_| Ok(ManagedService::new(Pinned(true))))
+        .await
+        .unwrap();
+    let (send, receive) = mpsc::channel(1);
+    let mut owner = executor
+        .runnable_registrar()
+        .try_register_on(0, Movable(receive))
+        .unwrap();
+    let id = owner.id();
+    owner.wait_started().await.unwrap();
+    send.send(true).await.unwrap();
+    observe(&mut execution, id, Some((0, MOVABLE))).await;
+
+    execution.move_service(id, 1).await.unwrap();
+    send.send(true).await.unwrap();
+    observe(&mut execution, id, Some((1, MOVABLE * 2))).await;
+
+    send.send(false).await.unwrap();
+    owner.into_join().join().await.unwrap();
+    observe(&mut execution, id, None).await;
+    let workers: Vec<_> = occupancy.iter().collect();
+    assert_eq!(workers[0].busy, PINNED + MOVABLE);
+    assert_eq!(workers[1].busy, MOVABLE * 2);
+    assert!(workers.iter().all(|worker| worker.idle > Duration::ZERO));
     executor.finish().await.unwrap();
 }
 

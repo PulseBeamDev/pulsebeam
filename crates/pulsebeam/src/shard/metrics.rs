@@ -1,133 +1,72 @@
-//! Shard load counters.
-//!
-//! **The one sanctioned shared-state exception.** A fixed, preallocated
-//! counter set — one per shard, written only by that shard, read by the
-//! controller for load reporting. Bounded, allocation-free, and nothing
-//! reads two counters expecting them to agree, which is the property that
-//! made the stream monitors wrong. See `crates/pulsebeam/docs/thread-per-core.md`.
-#![allow(clippy::disallowed_types)]
+use pulsebeam_runtime::rt::{WorkerOccupancies, WorkerOccupancy};
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-/// Tracks the busy and idle time of a shard for load balancing.
-///
-/// This uses raw cumulative counters in microseconds to allow the controller
-/// to derive the load over any window it chooses.
-#[derive(Debug, Default)]
-pub struct ShardMetrics {
-    busy_time_us: AtomicU64,
-    idle_time_us: AtomicU64,
+/// Display-only occupancy of the data workers. Never used to choose a route.
+pub(crate) struct LoadMetrics {
+    workers: WorkerOccupancies,
+    loads: Vec<WorkerLoad>,
 }
 
-impl ShardMetrics {
-    pub fn new() -> Self {
-        Self::default()
+impl LoadMetrics {
+    pub(crate) fn new(workers: WorkerOccupancies) -> Self {
+        let loads = workers.iter().map(|_| WorkerLoad::default()).collect();
+        Self { workers, loads }
     }
 
-    /// Records time spent doing actual work (processing packets, timers, etc.)
-    pub fn record_busy(&self, duration: Duration) {
-        self.busy_time_us.fetch_add(
-            u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-
-    /// Records time spent waiting for events (parked in select! or poll)
-    pub fn record_idle(&self, duration: Duration) {
-        self.idle_time_us.fetch_add(
-            u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-    }
-
-    /// Returns the raw cumulative busy and idle times in microseconds.
-    pub fn read_raw(&self) -> (u64, u64) {
-        (
-            self.busy_time_us.load(Ordering::Relaxed),
-            self.idle_time_us.load(Ordering::Relaxed),
-        )
-    }
-
-    /// Returns a snapshot of the current counters.
-    pub fn snapshot(&self) -> MetricsSnapshot {
-        let (busy, idle) = self.read_raw();
-        MetricsSnapshot {
-            busy_us: busy,
-            idle_us: idle,
+    pub(crate) fn publish(&mut self) {
+        let mut peak = 0.0f64;
+        let mut total = 0.0;
+        for (current, load) in self.workers.iter().zip(&mut self.loads) {
+            let smoothed = load.observe(current);
+            peak = peak.max(smoothed);
+            total += smoothed;
         }
+        let mean = total / self.loads.len() as f64;
+        let peak_to_mean = if mean > 0.05 { peak / mean } else { 0.0 };
+        metrics::gauge!("shard_load_peak").set(peak);
+        metrics::gauge!("shard_load_mean").set(mean);
+        metrics::gauge!("shard_load_peak_to_mean").set(peak_to_mean);
     }
 }
 
-/// A frozen view of the occupancy counters at a point in time.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MetricsSnapshot {
-    pub busy_us: u64,
-    pub idle_us: u64,
+#[derive(Default)]
+struct WorkerLoad {
+    previous: WorkerOccupancy,
+    smoothed: f64,
 }
 
-impl MetricsSnapshot {
-    /// Calculates the load (0.0 to 1.0) by comparing this snapshot to a previous one.
-    pub fn delta_load(&self, previous: &Self) -> f64 {
-        let busy_delta = self.busy_us.wrapping_sub(previous.busy_us) as f64;
-        let idle_delta = self.idle_us.wrapping_sub(previous.idle_us) as f64;
-        let total_delta = busy_delta + idle_delta;
-
-        if total_delta <= 0.0 {
-            0.0
-        } else {
-            (busy_delta / total_delta).clamp(0.0, 1.0)
+impl WorkerLoad {
+    fn observe(&mut self, current: WorkerOccupancy) -> f64 {
+        let busy = current.busy.saturating_sub(self.previous.busy);
+        let idle = current.idle.saturating_sub(self.previous.idle);
+        self.previous = current;
+        let window = busy.saturating_add(idle);
+        if !window.is_zero() {
+            let sample = busy.as_secs_f64() / window.as_secs_f64();
+            let alpha = if sample > self.smoothed { 0.8 } else { 0.1 };
+            self.smoothed = (sample * alpha) + (self.smoothed * (1.0 - alpha));
         }
+        self.smoothed
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // Convenience only: a test is not a shard, so nothing here is
-    // cross-core. See crates/pulsebeam/docs/thread-per-core.md.
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn test_delta_load() {
-        let s1 = MetricsSnapshot {
-            busy_us: 100,
-            idle_us: 100,
+    fn load_rises_and_decays_only_on_new_observations() {
+        let mut load = WorkerLoad::default();
+        let busy = WorkerOccupancy {
+            busy: Duration::from_millis(1),
+            idle: Duration::ZERO,
         };
-        let s2 = MetricsSnapshot {
-            busy_us: 200,
-            idle_us: 200,
+        assert_eq!(load.observe(busy), 0.8);
+        assert_eq!(load.observe(busy), 0.8);
+        let idle = WorkerOccupancy {
+            idle: Duration::from_millis(1),
+            ..busy
         };
-        // Delta: 100 busy, 100 idle. Total 200. Load 0.5.
-        assert_eq!(s2.delta_load(&s1), 0.5);
-
-        let s3 = MetricsSnapshot {
-            busy_us: 300,
-            idle_us: 200,
-        };
-        // Delta: 100 busy, 0 idle. Total 100. Load 1.0.
-        assert_eq!(s3.delta_load(&s2), 1.0);
-
-        let s4 = MetricsSnapshot {
-            busy_us: 300,
-            idle_us: 300,
-        };
-        // Delta: 0 busy, 100 idle. Total 100. Load 0.0.
-        assert_eq!(s4.delta_load(&s3), 0.0);
-    }
-
-    #[test]
-    fn test_wrapping() {
-        let s1 = MetricsSnapshot {
-            busy_us: u64::MAX,
-            idle_us: 0,
-        };
-        let s2 = MetricsSnapshot {
-            busy_us: 99, // Wrapped
-            idle_us: 100,
-        };
-        // busy_delta = 99 - u64::MAX = 100 (wrapping)
-        // idle_delta = 100 - 0 = 100
-        // Total 200. Load 0.5.
-        assert_eq!(s2.delta_load(&s1), 0.5);
+        assert!((load.observe(idle) - 0.72).abs() < f64::EPSILON);
     }
 }

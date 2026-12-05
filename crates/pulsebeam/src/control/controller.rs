@@ -42,7 +42,7 @@ use crate::{
     id::ShardId,
     log::{self, ConnectionEnd},
     shard::{
-        ShardContext,
+        metrics::LoadMetrics,
         worker::{RtcPredecessor, ShardCommand, ShardEvent, ShardEventMessage},
     },
 };
@@ -853,6 +853,7 @@ pub struct ControllerActor<'fabric> {
     pub(super) peer: &'fabric mut super::peer_io::PeerIo,
     fabric_workers: Option<super::fabric_workers::FabricWorkers>,
     router: crate::control::router::ShardRouter,
+    load_metrics: Option<LoadMetrics>,
     core: ControllerCore,
     rtc_admissions: Option<placement::Admissions>,
     #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -900,23 +901,23 @@ pub struct ControllerActor<'fabric> {
 impl<'fabric> ControllerActor<'fabric> {
     pub(crate) fn for_edge(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_contexts: Vec<ShardContext>,
+        shard_commands: Vec<mailbox::Sender<ShardCommand>>,
         candidates: Vec<LocalCandidate>,
         fabric: &'fabric mut FabricRuntime,
     ) -> Self {
-        let core = ControllerCore::with_shards(shard_contexts.len());
-        Self::new(ownership_entropy, shard_contexts, candidates, core, fabric)
+        let core = ControllerCore::with_shards(shard_commands.len());
+        Self::new(ownership_entropy, shard_commands, candidates, core, fabric)
     }
 
     fn new(
         ownership_entropy: pulsebeam_runtime::rand::Rng,
-        shard_contexts: Vec<ShardContext>,
+        shard_commands: Vec<mailbox::Sender<ShardCommand>>,
         candidates: Vec<LocalCandidate>,
         core: ControllerCore,
         fabric: &'fabric mut FabricRuntime,
     ) -> Self {
         let (network, peer) = fabric.parts();
-        let shard_count = shard_contexts.len();
+        let shard_count = shard_commands.len();
         debug_assert_eq!(peer.updates.len(), shard_count);
         let lifecycle = TrackLifecycle::new(peer.sequence.clone());
         let native_ready = Some(NativeReadyLane::new());
@@ -925,7 +926,8 @@ impl<'fabric> ControllerActor<'fabric> {
         Self {
             peer,
             fabric_workers: None,
-            router: crate::control::router::ShardRouter::new(shard_contexts),
+            router: crate::control::router::ShardRouter::new(shard_commands),
+            load_metrics: None,
             core,
             rtc_admissions: None,
             #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
@@ -1041,6 +1043,10 @@ impl<'fabric> ControllerActor<'fabric> {
         self.key_registry = registry;
     }
 
+    pub(crate) fn set_load_metrics(&mut self, load_metrics: LoadMetrics) {
+        self.load_metrics = Some(load_metrics);
+    }
+
     pub(crate) fn set_steering(&mut self, steering: Option<Box<dyn Steering>>) {
         self.steering = steering;
     }
@@ -1087,7 +1093,9 @@ impl<'fabric> ControllerActor<'fabric> {
 
         if maintenance_due {
             self.ownership.expire(started, API_COMMAND_BUDGET);
-            self.router.poll_loads();
+            if let Some(load_metrics) = &mut self.load_metrics {
+                load_metrics.publish();
+            }
         }
 
         let mut commands: usize = 0;
@@ -5175,8 +5183,7 @@ pub type ControllerSender = mailbox::Sender<ControllerCommand>;
 mod replacement_tests {
     use super::*;
     use crate::{
-        control::registry::CommitCandidateError, entity::RoomId, shard::metrics::ShardMetrics,
-        shard_update::new_shard_update,
+        control::registry::CommitCandidateError, entity::RoomId, shard_update::new_shard_update,
     };
 
     mod catalog_tests;
@@ -5608,27 +5615,20 @@ mod replacement_tests {
         actor_with_receivers(fabric, shard_count).0
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        reason = "the production ShardContext owns the sanctioned shared occupancy counters"
-    )]
     fn actor_with_receivers(
         fabric: &mut FabricRuntime,
         shard_count: usize,
     ) -> (ControllerActor<'_>, Vec<mailbox::Receiver<ShardCommand>>) {
-        let mut contexts = Vec::new();
+        let mut commands = Vec::new();
         let mut receivers = Vec::new();
         for _ in 0..shard_count {
             let (command_tx, command_rx) =
                 mailbox::bounded(const { core::num::NonZeroUsize::new(4).unwrap() });
             receivers.push(command_rx);
-            contexts.push(ShardContext {
-                command_tx,
-                metrics: std::sync::Arc::new(ShardMetrics::new()),
-            });
+            commands.push(command_tx);
         }
         let rng = pulsebeam_runtime::rand::seeded_rng(19);
-        let actor = ControllerActor::for_edge(rng, contexts, Vec::new(), fabric);
+        let actor = ControllerActor::for_edge(rng, commands, Vec::new(), fabric);
         (actor, receivers)
     }
 

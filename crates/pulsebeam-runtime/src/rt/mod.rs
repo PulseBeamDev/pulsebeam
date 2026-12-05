@@ -35,7 +35,7 @@ pub use config::ExecutionConfig;
 pub use executor::ResidentReservation;
 pub use executor::{
     DataExecutor, ExecutionSnapshot, Migration, MigrationHandle, RunnableRegistrar,
-    ServiceSnapshot, WorkerSnapshot,
+    ServiceSnapshot, WorkerOccupancies, WorkerSnapshot,
 };
 pub use managed::{ManagedIo, ManagedService, Service};
 pub use port_fence::{
@@ -47,7 +47,7 @@ pub use udp_submit::{
     PendingUdpDrain, PinnedUdpWriter, PreparedUdpWrite, UdpDrainObserver, UdpDrainReceipt,
     UdpWritePort,
 };
-pub use worker_local::{WorkerSlot, WorkerStartup, current_worker};
+pub use worker_local::{WorkerOccupancy, WorkerSlot, WorkerStartup, current_worker};
 
 pub use tokio::task::JoinSet;
 

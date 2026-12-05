@@ -7,7 +7,7 @@ use super::{
     },
     reserved_lane::{LanePermit, LaneRx, LaneTx, reserved_lane},
     runnable::RunnableTask,
-    worker_local::WorkerLocal,
+    worker_local::{WorkerLocal, WorkerOccupancy},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -37,7 +37,7 @@ pub struct ServiceSnapshot {
     pub id: usize,
     pub generation: u64,
     pub at: Instant,
-    /// Poll wall time accumulated by this envelope; restarts after handoff or rollback.
+    /// Poll wall time accumulated by this owner, including before handoff.
     pub busy: Duration,
     /// Runnable wait accumulated by the pinned service; survives handoff.
     pub scheduling_wait: Duration,
@@ -51,6 +51,17 @@ pub struct WorkerSnapshot {
     #[cfg(feature = "sim")]
     pinned: Vec<usize>,
     pub scheduling_wait: Duration,
+}
+
+/// Latest cumulative occupancy per worker, in worker index order. Unlike a
+/// residency observation, occupancy remains valid across owner changes.
+#[derive(Clone)]
+pub struct WorkerOccupancies(Vec<watch::Receiver<WorkerOccupancy>>);
+
+impl WorkerOccupancies {
+    pub fn iter(&self) -> impl Iterator<Item = WorkerOccupancy> + '_ {
+        self.0.iter().map(|worker| *worker.borrow())
+    }
 }
 
 /// A complete observation, invalidated while a service changes workers.
@@ -309,16 +320,14 @@ enum MoveProgress {
 struct Measured<'a> {
     local: &'a Rc<WorkerLocal>,
     future: &'a mut ServiceFuture,
-    busy: &'a mut Duration,
 }
 
 impl Future for Measured<'_> {
     type Output = io::Result<()>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let start = Instant::now();
         let local = self.local;
-        let result = local.with(|| self.future.as_mut().poll(cx));
-        *self.busy = self.busy.saturating_add(start.elapsed());
+        let (result, elapsed) = local.measure_poll(|| self.future.as_mut().poll(cx));
+        self.future.as_mut().record_busy(elapsed);
         result
     }
 }
@@ -330,7 +339,6 @@ async fn envelope(
     local: Rc<WorkerLocal>,
 ) -> Departure {
     let (id, _, generation) = owner.stamp();
-    let mut busy = Duration::ZERO;
     loop {
         tokio::select! {
             biased;
@@ -341,7 +349,7 @@ async fn envelope(
                         id,
                         generation,
                         at: Instant::now(),
-                        busy,
+                        busy: owner.future().as_ref().busy(),
                         scheduling_wait: owner.future().as_ref().scheduling_wait(),
                     });
                 }
@@ -349,7 +357,7 @@ async fn envelope(
                     let drain = std::future::poll_fn(|cx| {
                         match local.with(|| owner.future_mut().as_mut().poll_move(request.stamp, cx)) {
                             Poll::Ready(result) => Poll::Ready(MoveProgress::Frozen(result)),
-                            Poll::Pending => Pin::new(&mut Measured { local: &local, future: owner.future_mut(), busy: &mut busy })
+                            Poll::Pending => Pin::new(&mut Measured { local: &local, future: owner.future_mut() })
                                 .poll(cx).map(MoveProgress::Retired),
                         }
                     });
@@ -373,7 +381,7 @@ async fn envelope(
                 }
                 None => break Departure::Retired(owner, Err(io::Error::other("service control channel closed"))),
             },
-            result = (Measured { local: &local, future: owner.future_mut(), busy: &mut busy }) => break Departure::Retired(owner, result),
+            result = (Measured { local: &local, future: owner.future_mut() }) => break Departure::Retired(owner, result),
         }
     }
 }
@@ -387,7 +395,7 @@ async fn run_pinned(
     tokio::select! {
         biased;
         _ = stop.cancelled() => Ok(()),
-        result = std::future::poll_fn(|cx| local.with(|| future.as_mut().poll(cx))) => {
+        result = std::future::poll_fn(|cx| local.measure_poll(|| future.as_mut().poll(cx)).0) => {
             result.and_then(|_| Err(io::Error::other("pinned service exited before node shutdown")))
         }
     }
@@ -418,6 +426,7 @@ async fn worker_loop(
     mut commands: LaneRx<Command>,
     mut pinned: LaneRx<PinnedStart>,
     events: pulsebeam_queue::Sender<Event>,
+    occupancy: watch::Sender<WorkerOccupancy>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
     struct CancelOnExit(CancellationToken);
@@ -660,6 +669,8 @@ async fn worker_loop(
                     if !accepted { let _ = events.send(Event::Rejected(stamp, worker)).await; }
                 }
                 Some(Command::Snapshot(epoch)) => {
+                    // Publish even if the residency cohort can't be completed.
+                    occupancy.send_replace(local.occupancy());
                     if !samples.is_empty() { continue; }
                     let mut replies = Vec::with_capacity(residents.len());
                     let mut complete = true;
@@ -920,6 +931,7 @@ pub struct DataExecutor {
     started: HashSet<usize>,
     next_runnable_id: Arc<AtomicUsize>,
     control: Option<MigrationHandle>,
+    occupancies: WorkerOccupancies,
     workers: Vec<Worker>,
     local: JoinSet<io::Result<()>>,
     coordinator: Option<tokio::task::JoinHandle<io::Result<()>>>,
@@ -946,6 +958,7 @@ impl DataExecutor {
             started: HashSet::new(),
             next_runnable_id: Arc::new(AtomicUsize::new(FIRST_REGISTERED_ID)),
             control: None,
+            occupancies: WorkerOccupancies(Vec::with_capacity(config.workers.get())),
             workers: Vec::new(),
             local: JoinSet::new(),
             coordinator: None,
@@ -964,12 +977,16 @@ impl DataExecutor {
                 pinned_slots: Arc::new(Semaphore::new(PINNED_CAPACITY.get())),
                 thread: None,
             };
+            let (occupancy, observed) = watch::channel(WorkerOccupancy::default());
+            executor.occupancies.0.push(observed);
             let stop = executor.shutdown.clone();
             if config.current_runtime {
                 let events = events.clone();
                 executor.local.spawn_local(async move {
                     tokio::task::LocalSet::new()
-                        .run_until(worker_loop(index, incoming, launches, events, stop))
+                        .run_until(worker_loop(
+                            index, incoming, launches, events, occupancy, stop,
+                        ))
                         .await
                 });
                 executor.workers.push(worker);
@@ -982,7 +999,14 @@ impl DataExecutor {
                 {
                     let mut worker = worker;
                     let result = executor
-                        .start_native_worker(index, &mut worker, incoming, launches, events.clone())
+                        .start_native_worker(
+                            index,
+                            &mut worker,
+                            incoming,
+                            launches,
+                            events.clone(),
+                            occupancy,
+                        )
                         .await;
                     executor.workers.push(worker);
                     if let Err(error) = result {
@@ -1008,6 +1032,7 @@ impl DataExecutor {
         incoming: LaneRx<Command>,
         launches: LaneRx<PinnedStart>,
         events: pulsebeam_queue::Sender<Event>,
+        occupancy: watch::Sender<WorkerOccupancy>,
     ) -> io::Result<()> {
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         let (ready, started) = oneshot::channel();
@@ -1036,10 +1061,17 @@ impl DataExecutor {
                 if ready.send(Ok(())).is_err() {
                     return Ok(());
                 }
-                runtime.block_on(worker_loop(index, incoming, launches, events, stop))
+                runtime.block_on(worker_loop(
+                    index, incoming, launches, events, occupancy, stop,
+                ))
             })?;
         worker.thread = Some(thread);
         started.await.map_err(io::Error::other)?
+    }
+
+    /// Observe worker poll occupancy on the executor's existing sample cadence.
+    pub fn worker_occupancies(&self) -> WorkerOccupancies {
+        self.occupancies.clone()
     }
 
     fn start_coordinator(&mut self, events: pulsebeam_queue::Receiver<Event>) {

@@ -1,6 +1,3 @@
-//! Shared-state exception: `Arc<ShardMetrics>`, one per shard, handed over
-//! before any shard runs. See `shard::metrics`.
-
 use anyhow::{Context, Result};
 use pulsebeam_core::auth::KeyRegistry;
 use pulsebeam_queue as mailbox;
@@ -13,11 +10,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::{Ipv6Addr, SocketAddr};
-#[allow(
-    clippy::disallowed_types,
-    reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
-)]
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clock::WallAnchor;
@@ -34,8 +26,7 @@ pub use crate::control::controller::ownership::sim::SimOwnershipPeer;
 use crate::control::controller::{ControllerActor, FabricRuntime, PeerNetwork};
 use crate::control::steering::Steering;
 use crate::id::ShardId;
-use crate::shard::ShardContext;
-use crate::shard::metrics::ShardMetrics;
+use crate::shard::metrics::LoadMetrics;
 use crate::shard::worker::ShardWorker;
 
 /// Defines how a service listener is acquired.
@@ -47,7 +38,7 @@ enum ListenerSource {
 }
 
 pub(crate) use pulsebeam_runtime::net::tcp::bind as bind_tcp_listener;
-use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig};
+use pulsebeam_runtime::rt::{DataExecutor, ExecutionConfig, WorkerOccupancies};
 use std::num::NonZeroUsize;
 
 const RESIDENT_CEILING: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
@@ -846,6 +837,7 @@ impl NodeBuilder {
         // remains the control runtime for controller/API/metrics tasks.
         tracing::info!(workers = data_threads, "starting data workers");
         let mut shard_executor = DataExecutor::new(execution, shutdown.clone()).await?;
+        let occupancies = shard_executor.worker_occupancies();
         let workers = NonZeroUsize::new(shard_executor.worker_count())
             .context("missing dataplane workers")?;
         use pulsebeam_fabric::media::worker::{MediaIngress, MediaMesh, WorkerMedia};
@@ -973,7 +965,7 @@ impl NodeBuilder {
             rx
         });
 
-        let mut shard_contexts = Vec::with_capacity(shard_count);
+        let mut shard_commands = Vec::with_capacity(shard_count);
         let mut fabric_workers = Vec::with_capacity(shard_count);
         let mut quic_bootstraps = Vec::new();
 
@@ -1017,12 +1009,6 @@ impl NodeBuilder {
                 },
             );
             let shard_event_tx = shard_event_tx.clone();
-            #[allow(
-                clippy::disallowed_types,
-                reason = "Arc<ShardMetrics>, handed over once before any shard runs, see module note"
-            )]
-            let occupancy = Arc::new(ShardMetrics::new());
-            let worker_occupancy = occupancy.clone();
             let shard_stats_tx = stats_tx.clone();
             let (clock_tx, clock_rx) = mailbox::bounded(core::num::NonZeroUsize::MIN);
             clock_senders.push(clock_tx);
@@ -1123,7 +1109,6 @@ impl NodeBuilder {
                         frame_rx,
                         shard_count,
                         clock_origin,
-                        worker_occupancy,
                         shard_stats_tx,
                         wall_anchor,
                         initial_global_clock,
@@ -1154,10 +1139,7 @@ impl NodeBuilder {
                 placement.services.push(residence.await.context("pinned service residence")?);
             }
 
-            shard_contexts.push(ShardContext {
-                command_tx: shard_command_tx,
-                metrics: occupancy,
-            });
+            shard_commands.push(shard_command_tx);
         }
 
         control_tasks.spawn(global_clock.run(clock_senders, shutdown.child_token()));
@@ -1165,6 +1147,7 @@ impl NodeBuilder {
         if let (Some(ctx), Some(stats_rx)) = (internal_ctx, stats_rx) {
             control_tasks.spawn(ignore(ctx.serve_internal_http(
                 shard_count,
+                occupancies.clone(),
                 stats_rx,
                 shutdown.child_token(),
             )));
@@ -1377,8 +1360,9 @@ impl NodeBuilder {
             let edge_media_mesh = media_mesh.clone();
             control_tasks.spawn(async move {
                 let mut controller = ControllerActor::for_edge(
-                    controller_rng, shard_contexts, candidates, &mut fabric,
+                    controller_rng, shard_commands, candidates, &mut fabric,
                 );
+                controller.set_load_metrics(LoadMetrics::new(occupancies));
                 controller.set_rtc_admissions(rtc_registrar, fabric_workers.clone());
                 #[cfg(any(feature = "sim", all(test, feature = "transport-conformance")))]
                 controller.set_admission_placement(admission_placement);
@@ -1709,6 +1693,7 @@ mod internal {
         pub async fn serve_internal_http(
             self,
             shard_count: usize,
+            occupancies: WorkerOccupancies,
             stats_rx: mailbox::Receiver<Box<crate::shard::recorder::ShardStatsReport>>,
             shutdown: CancellationToken,
         ) -> Result<()> {
@@ -1730,6 +1715,7 @@ mod internal {
             let mut services = JoinSet::new();
             services.spawn(crate::control::stats_aggregator::run(
                 shard_count,
+                occupancies,
                 stats_rx,
                 scrape_rx,
                 shutdown.child_token(),

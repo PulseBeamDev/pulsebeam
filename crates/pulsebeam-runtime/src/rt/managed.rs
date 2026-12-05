@@ -71,6 +71,8 @@ pub(super) trait Transferable: Future<Output = io::Result<()>> + Send {
     fn resume_move(self: Pin<&mut Self>, _: MoveStamp) -> io::Result<()> {
         Ok(())
     }
+    fn record_busy(self: Pin<&mut Self>, elapsed: std::time::Duration);
+    fn busy(&self) -> std::time::Duration;
     fn scheduling_wait(&self) -> std::time::Duration;
 }
 

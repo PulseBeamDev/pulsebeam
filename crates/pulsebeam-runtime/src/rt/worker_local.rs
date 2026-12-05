@@ -1,4 +1,20 @@
-use std::{any::Any, cell::RefCell, io, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    io,
+    rc::Rc,
+    time::Duration,
+};
+use tokio::time::Instant;
+
+/// Cumulative wall time since worker startup, split by whether a service was
+/// being polled. Busy time belongs to the worker that performed it, even after
+/// the service moves away or retires.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerOccupancy {
+    pub busy: Duration,
+    pub idle: Duration,
+}
 
 const SLOT_COUNT: usize = 3;
 type Slots = [Option<Box<dyn Any>>; SLOT_COUNT];
@@ -90,6 +106,8 @@ tokio::task_local! {
 pub(super) struct WorkerLocal {
     worker: usize,
     slots: RefCell<Slots>,
+    started: Instant,
+    busy: Cell<Duration>,
 }
 
 impl WorkerLocal {
@@ -97,7 +115,25 @@ impl WorkerLocal {
         Rc::new(Self {
             worker,
             slots: RefCell::default(),
+            started: Instant::now(),
+            busy: Cell::new(Duration::ZERO),
         })
+    }
+
+    pub(super) fn measure_poll<R>(self: &Rc<Self>, poll: impl FnOnce() -> R) -> (R, Duration) {
+        let start = Instant::now();
+        let result = self.with(poll);
+        let elapsed = start.elapsed();
+        self.busy.set(self.busy.get().saturating_add(elapsed));
+        (result, elapsed)
+    }
+
+    pub(super) fn occupancy(&self) -> WorkerOccupancy {
+        let busy = self.busy.get();
+        WorkerOccupancy {
+            busy,
+            idle: self.started.elapsed().saturating_sub(busy),
+        }
     }
 
     pub(super) fn with<R>(self: &Rc<Self>, operation: impl FnOnce() -> R) -> R {

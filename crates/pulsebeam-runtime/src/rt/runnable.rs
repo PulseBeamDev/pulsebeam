@@ -311,6 +311,7 @@ impl RunnableRegistration {
 pub(super) struct RunnableTask<R> {
     service: R,
     io: RunnableIo,
+    busy: Duration,
     completed: Option<oneshot::Sender<io::Result<()>>>,
 }
 
@@ -329,6 +330,7 @@ impl<R: RunnableService> RunnableTask<R> {
             Self {
                 service,
                 io,
+                busy: Duration::ZERO,
                 completed: Some(completed),
             },
             RunnableJoin(joined),
@@ -381,6 +383,15 @@ impl<R: RunnableService> Transferable for RunnableTask<R> {
             ports.resume(stamp)?;
         }
         Ok(())
+    }
+
+    fn record_busy(self: Pin<&mut Self>, elapsed: Duration) {
+        let busy = &mut self.get_mut().busy;
+        *busy = busy.saturating_add(elapsed);
+    }
+
+    fn busy(&self) -> Duration {
+        self.busy
     }
 
     fn scheduling_wait(&self) -> Duration {

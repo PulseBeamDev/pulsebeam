@@ -1,7 +1,3 @@
-//! Shared-state exception: `Arc<ShardMetrics>`, one per shard, cloned at
-//! startup and never again. Carries the sanctioned exception in
-//! `shard::metrics`; nothing else here may share.
-
 use pulsebeam_runtime::rt::{ManagedIo, Service};
 use std::{
     collections::VecDeque,
@@ -11,7 +7,7 @@ use std::{
 
 #[allow(
     clippy::disallowed_types,
-    reason = "Arc<ShardMetrics>, one per shard, see module note"
+    reason = "shard-owned recorder; temporary clones never escape a poll"
 )]
 use std::{sync::Arc, time::Duration};
 
@@ -24,7 +20,6 @@ use crate::{
     entity::ParticipantId,
     id::ShardId,
     participant::ConnectionConfig,
-    shard::metrics::ShardMetrics,
     shard::recorder::{ShardRecorder, ShardStatsReport},
     track::Track,
 };
@@ -99,16 +94,6 @@ fn describe_shard_metrics() {
     metrics::describe_gauge!(
         "participants_live",
         "participants this shard currently owns"
-    );
-    metrics::describe_counter!(
-        "busy_us",
-        metrics::Unit::Microseconds,
-        "cumulative time this shard spent processing"
-    );
-    metrics::describe_counter!(
-        "idle_us",
-        metrics::Unit::Microseconds,
-        "cumulative time this shard spent parked"
     );
     metrics::describe_histogram!(
         "tick_us",
@@ -296,16 +281,6 @@ pub(crate) enum ShardEvent {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct ShardContext {
-    pub(crate) command_tx: mailbox::Sender<ShardCommand>,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
-    )]
-    pub(crate) metrics: Arc<ShardMetrics>,
-}
-
 pub(crate) fn send_link_frame(
     tx: &pulsebeam_link::LinkTx<ShardFrame>,
     clock_origin: Instant,
@@ -358,7 +333,6 @@ pub(crate) struct ShardWorker {
     quic: Option<super::quic::QuicShard>,
     socket_scope: Option<pulsebeam_runtime::rt::IngressScope<crate::socket_ingress::SocketInput>>,
     tcp_items: usize,
-    loop_start: Instant,
     command_rx: mailbox::Receiver<ShardCommand>,
     fabric_owner: super::fabric_owner::FabricOwnerReceiver,
     clock_rx: mailbox::Receiver<crate::clock::reference::Snapshot>,
@@ -368,11 +342,6 @@ pub(crate) struct ShardWorker {
     frame_batch: Vec<pulsebeam_link::Received<ShardFrame>>,
     shard_id: ShardId,
     clock_origin: Instant,
-    #[allow(
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
-    )]
-    metrics: Arc<ShardMetrics>,
     health_metrics: ShardHealthMetrics,
     #[allow(
         clippy::disallowed_types,
@@ -386,8 +355,6 @@ pub(crate) struct ShardWorker {
 
 struct ShardHealthMetrics {
     participants_live: metrics::Gauge,
-    busy_us: metrics::Counter,
-    idle_us: metrics::Counter,
     tick_us: metrics::Histogram,
     shard_long_tick: metrics::Counter,
 }
@@ -396,17 +363,13 @@ impl ShardHealthMetrics {
     fn register(recorder: &ShardRecorder) -> Self {
         metrics::with_local_recorder(recorder, || Self {
             participants_live: metrics::gauge!("participants_live"),
-            busy_us: metrics::counter!("busy_us"),
-            idle_us: metrics::counter!("idle_us"),
             tick_us: metrics::histogram!("tick_us"),
             shard_long_tick: metrics::counter!("shard_long_tick"),
         })
     }
 
-    fn observe(&self, participants: usize, busy_us: u64, idle_us: u64, previous_busy: Duration) {
+    fn observe(&self, participants: usize, previous_busy: Duration) {
         self.participants_live.set(participants as f64);
-        self.busy_us.absolute(busy_us);
-        self.idle_us.absolute(idle_us);
         self.tick_us
             .record(u64::try_from(previous_busy.as_micros()).unwrap_or(u64::MAX) as f64);
         if previous_busy >= LONG_TICK {
@@ -436,8 +399,6 @@ impl Service for ShardWorker {
         }
         let at = pulsebeam_runtime::net::ReceiveTime::now();
         let busy_start = at.monotonic;
-        self.metrics
-            .record_idle(busy_start.saturating_duration_since(self.loop_start));
         let previous_busy = self.last_busy;
         let recorder = self.recorder.clone();
         let result = metrics::with_local_recorder(&*recorder, || {
@@ -456,9 +417,7 @@ impl Service for ShardWorker {
             return Poll::Ready(Err(std::io::Error::other(error)));
         }
         let end = Instant::now();
-        self.loop_start = end;
         self.last_busy = end.saturating_duration_since(busy_start);
-        self.metrics.record_busy(self.last_busy);
         self.report_stats(end, self.last_busy);
         // End every bounded tick at an explicit poll boundary, even under permanent readiness.
         io.yield_after_tick(cx);
@@ -468,14 +427,10 @@ impl Service for ShardWorker {
 
 impl ShardWorker {
     // Every argument is a distinct resource the worker takes ownership of —
-    // two sockets, three channel ends, metrics, RNG, clock. Grouping them into
+    // sockets, channel ends, clock. Grouping them into
     // a parameter struct would move the same list one level out and add a type
     // whose only purpose is to be destructured here.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::disallowed_types,
-        reason = "Arc<ShardMetrics>, one per shard, see module note"
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         shard_id: ShardId,
         max_gso_segments: usize,
@@ -487,7 +442,6 @@ impl ShardWorker {
         frame_rx: pulsebeam_link::LinkRx<ShardFrame>,
         shard_count: usize,
         clock_origin: Instant,
-        metrics: Arc<ShardMetrics>,
         stats_tx: Option<mailbox::Sender<Box<ShardStatsReport>>>,
         wall: WallAnchor,
         global_clock: crate::clock::reference::Snapshot,
@@ -514,7 +468,6 @@ impl ShardWorker {
             quic: None,
             socket_scope: None,
             tcp_items,
-            loop_start: Instant::now(),
             command_rx,
             fabric_owner,
             clock_rx,
@@ -524,7 +477,6 @@ impl ShardWorker {
             frame_batch: Vec::with_capacity(SHARD_FRAME_BUDGET),
             shard_id,
             clock_origin,
-            metrics,
             health_metrics,
             recorder,
             stats_tx,
@@ -576,13 +528,8 @@ impl ShardWorker {
     /// Recorded for the previous tick so it costs one recorder scope per loop
     /// rather than two.
     fn observe_health(&self, previous_busy: Duration) {
-        let (busy_us, idle_us) = self.metrics.read_raw();
-        self.health_metrics.observe(
-            self.core.participant_count(),
-            busy_us,
-            idle_us,
-            previous_busy,
-        );
+        self.health_metrics
+            .observe(self.core.participant_count(), previous_busy);
     }
 
     /// Hand this shard's cumulative metrics to the control plane.
@@ -960,20 +907,16 @@ mod tests {
         let recorder = ShardRecorder::new();
         let health = ShardHealthMetrics::register(&recorder);
 
-        health.observe(4, 100, 200, Duration::from_micros(50));
-        health.observe(7, 300, 400, LONG_TICK);
+        health.observe(4, Duration::from_micros(50));
+        health.observe(7, LONG_TICK);
 
         let report = recorder.snapshot(ShardId::new(0));
         let schema = report.schema.expect("first report carries schema");
         let participants = find(&schema.gauges, "participants_live");
-        let busy = find(&schema.counters, "busy_us");
-        let idle = find(&schema.counters, "idle_us");
         let long_tick = find(&schema.counters, "shard_long_tick");
         let tick = find(&schema.histograms, "tick_us");
 
         assert_eq!(report.gauges[participants], 7.0);
-        assert_eq!(report.counters[busy], 300);
-        assert_eq!(report.counters[idle], 400);
         assert_eq!(report.counters[long_tick], 1);
         assert_eq!(report.histograms[tick].count, 2);
         assert_eq!(
