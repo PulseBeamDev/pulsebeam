@@ -149,6 +149,13 @@ async fn check_exact_quic_retirement() {
     quic.links.insert(handle, link);
     quic.connections.insert(connection, handle);
     assert!(quic.protected.is_empty());
+    let grant = QuicGrant {
+        revision: 1,
+        expiry: AuthorizationExpiry::from_unix_seconds(u64::MAX),
+    };
+    assert!(core.register_quic_owner(connection, transport, handle, grant));
+    let successor = ConnectionId::new();
+    let next_transport = NodeTransportAddress::new(transport.route, 2);
 
     let target = crate::route::TransportCutoffTarget {
         connection,
@@ -167,6 +174,8 @@ async fn check_exact_quic_retirement() {
     };
     assert_eq!(apply(&mut core, &mut quic), 1);
     assert!(observer.cutoff_requested());
+    assert!(core.quic_owner_handle(transport).is_none());
+    assert!(!core.register_quic_owner(successor, next_transport, handle, grant));
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
     let queued = work.try_send(owner::FabricRequest::Application(owner::FabricWork {
@@ -215,6 +224,11 @@ async fn check_exact_quic_retirement() {
     quic.poll(Instant::now(), &mut events, &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Ok(target));
+    assert!(
+        events.is_empty(),
+        "requested retirement must not emit an unsolicited close"
+    );
+    assert!(core.register_quic_owner(successor, next_transport, handle, grant));
     executor.finish().await.unwrap();
 }
 

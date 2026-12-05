@@ -59,11 +59,17 @@ impl DerefMut for ParticipantMeta {
     }
 }
 
-/// Carrier-independent identities for live shard owners.
+struct TransportEntry {
+    address: NodeTransportAddress,
+    owner: ParticipantHandle,
+    live: bool,
+}
+
+/// A revoked transport remains resident until its exact owner settles.
 #[derive(Default)]
 struct ParticipantIndex {
     by_connection: HashMap<ConnectionId, ParticipantHandle>,
-    transports: Vec<Option<(NodeTransportAddress, ParticipantHandle)>>,
+    transports: Vec<Option<TransportEntry>>,
 }
 
 impl ParticipantIndex {
@@ -87,8 +93,12 @@ impl ParticipantIndex {
         if self.resolve_connection(connection) == Some(handle) {
             self.by_connection.remove(&connection);
         }
-        if self.resolve_transport(transport) == Some(handle) {
-            self.retire_transport(transport);
+        if let Some(slot) = self.transports.get_mut(transport.route.index())
+            && slot
+                .as_ref()
+                .is_some_and(|entry| entry.address == transport && entry.owner == handle)
+        {
+            *slot = None;
         }
     }
 
@@ -96,11 +106,16 @@ impl ParticipantIndex {
         self.by_connection.get(&connection_id).copied()
     }
 
+    fn transport(&self, address: NodeTransportAddress) -> Option<&TransportEntry> {
+        self.transports
+            .get(address.route.index())?
+            .as_ref()
+            .filter(|entry| entry.address == address)
+    }
+
     fn resolve_transport(&self, address: NodeTransportAddress) -> Option<ParticipantHandle> {
-        match self.transports.get(address.route.index()) {
-            Some(Some((installed, handle))) if *installed == address => Some(*handle),
-            _ => None,
-        }
+        let entry = self.transport(address)?;
+        entry.live.then_some(entry.owner)
     }
 
     fn install_transport(&mut self, address: NodeTransportAddress, handle: ParticipantHandle) {
@@ -113,15 +128,22 @@ impl ParticipantIndex {
             debug_assert!(false, "transport slot must exist after resize");
             return;
         };
-        *slot = Some((address, handle));
+        debug_assert!(
+            slot.is_none(),
+            "the transport owner must settle before slot reuse"
+        );
+        *slot = Some(TransportEntry {
+            address,
+            owner: handle,
+            live: true,
+        });
     }
 
-    fn retire_transport(&mut self, address: NodeTransportAddress) {
-        let Some(slot) = self.transports.get_mut(address.route.index()) else {
-            return;
-        };
-        if slot.is_some_and(|(installed, _)| installed == address) {
-            *slot = None;
+    fn revoke_transport(&mut self, address: NodeTransportAddress) {
+        if let Some(Some(entry)) = self.transports.get_mut(address.route.index())
+            && entry.address == address
+        {
+            entry.live = false;
         }
     }
 }
@@ -200,7 +222,7 @@ struct QuicOwner {
 
 struct QuicAuthorization {
     grant: QuicGrant,
-    _issuer: MediaGrant,
+    issuer: MediaGrant,
     authority: MediaAuthority,
 }
 
@@ -209,7 +231,7 @@ impl QuicAuthorization {
         let (issuer, authority) = MediaGrant::pair(Some(grant.expiry));
         Self {
             grant,
-            _issuer: issuer,
+            issuer,
             authority,
         }
     }
@@ -773,6 +795,23 @@ impl ParticipantRegistry {
         true
     }
 
+    pub(super) fn revoke_quic_transport(
+        &mut self,
+        connection: ConnectionId,
+        ingress: NodeTransportAddress,
+    ) -> Option<ParticipantHandle> {
+        let handle = self.resolve_connection(connection)?;
+        let ShardOwner::Quic(owner) = self.participants.get(handle)?.as_ref() else {
+            return None;
+        };
+        if owner.ingress != ingress {
+            return None;
+        }
+        owner.authorization.issuer.fence();
+        self.index.revoke_transport(ingress);
+        Some(handle)
+    }
+
     pub(super) fn retire_quic(
         &mut self,
         connection: ConnectionId,
@@ -872,7 +911,7 @@ impl ParticipantRegistry {
         connection: ConnectionId,
         address: NodeTransportAddress,
     ) -> bool {
-        self.resolve_transport(address).is_some()
+        self.index.transport(address).is_some()
             || self
                 .resolve_connection(connection)
                 .and_then(|handle| self.participants.get(handle))
@@ -906,8 +945,8 @@ impl ParticipantRegistry {
         self.index.resolve_transport(address)
     }
 
-    pub fn retire_transport(&mut self, address: NodeTransportAddress) {
-        self.index.retire_transport(address);
+    pub fn revoke_transport(&mut self, address: NodeTransportAddress) {
+        self.index.revoke_transport(address);
     }
 
     #[cfg(test)]
@@ -1077,7 +1116,7 @@ mod tests {
         writer.withdraw(candidate);
         assert!(!registry.accepts_tcp_bootstrap(route, &first_stun));
 
-        registry.retire_transport(first_transport);
+        registry.revoke_transport(first_transport);
         assert!(registry.resolve_transport(first_transport).is_none());
         let binding = registry.remove(first, first_transport).unwrap();
         assert_eq!(binding.ingress, first_transport);
@@ -1171,9 +1210,12 @@ mod tests {
         assert_eq!(index.resolve_transport(old_address), Some(old_handle));
         assert_eq!(index.resolve_transport(replacement_address), None);
 
-        index.install_transport(replacement_address, replacement_handle);
+        index.revoke_transport(old_address);
         assert_eq!(index.resolve_transport(old_address), None);
-        index.retire_transport(old_address);
+        assert!(index.transport(old_address).is_some());
+        index.remove(ConnectionId::from_bytes([1; 16]), old_address, old_handle);
+        index.install_transport(replacement_address, replacement_handle);
+        index.revoke_transport(old_address);
 
         assert_eq!(index.resolve_transport(old_address), None);
         assert_eq!(

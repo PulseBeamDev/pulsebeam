@@ -438,11 +438,10 @@ impl QuicShard {
         {
             return None;
         }
-        self.connections.remove(&connection);
-        #[cfg(feature = "sim")]
-        crate::sim_metrics::residence::retired(connection);
+        if link.retirement.is_some() {
+            return None;
+        }
         let (retired, receipt) = oneshot::channel();
-        link.identity = None;
         link.retirement = Some(retired);
         let _ = link.stop();
         Some(receipt)
@@ -796,10 +795,12 @@ impl QuicShard {
             core.fence_lost_quic_owner(identity.connection, identity.transport, handle);
         }
         core.retire_quic_owner(identity.connection, identity.transport, handle);
-        events.push_back(ShardEvent::ParticipantClosed {
-            participant: identity.participant,
-            connection_id: identity.connection,
-        });
+        if link.retirement.is_none() {
+            events.push_back(ShardEvent::ParticipantClosed {
+                participant: identity.participant,
+                connection_id: identity.connection,
+            });
+        }
     }
 }
 

@@ -372,7 +372,7 @@ struct RegisteredRtcPath {
     started: Option<Result<StartedRtc, pulsebeam_runtime::task::JoinError>>,
     lost_owner: Option<crate::entity::ConnectionId>,
     owners: RegisteredRtcOwners,
-    retiring: VecDeque<ParticipantHandle>,
+    retiring: VecDeque<(ParticipantHandle, TransportCutoffTarget)>,
     writer_wake: crate::ice_tcp::WriterRetirementWake,
     udp_port: Option<pulsebeam_runtime::rt::UdpWritePort<Handoff>>,
     udp_cutoffs: Vec<(
@@ -400,7 +400,68 @@ struct RtcNotices {
     tcp_write_completed: Vec<ParticipantHandle>,
 }
 
+enum RtcStop {
+    Pending,
+    Started(Vec<PendingRtcPublisher>),
+}
+
 impl RegisteredRtcPath {
+    fn begin_stop(
+        &mut self,
+        handle: ParticipantHandle,
+        target: TransportCutoffTarget,
+    ) -> Option<RtcStop> {
+        let owner = self.owners.get_mut(handle).filter(|owner| {
+            owner.who.connection_id == target.connection && owner.address == target.transport
+        })?;
+        if owner.retiring {
+            return Some(RtcStop::Pending);
+        }
+        owner.retiring = true;
+        owner.link.stop();
+        self.retiring.push_back((handle, target));
+        Some(RtcStop::Started(std::mem::take(
+            &mut owner.pending_data_publishers,
+        )))
+    }
+
+    fn finish_stops(&mut self, mut drained: impl FnMut(TransportCutoffTarget)) -> bool {
+        self.collect_retirements();
+        if self.lost_owner.is_some() {
+            return false;
+        }
+        while let Some(&(handle, target)) = self.retiring.front() {
+            let Some(owner) = self.owners.get(handle).filter(|owner| {
+                owner.who.connection_id == target.connection && owner.address == target.transport
+            }) else {
+                self.lost_owner = Some(target.connection);
+                return false;
+            };
+            let udp = owner.link.active_udp();
+            if udp.as_ref().is_some_and(|write| write.drain.is_lost()) {
+                self.lost_owner = Some(target.connection);
+                return false;
+            }
+            if !owner.joined || owner.active_writer().is_some() || udp.is_some() {
+                return false;
+            }
+            self.retiring.pop_front();
+            self.owners.remove(handle);
+            drained(target);
+        }
+        true
+    }
+
+    fn finish_output_cutoffs(&mut self) -> bool {
+        self.udp_cutoffs.retain(|(connection, drain)| {
+            if drain.is_lost() {
+                self.lost_owner = Some(*connection);
+            }
+            !drain.is_settled()
+        });
+        self.lost_owner.is_none() && self.udp_cutoffs.is_empty()
+    }
+
     fn live_owner(&mut self, handle: ParticipantHandle) -> Option<&mut RegisteredRtc> {
         self.owners.get_mut(handle).filter(|owner| owner.is_live())
     }
@@ -595,7 +656,7 @@ impl RegisteredRtcPath {
         let retired = self
             .retiring
             .front()
-            .and_then(|&handle| self.owners.get(handle))
+            .and_then(|&(handle, _)| self.owners.get(handle))
             .filter(|owner| owner.joined);
         let retiring_udp = retired.and_then(|owner| owner.link.active_udp());
         let retiring_writer = retired.and_then(RegisteredRtc::active_writer);
@@ -2310,16 +2371,9 @@ impl ShardExecution {
     }
 
     pub(super) fn finish_registered_udp_cutoff(&mut self) -> bool {
-        let Some(path) = &mut self.registered_rtc_path else {
-            return true;
-        };
-        path.udp_cutoffs.retain(|(connection, drain)| {
-            if drain.is_lost() {
-                path.lost_owner = Some(*connection);
-            }
-            !drain.is_settled()
-        });
-        path.lost_owner.is_none() && path.udp_cutoffs.is_empty()
+        self.registered_rtc_path
+            .as_mut()
+            .is_none_or(|path| path.finish_output_cutoffs())
     }
 
     #[cfg(test)]
@@ -3482,11 +3536,15 @@ impl ShardExecution {
             pending.transport != transport || pending.config.connection_id != connection
         });
         let mut inline = InlineRtcRetirement::default();
+        if let Some(handle) = self.registry.revoke_quic_transport(connection, transport) {
+            self.runtime.retire_fabric_participant(handle);
+            return inline;
+        }
         if let Some(handle) = self.registry.resolve_rtc(connection, transport) {
             #[cfg(test)]
             self.timers.cancel(handle);
             self.runtime.retire_fabric_participant(handle);
-            if self.begin_registered_rtc_retirement(handle, transport) {
+            if self.begin_registered_rtc_retirement(handle, target) {
                 return inline;
             }
             if let Some(owner) = self.registry.resolve_mut(handle) {
@@ -3547,67 +3605,38 @@ impl ShardExecution {
     fn begin_registered_rtc_retirement(
         &mut self,
         handle: ParticipantHandle,
-        address: NodeTransportAddress,
+        target: TransportCutoffTarget,
     ) -> bool {
-        let Some(path) = &mut self.registered_rtc_path else {
-            return false;
-        };
-        let Some(owner) = path
-            .owners
-            .get_mut(handle)
-            .filter(|owner| owner.address == address)
+        let Some(stop) = self
+            .registered_rtc_path
+            .as_mut()
+            .and_then(|path| path.begin_stop(handle, target))
         else {
             return false;
         };
-        if owner.retiring {
-            return true;
-        }
-        owner.retiring = true;
-        owner.link.stop();
-        let pending_data_publishers = std::mem::take(&mut owner.pending_data_publishers);
-        path.retiring.push_back(handle);
-        for pending in pending_data_publishers {
-            self.retire_data_publisher_reservation(pending);
-        }
-        self.registry.retire_transport(address);
-        let writers = self.fence_tcp_writes();
-        if let Some(owner) = self
-            .registered_rtc_path
-            .as_mut()
-            .and_then(|path| path.owners.get_mut(handle))
-        {
-            owner.dependent_writers = writers;
+        if let RtcStop::Started(publishers) = stop {
+            for pending in publishers {
+                self.retire_data_publisher_reservation(pending);
+            }
+            self.registry.revoke_transport(target.transport);
+            let writers = self.fence_tcp_writes();
+            if let Some(owner) = self
+                .registered_rtc_path
+                .as_mut()
+                .and_then(|path| path.owners.get_mut(handle))
+            {
+                owner.dependent_writers = writers;
+            }
         }
         true
     }
 
     pub(super) fn finish_registered_rtc_retirement(&mut self) -> bool {
-        loop {
-            let Some(path) = &mut self.registered_rtc_path else {
-                return true;
-            };
-            path.collect_retirements();
-            if path.lost_owner.is_some() {
-                return false;
-            }
-            let Some(&handle) = path.retiring.front() else {
-                return true;
-            };
-            if let Some(owner) = path.owners.get(handle) {
-                let udp = owner.link.active_udp();
-                if udp.as_ref().is_some_and(|write| write.drain.is_lost()) {
-                    path.lost_owner = Some(owner.who.connection_id);
-                    return false;
-                }
-                if !owner.joined || owner.active_writer().is_some() || udp.is_some() {
-                    return false;
-                }
-            }
-            path.retiring.pop_front();
-            if let Some(owner) = path.owners.remove(handle) {
-                self.retire_rtc_binding(owner.who.connection_id, owner.address);
-            }
-        }
+        self.registered_rtc_path.as_mut().is_none_or(|path| {
+            path.finish_stops(|target| {
+                self.registry.remove(target.connection, target.transport);
+            })
+        })
     }
 
     pub(super) fn confirm_publication_drain(
@@ -9112,7 +9141,7 @@ mod wrong_owner_tests {
             WallAnchor::new(std::time::SystemTime::UNIX_EPOCH, Instant::now()),
             update_rx,
         );
-        let (connection, handle, _) =
+        let (connection, handle, association) =
             super::fabric_tests::register_quic_rtp_owner(&mut core.execution, 1);
         let transport = NodeTransportAddress::new(TransportRoute::new(shard, 1), 1);
         let target = TransportCutoffTarget {
@@ -9136,7 +9165,7 @@ mod wrong_owner_tests {
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
         );
 
-        core.execution.registry.retire_transport(transport);
+        core.execution.registry.revoke_transport(transport);
         let mut alias_removed = writer.stage_transport_cutoff(2, target);
         assert_eq!(writer.publish(), Some(2));
         assert_eq!(core.apply_updates(1), 1);
@@ -9153,7 +9182,30 @@ mod wrong_owner_tests {
         writer.stage_participant_retirement(3, target);
         let mut retired = writer.stage_transport_cutoff(3, target);
         assert_eq!(writer.publish(), Some(3));
-        assert_eq!(core.apply_updates(1), 1);
+        let (joined, receipt) = pulsebeam_runtime::sync::oneshot::channel();
+        let mut receipt = Some(receipt);
+        assert_eq!(
+            core.apply_updates_with_retirement(1, None, |operation| match operation {
+                super::super::updates::QuicUpdate::Retire(owner, address) => {
+                    assert_eq!((owner, address), (connection, transport));
+                    receipt.take()
+                }
+                super::super::updates::QuicUpdate::FenceOutput => None,
+            }),
+            1
+        );
+        assert_eq!(
+            core.execution.registry.resolve_connection(connection),
+            Some(handle)
+        );
+        assert_eq!(
+            retired.try_recv(),
+            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Empty)
+        );
+
+        core.retire_quic_owner(connection, transport, association);
+        joined.send(()).unwrap();
+        assert_eq!(core.apply_updates(1), 0);
         assert_eq!(core.execution.registry.resolve_connection(connection), None);
         assert_eq!(retired.try_recv(), Ok(target));
     }
