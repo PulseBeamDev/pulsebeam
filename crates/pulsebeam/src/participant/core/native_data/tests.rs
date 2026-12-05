@@ -580,7 +580,8 @@ fn terminal_handoff_fences_prefetched_and_in_flight_work_without_blocking_output
                     .is_none()
             );
         }
-        participant.input(ParticipantInput::Authorization {
+        participant.apply_transport_result(TransportResult::Authorization {
+            request: None,
             revision: 100,
             expiry: Some(i64::MAX),
         });

@@ -2,7 +2,7 @@ use super::signaling::SignalingWrite;
 use crate::control::native::OutputError;
 #[cfg(test)]
 use crate::control::native::failure;
-use crate::control::native::handoff::{EndpointHandoff, Fact, Opened};
+use crate::control::native::handoff::{EndpointHandoff, Fact, Opened, TransportResult};
 #[cfg(test)]
 mod fabric_shadow_tests;
 mod native_data;
@@ -149,14 +149,6 @@ pub(crate) enum ParticipantInput {
     RtpDemand {
         publication: PublicationKey,
         demanded: bool,
-    },
-    PublicationCutoff {
-        reference: u64,
-        success: bool,
-    },
-    Authorization {
-        revision: u64,
-        expiry: Option<i64>,
     },
 }
 
@@ -514,7 +506,14 @@ impl Connection {
             } => {
                 self.native_rtp_demand(publication, demanded);
             }
-            ParticipantInput::Authorization { revision, expiry } => {
+        }
+    }
+
+    fn apply_transport_result(&mut self, result: TransportResult) {
+        match result {
+            TransportResult::Authorization {
+                revision, expiry, ..
+            } => {
                 if self.native_terminal {
                     return;
                 }
@@ -550,7 +549,7 @@ impl Connection {
                     self.renewal_pending = false;
                 }
             }
-            ParticipantInput::PublicationCutoff { reference, success } => {
+            TransportResult::PublicationCutoff { reference, success } => {
                 self.complete_native_resource_cutoff(reference, success);
             }
         }
@@ -2470,20 +2469,20 @@ impl Connection {
         if self.native_terminal {
             return;
         }
-        if self.native_handoff.is_some() {
-            while self.native_preparation_budget > 0 {
-                let Some(command) = self
-                    .native_handoff
-                    .as_mut()
-                    .and_then(EndpointHandoff::command)
-                else {
-                    break;
-                };
-                self.native_preparation_budget = self.native_preparation_budget.saturating_sub(1);
+        while self.native_preparation_budget > 0 {
+            let Some(handoff) = self.native_handoff.as_mut() else {
+                break;
+            };
+            if let Some(result) = handoff.result() {
+                self.apply_transport_result(result);
+            } else if let Some(command) = handoff.command() {
                 self.execute_native_command(command, events);
-                if self.disconnect_reason.is_some() {
-                    break;
-                }
+            } else {
+                break;
+            }
+            self.native_preparation_budget = self.native_preparation_budget.saturating_sub(1);
+            if self.disconnect_reason.is_some() {
+                break;
             }
         }
     }
@@ -3207,7 +3206,7 @@ mod rtc_clock_tests {
     fn grant_replacement_updates_without_in_band_request_and_fences_stale_completions() {
         let (rtc, mut resources, _) =
             crate::control::application_only_test_connection_and_binding();
-        let (connection_id, _controller, _ready) = execution_handoff(&mut resources);
+        let (connection_id, mut controller, _ready) = execution_handoff(&mut resources);
         let mut participant = Connection::fixture(
             ConnectionConfig {
                 residence: None,
@@ -3227,6 +3226,16 @@ mod rtc_clock_tests {
             ShardId::new(0),
             8,
         );
+        let mut sink = crate::participant::event::test_utils::MockParticipantSink::new();
+        let mut deliver = |participant: &mut Connection, revision, expiry| {
+            assert!(controller.reserve_result());
+            controller.complete_result(TransportResult::Authorization {
+                request: None,
+                revision,
+                expiry,
+            });
+            participant.begin_native_control_turn(Instant::now(), &mut sink);
+        };
         assert!(!participant.renewal_pending);
         let old_scope = crate::participant::policy::ExecutionScope {
             binding: 1,
@@ -3235,10 +3244,7 @@ mod rtc_clock_tests {
         };
         assert!(participant.native_execution.begin(old_scope));
         assert!(participant.native_execution_current(old_scope, 100));
-        participant.input(ParticipantInput::Authorization {
-            revision: 2,
-            expiry: Some(150),
-        });
+        deliver(&mut participant, 2, Some(150));
         assert_eq!(participant.authorization_revision, 2);
         assert_eq!(
             participant.authorization_expiry.unwrap().unix_seconds(),
@@ -3246,7 +3252,7 @@ mod rtc_clock_tests {
         );
         participant.renewal_pending = true;
         for (revision, expiry) in [(1, Some(300)), (1, None), (2, Some(400))] {
-            participant.input(ParticipantInput::Authorization { revision, expiry });
+            deliver(&mut participant, revision, expiry);
             assert_eq!(participant.authorization_revision, 2);
             assert_eq!(
                 participant.authorization_expiry.unwrap().unix_seconds(),
@@ -3254,10 +3260,7 @@ mod rtc_clock_tests {
             );
             assert!(participant.renewal_pending);
         }
-        participant.input(ParticipantInput::Authorization {
-            revision: 3,
-            expiry: Some(160),
-        });
+        deliver(&mut participant, 3, Some(160));
         assert_eq!(participant.authorization_revision, 3);
         assert_eq!(
             participant.authorization_expiry.unwrap().unix_seconds(),

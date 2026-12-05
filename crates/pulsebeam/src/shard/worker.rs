@@ -156,16 +156,6 @@ pub(crate) enum ShardCommand {
     ActivatePreparedRtc {
         target: RtcPredecessor,
     },
-    PublicationCutoffResult {
-        connection_id: crate::entity::ConnectionId,
-        reference: u64,
-        success: bool,
-    },
-    AuthorizationResult {
-        connection_id: crate::entity::ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    },
 }
 
 pub(crate) struct RenewalToken(pub(crate) String);
@@ -210,6 +200,7 @@ pub(crate) enum ShardEvent {
     RenewAuthorization {
         participant: ParticipantId,
         connection_id: crate::entity::ConnectionId,
+        request: std::num::NonZeroU64,
         token: RenewalToken,
     },
     TrackSubscribed {
@@ -511,28 +502,7 @@ impl ShardWorker {
                 break;
             };
             commands = commands.saturating_add(1);
-            match cmd {
-                ShardCommand::PublicationCutoffResult {
-                    connection_id,
-                    reference,
-                    success,
-                } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.publication_cutoff_result(connection_id, reference, success)
-                }) => {}
-                ShardCommand::AuthorizationResult {
-                    connection_id,
-                    revision,
-                    expiry,
-                } if self.quic.as_mut().is_some_and(|quic| {
-                    quic.authorization_result(connection_id, revision, expiry)
-                }) =>
-                {
-                    self.core.update_quic_grant(connection_id, revision, expiry);
-                }
-                cmd => {
-                    let _ = self.core.on_command(cmd);
-                }
-            }
+            let _ = self.core.on_command(cmd);
         }
         if commands == SHARD_COMMAND_BUDGET {
             self.tick_budget_hit("commands");

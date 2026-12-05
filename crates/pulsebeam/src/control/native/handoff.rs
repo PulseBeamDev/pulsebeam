@@ -1,5 +1,6 @@
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::{
+    collections::VecDeque,
     future::Future,
     pin::pin,
     sync::atomic::Ordering,
@@ -18,6 +19,8 @@ use crate::participant::signaling::{SignalingOutput, SignalingProgress};
 const INPUT_FRAMES: usize = 32;
 const FACTS: usize = 256;
 const COMMANDS: usize = 32;
+// Credit covers both outstanding operations and completed results waiting for the lane.
+const RETAINED_RESULTS: usize = 128;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
 const EXECUTION_STOPPED: u8 = 4;
@@ -45,6 +48,26 @@ pub(crate) fn describe_metrics() {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransportResult {
+    Authorization {
+        request: Option<NonZeroU64>,
+        revision: u64,
+        expiry: Option<i64>,
+    },
+    PublicationCutoff {
+        reference: u64,
+        success: bool,
+    },
+}
+
+// The single ordered lane prevents execution at a new grant revision from
+// overtaking installation of that revision at the endpoint.
+enum Work {
+    Execute(ExecutionCommand),
+    Result(TransportResult),
+}
 
 pub(crate) enum Fact {
     Completion(ExecutionCompletion),
@@ -134,7 +157,9 @@ pub(crate) struct ControllerHandoff {
     facts: mailbox::Receiver<Fact>,
     opened: mailbox::Receiver<Opened>,
     progress: mailbox::Receiver<SignalingProgress>,
-    commands: mailbox::Sender<ExecutionCommand>,
+    commands: mailbox::Sender<Work>,
+    results: VecDeque<TransportResult>,
+    reserved_results: usize,
     output: mailbox::Sender<SignalingOutput>,
     wake: mailbox::Sender<()>,
     next_input: Option<Vec<u8>>,
@@ -149,11 +174,11 @@ pub(crate) struct EndpointHandoff {
     facts: mailbox::Sender<Fact>,
     opened: mailbox::Sender<Opened>,
     progress: mailbox::Sender<SignalingProgress>,
-    commands: mailbox::Receiver<ExecutionCommand>,
+    commands: mailbox::Receiver<Work>,
     output: mailbox::Receiver<SignalingOutput>,
     wake: Option<mailbox::Receiver<()>>,
     first_opened: Option<ChannelId>,
-    next_command: Option<ExecutionCommand>,
+    next_work: Option<Work>,
     signal: Signal,
 }
 
@@ -180,6 +205,8 @@ pub(crate) fn pair(
         opened: opened_rx,
         progress: progress_rx,
         commands: commands_tx,
+        results: VecDeque::new(),
+        reserved_results: 0,
         output: output_tx,
         wake: wake_tx,
         next_input: None,
@@ -197,7 +224,7 @@ pub(crate) fn pair(
         output: output_rx,
         wake: Some(wake_rx),
         first_opened: None,
-        next_command: None,
+        next_work: None,
         signal,
     };
     (controller, endpoint)
@@ -246,19 +273,75 @@ impl ControllerHandoff {
     }
 
     pub(crate) fn command(&self, command: ExecutionCommand) -> Result<(), ExecutionCommand> {
-        if self.signal.state.load(Ordering::Acquire) & (FAILED | EXECUTION_STOPPED) != 0 {
+        if self.signal.execution_stopped() || !self.results.is_empty() {
             return Err(command);
         }
-        self.commands
-            .try_send(command)
-            .map_err(|error| match error {
-                mailbox::TrySendError::Full(command) => {
-                    metrics::counter!("native_signaling_handoff_pressure", "lane" => "command")
-                        .increment(1);
-                    command
+        match self.commands.try_send(Work::Execute(command)) {
+            Ok(()) => Ok(()),
+            Err(mailbox::TrySendError::Full(Work::Execute(command))) => {
+                metrics::counter!("native_signaling_handoff_pressure", "lane" => "command")
+                    .increment(1);
+                Err(command)
+            }
+            Err(mailbox::TrySendError::Closed(Work::Execute(command))) => Err(command),
+            Err(_) => pulsebeam_runtime::fatal!("command lane returned a different work item"),
+        }
+    }
+
+    pub(crate) fn reserve_result(&mut self) -> bool {
+        if self.signal.execution_stopped()
+            || self.results.len().saturating_add(self.reserved_results) >= RETAINED_RESULTS
+        {
+            return false;
+        }
+        self.reserved_results = self.reserved_results.saturating_add(1);
+        true
+    }
+
+    pub(crate) fn cancel_result(&mut self) {
+        self.reserved_results = self
+            .reserved_results
+            .checked_sub(1)
+            .unwrap_or_else(|| pulsebeam_runtime::fatal!("native result without reserved credit"));
+    }
+
+    pub(crate) fn complete_result(&mut self, result: TransportResult) {
+        self.cancel_result();
+        if !self.signal.execution_stopped() {
+            self.results.push_back(result);
+            self.flush_results();
+        }
+    }
+
+    fn flush_results(&mut self) {
+        while let Some(result) = self.results.pop_front() {
+            match self.commands.try_send(Work::Result(result)) {
+                Ok(()) => {
+                    self.wake_endpoint();
                 }
-                mailbox::TrySendError::Closed(command) => command,
-            })
+                Err(mailbox::TrySendError::Full(_)) => {
+                    metrics::counter!("native_signaling_handoff_pressure", "lane" => "transport_result")
+                        .increment(1);
+                    self.results.push_front(result);
+                    break;
+                }
+                Err(mailbox::TrySendError::Closed(_)) => {
+                    self.results.clear();
+                    self.stop();
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn results_ready(&mut self) -> bool {
+        if !self.results.is_empty() {
+            // Re-arm before trying again so a concurrent dequeue either provides
+            // capacity now or schedules another controller turn.
+            self.signal.state.fetch_and(!READY, Ordering::AcqRel);
+            self.flush_results();
+        }
+        self.results.is_empty()
     }
 
     pub(crate) fn output(&self, output: SignalingOutput) -> Result<(), SignalingOutput> {
@@ -338,13 +421,13 @@ impl EndpointHandoff {
 
     pub(crate) fn commands_pending(&mut self) -> bool {
         if self.execution_stopped() {
-            self.next_command = None;
+            self.next_work = None;
             return false;
         }
-        if self.next_command.is_none() {
-            self.next_command = self.receive_command();
+        if self.next_work.is_none() {
+            self.next_work = self.commands.try_recv().ok();
         }
-        self.next_command.is_some()
+        self.next_work.is_some()
     }
 
     // False is terminal for this connection, never permission to discard and continue.
@@ -399,18 +482,32 @@ impl EndpointHandoff {
     }
 
     pub(crate) fn command(&mut self) -> Option<ExecutionCommand> {
-        if self.execution_stopped() {
-            self.next_command = None;
-            return None;
+        self.commands_pending();
+        match self.next_work.take() {
+            Some(Work::Execute(command)) => {
+                self.signal.notify();
+                Some(command)
+            }
+            work => {
+                self.next_work = work;
+                None
+            }
         }
-        self.next_command.take().or_else(|| self.receive_command())
     }
 
-    fn receive_command(&mut self) -> Option<ExecutionCommand> {
-        let command = self.commands.try_recv().ok()?;
-        // Capacity readiness, not an execution acknowledgement or success observation.
-        self.signal.notify();
-        Some(command)
+    pub(crate) fn result(&mut self) -> Option<TransportResult> {
+        self.commands_pending();
+        match self.next_work.take() {
+            Some(Work::Result(result)) => {
+                // Capacity readiness, not an execution acknowledgement.
+                self.signal.notify();
+                Some(result)
+            }
+            work => {
+                self.next_work = work;
+                None
+            }
+        }
     }
 
     pub(crate) fn output(&mut self) -> Option<SignalingOutput> {

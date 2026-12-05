@@ -26,7 +26,7 @@ mod transport_retirement;
 pub use standby_egress::sim::SimStandbyControl;
 
 use super::api::creation;
-use super::native::handler::StateProtocolHandler;
+use super::native::{handler::StateProtocolHandler, handoff::TransportResult};
 use super::{MAX_NATIVE_SDP_BYTES, egress::CommandBacklog, placement};
 use crate::control::steering::Steering;
 #[cfg(test)]
@@ -799,6 +799,7 @@ const MAX_PENDING_RENEWALS: usize = 32;
 struct RenewalResult {
     participant: ParticipantId,
     connection_id: ConnectionId,
+    request: std::num::NonZeroU64,
     expected_revision: u64,
     verified: Option<VerifiedAuthorization>,
 }
@@ -3057,8 +3058,9 @@ impl<'fabric> ControllerActor<'fabric> {
             ShardEvent::RenewAuthorization {
                 participant,
                 connection_id,
+                request,
                 token,
-            } => self.begin_renewal(shard, participant, connection_id, token.0),
+            } => self.begin_renewal(shard, participant, connection_id, request, token.0),
         }
     }
 
@@ -3098,20 +3100,19 @@ impl<'fabric> ControllerActor<'fabric> {
             }
         }
         if let Some(result) = completed.publication
-            && let Some(meta) = self
+            && self
                 .core
                 .registry
                 .get_incarnation(result.participant, result.connection_id)
-            && self.native_connections.contains_key(&result.connection_id)
+                .is_some()
         {
-            self.command_backlog.push_back((
-                meta.shard_id,
-                ShardCommand::PublicationCutoffResult {
-                    connection_id: result.connection_id,
+            self.deliver_transport_result(
+                result.connection_id,
+                TransportResult::PublicationCutoff {
                     reference: result.reference,
                     success: result.success,
                 },
-            ));
+            );
         }
     }
 
@@ -3161,7 +3162,17 @@ impl<'fabric> ControllerActor<'fabric> {
             .saturating_add(std::mem::size_of::<NativeDeleteReply>());
         let mut acks = Vec::new();
         let mut affected = Vec::new();
-        let admitted = reference != 0
+        let reserved = self.reserve_transport_result(connection_id);
+        if !reserved {
+            // Local release already fenced this resource. Withdraw its topology below,
+            // but stop this lifetime if we cannot admit its settlement.
+            self.finish_native_observation(
+                connection_id,
+                Err(super::native::OutputError::Capacity),
+            );
+        }
+        let admitted = reserved
+            && reference != 0
             && self.deletion_bytes.saturating_add(bytes) <= PENDING_NATIVE_DELETE_BYTES
             && !self
                 .peer
@@ -3227,16 +3238,15 @@ impl<'fabric> ControllerActor<'fabric> {
             }
             // Local execution is fenced; withdraw topology even if receipt credit is unavailable.
             self.publish_staged();
-            self.release_deletion(NativeDeletionCompletion {
-                bytes: 0,
-                ownership: None,
-                publication: Some(PublicationCutoff {
-                    participant,
+            if reserved {
+                self.deliver_transport_result(
                     connection_id,
-                    reference,
-                    success: false,
-                }),
-            });
+                    TransportResult::PublicationCutoff {
+                        reference,
+                        success: false,
+                    },
+                );
+            }
             return;
         }
         // Cover previously staged local work even when this withdrawal is already satisfied.
@@ -3450,23 +3460,31 @@ impl<'fabric> ControllerActor<'fabric> {
         }
         let expiry = i64::try_from(verified.expiry.unix_seconds())
             .map_err(|_| ControllerError::AuthorizationRejected)?;
-        // Bound queued imperative work, not live connections or grant lifetimes.
-        const GRANT_COMMAND_BACKLOG_BYTES: usize = 64 * 1024;
-        if self
-            .command_backlog
-            .len()
-            .saturating_add(1)
-            .saturating_mul(std::mem::size_of::<(ShardId, ShardCommand)>())
-            > GRANT_COMMAND_BACKLOG_BYTES
-        {
-            return Err(ControllerError::ServiceUnavailable);
-        }
-        let shard = meta.shard_id;
         let participant = verified.participant_id;
         let lease = previous.replacing(verified, wall_now, runtime_now)?;
         let revision = lease.revision();
-        self.install_authorization(participant, request.connection_id, &previous, lease)?;
-        self.send_renewal_result(shard, request.connection_id, revision, Some(expiry));
+        if !self.native_connections.contains_key(&request.connection_id) {
+            return Err(ControllerError::GrantGone);
+        }
+        if !self.reserve_transport_result(request.connection_id) {
+            return Err(ControllerError::ServiceUnavailable);
+        }
+        if let Err(error) =
+            self.install_authorization(participant, request.connection_id, &previous, lease)
+        {
+            if let Some(native) = self.native_connections.get_mut(&request.connection_id) {
+                native.handler.handoff.cancel_result();
+            }
+            return Err(error);
+        }
+        self.deliver_transport_result(
+            request.connection_id,
+            TransportResult::Authorization {
+                request: None,
+                revision,
+                expiry: Some(expiry),
+            },
+        );
         Ok(revision)
     }
 
@@ -3526,6 +3544,7 @@ impl<'fabric> ControllerActor<'fabric> {
         shard: ShardId,
         participant: ParticipantId,
         connection_id: ConnectionId,
+        request: std::num::NonZeroU64,
         token: String,
     ) {
         let Some(meta) = self
@@ -3543,14 +3562,27 @@ impl<'fabric> ControllerActor<'fabric> {
         };
         let expected_revision = accepted.revision();
         let accepted = accepted.authority.clone();
-        let Some(registry) = self.key_registry.clone() else {
-            self.send_renewal_result(shard, connection_id, expected_revision, None);
-            return;
-        };
-        if token.len() > MAX_COMPACT_TOKEN_LEN || self.renewals_inflight >= MAX_PENDING_RENEWALS {
-            self.send_renewal_result(shard, connection_id, expected_revision, None);
+        if !self.reserve_transport_result(connection_id) {
+            self.finish_native_observation(
+                connection_id,
+                Err(super::native::OutputError::Capacity),
+            );
             return;
         }
+        let registry = self.key_registry.clone().filter(|_| {
+            token.len() <= MAX_COMPACT_TOKEN_LEN && self.renewals_inflight < MAX_PENDING_RENEWALS
+        });
+        let Some(registry) = registry else {
+            self.deliver_transport_result(
+                connection_id,
+                TransportResult::Authorization {
+                    request: Some(request),
+                    revision: expected_revision,
+                    expiry: None,
+                },
+            );
+            return;
+        };
         self.renewals_inflight = self.renewals_inflight.saturating_add(1);
         let tx = self.renewal_tx.clone();
         pulsebeam_runtime::task::spawn_blocking(move || {
@@ -3564,6 +3596,7 @@ impl<'fabric> ControllerActor<'fabric> {
             let _ = tx.blocking_send(RenewalResult {
                 participant,
                 connection_id,
+                request,
                 expected_revision,
                 verified,
             });
@@ -3579,10 +3612,14 @@ impl<'fabric> ControllerActor<'fabric> {
         else {
             return;
         };
-        if meta.profile != SignalingProtocol::State {
+        if meta.profile != SignalingProtocol::State
+            || self
+                .native_connections
+                .get(&result.connection_id)
+                .is_none_or(|native| native.handler.handoff.failed())
+        {
             return;
         }
-        let shard = meta.shard_id;
         let previous = meta.authorization.clone();
         let wall_now = SystemTime::now();
         let expiry = result.verified.and_then(|verified| {
@@ -3616,24 +3653,26 @@ impl<'fabric> ControllerActor<'fabric> {
         {
             unix_expiry = None;
         }
-        self.send_renewal_result(shard, result.connection_id, revision, unix_expiry);
+        self.deliver_transport_result(
+            result.connection_id,
+            TransportResult::Authorization {
+                request: Some(result.request),
+                revision,
+                expiry: unix_expiry,
+            },
+        );
     }
 
-    fn send_renewal_result(
-        &mut self,
-        shard: ShardId,
-        connection_id: ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    ) {
-        self.command_backlog.push_back((
-            shard,
-            ShardCommand::AuthorizationResult {
-                connection_id,
-                revision,
-                expiry,
-            },
-        ));
+    fn reserve_transport_result(&mut self, connection: ConnectionId) -> bool {
+        self.native_connections
+            .get_mut(&connection)
+            .is_some_and(|native| native.handler.handoff.reserve_result())
+    }
+
+    fn deliver_transport_result(&mut self, connection: ConnectionId, result: TransportResult) {
+        if let Some(native) = self.native_connections.get_mut(&connection) {
+            native.handler.handoff.complete_result(result);
+        }
     }
 }
 
@@ -6324,14 +6363,12 @@ mod replacement_tests {
                 actor.finish_renewal(RenewalResult {
                     participant,
                     connection_id: old,
+                    request: std::num::NonZeroU64::MIN,
                     expected_revision: lease.revision(),
                     verified: Some((*lease.authority).clone()),
                 });
                 assert!(actor.core.registry.get_participant(&participant).is_none());
-                assert!(!actor.command_backlog.iter().any(|(_, command)| matches!(
-                    command,
-                    ShardCommand::AuthorizationResult { .. }
-                )));
+                assert!(endpoint.result().is_none());
                 CloseReason::AuthorizationRevoked
             } else {
                 let replacement = actor.core.reserve_transport(shard, now);
@@ -6474,47 +6511,114 @@ mod replacement_tests {
     }
 
     #[test]
-    fn command_egress_services_ready_destinations_without_reordering_a_blocked_one() {
-        let mut actor_fabric = fixture_fabric(2);
-        let (mut actor, mut receivers) = actor_with_receivers(&mut actor_fabric, 2);
-        let blocked = ShardId::new(0);
-        let ready = ShardId::new(1);
-        let command = |reference| ShardCommand::PublicationCutoffResult {
-            connection_id: connection_id(1),
+    fn result_egress_services_ready_endpoints_without_reordering_a_blocked_one() {
+        let mut actor_fabric = fixture_fabric(1);
+        let mut actor = actor(&mut actor_fabric);
+        let room = RoomId::new("result-egress").unwrap();
+        let (blocked, ready) = (connection_id(1), connection_id(2));
+        let (blocked_participant, ready_participant) = (
+            ParticipantId::new("blocked").unwrap(),
+            ParticipantId::new("ready").unwrap(),
+        );
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let expiry = wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
+        let mut setup = |connection, participant| {
+            let lease = authorization_lease(expiry, wall, now, "result-egress", room, participant);
+            let authorization = lease.authority.as_ref().clone();
+            let shard = ShardId::new(0);
+            let transport = actor.core.reserve_transport(shard, now);
+            actor
+                .commit_fixture_candidate(
+                    participant,
+                    room,
+                    shard,
+                    transport,
+                    connection,
+                    Some(lease),
+                    SignalingProtocol::State,
+                    wall,
+                )
+                .unwrap();
+            let endpoint = fixture_native_endpoint(&mut actor, participant, room, connection);
+            (
+                endpoint,
+                ReplaceAuthorization {
+                    authorization,
+                    connection_id: connection,
+                    expected_revision: 1,
+                },
+            )
+        };
+        let (mut blocked_endpoint, blocked_replacement) = setup(blocked, blocked_participant);
+        let (mut ready_endpoint, ready_replacement) = setup(ready, ready_participant);
+        let cutoff = |reference| TransportResult::PublicationCutoff {
             reference,
             success: true,
         };
-        for reference in 1..=4 {
-            actor.router.try_send(blocked, command(reference)).unwrap();
+        let mut reference = 1;
+        loop {
+            if !actor.reserve_transport_result(blocked) {
+                break;
+            }
+            actor.deliver_transport_result(blocked, cutoff(reference));
+            reference += 1;
+            assert!(reference < 1024, "result credit must be bounded");
         }
-        for (shard, reference) in [(blocked, 5), (ready, 7), (blocked, 6), (ready, 8)] {
-            actor.command_backlog.push_back((shard, command(reference)));
-        }
-        assert!(actor.flush_command_backlog());
-        for expected in [7, 8] {
-            assert!(
-                matches!(receivers[1].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
-            );
-        }
-        assert!(receivers[1].try_recv().is_err());
-        assert_eq!(actor.command_backlog.len(), 2);
-        assert!(
-            !actor.flush_command_backlog(),
-            "a full destination is not runnable progress"
+        assert!(matches!(
+            actor.replace_authorization(blocked_replacement, wall, now),
+            Err(ControllerError::ServiceUnavailable)
+        ));
+        assert_eq!(
+            actor
+                .core
+                .registry
+                .get_incarnation(blocked_participant, blocked)
+                .unwrap()
+                .authorization
+                .as_ref()
+                .unwrap()
+                .revision(),
+            1
         );
-        for expected in 1..=4 {
-            assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
-            );
+        assert_eq!(
+            actor
+                .replace_authorization(ready_replacement, wall, now)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            ready_endpoint.result(),
+            Some(TransportResult::Authorization {
+                request: None,
+                revision: 2,
+                expiry: Some(expiry.try_into().unwrap()),
+            })
+        );
+        actor.service_native_connections();
+        assert!(!actor.native_connections[&blocked].handler.handoff.failed());
+        assert!(
+            !actor.reserve_transport_result(blocked),
+            "a full endpoint does not release credit"
+        );
+        let mut expected = 1;
+        while blocked_endpoint.result().is_some_and(|result| {
+            assert_eq!(result, cutoff(expected));
+            expected += 1;
+            true
+        }) {}
+        assert!(
+            expected < reference,
+            "some credited results must be retained behind the full lane"
+        );
+        while expected < reference {
+            actor.service_native_connections();
+            assert_eq!(blocked_endpoint.result(), Some(cutoff(expected)));
+            expected += 1;
         }
-        assert!(actor.flush_command_backlog());
-        for expected in [5, 6] {
-            assert!(
-                matches!(receivers[0].try_recv(), Ok(ShardCommand::PublicationCutoffResult { reference, .. }) if reference == expected)
-            );
-        }
+        assert!(blocked_endpoint.result().is_none());
+        assert!(actor.reserve_transport_result(blocked));
         assert!(actor.command_backlog.is_empty());
-        assert_eq!(actor.command_backlog.len(), 0);
     }
 
     #[test]
@@ -6991,6 +7095,37 @@ mod replacement_tests {
         assert!(actor.command_backlog.is_empty());
     }
 
+    fn fixture_native_endpoint(
+        actor: &mut ControllerActor<'_>,
+        participant: ParticipantId,
+        room: RoomId,
+        connection: ConnectionId,
+    ) -> super::super::native::handoff::EndpointHandoff {
+        let (handoff, endpoint) =
+            super::super::native::handoff::pair(connection, actor.native_ready_tx());
+        let handler = StateProtocolHandler::new(participant, Some(room), None, handoff).unwrap();
+        assert!(
+            actor
+                .native_connections
+                .insert(
+                    connection,
+                    NativeService {
+                        handler,
+                        deadline: None
+                    }
+                )
+                .is_none()
+        );
+        endpoint
+    }
+
+    fn finish_fixture_renewal(actor: &mut ControllerActor<'_>, result: RenewalResult) {
+        if actor.native_connections.contains_key(&result.connection_id) {
+            assert!(actor.reserve_transport_result(result.connection_id));
+        }
+        actor.finish_renewal(result);
+    }
+
     fn connection_id(sequence: u8) -> ConnectionId {
         ConnectionId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, sequence])
     }
@@ -7055,6 +7190,8 @@ mod replacement_tests {
                 UNIX_EPOCH,
             )
             .unwrap();
+        let mut endpoint =
+            fixture_native_endpoint(&mut actor, participant_id, room_id, connection_id(2));
         let authorization = VerifiedAuthorization {
             token_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
             grants: full_grants("*"),
@@ -7120,6 +7257,14 @@ mod replacement_tests {
                 )
                 .unwrap(),
             2
+        );
+        assert_eq!(
+            endpoint.result(),
+            Some(TransportResult::Authorization {
+                request: None,
+                revision: 2,
+                expiry: Some(100)
+            })
         );
         for ack in former.cutoff_acks.drain(..) {
             ack.send(()).unwrap();
@@ -8724,9 +8869,14 @@ mod replacement_tests {
         }
         let completed = actor.deletion_rx.recv().await.unwrap();
         actor.release_deletion(completed);
-        assert!(
-            matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 1, success: true })) if shard == ShardId::new(0) && connection == connection_id(1))
+        assert_eq!(
+            endpoints[0].result(),
+            Some(TransportResult::PublicationCutoff {
+                reference: 1,
+                success: true
+            })
         );
+        assert!(endpoints[1].result().is_none());
         let released = actor.deletion_rx.recv().await.unwrap();
         actor.release_deletion(released);
         assert_eq!(actor.deletion_bytes, 0);
@@ -8776,9 +8926,14 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
-        assert!(
-            matches!(actor.command_backlog.pop_front(), Some((shard, ShardCommand::PublicationCutoffResult { connection_id: connection, reference: 2, success: true })) if connection == connection_id(3) && shard == ShardId::new(1))
+        assert_eq!(
+            endpoints[1].result(),
+            Some(TransportResult::PublicationCutoff {
+                reference: 2,
+                success: true
+            })
         );
+        assert!(endpoints[0].result().is_none());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
             ShardId::new(0),
@@ -8802,17 +8957,13 @@ mod replacement_tests {
             },
         ));
         assert_eq!(actor.deletion_bytes, PENDING_NATIVE_DELETE_BYTES);
-        assert!(matches!(
-            actor.command_backlog.pop_front(),
-            Some((
-                _,
-                ShardCommand::PublicationCutoffResult {
-                    reference: 3,
-                    success: false,
-                    ..
-                }
-            ))
-        ));
+        assert_eq!(
+            endpoints[0].result(),
+            Some(TransportResult::PublicationCutoff {
+                reference: 3,
+                success: false
+            })
+        );
         assert!(
             actor
                 .lifecycle
@@ -8859,6 +9010,8 @@ mod replacement_tests {
                 SignalingProtocol::State,
             )
             .unwrap();
+        let successor = fixture_native_endpoint(&mut actor, publisher, room_id, connection_id(2));
+        endpoints.push(successor);
         for receiver in &mut receivers {
             while let Ok(mut update) = receiver.try_recv() {
                 for ack in update.cutoff_acks.drain(..) {
@@ -8870,6 +9023,11 @@ mod replacement_tests {
             let completed = actor.deletion_rx.recv().await.unwrap();
             actor.release_deletion(completed);
         }
+        assert!(
+            endpoints
+                .iter_mut()
+                .all(|endpoint| endpoint.result().is_none())
+        );
         assert!(actor.command_backlog.is_empty());
         assert_eq!(actor.deletion_bytes, 0);
         actor.handle_shard_event((
@@ -9074,14 +9232,19 @@ mod replacement_tests {
                         .is_err()
                 );
             }
+            let _endpoint = fixture_native_endpoint(&mut actor, participant, room, connection);
             let mut finish = |token: &str| {
                 let verified = authenticate(token).authorize_room(room).unwrap();
-                actor.finish_renewal(RenewalResult {
-                    participant,
-                    connection_id: connection,
-                    expected_revision: 1,
-                    verified: Some(verified),
-                });
+                finish_fixture_renewal(
+                    &mut actor,
+                    RenewalResult {
+                        participant,
+                        connection_id: connection,
+                        request: std::num::NonZeroU64::MIN,
+                        expected_revision: 1,
+                        verified: Some(verified),
+                    },
+                );
             };
             finish(&rejected.token);
             finish(&renewed.token);
@@ -9169,34 +9332,53 @@ mod replacement_tests {
             participant_id,
             expiry: AuthorizationExpiry::from_unix_seconds(unix_now + 120),
         };
+        let mut endpoint = fixture_native_endpoint(&mut actor, participant_id, room_id, connection);
+        let renewal_request = std::num::NonZeroU64::MIN;
+        let rejected = |revision| TransportResult::Authorization {
+            request: Some(renewal_request),
+            revision,
+            expiry: None,
+        };
         let mut wrong_identity = verified.clone();
         wrong_identity.participant_id = crate::entity::ParticipantId::new("mallory").unwrap();
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(wrong_identity),
-        });
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection,
+                request: renewal_request,
+                expected_revision: 1,
+                verified: Some(wrong_identity),
+            },
+        );
         let mut wrong_project = verified.clone();
         wrong_project.project_id = pulsebeam_core::identity::ProjectId::new();
         let mut wrong_room_name = verified.clone();
         wrong_room_name.room_id = Some(RoomId::new("other-room").unwrap());
         for invalid in [wrong_project, wrong_room_name] {
-            actor.finish_renewal(RenewalResult {
-                participant: participant_id,
-                connection_id: connection,
-                expected_revision: 1,
-                verified: Some(invalid),
-            });
+            finish_fixture_renewal(
+                &mut actor,
+                RenewalResult {
+                    participant: participant_id,
+                    connection_id: connection,
+                    request: renewal_request,
+                    expected_revision: 1,
+                    verified: Some(invalid),
+                },
+            );
         }
         let mut shorter = verified.clone();
         shorter.expiry = AuthorizationExpiry::from_unix_seconds(old_expiry);
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(shorter),
-        });
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection,
+                request: renewal_request,
+                expected_revision: 1,
+                verified: Some(shorter),
+            },
+        );
         assert_eq!(
             actor
                 .core
@@ -9207,19 +9389,21 @@ mod replacement_tests {
             Some(old_lease)
         );
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(
-            actor.command_backlog.iter().all(|(_, cmd)| matches!(
-                cmd,
-                ShardCommand::AuthorizationResult { expiry: None, .. }
-            ))
-        );
+        for _ in 0..4 {
+            assert_eq!(endpoint.result(), Some(rejected(1)));
+        }
+        assert!(endpoint.result().is_none());
 
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(verified.clone()),
-        });
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection,
+                request: renewal_request,
+                expected_revision: 1,
+                verified: Some(verified.clone()),
+            },
+        );
         let accepted = actor
             .core
             .registry
@@ -9231,13 +9415,14 @@ mod replacement_tests {
         assert_eq!(accepted.expiry().unix_seconds(), unix_now + 120);
         assert_eq!(accepted.authority.token_id, verified.token_id);
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                expiry: Some(_),
-                ..
-            }
-        ));
+        assert_eq!(
+            endpoint.result(),
+            Some(TransportResult::Authorization {
+                request: Some(renewal_request),
+                revision: 2,
+                expiry: Some((unix_now + 120).try_into().unwrap()),
+            })
+        );
         let mut narrowed = verified.clone();
         narrowed.expiry = AuthorizationExpiry::from_unix_seconds(unix_now + 30);
         let request = || ReplaceAuthorization {
@@ -9274,20 +9459,28 @@ mod replacement_tests {
             3
         );
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(&actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult { revision: 3, expiry: Some(expiry), .. }
-                if *expiry == i64::try_from(unix_now + 30).unwrap()));
-        let delivered = actor.command_backlog.len();
+        assert_eq!(
+            endpoint.result(),
+            Some(TransportResult::Authorization {
+                request: None,
+                revision: 3,
+                expiry: Some((unix_now + 30).try_into().unwrap()),
+            })
+        );
         assert!(matches!(
             actor.replace_authorization(request(), now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::AuthorizationPrecondition { revision: 3 })
         ));
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 1,
-            verified: Some(verified.clone()),
-        });
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection,
+                request: renewal_request,
+                expected_revision: 1,
+                verified: Some(verified.clone()),
+            },
+        );
         assert_eq!(
             actor
                 .core
@@ -9297,19 +9490,10 @@ mod replacement_tests {
                 .authorization,
             Some(current.clone())
         );
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                revision: 1,
-                expiry: None,
-                ..
-            }
-        ));
-        assert_eq!(actor.command_backlog.len(), delivered + 1);
+        assert_eq!(endpoint.result(), Some(rejected(1)));
         let mut unrepresentable = request();
         unrepresentable.expected_revision = 3;
         unrepresentable.authorization.expiry = AuthorizationExpiry::from_unix_seconds(u64::MAX);
-        let queued = actor.command_backlog.len();
         assert!(matches!(
             actor.replace_authorization(
                 unrepresentable,
@@ -9327,7 +9511,7 @@ mod replacement_tests {
                 .authorization,
             Some(current.clone())
         );
-        assert_eq!(actor.command_backlog.len(), queued);
+        assert!(endpoint.result().is_none());
         for invalid in [
             {
                 let mut value = request();
@@ -9375,13 +9559,17 @@ mod replacement_tests {
             actor.replace_authorization(stale, now, pulsebeam_runtime::time::Instant::now()),
             Err(ControllerError::GrantGone)
         ));
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection_id(2),
-            expected_revision: 1,
-            verified: None,
-        });
-        assert_eq!(actor.command_backlog.len(), delivered + 1);
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection_id(2),
+                request: renewal_request,
+                expected_revision: 1,
+                verified: None,
+            },
+        );
+        assert!(endpoint.result().is_none());
         assert_eq!(
             actor
                 .core
@@ -9395,12 +9583,16 @@ mod replacement_tests {
         let mut no_join = verified;
         no_join.grants = full_grants("elsewhere");
         no_join.expiry = AuthorizationExpiry::from_unix_seconds(unix_now + 180);
-        actor.finish_renewal(RenewalResult {
-            participant: participant_id,
-            connection_id: connection,
-            expected_revision: 3,
-            verified: Some(no_join),
-        });
+        finish_fixture_renewal(
+            &mut actor,
+            RenewalResult {
+                participant: participant_id,
+                connection_id: connection,
+                request: renewal_request,
+                expected_revision: 3,
+                verified: Some(no_join),
+            },
+        );
         assert!(
             actor
                 .core
@@ -9408,10 +9600,10 @@ mod replacement_tests {
                 .get_participant(&participant_id)
                 .is_none()
         );
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult { expiry: None, .. }
-        ));
+        assert!(
+            endpoint.result().is_none(),
+            "revocation fences the old result lane"
+        );
     }
 
     #[pulsebeam_runtime::test(crate = "pulsebeam_runtime::__harness")]
@@ -9462,6 +9654,8 @@ mod replacement_tests {
                 now,
             )
             .unwrap();
+        let mut endpoint = fixture_native_endpoint(&mut actor, participant, room, connection);
+        let request = std::num::NonZeroU64::MIN;
         let token = pulsebeam_server::sign_participant_token(
             &pulsebeam_server::insecure_dev_api_key().unwrap(),
             &full_grants((room).as_str()),
@@ -9476,6 +9670,7 @@ mod replacement_tests {
                 ShardEvent::RenewAuthorization {
                     participant,
                     connection_id: connection,
+                    request,
                     token: crate::shard::worker::RenewalToken(token.clone()),
                 }
             )
@@ -9486,6 +9681,7 @@ mod replacement_tests {
             ShardEvent::RenewAuthorization {
                 participant,
                 connection_id: connection,
+                request,
                 token: crate::shard::worker::RenewalToken(token),
             },
         ));
@@ -9509,13 +9705,14 @@ mod replacement_tests {
             unix_now + 120
         );
         assert_eq!(actor.authorization_expiries.len(), 1);
-        assert!(matches!(
-            &actor.command_backlog.back().unwrap().1,
-            ShardCommand::AuthorizationResult {
-                expiry: Some(_),
-                ..
-            }
-        ));
+        assert_eq!(
+            endpoint.result(),
+            Some(TransportResult::Authorization {
+                request: Some(request),
+                revision: 2,
+                expiry: Some((unix_now + 120).try_into().unwrap()),
+            })
+        );
     }
 
     #[test]

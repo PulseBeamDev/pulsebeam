@@ -178,6 +178,12 @@ impl StateProtocolHandler {
         if let Some(opened) = self.handoff.opened() {
             self.model.set_cid(opened.channel, opened.at);
         }
+        if !self.handoff.results_ready() {
+            return Ok(());
+        }
+        if self.handoff.failed() {
+            return Err(OutputError::InvalidObservation.into());
+        }
         let mut wake = self.flush_commands(unix_now)?;
         for _ in 0..FACT_BUDGET {
             let Some(fact) = self.handoff.fact() else {

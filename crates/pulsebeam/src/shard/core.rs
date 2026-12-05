@@ -796,18 +796,13 @@ impl ShardCore {
     pub(super) fn update_quic_grant(
         &mut self,
         connection: crate::entity::ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    ) {
-        if let Some(expiry) = expiry.and_then(|expiry| u64::try_from(expiry).ok()) {
-            self.execution.registry.update_quic_grant(
-                connection,
-                super::participants::QuicGrant {
-                    revision,
-                    expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(expiry),
-                },
-            );
-        }
+        transport: crate::route::NodeTransportAddress,
+        association: std::num::NonZeroU64,
+        grant: super::participants::QuicGrant,
+    ) -> bool {
+        self.execution
+            .registry
+            .update_quic_grant(connection, transport, association, grant)
     }
 
     pub(super) fn retire_quic_owner(
@@ -6987,16 +6982,6 @@ impl ShardExecution {
         }
     }
 
-    fn dispatch_rtc_control(
-        &mut self,
-        connection: crate::entity::ConnectionId,
-        control: ParticipantInput,
-    ) {
-        if let Some(key) = self.registry.resolve_connection(connection) {
-            self.dispatch_rtc_control_to_handle(key, control);
-        }
-    }
-
     fn dispatch_rtc_control_to_handle(
         &mut self,
         key: ParticipantHandle,
@@ -7326,27 +7311,6 @@ impl ShardExecution {
                 {
                     let _ = self.install_rtc(pending, true);
                 }
-            }
-
-            ShardCommand::PublicationCutoffResult {
-                connection_id,
-                reference,
-                success,
-            } => {
-                self.dispatch_rtc_control(
-                    connection_id,
-                    ParticipantInput::PublicationCutoff { reference, success },
-                );
-            }
-            ShardCommand::AuthorizationResult {
-                connection_id,
-                revision,
-                expiry,
-            } => {
-                self.dispatch_rtc_control(
-                    connection_id,
-                    ParticipantInput::Authorization { revision, expiry },
-                );
             }
         }
         Some(())

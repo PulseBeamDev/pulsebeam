@@ -15,13 +15,17 @@ use pulsebeam_runtime::{
     time::Instant,
 };
 
-use super::worker::{RenewalToken, ShardEvent};
+use super::{
+    core::ShardCore,
+    participants::QuicGrant,
+    worker::{RenewalToken, ShardEvent},
+};
 use crate::{
     control::{
         api::creation::Delivery,
         native::{
             ExecutionAction, ExecutionCompletion, ExecutionDeferral,
-            handoff::{EndpointHandoff, Fact, Opened},
+            handoff::{EndpointHandoff, Fact, Opened, TransportResult},
         },
     },
     entity::{ConnectionId, ParticipantId},
@@ -128,11 +132,6 @@ struct InstallIdentity {
     connection: ConnectionId,
     participant: ParticipantId,
     transport: NodeTransportAddress,
-}
-
-enum Control {
-    Authorization(Option<Lease>),
-    PublicationCutoff { reference: u64, success: bool },
 }
 
 pub(super) struct Installed {
@@ -486,56 +485,6 @@ impl QuicShard {
         }
     }
 
-    pub fn authorization_result(
-        &mut self,
-        connection: ConnectionId,
-        revision: u64,
-        expiry: Option<i64>,
-    ) -> bool {
-        let lease = NonZeroU64::new(revision)
-            .zip(
-                expiry
-                    .and_then(|expiry| u64::try_from(expiry).ok())
-                    .and_then(NonZeroU64::new),
-            )
-            .map(|(revision, expires_unix_seconds)| Lease {
-                revision,
-                expires_unix_seconds,
-            });
-        self.queue_control(connection, Control::Authorization(lease))
-    }
-
-    pub fn publication_cutoff_result(
-        &mut self,
-        connection: ConnectionId,
-        reference: u64,
-        success: bool,
-    ) -> bool {
-        self.queue_control(
-            connection,
-            Control::PublicationCutoff { reference, success },
-        )
-    }
-
-    fn queue_control(&mut self, connection: ConnectionId, control: Control) -> bool {
-        let Some(link) = self
-            .connections
-            .get(&connection)
-            .and_then(|handle| self.links.get_mut(handle))
-        else {
-            return false;
-        };
-        if link.retiring {
-            return false;
-        }
-        let Some(installed) = link.installed.as_mut() else {
-            return false;
-        };
-        installed.control(control);
-        link.wake();
-        true
-    }
-
     fn wake(&self, handle: ConnectionHandle) {
         if let Some(link) = self.links.get(&handle) {
             link.wake();
@@ -713,6 +662,7 @@ impl QuicShard {
             .is_some_and(|(progress, at)| !installed.apply_stream_progress(progress, at));
         let mut runnable = datagram_work || receiver_progress || feedback_progress;
         if !close && !status.closing {
+            installed.apply_transport_results(handle, core);
             if status.admitted {
                 close = !installed.apply_fabric_receiver_changes(handle, core);
                 if !close && !installed.failed && !installed.handoff.failed() {
@@ -884,18 +834,64 @@ impl Installed {
 }
 
 impl Installed {
-    fn control(&mut self, control: Control) {
-        match control {
-            Control::Authorization(accepted) => {
-                if let Some(renewal) = self.renewal.as_mut().filter(|renewal| !renewal.staged) {
-                    renewal.result = Some(RenewResult {
-                        request: renewal.request,
-                        accepted,
+    fn apply_transport_results(&mut self, association: ConnectionHandle, core: &mut ShardCore) {
+        for _ in 0..POLL_BUDGET {
+            match self.handoff.result() {
+                Some(TransportResult::Authorization {
+                    request,
+                    revision,
+                    expiry,
+                }) => {
+                    let renewal = self.renewal.as_mut().filter(|renewal| {
+                        request == Some(renewal.request)
+                            && !renewal.staged
+                            && renewal.result.is_none()
                     });
+                    if request.is_some() && renewal.is_none() {
+                        continue;
+                    }
+                    let accepted = NonZeroU64::new(revision)
+                        .zip(
+                            expiry
+                                .and_then(|expiry| u64::try_from(expiry).ok())
+                                .and_then(NonZeroU64::new),
+                        )
+                        .map(|(revision, expires_unix_seconds)| Lease {
+                            revision,
+                            expires_unix_seconds,
+                        });
+                    // Install Fabric authority before making the wire ACK eligible.
+                    if let Some(lease) = accepted.as_ref()
+                        && !core.update_quic_grant(
+                            self.connection,
+                            self.transport,
+                            association,
+                            QuicGrant {
+                                revision: lease.revision.get(),
+                                expiry:
+                                    pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(
+                                        lease.expires_unix_seconds.get(),
+                                    ),
+                            },
+                        )
+                    {
+                        self.failed = true;
+                        return;
+                    }
+                    if let Some(renewal) = renewal {
+                        renewal.result = Some(RenewResult {
+                            request: renewal.request,
+                            accepted,
+                        });
+                    }
                 }
-            }
-            Control::PublicationCutoff { reference, success } => {
-                self.publication_cutoff_result(reference, success)
+                Some(TransportResult::PublicationCutoff { reference, success }) => {
+                    self.publication_cutoff_result(reference, success);
+                    if self.failed {
+                        return;
+                    }
+                }
+                None => break,
             }
         }
     }
@@ -1007,6 +1003,7 @@ impl Installed {
                 events.push_back(ShardEvent::RenewAuthorization {
                     participant: self.participant,
                     connection_id: self.connection,
+                    request: revision,
                     token: RenewalToken(token),
                 });
             }

@@ -248,7 +248,9 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         expiry: AuthorizationExpiry::from_unix_seconds(100),
         revision: 1,
     };
-    let (old_control, mut old_handoff) = handoff::pair(old_connection, ready.clone());
+    let (mut old_control, mut old_handoff) = handoff::pair(old_connection, ready.clone());
+    assert!(old_control.reserve_result());
+    assert!(old_control.reserve_result());
     let mut old_wake = old_handoff.take_wakeup().unwrap();
     let installation = |connection, transport, endpoint| {
         let mut installed = Installed::new(
@@ -343,7 +345,7 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         .0
     );
     assert!(resident.try_recv().is_err());
-    let (accepted, live_control) = install(&mut quic, &mut core, bootstrap);
+    let (accepted, mut live_control) = install(&mut quic, &mut core, bootstrap);
     assert!(accepted);
     let Ok(owner::AdmissionStep::Activate(mut live_wake)) = resident.try_recv() else {
         panic!("accepted install did not activate the exact resident");
@@ -388,8 +390,16 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
 
     assert_eq!(old_wake.try_recv(), Ok(()));
     assert!(old_control.wake_endpoint());
-    assert!(!quic.authorization_result(old_connection, 2, Some(200)));
-    assert!(!quic.publication_cutoff_result(old_connection, 1, true));
+    old_control.complete_result(TransportResult::Authorization {
+        request: Some(NonZeroU64::MIN),
+        revision: 2,
+        expiry: Some(200),
+    });
+    old_control.complete_result(TransportResult::PublicationCutoff {
+        reference: 1,
+        success: false,
+    });
+    assert!(!old_control.reserve_result());
     assert!(quic.retire(old_connection, old_transport).is_none());
     assert!(
         !live_control.wake_endpoint(),
@@ -413,7 +423,39 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         .unwrap()
         .clone();
     assert!(old_writer_authority.authorizes(1));
-    core.update_quic_grant(live_connection, 2, Some(300));
+    assert!(quic.links[&old_handle].installed.is_none());
+    assert_eq!(live_wake.try_recv(), Ok(()));
+    assert!(live_control.reserve_result());
+    live_control.complete_result(TransportResult::Authorization {
+        request: NonZeroU64::new(2),
+        revision: 2,
+        expiry: Some(200),
+    });
+    assert_eq!(live_wake.try_recv(), Ok(()));
+    let live = quic
+        .links
+        .get_mut(&live_handle)
+        .unwrap()
+        .installed
+        .as_mut()
+        .unwrap();
+    live.apply_transport_results(live_serial, &mut core);
+    assert!(live.renewal.as_ref().unwrap().result.is_none());
+    assert!(live.stage_stream(live_serial, &mut core).unwrap().is_none());
+    assert!(old_writer_authority.authorizes(1));
+
+    assert!(live_control.reserve_result());
+    live_control.complete_result(TransportResult::Authorization {
+        request: Some(NonZeroU64::MIN),
+        revision: 2,
+        expiry: Some(300),
+    });
+    assert_eq!(live_wake.try_recv(), Ok(()));
+    assert!(
+        old_writer_authority.authorizes(1),
+        "enqueue alone must not install a grant"
+    );
+    live.apply_transport_results(live_serial, &mut core);
     assert!(!old_writer_authority.authorizes(1));
     assert!(!live.authorizes_output(live_serial, old_authority, now, core.quic_execution()));
     let fresh_authority = OutputAuthority {
@@ -421,24 +463,20 @@ fn delayed_local_callbacks_leave_the_replacement_quic_session_live() {
         ..old_authority
     };
     assert!(live.authorizes_output(live_serial, fresh_authority, now, core.quic_execution()));
-    assert!(quic.links[&old_handle].installed.is_none());
-    assert!(quic.authorization_result(live_connection, 2, Some(300)));
+    let (stream::Record::Renew(result), authority) =
+        live.stage_stream(live_serial, &mut core).unwrap().unwrap()
+    else {
+        panic!("expected native renewal ACK");
+    };
+    assert!(authority == fresh_authority);
     assert_eq!(
-        quic.links[&live_handle]
-            .installed
-            .as_ref()
-            .unwrap()
-            .renewal
-            .as_ref()
-            .unwrap()
-            .result
-            .as_ref(),
-        Some(&RenewResult {
+        result,
+        RenewResult {
             request: NonZeroU64::MIN,
             accepted: Some(Lease {
                 revision: NonZeroU64::new(2).unwrap(),
                 expires_unix_seconds: NonZeroU64::new(300).unwrap(),
             }),
-        })
+        }
     );
 }

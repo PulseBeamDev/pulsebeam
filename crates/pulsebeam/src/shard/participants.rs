@@ -751,15 +751,28 @@ impl ParticipantRegistry {
         .then_some(owner.authorization.grant)
     }
 
-    pub(super) fn update_quic_grant(&mut self, connection: ConnectionId, grant: QuicGrant) {
-        let Some(handle) = self.resolve_connection(connection) else {
-            return;
+    pub(super) fn update_quic_grant(
+        &mut self,
+        connection: ConnectionId,
+        ingress: NodeTransportAddress,
+        association: NonZeroU64,
+        grant: QuicGrant,
+    ) -> bool {
+        let Some(handle) = self.resolve_quic(connection, ingress, association) else {
+            return false;
         };
-        if let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
-            && owner.authorization.grant.revision.checked_add(1) == Some(grant.revision)
-        {
-            owner.authorization = QuicAuthorization::new(grant);
+        if self.resolve_transport(ingress) != Some(handle) {
+            return false;
         }
+        let Some(ShardOwner::Quic(owner)) = self.participants.get_mut(handle).map(Box::as_mut)
+        else {
+            return false;
+        };
+        if owner.authorization.grant.revision.checked_add(1) != Some(grant.revision) {
+            return false;
+        }
+        owner.authorization = QuicAuthorization::new(grant);
+        true
     }
 
     pub(super) fn retire_quic(
@@ -1108,20 +1121,28 @@ mod tests {
             revision: 2,
             expiry: pulsebeam_core::auth::AuthorizationExpiry::from_unix_seconds(200),
         };
-        registry.update_quic_grant(
+        assert!(!registry.update_quic_grant(
             connection,
+            address,
+            serial,
             QuicGrant {
                 revision: 3,
                 ..next
             },
-        );
+        ));
+        assert!(!registry.update_quic_grant(
+            connection,
+            address,
+            NonZeroU64::new(2).unwrap(),
+            next
+        ));
         assert!(
             registry
                 .quic_grant(connection, address, serial, 100)
                 .is_none()
         );
-        registry.update_quic_grant(connection, next);
-        registry.update_quic_grant(connection, grant);
+        assert!(registry.update_quic_grant(connection, address, serial, next));
+        assert!(!registry.update_quic_grant(connection, address, serial, grant));
         assert_eq!(
             registry
                 .quic_grant(connection, address, serial, 100)
