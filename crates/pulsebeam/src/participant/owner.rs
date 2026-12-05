@@ -671,6 +671,24 @@ impl RtcOwner {
             return Ok(true);
         }
         if let Some(turn) = &mut self.udp.turn {
+            #[cfg(feature = "sim")]
+            if let Some(handoff) = self.udp.handoff
+                && crate::sim_metrics::rtc::pending_write::poll_hold(
+                    self.who.connection_id,
+                    handoff,
+                    || {
+                        let active = self.udp.active.load();
+                        let Some(write) = active.as_ref() else {
+                            pulsebeam_runtime::fatal!("prepared UDP writer is not active");
+                        };
+                        assert_eq!(write.handoff, Some(handoff));
+                        write.drain.clone()
+                    },
+                    cx.waker(),
+                )
+            {
+                return Ok(false);
+            }
             if turn.poll_submit(io, cx)?.is_pending() {
                 return Ok(false);
             }
@@ -706,6 +724,12 @@ impl RtcOwner {
                 self.udp.handoff = None;
                 for completion in drain.submission.completions {
                     if completion.ticket == Some(handoff.ticket) {
+                        #[cfg(feature = "sim")]
+                        crate::sim_metrics::rtc::pending_write::record_settlement(
+                            self.who.connection_id,
+                            handoff,
+                            completion.outcome,
+                        );
                         #[cfg(feature = "sim")]
                         if completion.outcome == net::UdpOutcome::Submitted {
                             crate::sim_metrics::record_fabric_udp_submission(

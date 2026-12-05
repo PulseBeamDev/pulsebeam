@@ -64,68 +64,175 @@ fn provisioned_admission_refinement_witness() -> anyhow::Result<()> {
     )?;
     let witness = Rc::new(RefCell::new(None));
     let capture = witness.clone();
+    let mut logs = tempfile::NamedTempFile::new()?;
+    let viewer_trace = logs.reopen()?;
     sim.client(client, async move {
         let room = "admission-refinement";
-        let token = pulsebeam_server::sign_participant_token(
-            &pulsebeam_server::insecure_dev_api_key()?,
-            &serde_json::from_value(
-                json!([{"rooms":[room],"allow":["join","publish","discover","subscribe"]}]),
-            )?,
-            "refinement-owner",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs()
-                + 120,
-        )?
-        .token;
-        let config = Config::new(pulsebeam_agent_core::AgentConfig {
-            endpoint: format!("http://{issuer}:7070"),
-            token,
-            retry: Default::default(),
-            log_level: Default::default(),
-        });
-        let takeover = prove_takeover(config, NativeHost::bind(client)?, room).await?;
+        let config = |participant| -> anyhow::Result<Config> {
+            let token = pulsebeam_server::sign_participant_token(
+                &pulsebeam_server::insecure_dev_api_key()?,
+                &serde_json::from_value(
+                    json!([{"rooms":[room],"allow":["join","publish","discover","subscribe"]}]),
+                )?,
+                participant,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    + 120,
+            )?
+            .token;
+            Ok(Config::new(pulsebeam_agent_core::AgentConfig {
+                endpoint: format!("http://{issuer}:7070"),
+                token,
+                retry: Default::default(),
+                log_level: Default::default(),
+            }))
+        };
+        let takeover = prove_takeover(
+            config(REFINEMENT_OWNER)?,
+            NativeHost::bind(client)?,
+            room,
+            Some((config("refinement-viewer")?, viewer_trace)),
+        )
+        .await?;
         *capture.borrow_mut() = Some(takeover);
         Ok(())
     });
 
-    let mut logs = tempfile::tempfile()?;
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
             .json()
             .with_current_span(false)
             .with_span_list(false)
-            .with_writer(logs.try_clone()?)
+            .with_writer(logs.as_file().try_clone()?)
             .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
                 meta.target() == "pulsebeam::admission_refinement"
             })),
     );
-    let result = tracing::subscriber::with_default(subscriber, || {
-        run_sim_or_timeout(&mut sim, Duration::from_secs(28))
+    let result = tracing::subscriber::with_default(subscriber, move || {
+        let result = run_sim_or_timeout(&mut sim, Duration::from_secs(28));
+        drop(sim);
+        result
     });
-    logs.rewind()?;
-    let mut records = String::new();
-    logs.read_to_string(&mut records)?;
+    let records = read_takeover_trace(logs.as_file_mut())?;
     result.map_err(|error| anyhow::anyhow!("real takeover failed: {error:#}\n{records}"))?;
-    let (incumbent, candidate) = witness
+    let takeover = witness
         .borrow_mut()
         .take()
         .context("missing takeover result")?;
-    let events = records
-        .lines()
-        .map(|line| Ok(serde_json::from_str::<Value>(line)?["fields"].clone()))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let cutoff_viewer = takeover.cutoff_viewer.context("missing cutoff viewer")?;
+    let viewer_udp = takeover.viewer_udp.context("missing cutoff viewer UDP hold")?;
+    let events = takeover_fields(&records)?;
+    let cutoff = viewer_udp.cutoff;
+    let acknowledgements = events
+        .iter()
+        .filter(|event| {
+            event["event"] == "cutoff_observed"
+                && event["predecessor"] == takeover.incumbent
+                && event["shard"] == cutoff.shard
+                && event["generation"] == cutoff.generation
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        matches!(acknowledgements.as_slice(), [ack] if ack["accepted"].as_bool() == Some(true)),
+        "released viewer write did not yield its exact successful cutoff ACK"
+    );
     println!(
         "[admission-refinement] {}",
         json!({
-            "incumbent": incumbent,
-            "candidate": candidate,
+            "incumbent": takeover.incumbent,
+            "candidate": takeover.candidate,
+            "cutoff_viewer": cutoff_viewer,
+            "cutoff_viewer_udp": {
+                "shard": cutoff.shard,
+                "generation": cutoff.generation,
+                "transport": cutoff.transport,
+                "handoff_id": viewer_udp.handoff_id,
+                "disposition": "cutoff",
+            },
             "peers": [{"node": nodes[1].0.to_string(), "incarnation": nodes[1].1.get()}],
             "shards": (0..SHARDS).collect::<Vec<_>>(),
             "events": events,
         })
     );
     Ok(())
+}
+
+pub(super) struct ViewerCutoff {
+    pub(super) shard: u64,
+    pub(super) generation: u64,
+    pub(super) transport: String,
+}
+
+fn read_takeover_trace(trace: &mut File) -> anyhow::Result<String> {
+    trace.rewind()?;
+    let mut records = String::new();
+    trace.read_to_string(&mut records)?;
+    Ok(records)
+}
+
+fn takeover_fields(records: &str) -> anyhow::Result<Vec<Value>> {
+    records
+        .lines()
+        .map(|line| Ok(serde_json::from_str::<Value>(line)?["fields"].clone()))
+        .collect()
+}
+
+pub(super) fn pending_viewer_cutoff(
+    trace: &mut File,
+    incumbent: &str,
+    viewer: &str,
+) -> anyhow::Result<Option<ViewerCutoff>> {
+    let events = takeover_fields(&read_takeover_trace(trace)?)?;
+    let committed = |connection: &str| {
+        events
+            .iter()
+            .find(|e| e["event"] == "committed" && e["candidate"] == connection)
+    };
+    let incumbent_commit = committed(incumbent).context("incumbent did not commit")?;
+    let viewer_commit = committed(viewer).context("cutoff viewer did not commit")?;
+    let shard = viewer_commit["shard"].as_u64().context("viewer shard")?;
+    anyhow::ensure!(
+        incumbent_commit["shard"] != shard,
+        "cutoff viewer is not on a second shard"
+    );
+    anyhow::ensure!(
+        !events.iter().any(|e| e["event"] == "retired" && e["predecessor"] == incumbent),
+        "incumbent retired before releasing the viewer write"
+    );
+    let Some((index, request)) = events.iter().enumerate().find(|(_, e)| {
+        e["event"] == "cutoff_requested" && e["predecessor"] == incumbent && e["shard"] == shard
+    }) else {
+        return Ok(None);
+    };
+    let generation = request["generation"]
+        .as_u64()
+        .context("viewer cutoff generation")?;
+    let reservation = events[..index]
+        .iter()
+        .find(|e| e["event"] == "reserved" && e["predecessor"] == incumbent)
+        .context("viewer cutoff before successor reservation")?;
+    anyhow::ensure!(
+        events[..index].iter().any(|e| {
+            e["event"] == "submitted" && e["candidate"] == reservation["candidate"]
+        }),
+        "viewer cutoff before successor submission"
+    );
+    anyhow::ensure!(
+        !events.iter().any(|e| {
+            e["event"] == "cutoff_observed" && e["predecessor"] == incumbent
+                && e["shard"] == shard && e["generation"] == generation
+        }),
+        "viewer cutoff ACK preceded the release of its held write"
+    );
+    Ok(Some(ViewerCutoff {
+        shard,
+        generation,
+        transport: viewer_commit["transport"]
+            .as_str()
+            .context("viewer transport")?
+            .to_owned(),
+    }))
 }
 
 #[test]

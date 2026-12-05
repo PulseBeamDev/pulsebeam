@@ -40,10 +40,17 @@ def install_chain(records, candidate, carrier):
     require(sequence == submit.get("sequence") == commit.get("sequence")
             and (sequence is None if carrier == "rtc" else type(sequence) is int and sequence > 0),
             "install changed the selected attempt")
-    require(len({(e["shard"], e["transport"]) for e in (reserve, submit, install, commit)}) == 1,
-            "install changed the reserved shard or transport incarnation")
-    require(reserve["slot"] == commit["slot"] >= 0 and reserve["project"] == commit["project"],
-            "commit did not consume the selected reservation")
+    # The candidate and selected sequence identify the attempt. Its reservation
+    # binds that attempt to the full NodeTransportAddress (including its epoch),
+    # not to a separate physical placement slot.
+    shard, transport = reserve["shard"], reserve["transport"]
+    require(isinstance(transport, str) and transport and all(
+        type(e["shard"]) is int and e["shard"] == shard >= 0 and e["transport"] == transport
+        for e in (reserve, submit, install, commit)
+    ), "install changed the reserved shard or transport incarnation")
+    project = reserve["project"]
+    require(isinstance(project, str) and project and project == commit["project"],
+            "commit did not consume the selected reservation's project")
     require(install["accepted"] is True and install["carrier"] == carrier,
             f"missing {carrier} shard installation")
     if carrier == "quic":
@@ -68,8 +75,8 @@ def carrier_trace(witness, carrier):
 
 
 def owner_trace(witness):
-    incumbent, candidate = witness["incumbent"], witness["candidate"]
-    require(incumbent != candidate, "reused connection identity")
+    incumbent, candidate, viewer = (witness[key] for key in ("incumbent", "candidate", "cutoff_viewer"))
+    require(len({incumbent, candidate, viewer}) == 3, "reused connection identity")
     peers = {peer["node"]: (index, peer["incarnation"]) for index, peer in enumerate(witness["peers"])}
     shards = witness["shards"]
     require(peers and len(peers) == len(witness["peers"]), "missing or duplicate pinned peers")
@@ -83,7 +90,14 @@ def owner_trace(witness):
     require(reserve["project"] == commit["project"] == incumbent_commit["project"], "project changed")
     require(reserve["shard"] in shards, "unknown reservation shard")
     start, end = records.index(incumbent_commit), records.index(commit)
-    require(start < records.index(reserve) < end, "attempt is outside the installed predecessor's lifetime")
+    # The viewer decoded the incumbent's publication before the takeover. Pin
+    # the two holders from their commits, never from the observed cutoff ACKs.
+    _, viewer_commit = install_chain(records, viewer, "native-rtc")
+    require(viewer_commit["project"] == reserve["project"], "cutoff viewer changed project")
+    require({incumbent_commit["shard"], viewer_commit["shard"]} == set(shards),
+            "live cutoff holders do not span the configured shards")
+    require(start < records.index(viewer_commit) < records.index(reserve) < end,
+            "cutoff viewer was not installed between the predecessor and replacement")
 
     actions, origins = [], []
     fresh = {}
@@ -156,6 +170,8 @@ def owner_trace(witness):
             require(requested == shard_ids.keys(), "cutoff requests not complete")
             require(observed.keys() == shard_ids.keys(), "cutoff observations not complete")
             require(not failed, "retirement followed a rejected cutoff ACK")
+            require(type(event["generation"]) is int and event["generation"] == generation,
+                    "retirement changed the answered cutoff generation")
             retired = True
             emit("retire", "Incumbent")
         elif kind == "committed":
@@ -247,11 +263,13 @@ def retry_control(witness, origins, actions):
     # the projector: a fully answered failed batch before the live-shaped success.
     indices = [origin["event_indices"][0] for action, origin in zip(actions, origins, strict=True)
                if action[0] in ("request-cutoff", "observe-cutoff")]
+    (retirement,) = (origin["event_indices"][0] for action, origin in zip(actions, origins, strict=True)
+                     if action[0] == "retire")
     events = list(witness["events"])
     failed_batch = [dict(events[i]) for i in indices]
     failed_ack = next(event for event in failed_batch if event["event"] == "cutoff_observed")
     failed_ack["accepted"] = False
-    for i in indices:
+    for i in (*indices, retirement):
         events[i] = {**events[i], "generation": events[i]["generation"] + 1}
     return {**witness, "events": events[:indices[0]] + failed_batch + events[indices[0]:]}
 
@@ -299,7 +317,9 @@ def main():
         ("wrong-transport", "shard_install", "candidate", {"transport": "different-incarnation"}),
         ("wrong-shard", "shard_install", "candidate", {"shard": -1}),
         ("wrong-attempt", "submitted", "candidate", {"sequence": 0}),
+        ("wrong-project", "committed", "candidate", {"project": "different-project"}),
         ("wrong-generation", "cutoff_observed", "predecessor", {"generation": 0}),
+        ("wrong-retirement-generation", "retired", "predecessor", {"generation": 0}),
         ("rejected-ack-without-retry", "cutoff_observed", "predecessor", {"accepted": False}),
     ]:
         connection = witness["incumbent" if identity == "predecessor" else "candidate"]

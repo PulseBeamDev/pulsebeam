@@ -2466,7 +2466,12 @@ impl Connection {
 
     fn evaluate_native_preparations(&mut self, events: &mut impl ParticipantSink) {
         self.observe_native_terminal();
-        if self.native_terminal {
+        // Native execution can reconfigure RTP. The writer owns the protected
+        // transmit until its disposition wakes this participant.
+        if self.native_terminal
+            || self.transport.awaiting_udp_write()
+            || self.transport.awaiting_tcp_write()
+        {
             return;
         }
         while self.native_preparation_budget > 0 {

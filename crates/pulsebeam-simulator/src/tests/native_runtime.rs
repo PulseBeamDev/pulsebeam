@@ -2640,7 +2640,7 @@ async fn run_peer(
     );
 
     if reconnect {
-        prove_takeover(successor_config.clone(), host.clone(), room.as_str()).await?;
+        prove_takeover(successor_config.clone(), host.clone(), room.as_str(), None).await?;
         prove_held_creation_takeover(successor_config, host, room.as_str()).await?;
     }
 
@@ -2660,11 +2660,29 @@ async fn run_peer(
     })
 }
 
+const REFINEMENT_OWNER: &str = "refinement-owner";
+
+struct TakeoverWitness {
+    incumbent: String,
+    candidate: String,
+    cutoff_viewer: Option<String>,
+    viewer_udp: Option<TakeoverViewerUdp>,
+}
+
+struct TakeoverViewerUdp {
+    cutoff: provisioned::ViewerCutoff,
+    handoff_id: u64,
+}
+
 async fn prove_takeover(
     config: Config,
     host: NativeHost,
     room: &str,
-) -> anyhow::Result<(String, String)> {
+    cutoff_viewer: Option<(Config, std::fs::File)>,
+) -> anyhow::Result<TakeoverWitness> {
+    use pulsebeam::sim_metrics::{residence::admitted_resident, rtc::pending_write};
+
+    const CAMERA: &str = "takeover-camera";
     let evidence = Arc::new(Mutex::new(CreationEvidence {
         dropped: true,
         ..Default::default()
@@ -2682,9 +2700,7 @@ async fn prove_takeover(
     tokio::task::spawn_local(actor);
     let old = Agent::from_runtime(predecessor.clone());
     let video = old.create_video_input(Default::default()).await?;
-    let publication = old
-        .video("takeover-camera".into())?
-        .publish(Default::default())?;
+    let publication = old.video(CAMERA.into())?.publish(Default::default())?;
     let _pipe = video.pipe_to(&publication)?;
     predecessor.join(room.to_owned())?;
     let first = wait_connected(&old, None).await?;
@@ -2698,6 +2714,75 @@ async fn prove_takeover(
         .context("missing predecessor connection")?;
     publication.ready().await?;
 
+    let mut cutoff_viewer = if let Some((config, trace)) = cutoff_viewer {
+        // Admit an ordinary local viewer after the incumbent. Bind and deliver
+        // its publication before takeover so the viewer holds predecessor state.
+        let viewer_host = host.clone();
+        let (runtime, actor) = RuntimeAgent::managed_with_services(
+            config,
+            Host::new(create_http_client()),
+            move || viewer_host.runtime(),
+        )?;
+        tokio::task::spawn_local(actor);
+        let viewer = Agent::from_runtime(runtime.clone());
+        runtime.join(room.to_owned())?;
+        let session = wait_connected(&viewer, None).await?;
+        let generation = session
+            .generation
+            .context("missing cutoff viewer generation")?;
+        let connection: pulsebeam::entity::ConnectionId = runtime
+            .snapshot()
+            .connection_id
+            .context("missing cutoff viewer connection")?
+            .as_str()
+            .parse()?;
+        let subscription = viewer
+            .room(room.to_owned())?
+            .participant(REFINEMENT_OWNER.into())?
+            .video(CAMERA.into())?
+            .subscribe(None)?;
+        let frames = subscription.frames()?;
+        let submit_frame = || async {
+            let timestamp = video.capture_time_us().await?;
+            video.submit(mixed_raw_frame(320, 180, timestamp, 0, 0)).await
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            let receive = frames.next();
+            tokio::pin!(receive);
+            let picture = loop {
+                tokio::select! {
+                    frame = &mut receive => break frame?.context("cutoff viewer frames closed")?,
+                    _ = tick.tick() => submit_frame().await?,
+                }
+            };
+            let published = publication.state().admission.publication_id;
+            anyhow::ensure!(
+                published.is_some()
+                    && subscription.state().source_track_id == published
+                    && picture.track.generation == generation
+                    && predecessor.snapshot().connection_id.as_ref() == Some(&incumbent),
+                "cutoff viewer did not receive the incumbent publication on its current connection"
+            );
+            // This viewer has only this publication's protected UDP output.
+            pending_write::arm(connection);
+            while pending_write::held(connection).is_none() {
+                tick.tick().await;
+                if pending_write::held(connection).is_none() {
+                    submit_frame().await?;
+                }
+            }
+            anyhow::ensure!(pending_write::held(connection) == Some(false));
+            anyhow::Ok(())
+        })
+        .await
+        .context("cutoff viewer did not decode and hold a prepared incumbent UDP write")??;
+        let resident = admitted_resident(connection).context("missing cutoff viewer RTC resident")?;
+        Some((runtime, subscription, connection, resident, trace))
+    } else {
+        None
+    };
+
     let (successor, actor) =
         RuntimeAgent::managed_with_services(config.clone(), Host::new(create_http_client()), {
             let host = host.clone();
@@ -2706,6 +2791,64 @@ async fn prove_takeover(
     tokio::task::spawn_local(actor);
     let new = Agent::from_runtime(successor.clone());
     successor.join(room.to_owned())?;
+    let viewer_udp = if let Some((viewer, _, connection, resident, trace)) = &mut cutoff_viewer {
+        let connection = *connection;
+        let viewer_id = connection.as_str();
+        let incumbent_id = incumbent.as_str();
+        let cutoff = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let held = pending_write::held(connection);
+                let registered = admitted_resident(connection);
+                let request =
+                    provisioned::pending_viewer_cutoff(trace, incumbent_id.as_ref(), &viewer_id)
+                        .with_context(|| format!("viewer write held={held:?}, resident={registered:?}"))?;
+                if let Some(request) = request
+                    && held == Some(true)
+                {
+                    anyhow::ensure!(
+                        registered == Some(*resident)
+                            && viewer
+                                .snapshot()
+                                .connection_id
+                                .is_some_and(|id| id.as_str() == viewer_id),
+                        "cutoff viewer did not stay on the exact live connection through release"
+                    );
+                    return anyhow::Ok(request);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "no pending stamped viewer cutoff: write held={:?}, resident={:?}",
+                pending_write::held(connection),
+                admitted_resident(connection),
+            )
+        })??;
+        pending_write::release_cutoff(connection);
+        let settlement = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(settlement) = pending_write::take_settlement(connection) {
+                    return settlement;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("cutoff viewer did not settle the held UDP write after release")?;
+        anyhow::ensure!(
+            settlement.outcome == pulsebeam_runtime::net::UdpOutcome::Cutoff
+                && settlement.transport == cutoff.transport,
+            "held write did not settle as Cutoff on the viewer's exact transport"
+        );
+        Some(TakeoverViewerUdp {
+            cutoff,
+            handoff_id: settlement.handoff_id,
+        })
+    } else {
+        None
+    };
     wait_connected(&new, None).await?;
     let installed = successor
         .snapshot()
@@ -2736,6 +2879,36 @@ async fn prove_takeover(
         new.snapshot().connection == core_ffi::ConnectionState::Connected,
         "stale replay displaced successor"
     );
+    wait_takeover_superseded(&old).await?;
+    anyhow::ensure!(
+        video.submit(video_frame(0)).await.is_err(),
+        "replaced predecessor retained media target"
+    );
+    publication.close().await?;
+    video.close().await?;
+    predecessor.abort().await?;
+    new.close().await?;
+    let cutoff_viewer = if let Some((viewer, subscription, connection, _, _)) = cutoff_viewer {
+        let connection = connection.as_str();
+        anyhow::ensure!(
+            viewer.snapshot().connection_id.is_some_and(|id| id.as_str() == connection),
+            "cutoff viewer changed connection during takeover"
+        );
+        subscription.close().await?;
+        viewer.close().await?;
+        Some(connection)
+    } else {
+        None
+    };
+    Ok(TakeoverWitness {
+        incumbent: incumbent.as_str().to_owned(),
+        candidate: installed.as_str().to_owned(),
+        cutoff_viewer,
+        viewer_udp,
+    })
+}
+
+async fn wait_takeover_superseded(old: &Agent) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let snapshots = old.snapshots();
         loop {
@@ -2749,16 +2922,8 @@ async fn prove_takeover(
             }
         }
     })
-    .await??;
-    anyhow::ensure!(
-        video.submit(video_frame(0)).await.is_err(),
-        "replaced predecessor retained media target"
-    );
-    publication.close().await?;
-    video.close().await?;
-    predecessor.abort().await?;
-    new.close().await?;
-    Ok((incumbent.as_str().to_owned(), installed.as_str().to_owned()))
+    .await
+    .context("waiting for predecessor replacement notification")?
 }
 
 async fn prove_held_creation_takeover(
