@@ -42,8 +42,17 @@ fn cutoff_requires_a_post_fence_application_receipt() {
     assert_eq!(receipt.try_recv().unwrap(), ());
 }
 
-#[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
-async fn retiring_association_waits_for_unprotected_udp_disposition() {
+#[test]
+fn retiring_association_waits_for_owner_and_unprotected_udp_disposition() {
+    use pulsebeam_runtime::testing::{run_local, test_host_ip};
+
+    run_local(
+        test_host_ip("192.168.250.14"),
+        check_exact_quic_retirement(),
+    );
+}
+
+async fn check_exact_quic_retirement() {
     use pulsebeam_runtime::{
         net::{ListenerReceive, TxPath, UdpWindow},
         rt::{
@@ -121,7 +130,7 @@ async fn retiring_association_waits_for_unprotected_udp_disposition() {
         WallAnchor::new(SystemTime::UNIX_EPOCH, Instant::now()),
         updates,
     );
-    let (_work, requests) = mailbox::bounded(NonZeroUsize::MIN);
+    let (work, requests) = mailbox::bounded(NonZeroUsize::MIN);
     let mut quic = QuicShard::new(ingress(), requests);
     let connection = ConnectionId::new();
     let transport = NodeTransportAddress::new(TransportRoute::new(shard, 0), 1);
@@ -160,6 +169,30 @@ async fn retiring_association_waits_for_unprotected_udp_disposition() {
     assert!(observer.cutoff_requested());
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
 
+    let queued = work.try_send(owner::FabricRequest::Application(owner::FabricWork {
+        handle,
+        response: None,
+        datagrams: Default::default(),
+        datagram_work: false,
+        input: None,
+        progress: Default::default(),
+        status: owner::TransportStatus {
+            application_ready: true,
+            datagram_writable: true,
+            admitted: true,
+            closing: false,
+            closed: false,
+            authorities: Vec::new(),
+            applied: None,
+        },
+    }));
+    assert!(queued.is_ok());
+    let mut events = VecDeque::new();
+    quic.poll(Instant::now(), &mut events, &mut core).unwrap();
+    assert!(quic.links.contains_key(&handle));
+    assert_eq!(apply(&mut core, &mut quic), 0);
+    assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+
     let owner = executor
         .runnable_registrar()
         .try_register_on(0, EndedOwner)
@@ -168,7 +201,6 @@ async fn retiring_association_waits_for_unprotected_udp_disposition() {
     pulsebeam_runtime::time::timeout(Duration::from_secs(1), quic.ready())
         .await
         .unwrap();
-    let mut events = VecDeque::new();
     quic.poll(Instant::now(), &mut events, &mut core).unwrap();
     assert_eq!(apply(&mut core, &mut quic), 0);
     assert_eq!(cutoff.try_recv(), Err(oneshot::error::TryRecvError::Empty));

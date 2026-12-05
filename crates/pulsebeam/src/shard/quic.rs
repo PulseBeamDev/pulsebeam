@@ -444,10 +444,8 @@ impl QuicShard {
         crate::sim_metrics::residence::retired(connection);
         let (retired, receipt) = oneshot::channel();
         link.identity = None;
-        link.retiring = true;
         link.retirement = Some(retired);
-        link.binding.withdraw();
-        link.fence();
+        let _ = link.stop();
         Some(receipt)
     }
 
@@ -603,12 +601,18 @@ impl QuicShard {
                 break;
             };
             if let Some(link) = self.links.get_mut(&handle) {
-                if let RunnableRetirement::Joined(Err(error)) = retirement {
-                    tracing::warn!(%error, "QUIC owner execution ended");
+                match retirement {
+                    RunnableRetirement::Joined(Ok(())) => {}
+                    RunnableRetirement::Joined(Err(error)) => {
+                        tracing::warn!(%error, "QUIC owner execution ended");
+                    }
+                    RunnableRetirement::Lost => {
+                        return Err(std::io::Error::other(
+                            "QUIC owner lost its retirement receipt",
+                        ));
+                    }
                 }
-                link.retiring = true;
-                link.binding.withdraw();
-                if link.output.fence().is_some() {
+                if link.stop().is_some() {
                     self.draining.insert(handle);
                 } else {
                     self.closed(handle, events, core);
@@ -676,9 +680,12 @@ impl QuicShard {
         let Some(link) = self.links.get_mut(&handle) else {
             return Ok(());
         };
-        if link.retiring || status.closed {
-            self.closed(handle, events, core);
-            return self.unlink(handle);
+        if link.retiring {
+            return Ok(());
+        }
+        if status.closed {
+            let _ = link.stop();
+            return Ok(());
         }
         if status.admitted {
             link.admission.admit();
@@ -785,15 +792,14 @@ impl QuicShard {
             permit,
             grants,
         }) {
-            self.closed(handle, events, core);
-            self.unlink(handle)?;
+            let _ = link.stop();
         }
         Ok(())
     }
 
     fn unlink(&mut self, handle: ConnectionHandle) -> std::io::Result<()> {
-        // Live associations submit Fabric work after physical disposition;
-        // joined associations with outstanding writes drain via `self.draining`.
+        // Only the join path unlinks the owner. Outstanding writes can
+        // outlive the owner and drain via `self.draining`.
         if self
             .links
             .get(&handle)

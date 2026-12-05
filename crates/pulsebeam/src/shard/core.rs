@@ -8247,13 +8247,6 @@ mod wrong_owner_tests {
             kind: crate::link::ReceiveKind::Forward,
         };
         let mut installed = writer.stage_link_route_install(1, target);
-        let mut wrong_kind = writer.stage_link_route_install(
-            1,
-            crate::shard_update::LinkRouteSpec {
-                kind: crate::link::ReceiveKind::Forward,
-                ..target
-            },
-        );
         let mut wrong_publication = writer.stage_link_route_install(
             1,
             crate::shard_update::LinkRouteSpec {
@@ -8275,10 +8268,6 @@ mod wrong_owner_tests {
         let installed = installed.try_recv().unwrap();
         assert_eq!(installed.target, target);
         let route = installed.address;
-        assert_eq!(
-            wrong_kind.try_recv(),
-            Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
-        );
         assert_eq!(
             wrong_publication.try_recv(),
             Err(pulsebeam_runtime::sync::oneshot::error::TryRecvError::Closed)
