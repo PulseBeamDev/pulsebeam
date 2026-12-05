@@ -20,7 +20,7 @@
 use pulsebeam_runtime::time::{Duration, Instant};
 use std::collections::{HashMap, VecDeque};
 
-use crate::id::ShardId;
+use crate::{id::ShardId, keys::TrackHandle};
 
 pub mod fabric;
 
@@ -266,28 +266,10 @@ impl std::fmt::Display for NodeTransportAddress {
     }
 }
 
-/// What the destination does with a frame that arrives on a route.
-///
-/// Every variant holds keys, never names — `Copy`, and nothing here is ever
-/// hashed to resolve it further. A dispatch function that takes a
-/// `RouteAction` apart has nothing left to look up; whatever it needs next
-/// comes off the object the key already resolved to.
-///
-/// Video and data point at a *shard-local* object rather than embedding
-/// subscriber membership: local subscribe/unsubscribe is frequent and purely
-/// local, while a cluster route is expensive to install. Churn mutates the
-/// local object and leaves the route untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RouteAction {
-    Forward { target: crate::keys::TrackHandle },
-}
-
-/// Destination-owned semantic dispatch. Link owns
-/// transport receipt, loss and transmission identity.
 #[derive(Debug)]
-pub(crate) struct RouteRuntimeEntry {
-    pub epoch: u16,
-    pub action: RouteAction,
+struct RouteRuntimeEntry {
+    epoch: u16,
+    track: TrackHandle,
 }
 
 /// Hands out `(slot, epoch)` pairs within one shard's slot namespace.
@@ -431,12 +413,7 @@ pub(crate) struct LinkRouteAttempt {
 #[derive(Debug)]
 pub(crate) struct RouteRuntime {
     shard_id: ShardId,
-    /// Inline, not boxed. One packet touches exactly one entry, so a boxed
-    /// slot would cost a pointer fetch and then a second line for the target;
-    /// at 56 bytes the entry fits a cache line on its own. The counters stay
-    /// beside the timeline state for the same reason — `observe` writes them
-    /// on every packet, so moving them out would touch two lines rather than
-    /// making one colder.
+    // Link delivery selects one local track, independent of its subscribers.
     slots: Vec<Option<RouteRuntimeEntry>>,
     allocator: SlotAllocator,
     attempts: HashMap<LinkRouteAttempt, NodeRouteAddress>,
@@ -461,7 +438,7 @@ impl RouteRuntime {
         }
     }
 
-    pub(crate) fn open(&mut self, attempt: LinkRouteAttempt, action: RouteAction, now: Instant) {
+    pub(crate) fn open(&mut self, attempt: LinkRouteAttempt, track: TrackHandle, now: Instant) {
         if attempt.shard != self.shard_id || attempt.serial <= self.last_attempt {
             return;
         }
@@ -470,7 +447,7 @@ impl RouteRuntime {
             return;
         };
         let address = NodeRouteAddress::new(RouteId::new(self.shard_id, slot), epoch);
-        self.install_action(address, action);
+        self.install(address, track);
         self.attempts.insert(attempt, address);
     }
 
@@ -502,12 +479,8 @@ impl RouteRuntime {
         }
     }
 
-    fn install_action(&mut self, address: NodeRouteAddress, action: RouteAction) {
-        debug_assert_eq!(
-            address.shard(),
-            self.shard_id,
-            "a route's action only exists at the shard that owns it"
-        );
+    fn install(&mut self, address: NodeRouteAddress, track: TrackHandle) {
+        debug_assert_eq!(address.shard(), self.shard_id);
         let idx = address.route.index();
         self.ensure_slot(idx);
         let Some(slot) = self.slots.get_mut(idx) else {
@@ -519,7 +492,7 @@ impl RouteRuntime {
         }
         *slot = Some(RouteRuntimeEntry {
             epoch: address.epoch,
-            action,
+            track,
         });
     }
 
@@ -542,26 +515,12 @@ impl RouteRuntime {
         true
     }
 
-    #[cfg(test)]
-    pub fn entry_mut(&mut self, address: NodeRouteAddress) -> Option<&mut RouteRuntimeEntry> {
-        match self.slots.get_mut(address.route.index()) {
-            Some(Some(entry)) if entry.epoch == address.epoch => Some(entry),
-            _ => None,
-        }
-    }
-
-    pub fn entry(&self, address: NodeRouteAddress) -> Option<&RouteRuntimeEntry> {
+    pub fn resolve(&self, address: NodeRouteAddress) -> Option<TrackHandle> {
         if address.shard() != self.shard_id {
             return None;
         }
-        match self.slots.get(address.route.index()) {
-            Some(Some(entry)) if entry.epoch == address.epoch => Some(entry),
-            _ => None,
-        }
-    }
-
-    pub fn resolve(&self, address: NodeRouteAddress) -> Option<RouteAction> {
-        self.entry(address).map(|entry| entry.action)
+        let entry = self.slots.get(address.route.index())?.as_ref()?;
+        (address.epoch == entry.epoch).then_some(entry.track)
     }
 
     #[cfg(test)]
@@ -716,24 +675,14 @@ mod tests {
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn accounting_is_scoped_to_one_incarnation() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install_action(
-            address(0, 0, 1),
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-
-        assert!(runtime.entry_mut(address(0, 0, 1)).is_some());
+        runtime.install(address(0, 0, 1), TrackHandle::default());
         assert!(!runtime.retire(address(1, 0, 1)));
-        assert!(runtime.resolve(address(0, 0, 1)).is_some());
-        assert!(
-            runtime.entry_mut(address(0, 0, 2)).is_none(),
-            "a different epoch is a different route"
+        assert_eq!(
+            runtime.resolve(address(0, 0, 1)),
+            Some(TrackHandle::default())
         );
-        assert!(
-            runtime.entry_mut(address(0, 9, 1)).is_none(),
-            "a slot that was never installed has no accounting"
-        );
+        assert!(runtime.resolve(address(0, 0, 2)).is_none());
+        assert!(runtime.resolve(address(0, 9, 1)).is_none());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
@@ -742,93 +691,58 @@ mod tests {
         let mut runtime = RouteRuntime::new(shard);
         runtime.allocator = SlotAllocator::with_max_slots(shard, 1);
         let attempt = |serial| LinkRouteAttempt { shard, serial };
-        let action = RouteAction::Forward {
-            target: crate::keys::TrackHandle::default(),
-        };
-        runtime.open(attempt(1), action, Instant::now());
+        let track = TrackHandle::default();
+        runtime.open(attempt(1), track, Instant::now());
         let old = runtime.close(attempt(1)).unwrap();
         assert!(runtime.retire(old));
         pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
-        runtime.open(attempt(2), action, Instant::now());
+        runtime.open(attempt(2), track, Instant::now());
         assert!(runtime.address(attempt(2)).is_none());
         assert!(runtime.confirm_closed(old, Instant::now()));
-        runtime.open(attempt(3), action, Instant::now());
+        runtime.open(attempt(3), track, Instant::now());
         assert!(runtime.address(attempt(3)).is_none());
         pulsebeam_runtime::time::advance(ROUTE_QUARANTINE).await;
-        runtime.open(attempt(1), action, Instant::now());
+        runtime.open(attempt(1), track, Instant::now());
         assert!(runtime.address(attempt(1)).is_none());
-        runtime.open(attempt(4), action, Instant::now());
+        runtime.open(attempt(4), track, Instant::now());
         let new = runtime.address(attempt(4)).unwrap();
         assert_eq!(new.route, old.route);
         assert_ne!(new.epoch, old.epoch);
-        assert_eq!(runtime.resolve(new), Some(action));
+        assert_eq!(runtime.resolve(new), Some(track));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_live_route_cannot_be_retargeted() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let route = address(0, 0, 7);
-        runtime.install_action(
-            route,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-        let mut tracks = slotmap::SlotMap::<crate::keys::TrackHandle, ()>::with_key();
-        runtime.install_action(
-            route,
-            RouteAction::Forward {
-                target: tracks.insert(()),
-            },
-        );
-
-        let entry = runtime.entry(route).unwrap();
-        assert_eq!(
-            entry.action,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default()
-            }
-        );
+        let original = TrackHandle::default();
+        runtime.install(route, original);
+        let mut tracks = slotmap::SlotMap::<TrackHandle, ()>::with_key();
+        runtime.install(route, tracks.insert(()));
+        assert_eq!(runtime.resolve(route), Some(original));
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn a_new_epoch_cannot_displace_a_live_route() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
         let old = address(0, 0, 7);
-        runtime.install_action(
-            old,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-
+        runtime.install(old, TrackHandle::default());
         let replacement = address(0, 0, 8);
-        runtime.install_action(
-            replacement,
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
-
-        assert!(runtime.entry(replacement).is_none());
-        assert!(runtime.entry(old).is_some());
+        runtime.install(replacement, TrackHandle::default());
+        assert!(runtime.resolve(replacement).is_none());
+        assert!(runtime.resolve(old).is_some());
     }
 
     #[pulsebeam_runtime::test(start_paused = true, crate = "pulsebeam_runtime::__harness")]
     async fn retiring_accounting_is_idempotent_and_epoch_checked() {
         let mut runtime = RouteRuntime::new(ShardId::new(0));
-        runtime.install_action(
-            address(0, 0, 4),
-            RouteAction::Forward {
-                target: crate::keys::TrackHandle::default(),
-            },
-        );
+        runtime.install(address(0, 0, 4), TrackHandle::default());
 
         assert!(
             !runtime.retire(address(0, 0, 3)),
             "a teardown for a superseded incarnation must not touch this one"
         );
-        assert!(runtime.entry(address(0, 0, 4)).is_some());
+        assert!(runtime.resolve(address(0, 0, 4)).is_some());
 
         assert!(runtime.retire(address(0, 0, 4)));
         assert!(

@@ -3307,23 +3307,11 @@ impl ShardExecution {
             .install_network_repair(child, target, lifetime, Instant::now())
     }
 
-    fn link_route_action(
-        &self,
-        target: crate::shard_update::LinkRouteSpec,
-    ) -> Option<crate::route::RouteAction> {
-        let target_handle = self.runtime.track_handle(target.publication)?;
-        Some(match target.kind {
-            crate::link::ReceiveKind::Forward => crate::route::RouteAction::Forward {
-                target: target_handle,
-            },
-        })
-    }
-
-    pub(super) fn install_link_route(&mut self, target: crate::shard_update::LinkRouteSpec) {
-        if let Some(action) = self.link_route_action(target) {
+    pub(super) fn install_link_route(&mut self, route: crate::shard_update::LinkRouteSpec) {
+        if let Some(track) = self.runtime.track_handle(route.publication) {
             self.runtime
                 .routes
-                .open(target.attempt, action, Instant::now());
+                .open(route.attempt, track, Instant::now());
         }
     }
 
@@ -3333,7 +3321,6 @@ impl ShardExecution {
         source: crate::shard_update::PublicationSource,
     ) {
         if target.publication != source.publication
-            || target.kind != crate::link::ReceiveKind::Forward
             || self.registry.resolve_connection(source.publisher).is_some()
         {
             return;
@@ -3355,8 +3342,8 @@ impl ShardExecution {
         target: crate::shard_update::LinkRouteSpec,
     ) -> Option<crate::shard_update::InstalledLinkRoute> {
         let address = self.runtime.routes.address(target.attempt)?;
-        let action = self.link_route_action(target)?;
-        (self.runtime.routes.resolve(address) == Some(action))
+        let track = self.runtime.track_handle(target.publication)?;
+        (self.runtime.routes.resolve(address) == Some(track))
             .then_some(crate::shard_update::InstalledLinkRoute { target, address })
     }
 
@@ -8244,7 +8231,6 @@ mod wrong_owner_tests {
         let target = crate::shard_update::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: publication_id,
-            kind: crate::link::ReceiveKind::Forward,
         };
         let mut installed = writer.stage_link_route_install(1, target);
         let mut wrong_publication = writer.stage_link_route_install(
@@ -8275,9 +8261,7 @@ mod wrong_owner_tests {
         let track_handle = core.execution.runtime.track_handle(publication_id).unwrap();
         assert_eq!(
             core.execution.runtime.routes.resolve(route),
-            Some(crate::route::RouteAction::Forward {
-                target: track_handle
-            })
+            Some(track_handle)
         );
         assert_eq!(core.execution.runtime.receivers(track_handle), [handle]);
     }
@@ -9315,7 +9299,6 @@ mod wrong_owner_tests {
         let target = crate::shard_update::LinkRouteSpec {
             attempt: crate::route::LinkRouteAttempt { shard, serial: 1 },
             publication: track_ids[0],
-            kind: crate::link::ReceiveKind::Forward,
         };
         let mut install = writer.stage_link_route_install(1, target);
         writer.stage_receiver_updates(1, receiver_updates);

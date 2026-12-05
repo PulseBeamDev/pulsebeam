@@ -143,14 +143,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             serial: 1,
         },
         publication,
-        kind: ReceiveKind::Forward,
     };
     links.install_after(
         target,
-        Some(RouteScope {
+        RouteScope {
             room,
-            ingress: Some(peer),
-        }),
+            ingress: peer,
+        },
         receipt,
     );
     let start = (1 << 34) | 0x18000;
@@ -617,14 +616,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             serial: 2,
         },
         publication,
-        kind: ReceiveKind::Forward,
     };
     links.install_after(
         added_target,
-        Some(RouteScope {
+        RouteScope {
             room,
-            ingress: Some(peer),
-        }),
+            ingress: peer,
+        },
         receipt,
     );
     committed
@@ -680,14 +678,13 @@ async fn wan_host_receives_only_controller_scoped_commits_and_fences_on_peer_clo
             serial: 3,
         },
         publication: replacement_source.publisher.publication,
-        kind: ReceiveKind::Forward,
     };
     links.install_after(
         target,
-        Some(RouteScope {
+        RouteScope {
             room,
-            ingress: Some(peer),
-        }),
+            ingress: peer,
+        },
         receipt,
     );
     committed

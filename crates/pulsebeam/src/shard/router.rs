@@ -10,7 +10,7 @@ use crate::route::fabric::{
     OrderedReceiverPermit, ShardDataReady, WorkerMediaControl, WorkerMediaCutoff,
     WorkerMediaRelation, WorkerMediaRetirement, network_repair::Interest, relay::LiveRelays,
 };
-use crate::route::{NodeRouteAddress, RouteAction, RouteRuntime};
+use crate::route::{NodeRouteAddress, RouteRuntime};
 use crate::shard::feedback::{FeedbackLease, FeedbackSender, FeedbackTarget};
 use pulsebeam_fabric::{
     distribution::{ChildPort, Subscriber, SubscriberSpace},
@@ -1426,7 +1426,7 @@ impl ShardRuntime {
         child: LiveNetworkChild,
         lifetime: pulsebeam_link::BindingCutoff,
     ) -> Option<LiveNetworkChild> {
-        let RouteAction::Forward { target } = self.routes.resolve(child.destination)?;
+        let target = self.routes.resolve(child.destination)?;
         let track = self.tracks.get_mut(target)?;
         if !lifetime.is_live()
             || child.ingress.purpose != pulsebeam_link::FabricPurpose::Live
@@ -1561,7 +1561,7 @@ impl ShardRuntime {
         &self,
         address: NodeRouteAddress,
     ) -> Option<FabricSourceHandle> {
-        let RouteAction::Forward { target } = self.routes.resolve(address)?;
+        let target = self.routes.resolve(address)?;
         let source = self.tracks.get(target)?.media.fabric()?;
         let bound = self.fabric_sources.get(source)?;
         matches!(&bound.ingress, FabricIngress::Network { .. }).then_some(source)
@@ -2182,7 +2182,7 @@ impl ShardRuntime {
         address: NodeRouteAddress,
         mut changed: impl FnMut(crate::entity::PublicationKey, &[ParticipantHandle]),
     ) {
-        if let Some(RouteAction::Forward { target }) = self.routes.resolve(address)
+        if let Some(target) = self.routes.resolve(address)
             && self
                 .tracks
                 .get(target)
@@ -2331,7 +2331,7 @@ impl ShardRuntime {
         let Some(address) = self.routes.address(attempt) else {
             return;
         };
-        let Some(RouteAction::Forward { target }) = self.routes.resolve(address) else {
+        let Some(target) = self.routes.resolve(address) else {
             return;
         };
         let Some(track) = self.tracks.get(target) else {

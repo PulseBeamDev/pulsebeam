@@ -95,7 +95,6 @@ pub(crate) use crate::route::LinkRouteAttempt;
 pub(crate) struct LinkRouteSpec {
     pub attempt: LinkRouteAttempt,
     pub publication: PublicationKey,
-    pub kind: crate::link::ReceiveKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -522,7 +522,6 @@ mod tests {
                 execution.install_link_route(crate::shard_update::LinkRouteSpec {
                     attempt: route,
                     publication,
-                    kind: crate::link::ReceiveKind::Forward,
                 });
                 let address = execution.retire_link_route(route).unwrap();
                 let (route_applied, mut route_retired) = oneshot::channel();

@@ -7,11 +7,6 @@ pub(crate) mod wan_host;
 use crate::route::{NodeRouteAddress, RouteId};
 use pulsebeam_link::DeliveryTag;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveKind {
-    Forward,
-}
-
 /// Local delivery after the Fabric WAN host accepts a peer image.
 #[derive(Clone, Debug)]
 pub(crate) struct WanDelivery {

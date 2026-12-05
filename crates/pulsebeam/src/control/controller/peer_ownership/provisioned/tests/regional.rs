@@ -14,7 +14,7 @@ use crate::{
     cluster::{self, RegionTree, RegionalControlConfig, regional::Adjacency},
     control::{
         controller::PeerNetwork,
-        link::{Endpoint, EndpointRole, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
+        link::{Endpoint, Links, LiveReceiveSpec, wan::WanLiveReceiveSpec},
     },
     entity::{ConnectionId, ProjectId, RoomId, TrackKind},
     id::ShardId,
@@ -358,7 +358,7 @@ async fn send_data(
             shard: ShardId::new(0),
             room,
             publication,
-            role: EndpointRole::Ingress(receiver_peer),
+            peer: receiver_peer,
         },
         None,
         |target| {

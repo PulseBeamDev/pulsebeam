@@ -396,7 +396,6 @@ fn wan_child_receipt_requires_membership_or_transit_and_exact_window() {
     let target = LinkRouteSpec {
         attempt: LinkRouteAttempt { shard, serial: 1 },
         publication,
-        kind: crate::link::ReceiveKind::Forward,
     };
     let mut route = writer.stage_link_route_install(1, target);
     writer.publish().unwrap();

@@ -8,7 +8,6 @@ use pulsebeam_link::{LinkControl, NetworkId, PortId};
 use pulsebeam_runtime::sync::oneshot;
 use pulsebeam_runtime::time::Instant;
 
-use crate::link::ReceiveKind;
 use crate::link::WanDelivery;
 use crate::route::NodeRouteAddress;
 use crate::route::fabric::local::Emission;
@@ -27,7 +26,7 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct RouteScope {
     pub(super) room: ProjectRoomKey,
-    pub(super) ingress: Option<NetworkId>,
+    pub(super) ingress: NetworkId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,12 +34,7 @@ pub(super) struct Endpoint {
     pub shard: ShardId,
     pub room: ProjectRoomKey,
     pub publication: PublicationKey,
-    pub role: EndpointRole,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum EndpointRole {
-    Ingress(NetworkId),
+    pub peer: NetworkId,
 }
 
 struct EndpointRegistration {
@@ -95,7 +89,7 @@ impl TransitIngress {
             shard: self.shard,
             room: self.room,
             publication: self.source.publication,
-            role: EndpointRole::Ingress(self.peer),
+            peer: self.peer,
         }
     }
 }
@@ -137,7 +131,7 @@ impl PendingInstallation {
 #[derive(Clone, Copy)]
 struct ReceiveAction {
     route: LinkRouteSpec,
-    scope: Option<RouteScope>,
+    scope: RouteScope,
 }
 
 pub(super) struct LiveReceiveSpec {
@@ -252,7 +246,7 @@ impl Links {
             shard: demand.shard,
             room: demand.room,
             publication: demand.source.publication,
-            role: EndpointRole::Ingress(demand.peer),
+            peer: demand.peer,
         };
         let current = self
             .endpoints
@@ -294,7 +288,7 @@ impl Links {
         self.endpoints
             .iter()
             .filter_map(|(endpoint, registration)| {
-                let EndpointRole::Ingress(peer) = endpoint.role;
+                let peer = endpoint.peer;
                 let grant = registration
                     .admission
                     .filter(|grant| grant.provisioned_transit)?;
@@ -405,7 +399,6 @@ impl Links {
             debug_assert!(false, "endpoint must target a Link port");
             return;
         }
-        let EndpointRole::Ingress(peer) = endpoint.role;
         self.last_attempt = self
             .last_attempt
             .checked_add(1)
@@ -416,17 +409,16 @@ impl Links {
         };
         let target = LinkRouteSpec {
             attempt,
-            kind: ReceiveKind::Forward,
             publication: endpoint.publication,
         };
         self.endpoints
             .insert(endpoint, EndpointRegistration { attempt, admission });
         self.install_after(
             target,
-            Some(RouteScope {
+            RouteScope {
                 room: endpoint.room,
-                ingress: Some(peer),
-            }),
+                ingress: endpoint.peer,
+            },
             install(target),
         );
     }
@@ -449,7 +441,7 @@ impl Links {
     fn install_after(
         &mut self,
         route: LinkRouteSpec,
-        scope: Option<RouteScope>,
+        scope: RouteScope,
         receipt: oneshot::Receiver<InstalledLinkRoute>,
     ) {
         debug_assert!(
@@ -474,13 +466,12 @@ impl Links {
         address: NodeRouteAddress,
     ) -> bool {
         self.route_actions.get(&address).is_some_and(|action| {
-            action.route.kind == ReceiveKind::Forward
-                && action.route.publication == track
+            action.route.publication == track
                 && action.scope
-                    == Some(RouteScope {
+                    == RouteScope {
                         room,
-                        ingress: Some(peer),
-                    })
+                        ingress: peer,
+                    }
         })
     }
 
@@ -491,15 +482,9 @@ impl Links {
 
     fn remove_receive_route(&mut self, address: NodeRouteAddress) {
         if let Some(action) = self.route_actions.remove(&address) {
-            if let (
-                ReceiveKind::Forward,
-                Some(RouteScope {
-                    room,
-                    ingress: Some(peer),
-                }),
-            ) = (action.route.kind, action.scope)
-                && let std::collections::hash_map::Entry::Occupied(mut routes) =
-                    self.ingress_routes.entry(peer)
+            let RouteScope { room, ingress } = action.scope;
+            if let std::collections::hash_map::Entry::Occupied(mut routes) =
+                self.ingress_routes.entry(ingress)
             {
                 if let std::collections::hash_map::Entry::Occupied(mut ingress) =
                     routes.get_mut().entry((room, action.route.publication))
@@ -553,21 +538,13 @@ impl Links {
                 let action = pending.action;
                 entry.insert(action);
                 self.addresses.insert(*attempt, address);
-                if let (
-                    ReceiveKind::Forward,
-                    Some(RouteScope {
-                        room,
-                        ingress: Some(peer),
-                    }),
-                ) = (action.route.kind, action.scope)
-                {
-                    self.ingress_routes
-                        .entry(peer)
-                        .or_default()
-                        .entry((room, action.route.publication))
-                        .or_default()
-                        .insert(address);
-                }
+                let RouteScope { room, ingress } = action.scope;
+                self.ingress_routes
+                    .entry(ingress)
+                    .or_default()
+                    .entry((room, action.route.publication))
+                    .or_default()
+                    .insert(address);
             }
             pending.outcome == InstallationOutcome::Pending
         });
@@ -616,7 +593,7 @@ mod tests {
             shard,
             room,
             publication: demand.source.publication,
-            role: EndpointRole::Ingress(peer),
+            peer,
         };
         assert!(links.stage_wan_ingress_demand(camera, 1, &mut writer));
         assert_eq!(writer.publish(), Some(1));
@@ -665,7 +642,7 @@ mod tests {
             shard,
             room,
             publication,
-            role: EndpointRole::Ingress(peer),
+            peer,
         };
         let (mut writer, _updates) = crate::shard_update::new_shard_update(shard);
         let viewer = WanIngressDemand {
@@ -741,7 +718,7 @@ mod tests {
             room: ProjectRoomKey::fixture(crate::entity::RoomId::new("room").unwrap()),
             publication: crate::entity::ConnectionId::from_bytes([9; 16])
                 .fixture_publication(crate::entity::TrackKind::Video, "retired"),
-            role: EndpointRole::Ingress(links.reserve_wan_peer().unwrap()),
+            peer: links.reserve_wan_peer().unwrap(),
         };
         let (installed, installation) = oneshot::channel();
         links.register_endpoint(endpoint, None, |_| installation);
@@ -759,7 +736,6 @@ mod tests {
                     target: LinkRouteSpec {
                         attempt,
                         publication: endpoint.publication,
-                        kind: ReceiveKind::Forward
                     },
                     address,
                 })
